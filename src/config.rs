@@ -1,27 +1,6 @@
-use std::collections::BTreeMap;
-use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// Complete configuration for an HTTP host instance.
-pub struct ServerConfig {
-    /// Address on which the host accepts connections.
-    pub listen: SocketAddr,
-    /// Application root used to resolve host-relative paths.
-    pub project_root: PathBuf,
-    /// Request resolution policy.
-    pub resolver: ResolverConfig,
-    /// Worker-pool policy.
-    pub pool: PoolConfig,
-    /// Reverse-proxy trust policy.
-    pub proxy: ProxyConfig,
-    /// Host and worker process identity.
-    pub identity: HostIdentity,
-    /// Application-defined metadata sent to workers.
-    pub worker_metadata: BTreeMap<String, String>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Policy used to resolve an HTTP request to a static file or PHP script.
@@ -253,58 +232,6 @@ pub enum RestartPolicy {
     /// Restart after clean and unexpected exits.
     Always,
 }
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-/// Reverse-proxy trust configuration.
-pub struct ProxyConfig {
-    /// Networks authorized to provide forwarded client identity.
-    pub trusted_proxies: Vec<TrustedProxyNet>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Validated IP network trusted as a reverse proxy.
-pub struct TrustedProxyNet {
-    network: IpAddr,
-    prefix: u8,
-}
-
-impl TrustedProxyNet {
-    /// Creates a network after validating its address-family prefix.
-    pub fn new(network: IpAddr, prefix: u8) -> Result<Self, TrustedProxyNetError> {
-        let max_prefix = if network.is_ipv4() { 32 } else { 128 };
-
-        if prefix > max_prefix {
-            return Err(TrustedProxyNetError::InvalidPrefix);
-        }
-
-        Ok(Self { network, prefix })
-    }
-
-    /// Returns the network address.
-    pub fn network(&self) -> IpAddr {
-        self.network
-    }
-
-    /// Returns the CIDR prefix length.
-    pub fn prefix(&self) -> u8 {
-        self.prefix
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Refusal returned while constructing a trusted proxy network.
-pub enum TrustedProxyNetError {
-    /// The prefix is too large for the address family.
-    InvalidPrefix,
-}
-
-impl std::fmt::Display for TrustedProxyNetError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("trusted proxy prefix does not match the IP address family")
-    }
-}
-
-impl std::error::Error for TrustedProxyNetError {}
 
 #[derive(Clone, PartialEq, Eq)]
 /// Process identity and private worker-launch credentials.

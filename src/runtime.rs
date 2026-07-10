@@ -18,16 +18,62 @@ use crate::protocol::{
 use crate::worker::ResponseSequence;
 
 /// Concrete command used to spawn an application worker.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct WorkerCommand {
     /// Worker executable.
-    pub program: PathBuf,
+    program: PathBuf,
     /// Worker-mode command arguments.
-    pub args: Vec<String>,
+    args: Vec<String>,
     /// Explicit environment passed to the worker.
-    pub env: BTreeMap<String, String>,
+    env: BTreeMap<String, String>,
     /// Optional application working directory.
-    pub current_dir: Option<PathBuf>,
+    current_dir: Option<PathBuf>,
+}
+
+impl WorkerCommand {
+    /// Creates a worker command for a nonempty executable path.
+    pub fn new(program: PathBuf) -> Result<Self, RuntimeError> {
+        if program.as_os_str().is_empty() {
+            return Err(RuntimeError::MissingProgram);
+        }
+
+        Ok(Self {
+            program,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            current_dir: None,
+        })
+    }
+
+    /// Appends one worker-mode argument.
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    /// Adds one explicit worker environment value.
+    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
+    }
+
+    /// Sets the worker application directory.
+    pub fn current_dir(mut self, path: PathBuf) -> Self {
+        self.current_dir = Some(path);
+        self
+    }
+}
+
+impl std::fmt::Debug for WorkerCommand {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkerCommand")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("current_dir", &self.current_dir)
+            .finish()
+    }
 }
 
 /// Exact supervised child process and framed transport.
@@ -62,18 +108,31 @@ impl ChildWorker {
         }
 
         let mut child = process.spawn()?;
-        let pid = child
-            .id()
-            .and_then(NonZeroU32::new)
-            .ok_or(RuntimeError::MissingPid)?;
-        let mut stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
-        let mut stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
+        let setup = async {
+            let pid = child
+                .id()
+                .and_then(NonZeroU32::new)
+                .ok_or(RuntimeError::MissingPid)?;
+            let mut stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
+            let mut stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
 
-        write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
-        let ready: WorkerReady = tokio::time::timeout(timeout, read_required(&mut stdout))
-            .await
-            .map_err(|_| RuntimeError::StartupTimeout)??;
-        let identity = ready.validate(slot_id, generation, pid)?;
+            write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
+            let ready: WorkerReady = tokio::time::timeout(timeout, read_required(&mut stdout))
+                .await
+                .map_err(|_| RuntimeError::StartupTimeout)??;
+            let identity = ready.validate(slot_id, generation, pid)?;
+
+            Ok::<_, RuntimeError>((identity, stdin, stdout))
+        }
+        .await;
+        let (identity, stdin, stdout) = match setup {
+            Ok(parts) => parts,
+            Err(error) => {
+                reap_failed_spawn(&mut child).await;
+
+                return Err(error);
+            }
+        };
 
         Ok(Self {
             identity,
@@ -229,6 +288,8 @@ pub struct SmokeRequest {
 /// Concrete host runtime failure.
 #[derive(Debug)]
 pub enum RuntimeError {
+    /// Worker executable path is empty.
+    MissingProgram,
     /// Process or transport I/O failed.
     Io(std::io::Error),
     /// Framed protocol validation failed.
@@ -253,6 +314,7 @@ impl std::fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "worker I/O failed: {error}"),
+            Self::MissingProgram => formatter.write_str("worker executable is required"),
             Self::Protocol(error) => write!(formatter, "worker protocol failed: {error}"),
             Self::MissingPid => formatter.write_str("spawned worker has no process identifier"),
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
@@ -263,6 +325,14 @@ impl std::fmt::Display for RuntimeError {
             Self::Serve(error) => write!(formatter, "HTTP server failed: {error}"),
         }
     }
+}
+
+async fn reap_failed_spawn(child: &mut Child) {
+    if child.try_wait().ok().flatten().is_none() {
+        let _ = child.kill().await;
+    }
+
+    let _ = child.wait().await;
 }
 
 impl std::error::Error for RuntimeError {}

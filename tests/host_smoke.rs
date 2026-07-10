@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,12 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, oneshot};
 
 fn command() -> WorkerCommand {
-    WorkerCommand {
-        program: PathBuf::from(env!("CARGO_BIN_EXE_ripht-server-smoke")),
-        args: vec!["--worker".to_string()],
-        env: BTreeMap::new(),
-        current_dir: None,
-    }
+    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-server-smoke")))
+        .expect("command")
+        .arg("--worker")
 }
 
 fn pool() -> WorkerPool<SmokeRequest> {
