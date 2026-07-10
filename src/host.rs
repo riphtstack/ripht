@@ -391,7 +391,10 @@ where
             match child.stop(slot_grace).await {
                 Ok(_) => {
                     self.children.remove(&slot_id);
-                    if let Err(error) = self.pool.worker_exited(identity, WorkerExit::Recycle) {
+                    if let Err(error) = self
+                        .pool
+                        .worker_exited_during_shutdown(identity, WorkerExit::Recycle)
+                    {
                         failures.push((slot_id, error.to_string()));
                     }
                 }

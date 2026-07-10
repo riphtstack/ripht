@@ -433,8 +433,11 @@ async fn drain_failure_does_not_spawn_hung_replacement() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let mut runtime = HostRuntime::start(
-        config(1, 10, Duration::from_secs(1)),
-        vec![command("hang-replacement", &marker)],
+        config(2, 10, Duration::from_secs(1)),
+        vec![
+            command("hang-replacement", &marker),
+            command("normal", &marker),
+        ],
         TestInit {
             application: "smoke",
         },
@@ -468,14 +471,12 @@ async fn drain_failure_does_not_spawn_hung_replacement() {
 
     assert!(matches!(result, Err(RuntimeError::UnexpectedEof)));
     assert!(started.elapsed() < Duration::from_millis(300));
-    assert_eq!(marker_pids(&marker).len(), 1, "replacement was spawned");
+    assert_eq!(marker_pids(&marker).len(), 2, "replacement was spawned");
     assert_eq!(runtime.status().queued, 1);
     assert!(
-        runtime
-            .status()
-            .workers
-            .iter()
-            .all(|worker| worker.pid.is_none())
+        runtime.status().workers.iter().all(|worker| {
+            worker.pid.is_none() && worker.state == ripht_server::WorkerState::Dead
+        })
     );
     for pid in marker_pids(&marker) {
         assert!(!process_exists(pid), "crashed worker {pid} remains alive");
