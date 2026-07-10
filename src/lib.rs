@@ -27,8 +27,8 @@ pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
     ShutdownRequestError,
 };
-pub use host::{HostRuntime, HostStatus, RuntimeAdapter, ShutdownOutcome};
-pub use http::{StaticFileError, static_response};
+pub use host::{HostRuntime, HostStatus, RuntimeAdapter, SharedHostRuntime, ShutdownOutcome};
+pub use http::{DynamicRequest, StaticFileError, host_router, static_response};
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
 pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
@@ -39,5 +39,5 @@ pub use protocol::{
     WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame, read_frame, write_frame,
 };
 pub use resolver::{PhpPlan, PublicRoot, ServePlan, ServeRequest, ServeResolver, StaticPlan};
-pub use runtime::{ChildWorker, RuntimeError, WorkerCommand, serve_router};
+pub use runtime::{RuntimeError, WorkerCommand, serve_router};
 pub use worker::{ResponsePhase, ResponseSequence};

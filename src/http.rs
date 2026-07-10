@@ -4,23 +4,152 @@ use std::io;
 use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Body;
+use axum::Router;
+use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_MATCH,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE, LAST_MODIFIED, RANGE, VARY,
+    ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
+    CONTENT_TYPE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE,
+    LAST_MODIFIED, LOCATION, RANGE, VARY,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
-use axum::response::Response;
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::response::{IntoResponse, Response};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use http_range::{HttpRange, HttpRangeParseError};
+use serde::Serialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
-use crate::{StaticPlan, SymlinkPolicy};
+use crate::{
+    AdmissionError, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
+    SharedHostRuntime, StaticPlan, SymlinkPolicy,
+};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const DYNAMIC_BODY_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Dynamic PHP request selected by the host router.
+#[derive(Clone, Debug)]
+pub struct DynamicRequest {
+    /// Validated PHP execution plan selected by the resolver.
+    pub plan: PhpPlan,
+    /// HTTP method token.
+    pub method: Method,
+    /// Request target, including query string when present.
+    pub uri: String,
+    /// Request path without query string.
+    pub path: String,
+    /// Request headers.
+    pub headers: HeaderMap,
+    /// Complete request body.
+    pub body: Bytes,
+}
+
+struct HostRouterState<I, P, F> {
+    runtime: SharedHostRuntime<I, P>,
+    adapter_factory: F,
+}
+
+impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
+    fn clone(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            adapter_factory: self.adapter_factory.clone(),
+        }
+    }
+}
+
+/// Builds a production router for static files and dynamic PHP worker dispatch.
+pub fn host_router<I, P, F, A>(runtime: SharedHostRuntime<I, P>, adapter_factory: F) -> Router
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
+    A::Response: IntoResponse + Send + 'static,
+{
+    Router::new()
+        .fallback(route_host_request::<I, P, F, A>)
+        .with_state(HostRouterState {
+            runtime,
+            adapter_factory,
+        })
+}
+
+async fn route_host_request<I, P, F, A>(
+    State(state): State<HostRouterState<I, P, F>>,
+    request: Request<Body>,
+) -> Response
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+    F: Fn() -> A + Clone + Send + Sync + 'static,
+    A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
+    A::Response: IntoResponse + Send + 'static,
+{
+    let (parts, body) = request.into_parts();
+    let method = parts.method.clone();
+    let uri = parts
+        .uri
+        .path_and_query()
+        .map_or("/", |path| path.as_str())
+        .to_string();
+    let path = parts.uri.path().to_string();
+    let accept_encoding = parts
+        .headers
+        .get(ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let serve_request = ServeRequest {
+        method: method.as_str().to_string(),
+        uri: uri.clone(),
+        accept_encoding,
+    };
+
+    match state.runtime.resolve(&serve_request) {
+        ServePlan::StaticFile(plan) => static_response(plan, &method, &parts.headers)
+            .await
+            .unwrap_or_else(static_error_response),
+        ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
+            let body = match to_bytes(body, DYNAMIC_BODY_LIMIT).await {
+                Ok(body) => body,
+                Err(_) => {
+                    return text_response(StatusCode::BAD_REQUEST, "invalid request body\n");
+                }
+            };
+            let dynamic = DynamicRequest {
+                plan,
+                method,
+                uri,
+                path,
+                headers: parts.headers,
+                body,
+            };
+
+            state
+                .runtime
+                .dispatch(dynamic, (state.adapter_factory)())
+                .await
+                .map_or_else(runtime_error_response, IntoResponse::into_response)
+        }
+        ServePlan::Redirect { status, location } => redirect_response(status, &location),
+        ServePlan::NotFound => text_response(StatusCode::NOT_FOUND, "not found\n"),
+        ServePlan::MethodNotAllowed { allow } => {
+            let mut response =
+                text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed\n");
+
+            response.headers_mut().insert(ALLOW, header_value(allow));
+
+            response
+        }
+        ServePlan::NotAcceptable => text_response(StatusCode::NOT_ACCEPTABLE, "not acceptable\n"),
+        ServePlan::BadRequest(_) => text_response(StatusCode::BAD_REQUEST, "bad request\n"),
+        ServePlan::Forbidden(_) => text_response(StatusCode::FORBIDDEN, "forbidden\n"),
+    }
+}
 
 /// An operating-system failure encountered before a static response can start.
 #[derive(Debug)]
@@ -109,6 +238,81 @@ pub async fn static_response(
     };
 
     Ok(representation.response(status, offset, length, body))
+}
+
+fn static_error_response(error: StaticFileError) -> Response {
+    let status = match &error {
+        StaticFileError::Open(error) if error.kind() == io::ErrorKind::NotFound => {
+            StatusCode::NOT_FOUND
+        }
+        StaticFileError::Open(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            StatusCode::FORBIDDEN
+        }
+        StaticFileError::NotAFile => StatusCode::NOT_FOUND,
+        StaticFileError::Open(_)
+        | StaticFileError::OpenTask(_)
+        | StaticFileError::Metadata(_)
+        | StaticFileError::Seek(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+
+    text_response(status, "static response unavailable\n")
+}
+
+fn runtime_error_response(error: RuntimeError) -> Response {
+    let status = match &error {
+        RuntimeError::NoIdleWorker
+        | RuntimeError::RequestCancelled
+        | RuntimeError::ResponseReceiverClosed
+        | RuntimeError::SupervisorClosed
+        | RuntimeError::Admission(AdmissionError::Draining | AdmissionError::QueueFull) => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        RuntimeError::RequestTimeout => StatusCode::GATEWAY_TIMEOUT,
+        RuntimeError::Io(_)
+        | RuntimeError::Protocol(_)
+        | RuntimeError::UnexpectedEof
+        | RuntimeError::MissingChild(_)
+        | RuntimeError::Cleanup { .. } => StatusCode::BAD_GATEWAY,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+
+    text_response(status, "dynamic response unavailable\n")
+}
+
+fn redirect_response(status: u16, location: &str) -> Response {
+    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::FOUND);
+    let mut response = Response::builder()
+        .status(status)
+        .body(Body::empty())
+        .expect("redirect response status and body are valid");
+
+    response
+        .headers_mut()
+        .insert(LOCATION, header_value(location));
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+
+    response
+}
+
+fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
+    let body = body.into();
+    let length = body.len();
+    let mut response = Response::builder()
+        .status(status)
+        .body(Body::from(body))
+        .expect("text response status and body are valid");
+
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, header_value(length.to_string()));
+
+    response
 }
 
 fn open_capability_file(
@@ -723,6 +927,44 @@ mod tests {
             assert_eq!(response.headers()[CONTENT_ENCODING], coding);
             assert_eq!(response.headers()[VARY], "Accept-Encoding");
             assert_eq!(body(response).await.as_ref(), contents);
+        }
+    }
+
+    #[tokio::test]
+    async fn host_error_responses_are_sanitized_and_length_delimited() {
+        let cases = [
+            (
+                runtime_error_response(RuntimeError::RequestTimeout),
+                StatusCode::GATEWAY_TIMEOUT,
+                "dynamic response unavailable\n",
+            ),
+            (
+                runtime_error_response(RuntimeError::UnexpectedEof),
+                StatusCode::BAD_GATEWAY,
+                "dynamic response unavailable\n",
+            ),
+            (
+                runtime_error_response(RuntimeError::Admission(AdmissionError::QueueFull)),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "dynamic response unavailable\n",
+            ),
+            (
+                static_error_response(StaticFileError::Open(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "/private/machine/path",
+                ))),
+                StatusCode::NOT_FOUND,
+                "static response unavailable\n",
+            ),
+        ];
+
+        for (response, status, expected_body) in cases {
+            assert_eq!(response.status(), status);
+            assert_eq!(
+                response.headers()[CONTENT_LENGTH],
+                expected_body.len().to_string()
+            );
+            assert_eq!(body(response).await.as_ref(), expected_body.as_bytes());
         }
     }
 

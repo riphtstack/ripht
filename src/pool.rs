@@ -332,6 +332,39 @@ impl<T> WorkerPool<T> {
         self.record_worker_exit(worker, exit, false)
     }
 
+    pub(crate) fn cleanup_pending(
+        &mut self,
+        worker: WorkerIdentity,
+        request_id: u64,
+    ) -> Result<(), PoolError> {
+        let slot = self.slot_mut(worker.slot_id())?;
+
+        validate_lease(slot, worker, request_id)?;
+        slot.active_request = None;
+        slot.status.state = WorkerState::Stopping;
+
+        Ok(())
+    }
+
+    pub(crate) fn start_failed(
+        &mut self,
+        slot_id: u32,
+        generation: NonZeroU64,
+    ) -> Result<(), PoolError> {
+        let slot = self.slot_mut(slot_id)?;
+
+        if slot.status.generation != generation
+            || slot.status.state != WorkerState::Starting
+            || slot.status.pid.is_some()
+        {
+            return Err(PoolError::InvalidState);
+        }
+
+        slot.status.state = WorkerState::Dead;
+
+        Ok(())
+    }
+
     fn record_worker_exit(
         &mut self,
         worker: WorkerIdentity,
@@ -480,6 +513,27 @@ impl<T> WorkerPool<T> {
     /// Returns the current number of admitted, unleased jobs.
     pub fn queued(&self) -> usize {
         self.queue.len()
+    }
+
+    pub(crate) fn idle_slots(&self) -> impl Iterator<Item = u32> + '_ {
+        self.slots.iter().filter_map(|slot| {
+            matches!(slot.status.state, WorkerState::Idle | WorkerState::Draining)
+                .then_some(slot.status.slot_id)
+        })
+    }
+
+    pub(crate) fn has_active_leases(&self) -> bool {
+        self.slots.iter().any(|slot| slot.active_request.is_some())
+    }
+
+    pub(crate) fn has_owned_workers(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.status.pid.is_some() || slot.status.state == WorkerState::Starting)
+    }
+
+    pub(crate) fn abandon_queued(&mut self) -> Vec<Job<T>> {
+        self.queue.drain(..).collect()
     }
 
     /// Returns the oldest admitted request identifier without leasing it.

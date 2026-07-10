@@ -72,6 +72,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
+    if mode == "no-read-request" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    if mode == "exit-once" && spawn_count == 1 {
+        std::process::exit(42);
+    }
+
     while let Some(request) = read_frame::<WorkerRequest<SmokeRequest>>(&mut input)? {
         if request.payload.path == "/crash" {
             std::process::exit(42);
@@ -101,6 +109,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 format!(
                     "{key}={}",
                     std::env::var(key).unwrap_or_else(|_| "<missing>".to_string())
+                )
+                .into_bytes()
+            }
+            path if path.contains("/sleep/") => {
+                let millis = path
+                    .rsplit_once('/')
+                    .and_then(|(_, millis)| millis.parse::<u64>().ok())
+                    .unwrap_or(250);
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+
+                format!(
+                    "pid-{}:generation-{}:{path}",
+                    std::process::id(),
+                    identity.generation().get()
                 )
                 .into_bytes()
             }

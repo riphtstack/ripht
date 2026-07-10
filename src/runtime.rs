@@ -10,6 +10,7 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, watch};
 
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
@@ -32,10 +33,17 @@ pub struct WorkerCommand {
 }
 
 impl WorkerCommand {
-    /// Creates a worker command for a nonempty executable path.
+    /// Creates a hermetic worker command for a nonempty absolute executable path.
+    ///
+    /// Workers inherit no ambient environment. Callers must add every required
+    /// environment value explicitly with [`Self::env`].
     pub fn new(program: PathBuf) -> Result<Self, RuntimeError> {
         if program.as_os_str().is_empty() {
             return Err(RuntimeError::MissingProgram);
+        }
+
+        if !program.is_absolute() {
+            return Err(RuntimeError::ProgramMustBeAbsolute);
         }
 
         Ok(Self {
@@ -78,7 +86,7 @@ impl std::fmt::Debug for WorkerCommand {
 }
 
 /// Exact supervised child process and framed transport.
-pub struct ChildWorker {
+pub(crate) struct ChildWorker {
     identity: WorkerIdentity,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -88,7 +96,7 @@ pub struct ChildWorker {
 
 impl ChildWorker {
     /// Spawns and validates one exact worker generation handshake.
-    pub async fn spawn<T: Serialize>(
+    pub(crate) async fn spawn<T: Serialize>(
         command: &WorkerCommand,
         slot_id: u32,
         generation: NonZeroU64,
@@ -109,6 +117,7 @@ impl ChildWorker {
             process.current_dir(current_dir);
         }
 
+        let deadline = tokio::time::Instant::now() + timeout;
         let mut child = process.spawn()?;
         let setup = async {
             let pid = child
@@ -119,14 +128,15 @@ impl ChildWorker {
             let mut stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
 
             write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
-            let ready: WorkerReady = tokio::time::timeout(timeout, read_required(&mut stdout))
-                .await
-                .map_err(|_| RuntimeError::StartupTimeout)??;
+            let ready: WorkerReady = read_required(&mut stdout).await?;
             let identity = ready.validate(slot_id, generation, pid)?;
 
             Ok::<_, RuntimeError>((identity, stdin, stdout))
-        }
-        .await;
+        };
+        let setup = tokio::time::timeout_at(deadline, setup)
+            .await
+            .map_err(|_| RuntimeError::StartupTimeout)
+            .and_then(|result| result);
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
@@ -151,22 +161,23 @@ impl ChildWorker {
     }
 
     /// Returns the exact live child identity.
-    pub fn identity(&self) -> WorkerIdentity {
+    pub(crate) fn identity(&self) -> WorkerIdentity {
         self.identity
     }
 
     /// Reports whether this exact child still requires termination or reaping.
-    pub fn is_live(&self) -> bool {
+    pub(crate) fn is_live(&self) -> bool {
         self.live
     }
 
     /// Executes one request and forwards each validated frame to the caller.
-    pub async fn execute<T: Serialize + ?Sized>(
+    pub(crate) async fn execute<T: Serialize + Sync + ?Sized>(
         &mut self,
         request_id: u64,
         payload: &T,
-        timeout: Duration,
-        mut emit: impl FnMut(&WorkerResponseFrame) -> Result<(), RuntimeError>,
+        deadline: tokio::time::Instant,
+        mut cancelled: watch::Receiver<bool>,
+        frames: mpsc::Sender<WorkerResponseFrame>,
     ) -> Result<(), RuntimeError> {
         let request = WorkerRequest {
             request_id,
@@ -174,60 +185,47 @@ impl ChildWorker {
             payload,
         };
 
-        let stdin = self.stdin.as_mut().ok_or(RuntimeError::MissingStdin)?;
-        if let Err(error) = write_frame_async(stdin, &request).await {
-            let _ = self.kill_and_reap().await;
-
-            return Err(error);
-        }
-
         let exchange = async {
+            let stdin = self.stdin.as_mut().ok_or(RuntimeError::MissingStdin)?;
+            write_frame_async(stdin, &request).await?;
             let mut sequence = ResponseSequence::new(request_id, self.identity);
             while !sequence.is_reusable() {
                 let frame = read_required(&mut self.stdout).await?;
                 sequence.accept(&frame)?;
-                emit(&frame)?;
+                frames
+                    .send(frame)
+                    .await
+                    .map_err(|_| RuntimeError::ResponseReceiverClosed)?;
             }
 
             Ok::<_, RuntimeError>(())
         };
 
-        match tokio::time::timeout(timeout, exchange).await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(error)) => {
-                let _ = self.kill_and_reap().await;
-
-                Err(error)
+        let result = tokio::select! {
+            result = tokio::time::timeout_at(deadline, exchange) => {
+                result.map_err(|_| RuntimeError::RequestTimeout).and_then(|result| result)
             }
-            Err(_) => {
-                self.kill_and_reap().await?;
+            changed = cancelled.changed() => {
+                let _ = changed;
 
-                Err(RuntimeError::RequestTimeout)
+                Err(RuntimeError::RequestCancelled)
             }
+        };
+
+        match result {
+            Ok(()) => Ok(()),
+            Err(operation) => match self.kill_and_reap().await {
+                Ok(()) => Err(operation),
+                Err(cleanup) => Err(RuntimeError::Cleanup {
+                    operation: Box::new(operation),
+                    cleanup: Box::new(cleanup),
+                }),
+            },
         }
     }
 
-    /// Collects validated frames for smoke tests and bounded control responses.
-    pub async fn execute_collect<T: Serialize + ?Sized>(
-        &mut self,
-        request_id: u64,
-        payload: &T,
-        timeout: Duration,
-    ) -> Result<Vec<WorkerResponseFrame>, RuntimeError> {
-        let mut frames = Vec::new();
-
-        self.execute(request_id, payload, timeout, |frame| {
-            frames.push(frame.clone());
-
-            Ok(())
-        })
-        .await?;
-
-        Ok(frames)
-    }
-
     /// Observes process exit without waiting or changing process identity.
-    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, RuntimeError> {
+    pub(crate) fn try_wait(&mut self) -> Result<Option<ExitStatus>, RuntimeError> {
         let status = self.child.try_wait()?;
         if status.is_some() {
             self.live = false;
@@ -237,7 +235,7 @@ impl ChildWorker {
     }
 
     /// Stops and reaps this exact child, escalating after the grace period.
-    pub async fn stop(&mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
+    pub(crate) async fn stop(&mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
         if !self.live {
             return self.child.wait().await.map_err(RuntimeError::from);
         }
@@ -294,6 +292,8 @@ pub async fn serve_router(
 pub enum RuntimeError {
     /// Worker executable path is empty.
     MissingProgram,
+    /// Worker executable path is not absolute.
+    ProgramMustBeAbsolute,
     /// Process or transport I/O failed.
     Io(std::io::Error),
     /// Framed protocol validation failed.
@@ -308,6 +308,12 @@ pub enum RuntimeError {
     StartupTimeout,
     /// Request exchange exceeded its deadline.
     RequestTimeout,
+    /// Request execution was cancelled by its caller or host shutdown.
+    RequestCancelled,
+    /// The request response receiver was dropped before completion.
+    ResponseReceiverClosed,
+    /// The runtime supervisor is no longer available.
+    SupervisorClosed,
     /// Worker stream ended before the required frame.
     UnexpectedEof,
     /// Axum server failed.
@@ -348,6 +354,13 @@ pub enum RuntimeError {
         /// Exact cleanup failure.
         cleanup: Box<RuntimeError>,
     },
+    /// An operation failed and exact child cleanup also failed.
+    Cleanup {
+        /// Original operation failure.
+        operation: Box<RuntimeError>,
+        /// Exact cleanup failure.
+        cleanup: Box<RuntimeError>,
+    },
     /// Exact child stop or reap failures keyed by slot.
     StopFailures(Vec<(u32, String)>),
     /// Failed-spawn cleanup operations that did not complete.
@@ -359,12 +372,20 @@ impl std::fmt::Display for RuntimeError {
         match self {
             Self::Io(error) => write!(formatter, "worker I/O failed: {error}"),
             Self::MissingProgram => formatter.write_str("worker executable is required"),
+            Self::ProgramMustBeAbsolute => {
+                formatter.write_str("worker executable path must be absolute")
+            }
             Self::Protocol(error) => write!(formatter, "worker protocol failed: {error}"),
             Self::MissingPid => formatter.write_str("spawned worker has no process identifier"),
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
+            Self::RequestCancelled => formatter.write_str("worker request was cancelled"),
+            Self::ResponseReceiverClosed => {
+                formatter.write_str("worker response receiver closed before completion")
+            }
+            Self::SupervisorClosed => formatter.write_str("worker supervisor is unavailable"),
             Self::UnexpectedEof => formatter.write_str("worker stream ended before completion"),
             Self::Serve(error) => write!(formatter, "HTTP server failed: {error}"),
             Self::PoolBuild(error) => write!(formatter, "worker pool construction failed: {error}"),
@@ -389,6 +410,10 @@ impl std::fmt::Display for RuntimeError {
             Self::StartupCleanup { startup, cleanup } => write!(
                 formatter,
                 "worker startup failed ({startup}) and cleanup failed ({cleanup})"
+            ),
+            Self::Cleanup { operation, cleanup } => write!(
+                formatter,
+                "worker operation failed ({operation}) and cleanup failed ({cleanup})"
             ),
             Self::StopFailures(failures) => write!(
                 formatter,

@@ -6,7 +6,9 @@ The crate is pre-1.0 and currently marked `publish = false` while its host integ
 
 ## Host runtime
 
-`HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. Applications implement `RuntimeAdapter` to project their request type into a serializable worker payload and consume validated response frames; PHP request mapping remains outside this crate.
+`HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, concurrent request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. `host_router` owns resolver dispatch, capability-safe static responses, sanitized refusal responses, and dynamic worker admission. Applications implement `RuntimeAdapter<DynamicRequest>` to project the generic HTTP request plus validated PHP plan into a serializable worker payload and consume validated response frames.
+
+PHP `WebRequest` mapping and generalized `ResponseSink` behavior are intentionally outside this layer. They remain separate roadmap contracts built on the generic adapter boundary.
 
 Callers must await `HostRuntime::shutdown` before dropping the runtime. Rust has no asynchronous `Drop`; dropping a shutdown future does not guarantee that child processes have been reaped.
 
