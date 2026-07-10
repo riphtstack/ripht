@@ -441,6 +441,8 @@ mod tests {
             fs::write(public.join("index.php"), "<?php echo 'front';").expect("front");
             fs::write(public.join("assets/app.css"), "body{}").expect("css");
             fs::write(public.join("assets/app.css.br"), "brotli").expect("brotli");
+            fs::write(public.join("assets/app.css.gz"), "gzip").expect("gzip");
+            fs::write(public.join("assets/app.css.zst"), "zstd").expect("zstd");
 
             let config = ResolverConfig {
                 symlinks,
@@ -702,6 +704,26 @@ mod tests {
         assert_eq!(response.headers()[CONTENT_LENGTH], "6");
         assert_eq!(response.headers()[VARY], "Accept-Encoding");
         assert_eq!(body(response).await.as_ref(), b"brotli");
+    }
+
+    #[tokio::test]
+    async fn encoded_response_emits_registered_coding_not_storage_suffix() {
+        let fixture = Fixture::new();
+
+        for (coding, contents) in [("gzip", b"gzip".as_slice()), ("zstd", b"zstd".as_slice())] {
+            let accept_encoding = format!("{coding}, identity;q=0");
+            let response = static_response(
+                fixture.plan(&accept_encoding),
+                &Method::GET,
+                &HeaderMap::new(),
+            )
+            .await
+            .expect("encoded response");
+
+            assert_eq!(response.headers()[CONTENT_ENCODING], coding);
+            assert_eq!(response.headers()[VARY], "Accept-Encoding");
+            assert_eq!(body(response).await.as_ref(), contents);
+        }
     }
 
     #[tokio::test]

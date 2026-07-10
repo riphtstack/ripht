@@ -489,8 +489,8 @@ impl ServeResolver {
         let mut variants = Vec::new();
 
         for (preference, encoding) in self.precompressed.iter().enumerate() {
-            let name = encoding_name(*encoding);
-            let quality = accepted.quality(name);
+            let representation = encoding_representation(*encoding);
+            let quality = accepted.quality(representation.coding);
             if quality == 0 {
                 continue;
             }
@@ -500,7 +500,7 @@ impl ServeResolver {
                 continue;
             };
             last.push('.');
-            last.push_str(name);
+            last.push_str(representation.suffix);
 
             let relative = segments_to_relative(&encoded_segments);
             let Ok(Some(path)) = self.strict_existing(&relative) else {
@@ -508,7 +508,7 @@ impl ServeResolver {
             };
 
             if path.is_file() {
-                variants.push((quality, preference, path, relative, name));
+                variants.push((quality, preference, path, relative, representation.coding));
             }
         }
 
@@ -884,11 +884,25 @@ fn parse_quality(parameter: &str) -> Option<u16> {
     }
 }
 
-fn encoding_name(encoding: PrecompressedEncoding) -> &'static str {
+struct EncodingRepresentation {
+    coding: &'static str,
+    suffix: &'static str,
+}
+
+fn encoding_representation(encoding: PrecompressedEncoding) -> EncodingRepresentation {
     match encoding {
-        PrecompressedEncoding::Br => "br",
-        PrecompressedEncoding::Gz => "gz",
-        PrecompressedEncoding::Zst => "zst",
+        PrecompressedEncoding::Br => EncodingRepresentation {
+            coding: "br",
+            suffix: "br",
+        },
+        PrecompressedEncoding::Gz => EncodingRepresentation {
+            coding: "gzip",
+            suffix: "gz",
+        },
+        PrecompressedEncoding::Zst => EncodingRepresentation {
+            coding: "zstd",
+            suffix: "zst",
+        },
     }
 }
 
@@ -943,6 +957,8 @@ mod tests {
             fs::write(public.join("index.php"), "<?php echo 'front';").expect("front");
             fs::write(public.join("assets/app.css"), "body{}").expect("css");
             fs::write(public.join("assets/app.css.br"), "br").expect("br");
+            fs::write(public.join("assets/app.css.gz"), "gzip").expect("gzip");
+            fs::write(public.join("assets/app.css.zst"), "zstd").expect("zstd");
             fs::write(public.join("docs/index.html"), "<h1>docs</h1>").expect("docs index");
             fs::write(public.join("foo/bar.php"), "<?php echo 'bar';").expect("bar");
             fs::write(public.join(".env"), "SECRET=1").expect("env");
@@ -1005,6 +1021,47 @@ mod tests {
         assert!(strict_path_buf(&plan.path).ends_with("public/assets/app.css.br"));
         assert_eq!(plan.mime, "text/css");
         assert_eq!(plan.encoding, Some("br"));
+    }
+
+    #[test]
+    fn standard_codings_select_storage_suffixes() {
+        let fixture = Fixture::front_controller();
+
+        for (coding, suffix) in [("gzip", "gz"), ("zstd", "zst")] {
+            let request = ServeRequest::get("/assets/app.css")
+                .with_accept_encoding(format!("{coding}, identity;q=0"));
+            let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+                panic!("expected {coding} representation");
+            };
+
+            assert!(strict_path_buf(&plan.path).ends_with(format!("assets/app.css.{suffix}")));
+            assert_eq!(plan.encoding, Some(coding));
+        }
+    }
+
+    #[test]
+    fn storage_suffixes_are_not_http_codings() {
+        let fixture = Fixture::front_controller();
+
+        for suffix in ["gz", "zst"] {
+            let request = ServeRequest::get("/assets/app.css")
+                .with_accept_encoding(format!("{suffix}, identity;q=0"));
+
+            assert_eq!(fixture.resolver.resolve(&request), ServePlan::NotAcceptable);
+        }
+    }
+
+    #[test]
+    fn absent_encoded_variant_falls_back_to_acceptable_identity() {
+        let fixture = Fixture::front_controller();
+        fs::remove_file(fixture._temp.path().join("public/assets/app.css.gz"))
+            .expect("remove gzip variant");
+        let request = ServeRequest::get("/assets/app.css").with_accept_encoding("gzip");
+        let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+            panic!("expected identity representation");
+        };
+
+        assert_eq!(plan.encoding, None);
     }
 
     #[test]
