@@ -852,13 +852,15 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
                 let action = record_exit(pool, identity, exit);
                 apply_exit(pool, identity.slot_id(), action, slots).await;
             } else {
+                let error = result.expect_err("failed live child stop");
+                stop_failures.push((identity.slot_id(), error.to_string()));
                 if pool.control_snapshot().phase == ShutdownPhase::Running {
                     let _ = pool.stop_failed(identity);
                 }
-                if let Err(error) =
+                if let Err(retry_error) =
                     send_stop(identity.slot_id(), slots, stopping, Duration::ZERO, exit).await
                 {
-                    stop_failures.push((identity.slot_id(), error.to_string()));
+                    stop_failures.push((identity.slot_id(), retry_error.to_string()));
                 }
             }
         }
