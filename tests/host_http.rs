@@ -1,14 +1,14 @@
 #![cfg(unix)]
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ripht_server::{
-    DynamicRequest, HostRuntime, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter,
-    RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount, WorkerResponseFrame,
-    host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PoolConfig, ResolverConfig, RestartPolicy,
+    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount,
+    WorkerResponseFrame, host_router, serve_router,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -76,6 +76,7 @@ fn resolver(temp: &TempDir) -> ServeResolver {
     std::fs::create_dir_all(&public).expect("public");
     std::fs::write(public.join("index.php"), "<?php").expect("entry");
     std::fs::write(public.join("asset.txt"), "static-http").expect("asset");
+    std::fs::write(public.join("asset.txt.gz"), "gzip-http").expect("gzip asset");
 
     ServeResolver::new(temp.path(), &ResolverConfig::default()).expect("resolver")
 }
@@ -84,17 +85,38 @@ async fn request(address: std::net::SocketAddr, path: &str) -> String {
     request_method(address, "GET", path).await
 }
 
+async fn raw_request(address: std::net::SocketAddr, request: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream.write_all(request.as_bytes()).await.expect("request");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("response");
+
+    String::from_utf8(response).expect("HTTP text")
+}
+
 async fn request_method(address: std::net::SocketAddr, method: &str, path: &str) -> String {
+    request_body(address, method, path, &[]).await
+}
+
+async fn request_body(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> String {
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("connect");
     stream
         .write_all(
-            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
                 .as_bytes(),
         )
         .await
         .expect("write request");
+    stream.write_all(body).await.expect("write body");
     let mut response = Vec::new();
     stream
         .read_to_end(&mut response)
@@ -111,7 +133,13 @@ async fn server(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), RuntimeError>>,
 ) {
-    let router = host_router(runtime, || TextAdapter(Vec::new()));
+    let router = host_router(
+        runtime,
+        || TextAdapter(Vec::new()),
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
+            .with_status_path("/_ripht/status")
+            .expect("status path"),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -145,6 +173,18 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let static_response = request(address, "/asset.txt").await;
     assert!(static_response.starts_with("HTTP/1.1 200"));
     assert!(static_response.ends_with("static-http"));
+    let encoded = raw_request(
+        address,
+        "GET /asset.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity;q=0\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(encoded.contains("content-encoding: gzip"));
+    assert!(encoded.ends_with("gzip-http"));
+    let status = request(address, "/_ripht/status").await;
+    assert!(status.starts_with("HTTP/1.1 200"));
+    assert!(status.contains("application/json"));
+    assert!(status.contains("\"queued\":0"));
+    assert!(!status.contains("RIPHT_"));
     let head_refusal = request_method(address, "HEAD", "/.env").await;
     assert!(head_refusal.starts_with("HTTP/1.1 403"));
     assert!(head_refusal.contains("content-length: 10"));
@@ -185,6 +225,15 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
         .expect("runtime"),
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let oversized = vec![b'x'; 1024 * 1024 + 1];
+    let rejected = request_body(address, "POST", "/upload", &oversized).await;
+    assert!(rejected.starts_with("HTTP/1.1 413"));
+    assert!(rejected.ends_with("request body too large\n"));
+    assert_eq!(runtime.status().queued, 0);
+    let head_rejected = request_body(address, "HEAD", "/upload", &oversized).await;
+    assert!(head_rejected.starts_with("HTTP/1.1 413"));
+    assert!(head_rejected.contains("content-length: 23"));
+    assert!(head_rejected.ends_with("\r\n\r\n"));
     let active = tokio::spawn(request(address, "/hang"));
 
     tokio::time::timeout(Duration::from_secs(1), async {
@@ -214,15 +263,19 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
         .expect("request shutdown");
     let draining = request(address, "/after-drain").await;
     assert!(draining.starts_with("HTTP/1.1 503"));
+    let head_draining = request_method(address, "HEAD", "/after-drain").await;
+    assert!(head_draining.starts_with("HTTP/1.1 503"));
+    assert!(head_draining.contains("content-length: 29"));
+    assert!(head_draining.ends_with("\r\n\r\n"));
     runtime.wait_stopped().await.expect("stopped");
-    assert!(
-        active
-            .await
-            .expect("active task")
-            .starts_with("HTTP/1.1 503")
-            || runtime.status().control.phase == ripht_server::ShutdownPhase::Stopped
-    );
-    let _ = queued.await.expect("queued task");
+    let active_response = active.await.expect("active task");
+    let queued_response = queued.await.expect("queued task");
+    assert!(active_response.starts_with("HTTP/1.1 503"));
+    assert!(queued_response.starts_with("HTTP/1.1 503"));
+    let status = runtime.status();
+    assert_eq!(status.control.phase, ripht_server::ShutdownPhase::Stopped);
+    assert_eq!(status.queued, 0);
+    assert!(status.workers.iter().all(|worker| worker.pid.is_none()));
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

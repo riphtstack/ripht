@@ -28,7 +28,10 @@ pub use control::{
     ShutdownRequestError,
 };
 pub use host::{HostRuntime, HostStatus, RuntimeAdapter, SharedHostRuntime, ShutdownOutcome};
-pub use http::{DynamicRequest, StaticFileError, host_router, static_response};
+pub use http::{
+    DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, host_router,
+    static_response,
+};
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
 pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,

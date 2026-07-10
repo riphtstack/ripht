@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
+use std::num::NonZeroUsize;
 use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -28,7 +29,52 @@ use crate::{
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-const DYNAMIC_BODY_LIMIT: usize = 16 * 1024 * 1024;
+/// Validated production router policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostRouterConfig {
+    body_limit: NonZeroUsize,
+    status_path: Option<String>,
+}
+
+impl HostRouterConfig {
+    /// Creates router policy with a nonzero dynamic request-body limit.
+    pub fn new(body_limit: NonZeroUsize) -> Self {
+        Self {
+            body_limit,
+            status_path: None,
+        }
+    }
+
+    /// Enables a status route at one absolute, query-free origin path.
+    pub fn with_status_path(
+        mut self,
+        path: impl Into<String>,
+    ) -> Result<Self, HostRouterConfigError> {
+        let path = path.into();
+        if !path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#']) {
+            return Err(HostRouterConfigError::InvalidStatusPath);
+        }
+
+        self.status_path = Some(path);
+
+        Ok(self)
+    }
+}
+
+/// Invalid production router policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostRouterConfigError {
+    /// Status path is not one absolute origin path.
+    InvalidStatusPath,
+}
+
+impl fmt::Display for HostRouterConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("status path must be an absolute origin path")
+    }
+}
+
+impl std::error::Error for HostRouterConfigError {}
 
 /// Dynamic PHP request selected by the host router.
 #[derive(Clone, Debug)]
@@ -50,6 +96,7 @@ pub struct DynamicRequest {
 struct HostRouterState<I, P, F> {
     runtime: SharedHostRuntime<I, P>,
     adapter_factory: F,
+    body_limit: NonZeroUsize,
 }
 
 impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
@@ -57,12 +104,17 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
         Self {
             runtime: self.runtime.clone(),
             adapter_factory: self.adapter_factory.clone(),
+            body_limit: self.body_limit,
         }
     }
 }
 
 /// Builds a production router for static files and dynamic PHP worker dispatch.
-pub fn host_router<I, P, F, A>(runtime: SharedHostRuntime<I, P>, adapter_factory: F) -> Router
+pub fn host_router<I, P, F, A>(
+    runtime: SharedHostRuntime<I, P>,
+    adapter_factory: F,
+    config: HostRouterConfig,
+) -> Router
 where
     I: Clone + Serialize + Send + Sync + 'static,
     P: Serialize + Send + Sync + 'static,
@@ -70,12 +122,53 @@ where
     A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
     A::Response: IntoResponse + Send + 'static,
 {
-    Router::new()
-        .fallback(route_host_request::<I, P, F, A>)
-        .with_state(HostRouterState {
-            runtime,
-            adapter_factory,
-        })
+    let status_path = config.status_path.clone();
+    let state = HostRouterState {
+        runtime,
+        adapter_factory,
+        body_limit: config.body_limit,
+    };
+    let mut router =
+        Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
+
+    if let Some(path) = status_path {
+        router = router.route(&path, axum::routing::get(host_status::<I, P, F>));
+    }
+
+    router.with_state(state)
+}
+
+async fn host_status<I, P, F>(State(state): State<HostRouterState<I, P, F>>) -> Response
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+    F: Clone + Send + Sync + 'static,
+{
+    let status = state.runtime.status();
+    let body = serde_json::json!({
+        "phase": format!("{:?}", status.control.phase).to_ascii_lowercase(),
+        "queued": status.queued,
+        "workers": status.workers.iter().map(|worker| serde_json::json!({
+            "slot_id": worker.slot_id,
+            "generation": worker.generation.get(),
+            "pid": worker.pid,
+            "state": format!("{:?}", worker.state).to_ascii_lowercase(),
+            "request_count": worker.request_count,
+            "last_request_id": worker.last_request_id,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let length = body.len();
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    response
+        .headers_mut()
+        .insert(CONTENT_LENGTH, header_value(length.to_string()));
+
+    response
 }
 
 async fn route_host_request<I, P, F, A>(
@@ -99,10 +192,11 @@ where
     let path = parts.uri.path().to_string();
     let accept_encoding = parts
         .headers
-        .get(ACCEPT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_string();
+        .get_all(ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",");
     let serve_request = ServeRequest {
         method: method.as_str().to_string(),
         uri: uri.clone(),
@@ -115,10 +209,17 @@ where
             .await
             .unwrap_or_else(static_error_response),
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
-            let body = match to_bytes(body, DYNAMIC_BODY_LIMIT).await {
+            let reservation = match state.runtime.try_reserve() {
+                Ok(reservation) => reservation,
+                Err(error) => return suppress_head_body(is_head, runtime_error_response(error)),
+            };
+            let body = match to_bytes(body, state.body_limit.get()).await {
                 Ok(body) => body,
                 Err(_) => {
-                    return text_response(StatusCode::BAD_REQUEST, "invalid request body\n");
+                    return suppress_head_body(
+                        is_head,
+                        text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n"),
+                    );
                 }
             };
             let dynamic = DynamicRequest {
@@ -132,7 +233,7 @@ where
 
             state
                 .runtime
-                .dispatch(dynamic, (state.adapter_factory)())
+                .dispatch_reserved(reservation, dynamic, (state.adapter_factory)())
                 .await
                 .map_or_else(runtime_error_response, IntoResponse::into_response)
         }
@@ -151,6 +252,12 @@ where
         ServePlan::Forbidden(_) => text_response(StatusCode::FORBIDDEN, "forbidden\n"),
     };
 
+    response = suppress_head_body(is_head, response);
+
+    response
+}
+
+fn suppress_head_body(is_head: bool, mut response: Response) -> Response {
     if is_head {
         *response.body_mut() = Body::empty();
     }
@@ -221,7 +328,7 @@ pub async fn static_response(
         return Ok(representation.empty_response(status));
     }
 
-    let range = representation.selected_range(request_headers);
+    let range = representation.selected_range(method, request_headers);
     if matches!(range, SelectedRange::Unsatisfiable) {
         return Ok(representation.range_not_satisfiable());
     }
@@ -438,8 +545,8 @@ impl<'a> Representation<'a> {
         None
     }
 
-    fn selected_range(&self, headers: &HeaderMap) -> SelectedRange {
-        if !self.plan.range_enabled() {
+    fn selected_range(&self, method: &Method, headers: &HeaderMap) -> SelectedRange {
+        if method != Method::GET || !self.plan.range_enabled() {
             return SelectedRange::Full;
         }
 
@@ -634,6 +741,23 @@ mod tests {
 
     use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver};
 
+    #[test]
+    fn status_path_must_be_one_absolute_origin_path() {
+        let config = HostRouterConfig::new(NonZeroUsize::MIN);
+
+        for path in [
+            "status",
+            "//status",
+            "/status?verbose=1",
+            "/status#fragment",
+        ] {
+            assert_eq!(
+                config.clone().with_status_path(path),
+                Err(HostRouterConfigError::InvalidStatusPath)
+            );
+        }
+    }
+
     struct Fixture {
         _temp: TempDir,
         resolver: ServeResolver,
@@ -681,9 +805,13 @@ mod tests {
     #[tokio::test]
     async fn head_keeps_representation_headers_without_body() {
         let fixture = Fixture::new();
-        let response = static_response(fixture.plan(""), &Method::HEAD, &HeaderMap::new())
-            .await
-            .expect("response");
+        let response = static_response(
+            fixture.plan(""),
+            &Method::HEAD,
+            &headers(&[(RANGE, "bytes=0-1")]),
+        )
+        .await
+        .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[CONTENT_LENGTH], "6");
