@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
-use crate::config::{PoolConfig, RestartPolicy};
+use crate::config::{PoolConfig, RestartPolicy, WorkerCount};
 use crate::control::{ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest};
 use crate::protocol::WorkerIdentity;
 
@@ -99,6 +99,26 @@ pub enum PoolError {
     InvalidRequest,
 }
 
+/// Pool construction failure caused by a mismatched worker-count policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PoolBuildError {
+    /// Fixed construction requires a fixed count in the validated config.
+    FixedCountRequired,
+    /// Automatic construction requires the automatic count policy.
+    AutoCountRequired,
+}
+
+impl std::fmt::Display for PoolBuildError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FixedCountRequired => formatter.write_str("pool config must use a fixed count"),
+            Self::AutoCountRequired => formatter.write_str("pool config must use automatic count"),
+        }
+    }
+}
+
+impl std::error::Error for PoolBuildError {}
+
 impl std::fmt::Display for PoolError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
@@ -158,8 +178,28 @@ pub struct WorkerPool<T> {
 }
 
 impl<T> WorkerPool<T> {
-    /// Creates fixed slots in their first starting generation.
-    pub fn new(config: PoolConfig, workers: NonZeroU32) -> Self {
+    /// Creates slots from a validated fixed-count policy.
+    pub fn from_fixed(config: PoolConfig) -> Result<Self, PoolBuildError> {
+        let WorkerCount::Fixed(workers) = config.workers() else {
+            return Err(PoolBuildError::FixedCountRequired);
+        };
+
+        Ok(Self::with_count(config, workers))
+    }
+
+    /// Resolves an automatic count once and creates fixed runtime slots.
+    pub fn from_auto(
+        config: PoolConfig,
+        resolve: impl FnOnce() -> NonZeroU32,
+    ) -> Result<Self, PoolBuildError> {
+        if config.workers() != WorkerCount::Auto {
+            return Err(PoolBuildError::AutoCountRequired);
+        }
+
+        Ok(Self::with_count(config, resolve()))
+    }
+
+    fn with_count(config: PoolConfig, workers: NonZeroU32) -> Self {
         let slots = (0..workers.get())
             .map(|slot_id| WorkerSlot {
                 status: WorkerStatus {
@@ -374,13 +414,18 @@ impl<T> WorkerPool<T> {
 
     /// Advances soft and hard shutdown deadlines.
     pub fn advance_shutdown(&mut self, elapsed: Duration) -> ControlSnapshot {
-        let active_work = self.queue.len()
+        let unfinished = self.queue.len()
             + self
                 .slots
                 .iter()
                 .filter(|slot| slot.active_request.is_some())
+                .count()
+            + self
+                .slots
+                .iter()
+                .filter(|slot| slot.status.pid.is_some())
                 .count();
-        let snapshot = self.control.advance(elapsed, active_work);
+        let snapshot = self.control.advance(elapsed, unfinished);
 
         if matches!(
             snapshot.phase,
@@ -479,7 +524,7 @@ mod tests {
 
     #[test]
     fn admission_is_bounded() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
 
         pool.admit(Job {
             request_id: 1,
@@ -497,8 +542,32 @@ mod tests {
     }
 
     #[test]
+    fn construction_cannot_override_validated_worker_count_policy() {
+        let fixed = config(10);
+        let auto = PoolConfig::new(
+            WorkerCount::Auto,
+            NonZeroU32::MIN,
+            NonZeroU32::MIN,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+            RestartPolicy::OnCrash,
+        )
+        .expect("auto config");
+
+        assert!(matches!(
+            WorkerPool::<()>::from_auto(fixed, || NonZeroU32::MIN),
+            Err(PoolBuildError::AutoCountRequired)
+        ));
+        assert!(matches!(
+            WorkerPool::<()>::from_fixed(auto),
+            Err(PoolBuildError::FixedCountRequired)
+        ));
+    }
+
+    #[test]
     fn lease_completion_requires_exact_identity_and_request() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
         pool.admit(Job {
@@ -525,7 +594,7 @@ mod tests {
 
     #[test]
     fn max_requests_recycles_the_generation() {
-        let mut pool = WorkerPool::new(config(1), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(1)).expect("fixed pool");
         let identity = ready(&mut pool);
 
         pool.admit(Job {
@@ -546,7 +615,7 @@ mod tests {
 
     #[test]
     fn crash_policy_restarts_only_unexpected_exits() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
         assert_eq!(
@@ -562,7 +631,7 @@ mod tests {
         let config = config(10)
             .with_idle_timeout(Duration::from_secs(5))
             .expect("idle timeout");
-        let mut pool = WorkerPool::new(config, NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
         let identity = ready(&mut pool);
 
         assert!(
@@ -578,7 +647,7 @@ mod tests {
 
     #[test]
     fn drain_rejects_admission_and_stops_completed_lease() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
         pool.admit(Job {
@@ -601,13 +670,20 @@ mod tests {
         assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Stop));
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
+            ShutdownPhase::Draining,
+            "live worker PID keeps the pool draining"
+        );
+        pool.worker_exited(identity, WorkerExit::Clean)
+            .expect("worker stopped");
+        assert_eq!(
+            pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
         );
     }
 
     #[test]
     fn drain_finishes_jobs_admitted_before_shutdown() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
         pool.admit(Job {
@@ -635,6 +711,8 @@ mod tests {
             8
         );
         assert_eq!(pool.complete(identity, 8), Ok(CompletionAction::Stop));
+        pool.worker_exited(identity, WorkerExit::Clean)
+            .expect("worker stopped");
         assert_eq!(
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
@@ -643,7 +721,7 @@ mod tests {
 
     #[test]
     fn drain_restarts_crashed_worker_when_admitted_jobs_remain() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
         let identity = ready(&mut pool);
 
         pool.admit(Job {
@@ -665,7 +743,7 @@ mod tests {
 
     #[test]
     fn forced_stop_returns_jobs_that_could_not_be_drained() {
-        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
 
         pool.admit(Job {
             request_id: 7,

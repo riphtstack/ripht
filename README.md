@@ -15,7 +15,8 @@ use axum::http::{HeaderMap, Method};
 use ripht_server::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())
+    .expect("project contains the configured public root and PHP entry point");
 let request = ServeRequest::get("/assets/app.css").with_accept_encoding("br, gzip;q=0.8");
 
 if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {

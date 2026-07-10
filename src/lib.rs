@@ -1,12 +1,40 @@
+#![warn(missing_docs)]
+
+//! Reusable HTTP host mechanics for embedded PHP applications.
+//!
+//! The crate owns public-root resolution, static HTTP delivery, framed worker
+//! protocol types, bounded worker admission, exact process generations, and
+//! shutdown state. Application policy and PHP bootstrap remain with the host
+//! application. Request mapping and generalized response-sink integration are
+//! separate roadmap layers built on these primitives.
+
 mod config;
 mod control;
 mod http;
+mod lifecycle;
+mod pool;
+mod protocol;
 mod resolver;
+mod worker;
 
 pub use config::{
-    HiddenFiles, HostIdentity, PoolConfig, PrecompressedEncoding, ProxyConfig, ResolverConfig,
-    RestartPolicy, ServeMode, ServerConfig, SymlinkPolicy, TrustedProxyNet, WorkerCount,
+    HiddenFiles, HostIdentity, HostIdentityError, PoolConfig, PrecompressedEncoding, ProxyConfig,
+    ResolverConfig, RestartPolicy, ServeMode, ServerConfig, SymlinkPolicy, TrustedProxyNet,
+    WorkerCount,
 };
-pub use control::{ControlRequest, ControlSnapshot, HostControl};
-pub use http::static_response;
+pub use control::{
+    ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
+    ShutdownRequestError,
+};
+pub use http::{StaticFileError, static_response};
+pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
+pub use pool::{
+    AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolError, WorkerExit, WorkerPool,
+    WorkerState, WorkerStatus,
+};
+pub use protocol::{
+    DEFAULT_FRAME_LIMIT, PROTOCOL_VERSION, ProtocolError, ShutdownRelay, WorkerIdentity,
+    WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame, read_frame, write_frame,
+};
 pub use resolver::{PhpPlan, PublicRoot, ServePlan, ServeRequest, ServeResolver, StaticPlan};
+pub use worker::{ResponsePhase, ResponseSequence};

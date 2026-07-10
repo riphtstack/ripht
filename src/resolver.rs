@@ -1,9 +1,6 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
-use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use percent_encoding::percent_decode_str;
 use strict_path::{PathBoundary, StrictPath, StrictPathError};
@@ -11,6 +8,7 @@ use strict_path::{PathBoundary, StrictPath, StrictPathError};
 use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMode, SymlinkPolicy};
 
 #[derive(Clone)]
+/// Resolves HTTP request targets without performing response I/O.
 pub struct ServeResolver {
     public_root: PathBoundary<PublicRoot>,
     entry: StrictPath<PublicRoot>,
@@ -26,46 +24,102 @@ pub struct ServeResolver {
 }
 
 #[derive(Clone)]
+/// Type marker for paths proven to remain inside the configured public root.
 pub struct PublicRoot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Request attributes used to select a serving plan.
 pub struct ServeRequest {
+    /// HTTP method token.
     pub method: String,
+    /// Request target, including an optional query string.
     pub uri: String,
+    /// Combined `Accept-Encoding` field value, or an empty string when absent.
     pub accept_encoding: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// A validated action selected for an HTTP request.
 pub enum ServePlan {
+    /// Serve a static representation.
     StaticFile(StaticPlan),
+    /// Execute the configured PHP front controller.
     PhpFrontController(PhpPlan),
+    /// Execute the PHP script identified by the request path.
     PhpScriptFile(PhpPlan),
-    Redirect { status: u16, location: String },
+    /// Redirect the client to a canonical request target.
+    Redirect {
+        /// HTTP redirect status code.
+        status: u16,
+        /// Redirect target.
+        location: String,
+    },
+    /// No public resource matched the request.
     NotFound,
-    MethodNotAllowed { allow: &'static str },
+    /// The target exists but does not accept the request method.
+    MethodNotAllowed {
+        /// Value for the response `Allow` header.
+        allow: &'static str,
+    },
+    /// No acceptable static representation is available.
+    NotAcceptable,
+    /// The request target is malformed.
     BadRequest(String),
+    /// Host policy forbids access to the request target.
     Forbidden(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// An opaque, valid-by-construction static representation selection.
 pub struct StaticPlan {
-    pub path: StrictPath<PublicRoot>,
-    pub request_path: String,
-    pub mime: String,
-    pub encoding: Option<String>,
-    pub etag: Option<String>,
-    pub last_modified: Option<String>,
-    pub range_enabled: bool,
-    pub conditional_enabled: bool,
+    path: StrictPath<PublicRoot>,
+    mime: String,
+    encoding: Option<&'static str>,
+    range_enabled: bool,
+    conditional_enabled: bool,
+    vary_accept_encoding: bool,
+}
+
+impl StaticPlan {
+    pub(crate) fn path(&self) -> PathBuf {
+        self.path.clone().unstrict()
+    }
+
+    pub(crate) fn mime(&self) -> &str {
+        &self.mime
+    }
+
+    pub(crate) fn encoding(&self) -> Option<&'static str> {
+        self.encoding
+    }
+
+    pub(crate) fn range_enabled(&self) -> bool {
+        self.range_enabled
+    }
+
+    pub(crate) fn conditional_enabled(&self) -> bool {
+        self.conditional_enabled
+    }
+
+    pub(crate) fn vary_accept_encoding(&self) -> bool {
+        self.vary_accept_encoding
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Filesystem and request variables for one PHP execution.
 pub struct PhpPlan {
+    /// Validated script path inside the public root.
     pub script_filename: StrictPath<PublicRoot>,
+    /// URI-style script name exposed to PHP.
     pub script_name: String,
+    /// Trailing path information following the script name.
     pub path_info: String,
+    /// Validated document-root boundary.
     pub document_root: PathBoundary<PublicRoot>,
+    /// Original request target.
     pub request_uri: String,
+    /// Query component without the leading question mark.
     pub query_string: String,
 }
 
@@ -86,6 +140,7 @@ struct RequestPath {
 }
 
 impl ServeResolver {
+    /// Validates resolver configuration relative to a project root.
     pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, String> {
         let public_root_path = resolve_project_path(project_root, &config.public_root);
         let public_root =
@@ -134,6 +189,7 @@ impl ServeResolver {
         })
     }
 
+    /// Selects a serving plan without opening or executing the target.
     pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
         let request_path = match parse_request_uri(&request.uri) {
             Ok(path) => path,
@@ -360,24 +416,21 @@ impl ServeResolver {
             return ServePlan::MethodNotAllowed { allow: "GET, HEAD" };
         }
 
-        let accepted = accepted_encodings(&request.accept_encoding);
-        let (selected_path, encoding) = self
-            .precompressed_variant(&path, segments, &accepted)
-            .unwrap_or((path, None));
+        let selection = self.precompressed_variant(&path, segments, &request.accept_encoding);
+        let Some((selected_path, encoding)) = selection else {
+            return ServePlan::NotAcceptable;
+        };
 
-        let metadata = selected_path.metadata().ok();
         ServePlan::StaticFile(StaticPlan {
             path: selected_path,
-            request_path: request_path.decoded_path.clone(),
             mime: mime_guess::from_path(segments_to_relative(segments))
                 .first_or_octet_stream()
                 .essence_str()
                 .to_string(),
             encoding,
-            etag: metadata.as_ref().map(etag),
-            last_modified: metadata.as_ref().and_then(last_modified),
             range_enabled: self.range,
             conditional_enabled: self.conditional,
+            vary_accept_encoding: !self.precompressed.is_empty(),
         })
     }
 
@@ -385,15 +438,19 @@ impl ServeResolver {
         &self,
         original: &StrictPath<PublicRoot>,
         segments: &[String],
-        accepted: &BTreeSet<String>,
-    ) -> Option<(StrictPath<PublicRoot>, Option<String>)> {
+        accept_encoding: &str,
+    ) -> Option<(StrictPath<PublicRoot>, Option<&'static str>)> {
         if !original.is_file() {
             return None;
         }
 
-        for encoding in &self.precompressed {
+        let accepted = AcceptedEncodings::parse(accept_encoding);
+        let mut variants = Vec::new();
+
+        for (preference, encoding) in self.precompressed.iter().enumerate() {
             let name = encoding_name(*encoding);
-            if !accepted.contains(name) {
+            let quality = accepted.quality(name);
+            if quality == 0 {
                 continue;
             }
 
@@ -410,11 +467,22 @@ impl ServeResolver {
             };
 
             if path.is_file() {
-                return Some((path, Some(name.to_string())));
+                variants.push((quality, preference, path, name));
             }
         }
 
-        None
+        variants
+            .sort_by_key(|(quality, preference, _, _)| (std::cmp::Reverse(*quality), *preference));
+
+        if let Some((quality, _, path, name)) = variants.into_iter().next()
+            && accepted.prefers_encoding(quality)
+        {
+            return Some((path, Some(name)));
+        }
+
+        accepted
+            .identity_acceptable()
+            .then(|| (original.clone(), None))
     }
 
     fn strict_existing(
@@ -472,6 +540,7 @@ impl ServeResolver {
 }
 
 impl ServeRequest {
+    /// Creates a request without an `Accept-Encoding` value.
     pub fn new(method: impl Into<String>, uri: impl Into<String>) -> Self {
         Self {
             method: method.into(),
@@ -480,10 +549,12 @@ impl ServeRequest {
         }
     }
 
+    /// Creates a `GET` request without an `Accept-Encoding` value.
     pub fn get(uri: impl Into<String>) -> Self {
         Self::new("GET", uri)
     }
 
+    /// Sets the combined `Accept-Encoding` field value.
     pub fn with_accept_encoding(mut self, accept_encoding: impl Into<String>) -> Self {
         self.accept_encoding = accept_encoding.into();
         self
@@ -694,14 +765,81 @@ fn slash_redirect_location(path: &RequestPath) -> String {
     }
 }
 
-fn accepted_encodings(header: &str) -> BTreeSet<String> {
-    header
-        .split(',')
-        .filter_map(|part| part.split(';').next())
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
+#[derive(Debug, Default)]
+struct AcceptedEncodings {
+    values: Vec<(String, u16)>,
+    wildcard: Option<u16>,
+    identity: Option<u16>,
+}
+
+impl AcceptedEncodings {
+    fn parse(header: &str) -> Self {
+        let mut accepted = Self::default();
+
+        for item in header.split(',') {
+            let mut parts = item.split(';');
+            let name = parts.next().map(str::trim).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+
+            let quality = parts
+                .find_map(|parameter| parse_quality(parameter.trim()))
+                .unwrap_or(1000);
+
+            match name.to_ascii_lowercase().as_str() {
+                "*" => accepted.wildcard = Some(quality),
+                "identity" => accepted.identity = Some(quality),
+                name => accepted.values.push((name.to_string(), quality)),
+            }
+        }
+
+        accepted
+    }
+
+    fn quality(&self, encoding: &str) -> u16 {
+        self.values
+            .iter()
+            .find_map(|(name, quality)| name.eq_ignore_ascii_case(encoding).then_some(*quality))
+            .or(self.wildcard)
+            .unwrap_or(0)
+    }
+
+    fn identity_quality(&self) -> u16 {
+        self.identity
+            .or_else(|| self.wildcard.filter(|quality| *quality == 0))
+            .unwrap_or(1000)
+    }
+
+    fn identity_acceptable(&self) -> bool {
+        self.identity_quality() > 0
+    }
+
+    fn prefers_encoding(&self, encoding_quality: u16) -> bool {
+        encoding_quality >= self.identity_quality()
+    }
+}
+
+fn parse_quality(parameter: &str) -> Option<u16> {
+    let (name, value) = parameter.split_once('=')?;
+    if !name.trim().eq_ignore_ascii_case("q") {
+        return None;
+    }
+
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if fraction.len() > 3 || !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Some(0);
+    }
+
+    match whole {
+        "0" => {
+            let padded = format!("{fraction:0<3}");
+            padded.parse().ok()
+        }
+        "1" if fraction.bytes().all(|byte| byte == b'0') => Some(1000),
+        _ => Some(0),
+    }
 }
 
 fn encoding_name(encoding: PrecompressedEncoding) -> &'static str {
@@ -710,20 +848,6 @@ fn encoding_name(encoding: PrecompressedEncoding) -> &'static str {
         PrecompressedEncoding::Gz => "gz",
         PrecompressedEncoding::Zst => "zst",
     }
-}
-
-fn etag(metadata: &Metadata) -> String {
-    let modified = metadata
-        .modified()
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |duration| duration.as_secs());
-
-    format!("W/\"{:x}-{:x}\"", metadata.len(), modified)
-}
-
-fn last_modified(metadata: &Metadata) -> Option<String> {
-    metadata.modified().ok().map(httpdate::fmt_http_date)
 }
 
 fn is_missing_path(error: &StrictPathError) -> bool {
@@ -808,7 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn static_files_resolve_under_public_root_with_mime_and_metadata() {
+    fn static_files_resolve_under_public_root_with_mime() {
         let fixture = Fixture::front_controller();
 
         let ServePlan::StaticFile(plan) = fixture
@@ -821,8 +945,6 @@ mod tests {
         assert!(strict_path_buf(&plan.path).ends_with("public/assets/app.css"));
         assert_eq!(plan.mime, "text/css");
         assert_eq!(plan.encoding, None);
-        assert!(plan.etag.is_some());
-        assert!(plan.last_modified.is_some());
         assert!(plan.range_enabled);
         assert!(plan.conditional_enabled);
     }
@@ -840,7 +962,52 @@ mod tests {
 
         assert!(strict_path_buf(&plan.path).ends_with("public/assets/app.css.br"));
         assert_eq!(plan.mime, "text/css");
-        assert_eq!(plan.encoding.as_deref(), Some("br"));
+        assert_eq!(plan.encoding, Some("br"));
+    }
+
+    #[test]
+    fn implicit_identity_wins_over_lower_quality_encoding() {
+        let fixture = Fixture::front_controller();
+
+        let request =
+            ServeRequest::get("/assets/app.css").with_accept_encoding("gzip;q=0.9, br;q=0.4");
+        let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+            panic!("expected static file");
+        };
+
+        assert_eq!(plan.encoding, None);
+    }
+
+    #[test]
+    fn zero_quality_and_identity_preferences_are_honored() {
+        let fixture = Fixture::front_controller();
+
+        for value in ["br;q=0", "br;q=0.5, identity;q=0.8", ""] {
+            let request = ServeRequest::get("/assets/app.css").with_accept_encoding(value);
+            let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+                panic!("expected identity static file for {value:?}");
+            };
+
+            assert_eq!(plan.encoding, None);
+        }
+    }
+
+    #[test]
+    fn wildcard_selects_available_encoding_and_can_exclude_identity() {
+        let fixture = Fixture::front_controller();
+        let request =
+            ServeRequest::get("/assets/app.css").with_accept_encoding("*;q=0.7, identity;q=0");
+        let ServePlan::StaticFile(plan) = fixture.resolver.resolve(&request) else {
+            panic!("expected encoded static file");
+        };
+
+        assert_eq!(plan.encoding, Some("br"));
+        assert_eq!(
+            fixture
+                .resolver
+                .resolve(&ServeRequest::get("/assets/app.css").with_accept_encoding("*;q=0")),
+            ServePlan::NotAcceptable
+        );
     }
 
     #[test]
