@@ -108,8 +108,9 @@ where
         uri: uri.clone(),
         accept_encoding,
     };
+    let is_head = method == Method::HEAD;
 
-    match state.runtime.resolve(&serve_request) {
+    let mut response = match state.runtime.resolve(&serve_request) {
         ServePlan::StaticFile(plan) => static_response(plan, &method, &parts.headers)
             .await
             .unwrap_or_else(static_error_response),
@@ -148,7 +149,13 @@ where
         ServePlan::NotAcceptable => text_response(StatusCode::NOT_ACCEPTABLE, "not acceptable\n"),
         ServePlan::BadRequest(_) => text_response(StatusCode::BAD_REQUEST, "bad request\n"),
         ServePlan::Forbidden(_) => text_response(StatusCode::FORBIDDEN, "forbidden\n"),
+    };
+
+    if is_head {
+        *response.body_mut() = Body::empty();
     }
+
+    response
 }
 
 /// An operating-system failure encountered before a static response can start.

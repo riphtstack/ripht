@@ -81,12 +81,16 @@ fn resolver(temp: &TempDir) -> ServeResolver {
 }
 
 async fn request(address: std::net::SocketAddr, path: &str) -> String {
+    request_method(address, "GET", path).await
+}
+
+async fn request_method(address: std::net::SocketAddr, method: &str, path: &str) -> String {
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("connect");
     stream
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
                 .as_bytes(),
         )
         .await
@@ -141,6 +145,10 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let static_response = request(address, "/asset.txt").await;
     assert!(static_response.starts_with("HTTP/1.1 200"));
     assert!(static_response.ends_with("static-http"));
+    let head_refusal = request_method(address, "HEAD", "/.env").await;
+    assert!(head_refusal.starts_with("HTTP/1.1 403"));
+    assert!(head_refusal.contains("content-length: 10"));
+    assert!(head_refusal.ends_with("\r\n\r\n"));
 
     let started = tokio::time::Instant::now();
     let (first, second) = tokio::join!(
