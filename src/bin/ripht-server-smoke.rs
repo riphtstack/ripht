@@ -96,6 +96,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let body = match request.payload.path.as_str() {
             "/asset.txt" => b"static-smoke".to_vec(),
+            path if path.starts_with("/env/") => {
+                let key = path.trim_start_matches("/env/");
+                format!(
+                    "{key}={}",
+                    std::env::var(key).unwrap_or_else(|_| "<missing>".to_string())
+                )
+                .into_bytes()
+            }
             path => format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
         };
 

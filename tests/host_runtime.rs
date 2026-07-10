@@ -68,6 +68,10 @@ fn command(mode: &str, marker: &Path) -> WorkerCommand {
         .arg(marker.to_string_lossy())
 }
 
+fn command_with_env(mode: &str, marker: &Path, name: &str, value: &str) -> WorkerCommand {
+    command(mode, marker).env(name, value)
+}
+
 fn config(workers: u32, max_requests: u32, startup: Duration) -> PoolConfig {
     PoolConfig::new(
         WorkerCount::Fixed(NonZeroU32::new(workers).expect("workers")),
@@ -256,6 +260,50 @@ async fn host_runtime_owns_queue_recycles_crashes_status_and_drain() {
     for pid in marker_pids(&marker) {
         assert!(!process_exists(pid), "worker {pid} remains alive");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn worker_command_uses_only_explicit_environment() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let mut runtime = HostRuntime::start(
+        config(1, 10, Duration::from_secs(1)),
+        vec![command_with_env(
+            "normal",
+            &marker,
+            "RIPHT_SERVER_EXPLICIT_ENV",
+            "visible",
+        )],
+        TestInit {
+            application: "smoke",
+        },
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    let explicit = runtime
+        .dispatch(
+            "/env/RIPHT_SERVER_EXPLICIT_ENV".to_string(),
+            TextAdapter::new(),
+        )
+        .await
+        .expect("explicit env");
+    let ambient = runtime
+        .dispatch("/env/PATH".to_string(), TextAdapter::new())
+        .await
+        .expect("ambient env");
+
+    assert_eq!(explicit, "RIPHT_SERVER_EXPLICIT_ENV=visible");
+    assert_eq!(ambient, "PATH=<missing>");
+    runtime
+        .shutdown(
+            ShutdownRequest::graceful(None, None, None).expect("shutdown request"),
+            |_, _| Ok(()),
+        )
+        .await
+        .expect("shutdown");
 }
 
 #[cfg(unix)]

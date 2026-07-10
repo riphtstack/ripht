@@ -98,6 +98,7 @@ impl ChildWorker {
         let mut process = Command::new(&command.program);
         process
             .args(&command.args)
+            .env_clear()
             .envs(&command.env)
             .kill_on_drop(true)
             .stdin(Stdio::piped())
