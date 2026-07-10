@@ -215,6 +215,38 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
 }
 
 #[tokio::test]
+async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command("normal", &marker)],
+        init("graceful shutdown"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let request = ShutdownRequest::graceful(None, None, None).expect("graceful request");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(1), runtime.shutdown(request))
+        .await
+        .expect("graceful shutdown deadline")
+        .expect("graceful shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert!(outcome.abandoned_request_ids.is_empty());
+    assert_eq!(runtime.status().control.phase, ShutdownPhase::Stopped);
+    assert!(
+        runtime
+            .status()
+            .workers
+            .iter()
+            .all(|worker| worker.pid.is_none())
+    );
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
 async fn startup_deadline_covers_blocked_init_write() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

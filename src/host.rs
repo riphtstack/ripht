@@ -682,16 +682,19 @@ async fn run_supervisor<I, P>(
             completed_shutdown = Some(ShutdownCompletion::Failure(failures));
         }
 
+        let shutdown_lifecycle_pending = pool.control_snapshot().phase != ShutdownPhase::Stopped;
+        let shutdown_publication_pending = completed_shutdown.is_none();
         if shutting_down
-            && pool.control_snapshot().phase != ShutdownPhase::Stopped
+            && (shutdown_lifecycle_pending || shutdown_publication_pending)
             && !pool.has_owned_workers()
             && !pool.has_active_leases()
         {
-            finalize_shutdown(
-                &mut pool,
+            let snapshot = finalize_shutdown_lifecycle(&mut pool, &mut abandoned_request_ids);
+            publish_successful_shutdown(
+                snapshot,
                 &mut completed_shutdown,
                 &mut shutdown_waiters,
-                &mut abandoned_request_ids,
+                &abandoned_request_ids,
             );
         }
 
@@ -703,25 +706,39 @@ async fn run_supervisor<I, P>(
     }
 }
 
-fn finalize_shutdown<P>(
+fn finalize_shutdown_lifecycle<P>(
     pool: &mut WorkerPool<Work<P>>,
-    completed: &mut Option<ShutdownCompletion>,
-    waiters: &mut Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
     abandoned_request_ids: &mut Vec<u64>,
-) {
+) -> ControlSnapshot {
+    let snapshot = pool.control_snapshot();
+    if snapshot.phase == ShutdownPhase::Stopped {
+        return snapshot;
+    }
+
     let (snapshot, abandoned) = pool.finish_shutdown();
     abandoned_request_ids.extend(abandoned.into_iter().map(|job| job.request_id));
 
-    if completed.is_none() {
-        let outcome = ShutdownOutcome {
-            snapshot,
-            abandoned_request_ids: abandoned_request_ids.clone(),
-        };
-        for waiter in waiters.drain(..) {
-            let _ = waiter.send(Ok(outcome.clone()));
-        }
-        *completed = Some(ShutdownCompletion::Success(outcome));
+    snapshot
+}
+
+fn publish_successful_shutdown(
+    snapshot: ControlSnapshot,
+    completed: &mut Option<ShutdownCompletion>,
+    waiters: &mut Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
+    abandoned_request_ids: &[u64],
+) {
+    if completed.is_some() {
+        return;
     }
+
+    let outcome = ShutdownOutcome {
+        snapshot,
+        abandoned_request_ids: abandoned_request_ids.to_vec(),
+    };
+    for waiter in waiters.drain(..) {
+        let _ = waiter.send(Ok(outcome.clone()));
+    }
+    *completed = Some(ShutdownCompletion::Success(outcome));
 }
 
 async fn run_slot<I, P>(
@@ -1342,11 +1359,12 @@ mod tests {
             .expect("later successful reap");
         let mut waiters = Vec::new();
         let mut abandoned_request_ids = Vec::new();
-        finalize_shutdown(
-            &mut pool,
+        let snapshot = finalize_shutdown_lifecycle(&mut pool, &mut abandoned_request_ids);
+        publish_successful_shutdown(
+            snapshot,
             &mut completion,
             &mut waiters,
-            &mut abandoned_request_ids,
+            &abandoned_request_ids,
         );
 
         assert_eq!(pool.control_snapshot().phase, ShutdownPhase::Stopped);
@@ -1358,5 +1376,50 @@ mod tests {
                 Err(RuntimeError::StopFailures(actual)) if actual == failures
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
+        let config = PoolConfig::new(
+            WorkerCount::Fixed(NonZeroU32::MIN),
+            NonZeroU32::MIN,
+            NonZeroU32::MIN,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            RestartPolicy::Never,
+        )
+        .expect("pool config");
+        let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+        pool.mark_ready(identity).expect("ready worker");
+        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+            .expect("graceful shutdown");
+        pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
+            .expect("worker reap");
+
+        assert_eq!(
+            pool.advance_shutdown(Duration::ZERO).phase,
+            ShutdownPhase::Stopped
+        );
+
+        let mut completion = None;
+        let (waiter, receiver) = oneshot::channel();
+        let mut waiters = vec![waiter];
+        let mut abandoned_request_ids = Vec::new();
+        let snapshot = finalize_shutdown_lifecycle(&mut pool, &mut abandoned_request_ids);
+        publish_successful_shutdown(
+            snapshot,
+            &mut completion,
+            &mut waiters,
+            &abandoned_request_ids,
+        );
+
+        assert!(matches!(
+            receiver.await.expect("completion"),
+            Ok(ShutdownOutcome { snapshot, abandoned_request_ids })
+                if snapshot.phase == ShutdownPhase::Stopped && abandoned_request_ids.is_empty()
+        ));
+        assert!(matches!(completion, Some(ShutdownCompletion::Success(_))));
     }
 }
