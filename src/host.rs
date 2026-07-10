@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 
 use crate::protocol::{WorkerIdentity, WorkerResponseFrame};
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
@@ -52,12 +52,22 @@ pub struct ShutdownOutcome {
 }
 
 /// Concurrent owner of request resolution, bounded admission, and worker actors.
+///
+/// Dropping the final handle requests best-effort forced cleanup on the active
+/// Tokio runtime. Call [`Self::shutdown`] when confirmed process reaping matters.
 pub struct HostRuntime<I, P> {
     resolver: ServeResolver,
-    admission: mpsc::Sender<AdmissionCommand<P>>,
+    admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
     control: mpsc::Sender<ControlCommand>,
     status: watch::Receiver<HostStatus>,
+    capacity: Arc<Semaphore>,
+    request_timeout: Duration,
     _init: Arc<I>,
+}
+
+pub(crate) struct AdmissionReservation {
+    permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
 }
 
 /// Shared concurrent host handle used by Axum state.
@@ -98,7 +108,12 @@ where
         let init = Arc::new(init);
         let initial_status = host_status(&pool);
         let (status_tx, status) = watch::channel(initial_status);
-        let (admission, admission_rx) = mpsc::channel(config.queue().get() as usize);
+        let total_capacity = (count.get() as usize)
+            .checked_add(config.queue().get() as usize)
+            .ok_or(RuntimeError::TooManyCommands)?;
+        let capacity = Arc::new(Semaphore::new(total_capacity));
+        let request_timeout = config.request_timeout();
+        let (admission, admission_rx) = mpsc::unbounded_channel();
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
 
@@ -111,6 +126,7 @@ where
             control_rx,
             status_tx,
             ready_tx,
+            Arc::clone(&capacity),
         ));
         ready_rx
             .await
@@ -121,6 +137,8 @@ where
             admission,
             control,
             status,
+            capacity,
+            request_timeout,
             _init: init,
         })
     }
@@ -133,6 +151,43 @@ where
     /// Projects, admits, dispatches, and completes one dynamic request.
     pub async fn dispatch<Request, Adapter>(
         &self,
+        request: Request,
+        adapter: Adapter,
+    ) -> Result<Adapter::Response, RuntimeError>
+    where
+        Adapter: RuntimeAdapter<Request, Payload = P> + Send,
+    {
+        let reservation = self.try_reserve()?;
+
+        self.dispatch_reserved(reservation, request, adapter).await
+    }
+
+    pub(crate) fn try_reserve(&self) -> Result<AdmissionReservation, RuntimeError> {
+        if !self.status.borrow().control.admits_work() {
+            return Err(RuntimeError::Admission(crate::AdmissionError::Draining));
+        }
+        if self
+            .status
+            .borrow()
+            .workers
+            .iter()
+            .all(|worker| matches!(worker.state, WorkerState::Dead | WorkerState::Unavailable))
+        {
+            return Err(RuntimeError::WorkerUnavailable);
+        }
+        let permit = Arc::clone(&self.capacity)
+            .try_acquire_owned()
+            .map_err(|_| RuntimeError::Admission(crate::AdmissionError::QueueFull))?;
+
+        Ok(AdmissionReservation {
+            permit,
+            deadline: tokio::time::Instant::now() + self.request_timeout,
+        })
+    }
+
+    pub(crate) async fn dispatch_reserved<Request, Adapter>(
+        &self,
+        reservation: AdmissionReservation,
         request: Request,
         mut adapter: Adapter,
     ) -> Result<Adapter::Response, RuntimeError>
@@ -151,19 +206,19 @@ where
                 cancel_tx: cancel_tx.clone(),
                 cancelled: cancel_rx,
                 completion: completion_tx,
+                _permit: reservation.permit,
+                deadline: reservation.deadline,
             },
             admitted: admitted_tx,
         };
 
+        let mut cancellation = CancellationGuard::new(cancel_tx);
         self.admission
             .send(command)
-            .await
             .map_err(|_| RuntimeError::SupervisorClosed)?;
         admitted_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)??;
-        let mut cancellation = CancellationGuard::new(cancel_tx);
-
         while let Some(frame) = frames_rx.recv().await {
             if let Err(operation) = adapter.emit(&frame) {
                 cancellation.cancel();
@@ -275,6 +330,8 @@ struct Work<P> {
     cancel_tx: watch::Sender<bool>,
     cancelled: watch::Receiver<bool>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
+    _permit: OwnedSemaphorePermit,
+    deadline: tokio::time::Instant,
 }
 
 struct AdmissionCommand<P> {
@@ -291,15 +348,9 @@ enum ControlCommand {
 }
 
 enum SlotCommand<P> {
-    Run {
-        lease: Lease<Work<P>>,
-        deadline: tokio::time::Instant,
-    },
+    Run { lease: Lease<Work<P>> },
     Spawn(NonZeroU64),
-    Stop {
-        grace: Duration,
-        exit: WorkerExit,
-    },
+    Stop { grace: Duration, exit: WorkerExit },
 }
 
 enum SlotEvent {
@@ -334,10 +385,11 @@ async fn run_supervisor<I, P>(
     mut pool: WorkerPool<Work<P>>,
     commands: BTreeMap<u32, WorkerCommand>,
     init: Arc<I>,
-    mut admission_rx: mpsc::Receiver<AdmissionCommand<P>>,
+    mut admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
     mut control_rx: mpsc::Receiver<ControlCommand>,
     status_tx: watch::Sender<HostStatus>,
     ready: oneshot::Sender<Result<(), RuntimeError>>,
+    capacity: Arc<Semaphore>,
 ) where
     I: Clone + Serialize + Send + Sync + 'static,
     P: Serialize + Send + Sync + 'static,
@@ -405,6 +457,7 @@ async fn run_supervisor<I, P>(
         .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
         .collect::<BTreeMap<_, _>>();
     let mut stopping = BTreeSet::new();
+    let mut stop_failures = Vec::new();
     let mut shutdown_started = None;
     let mut shutdown_waiters = Vec::new();
     let mut completed_shutdown: Option<ShutdownOutcome> = None;
@@ -412,6 +465,7 @@ async fn run_supervisor<I, P>(
     let mut ticker = tokio::time::interval(Duration::from_millis(5));
     let mut admission_open = true;
     let mut control_open = true;
+    let mut retired_capacity = Vec::new();
 
     loop {
         tokio::select! {
@@ -440,21 +494,26 @@ async fn run_supervisor<I, P>(
                         &mut active_cancellations,
                         &mut idle_since,
                         &mut stopping,
+                        &mut stop_failures,
                     ).await;
                 }
             }
             command = admission_rx.recv(), if admission_open => match command {
                 Some(command) => {
                     let request_id = next_request_id.checked_add(1);
-                    let result = match request_id {
+                    let result = if !pool.has_serviceable_workers() {
+                        Err(RuntimeError::WorkerUnavailable)
+                    } else {
+                        match request_id {
                         Some(request_id) => pool
-                            .admit(Job { request_id, payload: command.work })
+                            .admit_reserved(Job { request_id, payload: command.work })
                             .map(|()| {
                                 next_request_id = request_id;
                                 request_id
                             })
                             .map_err(RuntimeError::from),
                         None => Err(RuntimeError::RequestIdExhausted),
+                        }
                     };
                     let _ = command.admitted.send(result);
                 }
@@ -481,10 +540,15 @@ async fn run_supervisor<I, P>(
             }
         }
 
+        prune_queued(&mut pool);
+        if !pool.has_serviceable_workers() {
+            fail_queued(&mut pool);
+        }
+        reconcile_capacity(&pool, &capacity, &mut retired_capacity);
+
         schedule(
             &mut pool,
             &slots,
-            config.request_timeout(),
             &mut active_cancellations,
             &mut idle_since,
         )
@@ -495,13 +559,28 @@ async fn run_supervisor<I, P>(
             &slots,
             &mut idle_since,
             &mut stopping,
+            &mut stop_failures,
             config.idle_timeout(),
         )
         .await;
 
         let shutting_down = shutdown_started.is_some();
         if shutting_down && pool.queued() == 0 && !pool.has_active_leases() {
-            stop_live_slots(&pool, &slots, &mut stopping, config.shutdown_grace()).await;
+            stop_live_slots(
+                &pool,
+                &slots,
+                &mut stopping,
+                &mut stop_failures,
+                config.shutdown_grace(),
+            )
+            .await;
+        }
+
+        if pool.control_snapshot().phase == ShutdownPhase::Forced && !stop_failures.is_empty() {
+            let failures = std::mem::take(&mut stop_failures);
+            for waiter in shutdown_waiters.drain(..) {
+                let _ = waiter.send(Err(RuntimeError::StopFailures(failures.clone())));
+            }
         }
 
         if shutting_down
@@ -558,7 +637,7 @@ async fn run_slot<I, P>(
                 };
 
                 match command_message {
-                    SlotCommand::Run { lease, deadline } => {
+                    SlotCommand::Run { lease } => {
                         let identity = lease.worker;
                         let request_id = lease.job.request_id;
                         let Work {
@@ -567,6 +646,8 @@ async fn run_slot<I, P>(
                             cancel_tx: _,
                             cancelled,
                             completion,
+                            _permit: permit,
+                            deadline,
                         } = lease.job.payload;
                         let current = child.as_mut().expect("leased slot owns child");
                         let result = current
@@ -585,6 +666,7 @@ async fn run_slot<I, P>(
                                 completion,
                             })
                             .await;
+                        drop(permit);
                     }
                     SlotCommand::Spawn(generation) => {
                         match ChildWorker::spawn(
@@ -647,7 +729,28 @@ async fn run_slot<I, P>(
                         let _ = events.send(SlotEvent::Exited { identity, exit }).await;
                     }
                     Ok(None) => {}
-                    Err(_) => {}
+                    Err(operation) => {
+                        let cleanup = current.stop(Duration::ZERO).await.map(|_| ());
+                        let child_live = current.is_live();
+                        if !child_live {
+                            child = None;
+                        }
+                        let result = match cleanup {
+                            Ok(()) => Err(operation),
+                            Err(cleanup) => Err(RuntimeError::Cleanup {
+                                operation: Box::new(operation),
+                                cleanup: Box::new(cleanup),
+                            }),
+                        };
+                        let _ = events
+                            .send(SlotEvent::Stopped {
+                                identity,
+                                exit: WorkerExit::Crash,
+                                result,
+                                child_live,
+                            })
+                            .await;
+                    }
                 }
             }
         }
@@ -661,6 +764,7 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
     active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     stopping: &mut BTreeSet<u32>,
+    stop_failures: &mut Vec<(u32, String)>,
 ) {
     match event {
         SlotEvent::RequestFinished {
@@ -679,14 +783,20 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
                         .expect("exact completed lease");
                     let _ = completion.send(Ok(()));
                     if matches!(action, CompletionAction::Recycle | CompletionAction::Stop) {
-                        send_stop(
+                        if let Err(error) = send_stop(
                             identity.slot_id(),
                             slots,
                             stopping,
                             Duration::ZERO,
                             WorkerExit::Recycle,
                         )
-                        .await;
+                        .await
+                        {
+                            if pool.control_snapshot().phase == ShutdownPhase::Running {
+                                let _ = pool.stop_failed(identity);
+                            }
+                            stop_failures.push((identity.slot_id(), error.to_string()));
+                        }
                     } else {
                         idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
                     }
@@ -695,19 +805,25 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
                     pool.cleanup_pending(identity, request_id)
                         .expect("exact cleanup-pending lease");
                     let _ = completion.send(Err(error));
-                    send_stop(
+                    if let Err(stop_error) = send_stop(
                         identity.slot_id(),
                         slots,
                         stopping,
                         Duration::ZERO,
                         WorkerExit::Crash,
                     )
-                    .await;
+                    .await
+                    {
+                        if pool.control_snapshot().phase == ShutdownPhase::Running {
+                            let _ = pool.stop_failed(identity);
+                        }
+                        stop_failures.push((identity.slot_id(), stop_error.to_string()));
+                    }
                 }
                 Err(error) => {
                     let action = record_exit(pool, identity, WorkerExit::Crash);
                     let _ = completion.send(Err(error));
-                    apply_exit(identity.slot_id(), action, slots).await;
+                    apply_exit(pool, identity.slot_id(), action, slots).await;
                 }
             }
         }
@@ -734,16 +850,23 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
             if result.is_ok() || !child_live {
                 idle_since.remove(&identity.slot_id());
                 let action = record_exit(pool, identity, exit);
-                apply_exit(identity.slot_id(), action, slots).await;
+                apply_exit(pool, identity.slot_id(), action, slots).await;
             } else {
-                send_stop(identity.slot_id(), slots, stopping, Duration::ZERO, exit).await;
+                if pool.control_snapshot().phase == ShutdownPhase::Running {
+                    let _ = pool.stop_failed(identity);
+                }
+                if let Err(error) =
+                    send_stop(identity.slot_id(), slots, stopping, Duration::ZERO, exit).await
+                {
+                    stop_failures.push((identity.slot_id(), error.to_string()));
+                }
             }
         }
         SlotEvent::Exited { identity, exit } => {
             stopping.remove(&identity.slot_id());
             idle_since.remove(&identity.slot_id());
             let action = record_exit(pool, identity, exit);
-            apply_exit(identity.slot_id(), action, slots).await;
+            apply_exit(pool, identity.slot_id(), action, slots).await;
         }
     }
 }
@@ -763,21 +886,65 @@ fn record_exit<P>(
 }
 
 async fn apply_exit<P>(
+    pool: &mut WorkerPool<Work<P>>,
     slot_id: u32,
     action: ExitAction,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
 ) {
-    if let ExitAction::Restart { generation } = action
-        && let Some(slot) = slots.get(&slot_id)
+    if let ExitAction::Restart { generation } = action {
+        let sent = if let Some(slot) = slots.get(&slot_id) {
+            slot.try_send(SlotCommand::Spawn(generation)).is_ok()
+        } else {
+            false
+        };
+        if !sent {
+            let _ = pool.start_failed(slot_id, generation);
+        }
+    }
+}
+
+fn prune_queued<P>(pool: &mut WorkerPool<Work<P>>) {
+    let now = tokio::time::Instant::now();
+    for job in
+        pool.remove_queued_if(|job| *job.payload.cancel_tx.borrow() || now >= job.payload.deadline)
     {
-        let _ = slot.send(SlotCommand::Spawn(generation)).await;
+        let error = if *job.payload.cancel_tx.borrow() {
+            RuntimeError::RequestCancelled
+        } else {
+            RuntimeError::RequestTimeout
+        };
+        let _ = job.payload.completion.send(Err(error));
+    }
+}
+
+fn fail_queued<P>(pool: &mut WorkerPool<Work<P>>) {
+    for job in pool.abandon_queued() {
+        let _ = job
+            .payload
+            .completion
+            .send(Err(RuntimeError::WorkerUnavailable));
+    }
+}
+
+fn reconcile_capacity<P>(
+    pool: &WorkerPool<Work<P>>,
+    capacity: &Arc<Semaphore>,
+    retired: &mut Vec<OwnedSemaphorePermit>,
+) {
+    let target = pool.unavailable_workers();
+    retired.truncate(target);
+
+    while retired.len() < target {
+        let Ok(permit) = Arc::clone(capacity).try_acquire_owned() else {
+            break;
+        };
+        retired.push(permit);
     }
 }
 
 async fn schedule<P: Serialize + Send + Sync + 'static>(
     pool: &mut WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    timeout: Duration,
     active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
 ) {
@@ -787,16 +954,25 @@ async fn schedule<P: Serialize + Send + Sync + 'static>(
             break;
         };
         let cancellation = lease.job.payload.cancel_tx.clone();
-        let deadline = tokio::time::Instant::now() + timeout;
 
         active_cancellations.insert(slot_id, cancellation);
         idle_since.remove(&slot_id);
-        slots
-            .get(&slot_id)
-            .expect("slot actor")
-            .send(SlotCommand::Run { lease, deadline })
-            .await
-            .expect("slot actor remains available");
+        let command = SlotCommand::Run { lease };
+        let failure = match slots.get(&slot_id) {
+            Some(slot) => slot.try_send(command).err().map(|error| error.into_inner()),
+            None => Some(command),
+        };
+        if let Some(SlotCommand::Run { lease }) = failure {
+            active_cancellations.remove(&slot_id);
+            idle_since.remove(&slot_id);
+            let _ = pool.cleanup_pending(lease.worker, lease.job.request_id);
+            let _ = pool.stop_failed(lease.worker);
+            let _ = lease
+                .job
+                .payload
+                .completion
+                .send(Err(RuntimeError::WorkerUnavailable));
+        }
     }
 }
 
@@ -805,6 +981,7 @@ async fn recycle_expired_idle<P>(
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     stopping: &mut BTreeSet<u32>,
+    stop_failures: &mut Vec<(u32, String)>,
     idle_timeout: Option<Duration>,
 ) {
     let Some(idle_timeout) = idle_timeout else {
@@ -833,14 +1010,18 @@ async fn recycle_expired_idle<P>(
         let identity = WorkerIdentity::new(slot_id, status.generation, pid);
         if pool.idle_expired(identity, idle_for).unwrap_or(false) {
             idle_since.remove(&slot_id);
-            send_stop(
+            if let Err(error) = send_stop(
                 slot_id,
                 slots,
                 stopping,
                 Duration::ZERO,
                 WorkerExit::Recycle,
             )
-            .await;
+            .await
+            {
+                let _ = pool.stop_failed(identity);
+                stop_failures.push((slot_id, error.to_string()));
+            }
         }
     }
 }
@@ -849,6 +1030,7 @@ async fn stop_live_slots<P>(
     pool: &WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     stopping: &mut BTreeSet<u32>,
+    stop_failures: &mut Vec<(u32, String)>,
     grace: Duration,
 ) {
     let slot_ids = pool
@@ -858,7 +1040,9 @@ async fn stop_live_slots<P>(
         .collect::<Vec<_>>();
 
     for slot_id in slot_ids {
-        send_stop(slot_id, slots, stopping, grace, WorkerExit::Recycle).await;
+        if let Err(error) = send_stop(slot_id, slots, stopping, grace, WorkerExit::Recycle).await {
+            stop_failures.push((slot_id, error.to_string()));
+        }
     }
 }
 
@@ -868,12 +1052,15 @@ async fn send_stop<P>(
     stopping: &mut BTreeSet<u32>,
     grace: Duration,
     exit: WorkerExit,
-) {
+) -> Result<(), RuntimeError> {
     if stopping.insert(slot_id)
         && let Some(slot) = slots.get(&slot_id)
     {
-        let _ = slot.send(SlotCommand::Stop { grace, exit }).await;
+        slot.try_send(SlotCommand::Stop { grace, exit })
+            .map_err(|_| RuntimeError::WorkerUnavailable)?;
     }
+
+    Ok(())
 }
 
 fn abandon_queued<P>(pool: &mut WorkerPool<Work<P>>, abandoned_request_ids: &mut Vec<u64>) {

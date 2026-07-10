@@ -314,6 +314,8 @@ pub enum RuntimeError {
     ResponseReceiverClosed,
     /// The runtime supervisor is no longer available.
     SupervisorClosed,
+    /// No worker generation can service admitted work.
+    WorkerUnavailable,
     /// Worker stream ended before the required frame.
     UnexpectedEof,
     /// Axum server failed.
@@ -386,6 +388,7 @@ impl std::fmt::Display for RuntimeError {
                 formatter.write_str("worker response receiver closed before completion")
             }
             Self::SupervisorClosed => formatter.write_str("worker supervisor is unavailable"),
+            Self::WorkerUnavailable => formatter.write_str("no worker is available"),
             Self::UnexpectedEof => formatter.write_str("worker stream ended before completion"),
             Self::Serve(error) => write!(formatter, "HTTP server failed: {error}"),
             Self::PoolBuild(error) => write!(formatter, "worker pool construction failed: {error}"),

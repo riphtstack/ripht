@@ -19,6 +19,8 @@ pub enum WorkerState {
     Draining,
     /// The worker process is being stopped.
     Stopping,
+    /// A live process remains owned but cannot accept work.
+    Unavailable,
     /// The slot has no live process and will not restart.
     Dead,
 }
@@ -238,6 +240,16 @@ impl<T> WorkerPool<T> {
         Ok(())
     }
 
+    pub(crate) fn admit_reserved(&mut self, job: Job<T>) -> Result<(), AdmissionError> {
+        if !self.control.snapshot().admits_work() {
+            return Err(AdmissionError::Draining);
+        }
+
+        self.queue.push_back(job);
+
+        Ok(())
+    }
+
     /// Records a successful handshake for the exact starting generation.
     pub fn mark_ready(&mut self, identity: WorkerIdentity) -> Result<(), PoolError> {
         let slot = self.slot_mut(identity.slot_id())?;
@@ -361,6 +373,21 @@ impl<T> WorkerPool<T> {
         }
 
         slot.status.state = WorkerState::Dead;
+
+        Ok(())
+    }
+
+    pub(crate) fn stop_failed(&mut self, identity: WorkerIdentity) -> Result<(), PoolError> {
+        let slot = self.slot_mut(identity.slot_id())?;
+
+        if slot.status.generation != identity.generation()
+            || slot.status.pid != Some(identity.pid().get())
+            || slot.status.state != WorkerState::Stopping
+        {
+            return Err(PoolError::InvalidWorkerIdentity);
+        }
+
+        slot.status.state = WorkerState::Unavailable;
 
         Ok(())
     }
@@ -530,6 +557,49 @@ impl<T> WorkerPool<T> {
         self.slots
             .iter()
             .any(|slot| slot.status.pid.is_some() || slot.status.state == WorkerState::Starting)
+    }
+
+    pub(crate) fn has_serviceable_workers(&self) -> bool {
+        self.slots.iter().any(|slot| {
+            matches!(
+                slot.status.state,
+                WorkerState::Starting
+                    | WorkerState::Idle
+                    | WorkerState::Leased
+                    | WorkerState::Stopping
+            )
+        })
+    }
+
+    pub(crate) fn unavailable_workers(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| {
+                matches!(
+                    slot.status.state,
+                    WorkerState::Dead | WorkerState::Unavailable
+                )
+            })
+            .count()
+    }
+
+    pub(crate) fn remove_queued_if(
+        &mut self,
+        mut predicate: impl FnMut(&Job<T>) -> bool,
+    ) -> Vec<Job<T>> {
+        let mut removed = Vec::new();
+        let count = self.queue.len();
+
+        for _ in 0..count {
+            let job = self.queue.pop_front().expect("captured queue length");
+            if predicate(&job) {
+                removed.push(job);
+            } else {
+                self.queue.push_back(job);
+            }
+        }
+
+        removed
     }
 
     pub(crate) fn abandon_queued(&mut self) -> Vec<Job<T>> {

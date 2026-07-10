@@ -366,6 +366,118 @@ async fn configured_idle_timeout_recycles_without_polling() {
     assert_all_reaped(&marker);
 }
 
+#[tokio::test]
+async fn queued_cancellation_is_pruned_without_touching_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, 10, Duration::from_secs(5), Duration::from_secs(1)),
+            vec![command("normal", &marker)],
+            init("queued cancellation"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let active = spawn_dispatch(&runtime, "/hang");
+    wait_for_state(&runtime, WorkerState::Leased).await;
+    let queued = spawn_dispatch(&runtime, "/queued");
+    wait_for_queue(&runtime, 1).await;
+
+    queued.abort();
+    let _ = queued.await;
+    wait_for_queue(&runtime, 0).await;
+    assert_eq!(runtime.status().workers[0].generation.get(), 1);
+    stop(&runtime).await;
+    assert!(active.await.expect("active task").is_err());
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn queued_deadline_expires_without_leasing_replacement() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, 10, Duration::from_millis(150), Duration::from_secs(1)),
+            vec![command("normal", &marker)],
+            init("queued deadline"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let active = spawn_dispatch(&runtime, "/hang");
+    wait_for_state(&runtime, WorkerState::Leased).await;
+    let queued = spawn_dispatch(&runtime, "/queued");
+    wait_for_queue(&runtime, 1).await;
+
+    assert!(matches!(
+        queued.await.expect("queued task"),
+        Err(RuntimeError::RequestTimeout)
+    ));
+    assert!(active.await.expect("active task").is_err());
+    wait_for_generation_or_dead(&runtime, 2).await;
+    assert_eq!(runtime.status().workers[0].generation.get(), 2);
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn failed_replacement_refuses_new_work() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_millis(500)),
+        vec![command("hang-replacement", &marker)],
+        init("failed replacement"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    assert!(
+        runtime
+            .dispatch("/crash".to_string(), TextAdapter::new())
+            .await
+            .is_err()
+    );
+    wait_for_generation_or_dead(&runtime, 2).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let result = runtime
+        .dispatch("/after-failure".to_string(), TextAdapter::new())
+        .await;
+
+    assert!(matches!(result, Err(RuntimeError::WorkerUnavailable)));
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn dropping_final_handle_eventually_reaps_children() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command("normal", &marker)],
+        init("drop cleanup"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    assert!(!marker_pids(&marker).is_empty());
+    drop(runtime);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while marker_pids(&marker).into_iter().any(process_exists) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("drop cleanup deadline");
+}
+
 #[test]
 fn worker_command_requires_absolute_program() {
     assert!(matches!(
