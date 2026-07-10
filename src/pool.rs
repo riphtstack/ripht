@@ -244,6 +244,28 @@ impl<T> WorkerPool<T> {
         if !self.control.snapshot().admits_work() {
             return Err(AdmissionError::Draining);
         }
+        let serviceable = self
+            .slots
+            .iter()
+            .filter(|slot| {
+                matches!(
+                    slot.status.state,
+                    WorkerState::Starting
+                        | WorkerState::Idle
+                        | WorkerState::Leased
+                        | WorkerState::Stopping
+                )
+            })
+            .count();
+        let active = self
+            .slots
+            .iter()
+            .filter(|slot| slot.active_request.is_some())
+            .count();
+        let capacity = serviceable.saturating_add(self.config.queue().get() as usize);
+        if active.saturating_add(self.queue.len()) >= capacity {
+            return Err(AdmissionError::QueueFull);
+        }
 
         self.queue.push_back(job);
 
@@ -688,6 +710,33 @@ mod tests {
             pool.admit(Job {
                 request_id: 2,
                 payload: "two",
+            }),
+            Err(AdmissionError::QueueFull)
+        );
+    }
+
+    #[test]
+    fn reserved_admission_tracks_serviceable_worker_capacity() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.admit_reserved(Job {
+            request_id: 1,
+            payload: "active",
+        })
+        .expect("active reservation");
+        pool.lease_next(0).expect("lease").expect("active job");
+        pool.cleanup_pending(identity, 1).expect("cleanup pending");
+        pool.stop_failed(identity).expect("unavailable worker");
+
+        pool.admit_reserved(Job {
+            request_id: 2,
+            payload: "queued",
+        })
+        .expect("configured queue slot");
+        assert_eq!(
+            pool.admit_reserved(Job {
+                request_id: 3,
+                payload: "excess",
             }),
             Err(AdmissionError::QueueFull)
         );
