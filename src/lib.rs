@@ -15,6 +15,7 @@ mod lifecycle;
 mod pool;
 mod protocol;
 mod resolver;
+mod runtime;
 mod worker;
 
 pub use config::{
@@ -29,12 +30,15 @@ pub use control::{
 pub use http::{StaticFileError, static_response};
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
 pub use pool::{
-    AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolError, WorkerExit, WorkerPool,
-    WorkerState, WorkerStatus,
+    AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
+    WorkerExit, WorkerPool, WorkerState, WorkerStatus,
 };
 pub use protocol::{
     DEFAULT_FRAME_LIMIT, PROTOCOL_VERSION, ProtocolError, ShutdownRelay, WorkerIdentity,
     WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame, read_frame, write_frame,
 };
 pub use resolver::{PhpPlan, PublicRoot, ServePlan, ServeRequest, ServeResolver, StaticPlan};
+pub use runtime::{
+    ChildWorker, RuntimeError, SmokeInit, SmokeRequest, WorkerCommand, serve_router,
+};
 pub use worker::{ResponsePhase, ResponseSequence};

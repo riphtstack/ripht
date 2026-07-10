@@ -1,6 +1,7 @@
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Body;
@@ -10,12 +11,14 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::fs::{Dir, OpenOptions};
 use http_range::{HttpRange, HttpRangeParseError};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_util::io::ReaderStream;
 
-use crate::StaticPlan;
+use crate::{StaticPlan, SymlinkPolicy};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -24,6 +27,8 @@ const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 pub enum StaticFileError {
     /// The selected representation could not be opened.
     Open(io::Error),
+    /// The blocking capability-open task did not complete.
+    OpenTask(tokio::task::JoinError),
     /// Metadata could not be read from the open representation.
     Metadata(io::Error),
     /// The selected range offset could not be reached.
@@ -36,6 +41,7 @@ impl fmt::Display for StaticFileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Open(error) => write!(formatter, "failed to open static file: {error}"),
+            Self::OpenTask(error) => write!(formatter, "static file open task failed: {error}"),
             Self::Metadata(error) => write!(formatter, "failed to inspect static file: {error}"),
             Self::Seek(error) => write!(formatter, "failed to seek static file: {error}"),
             Self::NotAFile => formatter.write_str("static path is not a regular file"),
@@ -47,20 +53,28 @@ impl std::error::Error for StaticFileError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Open(error) | Self::Metadata(error) | Self::Seek(error) => Some(error),
+            Self::OpenTask(error) => Some(error),
             Self::NotAFile => None,
         }
     }
 }
 
-/// Opens and streams the static representation selected by a [`StaticPlan`].
+/// Capability-opens and streams the static representation selected by a [`StaticPlan`].
 pub async fn static_response(
     plan: StaticPlan,
     method: &Method,
     request_headers: &HeaderMap,
 ) -> Result<Response, StaticFileError> {
-    let mut file = File::open(plan.path())
-        .await
-        .map_err(StaticFileError::Open)?;
+    let public_dir = plan.public_dir();
+    let relative_path = plan.relative_path().to_path_buf();
+    let symlinks = plan.symlinks();
+    let std_file = tokio::task::spawn_blocking(move || {
+        open_capability_file(&public_dir, &relative_path, symlinks)
+    })
+    .await
+    .map_err(StaticFileError::OpenTask)?
+    .map_err(StaticFileError::Open)?;
+    let mut file = File::from_std(std_file);
     let metadata = file.metadata().await.map_err(StaticFileError::Metadata)?;
     if !metadata.is_file() {
         return Err(StaticFileError::NotAFile);
@@ -95,6 +109,49 @@ pub async fn static_response(
     };
 
     Ok(representation.response(status, offset, length, body))
+}
+
+fn open_capability_file(
+    public_dir: &Dir,
+    relative_path: &Path,
+    symlinks: SymlinkPolicy,
+) -> io::Result<std::fs::File> {
+    let file = if symlinks == SymlinkPolicy::Deny {
+        open_without_symlinks(public_dir, relative_path)?
+    } else {
+        public_dir.open(relative_path)?
+    };
+
+    Ok(file.into_std())
+}
+
+fn open_without_symlinks(public_dir: &Dir, relative_path: &Path) -> io::Result<cap_std::fs::File> {
+    let mut components = relative_path.components().peekable();
+    let mut current = public_dir.try_clone()?;
+
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "static path is not relative to public root",
+            ));
+        };
+
+        if components.peek().is_some() {
+            current = current.open_dir_nofollow(name)?;
+            continue;
+        }
+
+        let mut options = OpenOptions::new();
+        options.read(true).follow(FollowSymlinks::No);
+
+        return current.open_with(name, &options);
+    }
+
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "static path does not name a file",
+    ))
 }
 
 struct Representation<'a> {
@@ -373,6 +430,10 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_symlink_policy(SymlinkPolicy::DenyEscape)
+        }
+
+        fn with_symlink_policy(symlinks: SymlinkPolicy) -> Self {
             let temp = TempDir::new().expect("tempdir");
             let public = temp.path().join("public");
 
@@ -381,8 +442,11 @@ mod tests {
             fs::write(public.join("assets/app.css"), "body{}").expect("css");
             fs::write(public.join("assets/app.css.br"), "brotli").expect("brotli");
 
-            let resolver =
-                ServeResolver::new(temp.path(), &ResolverConfig::default()).expect("resolver");
+            let config = ResolverConfig {
+                symlinks,
+                ..ResolverConfig::default()
+            };
+            let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
 
             Self {
                 _temp: temp,
@@ -678,6 +742,61 @@ mod tests {
         let error = static_response(plan, &Method::GET, &HeaderMap::new())
             .await
             .expect_err("open must fail");
+
+        assert!(matches!(error, StaticFileError::Open(_)));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacement_symlink_cannot_escape_public_root() {
+        for policy in [SymlinkPolicy::Deny, SymlinkPolicy::DenyEscape] {
+            let fixture = Fixture::with_symlink_policy(policy);
+            let plan = fixture.plan("");
+            let public_file = fixture._temp.path().join("public/assets/app.css");
+            let outside_file = fixture._temp.path().join("outside-secret.txt");
+
+            fs::write(&outside_file, "outside secret").expect("outside file");
+            fs::remove_file(&public_file).expect("remove selected file");
+            std::os::unix::fs::symlink(&outside_file, &public_file).expect("replacement symlink");
+
+            let error = static_response(plan, &Method::GET, &HeaderMap::new())
+                .await
+                .expect_err("capability open must reject escape");
+
+            assert!(matches!(error, StaticFileError::Open(_)));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn replacement_internal_symlink_obeys_policy() {
+        let allowed = Fixture::with_symlink_policy(SymlinkPolicy::DenyEscape);
+        let allowed_plan = allowed.plan("");
+        let allowed_assets = allowed._temp.path().join("public/assets");
+
+        fs::write(allowed_assets.join("other.css"), "inside").expect("inside file");
+        fs::remove_file(allowed_assets.join("app.css")).expect("remove selected file");
+        std::os::unix::fs::symlink("other.css", allowed_assets.join("app.css"))
+            .expect("internal symlink");
+
+        let response = static_response(allowed_plan, &Method::GET, &HeaderMap::new())
+            .await
+            .expect("internal symlink remains beneath root");
+
+        assert_eq!(body(response).await.as_ref(), b"inside");
+
+        let denied = Fixture::with_symlink_policy(SymlinkPolicy::Deny);
+        let denied_plan = denied.plan("");
+        let denied_assets = denied._temp.path().join("public/assets");
+
+        fs::write(denied_assets.join("other.css"), "inside").expect("inside file");
+        fs::remove_file(denied_assets.join("app.css")).expect("remove selected file");
+        std::os::unix::fs::symlink("other.css", denied_assets.join("app.css"))
+            .expect("internal symlink");
+
+        let error = static_response(denied_plan, &Method::GET, &HeaderMap::new())
+            .await
+            .expect_err("deny policy must reject internal symlink");
 
         assert!(matches!(error, StaticFileError::Open(_)));
     }

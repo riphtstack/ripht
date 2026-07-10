@@ -1,7 +1,10 @@
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
+use cap_std::ambient_authority;
+use cap_std::fs::Dir;
 use percent_encoding::percent_decode_str;
 use strict_path::{PathBoundary, StrictPath, StrictPathError};
 
@@ -11,6 +14,7 @@ use crate::config::{HiddenFiles, PrecompressedEncoding, ResolverConfig, ServeMod
 /// Resolves HTTP request targets without performing response I/O.
 pub struct ServeResolver {
     public_root: PathBoundary<PublicRoot>,
+    public_dir: Arc<Dir>,
     entry: StrictPath<PublicRoot>,
     entry_script_name: String,
     mode: ServeMode,
@@ -69,10 +73,13 @@ pub enum ServePlan {
     Forbidden(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 /// An opaque, valid-by-construction static representation selection.
 pub struct StaticPlan {
     path: StrictPath<PublicRoot>,
+    public_dir: Arc<Dir>,
+    relative_path: PathBuf,
+    symlinks: SymlinkPolicy,
     mime: String,
     encoding: Option<&'static str>,
     range_enabled: bool,
@@ -81,8 +88,16 @@ pub struct StaticPlan {
 }
 
 impl StaticPlan {
-    pub(crate) fn path(&self) -> PathBuf {
-        self.path.clone().unstrict()
+    pub(crate) fn public_dir(&self) -> Arc<Dir> {
+        Arc::clone(&self.public_dir)
+    }
+
+    pub(crate) fn relative_path(&self) -> &Path {
+        &self.relative_path
+    }
+
+    pub(crate) fn symlinks(&self) -> SymlinkPolicy {
+        self.symlinks
     }
 
     pub(crate) fn mime(&self) -> &str {
@@ -105,6 +120,21 @@ impl StaticPlan {
         self.vary_accept_encoding
     }
 }
+
+impl PartialEq for StaticPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+            && self.relative_path == other.relative_path
+            && self.symlinks == other.symlinks
+            && self.mime == other.mime
+            && self.encoding == other.encoding
+            && self.range_enabled == other.range_enabled
+            && self.conditional_enabled == other.conditional_enabled
+            && self.vary_accept_encoding == other.vary_accept_encoding
+    }
+}
+
+impl Eq for StaticPlan {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 /// Filesystem and request variables for one PHP execution.
@@ -150,6 +180,13 @@ impl ServeResolver {
                     public_root_path.display()
                 )
             })?;
+        let public_dir =
+            Dir::open_ambient_dir(&public_root_path, ambient_authority()).map_err(|error| {
+                format!(
+                    "[serve] public-root `{}` could not be opened: {error}",
+                    public_root_path.display()
+                )
+            })?;
 
         let entry_relative =
             entry_relative_to_public_root(project_root, &public_root_path, config)?;
@@ -176,6 +213,7 @@ impl ServeResolver {
 
         Ok(Self {
             public_root,
+            public_dir: Arc::new(public_dir),
             entry,
             entry_script_name: format_script_name(&entry_relative),
             mode: config.mode,
@@ -417,12 +455,15 @@ impl ServeResolver {
         }
 
         let selection = self.precompressed_variant(&path, segments, &request.accept_encoding);
-        let Some((selected_path, encoding)) = selection else {
+        let Some((selected_path, relative_path, encoding)) = selection else {
             return ServePlan::NotAcceptable;
         };
 
         ServePlan::StaticFile(StaticPlan {
             path: selected_path,
+            public_dir: Arc::clone(&self.public_dir),
+            relative_path,
+            symlinks: self.symlinks,
             mime: mime_guess::from_path(segments_to_relative(segments))
                 .first_or_octet_stream()
                 .essence_str()
@@ -439,7 +480,7 @@ impl ServeResolver {
         original: &StrictPath<PublicRoot>,
         segments: &[String],
         accept_encoding: &str,
-    ) -> Option<(StrictPath<PublicRoot>, Option<&'static str>)> {
+    ) -> Option<(StrictPath<PublicRoot>, PathBuf, Option<&'static str>)> {
         if !original.is_file() {
             return None;
         }
@@ -467,22 +508,23 @@ impl ServeResolver {
             };
 
             if path.is_file() {
-                variants.push((quality, preference, path, name));
+                variants.push((quality, preference, path, relative, name));
             }
         }
 
-        variants
-            .sort_by_key(|(quality, preference, _, _)| (std::cmp::Reverse(*quality), *preference));
+        variants.sort_by_key(|(quality, preference, _, _, _)| {
+            (std::cmp::Reverse(*quality), *preference)
+        });
 
-        if let Some((quality, _, path, name)) = variants.into_iter().next()
+        if let Some((quality, _, path, relative, name)) = variants.into_iter().next()
             && accepted.prefers_encoding(quality)
         {
-            return Some((path, Some(name)));
+            return Some((path, relative, Some(name)));
         }
 
         accepted
             .identity_acceptable()
-            .then(|| (original.clone(), None))
+            .then(|| (original.clone(), segments_to_relative(segments), None))
     }
 
     fn strict_existing(

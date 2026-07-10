@@ -6,7 +6,7 @@ The crate is pre-1.0 and currently marked `publish = false` while its host integ
 
 ## Static requests
 
-`ServeResolver` validates the public-root boundary once and returns an opaque `StaticPlan` for eligible files. `static_response` then opens that selected representation asynchronously, evaluates HTTP preconditions and byte ranges against the open file, and streams the body in bounded chunks.
+`ServeResolver` opens and retains a capability to the public-root boundary, then returns an opaque `StaticPlan` for eligible files. `static_response` opens the selected representation beneath that capability, evaluates HTTP preconditions and byte ranges against the open file, and streams the body asynchronously in bounded chunks. Path replacement cannot redirect the open outside the public root.
 
 ```rust,no_run
 use std::path::Path;
