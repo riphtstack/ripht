@@ -464,6 +464,16 @@ impl<T> WorkerPool<T> {
         self.queue.len()
     }
 
+    /// Returns the oldest admitted request identifier without leasing it.
+    pub fn next_request_id(&self) -> Option<u64> {
+        self.queue.front().map(|job| job.request_id)
+    }
+
+    /// Returns the current shutdown control state.
+    pub fn control_snapshot(&self) -> ControlSnapshot {
+        self.control.snapshot()
+    }
+
     fn slot(&self, slot_id: u32) -> Result<&WorkerSlot, PoolError> {
         self.slots
             .get(slot_id as usize)

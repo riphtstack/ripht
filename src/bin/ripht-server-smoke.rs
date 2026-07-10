@@ -1,26 +1,68 @@
+use std::io::Write;
 use std::num::NonZeroU32;
 
 use ripht_server::{
-    PROTOCOL_VERSION, SmokeInit, SmokeRequest, WorkerIdentity, WorkerInit, WorkerReady,
-    WorkerRequest, WorkerResponseFrame, read_frame, write_frame,
+    PROTOCOL_VERSION, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame,
+    read_frame, write_frame,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Deserialize)]
+struct SmokeInit {
+    application: String,
+}
+
+#[derive(Deserialize, Serialize)]
+struct SmokeRequest {
+    path: String,
+}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() != Some("--worker") {
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() != Some("--worker") {
         return Err("smoke binary runs only in --worker mode".into());
+    }
+    let mode = args.next().unwrap_or_else(|| "normal".to_string());
+    let marker = args.next();
+
+    if let Some(marker) = marker {
+        let mut marker = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marker)?;
+        writeln!(marker, "{}", std::process::id())?;
+    }
+
+    if mode == "hang-ready" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    if mode == "truncated-ready" {
+        let mut output = std::io::stdout().lock();
+        output.write_all(&16_u32.to_be_bytes())?;
+        output.write_all(b"{")?;
+        output.flush()?;
+
+        return Ok(());
     }
 
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let init: WorkerInit<SmokeInit> = read_frame(&mut input)?.ok_or("missing init")?;
+    let _application = init.payload.application;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero pid")?;
+    let ready_pid = if mode == "wrong-identity" {
+        NonZeroU32::new(pid.get().saturating_add(1)).ok_or("zero wrong pid")?
+    } else {
+        pid
+    };
     let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
 
     write_frame(
         &mut output,
         &WorkerReady {
             protocol: PROTOCOL_VERSION,
-            identity,
+            identity: WorkerIdentity::new(init.slot_id, init.generation, ready_pid),
         },
     )?;
 
@@ -48,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         let body = match request.payload.path.as_str() {
             "/asset.txt" => b"static-smoke".to_vec(),
-            path => format!("front-controller:{path}").into_bytes(),
+            path => format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
         };
 
         write_frame(

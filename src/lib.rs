@@ -10,6 +10,7 @@
 
 mod config;
 mod control;
+mod host;
 mod http;
 mod lifecycle;
 mod pool;
@@ -26,6 +27,7 @@ pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
     ShutdownRequestError,
 };
+pub use host::{HostRuntime, HostStatus, RuntimeAdapter, ShutdownOutcome};
 pub use http::{StaticFileError, static_response};
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
 pub use pool::{
@@ -37,7 +39,5 @@ pub use protocol::{
     WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame, read_frame, write_frame,
 };
 pub use resolver::{PhpPlan, PublicRoot, ServePlan, ServeRequest, ServeResolver, StaticPlan};
-pub use runtime::{
-    ChildWorker, RuntimeError, SmokeInit, SmokeRequest, WorkerCommand, serve_router,
-};
+pub use runtime::{ChildWorker, RuntimeError, WorkerCommand, serve_router};
 pub use worker::{ResponsePhase, ResponseSequence};

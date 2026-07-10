@@ -4,6 +4,10 @@
 
 The crate is pre-1.0 and currently marked `publish = false` while its host integration is completed.
 
+## Host runtime
+
+`HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. Applications implement `RuntimeAdapter` to project their request type into a serializable worker payload and consume validated response frames; PHP request mapping remains outside this crate.
+
 ## Static requests
 
 `ServeResolver` opens and retains a capability to the public-root boundary, then returns an opaque `StaticPlan` for eligible files. `static_response` opens the selected representation beneath that capability, evaluates HTTP preconditions and byte ranges against the open file, and streams the body asynchronously in bounded chunks. Path replacement cannot redirect the open outside the public root.
