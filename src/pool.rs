@@ -321,6 +321,23 @@ impl<T> WorkerPool<T> {
         worker: WorkerIdentity,
         exit: WorkerExit,
     ) -> Result<ExitAction, PoolError> {
+        self.record_worker_exit(worker, exit, true)
+    }
+
+    pub(crate) fn worker_exited_during_shutdown(
+        &mut self,
+        worker: WorkerIdentity,
+        exit: WorkerExit,
+    ) -> Result<ExitAction, PoolError> {
+        self.record_worker_exit(worker, exit, false)
+    }
+
+    fn record_worker_exit(
+        &mut self,
+        worker: WorkerIdentity,
+        exit: WorkerExit,
+        allow_restart: bool,
+    ) -> Result<ExitAction, PoolError> {
         let restart = self.config.restart();
         let phase = self.control.snapshot().phase;
         let may_restart = phase == ShutdownPhase::Running
@@ -337,7 +354,8 @@ impl<T> WorkerPool<T> {
         slot.active_request = None;
         slot.requests_in_generation = 0;
 
-        let should_restart = may_restart
+        let should_restart = allow_restart
+            && may_restart
             && match (exit, restart) {
                 (WorkerExit::Recycle, _) | (_, RestartPolicy::Always) => true,
                 (WorkerExit::Crash, RestartPolicy::OnCrash) => true,

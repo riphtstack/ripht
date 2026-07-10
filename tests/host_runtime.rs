@@ -303,7 +303,7 @@ async fn startup_failures_reap_exact_spawned_processes() {
 async fn shutdown_deadline_cancels_hung_request_and_reaps_child() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pid");
-    let mut runtime = HostRuntime::start(
+    let mut runtime = HostRuntime::<TestInit, TestRequest>::start(
         config(1, 10, Duration::from_secs(1)),
         vec![command("normal", &marker)],
         TestInit {
@@ -382,6 +382,113 @@ async fn forced_shutdown_abandons_queue_and_reaps_every_child() {
     for pid in marker_pids(&marker) {
         assert!(!process_exists(pid), "forced worker {pid} remains alive");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hard_deadline_is_global_across_non_cooperative_children() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let mut runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(3, 10, Duration::from_secs(1)),
+        vec![
+            command("ignore-eof", &marker),
+            command("ignore-eof", &marker),
+            command("ignore-eof", &marker),
+        ],
+        TestInit {
+            application: "smoke",
+        },
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let started = tokio::time::Instant::now();
+    let outcome = runtime
+        .shutdown(
+            ShutdownRequest::graceful(
+                Some("global deadline".to_string()),
+                None,
+                Some(Duration::from_millis(120)),
+            )
+            .expect("shutdown request"),
+            |_, _| Ok(()),
+        )
+        .await
+        .expect("bounded shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert!(started.elapsed() < Duration::from_millis(250));
+    for pid in marker_pids(&marker) {
+        assert!(
+            !process_exists(pid),
+            "non-cooperative worker {pid} remains alive"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn drain_failure_does_not_spawn_hung_replacement() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let mut runtime = HostRuntime::start(
+        config(1, 10, Duration::from_secs(1)),
+        vec![command("hang-replacement", &marker)],
+        TestInit {
+            application: "smoke",
+        },
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    runtime
+        .admit(TestRequest {
+            path: "/crash".to_string(),
+        })
+        .expect("crash request");
+    runtime
+        .admit(TestRequest {
+            path: "/queued".to_string(),
+        })
+        .expect("queued request");
+    let started = tokio::time::Instant::now();
+    let result = runtime
+        .shutdown(
+            ShutdownRequest::graceful(
+                Some("failed drain".to_string()),
+                Some(Duration::from_millis(500)),
+                Some(Duration::from_millis(700)),
+            )
+            .expect("shutdown request"),
+            |_, _| Ok(()),
+        )
+        .await;
+
+    assert!(matches!(result, Err(RuntimeError::UnexpectedEof)));
+    assert!(started.elapsed() < Duration::from_millis(300));
+    assert_eq!(marker_pids(&marker).len(), 1, "replacement was spawned");
+    assert_eq!(runtime.status().queued, 1);
+    assert!(
+        runtime
+            .status()
+            .workers
+            .iter()
+            .all(|worker| worker.pid.is_none())
+    );
+    for pid in marker_pids(&marker) {
+        assert!(!process_exists(pid), "crashed worker {pid} remains alive");
+    }
+
+    let outcome = runtime
+        .shutdown(
+            ShutdownRequest::forced(Some("cleanup".to_string())),
+            |_, _| Ok(()),
+        )
+        .await
+        .expect("forced cleanup");
+    assert_eq!(outcome.abandoned.len(), 1);
 }
 
 #[cfg(unix)]

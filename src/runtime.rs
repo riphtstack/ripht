@@ -129,7 +129,12 @@ impl ChildWorker {
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
-                reap_failed_spawn(&mut child).await;
+                if let Err(cleanup) = reap_failed_spawn(&mut child).await {
+                    return Err(RuntimeError::StartupCleanup {
+                        startup: Box::new(error),
+                        cleanup: Box::new(cleanup),
+                    });
+                }
 
                 return Err(error);
             }
@@ -344,6 +349,8 @@ pub enum RuntimeError {
     },
     /// Exact child stop or reap failures keyed by slot.
     StopFailures(Vec<(u32, String)>),
+    /// Failed-spawn cleanup operations that did not complete.
+    SpawnCleanup(Vec<String>),
 }
 
 impl std::fmt::Display for RuntimeError {
@@ -387,16 +394,38 @@ impl std::fmt::Display for RuntimeError {
                 "{} worker processes could not be stopped and reaped",
                 failures.len()
             ),
+            Self::SpawnCleanup(failures) => write!(
+                formatter,
+                "{} failed-spawn cleanup operations failed",
+                failures.len()
+            ),
         }
     }
 }
 
-async fn reap_failed_spawn(child: &mut Child) {
-    if child.try_wait().ok().flatten().is_none() {
-        let _ = child.kill().await;
+async fn reap_failed_spawn(child: &mut Child) -> Result<(), RuntimeError> {
+    let mut failures = Vec::new();
+    let exited = match child.try_wait() {
+        Ok(status) => status.is_some(),
+        Err(error) => {
+            failures.push(format!("status check failed: {error}"));
+            false
+        }
+    };
+
+    if !exited && let Err(error) = child.kill().await {
+        failures.push(format!("kill failed: {error}"));
     }
 
-    let _ = child.wait().await;
+    if let Err(error) = child.wait().await {
+        failures.push(format!("wait failed: {error}"));
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(RuntimeError::SpawnCleanup(failures))
+    }
 }
 
 impl std::error::Error for RuntimeError {}

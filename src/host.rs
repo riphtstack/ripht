@@ -103,7 +103,7 @@ where
 
         for slot_id in 0..count.get() {
             if let Err(error) = runtime.spawn(slot_id, NonZeroU64::MIN).await {
-                if let Err(cleanup) = runtime.stop_children(Duration::ZERO).await {
+                if let Err(cleanup) = runtime.stop_children(Duration::ZERO, None).await {
                     return Err(RuntimeError::StartupCleanup {
                         startup: Box::new(error),
                         cleanup: Box::new(cleanup),
@@ -144,7 +144,7 @@ where
         slot_id: u32,
         emit: impl FnMut(&WorkerResponseFrame) -> Result<(), RuntimeError>,
     ) -> Result<Option<CompletionAction>, RuntimeError> {
-        self.dispatch_next_with_timeout(slot_id, self.config.request_timeout(), emit)
+        self.dispatch_next_with_timeout(slot_id, self.config.request_timeout(), true, emit)
             .await
     }
 
@@ -221,6 +221,9 @@ where
     }
 
     /// Drains admitted work, then stops and reaps every exact child.
+    ///
+    /// Callers must await this method before dropping the runtime. Dropping the
+    /// shutdown future does not provide an asynchronous reap guarantee.
     pub async fn shutdown(
         &mut self,
         request: ShutdownRequest,
@@ -248,19 +251,17 @@ where
                 .next_request_id()
                 .ok_or(RuntimeError::NoQueuedRequest)?;
             let result = self
-                .dispatch_next_with_timeout(slot_id, timeout, |frame| emit(request_id, frame))
+                .dispatch_next_with_timeout(slot_id, timeout, false, |frame| {
+                    emit(request_id, frame)
+                })
                 .await;
 
             snapshot = self.pool.advance_shutdown(started.elapsed());
             if let Err(error) = result {
                 if snapshot.phase == ShutdownPhase::Draining {
-                    let grace = shutdown_stop_grace(
-                        self.config.shutdown_grace(),
-                        snapshot.hard_deadline,
-                        started.elapsed(),
-                        snapshot.phase,
-                    );
-                    self.stop_children(grace).await?;
+                    let deadline = hard_deadline_instant(started, snapshot.hard_deadline);
+                    self.stop_children(self.config.shutdown_grace(), deadline)
+                        .await?;
 
                     return Err(error);
                 }
@@ -270,13 +271,13 @@ where
         }
 
         snapshot = self.pool.advance_shutdown(started.elapsed());
-        let grace = shutdown_stop_grace(
-            self.config.shutdown_grace(),
-            snapshot.hard_deadline,
-            started.elapsed(),
-            snapshot.phase,
-        );
-        self.stop_children(grace).await?;
+        let deadline = hard_deadline_instant(started, snapshot.hard_deadline);
+        let grace = if snapshot.phase == ShutdownPhase::Forced {
+            Duration::ZERO
+        } else {
+            self.config.shutdown_grace()
+        };
+        self.stop_children(grace, deadline).await?;
         let (snapshot, abandoned) = self.pool.finish_shutdown();
 
         Ok(ShutdownOutcome {
@@ -289,6 +290,7 @@ where
         &mut self,
         slot_id: u32,
         timeout: Duration,
+        restart_on_failure: bool,
         mut emit: impl FnMut(&WorkerResponseFrame) -> Result<(), RuntimeError>,
     ) -> Result<Option<CompletionAction>, RuntimeError> {
         let Some(lease) = self.pool.lease_next(slot_id)? else {
@@ -303,7 +305,12 @@ where
             .await;
 
         if let Err(error) = result {
-            let action = self.pool.worker_exited(lease.worker, WorkerExit::Crash)?;
+            let action = if restart_on_failure {
+                self.pool.worker_exited(lease.worker, WorkerExit::Crash)?
+            } else {
+                self.pool
+                    .worker_exited_during_shutdown(lease.worker, WorkerExit::Crash)?
+            };
             self.apply_exit(slot_id, action).await?;
 
             return Err(error);
@@ -364,17 +371,24 @@ where
         Ok(())
     }
 
-    async fn stop_children(&mut self, grace: Duration) -> Result<(), RuntimeError> {
+    async fn stop_children(
+        &mut self,
+        grace: Duration,
+        hard_deadline: Option<tokio::time::Instant>,
+    ) -> Result<(), RuntimeError> {
         let slots = self.children.keys().copied().collect::<Vec<_>>();
         let mut failures = Vec::new();
 
         for slot_id in slots {
+            let remaining = hard_deadline
+                .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let slot_grace = remaining.map_or(grace, |remaining| grace.min(remaining));
             let child = self
                 .children
                 .get_mut(&slot_id)
                 .expect("collected slot remains present");
             let identity = child.identity();
-            match child.stop(grace).await {
+            match child.stop(slot_grace).await {
                 Ok(_) => {
                     self.children.remove(&slot_id);
                     if let Err(error) = self.pool.worker_exited(identity, WorkerExit::Recycle) {
@@ -409,17 +423,9 @@ fn deadline_timeout(
         .unwrap_or(request_timeout)
 }
 
-fn shutdown_stop_grace(
-    configured: Duration,
+fn hard_deadline_instant(
+    started: tokio::time::Instant,
     hard_deadline: Option<Duration>,
-    elapsed: Duration,
-    phase: ShutdownPhase,
-) -> Duration {
-    if phase == ShutdownPhase::Forced {
-        return Duration::ZERO;
-    }
-
-    hard_deadline
-        .map(|deadline| deadline.saturating_sub(elapsed).min(configured))
-        .unwrap_or(configured)
+) -> Option<tokio::time::Instant> {
+    hard_deadline.map(|deadline| started + deadline)
 }

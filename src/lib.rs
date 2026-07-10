@@ -20,8 +20,8 @@ mod runtime;
 mod worker;
 
 pub use config::{
-    HiddenFiles, HostIdentity, HostIdentityError, PoolConfig, PrecompressedEncoding,
-    ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount,
+    HiddenFiles, PoolConfig, PrecompressedEncoding, ResolverConfig, RestartPolicy, ServeMode,
+    SymlinkPolicy, WorkerCount,
 };
 pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,

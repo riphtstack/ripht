@@ -24,16 +24,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mode = args.next().unwrap_or_else(|| "normal".to_string());
     let marker = args.next();
+    let mut spawn_count = 0;
 
-    if let Some(marker) = marker {
-        let mut marker = std::fs::OpenOptions::new()
+    if let Some(marker) = marker.as_ref() {
+        let mut output = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(marker)?;
-        writeln!(marker, "{}", std::process::id())?;
+        writeln!(output, "{}", std::process::id())?;
+        spawn_count = std::fs::read_to_string(marker)?.lines().count();
     }
 
     if mode == "hang-ready" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+
+    if mode == "hang-replacement" && spawn_count > 1 {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
@@ -127,6 +133,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shutdown: None,
             },
         )?;
+    }
+
+    if mode == "ignore-eof" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
     Ok(())
