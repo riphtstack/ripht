@@ -51,10 +51,14 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
 }
 
 fn command(marker: &Path) -> WorkerCommand {
+    command_mode("normal", marker)
+}
+
+fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
     WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-server-smoke")))
         .expect("command")
         .arg("--worker")
-        .arg("normal")
+        .arg(mode)
         .arg(marker.to_string_lossy())
 }
 
@@ -314,6 +318,45 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     assert!(crash.starts_with("HTTP/1.1 502"));
     assert!(crash.ends_with("dynamic response unavailable\n"));
 
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn production_router_maps_unavailable_worker_to_service_unavailable() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(1)),
+            vec![command_mode("hang-replacement", &marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let crash = request(address, "/crash").await;
+    assert!(crash.starts_with("HTTP/1.1 502"));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while runtime.status().workers[0].state != ripht_server::WorkerState::Dead {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("failed replacement");
+    let unavailable = request(address, "/after-failure").await;
+
+    assert!(unavailable.starts_with("HTTP/1.1 503"));
+    assert!(unavailable.ends_with("dynamic response unavailable\n"));
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
     runtime

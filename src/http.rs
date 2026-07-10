@@ -13,10 +13,11 @@ use axum::http::header::{
     CONTENT_TYPE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE,
     LAST_MODIFIED, LOCATION, RANGE, VARY,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
+use http_body_util::LengthLimitError;
 use http_range::{HttpRange, HttpRangeParseError};
 use serde::Serialize;
 use tokio::fs::File;
@@ -51,7 +52,18 @@ impl HostRouterConfig {
         path: impl Into<String>,
     ) -> Result<Self, HostRouterConfigError> {
         let path = path.into();
-        if !path.starts_with('/') || path.starts_with("//") || path.contains(['?', '#']) {
+        let uri = path.parse::<Uri>().ok();
+        let is_exact_origin_path = uri.as_ref().is_some_and(|uri| {
+            uri.scheme().is_none()
+                && uri.authority().is_none()
+                && uri.query().is_none()
+                && uri.path() == path
+        });
+        if !is_exact_origin_path
+            || !path.starts_with('/')
+            || path.starts_with("//")
+            || path.contains(['?', '#', '{', '}', '*', ':'])
+        {
             return Err(HostRouterConfigError::InvalidStatusPath);
         }
 
@@ -215,11 +227,8 @@ where
             };
             let body = match to_bytes(body, state.body_limit.get()).await {
                 Ok(body) => body,
-                Err(_) => {
-                    return suppress_head_body(
-                        is_head,
-                        text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n"),
-                    );
+                Err(error) => {
+                    return suppress_head_body(is_head, body_read_error_response(&error));
                 }
             };
             let dynamic = DynamicRequest {
@@ -375,6 +384,7 @@ fn static_error_response(error: StaticFileError) -> Response {
 fn runtime_error_response(error: RuntimeError) -> Response {
     let status = match &error {
         RuntimeError::NoIdleWorker
+        | RuntimeError::WorkerUnavailable
         | RuntimeError::RequestCancelled
         | RuntimeError::ResponseReceiverClosed
         | RuntimeError::SupervisorClosed
@@ -391,6 +401,25 @@ fn runtime_error_response(error: RuntimeError) -> Response {
     };
 
     text_response(status, "dynamic response unavailable\n")
+}
+
+fn body_read_error_response(error: &axum::Error) -> Response {
+    let status =
+        std::error::Error::source(error).map_or(StatusCode::BAD_REQUEST, body_read_error_status);
+
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n")
+    } else {
+        text_response(StatusCode::BAD_REQUEST, "invalid request body\n")
+    }
+}
+
+fn body_read_error_status(error: &(dyn std::error::Error + 'static)) -> StatusCode {
+    if error.is::<LengthLimitError>() {
+        StatusCode::PAYLOAD_TOO_LARGE
+    } else {
+        StatusCode::BAD_REQUEST
+    }
 }
 
 fn redirect_response(status: u16, location: &str) -> Response {
@@ -750,12 +779,36 @@ mod tests {
             "//status",
             "/status?verbose=1",
             "/status#fragment",
+            "/status/{tenant}",
+            "/status/*rest",
+            "/status/:legacy",
+            "/status with space",
+            "/status\n",
         ] {
             assert_eq!(
                 config.clone().with_status_path(path),
                 Err(HostRouterConfigError::InvalidStatusPath)
             );
         }
+
+        assert!(config.with_status_path("/_ripht/status").is_ok());
+    }
+
+    #[tokio::test]
+    async fn body_read_errors_distinguish_limit_from_transport() {
+        let limit_error = to_bytes(Body::from("too large"), 1)
+            .await
+            .expect_err("body limit");
+        let limit_source = std::error::Error::source(&limit_error).expect("limit source");
+
+        assert_eq!(
+            body_read_error_status(limit_source),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            body_read_error_status(&io::Error::new(io::ErrorKind::UnexpectedEof, "truncated")),
+            StatusCode::BAD_REQUEST
+        );
     }
 
     struct Fixture {
@@ -1080,6 +1133,11 @@ mod tests {
             ),
             (
                 runtime_error_response(RuntimeError::Admission(AdmissionError::QueueFull)),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "dynamic response unavailable\n",
+            ),
+            (
+                runtime_error_response(RuntimeError::WorkerUnavailable),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "dynamic response unavailable\n",
             ),
