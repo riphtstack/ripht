@@ -1,0 +1,41 @@
+# ripht-server
+
+`ripht-server` is the reusable HTTP host boundary for embedded PHP applications. It resolves public paths, streams static representations, defines framed worker messages, and manages bounded worker leases and shutdown state.
+
+The crate is pre-1.0 and currently marked `publish = false` while its host integration is completed.
+
+## Static requests
+
+`ServeResolver` validates the public-root boundary once and returns an opaque `StaticPlan` for eligible files. `static_response` then opens that selected representation asynchronously, evaluates HTTP preconditions and byte ranges against the open file, and streams the body in bounded chunks.
+
+```rust,no_run
+use std::path::Path;
+
+use axum::http::{HeaderMap, Method};
+use ripht_server::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};
+
+# async fn example() -> Result<(), Box<dyn std::error::Error>> {
+let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+let request = ServeRequest::get("/assets/app.css").with_accept_encoding("br, gzip;q=0.8");
+
+if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
+    let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
+    assert!(response.status().is_success());
+}
+# Ok(())
+# }
+```
+
+## Development
+
+```bash
+cargo test --locked
+```
+
+```bash
+cargo clippy --locked --all-targets --all-features -- -D warnings
+```
+
+```bash
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps
+```
