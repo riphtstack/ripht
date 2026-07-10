@@ -400,6 +400,10 @@ async fn run_supervisor<I, P>(
 
     let mut next_request_id = 0_u64;
     let mut active_cancellations = BTreeMap::new();
+    let mut idle_since = slots
+        .keys()
+        .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
+        .collect::<BTreeMap<_, _>>();
     let mut stopping = BTreeSet::new();
     let mut shutdown_started = None;
     let mut shutdown_waiters = Vec::new();
@@ -434,6 +438,7 @@ async fn run_supervisor<I, P>(
                         &mut pool,
                         &slots,
                         &mut active_cancellations,
+                        &mut idle_since,
                         &mut stopping,
                     ).await;
                 }
@@ -481,6 +486,16 @@ async fn run_supervisor<I, P>(
             &slots,
             config.request_timeout(),
             &mut active_cancellations,
+            &mut idle_since,
+        )
+        .await;
+
+        recycle_expired_idle(
+            &mut pool,
+            &slots,
+            &mut idle_since,
+            &mut stopping,
+            config.idle_timeout(),
         )
         .await;
 
@@ -644,6 +659,7 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
     pool: &mut WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
+    idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     stopping: &mut BTreeSet<u32>,
 ) {
     match event {
@@ -655,6 +671,7 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
             completion,
         } => {
             active_cancellations.remove(&identity.slot_id());
+            idle_since.remove(&identity.slot_id());
             match result {
                 Ok(()) => {
                     let action = pool
@@ -670,6 +687,8 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
                             WorkerExit::Recycle,
                         )
                         .await;
+                    } else {
+                        idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
                     }
                 }
                 Err(error) if child_live => {
@@ -694,6 +713,7 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
         }
         SlotEvent::Spawned(identity) => {
             pool.mark_ready(identity).expect("exact spawned generation");
+            idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
         }
         SlotEvent::SpawnFailed {
             slot_id,
@@ -712,12 +732,16 @@ async fn handle_slot_event<P: Serialize + Send + Sync + 'static>(
         } => {
             stopping.remove(&identity.slot_id());
             if result.is_ok() || !child_live {
+                idle_since.remove(&identity.slot_id());
                 let action = record_exit(pool, identity, exit);
                 apply_exit(identity.slot_id(), action, slots).await;
+            } else {
+                send_stop(identity.slot_id(), slots, stopping, Duration::ZERO, exit).await;
             }
         }
         SlotEvent::Exited { identity, exit } => {
             stopping.remove(&identity.slot_id());
+            idle_since.remove(&identity.slot_id());
             let action = record_exit(pool, identity, exit);
             apply_exit(identity.slot_id(), action, slots).await;
         }
@@ -755,6 +779,7 @@ async fn schedule<P: Serialize + Send + Sync + 'static>(
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     timeout: Duration,
     active_cancellations: &mut BTreeMap<u32, watch::Sender<bool>>,
+    idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
 ) {
     let idle_slots = pool.idle_slots().collect::<Vec<_>>();
     for slot_id in idle_slots {
@@ -765,12 +790,58 @@ async fn schedule<P: Serialize + Send + Sync + 'static>(
         let deadline = tokio::time::Instant::now() + timeout;
 
         active_cancellations.insert(slot_id, cancellation);
+        idle_since.remove(&slot_id);
         slots
             .get(&slot_id)
             .expect("slot actor")
             .send(SlotCommand::Run { lease, deadline })
             .await
             .expect("slot actor remains available");
+    }
+}
+
+async fn recycle_expired_idle<P>(
+    pool: &mut WorkerPool<Work<P>>,
+    slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
+    idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
+    stopping: &mut BTreeSet<u32>,
+    idle_timeout: Option<Duration>,
+) {
+    let Some(idle_timeout) = idle_timeout else {
+        return;
+    };
+    if pool.control_snapshot().phase != ShutdownPhase::Running {
+        return;
+    }
+    let expired = idle_since
+        .iter()
+        .filter(|(_, since)| since.elapsed() >= idle_timeout)
+        .map(|(slot_id, since)| (*slot_id, since.elapsed()))
+        .collect::<Vec<_>>();
+
+    for (slot_id, idle_for) in expired {
+        let status = pool
+            .status()
+            .find(|status| status.slot_id == slot_id)
+            .cloned();
+        let Some(status) = status else {
+            continue;
+        };
+        let Some(pid) = status.pid.and_then(NonZeroU32::new) else {
+            continue;
+        };
+        let identity = WorkerIdentity::new(slot_id, status.generation, pid);
+        if pool.idle_expired(identity, idle_for).unwrap_or(false) {
+            idle_since.remove(&slot_id);
+            send_stop(
+                slot_id,
+                slots,
+                stopping,
+                Duration::ZERO,
+                WorkerExit::Recycle,
+            )
+            .await;
+        }
     }
 }
 

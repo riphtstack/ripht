@@ -344,6 +344,28 @@ async fn idle_crash_is_observed_and_restarted() {
     assert_all_reaped(&marker);
 }
 
+#[tokio::test]
+async fn configured_idle_timeout_recycles_without_polling() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let config = config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1))
+        .with_idle_timeout(Duration::from_millis(25))
+        .expect("idle timeout");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config,
+        vec![command("normal", &marker)],
+        init("idle recycle"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    wait_for_generation_or_dead(&runtime, 2).await;
+    assert!(runtime.status().workers[0].generation.get() >= 2);
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
 #[test]
 fn worker_command_requires_absolute_program() {
     assert!(matches!(
