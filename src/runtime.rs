@@ -36,6 +36,7 @@ pub struct ChildWorker {
     child: Child,
     stdin: ChildStdin,
     stdout: ChildStdout,
+    live: bool,
 }
 
 impl ChildWorker {
@@ -79,6 +80,7 @@ impl ChildWorker {
             child,
             stdin,
             stdout,
+            live: true,
         })
     }
 
@@ -87,51 +89,114 @@ impl ChildWorker {
         self.identity
     }
 
-    /// Executes one framed request through request cleanup completion.
+    /// Reports whether this exact child still requires termination or reaping.
+    pub fn is_live(&self) -> bool {
+        self.live
+    }
+
+    /// Executes one request and forwards each validated frame to the caller.
     pub async fn execute<T: Serialize>(
         &mut self,
         request_id: u64,
         payload: T,
         timeout: Duration,
-    ) -> Result<Vec<WorkerResponseFrame>, RuntimeError> {
+        mut emit: impl FnMut(&WorkerResponseFrame) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
         let request = WorkerRequest {
             request_id,
             identity: self.identity,
             payload,
         };
 
-        write_frame_async(&mut self.stdin, &request).await?;
+        if let Err(error) = write_frame_async(&mut self.stdin, &request).await {
+            let _ = self.kill_and_reap().await;
+
+            return Err(error);
+        }
 
         let exchange = async {
             let mut sequence = ResponseSequence::new(request_id, self.identity);
-            let mut frames = Vec::new();
-
             while !sequence.is_reusable() {
                 let frame = read_required(&mut self.stdout).await?;
                 sequence.accept(&frame)?;
-                frames.push(frame);
+                emit(&frame)?;
             }
 
-            Ok::<_, RuntimeError>(frames)
+            Ok::<_, RuntimeError>(())
         };
 
-        tokio::time::timeout(timeout, exchange)
-            .await
-            .map_err(|_| RuntimeError::RequestTimeout)?
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => {
+                let _ = self.kill_and_reap().await;
+
+                Err(error)
+            }
+            Err(_) => {
+                self.kill_and_reap().await?;
+
+                Err(RuntimeError::RequestTimeout)
+            }
+        }
+    }
+
+    /// Collects validated frames for smoke tests and bounded control responses.
+    pub async fn execute_collect<T: Serialize>(
+        &mut self,
+        request_id: u64,
+        payload: T,
+        timeout: Duration,
+    ) -> Result<Vec<WorkerResponseFrame>, RuntimeError> {
+        let mut frames = Vec::new();
+
+        self.execute(request_id, payload, timeout, |frame| {
+            frames.push(frame.clone());
+
+            Ok(())
+        })
+        .await?;
+
+        Ok(frames)
     }
 
     /// Stops and reaps this exact child, escalating after the grace period.
     pub async fn stop(mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
+        if !self.live {
+            return self.child.wait().await.map_err(RuntimeError::from);
+        }
+
         drop(self.stdin);
 
         match tokio::time::timeout(grace, self.child.wait()).await {
-            Ok(status) => Ok(status?),
+            Ok(status) => {
+                self.live = false;
+
+                Ok(status?)
+            }
             Err(_) => {
                 self.child.kill().await?;
+                let status = self.child.wait().await?;
+                self.live = false;
 
-                Ok(self.child.wait().await?)
+                Ok(status)
             }
         }
+    }
+
+    async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
+        if self.live {
+            if self.child.try_wait()?.is_some() {
+                self.live = false;
+
+                return Ok(());
+            }
+
+            self.child.kill().await?;
+            self.child.wait().await?;
+            self.live = false;
+        }
+
+        Ok(())
     }
 }
 

@@ -132,7 +132,7 @@ pub struct ShutdownRelay {
     pub force: bool,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Worker-to-parent response frame.
 pub enum WorkerResponseFrame {

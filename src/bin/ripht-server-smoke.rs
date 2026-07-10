@@ -29,6 +29,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(42);
         }
 
+        if request.payload.path == "/hang" {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+
+        if request.payload.path == "/malformed" {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id: request.request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+
+            continue;
+        }
+
         let body = match request.payload.path.as_str() {
             "/asset.txt" => b"static-smoke".to_vec(),
             path => format!("front-controller:{path}").into_bytes(),
