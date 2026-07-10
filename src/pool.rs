@@ -282,7 +282,9 @@ impl<T> WorkerPool<T> {
         exit: WorkerExit,
     ) -> Result<ExitAction, PoolError> {
         let restart = self.config.restart();
-        let admits_work = self.control.snapshot().admits_work();
+        let phase = self.control.snapshot().phase;
+        let may_restart = phase == ShutdownPhase::Running
+            || (phase == ShutdownPhase::Draining && !self.queue.is_empty());
         let slot = self.slot_mut(worker.slot_id())?;
 
         if slot.status.generation != worker.generation()
@@ -295,7 +297,7 @@ impl<T> WorkerPool<T> {
         slot.active_request = None;
         slot.requests_in_generation = 0;
 
-        let should_restart = admits_work
+        let should_restart = may_restart
             && match (exit, restart) {
                 (WorkerExit::Recycle, _) | (_, RestartPolicy::Always) => true,
                 (WorkerExit::Crash, RestartPolicy::OnCrash) => true,
@@ -392,6 +394,19 @@ impl<T> WorkerPool<T> {
         }
 
         snapshot
+    }
+
+    /// Marks all workers stopped and returns jobs that could not be drained.
+    pub fn finish_shutdown(&mut self) -> (ControlSnapshot, Vec<Job<T>>) {
+        let abandoned = self.queue.drain(..).collect();
+
+        for slot in &mut self.slots {
+            slot.status.pid = None;
+            slot.status.state = WorkerState::Dead;
+            slot.active_request = None;
+        }
+
+        (self.control.mark_stopped(), abandoned)
     }
 
     /// Iterates current fixed-slot status in slot order.
@@ -624,5 +639,46 @@ mod tests {
             pool.advance_shutdown(Duration::ZERO).phase,
             ShutdownPhase::Stopped
         );
+    }
+
+    #[test]
+    fn drain_restarts_crashed_worker_when_admitted_jobs_remain() {
+        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+        let identity = ready(&mut pool);
+
+        pool.admit(Job {
+            request_id: 7,
+            payload: "queued",
+        })
+        .expect("queued job");
+        let request = ShutdownRequest::graceful(None, None, None).expect("shutdown");
+
+        pool.request_shutdown(request).expect("shutdown");
+
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Crash),
+            Ok(ExitAction::Restart {
+                generation: NonZeroU64::new(2).expect("generation")
+            })
+        );
+    }
+
+    #[test]
+    fn forced_stop_returns_jobs_that_could_not_be_drained() {
+        let mut pool = WorkerPool::new(config(10), NonZeroU32::new(1).expect("one"));
+
+        pool.admit(Job {
+            request_id: 7,
+            payload: "queued",
+        })
+        .expect("queued job");
+        pool.request_shutdown(ShutdownRequest::forced(None))
+            .expect("forced shutdown");
+
+        let (snapshot, abandoned) = pool.finish_shutdown();
+
+        assert_eq!(snapshot.phase, ShutdownPhase::Stopped);
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].request_id, 7);
     }
 }
