@@ -28,6 +28,31 @@ pub struct ResolverConfig {
     pub conditional: bool,
 }
 
+impl Default for ResolverConfig {
+    fn default() -> Self {
+        Self {
+            public_root: PathBuf::from("public"),
+            entry: PathBuf::from("public/index.php"),
+            mode: ServeMode::FrontController,
+            index: vec!["index.php".to_string(), "index.html".to_string()],
+            try_files: vec![
+                "{path}".to_string(),
+                "{path}/".to_string(),
+                "/index.php".to_string(),
+            ],
+            hidden_files: HiddenFiles::Deny,
+            symlinks: SymlinkPolicy::DenyEscape,
+            precompressed: vec![
+                PrecompressedEncoding::Br,
+                PrecompressedEncoding::Gz,
+                PrecompressedEncoding::Zst,
+            ],
+            range: true,
+            conditional: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServeMode {
     FrontController,
@@ -43,14 +68,15 @@ pub enum HiddenFiles {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SymlinkPolicy {
     Deny,
-    AllowInternal,
+    DenyEscape,
+    Allow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrecompressedEncoding {
-    Brotli,
-    Gzip,
-    Zstd,
+    Br,
+    Gz,
+    Zst,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
