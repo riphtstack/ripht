@@ -683,22 +683,16 @@ async fn run_supervisor<I, P>(
         }
 
         if shutting_down
-            && completed_shutdown.is_none()
+            && pool.control_snapshot().phase != ShutdownPhase::Stopped
             && !pool.has_owned_workers()
             && !pool.has_active_leases()
         {
-            let (snapshot, abandoned) = pool.finish_shutdown();
-            abandoned_request_ids.extend(abandoned.into_iter().map(|job| job.request_id));
-            let outcome = ShutdownOutcome {
-                snapshot,
-                abandoned_request_ids: abandoned_request_ids.clone(),
-            };
-
-            for waiter in shutdown_waiters.drain(..) {
-                let _ = waiter.send(Ok(outcome.clone()));
-            }
-            completed_shutdown = Some(ShutdownCompletion::Success(outcome));
-            publish_status(&status_tx, &pool);
+            finalize_shutdown(
+                &mut pool,
+                &mut completed_shutdown,
+                &mut shutdown_waiters,
+                &mut abandoned_request_ids,
+            );
         }
 
         publish_status(&status_tx, &pool);
@@ -706,6 +700,27 @@ async fn run_supervisor<I, P>(
         if completed_shutdown.is_some() && !admission_open && !control_open {
             break;
         }
+    }
+}
+
+fn finalize_shutdown<P>(
+    pool: &mut WorkerPool<Work<P>>,
+    completed: &mut Option<ShutdownCompletion>,
+    waiters: &mut Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
+    abandoned_request_ids: &mut Vec<u64>,
+) {
+    let (snapshot, abandoned) = pool.finish_shutdown();
+    abandoned_request_ids.extend(abandoned.into_iter().map(|job| job.request_id));
+
+    if completed.is_none() {
+        let outcome = ShutdownOutcome {
+            snapshot,
+            abandoned_request_ids: abandoned_request_ids.clone(),
+        };
+        for waiter in waiters.drain(..) {
+            let _ = waiter.send(Ok(outcome.clone()));
+        }
+        *completed = Some(ShutdownCompletion::Success(outcome));
     }
 }
 
@@ -1205,6 +1220,7 @@ fn publish_status<P>(status: &watch::Sender<HostStatus>, pool: &WorkerPool<P>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RestartPolicy;
 
     #[test]
     fn unavailable_worker_reduces_capacity_before_released_permits_can_be_reused() {
@@ -1298,6 +1314,48 @@ mod tests {
             assert!(matches!(
                 receiver.await.expect("completion"),
                 Err(RuntimeError::StopFailures(failures)) if failures == vec![(4, "stop failed".to_string())]
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_shutdown_finalizes_after_later_successful_reap() {
+        let config = PoolConfig::new(
+            WorkerCount::Fixed(NonZeroU32::MIN),
+            NonZeroU32::MIN,
+            NonZeroU32::MIN,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            RestartPolicy::Never,
+        )
+        .expect("pool config");
+        let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+        pool.mark_ready(identity).expect("ready worker");
+        pool.request_shutdown(ShutdownRequest::forced(None))
+            .expect("forced shutdown");
+
+        let failures = vec![(0, "stop failed".to_string())];
+        let mut completion = Some(ShutdownCompletion::Failure(failures.clone()));
+        pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
+            .expect("later successful reap");
+        let mut waiters = Vec::new();
+        let mut abandoned_request_ids = Vec::new();
+        finalize_shutdown(
+            &mut pool,
+            &mut completion,
+            &mut waiters,
+            &mut abandoned_request_ids,
+        );
+
+        assert_eq!(pool.control_snapshot().phase, ShutdownPhase::Stopped);
+        for _ in 0..2 {
+            let (sender, receiver) = oneshot::channel();
+            completion.as_ref().expect("completion").send(sender);
+            assert!(matches!(
+                receiver.await.expect("completion"),
+                Err(RuntimeError::StopFailures(actual)) if actual == failures
             ));
         }
     }
