@@ -54,7 +54,12 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
 
 struct BlockingAdapter {
     entered: Option<oneshot::Sender<()>>,
-    release: mpsc::Receiver<()>,
+    control: mpsc::Receiver<ProjectControl>,
+}
+
+enum ProjectControl {
+    Continue,
+    Abort,
 }
 
 impl RuntimeAdapter<&'static str> for BlockingAdapter {
@@ -65,11 +70,12 @@ impl RuntimeAdapter<&'static str> for BlockingAdapter {
         if let Some(entered) = self.entered.take() {
             let _ = entered.send(());
         }
-        let _ = self.release.recv();
-
-        Ok(TestPayload {
-            path: path.to_string(),
-        })
+        match self.control.recv() {
+            Ok(ProjectControl::Continue) => Ok(TestPayload {
+                path: path.to_string(),
+            }),
+            Ok(ProjectControl::Abort) | Err(_) => Err(RuntimeError::RequestCancelled),
+        }
     }
 
     fn emit(&mut self, _frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
@@ -82,25 +88,172 @@ impl RuntimeAdapter<&'static str> for BlockingAdapter {
 }
 
 struct BlockingDispatch {
-    release: Option<mpsc::Sender<()>>,
-    thread: Option<thread::JoinHandle<Result<String, RuntimeError>>>,
+    control: Option<mpsc::Sender<ProjectControl>>,
+    cancel: Option<oneshot::Sender<()>>,
+    result: Option<oneshot::Receiver<Result<String, RuntimeError>>>,
+    thread: Option<thread::JoinHandle<()>>,
 }
 
 impl BlockingDispatch {
-    fn release(&mut self) {
-        if let Some(release) = self.release.take() {
-            let _ = release.send(());
+    fn start(
+        runtime: Arc<HostRuntime<TestInit, TestPayload>>,
+        path: &'static str,
+    ) -> (oneshot::Receiver<()>, Self) {
+        let (entered, entered_rx) = oneshot::channel();
+        let (control, project_control) = mpsc::channel();
+        let (cancel, cancelled) = oneshot::channel();
+        let (result, result_rx) = oneshot::channel();
+        let runtime_handle = tokio::runtime::Handle::current();
+        let thread = thread::spawn(move || {
+            let outcome = runtime_handle.block_on(async {
+                tokio::select! {
+                    result = runtime.dispatch(
+                        path,
+                        BlockingAdapter {
+                            entered: Some(entered),
+                            control: project_control,
+                        },
+                    ) => result,
+                    _ = cancelled => Err(RuntimeError::RequestCancelled),
+                }
+            });
+            let _ = result.send(outcome);
+        });
+
+        (
+            entered_rx,
+            Self {
+                control: Some(control),
+                cancel: Some(cancel),
+                result: Some(result_rx),
+                thread: Some(thread),
+            },
+        )
+    }
+
+    fn continue_project(&mut self) {
+        if let Some(control) = self.control.take() {
+            let _ = control.send(ProjectControl::Continue);
         }
     }
 
-    fn take_thread(&mut self) -> thread::JoinHandle<Result<String, RuntimeError>> {
-        self.thread.take().expect("blocking dispatch thread")
+    fn abort(&mut self) {
+        if let Some(control) = self.control.take() {
+            let _ = control.send(ProjectControl::Abort);
+        }
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+
+    fn join_thread(&mut self) -> Result<(), BlockingDispatchError> {
+        let Some(thread) = self.thread.take() else {
+            return Ok(());
+        };
+        thread
+            .join()
+            .map_err(|_| BlockingDispatchError::ThreadPanicked)
+    }
+
+    async fn wait(
+        &mut self,
+        duration: Duration,
+    ) -> Result<Result<String, RuntimeError>, BlockingDispatchError> {
+        let Some(result) = self.result.as_mut() else {
+            self.abort();
+            self.join_thread()?;
+
+            return Err(BlockingDispatchError::ResultClosed);
+        };
+        match tokio::time::timeout(duration, result).await {
+            Ok(Ok(outcome)) => {
+                self.result.take();
+                self.cancel.take();
+                self.join_thread()?;
+
+                Ok(outcome)
+            }
+            Ok(Err(_)) => {
+                self.result.take();
+                self.cancel.take();
+                match self.join_thread() {
+                    Err(error) => Err(error),
+                    Ok(()) => Err(BlockingDispatchError::ResultClosed),
+                }
+            }
+            Err(_) => {
+                self.abort();
+                let Some(result) = self.result.as_mut() else {
+                    self.join_thread()?;
+
+                    return Err(BlockingDispatchError::ResultClosed);
+                };
+                let recovery = tokio::time::timeout(Duration::from_secs(1), result).await;
+                match recovery {
+                    Ok(Ok(_)) => {
+                        self.result.take();
+                        self.join_thread()?;
+
+                        Err(BlockingDispatchError::TimedOut)
+                    }
+                    Ok(Err(_)) => {
+                        self.result.take();
+                        match self.join_thread() {
+                            Err(error) => Err(error),
+                            Ok(()) => Err(BlockingDispatchError::ResultClosed),
+                        }
+                    }
+                    Err(_) => {
+                        self.result.take();
+                        self.join_thread()?;
+
+                        Err(BlockingDispatchError::CancellationTimedOut)
+                    }
+                }
+            }
+        }
     }
 }
 
 impl Drop for BlockingDispatch {
     fn drop(&mut self) {
-        self.release();
+        self.abort();
+        let _ = self.join_thread();
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BlockingDispatchError {
+    TimedOut,
+    CancellationTimedOut,
+    ResultClosed,
+    ThreadPanicked,
+}
+
+struct PathAdapter(Vec<u8>);
+
+impl RuntimeAdapter<&'static str> for PathAdapter {
+    type Payload = TestPayload;
+    type Response = String;
+
+    fn project(&mut self, path: &'static str) -> Result<Self::Payload, RuntimeError> {
+        Ok(TestPayload {
+            path: path.to_string(),
+        })
+    }
+
+    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+            self.0.extend_from_slice(bytes);
+        }
+
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        String::from_utf8(self.0).map_err(|error| {
+            RuntimeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })
     }
 }
 
@@ -448,6 +601,104 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
 }
 
 #[tokio::test]
+async fn dropping_blocking_dispatch_aborts_project_and_reclaims_thread() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(1)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (entered, blocker) =
+        BlockingDispatch::start(Arc::clone(&runtime), "/dropped-reservation-blocker");
+    entered.await.expect("blocker reserved capacity");
+
+    drop(blocker);
+
+    let response = runtime
+        .dispatch("/after-blocker-drop", PathAdapter(Vec::new()))
+        .await
+        .expect("capacity restored after blocker drop");
+    assert_eq!(response, "generation-1:/after-blocker-drop");
+    let status = runtime.status();
+    assert_eq!(status.queued, 0);
+    assert_eq!(status.workers[0].generation.get(), 1);
+    assert_eq!(status.workers[0].state, ripht_server::WorkerState::Idle);
+    assert_eq!(status.workers[0].request_count, 1);
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (entered, mut blocker) = BlockingDispatch::start(Arc::clone(&runtime), "/hang");
+    entered.await.expect("blocker reserved capacity");
+    blocker.continue_project();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while runtime.status().workers[0].state != ripht_server::WorkerState::Leased {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blocking dispatch leased worker");
+
+    let error = blocker
+        .wait(Duration::ZERO)
+        .await
+        .expect_err("blocking dispatch wait must time out");
+    assert_eq!(error, BlockingDispatchError::TimedOut);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let worker = &runtime.status().workers[0];
+            if worker.generation.get() == 2 && worker.state == ripht_server::WorkerState::Idle {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled blocker replacement");
+
+    let response = runtime
+        .dispatch("/after-blocker-cancel", PathAdapter(Vec::new()))
+        .await
+        .expect("capacity restored after blocker cancellation");
+    assert_eq!(response, "generation-2:/after-blocker-cancel");
+    let status = runtime.status();
+    assert_eq!(status.queued, 0);
+    assert_eq!(status.workers[0].generation.get(), 2);
+    assert_eq!(status.workers[0].state, ripht_server::WorkerState::Idle);
+    assert_eq!(status.workers[0].request_count, 1);
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
 async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
@@ -465,23 +716,8 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
-    let (blocker_entered, blocker_entered_rx) = oneshot::channel();
-    let (release_blocker, blocker_release) = mpsc::channel();
-    let blocker_runtime = Arc::clone(&runtime);
-    let runtime_handle = tokio::runtime::Handle::current();
-    let blocker_thread = thread::spawn(move || {
-        runtime_handle.block_on(blocker_runtime.dispatch(
-            "/reservation-blocker",
-            BlockingAdapter {
-                entered: Some(blocker_entered),
-                release: blocker_release,
-            },
-        ))
-    });
-    let mut blocker = BlockingDispatch {
-        release: Some(release_blocker),
-        thread: Some(blocker_thread),
-    };
+    let (blocker_entered_rx, mut blocker) =
+        BlockingDispatch::start(Arc::clone(&runtime), "/reservation-blocker");
     blocker_entered_rx.await.expect("blocker reserved capacity");
     let initial = runtime.status();
     assert_eq!(initial.queued, 0);
@@ -536,16 +772,11 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     .await
     .expect("follow-up completion status");
 
-    blocker.release();
-    let blocker_thread = blocker.take_thread();
-    let blocker_result = tokio::time::timeout(
-        Duration::from_secs(1),
-        tokio::task::spawn_blocking(move || blocker_thread.join()),
-    )
-    .await
-    .expect("blocking dispatch deadline")
-    .expect("blocking join task")
-    .expect("blocking dispatch thread");
+    blocker.continue_project();
+    let blocker_result = blocker
+        .wait(Duration::from_secs(1))
+        .await
+        .expect("blocking dispatch completion");
     assert!(matches!(blocker_result, Err(RuntimeError::RequestTimeout)));
     let final_status = runtime.status();
     assert_eq!(final_status.queued, 0);
