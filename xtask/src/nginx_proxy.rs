@@ -1,3 +1,6 @@
+#[cfg(test)]
+use std::sync::mpsc::SyncSender;
+
 use std::{
     error::Error,
     fmt::Write as _,
@@ -42,6 +45,8 @@ struct SocketDeadline<'a> {
     cancelled: &'a AtomicBool,
     deadline: Instant,
     operation: &'static str,
+    #[cfg(test)]
+    read_timeout_observer: Option<SyncSender<()>>,
 }
 
 impl<'a> SocketDeadline<'a> {
@@ -67,7 +72,15 @@ impl<'a> SocketDeadline<'a> {
             cancelled,
             deadline,
             operation,
+            #[cfg(test)]
+            read_timeout_observer: None,
         })
+    }
+
+    #[cfg(test)]
+    fn with_read_timeout_observer(mut self, observer: SyncSender<()>) -> Self {
+        self.read_timeout_observer = Some(observer);
+        self
     }
 
     fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
@@ -92,7 +105,16 @@ impl<'a> SocketDeadline<'a> {
             self.check_state()?;
             match result {
                 Ok(read) => return Ok(read),
-                Err(error) if is_retryable_io(&error) => {}
+                Err(error) if is_retryable_io(&error) => {
+                    #[cfg(test)]
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && let Some(observer) = &self.read_timeout_observer
+                    {
+                        let _ = observer.try_send(());
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -1930,17 +1952,22 @@ mod tests {
     #[test]
     fn socket_deadline_observes_cancellation_during_a_blocked_read() {
         let (client, peer) = connected_streams();
+        let (peer_release_send, peer_release_receive) = mpsc::sync_channel(1);
         let holder = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(500));
+            let release = peer_release_receive.recv_timeout(Duration::from_millis(500));
             drop(peer);
+
+            release
         });
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
         let (ready_send, ready_receive) = mpsc::sync_channel(0);
+        let (timeout_send, timeout_receive) = mpsc::sync_channel(1);
         let reader = thread::spawn(move || {
             let deadline =
                 SocketDeadline::after(&reader_cancelled, Duration::from_secs(1), "blocked read")
-                    .unwrap();
+                    .unwrap()
+                    .with_read_timeout_observer(timeout_send);
             let mut client = client;
             let mut byte = [0];
             let read_started_at = Instant::now();
@@ -1949,18 +1976,33 @@ mod tests {
 
             (result, Instant::now())
         });
-        let read_started_at = ready_receive.recv().unwrap();
-        thread::sleep(Duration::from_millis(40));
+        let reader_ready = ready_receive.recv_timeout(Duration::from_millis(250));
+        let timeout_observation = if reader_ready.is_ok() {
+            timeout_receive.recv_timeout(Duration::from_millis(250))
+        } else {
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        };
+        let timeout_observed_at = Instant::now();
         let signalled_at = Instant::now();
         cancelled.store(true, Ordering::SeqCst);
-        let (result, completed_at) = reader.join().unwrap();
-        holder.join().unwrap();
+        let reader_result = reader.join();
+        let release_sent = peer_release_send.try_send(());
+        let holder_result = holder.join();
+        let read_started_at = reader_ready.unwrap();
+        let (result, completed_at) = reader_result.unwrap();
+        let peer_release = holder_result.unwrap();
         let error = result.unwrap_err();
 
+        assert_eq!(RAW_IO_POLL, Duration::from_millis(25));
+        assert!(timeout_observation.is_ok());
+        assert!(timeout_observed_at >= read_started_at);
+        assert!(timeout_observed_at.saturating_duration_since(read_started_at) <= RAW_IO_POLL * 4);
         assert!(signalled_at >= read_started_at);
         assert!(completed_at.saturating_duration_since(signalled_at) <= RAW_IO_POLL * 4);
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
-        assert!(error.to_string().contains("blocked read"));
+        assert_eq!(error.to_string(), "blocked read cancelled");
+        assert!(release_sent.is_ok());
+        assert!(peer_release.is_ok());
     }
 
     #[test]
