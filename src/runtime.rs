@@ -54,7 +54,11 @@ impl ProcessFaults {
     fn consume(counter: &AtomicUsize) -> bool {
         counter
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
+                if remaining == usize::MAX {
+                    Some(usize::MAX)
+                } else {
+                    remaining.checked_sub(1)
+                }
             })
             .is_ok()
     }
@@ -81,6 +85,31 @@ impl ProcessFaults {
             return Err(injected_process_error("wait"));
         }
         child.wait().await
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Default)]
+pub(crate) struct ProcessFaultControl(ProcessFaults);
+
+#[cfg(test)]
+impl ProcessFaultControl {
+    pub(crate) fn fail_persistently(&self, try_wait: bool, kill: bool, wait: bool) {
+        self.0
+            .try_wait
+            .store(if try_wait { usize::MAX } else { 0 }, Ordering::SeqCst);
+        self.0
+            .kill
+            .store(if kill { usize::MAX } else { 0 }, Ordering::SeqCst);
+        self.0
+            .wait
+            .store(if wait { usize::MAX } else { 0 }, Ordering::SeqCst);
+    }
+
+    pub(crate) fn release(&self) {
+        self.0.try_wait.store(0, Ordering::SeqCst);
+        self.0.kill.store(0, Ordering::SeqCst);
+        self.0.wait.store(0, Ordering::SeqCst);
     }
 }
 
@@ -137,6 +166,12 @@ impl WorkerCommand {
             .store(try_wait, Ordering::SeqCst);
         self.process_faults.kill.store(kill, Ordering::SeqCst);
         self.process_faults.wait.store(wait, Ordering::SeqCst);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_process_fault_control(mut self, control: &ProcessFaultControl) -> Self {
+        self.process_faults = control.0.clone();
         self
     }
 }
@@ -276,24 +311,14 @@ impl ChildWorker {
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
-                if let Err(cleanup) = reap_failed_spawn(&mut child, &command.process_faults).await {
-                    return Err(SpawnFailure {
-                        error: RuntimeError::StartupCleanup {
-                            startup: Box::new(error),
-                            cleanup: Box::new(cleanup),
-                        },
-                        retained: Some(FailedSpawnChild {
-                            identity: expected_identity,
-                            child,
-                            live: true,
-                            process_faults: command.process_faults.clone(),
-                        }),
-                    });
-                }
-
                 return Err(SpawnFailure {
                     error,
-                    retained: None,
+                    retained: Some(FailedSpawnChild {
+                        identity: expected_identity,
+                        child,
+                        live: true,
+                        process_faults: command.process_faults.clone(),
+                    }),
                 });
             }
         };
@@ -714,6 +739,40 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {
+        let faults = ProcessFaultControl::default();
+        faults.fail_persistently(false, true, true);
+        let command = WorkerCommand::new(PathBuf::from("/bin/sleep"))
+            .expect("absolute command")
+            .arg("30")
+            .with_process_fault_control(&faults);
+
+        let started = tokio::time::Instant::now();
+        let failure =
+            match ChildWorker::spawn(&command, 0, NonZeroU64::MIN, (), Duration::from_millis(20))
+                .await
+            {
+                Ok(_) => panic!("sleep never emits a worker handshake"),
+                Err(failure) => failure,
+            };
+        assert!(started.elapsed() < Duration::from_millis(250));
+        let (error, retained) = failure.into_parts();
+        assert!(matches!(error, RuntimeError::StartupTimeout));
+        let mut retained = retained.expect("supervisor receives exact child ownership");
+        assert!(retained.identity().is_some());
+        assert!(retained.is_live());
+        assert!(matches!(
+            retained.stop().await,
+            Err(RuntimeError::SpawnCleanup(_))
+        ));
+        assert!(retained.is_live());
+
+        faults.release();
+        retained.stop().await.expect("released cleanup reaps child");
+        assert!(!retained.is_live());
+    }
 
     #[tokio::test]
     async fn failed_spawn_cleanup_failure_retains_child_for_exact_retry() {
