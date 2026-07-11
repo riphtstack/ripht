@@ -1393,6 +1393,8 @@ dependencies = [
  "cargo_metadata",
  "clap",
  "ctrlc",
+ "getrandom",
+ "httparse",
  "ripht-server",
  "serde",
  "serde_json",
