@@ -10,20 +10,22 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::Router;
+use axum::serve::Listener;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 #[cfg(test)]
 use tokio::sync::Semaphore;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
 use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
-    WorkerResponseFrame,
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInit,
+    WorkerInputFrame, WorkerReady, WorkerResponseFrame,
 };
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
@@ -281,10 +283,242 @@ impl std::fmt::Debug for WorkerCommand {
 pub(crate) struct ChildWorker {
     identity: WorkerIdentity,
     child: Child,
-    stdin: Option<ChildStdin>,
+    input: WorkerInputWriter,
+    input_owner: Option<tokio::task::JoinHandle<()>>,
     stdout: ChildStdout,
     live: bool,
     process_faults: ProcessFaults,
+}
+
+#[derive(Clone)]
+struct WorkerInputWriter {
+    commands: mpsc::Sender<WorkerInputCommand>,
+}
+
+const WORKER_INPUT_CAPACITY: usize = 8;
+
+impl WorkerInputWriter {
+    fn spawn(stdin: ChildStdin) -> (Self, tokio::task::JoinHandle<()>) {
+        let (commands, receiver) = mpsc::channel(WORKER_INPUT_CAPACITY);
+        let owner = tokio::spawn(run_worker_input(stdin, receiver));
+
+        (Self { commands }, owner)
+    }
+
+    async fn start_request<T: Serialize>(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        frame: &T,
+    ) -> Result<(), RuntimeError> {
+        let bytes = encode_frame(frame)?;
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Start {
+            request_id,
+            identity,
+            bytes,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    async fn control(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        action: WorkerControlAction,
+    ) -> Result<(), RuntimeError> {
+        let bytes = encode_frame(&WorkerInputFrame::<()>::control(
+            request_id, identity, action,
+        ))?;
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Control {
+            request_id,
+            identity,
+            bytes,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    async fn deactivate(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+    ) -> Result<(), RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Deactivate {
+            request_id,
+            identity,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    async fn close(&self) {
+        let (result, response) = oneshot::channel();
+
+        if self.send(WorkerInputCommand::Close(result)).await.is_ok() {
+            let _ = response.await;
+        }
+    }
+
+    async fn send(&self, command: WorkerInputCommand) -> Result<(), RuntimeError> {
+        self.commands
+            .send(command)
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)
+    }
+
+    #[cfg(test)]
+    async fn pause(&self) -> Result<(oneshot::Receiver<()>, oneshot::Sender<()>), RuntimeError> {
+        let (entered, entered_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Pause {
+            entered,
+            release: release_rx,
+        })
+        .await?;
+
+        Ok((entered_rx, release))
+    }
+}
+
+enum WorkerInputCommand {
+    Start {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Control {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Deactivate {
+        request_id: u64,
+        identity: WorkerIdentity,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    Close(oneshot::Sender<()>),
+    #[cfg(test)]
+    Pause {
+        entered: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    },
+}
+
+async fn run_worker_input(mut stdin: ChildStdin, mut commands: mpsc::Receiver<WorkerInputCommand>) {
+    let mut active = None;
+
+    while let Some(command) = commands.recv().await {
+        match command {
+            WorkerInputCommand::Start {
+                request_id,
+                identity,
+                bytes,
+                result,
+            } => {
+                if active.is_some() {
+                    let _ = result.send(Err(RuntimeError::RequestControlActive));
+                    continue;
+                }
+
+                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                    let _ = result.send(Err(error));
+                    return;
+                }
+
+                active = Some((request_id, identity));
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Control {
+                request_id,
+                identity,
+                bytes,
+                result,
+            } => {
+                if active != Some((request_id, identity)) {
+                    let _ = result.send(Err(RuntimeError::RequestControlInactive));
+                    continue;
+                }
+
+                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                    let _ = result.send(Err(error));
+                    return;
+                }
+
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Deactivate {
+                request_id,
+                identity,
+                result,
+            } => {
+                if active != Some((request_id, identity)) {
+                    let _ = result.send(Err(RuntimeError::RequestControlInactive));
+                    continue;
+                }
+
+                active = None;
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Close(result) => {
+                let _ = result.send(());
+                return;
+            }
+            #[cfg(test)]
+            WorkerInputCommand::Pause { entered, release } => {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+/// Request-bound sender for cooperative worker execution controls.
+pub struct WorkerRequestControl {
+    request_id: u64,
+    identity: WorkerIdentity,
+    input: WorkerInputWriter,
+}
+
+impl WorkerRequestControl {
+    /// Returns the request receiving controls from this handle.
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Returns the exact worker generation receiving controls from this handle.
+    pub fn identity(&self) -> WorkerIdentity {
+        self.identity
+    }
+
+    /// Sends one request-scoped action through the serialized worker input pipe.
+    pub async fn send(&self, action: WorkerControlAction) -> Result<(), RuntimeError> {
+        self.input
+            .control(self.request_id, self.identity, action)
+            .await
+    }
 }
 
 pub(crate) struct SpawnFailure {
@@ -336,11 +570,13 @@ impl ChildWorker {
             .ok_or(RuntimeError::MissingPid)?;
         let stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
         let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
+        let (input, input_owner) = WorkerInputWriter::spawn(stdin);
 
         Ok(Self {
             identity: WorkerIdentity::new(slot_id, generation, pid),
             child,
-            stdin: Some(stdin),
+            input,
+            input_owner: Some(input_owner),
             stdout,
             live: true,
             process_faults: command.process_faults.clone(),
@@ -412,10 +648,13 @@ impl ChildWorker {
             }
         };
 
+        let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+
         Ok(Self {
             identity,
             child,
-            stdin: Some(stdin),
+            input,
+            input_owner: Some(input_owner),
             stdout,
             live: true,
             process_faults: command.process_faults.clone(),
@@ -440,16 +679,24 @@ impl ChildWorker {
         deadline: tokio::time::Instant,
         mut cancelled: watch::Receiver<bool>,
         frames: mpsc::Sender<WorkerResponseFrame>,
+        control: Option<oneshot::Sender<WorkerRequestControl>>,
     ) -> Result<(), RuntimeError> {
-        let request = WorkerRequest {
-            request_id,
-            identity: self.identity,
-            payload,
-        };
-
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let request =
+            WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
         let exchange = async {
-            let stdin = self.stdin.as_mut().ok_or(RuntimeError::MissingStdin)?;
-            write_frame_async(stdin, &request).await?;
+            self.input
+                .start_request(request_id, self.identity, &request)
+                .await?;
+            if let Some(control) = control {
+                control
+                    .send(WorkerRequestControl {
+                        request_id,
+                        identity: self.identity,
+                        input: self.input.clone(),
+                    })
+                    .map_err(|_| RuntimeError::ControlReceiverClosed)?;
+            }
             let mut sequence = ResponseSequence::new(request_id, self.identity);
             while !sequence.is_reusable() {
                 let frame = read_required(&mut self.stdout).await?;
@@ -473,9 +720,12 @@ impl ChildWorker {
                 Err(RuntimeError::RequestCancelled)
             }
         };
-
         match result {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                self.input.deactivate(request_id, self.identity).await?;
+
+                Ok(())
+            }
             Err(operation) => match self.kill_and_reap().await {
                 Ok(()) => Err(operation),
                 Err(cleanup) => Err(RuntimeError::Cleanup {
@@ -499,6 +749,8 @@ impl ChildWorker {
     /// Stops and reaps this exact child, escalating after the grace period.
     pub(crate) async fn stop(&mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
         if !self.live {
+            self.close_input().await;
+
             return self
                 .process_faults
                 .wait(&mut self.child)
@@ -506,7 +758,7 @@ impl ChildWorker {
                 .map_err(RuntimeError::from);
         }
 
-        self.stdin.take();
+        self.close_input().await;
 
         match tokio::time::timeout(grace, self.process_faults.wait(&mut self.child)).await {
             Ok(status) => {
@@ -529,16 +781,26 @@ impl ChildWorker {
         if self.live {
             if self.process_faults.try_wait(&mut self.child)?.is_some() {
                 self.live = false;
+                self.close_input().await;
 
                 return Ok(());
             }
 
             self.process_faults.kill(&mut self.child).await?;
             self.process_faults.wait(&mut self.child).await?;
+            self.close_input().await;
             self.live = false;
         }
 
         Ok(())
+    }
+
+    async fn close_input(&mut self) {
+        self.input.close().await;
+
+        if let Some(owner) = self.input_owner.take() {
+            let _ = owner.await;
+        }
     }
 }
 
@@ -550,10 +812,30 @@ pub async fn serve_router(
 ) -> Result<(), RuntimeError> {
     let service = router.into_make_service_with_connect_info::<AcceptedSocketFacts>();
 
-    axum::serve(listener, service)
+    axum::serve(NoDelayTcpListener(listener), service)
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(RuntimeError::Serve)
+}
+
+pub(crate) struct NoDelayTcpListener(TcpListener);
+
+impl Listener for NoDelayTcpListener {
+    type Io = TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (stream, address) = Listener::accept(&mut self.0).await;
+            if stream.set_nodelay(true).is_ok() {
+                return (stream, address);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
 }
 
 /// Concrete host runtime failure.
@@ -596,6 +878,14 @@ pub enum RuntimeError {
     DeadlineOverflow(TimeoutPhase),
     /// The request response receiver was dropped before completion.
     ResponseReceiverClosed,
+    /// The request control receiver was dropped before handoff.
+    ControlReceiverClosed,
+    /// The dedicated worker input owner is no longer available.
+    InputWriterClosed,
+    /// A new request was submitted before the prior input epoch completed.
+    RequestControlActive,
+    /// The request owning a cooperative control handle already completed.
+    RequestControlInactive,
     /// The runtime supervisor is no longer available.
     SupervisorClosed,
     /// No worker generation can service admitted work.
@@ -681,6 +971,16 @@ impl std::fmt::Display for RuntimeError {
             }
             Self::ResponseReceiverClosed => {
                 formatter.write_str("worker response receiver closed before completion")
+            }
+            Self::ControlReceiverClosed => {
+                formatter.write_str("worker control receiver closed before handoff")
+            }
+            Self::InputWriterClosed => formatter.write_str("worker input writer is closed"),
+            Self::RequestControlActive => {
+                formatter.write_str("worker input already has an active request")
+            }
+            Self::RequestControlInactive => {
+                formatter.write_str("worker request control is no longer active")
             }
             Self::SupervisorClosed => formatter.write_str("worker supervisor is unavailable"),
             Self::WorkerUnavailable => formatter.write_str("no worker is available"),
@@ -803,6 +1103,12 @@ async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
 ) -> Result<(), RuntimeError> {
+    let bytes = encode_frame(value)?;
+
+    write_encoded_frame(writer, &bytes).await
+}
+
+fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
     let bytes = serde_json::to_vec(value).map_err(ProtocolError::from)?;
 
     if bytes.len() > DEFAULT_FRAME_LIMIT {
@@ -813,10 +1119,17 @@ async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
         .into());
     }
 
+    Ok(bytes)
+}
+
+async fn write_encoded_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    bytes: &[u8],
+) -> Result<(), RuntimeError> {
     writer
         .write_all(&(bytes.len() as u32).to_be_bytes())
         .await?;
-    writer.write_all(&bytes).await?;
+    writer.write_all(bytes).await?;
     writer.flush().await?;
 
     Ok(())
@@ -854,6 +1167,223 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn accepted_tcp_socket_has_nodelay_before_handoff() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
+        let address = listener.local_addr().expect("listener address");
+        let mut listener = NoDelayTcpListener(listener);
+        let client = tokio::spawn(TcpStream::connect(address));
+        let (accepted, peer) = Listener::accept(&mut listener).await;
+
+        assert_eq!(
+            peer,
+            client
+                .await
+                .expect("client task")
+                .expect("client")
+                .local_addr()
+                .expect("client address")
+        );
+        assert!(accepted.nodelay().expect("TCP_NODELAY state"));
+    }
+
+    fn input_identity() -> WorkerIdentity {
+        WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN)
+    }
+
+    fn input_process(
+        delayed_read: bool,
+    ) -> (
+        Child,
+        ChildStdout,
+        WorkerInputWriter,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(if delayed_read {
+                "sleep 0.1; cat"
+            } else {
+                "cat"
+            })
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("input process");
+        let stdin = child.stdin.take().expect("input stdin");
+        let stdout = child.stdout.take().expect("input stdout");
+        let (input, owner) = WorkerInputWriter::spawn(stdin);
+
+        (child, stdout, input, owner)
+    }
+
+    #[tokio::test]
+    async fn queued_control_after_deactivation_emits_no_frame() {
+        let (mut child, mut stdout, input, owner) = input_process(false);
+        let identity = input_identity();
+        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+        input
+            .start_request(7, identity, &request)
+            .await
+            .expect("start request");
+        let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
+        let control = WorkerRequestControl {
+            request_id: 7,
+            identity,
+            input: input.clone(),
+        };
+        let (entered, release) = input.pause().await.expect("pause input owner");
+        entered.await.expect("input owner paused");
+        let (result, response) = oneshot::channel();
+        input
+            .send(WorkerInputCommand::Deactivate {
+                request_id: 7,
+                identity,
+                result,
+            })
+            .await
+            .expect("queue deactivation");
+        let queued_control =
+            tokio::spawn(async move { control.send(WorkerControlAction::HostAbort).await });
+        tokio::task::yield_now().await;
+        release.send(()).expect("release input owner");
+
+        response
+            .await
+            .expect("deactivation result")
+            .expect("deactivate request");
+        assert!(matches!(
+            queued_control.await.expect("control task"),
+            Err(RuntimeError::RequestControlInactive)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stdout.read_u8())
+                .await
+                .is_err(),
+            "inactive control emitted bytes"
+        );
+
+        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+        input
+            .start_request(8, identity, &next)
+            .await
+            .expect("start next request");
+        let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+            .await
+            .expect("next request frame");
+        assert_eq!(decoded.request_id(), 8);
+        input
+            .deactivate(8, identity)
+            .await
+            .expect("deactivate next");
+        input.close().await;
+        owner.await.expect("input owner");
+        child.wait().await.expect("input process exit");
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
+        let (mut child, mut stdout, input, owner) = input_process(true);
+        let identity = input_identity();
+        let request = WorkerInputFrame::request(7, identity, None, vec![u8::MAX; 1024 * 1024]);
+        let request_input = input.clone();
+        let send =
+            tokio::spawn(async move { request_input.start_request(7, identity, &request).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        send.abort();
+        assert!(send.await.expect_err("send task cancelled").is_cancelled());
+
+        let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+            .await
+            .expect("complete request frame");
+        assert_eq!(decoded.request_id(), 7);
+        input
+            .deactivate(7, identity)
+            .await
+            .expect("deactivate cancelled caller request");
+
+        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+        input
+            .start_request(8, identity, &next)
+            .await
+            .expect("start next request");
+        let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+            .await
+            .expect("next request frame");
+        assert_eq!(decoded.request_id(), 8);
+        input
+            .deactivate(8, identity)
+            .await
+            .expect("deactivate next");
+        input.close().await;
+        owner.await.expect("input owner");
+        child.wait().await.expect("input process exit");
+    }
+
+    #[tokio::test]
+    async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
+        let (mut child, mut stdout, input, owner) = input_process(false);
+        let identity = input_identity();
+        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+        input
+            .start_request(7, identity, &request)
+            .await
+            .expect("start request");
+        let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
+        let (entered, release) = input.pause().await.expect("pause input owner");
+        entered.await.expect("input owner paused");
+        let control = WorkerRequestControl {
+            request_id: 7,
+            identity,
+            input: input.clone(),
+        };
+        let send =
+            tokio::spawn(async move { control.send(WorkerControlAction::ClientClosed).await });
+
+        while input.commands.capacity() == WORKER_INPUT_CAPACITY {
+            tokio::task::yield_now().await;
+        }
+
+        send.abort();
+        assert!(send.await.expect_err("send task cancelled").is_cancelled());
+        release.send(()).expect("release input owner");
+
+        let decoded: WorkerInputFrame<()> = read_required(&mut stdout)
+            .await
+            .expect("complete control frame");
+        assert!(matches!(
+            decoded,
+            WorkerInputFrame::Control {
+                request_id: 7,
+                action: WorkerControlAction::ClientClosed,
+                ..
+            }
+        ));
+        input
+            .deactivate(7, identity)
+            .await
+            .expect("deactivate request");
+
+        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+        input
+            .start_request(8, identity, &next)
+            .await
+            .expect("start next request");
+        let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
+            .await
+            .expect("next request frame");
+        assert_eq!(decoded.request_id(), 8);
+        input
+            .deactivate(8, identity)
+            .await
+            .expect("deactivate next");
+        input.close().await;
+        owner.await.expect("input owner");
+        child.wait().await.expect("input process exit");
+    }
 
     #[tokio::test]
     async fn spawn_failure_returns_exact_live_child_without_inline_cleanup() {

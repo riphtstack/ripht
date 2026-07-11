@@ -1,0 +1,941 @@
+use std::io::Write;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use ripht_php_sapi::{
+    AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
+    SyslogLevel,
+};
+use ripht_server::{
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerAbortReason, WorkerExecutionMessage,
+    WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame,
+    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
+    write_frame,
+};
+use thiserror::Error;
+
+use crate::CompletedRequest;
+
+/// Default maximum body retained for an ordinary buffered response.
+pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
+
+struct ResponseHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct ResponseState {
+    head: Option<ResponseHead>,
+    body: Vec<u8>,
+    streaming: bool,
+    head_sent: bool,
+    finished: bool,
+    aborted: bool,
+    failure: Option<WorkerResponseError>,
+}
+
+struct Shared<W> {
+    request_id: u64,
+    identity: WorkerIdentity,
+    buffer_limit: usize,
+    frame_limit: usize,
+    writer: Mutex<W>,
+    state: Mutex<ResponseState>,
+}
+
+/// Request-scoped owner that emits the terminal report after PHP cleanup.
+pub struct WorkerResponseSession<W> {
+    shared: Arc<Shared<W>>,
+    sink_available: bool,
+}
+
+impl<W> WorkerResponseSession<W>
+where
+    W: Write + 'static,
+{
+    /// Creates a response session with the default ordinary-response buffer limit.
+    pub fn new(writer: W, request_id: u64, identity: WorkerIdentity) -> Self {
+        Self::with_buffer_limit(writer, request_id, identity, DEFAULT_RESPONSE_BUFFER_LIMIT)
+    }
+
+    /// Creates a response session with an explicit ordinary-response buffer limit.
+    pub fn with_buffer_limit(
+        writer: W,
+        request_id: u64,
+        identity: WorkerIdentity,
+        buffer_limit: usize,
+    ) -> Self {
+        Self::with_limits(
+            writer,
+            request_id,
+            identity,
+            buffer_limit,
+            DEFAULT_FRAME_LIMIT,
+        )
+    }
+
+    fn with_limits(
+        writer: W,
+        request_id: u64,
+        identity: WorkerIdentity,
+        buffer_limit: usize,
+        frame_limit: usize,
+    ) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                request_id,
+                identity,
+                buffer_limit,
+                frame_limit,
+                writer: Mutex::new(writer),
+                state: Mutex::new(ResponseState::default()),
+            }),
+            sink_available: true,
+        }
+    }
+
+    /// Takes the sole sink passed to `RiphtSapi::execute_with_sink_and_options`.
+    pub fn take_sink(&mut self) -> Result<WorkerResponseSink<W>, WorkerResponseError> {
+        if !self.sink_available {
+            return Err(WorkerResponseError::SinkAlreadyTaken);
+        }
+        self.sink_available = false;
+
+        Ok(WorkerResponseSink {
+            shared: Arc::clone(&self.shared),
+        })
+    }
+
+    /// Emits `RequestDone` from the public SAPI report after PHP cleanup completes.
+    pub fn complete(
+        self,
+        report: ExecutionReport,
+        completed: CompletedRequest,
+    ) -> Result<WorkerExecutionReport, WorkerResponseError> {
+        if completed.request_id() != self.shared.request_id
+            || completed.identity() != self.shared.identity
+        {
+            return Err(WorkerResponseError::CompletionIdentity);
+        }
+        let report = worker_report(report)?;
+        let mut state = lock(&self.shared.state)?;
+
+        if let Some(error) = state.failure.take() {
+            return Err(error);
+        }
+        if !state.finished && !state.aborted {
+            return Err(WorkerResponseError::ResponseOpen);
+        }
+        drop(state);
+
+        emit(
+            &self.shared,
+            &WorkerResponseFrame::RequestDone {
+                request_id: self.shared.request_id,
+                identity: self.shared.identity,
+                report: report.clone(),
+                shutdown: None,
+            },
+        )?;
+
+        Ok(report)
+    }
+}
+
+/// Public SAPI sink that projects one response onto worker protocol frames.
+pub struct WorkerResponseSink<W> {
+    shared: Arc<Shared<W>>,
+}
+
+impl<W> WorkerResponseSink<W>
+where
+    W: Write + 'static,
+{
+    fn emit(&self, frame: &WorkerResponseFrame) -> SinkResult {
+        match emit(&self.shared, frame) {
+            Ok(()) => SinkResult::Continue,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                SinkResult::Abort
+            }
+        }
+    }
+
+    fn ensure_head(&mut self) -> SinkResult {
+        let needs_head = match lock(&self.shared.state) {
+            Ok(state) => state.head.is_none() && !state.head_sent,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
+
+        if needs_head {
+            self.send_headers(200, &[])
+        } else {
+            SinkResult::Continue
+        }
+    }
+
+    fn abort_reason(reason: AbortReason) -> WorkerAbortReason {
+        match reason {
+            AbortReason::ClientClosed => WorkerAbortReason::ClientClosed,
+            AbortReason::SinkFailure => WorkerAbortReason::SinkFailure,
+            AbortReason::HostAbort => WorkerAbortReason::HostAbort,
+            AbortReason::DeadlineExceeded => WorkerAbortReason::DeadlineExceeded,
+            _ => WorkerAbortReason::SinkFailure,
+        }
+    }
+
+    fn emit_body(&self, mut bytes: &[u8]) -> SinkResult {
+        while !bytes.is_empty() {
+            let length = match body_chunk_length(&self.shared, bytes) {
+                Ok(length) => length,
+                Err(error) => {
+                    record_failure(&self.shared, error);
+                    return SinkResult::Abort;
+                }
+            };
+            let result = self.emit(&WorkerResponseFrame::Body {
+                request_id: self.shared.request_id,
+                identity: self.shared.identity,
+                bytes: bytes[..length].to_vec(),
+            });
+            if result != SinkResult::Continue {
+                return result;
+            }
+            bytes = &bytes[length..];
+        }
+
+        SinkResult::Continue
+    }
+}
+
+impl<W> ResponseSink for WorkerResponseSink<W>
+where
+    W: Write + 'static,
+{
+    fn send_headers(&mut self, status: u16, headers: &[ResponseHeader]) -> SinkResult {
+        let head = ResponseHead {
+            status,
+            headers: headers
+                .iter()
+                .map(|header| (header.name().to_string(), header.value().to_string()))
+                .collect(),
+        };
+        let streaming = is_event_stream(&head.headers);
+        let mut state = match lock(&self.shared.state) {
+            Ok(state) => state,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
+
+        if state.finished {
+            return SinkResult::Closed;
+        }
+        if state.aborted || state.failure.is_some() {
+            return SinkResult::Abort;
+        }
+        if state.head.is_some() || state.head_sent {
+            return SinkResult::Continue;
+        }
+
+        state.streaming = streaming;
+        if !streaming {
+            state.head = Some(head);
+            return SinkResult::Continue;
+        }
+        state.head_sent = true;
+        drop(state);
+
+        self.emit(&head_frame(&self.shared, head))
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> SinkResult {
+        if bytes.is_empty() {
+            return SinkResult::Continue;
+        }
+        let result = self.ensure_head();
+        if result != SinkResult::Continue {
+            return result;
+        }
+
+        let mut state = match lock(&self.shared.state) {
+            Ok(state) => state,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
+        if state.finished {
+            return SinkResult::Closed;
+        }
+        if state.aborted || state.failure.is_some() {
+            return SinkResult::Abort;
+        }
+        if state.streaming {
+            drop(state);
+            return self.emit_body(bytes);
+        }
+
+        let Some(body_length) = state.body.len().checked_add(bytes.len()) else {
+            return SinkResult::Abort;
+        };
+        if body_length > self.shared.buffer_limit {
+            return SinkResult::Abort;
+        }
+
+        state.body.extend_from_slice(bytes);
+        SinkResult::Continue
+    }
+
+    fn flush(&mut self) -> SinkResult {
+        let state = match lock(&self.shared.state) {
+            Ok(state) => state,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
+        if state.finished {
+            return SinkResult::Closed;
+        }
+        if state.aborted || state.failure.is_some() {
+            return SinkResult::Abort;
+        }
+        if state.streaming {
+            drop(state);
+            return self.emit(&WorkerResponseFrame::Flush {
+                request_id: self.shared.request_id,
+                identity: self.shared.identity,
+            });
+        }
+        drop(state);
+
+        match lock(&self.shared.writer)
+            .and_then(|mut writer| writer.flush().map_err(WorkerResponseError::Io))
+        {
+            Ok(()) => SinkResult::Continue,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                SinkResult::Abort
+            }
+        }
+    }
+
+    fn finish(&mut self) -> SinkResult {
+        let result = self.ensure_head();
+        if result != SinkResult::Continue {
+            return result;
+        }
+        let mut state = match lock(&self.shared.state) {
+            Ok(state) => state,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
+        if state.finished {
+            return SinkResult::Closed;
+        }
+        if state.aborted || state.failure.is_some() {
+            return SinkResult::Abort;
+        }
+
+        let streaming = state.streaming;
+        let head = state.head.take();
+        let body = std::mem::take(&mut state.body);
+        drop(state);
+
+        if let Some(head) = head {
+            let result = self.emit(&head_frame(&self.shared, head));
+            if result != SinkResult::Continue {
+                return result;
+            }
+        }
+        if !streaming && !body.is_empty() {
+            let result = self.emit_body(&body);
+            if result != SinkResult::Continue {
+                return result;
+            }
+        }
+        let result = self.emit(&WorkerResponseFrame::ResponseEnd {
+            request_id: self.shared.request_id,
+            identity: self.shared.identity,
+            shutdown: None,
+        });
+        if result == SinkResult::Continue
+            && let Ok(mut state) = self.shared.state.lock()
+        {
+            state.finished = true;
+        }
+
+        result
+    }
+
+    fn abort(&mut self, reason: AbortReason) {
+        let state = match lock(&self.shared.state) {
+            Ok(state) => state,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return;
+            }
+        };
+        if state.finished || state.aborted {
+            return;
+        }
+
+        let frame = WorkerResponseFrame::ResponseAbort {
+            request_id: self.shared.request_id,
+            identity: self.shared.identity,
+            reason: Self::abort_reason(reason),
+        };
+        drop(state);
+
+        if self.emit(&frame) == SinkResult::Continue
+            && let Ok(mut state) = self.shared.state.lock()
+        {
+            state.aborted = true;
+        }
+    }
+
+    fn is_finished(&self) -> bool {
+        self.shared
+            .state
+            .lock()
+            .map(|state| state.finished || state.aborted)
+            .unwrap_or(true)
+    }
+}
+
+fn head_frame<W>(shared: &Shared<W>, head: ResponseHead) -> WorkerResponseFrame {
+    WorkerResponseFrame::Head {
+        request_id: shared.request_id,
+        identity: shared.identity,
+        status: head.status,
+        headers: head.headers,
+        shutdown: None,
+    }
+}
+
+fn emit<W>(shared: &Shared<W>, frame: &WorkerResponseFrame) -> Result<(), WorkerResponseError>
+where
+    W: Write,
+{
+    let mut writer = lock(&shared.writer)?;
+    write_frame(&mut *writer, frame).map_err(WorkerResponseError::Protocol)
+}
+
+fn body_chunk_length<W>(shared: &Shared<W>, bytes: &[u8]) -> Result<usize, WorkerResponseError> {
+    let capacity = worker_body_frame_chunk_capacity_with_limit(
+        shared.request_id,
+        shared.identity,
+        shared.frame_limit,
+    )?;
+    let length = bytes.len().min(capacity);
+    validate_worker_body_frame_size_with_limit(
+        shared.request_id,
+        shared.identity,
+        &bytes[..length],
+        shared.frame_limit,
+    )?;
+
+    Ok(length)
+}
+
+fn record_failure<W>(shared: &Shared<W>, error: WorkerResponseError) {
+    if let Ok(mut state) = shared.state.lock()
+        && state.failure.is_none()
+    {
+        state.failure = Some(error);
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, WorkerResponseError> {
+    mutex.lock().map_err(|_| WorkerResponseError::StatePoisoned)
+}
+
+fn is_event_stream(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-type")
+            && value
+                .split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|mime| mime.eq_ignore_ascii_case("text/event-stream"))
+    })
+}
+
+fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, WorkerResponseError> {
+    Ok(WorkerExecutionReport {
+        status_code: report.status_code,
+        exit_status: report.exit_status,
+        php_success: report.php_success,
+        finalized_early: report.finalized_early,
+        aborted: report.aborted,
+        client_closed: report.client_closed,
+        timed_out: report.timed_out,
+        post_finish_duration_ns: report.post_finish_duration.map(duration_ns),
+        abort_reason: report.abort_reason.map(worker_abort_reason).transpose()?,
+        messages: report.messages.into_iter().map(worker_message).collect(),
+    })
+}
+
+fn duration_ns(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn worker_abort_reason(reason: AbortReason) -> Result<WorkerAbortReason, WorkerResponseError> {
+    match reason {
+        AbortReason::ClientClosed => Ok(WorkerAbortReason::ClientClosed),
+        AbortReason::SinkFailure => Ok(WorkerAbortReason::SinkFailure),
+        AbortReason::HostAbort => Ok(WorkerAbortReason::HostAbort),
+        AbortReason::DeadlineExceeded => Ok(WorkerAbortReason::DeadlineExceeded),
+        _ => Err(WorkerResponseError::UnsupportedAbortReason),
+    }
+}
+
+fn worker_message(message: ExecutionMessage) -> WorkerExecutionMessage {
+    WorkerExecutionMessage {
+        level: match message.level {
+            SyslogLevel::Emergency => WorkerMessageLevel::Emergency,
+            SyslogLevel::Alert => WorkerMessageLevel::Alert,
+            SyslogLevel::Critical => WorkerMessageLevel::Critical,
+            SyslogLevel::Error => WorkerMessageLevel::Error,
+            SyslogLevel::Warning => WorkerMessageLevel::Warning,
+            SyslogLevel::Notice => WorkerMessageLevel::Notice,
+            SyslogLevel::Info => WorkerMessageLevel::Info,
+            SyslogLevel::Debug => WorkerMessageLevel::Debug,
+        },
+        message: message.message,
+    }
+}
+
+#[non_exhaustive]
+#[derive(Debug, Error)]
+/// Failure while projecting a public SAPI response onto worker protocol frames.
+pub enum WorkerResponseError {
+    /// The response writer failed outside protocol serialization.
+    #[error("worker response writer failed: {0}")]
+    Io(#[source] std::io::Error),
+    /// Worker protocol serialization or I/O failed.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    /// The shared response state or writer lock was poisoned.
+    #[error("worker response state is poisoned")]
+    StatePoisoned,
+    /// PHP cleanup completed before the response reached a terminal state.
+    #[error("worker response remained open after PHP cleanup")]
+    ResponseOpen,
+    /// A future SAPI abort classification has no stable worker-wire mapping.
+    #[error("SAPI abort reason is not supported by this worker protocol")]
+    UnsupportedAbortReason,
+    /// Cleanup proof belongs to a different request or worker generation.
+    #[error("worker response completion identity does not match the session")]
+    CompletionIdentity,
+    /// This request session already handed its response sink to an executor.
+    #[error("worker response sink has already been taken")]
+    SinkAlreadyTaken,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Cursor};
+    use std::num::{NonZeroU32, NonZeroU64};
+    use std::sync::{Arc, Mutex};
+
+    use ripht_server::{WorkerResponseFrame, read_frame};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter {
+        bytes: Arc<Mutex<Vec<u8>>>,
+        fail_write: bool,
+        fail_flush: bool,
+    }
+
+    impl SharedWriter {
+        fn frames(&self) -> Vec<WorkerResponseFrame> {
+            let bytes = self.bytes.lock().expect("writer bytes").clone();
+            let mut cursor = Cursor::new(bytes);
+            let mut frames = Vec::new();
+
+            while let Some(frame) = read_frame(&mut cursor).expect("response frame") {
+                frames.push(frame);
+            }
+
+            frames
+        }
+    }
+
+    impl Write for SharedWriter {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.fail_write {
+                return Err(io::Error::other("injected write failure"));
+            }
+
+            self.bytes
+                .lock()
+                .expect("writer bytes")
+                .extend_from_slice(bytes);
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail_flush {
+                return Err(io::Error::other("injected flush failure"));
+            }
+
+            Ok(())
+        }
+    }
+
+    fn identity() -> WorkerIdentity {
+        WorkerIdentity::new(
+            4,
+            NonZeroU64::new(2).expect("generation"),
+            NonZeroU32::new(42).expect("pid"),
+        )
+    }
+
+    #[test]
+    fn ordinary_response_buffers_one_body_until_finish() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let headers = [
+            ResponseHeader::new("set-cookie", "one=1"),
+            ResponseHeader::new("set-cookie", "two=2"),
+            ResponseHeader::new("content-type", "text/plain"),
+        ];
+
+        assert_eq!(sink.send_headers(201, &headers), SinkResult::Continue);
+        assert_eq!(sink.write(b"alpha"), SinkResult::Continue);
+        assert_eq!(sink.flush(), SinkResult::Continue);
+        assert_eq!(sink.write(b"omega"), SinkResult::Continue);
+        assert!(writer.frames().is_empty());
+        assert_eq!(sink.finish(), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Closed);
+        assert_eq!(sink.write(b"late"), SinkResult::Closed);
+
+        let frames = writer.frames();
+        assert_eq!(frames.len(), 3);
+        assert!(matches!(
+            &frames[0],
+            WorkerResponseFrame::Head { status: 201, headers, .. }
+                if headers == &[
+                    ("set-cookie".to_string(), "one=1".to_string()),
+                    ("set-cookie".to_string(), "two=2".to_string()),
+                    ("content-type".to_string(), "text/plain".to_string()),
+                ]
+        ));
+        assert!(matches!(
+            &frames[1],
+            WorkerResponseFrame::Body { bytes, .. } if bytes == b"alphaomega"
+        ));
+        assert!(matches!(frames[2], WorkerResponseFrame::ResponseEnd { .. }));
+    }
+
+    #[test]
+    fn session_cannot_mint_concurrent_response_sinks() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("first response sink");
+
+        assert!(matches!(
+            session.take_sink(),
+            Err(WorkerResponseError::SinkAlreadyTaken)
+        ));
+        assert_eq!(sink.write(b"owned"), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+        assert!(matches!(
+            &writer.frames()[..],
+            [
+                WorkerResponseFrame::Head { .. },
+                WorkerResponseFrame::Body { bytes, .. },
+                WorkerResponseFrame::ResponseEnd { .. },
+            ] if bytes == b"owned"
+        ));
+    }
+
+    #[test]
+    fn finish_without_headers_synthesizes_empty_200_response() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.write(b""), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let frames = writer.frames();
+        assert_eq!(frames.len(), 2);
+        assert!(matches!(
+            &frames[0],
+            WorkerResponseFrame::Head { status: 200, headers, .. } if headers.is_empty()
+        ));
+        assert!(matches!(frames[1], WorkerResponseFrame::ResponseEnd { .. }));
+    }
+
+    #[test]
+    fn event_stream_emits_head_body_and_flush_incrementally() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let headers = [ResponseHeader::new(
+            "Content-Type",
+            "Text/Event-Stream; charset=utf-8",
+        )];
+
+        assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+        assert_eq!(sink.write(b"data: one\n\n"), SinkResult::Continue);
+        assert_eq!(sink.flush(), SinkResult::Continue);
+        assert_eq!(sink.write(b"data: two\n\n"), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let frames = writer.frames();
+        assert_eq!(frames.len(), 5);
+        assert!(matches!(frames[0], WorkerResponseFrame::Head { .. }));
+        assert!(matches!(frames[1], WorkerResponseFrame::Body { .. }));
+        assert!(matches!(frames[2], WorkerResponseFrame::Flush { .. }));
+        assert!(matches!(frames[3], WorkerResponseFrame::Body { .. }));
+        assert!(matches!(frames[4], WorkerResponseFrame::ResponseEnd { .. }));
+    }
+
+    #[test]
+    fn event_stream_substring_does_not_enable_streaming() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let headers = [ResponseHeader::new(
+            "content-type",
+            "application/text/event-stream",
+        )];
+
+        assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+        assert_eq!(sink.write(b"buffered"), SinkResult::Continue);
+        assert!(writer.frames().is_empty());
+    }
+
+    #[test]
+    fn buffer_limit_and_explicit_abort_emit_only_response_abort() {
+        let writer = SharedWriter::default();
+        let mut session =
+            WorkerResponseSession::with_buffer_limit(writer.clone(), 7, identity(), 4);
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.write(b"12345"), SinkResult::Abort);
+        sink.abort(AbortReason::SinkFailure);
+        assert!(sink.is_finished());
+        assert_eq!(sink.finish(), SinkResult::Abort);
+
+        let frames = writer.frames();
+        assert_eq!(frames.len(), 1);
+        assert!(matches!(
+            frames[0],
+            WorkerResponseFrame::ResponseAbort {
+                reason: WorkerAbortReason::SinkFailure,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn ordinary_flush_failure_is_a_terminal_sink_failure() {
+        let writer = SharedWriter {
+            fail_flush: true,
+            ..SharedWriter::default()
+        };
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.write(b"buffered"), SinkResult::Continue);
+        assert_eq!(sink.flush(), SinkResult::Abort);
+        sink.abort(AbortReason::SinkFailure);
+        assert_eq!(sink.finish(), SinkResult::Abort);
+        assert!(!sink.is_finished());
+    }
+
+    #[test]
+    fn writer_failure_cannot_manufacture_a_terminal_response() {
+        let writer = SharedWriter {
+            fail_write: true,
+            ..SharedWriter::default()
+        };
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let headers = [ResponseHeader::new("content-type", "text/event-stream")];
+
+        assert_eq!(sink.send_headers(200, &headers), SinkResult::Abort);
+        sink.abort(AbortReason::SinkFailure);
+        assert_eq!(sink.finish(), SinkResult::Abort);
+        assert!(!sink.is_finished());
+        assert!(writer.frames().is_empty());
+    }
+
+    #[test]
+    fn successful_stream_can_abort_once_without_late_end() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+        let headers = [ResponseHeader::new("content-type", "text/event-stream")];
+
+        assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+        assert_eq!(sink.write(b"data: visible\n\n"), SinkResult::Continue);
+        sink.abort(AbortReason::HostAbort);
+        sink.abort(AbortReason::SinkFailure);
+        assert_eq!(sink.write(b"late"), SinkResult::Abort);
+        assert_eq!(sink.finish(), SinkResult::Abort);
+
+        let frames = writer.frames();
+        assert!(matches!(
+            &frames[..],
+            [
+                WorkerResponseFrame::Head { .. },
+                WorkerResponseFrame::Body { .. },
+                WorkerResponseFrame::ResponseAbort {
+                    reason: WorkerAbortReason::HostAbort,
+                    ..
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn worst_case_bytes_split_without_exceeding_raw_or_encoded_limits() {
+        for streaming in [false, true] {
+            let writer = SharedWriter::default();
+            let mut session =
+                WorkerResponseSession::with_limits(writer.clone(), 7, identity(), 64, 160);
+            let mut sink = session.take_sink().expect("response sink");
+            let content_type = if streaming {
+                "text/event-stream"
+            } else {
+                "application/octet-stream"
+            };
+            let headers = [ResponseHeader::new("content-type", content_type)];
+            let body = vec![u8::MAX; 64];
+
+            assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+            assert_eq!(sink.write(&body[..31]), SinkResult::Continue);
+            assert_eq!(sink.write(&body[31..]), SinkResult::Continue);
+            let overflow = sink.write(&[u8::MAX]);
+            if streaming {
+                assert_eq!(overflow, SinkResult::Continue);
+                assert_eq!(sink.finish(), SinkResult::Continue);
+            } else {
+                assert_eq!(overflow, SinkResult::Abort);
+                sink.abort(AbortReason::SinkFailure);
+            }
+
+            let frames = writer.frames();
+            let chunks = frames
+                .iter()
+                .filter_map(|frame| match frame {
+                    WorkerResponseFrame::Body { bytes, .. } => Some(bytes),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            if streaming {
+                assert!(chunks.len() > 2);
+                let mut expected = body.clone();
+                expected.push(u8::MAX);
+                let actual = chunks
+                    .iter()
+                    .flat_map(|chunk| chunk.iter().copied())
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected);
+            } else {
+                assert!(chunks.is_empty(), "ordinary body escaped before finish");
+            }
+            for chunk in chunks {
+                validate_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
+                    .expect("bounded body frame");
+            }
+        }
+    }
+
+    #[test]
+    fn ordinary_finish_splits_worst_case_bytes_after_semantic_buffering() {
+        let writer = SharedWriter::default();
+        let mut session =
+            WorkerResponseSession::with_limits(writer.clone(), 7, identity(), 64, 160);
+        let mut sink = session.take_sink().expect("response sink");
+        let body = vec![u8::MAX; 64];
+
+        assert_eq!(sink.write(&body), SinkResult::Continue);
+        assert!(writer.frames().is_empty());
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let frames = writer.frames();
+        let chunks = frames
+            .iter()
+            .filter_map(|frame| match frame {
+                WorkerResponseFrame::Body { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(chunks.len() > 1);
+        let actual = chunks
+            .iter()
+            .flat_map(|chunk| chunk.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, body);
+        for chunk in chunks {
+            validate_worker_body_frame_size_with_limit(7, identity(), chunk, 160)
+                .expect("bounded body frame");
+        }
+        assert!(matches!(
+            frames.last(),
+            Some(WorkerResponseFrame::ResponseEnd { .. })
+        ));
+    }
+
+    #[test]
+    fn execution_message_and_duration_mappings_are_exact() {
+        for (level, expected) in [
+            (SyslogLevel::Emergency, WorkerMessageLevel::Emergency),
+            (SyslogLevel::Alert, WorkerMessageLevel::Alert),
+            (SyslogLevel::Critical, WorkerMessageLevel::Critical),
+            (SyslogLevel::Error, WorkerMessageLevel::Error),
+            (SyslogLevel::Warning, WorkerMessageLevel::Warning),
+            (SyslogLevel::Notice, WorkerMessageLevel::Notice),
+            (SyslogLevel::Info, WorkerMessageLevel::Info),
+            (SyslogLevel::Debug, WorkerMessageLevel::Debug),
+        ] {
+            let mapped = worker_message(ExecutionMessage::new(level, level.as_str()));
+            assert_eq!(mapped.level, expected);
+            assert_eq!(mapped.message, level.as_str());
+        }
+
+        assert_eq!(duration_ns(std::time::Duration::from_nanos(17)), 17);
+        assert_eq!(duration_ns(std::time::Duration::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn event_stream_is_not_capped_by_the_ordinary_buffer_limit() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::with_limits(writer.clone(), 7, identity(), 4, 160);
+        let mut sink = session.take_sink().expect("response sink");
+        let headers = [ResponseHeader::new("content-type", "text/event-stream")];
+
+        assert_eq!(sink.send_headers(200, &headers), SinkResult::Continue);
+        assert_eq!(sink.write(b"1234"), SinkResult::Continue);
+        assert_eq!(sink.write(b"5678"), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let body = writer
+            .frames()
+            .into_iter()
+            .filter_map(|frame| match frame {
+                WorkerResponseFrame::Body { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+        assert_eq!(body, b"12345678");
+    }
+}

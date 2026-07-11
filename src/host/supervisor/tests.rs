@@ -556,6 +556,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
                 cancel_tx,
                 cancelled,
                 completion,
+                worker_control: None,
                 _permit: permit,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             },

@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -11,7 +12,7 @@ use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
     validate_worker_request_size_with_limit,
 };
-use crate::runtime::{RuntimeError, WorkerCommand};
+use crate::runtime::{RuntimeError, WorkerCommand, WorkerRequestControl};
 use crate::{
     ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
     WorkerCount, WorkerPool, WorkerState, WorkerStatus,
@@ -26,6 +27,16 @@ pub trait RuntimeAdapter<Request>: Sized {
 
     /// Projects a host request into the worker protocol payload.
     fn project(&mut self, request: Request) -> Result<Self::Payload, RuntimeError>;
+
+    /// Reports whether this adapter consumes a cooperative control handle.
+    fn accepts_control(&self) -> bool {
+        false
+    }
+
+    /// Receives a request-bound control sender when [`Self::accepts_control`] is true.
+    fn control(&mut self, _control: WorkerRequestControl) -> Result<(), RuntimeError> {
+        Ok(())
+    }
 
     /// Consumes one identity- and sequence-validated response frame.
     fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError>;
@@ -43,6 +54,8 @@ pub struct HostStatus {
     pub workers: Vec<WorkerStatus>,
     /// Number of admitted requests awaiting a lease.
     pub queued: usize,
+    /// Detached response-completion failures observed by the host.
+    pub background_failures: u64,
 }
 
 /// Completed shutdown state and requests not dispatched before termination.
@@ -66,7 +79,25 @@ pub struct HostRuntime<I, P> {
     capacity: Arc<AdmissionCapacity>,
     request_timeout: Duration,
     frame_limit: usize,
+    background_failures: BackgroundFailures,
     _init: Arc<I>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BackgroundFailures(Arc<AtomicU64>);
+
+impl BackgroundFailures {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub(crate) fn record(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 pub(crate) struct AdmissionReservation {
@@ -181,6 +212,7 @@ where
             .checked_add(config.queue().get() as usize)
             .ok_or(RuntimeError::TooManyCommands)?;
         let capacity = AdmissionCapacity::new(total_capacity);
+        let background_failures = BackgroundFailures::new();
         let request_timeout = config.request_timeout();
         let (admission, admission_rx) = mpsc::unbounded_channel();
         let (control, control_rx) = mpsc::channel(8);
@@ -209,6 +241,7 @@ where
             capacity,
             request_timeout,
             frame_limit: DEFAULT_FRAME_LIMIT,
+            background_failures,
             _init: init,
         })
     }
@@ -252,15 +285,44 @@ where
         &self,
         reservation: AdmissionReservation,
         request: Request,
-        mut adapter: Adapter,
+        adapter: Adapter,
     ) -> Result<Adapter::Response, RuntimeError>
+    where
+        Adapter: RuntimeAdapter<Request, Payload = P> + Send,
+    {
+        let mut dispatch = self
+            .begin_dispatch_reserved(reservation, request, adapter, false)
+            .await?;
+        while let Some(frame) = dispatch.next_frame().await {
+            if let Err(operation) = dispatch.emit(&frame) {
+                return Err(dispatch.abort_cleanup(operation).await);
+            }
+        }
+
+        dispatch.finish().await
+    }
+
+    pub(crate) async fn begin_dispatch_reserved<Request, Adapter>(
+        &self,
+        reservation: AdmissionReservation,
+        request: Request,
+        mut adapter: Adapter,
+        require_control: bool,
+    ) -> Result<OwnedDispatch<Request, Adapter>, RuntimeError>
     where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
         let payload = adapter.project(request)?;
         validate_payload_size(&payload, self.frame_limit)?;
-        let (frames_tx, mut frames_rx) = mpsc::channel(1);
+        let (frames_tx, frames_rx) = mpsc::channel(1);
         let (completion_tx, completion_rx) = oneshot::channel();
+        let wants_control = require_control || adapter.accepts_control();
+        let (worker_control_tx, worker_control_rx) = if wants_control {
+            let (sender, receiver) = oneshot::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (admitted_tx, admitted_rx) = oneshot::channel();
         let command = AdmissionCommand {
@@ -270,6 +332,7 @@ where
                 cancel_tx: cancel_tx.clone(),
                 cancelled: cancel_rx,
                 completion: completion_tx,
+                worker_control: worker_control_tx,
                 _permit: reservation.permit,
                 deadline: reservation.deadline,
             },
@@ -283,8 +346,21 @@ where
         admitted_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)??;
-        while let Some(frame) = frames_rx.recv().await {
-            if let Err(operation) = adapter.emit(&frame) {
+        let mut control = None;
+        if let Some(worker_control_rx) = worker_control_rx {
+            let worker_control = match worker_control_rx.await {
+                Ok(control) => control,
+                Err(_) => {
+                    completion_rx
+                        .await
+                        .map_err(|_| RuntimeError::SupervisorClosed)??;
+
+                    return Err(RuntimeError::ControlReceiverClosed);
+                }
+            };
+            if adapter.accepts_control()
+                && let Err(operation) = adapter.control(worker_control.clone())
+            {
                 cancellation.cancel();
                 let cleanup = completion_rx
                     .await
@@ -298,19 +374,24 @@ where
                     }),
                 };
             }
+            control = Some(worker_control);
         }
-
-        completion_rx
-            .await
-            .map_err(|_| RuntimeError::SupervisorClosed)??;
-        cancellation.disarm();
-
-        adapter.finish()
+        Ok(OwnedDispatch {
+            adapter: Some(adapter),
+            frames: frames_rx,
+            completion: Some(completion_rx),
+            cancellation,
+            control,
+            _request: PhantomData,
+            background_failures: self.background_failures.clone(),
+        })
     }
 
     /// Returns a point-in-time host and worker snapshot without waiting on work.
     pub fn status(&self) -> HostStatus {
-        self.status.borrow().clone()
+        let mut status = self.status.borrow().clone();
+        status.background_failures = self.background_failures.count();
+        status
     }
 
     /// Begins or tightens shutdown without waiting for worker termination.
@@ -412,12 +493,75 @@ impl Drop for CancellationGuard {
     }
 }
 
+pub(crate) struct OwnedDispatch<Request, Adapter> {
+    adapter: Option<Adapter>,
+    frames: mpsc::Receiver<WorkerResponseFrame>,
+    completion: Option<oneshot::Receiver<Result<(), RuntimeError>>>,
+    cancellation: CancellationGuard,
+    control: Option<WorkerRequestControl>,
+    _request: PhantomData<fn(Request)>,
+    background_failures: BackgroundFailures,
+}
+
+impl<Request, Adapter> OwnedDispatch<Request, Adapter>
+where
+    Adapter: RuntimeAdapter<Request>,
+{
+    pub(crate) async fn next_frame(&mut self) -> Option<WorkerResponseFrame> {
+        self.frames.recv().await
+    }
+
+    pub(crate) fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        self.adapter
+            .as_mut()
+            .expect("owned dispatch adapter")
+            .emit(frame)
+    }
+
+    pub(crate) fn control(&self) -> Option<WorkerRequestControl> {
+        self.control.clone()
+    }
+
+    pub(crate) fn background_failures(&self) -> BackgroundFailures {
+        self.background_failures.clone()
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<Adapter::Response, RuntimeError> {
+        self.await_completion().await?;
+        self.cancellation.disarm();
+        self.adapter
+            .take()
+            .expect("owned dispatch adapter")
+            .finish()
+    }
+
+    pub(crate) async fn abort_cleanup(mut self, operation: RuntimeError) -> RuntimeError {
+        self.cancellation.cancel();
+        match self.await_completion().await {
+            Ok(()) => operation,
+            Err(cleanup) => RuntimeError::Cleanup {
+                operation: Box::new(operation),
+                cleanup: Box::new(cleanup),
+            },
+        }
+    }
+
+    async fn await_completion(&mut self) -> Result<(), RuntimeError> {
+        self.completion
+            .take()
+            .expect("owned dispatch completion")
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?
+    }
+}
+
 struct Work<P> {
     payload: P,
     frames: mpsc::Sender<WorkerResponseFrame>,
     cancel_tx: watch::Sender<bool>,
     cancelled: watch::Receiver<bool>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
+    worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
     _permit: AdmissionPermit,
     deadline: tokio::time::Instant,
 }

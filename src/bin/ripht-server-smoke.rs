@@ -2,10 +2,34 @@ use std::io::Write;
 use std::num::NonZeroU32;
 
 use ripht_server::{
-    PROTOCOL_VERSION, PhpRequestFrame, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
-    WorkerResponseFrame, read_frame, write_frame,
+    PROTOCOL_VERSION, PhpRequestFrame, WorkerControlAction, WorkerExecutionReport, WorkerIdentity,
+    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
+
+fn marker_event(marker: Option<&String>, event: &str) -> std::io::Result<()> {
+    let Some(marker) = marker else {
+        return Ok(());
+    };
+    let mut output = std::fs::OpenOptions::new().append(true).open(marker)?;
+    writeln!(output, "{event}")
+}
+
+fn wait_for_signal(
+    marker: Option<&String>,
+    suffix: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let marker = marker.ok_or("fixture marker is required")?;
+    let signal = format!("{marker}.{suffix}");
+    for _ in 0..30_000 {
+        if std::path::Path::new(&signal).exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    Err(format!("fixture signal timed out: {signal}").into())
+}
 
 #[derive(Deserialize)]
 struct SmokeInit {
@@ -87,8 +111,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
-    while let Some(request) = read_frame::<WorkerRequest<SmokePayload>>(&mut input)? {
-        let path = match &request.payload {
+    while let Some(frame) = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)? {
+        let WorkerInputFrame::Request {
+            request_id,
+            payload,
+            ..
+        } = frame
+        else {
+            continue;
+        };
+        let path = match &payload {
             SmokePayload::Path(payload) => payload.path.as_str(),
             SmokePayload::Php(payload) => payload.request_uri(),
         };
@@ -100,12 +132,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
 
+        let received_control = if path == "/await-control" {
+            let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
+                .ok_or("missing worker control")?;
+            let WorkerInputFrame::Control {
+                request_id: control_request,
+                identity: control_identity,
+                action,
+            } = control
+            else {
+                return Err("worker received a request while awaiting control".into());
+            };
+
+            if control_request != request_id || control_identity != identity {
+                return Err("worker control identity mismatch".into());
+            }
+
+            Some(match action {
+                WorkerControlAction::ClientClosed => "client_closed",
+                WorkerControlAction::HostAbort => "host_abort",
+                WorkerControlAction::DeadlineExceeded => "deadline_exceeded",
+            })
+        } else {
+            None
+        };
+
         if path == "/malformed" {
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::RequestDone {
-                    request_id: request.request_id,
+                    request_id,
                     identity,
+                    report: WorkerExecutionReport::success(500),
                     shutdown: None,
                 },
             )?;
@@ -113,7 +171,369 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let body = match &request.payload {
+        if path == "/response-abort" {
+            let mut report = WorkerExecutionReport::success(500);
+            report.aborted = true;
+            report.abort_reason = Some(ripht_server::WorkerAbortReason::SinkFailure);
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseAbort {
+                    request_id,
+                    identity,
+                    reason: ripht_server::WorkerAbortReason::SinkFailure,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report,
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
+        if matches!(
+            path,
+            "/sse-head-flush" | "/sse-204-flush" | "/sse-205-flush" | "/sse-304-flush"
+        ) {
+            let status = match path {
+                "/sse-204-flush" => 204,
+                "/sse-205-flush" => 205,
+                "/sse-304-flush" => 304,
+                _ => 200,
+            };
+            let mut headers = vec![("content-type".to_string(), "text/event-stream".to_string())];
+            if status == 205 {
+                headers.push(("content-length".to_string(), "0".to_string()));
+            } else if status == 304 {
+                headers.push(("content-length".to_string(), "42".to_string()));
+            }
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status,
+                    headers,
+                    shutdown: None,
+                },
+            )?;
+            if path == "/sse-head-flush" {
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Body {
+                        request_id,
+                        identity,
+                        bytes: b"data: head\n\n".to_vec(),
+                    },
+                )?;
+            }
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Flush {
+                    request_id,
+                    identity,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report: WorkerExecutionReport::success(status),
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
+        if path == "/ordinary-flush" {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Flush {
+                    request_id,
+                    identity,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report: WorkerExecutionReport::success(200),
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
+        if matches!(
+            path,
+            "/sse-barrier" | "/sse-disconnect" | "/sse-backpressure"
+        ) {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Body {
+                    request_id,
+                    identity,
+                    bytes: b"data: first\n\n".to_vec(),
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Flush {
+                    request_id,
+                    identity,
+                },
+            )?;
+            marker_event(marker.as_ref(), "sse_first")?;
+
+            if path == "/sse-disconnect" {
+                let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
+                    .ok_or("missing client-close control")?;
+                let WorkerInputFrame::Control {
+                    request_id: control_request,
+                    identity: control_identity,
+                    action: WorkerControlAction::ClientClosed,
+                } = control
+                else {
+                    return Err("disconnect fixture received unexpected input".into());
+                };
+                if control_request != request_id || control_identity != identity {
+                    return Err("disconnect control identity mismatch".into());
+                }
+                marker_event(marker.as_ref(), "client_closed")?;
+            } else if path == "/sse-backpressure" {
+                let chunk = vec![b'x'; 512 * 1024];
+                for index in 0..32 {
+                    write_frame(
+                        &mut output,
+                        &WorkerResponseFrame::Body {
+                            request_id,
+                            identity,
+                            bytes: chunk.clone(),
+                        },
+                    )?;
+                    marker_event(marker.as_ref(), &format!("body_{index}"))?;
+                }
+            } else {
+                wait_for_signal(marker.as_ref(), "continue")?;
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Body {
+                        request_id,
+                        identity,
+                        bytes: b"data: second\n\n".to_vec(),
+                    },
+                )?;
+            }
+
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            let mut report = WorkerExecutionReport::success(200);
+            if path == "/sse-disconnect" {
+                report.aborted = true;
+                report.client_closed = true;
+                report.abort_reason = Some(ripht_server::WorkerAbortReason::ClientClosed);
+                marker_event(marker.as_ref(), "report_client_closed")?;
+            }
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report,
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
+        if path == "/posthead-malformed" {
+            for _ in 0..2 {
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Head {
+                        request_id,
+                        identity,
+                        status: 200,
+                        headers: vec![(
+                            "content-type".to_string(),
+                            "text/event-stream".to_string(),
+                        )],
+                        shutdown: None,
+                    },
+                )?;
+            }
+            continue;
+        }
+
+        if path == "/posthead-host-abort" {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "text/event-stream".to_string())],
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Body {
+                    request_id,
+                    identity,
+                    bytes: b"adapter-fail".to_vec(),
+                },
+            )?;
+            let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
+                .ok_or("missing host-abort control")?;
+            let WorkerInputFrame::Control {
+                request_id: control_request,
+                identity: control_identity,
+                action: WorkerControlAction::HostAbort,
+            } = control
+            else {
+                return Err("post-head fixture received unexpected input".into());
+            };
+            if control_request != request_id || control_identity != identity {
+                return Err("post-head host-abort identity mismatch".into());
+            }
+            marker_event(marker.as_ref(), "host_abort")?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseAbort {
+                    request_id,
+                    identity,
+                    reason: ripht_server::WorkerAbortReason::HostAbort,
+                },
+            )?;
+            let mut report = WorkerExecutionReport::success(500);
+            report.aborted = true;
+            report.abort_reason = Some(ripht_server::WorkerAbortReason::HostAbort);
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report,
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
+        if path == "/ordinary-disconnect" {
+            let chunk = vec![b'o'; 512 * 1024];
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status: 200,
+                    headers: vec![(
+                        "content-type".to_string(),
+                        "application/octet-stream".to_string(),
+                    )],
+                    shutdown: None,
+                },
+            )?;
+            for _ in 0..16 {
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Body {
+                        request_id,
+                        identity,
+                        bytes: chunk.clone(),
+                    },
+                )?;
+            }
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            marker_event(marker.as_ref(), "ordinary_response_end")?;
+            let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
+                .ok_or("missing ordinary client-close control")?;
+            let WorkerInputFrame::Control {
+                request_id: control_request,
+                identity: control_identity,
+                action: WorkerControlAction::ClientClosed,
+            } = control
+            else {
+                return Err("ordinary disconnect fixture received unexpected input".into());
+            };
+            if control_request != request_id || control_identity != identity {
+                return Err("ordinary disconnect control identity mismatch".into());
+            }
+            marker_event(marker.as_ref(), "ordinary_client_closed")?;
+            let mut report = WorkerExecutionReport::success(200);
+            report.aborted = true;
+            report.client_closed = true;
+            report.abort_reason = Some(ripht_server::WorkerAbortReason::ClientClosed);
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report,
+                    shutdown: None,
+                },
+            )?;
+            continue;
+        }
+
+        let body = match &payload {
             SmokePayload::Php(payload) => serde_json::to_vec(payload)?,
             SmokePayload::Path(payload) => match payload.path.as_str() {
                 "/asset.txt" => b"static-smoke".to_vec(),
@@ -139,41 +559,100 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .into_bytes()
                 }
-                path => format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
+                path => received_control.map_or_else(
+                    || format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
+                    |action| action.as_bytes().to_vec(),
+                ),
             },
         };
 
+        let (status, headers, emit_body) = match path {
+            "/ordinary" => (
+                201,
+                vec![
+                    ("content-type".to_string(), "text/plain".to_string()),
+                    ("content-length".to_string(), "8".to_string()),
+                    ("set-cookie".to_string(), "one=1".to_string()),
+                    ("set-cookie".to_string(), "two=2".to_string()),
+                ],
+                true,
+            ),
+            "/content-length-mismatch" => (
+                200,
+                vec![("content-length".to_string(), "1".to_string())],
+                true,
+            ),
+            "/status-204-empty" => (204, Vec::new(), false),
+            "/status-204-body" => (204, Vec::new(), true),
+            "/status-205-empty" => (
+                205,
+                vec![("content-length".to_string(), "0".to_string())],
+                false,
+            ),
+            "/status-205-body" => (205, Vec::new(), true),
+            "/status-304-empty" => (
+                304,
+                vec![("content-length".to_string(), "42".to_string())],
+                false,
+            ),
+            "/status-304-body" => (
+                304,
+                vec![("content-length".to_string(), "42".to_string())],
+                true,
+            ),
+            _ => (
+                200,
+                vec![("content-type".to_string(), "text/plain".to_string())],
+                true,
+            ),
+        };
+        let body = match path {
+            "/ordinary" | "/ordinary-barrier" => b"ordinary".to_vec(),
+            "/buffer-overflow" => b"0123456789abcdef".to_vec(),
+            _ => body,
+        };
         write_frame(
             &mut output,
             &WorkerResponseFrame::Head {
-                request_id: request.request_id,
+                request_id,
                 identity,
-                status: 200,
-                headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                status,
+                headers,
                 shutdown: None,
             },
         )?;
-        write_frame(
-            &mut output,
-            &WorkerResponseFrame::Body {
-                request_id: request.request_id,
-                identity,
-                bytes: body,
-            },
-        )?;
+        if emit_body {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Body {
+                    request_id,
+                    identity,
+                    bytes: body,
+                },
+            )?;
+        }
+        if path == "/ordinary-barrier" {
+            marker_event(marker.as_ref(), "ordinary_body")?;
+            wait_for_signal(marker.as_ref(), "ordinary_end")?;
+        }
         write_frame(
             &mut output,
             &WorkerResponseFrame::ResponseEnd {
-                request_id: request.request_id,
+                request_id,
                 identity,
                 shutdown: None,
             },
         )?;
+        if path == "/response-end-barrier" {
+            marker_event(marker.as_ref(), "response_end")?;
+            wait_for_signal(marker.as_ref(), "done")?;
+        }
         write_frame(
             &mut output,
             &WorkerResponseFrame::RequestDone {
-                request_id: request.request_id,
+                request_id,
                 identity,
+                report: WorkerExecutionReport::success(status),
                 shutdown: None,
             },
         )?;

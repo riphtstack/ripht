@@ -1,6 +1,14 @@
 #![warn(missing_docs)]
 
-//! Worker-side conversion from Ripht's request frame to public SAPI types.
+//! Worker-side bridge between Ripht's protocol and public SAPI execution.
+//!
+//! The crate validates request frames, projects public SAPI request types, and
+//! maps public response, control, and completion-report events into worker
+//! protocol frames. It owns no socket, host policy, Consumer behavior, or native
+//! Swoole serving tree.
+
+mod worker_input;
+mod worker_response;
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +20,9 @@ use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use ripht_php_sapi::{ExecutionContext, WebRequest, WebRequestError};
 use ripht_server::{PhpRequestFrame, PhpRequestFrameError};
 use thiserror::Error;
+
+pub use worker_input::{CompletedRequest, WorkerExecution, WorkerInput, WorkerInputError};
+pub use worker_response::{WorkerResponseError, WorkerResponseSession, WorkerResponseSink};
 
 /// Converts a validated worker frame into a PHP execution context.
 ///

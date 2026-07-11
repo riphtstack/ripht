@@ -8,8 +8,8 @@ use tokio::sync::{mpsc, watch};
 
 use super::{AdmissionCapacity, HostRuntime, RuntimeAdapter, Work, reserve_admission};
 use crate::{
-    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerResponseFrame,
-    WorkerState, WorkerStatus,
+    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerIdentity,
+    WorkerInputFrame, WorkerResponseFrame, WorkerState, WorkerStatus,
 };
 
 struct PayloadAdapter(Vec<u8>);
@@ -86,11 +86,20 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         control: HostControl::running(0).snapshot(),
         workers: vec![worker],
         queued: 0,
+        background_failures: 0,
     };
     let (status_tx, status) = watch::channel(initial_status.clone());
     let (admission, mut admission_rx) = mpsc::unbounded_channel();
     let (control, _control_rx) = mpsc::channel(1);
     let capacity = AdmissionCapacity::new(1);
+    let frame_limit = serde_json::to_vec(&WorkerInputFrame::request(
+        u64::MAX,
+        WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, std::num::NonZeroU32::MAX),
+        Some(Duration::from_nanos(u64::MAX)),
+        &Vec::<u8>::new(),
+    ))
+    .expect("empty maximum request envelope")
+    .len();
     let runtime = HostRuntime {
         resolver,
         admission,
@@ -98,14 +107,15 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         status,
         capacity: Arc::clone(&capacity),
         request_timeout: Duration::from_secs(1),
-        frame_limit: 150,
+        frame_limit,
+        background_failures: super::BackgroundFailures::new(),
         _init: Arc::new(()),
     };
 
     assert!(matches!(
         runtime.dispatch((), PayloadAdapter(vec![u8::MAX; 8])).await,
         Err(RuntimeError::RequestPayloadTooLarge { length, limit })
-            if length > limit && limit == 150
+            if length > limit && limit == frame_limit
     ));
     assert!(matches!(
         admission_rx.try_recv(),

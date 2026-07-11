@@ -3,7 +3,7 @@ name = "ripht-server-sapi"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Worker-side Ripht server request mapping for ripht-php-sapi"
+description = "Worker-side Ripht request and response bridge for ripht-php-sapi"
 license = "MIT"
 publish = false
 

@@ -1765,6 +1765,7 @@ pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostStatus {
         control: pool.control_snapshot(),
         workers: pool.status().cloned().collect(),
         queued: pool.queued(),
+        background_failures: 0,
     }
 }
 

@@ -2,13 +2,13 @@
 
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_server::{
     AdmissionError, HostRuntime, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter,
     RuntimeError, ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
-    WorkerCount, WorkerResponseFrame, WorkerState,
+    WorkerControlAction, WorkerCount, WorkerRequestControl, WorkerResponseFrame, WorkerState,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -16,6 +16,74 @@ use tempfile::TempDir;
 #[derive(Clone, Serialize)]
 struct TestInit {
     application: String,
+}
+
+struct ControlAdapter {
+    action: WorkerControlAction,
+    body: Vec<u8>,
+    observed: Option<Arc<Mutex<Option<WorkerRequestControl>>>>,
+}
+
+impl ControlAdapter {
+    fn new(action: WorkerControlAction) -> Self {
+        Self {
+            action,
+            body: Vec::new(),
+            observed: None,
+        }
+    }
+
+    fn capturing(
+        action: WorkerControlAction,
+        observed: Arc<Mutex<Option<WorkerRequestControl>>>,
+    ) -> Self {
+        Self {
+            action,
+            body: Vec::new(),
+            observed: Some(observed),
+        }
+    }
+}
+
+impl RuntimeAdapter<String> for ControlAdapter {
+    type Payload = TestRequest;
+    type Response = String;
+
+    fn project(&mut self, path: String) -> Result<Self::Payload, RuntimeError> {
+        Ok(TestRequest { path })
+    }
+
+    fn accepts_control(&self) -> bool {
+        true
+    }
+
+    fn control(&mut self, control: WorkerRequestControl) -> Result<(), RuntimeError> {
+        let action = self.action;
+
+        if let Some(observed) = &self.observed {
+            *observed.lock().expect("observed control") = Some(control.clone());
+        }
+
+        tokio::spawn(async move {
+            control.send(action).await.expect("worker control send");
+        });
+
+        Ok(())
+    }
+
+    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+            self.body.extend_from_slice(bytes);
+        }
+
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        String::from_utf8(self.body).map_err(|error| {
+            RuntimeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -109,6 +177,98 @@ async fn stop(runtime: &HostRuntime<TestInit, TestRequest>) {
         .expect("shutdown");
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+}
+
+#[tokio::test]
+async fn request_bound_control_sender_delivers_every_action() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command("normal", &marker)],
+        init("controls"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    for (action, expected) in [
+        (WorkerControlAction::ClientClosed, "client_closed"),
+        (WorkerControlAction::HostAbort, "host_abort"),
+        (WorkerControlAction::DeadlineExceeded, "deadline_exceeded"),
+    ] {
+        let response = runtime
+            .dispatch("/await-control".to_string(), ControlAdapter::new(action))
+            .await
+            .expect("controlled dispatch");
+
+        assert_eq!(response, expected);
+    }
+
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn cooperative_control_does_not_extend_the_hard_request_deadline() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = HostRuntime::start(
+        config(1, 1, 10, Duration::from_millis(80), Duration::from_secs(1)),
+        vec![command("normal", &marker)],
+        init("control-timeout"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let started = tokio::time::Instant::now();
+    let result = runtime
+        .dispatch(
+            "/hang".to_string(),
+            ControlAdapter::new(WorkerControlAction::HostAbort),
+        )
+        .await;
+
+    assert!(matches!(result, Err(RuntimeError::RequestTimeout)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn request_control_is_inactive_after_request_done() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let observed = Arc::new(Mutex::new(None));
+    let runtime = HostRuntime::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command("normal", &marker)],
+        init("control-lifetime"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    runtime
+        .dispatch(
+            "/await-control".to_string(),
+            ControlAdapter::capturing(WorkerControlAction::ClientClosed, Arc::clone(&observed)),
+        )
+        .await
+        .expect("controlled dispatch");
+    let control = observed
+        .lock()
+        .expect("observed control")
+        .take()
+        .expect("control handle");
+
+    assert!(matches!(
+        control.send(WorkerControlAction::HostAbort).await,
+        Err(RuntimeError::RequestControlInactive)
+    ));
+
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
 }
 
 #[tokio::test]

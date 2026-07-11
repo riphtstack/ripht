@@ -9,6 +9,8 @@ pub enum ResponsePhase {
     Streaming,
     /// The HTTP response ended but worker cleanup is unfinished.
     ResponseEnded,
+    /// Response delivery aborted but worker cleanup is unfinished.
+    ResponseAborted,
     /// The worker reported request cleanup complete.
     Complete,
 }
@@ -59,10 +61,20 @@ impl ResponseSequence {
             (ResponsePhase::Streaming, WorkerResponseFrame::Body { .. }) => {
                 ResponsePhase::Streaming
             }
+            (ResponsePhase::Streaming, WorkerResponseFrame::Flush { .. }) => {
+                ResponsePhase::Streaming
+            }
             (ResponsePhase::Streaming, WorkerResponseFrame::ResponseEnd { .. }) => {
                 ResponsePhase::ResponseEnded
             }
+            (
+                ResponsePhase::AwaitingHead | ResponsePhase::Streaming,
+                WorkerResponseFrame::ResponseAbort { .. },
+            ) => ResponsePhase::ResponseAborted,
             (ResponsePhase::ResponseEnded, WorkerResponseFrame::RequestDone { .. }) => {
+                ResponsePhase::Complete
+            }
+            (ResponsePhase::ResponseAborted, WorkerResponseFrame::RequestDone { .. }) => {
                 ResponsePhase::Complete
             }
             (phase, frame) => {
@@ -85,8 +97,9 @@ impl ResponseSequence {
 fn expected_frame(phase: ResponsePhase) -> &'static str {
     match phase {
         ResponsePhase::AwaitingHead => "head",
-        ResponsePhase::Streaming => "body_or_response_end",
+        ResponsePhase::Streaming => "body_flush_response_end_or_abort",
         ResponsePhase::ResponseEnded => "request_done",
+        ResponsePhase::ResponseAborted => "request_done",
         ResponsePhase::Complete => "no_more_frames",
     }
 }
@@ -94,6 +107,7 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::WorkerExecutionReport;
     use std::num::{NonZeroU32, NonZeroU64};
 
     fn identity() -> WorkerIdentity {
@@ -133,6 +147,7 @@ mod tests {
             .accept(&WorkerResponseFrame::RequestDone {
                 request_id: 7,
                 identity: identity(),
+                report: WorkerExecutionReport::success(200),
                 shutdown: None,
             })
             .expect("request done");
@@ -177,10 +192,62 @@ mod tests {
             .accept(&WorkerResponseFrame::RequestDone {
                 request_id: 7,
                 identity: identity(),
+                report: WorkerExecutionReport::success(200),
                 shutdown: None,
             })
             .expect_err("request is not complete");
 
         assert!(matches!(error, ProtocolError::FrameOrder { .. }));
+    }
+
+    #[test]
+    fn flush_is_streaming_only_and_preserves_sequence_phase() {
+        let mut sequence = ResponseSequence::new(7, identity());
+        let flush = WorkerResponseFrame::Flush {
+            request_id: 7,
+            identity: identity(),
+        };
+
+        assert!(matches!(
+            sequence.accept(&flush),
+            Err(ProtocolError::FrameOrder { .. })
+        ));
+        sequence.accept(&head(7)).expect("head");
+        assert_eq!(
+            sequence.accept(&flush).expect("flush"),
+            ResponsePhase::Streaming
+        );
+    }
+
+    #[test]
+    fn response_abort_requires_request_done_before_reuse() {
+        for after_head in [false, true] {
+            let mut sequence = ResponseSequence::new(7, identity());
+
+            if after_head {
+                sequence.accept(&head(7)).expect("head");
+            }
+
+            assert_eq!(
+                sequence
+                    .accept(&WorkerResponseFrame::ResponseAbort {
+                        request_id: 7,
+                        identity: identity(),
+                        reason: crate::WorkerAbortReason::SinkFailure,
+                    })
+                    .expect("response abort"),
+                ResponsePhase::ResponseAborted
+            );
+            assert!(!sequence.is_reusable());
+            sequence
+                .accept(&WorkerResponseFrame::RequestDone {
+                    request_id: 7,
+                    identity: identity(),
+                    report: WorkerExecutionReport::success(500),
+                    shutdown: None,
+                })
+                .expect("request done");
+            assert!(sequence.is_reusable());
+        }
     }
 }

@@ -4,6 +4,8 @@ use std::io;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Component, Path};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -16,7 +18,7 @@ use axum::http::header::{
     IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, TRAILER, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use axum::serve::IncomingStream;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -25,29 +27,42 @@ use http_range::{HttpRange, HttpRangeParseError};
 use serde::Serialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
-use tokio::net::TcpListener;
+use tokio_stream::Stream;
+use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 
+use crate::host::OwnedDispatch;
+use crate::runtime::NoDelayTcpListener;
 use crate::{
     AdmissionError, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
-    SharedHostRuntime, StaticPlan, SymlinkPolicy,
+    SharedHostRuntime, StaticPlan, SymlinkPolicy, WorkerControlAction, WorkerResponseFrame,
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
 /// Validated production router policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostRouterConfig {
     body_limit: NonZeroUsize,
+    response_buffer_limit: NonZeroUsize,
     status_path: Option<String>,
 }
 
 impl HostRouterConfig {
-    /// Creates router policy with a nonzero dynamic request-body limit.
+    /// Creates router policy with a request-body limit and a 128 MiB response buffer.
     pub fn new(body_limit: NonZeroUsize) -> Self {
         Self {
             body_limit,
+            response_buffer_limit: NonZeroUsize::new(DEFAULT_RESPONSE_BUFFER_LIMIT)
+                .expect("default response buffer limit"),
             status_path: None,
         }
+    }
+
+    /// Sets the maximum buffered ordinary dynamic response size.
+    pub fn with_response_buffer_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.response_buffer_limit = limit;
+        self
     }
 
     /// Enables a status route at one absolute, query-free origin path.
@@ -122,6 +137,7 @@ struct HostRouterState<I, P, F> {
     runtime: SharedHostRuntime<I, P>,
     adapter_factory: F,
     body_limit: NonZeroUsize,
+    response_buffer_limit: NonZeroUsize,
 }
 
 impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
@@ -130,6 +146,7 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
             runtime: self.runtime.clone(),
             adapter_factory: self.adapter_factory.clone(),
             body_limit: self.body_limit,
+            response_buffer_limit: self.response_buffer_limit,
         }
     }
 }
@@ -145,13 +162,14 @@ where
     P: Serialize + Send + Sync + 'static,
     F: Fn() -> A + Clone + Send + Sync + 'static,
     A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
-    A::Response: IntoResponse + Send + 'static,
+    A::Response: Send + 'static,
 {
     let status_path = config.status_path.clone();
     let state = HostRouterState {
         runtime,
         adapter_factory,
         body_limit: config.body_limit,
+        response_buffer_limit: config.response_buffer_limit,
     };
     let mut router =
         Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
@@ -173,6 +191,7 @@ where
     let body = serde_json::json!({
         "phase": format!("{:?}", status.control.phase).to_ascii_lowercase(),
         "queued": status.queued,
+        "background_failures": status.background_failures,
         "workers": status.workers.iter().map(|worker| serde_json::json!({
             "slot_id": worker.slot_id,
             "generation": worker.generation.get(),
@@ -205,7 +224,7 @@ where
     P: Serialize + Send + Sync + 'static,
     F: Fn() -> A + Clone + Send + Sync + 'static,
     A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
-    A::Response: IntoResponse + Send + 'static,
+    A::Response: Send + 'static,
 {
     let (parts, body) = request.into_parts();
     let method = parts.method.clone();
@@ -277,11 +296,18 @@ where
                 body,
             };
 
-            state
+            let dispatch = state
                 .runtime
-                .dispatch_reserved(reservation, dynamic, (state.adapter_factory)())
+                .begin_dispatch_reserved(reservation, dynamic, (state.adapter_factory)(), true)
                 .await
-                .map_or_else(runtime_error_response, IntoResponse::into_response)
+                .map_err(runtime_error_response);
+            match dispatch {
+                Ok(dispatch) => {
+                    prepare_dynamic_response(dispatch, is_head, state.response_buffer_limit.get())
+                        .await
+                }
+                Err(response) => response,
+            }
         }
         ServePlan::Redirect { status, location } => redirect_response(status, &location),
         ServePlan::NotFound => text_response(StatusCode::NOT_FOUND, "not found\n"),
@@ -321,6 +347,487 @@ async fn collect_dynamic_body(body: Body, limit: usize) -> Result<Bytes, Request
     Ok(collected.to_bytes())
 }
 
+struct ProjectedHead {
+    status: StatusCode,
+    headers: HeaderMap,
+    content_length: Option<usize>,
+    streaming: bool,
+}
+
+async fn prepare_dynamic_response<A>(
+    mut dispatch: OwnedDispatch<DynamicRequest, A>,
+    is_head: bool,
+    response_buffer_limit: usize,
+) -> Response
+where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    let Some(frame) = dispatch.next_frame().await else {
+        return match dispatch.finish().await {
+            Ok(_) => runtime_error_response(projection_error("worker omitted response head")),
+            Err(error) => runtime_error_response(error),
+        };
+    };
+    if let Err(error) = dispatch.emit(&frame) {
+        return finalize_failed_dispatch(dispatch, error).await;
+    }
+    if matches!(frame, WorkerResponseFrame::ResponseAbort { .. }) {
+        tokio::spawn(complete_background_dispatch(dispatch, None));
+        return runtime_error_response(projection_error("worker aborted response delivery"));
+    }
+    let WorkerResponseFrame::Head {
+        status, headers, ..
+    } = frame
+    else {
+        return finalize_failed_dispatch(
+            dispatch,
+            projection_error("worker response did not start with headers"),
+        )
+        .await;
+    };
+    let mut head = match project_response_head(status, headers) {
+        Ok(head) => head,
+        Err(error) => return finalize_failed_dispatch(dispatch, error).await,
+    };
+
+    if head.streaming
+        && !is_head
+        && !matches!(
+            head.status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        head.headers.remove(CONTENT_LENGTH);
+        head.content_length = None;
+        return start_streaming_response(dispatch, head);
+    }
+    prepare_buffered_response(dispatch, head, is_head, response_buffer_limit).await
+}
+
+async fn prepare_buffered_response<A>(
+    mut dispatch: OwnedDispatch<DynamicRequest, A>,
+    head: ProjectedHead,
+    is_head: bool,
+    response_buffer_limit: usize,
+) -> Response
+where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    let mut body = Vec::new();
+    loop {
+        let Some(frame) = dispatch.next_frame().await else {
+            return finalize_failed_dispatch(
+                dispatch,
+                projection_error("worker response ended before response_end"),
+            )
+            .await;
+        };
+        if let Err(error) = dispatch.emit(&frame) {
+            return finalize_failed_dispatch(dispatch, error).await;
+        }
+        match frame {
+            WorkerResponseFrame::Body { bytes, .. } => {
+                let next = body.len().checked_add(bytes.len());
+                if next.is_none_or(|next| next > response_buffer_limit) {
+                    return finalize_failed_dispatch(
+                        dispatch,
+                        projection_error("ordinary response exceeds host buffer limit"),
+                    )
+                    .await;
+                }
+                body.extend_from_slice(&bytes);
+            }
+            WorkerResponseFrame::Flush { .. } if !head.streaming => {
+                return finalize_failed_dispatch(
+                    dispatch,
+                    projection_error("ordinary response emitted a flush barrier"),
+                )
+                .await;
+            }
+            WorkerResponseFrame::Flush { .. } => {}
+            WorkerResponseFrame::ResponseEnd { .. } => break,
+            WorkerResponseFrame::ResponseAbort { .. } => {
+                tokio::spawn(complete_background_dispatch(dispatch, None));
+                return runtime_error_response(projection_error(
+                    "worker aborted response delivery",
+                ));
+            }
+            WorkerResponseFrame::Head { .. } | WorkerResponseFrame::RequestDone { .. } => {
+                return finalize_failed_dispatch(
+                    dispatch,
+                    projection_error("worker response sequence is invalid"),
+                )
+                .await;
+            }
+        }
+    }
+
+    if head.status != StatusCode::NOT_MODIFIED
+        && let Some(length) = head.content_length
+        && length != body.len()
+    {
+        return finalize_failed_dispatch(
+            dispatch,
+            projection_error("response content-length does not match buffered body"),
+        )
+        .await;
+    }
+    if matches!(
+        head.status,
+        StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED | StatusCode::RESET_CONTENT
+    ) && !body.is_empty()
+    {
+        return finalize_failed_dispatch(
+            dispatch,
+            projection_error("body is forbidden for this response status"),
+        )
+        .await;
+    }
+
+    let mut head = head;
+    if head.content_length.is_none()
+        && !matches!(
+            head.status,
+            StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED
+        )
+    {
+        head.headers.insert(
+            CONTENT_LENGTH,
+            HeaderValue::from_str(&body.len().to_string()).expect("response length"),
+        );
+    }
+    let suppress_body = is_head
+        || matches!(
+            head.status,
+            StatusCode::NO_CONTENT | StatusCode::RESET_CONTENT | StatusCode::NOT_MODIFIED
+        );
+    let response_body = if suppress_body {
+        tokio::spawn(complete_background_dispatch(dispatch, None));
+        Body::empty()
+    } else {
+        let (body, dropped) = SingleFrameStream::new(Bytes::from(body));
+        tokio::spawn(complete_background_dispatch(dispatch, Some(dropped)));
+        Body::from_stream(body)
+    };
+    response_from_head(head, response_body)
+}
+
+fn start_streaming_response<A>(
+    dispatch: OwnedDispatch<DynamicRequest, A>,
+    head: ProjectedHead,
+) -> Response
+where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    let (body_tx, body_rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(pump_streaming_response(dispatch, body_tx));
+    let body = Body::from_stream(ReceiverStream::new(body_rx));
+
+    response_from_head(head, body)
+}
+
+async fn pump_streaming_response<A>(
+    mut dispatch: OwnedDispatch<DynamicRequest, A>,
+    body_tx: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+) where
+    A: RuntimeAdapter<DynamicRequest> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    let mut client_closed = false;
+    let mut response_ended = false;
+    let mut terminal = false;
+    let mut host_abort_sent = false;
+    loop {
+        let next = if client_closed {
+            dispatch.next_frame().await
+        } else {
+            tokio::select! {
+                frame = dispatch.next_frame() => frame,
+                () = body_tx.closed() => {
+                    client_closed = true;
+                    send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+                    continue;
+                }
+            }
+        };
+        let Some(frame) = next else {
+            if !client_closed {
+                let _ = body_tx
+                    .send(Err(projection_io_error(
+                        "worker response ended before response_end",
+                    )))
+                    .await;
+            }
+            break;
+        };
+        if let Err(error) = dispatch.emit(&frame) {
+            send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
+            let failures = dispatch.background_failures();
+            let error = dispatch.abort_cleanup(error).await;
+            failures.record();
+            let _ = body_tx.send(Err(runtime_io_error(error))).await;
+            return;
+        }
+        match frame {
+            WorkerResponseFrame::Body { bytes, .. } if !client_closed => {
+                if body_tx.send(Ok(Bytes::from(bytes))).await.is_err() {
+                    client_closed = true;
+                    send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+                }
+            }
+            WorkerResponseFrame::Flush { .. } if !client_closed => {
+                if body_tx.send(Ok(Bytes::new())).await.is_err() {
+                    client_closed = true;
+                    send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+                }
+            }
+            WorkerResponseFrame::Body { .. } | WorkerResponseFrame::Flush { .. } => {}
+            WorkerResponseFrame::ResponseEnd { .. } => {
+                response_ended = true;
+                drop(body_tx);
+                break;
+            }
+            WorkerResponseFrame::ResponseAbort { .. } => {
+                terminal = true;
+                let _ = body_tx
+                    .send(Err(projection_io_error("worker aborted response delivery")))
+                    .await;
+                break;
+            }
+            WorkerResponseFrame::Head { .. } | WorkerResponseFrame::RequestDone { .. } => {
+                send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
+                host_abort_sent = true;
+                let _ = body_tx
+                    .send(Err(projection_io_error(
+                        "worker response sequence is invalid",
+                    )))
+                    .await;
+                break;
+            }
+        }
+    }
+
+    if !response_ended && !terminal && !host_abort_sent {
+        send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
+    }
+    complete_background_dispatch(dispatch, None).await;
+}
+
+fn project_response_head(
+    status: u16,
+    fields: Vec<(String, String)>,
+) -> Result<ProjectedHead, RuntimeError> {
+    let status = StatusCode::from_u16(status)
+        .map_err(|_| projection_error("worker response status is invalid"))?;
+    if status.is_informational() {
+        return Err(projection_error("final response cannot be informational"));
+    }
+    if status.as_u16() >= 600 {
+        return Err(projection_error(
+            "final response status is outside HTTP range",
+        ));
+    }
+
+    let mut headers = HeaderMap::new();
+    let mut content_length = None;
+    let mut content_type_seen = false;
+    for (name, value) in fields {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| projection_error("worker response header name is invalid"))?;
+        if is_forbidden_response_header(&name) {
+            return Err(projection_error(
+                "worker response contains connection metadata",
+            ));
+        }
+        let value = HeaderValue::from_str(&value)
+            .map_err(|_| projection_error("worker response header value is invalid"))?;
+        if name == CONTENT_LENGTH {
+            if content_length.is_some() {
+                return Err(projection_error("response content-length is duplicated"));
+            }
+            let text = value
+                .to_str()
+                .map_err(|_| projection_error("response content-length is not text"))?;
+            if text.is_empty()
+                || !text.bytes().all(|byte| byte.is_ascii_digit())
+                || (text.len() > 1 && text.starts_with('0'))
+            {
+                return Err(projection_error("response content-length is not canonical"));
+            }
+            content_length = Some(
+                text.parse::<usize>()
+                    .map_err(|_| projection_error("response content-length is too large"))?,
+            );
+        }
+        if name == CONTENT_TYPE {
+            if content_type_seen {
+                return Err(projection_error("response content-type is duplicated"));
+            }
+            content_type_seen = true;
+        }
+        headers.append(name, value);
+    }
+
+    let streaming = headers
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .map(str::trim)
+        .is_some_and(|value| value.eq_ignore_ascii_case("text/event-stream"));
+    match status {
+        StatusCode::NO_CONTENT if content_length.is_some() => {
+            return Err(projection_error(
+                "204 response cannot declare content-length",
+            ));
+        }
+        StatusCode::RESET_CONTENT if content_length.is_some_and(|length| length != 0) => {
+            return Err(projection_error("205 response content-length must be zero"));
+        }
+        _ => {}
+    }
+
+    Ok(ProjectedHead {
+        status,
+        headers,
+        content_length,
+        streaming,
+    })
+}
+
+fn is_forbidden_response_header(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "proxy-connection"
+            | "keep-alive"
+            | "transfer-encoding"
+            | "upgrade"
+            | "te"
+            | "trailer"
+    )
+}
+
+fn response_from_head(head: ProjectedHead, body: Body) -> Response {
+    let mut response = Response::new(body);
+    *response.status_mut() = head.status;
+    *response.headers_mut() = head.headers;
+    response
+}
+
+async fn finalize_failed_dispatch<Request: 'static, A>(
+    dispatch: OwnedDispatch<Request, A>,
+    error: RuntimeError,
+) -> Response
+where
+    A: RuntimeAdapter<Request> + Send + 'static,
+    A::Response: Send + 'static,
+{
+    send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
+    tokio::spawn(complete_background_dispatch(dispatch, None));
+
+    runtime_error_response(error)
+}
+
+async fn send_control(control: Option<crate::WorkerRequestControl>, action: WorkerControlAction) {
+    if let Some(control) = control {
+        let _ = control.send(action).await;
+    }
+}
+
+struct SingleFrameStream {
+    frame: Option<Bytes>,
+    completed: bool,
+    dropped: Option<tokio::sync::oneshot::Sender<bool>>,
+}
+
+impl SingleFrameStream {
+    fn new(frame: Bytes) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
+        let (dropped, receiver) = tokio::sync::oneshot::channel();
+
+        (
+            Self {
+                frame: Some(frame),
+                completed: false,
+                dropped: Some(dropped),
+            },
+            receiver,
+        )
+    }
+}
+
+impl Stream for SingleFrameStream {
+    type Item = Result<Bytes, io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(frame) = self.frame.take() {
+            return Poll::Ready(Some(Ok(frame)));
+        }
+        self.completed = true;
+
+        Poll::Ready(None)
+    }
+}
+
+impl Drop for SingleFrameStream {
+    fn drop(&mut self) {
+        if let Some(dropped) = self.dropped.take() {
+            let _ = dropped.send(!self.completed);
+        }
+    }
+}
+
+async fn complete_background_dispatch<Request, A>(
+    mut dispatch: OwnedDispatch<Request, A>,
+    mut dropped: Option<tokio::sync::oneshot::Receiver<bool>>,
+) where
+    A: RuntimeAdapter<Request>,
+{
+    loop {
+        let next = if let Some(receiver) = dropped.as_mut() {
+            tokio::select! {
+                frame = dispatch.next_frame() => frame,
+                result = receiver => {
+                    dropped = None;
+                    if result == Ok(true) {
+                        send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            dispatch.next_frame().await
+        };
+        let Some(frame) = next else {
+            break;
+        };
+        if let Err(error) = dispatch.emit(&frame) {
+            let failures = dispatch.background_failures();
+            let _ = dispatch.abort_cleanup(error).await;
+            failures.record();
+            return;
+        }
+    }
+    let failures = dispatch.background_failures();
+    if dispatch.finish().await.is_err() {
+        failures.record();
+    }
+}
+
+fn projection_error(message: &'static str) -> RuntimeError {
+    RuntimeError::Io(projection_io_error(message))
+}
+
+fn projection_io_error(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn runtime_io_error(error: RuntimeError) -> io::Error {
+    io::Error::other(error)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct AcceptedSocketFacts {
     remote_addr: SocketAddr,
@@ -334,8 +841,8 @@ impl AcceptedSocketFacts {
     }
 }
 
-impl Connected<IncomingStream<'_, TcpListener>> for AcceptedSocketFacts {
-    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
+impl Connected<IncomingStream<'_, NoDelayTcpListener>> for AcceptedSocketFacts {
+    fn connect_info(stream: IncomingStream<'_, NoDelayTcpListener>) -> Self {
         Self {
             remote_addr: *stream.remote_addr(),
             local_addr: stream.io().local_addr().ok(),
@@ -925,6 +1432,120 @@ mod tests {
         }
 
         assert!(config.with_status_path("/_ripht/status").is_ok());
+    }
+
+    #[test]
+    fn response_head_preserves_repeated_end_to_end_headers() {
+        let head = project_response_head(
+            200,
+            vec![
+                ("set-cookie".to_string(), "one=1".to_string()),
+                ("set-cookie".to_string(), "two=2".to_string()),
+                ("content-type".to_string(), "text/plain".to_string()),
+            ],
+        )
+        .expect("response head");
+
+        assert_eq!(
+            head.headers
+                .get_all("set-cookie")
+                .iter()
+                .map(|value| value.to_str().expect("cookie"))
+                .collect::<Vec<_>>(),
+            ["one=1", "two=2"]
+        );
+        assert!(!head.streaming);
+    }
+
+    #[test]
+    fn response_head_rejects_unsafe_final_metadata() {
+        assert!(project_response_head(103, Vec::new()).is_err());
+        assert!(project_response_head(999, Vec::new()).is_err());
+        for name in [
+            "connection",
+            "proxy-connection",
+            "keep-alive",
+            "transfer-encoding",
+            "upgrade",
+            "te",
+            "trailer",
+        ] {
+            assert!(
+                project_response_head(200, vec![(name.to_string(), "value".to_string())]).is_err(),
+                "{name} must be rejected"
+            );
+        }
+        assert!(
+            project_response_head(
+                200,
+                vec![
+                    ("content-type".to_string(), "text/plain".to_string()),
+                    ("content-type".to_string(), "text/html".to_string()),
+                ],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn response_head_applies_streaming_and_no_body_length_rules() {
+        let streaming = project_response_head(
+            200,
+            vec![
+                (
+                    "content-type".to_string(),
+                    "text/event-stream; charset=utf-8".to_string(),
+                ),
+                ("content-length".to_string(), "12".to_string()),
+            ],
+        )
+        .expect("streaming head");
+        assert!(streaming.streaming);
+        assert_eq!(streaming.content_length, Some(12));
+        assert_eq!(streaming.headers[CONTENT_LENGTH], "12");
+
+        assert!(
+            project_response_head(
+                204,
+                vec![
+                    ("content-type".to_string(), "text/event-stream".to_string()),
+                    ("content-length".to_string(), "0".to_string()),
+                ],
+            )
+            .is_err()
+        );
+        assert!(
+            project_response_head(205, vec![("content-length".to_string(), "1".to_string())],)
+                .is_err()
+        );
+        assert!(
+            project_response_head(304, vec![("content-length".to_string(), "42".to_string())],)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn response_head_requires_one_canonical_content_length() {
+        for value in ["", "00", "+1", "1, 1", " 1"] {
+            assert!(
+                project_response_head(
+                    200,
+                    vec![("content-length".to_string(), value.to_string())],
+                )
+                .is_err(),
+                "{value:?} must be rejected"
+            );
+        }
+        assert!(
+            project_response_head(
+                200,
+                vec![
+                    ("content-length".to_string(), "1".to_string()),
+                    ("content-length".to_string(), "1".to_string()),
+                ],
+            )
+            .is_err()
+        );
     }
 
     #[tokio::test]

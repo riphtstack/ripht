@@ -1,18 +1,27 @@
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ripht_php_sapi::RiphtSapi;
+use ripht_php_sapi::{
+    AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader, ResponseSink,
+    RiphtSapi, SinkResult,
+};
 use ripht_server::{
     DynamicRequest, HostRouterConfig, HostRuntime, PROTOCOL_VERSION, PhpRequestFrame, PoolConfig,
     ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
-    WorkerResponseFrame, host_router, read_frame, serve_router, write_frame,
+    WorkerAbortReason, WorkerCommand, WorkerControlAction, WorkerCount, WorkerExecutionReport,
+    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, host_router,
+    read_frame, serve_router, write_frame,
 };
-use ripht_server_sapi::{RequestMapErrorClass, execution_context};
+use ripht_server_sapi::{
+    RequestMapErrorClass, WorkerInput, WorkerResponseSession, execution_context,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -63,59 +72,444 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
-        .block_on(real_php_request_mapping())
+        .block_on(async {
+            verify_bidirectional_execution_control()?;
+            verify_worker_response_bridge()?;
+            real_php_request_mapping().await
+        })
+}
+
+fn verify_worker_response_bridge() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempdir()?;
+    let early = temp.path().join("early.php");
+    let controlled = temp.path().join("controlled.php");
+    let limited = temp.path().join("limited.php");
+    std::fs::write(
+        &early,
+        r#"<?php
+header('X-Order: first', false);
+header('X-Order: second', false);
+echo 'before';
+fastcgi_finish_request();
+header('X-Late: no');
+echo 'late';
+"#,
+    )?;
+    std::fs::write(&controlled, "<?php echo 'closed';")?;
+    std::fs::write(&limited, "<?php echo 'too-large';")?;
+
+    let frames = execute_response_probe(&early, ExecutionOptions::default(), None)?;
+    assert!(matches!(
+        &frames[..],
+        [
+            WorkerResponseFrame::Head { status: 200, headers, .. },
+            WorkerResponseFrame::Body { bytes, .. },
+            WorkerResponseFrame::ResponseEnd { .. },
+            WorkerResponseFrame::RequestDone { report, .. },
+        ] if headers.windows(2).any(|headers| headers == [
+            ("X-Order".to_string(), "first".to_string()),
+            ("X-Order".to_string(), "second".to_string()),
+        ]) && bytes == b"before" && report.finalized_early && !report.aborted
+    ));
+
+    let control = Arc::new(ExecutionControl::default());
+    control.mark_client_closed();
+    let frames =
+        execute_response_probe(&controlled, ExecutionOptions::with_control(control), None)?;
+    assert!(matches!(
+        &frames[..],
+        [
+            WorkerResponseFrame::ResponseAbort {
+                reason: WorkerAbortReason::ClientClosed,
+                ..
+            },
+            WorkerResponseFrame::RequestDone { report, .. },
+        ] if report.client_closed && !report.aborted && report.abort_reason.is_none()
+    ));
+
+    let frames = execute_response_probe(&limited, ExecutionOptions::default(), Some(4))?;
+    assert!(matches!(
+        &frames[..],
+        [
+            WorkerResponseFrame::ResponseAbort {
+                reason: WorkerAbortReason::SinkFailure,
+                ..
+            },
+            WorkerResponseFrame::RequestDone { report, .. },
+        ] if report.aborted
+            && !report.client_closed
+            && report.abort_reason == Some(WorkerAbortReason::SinkFailure)
+    ));
+
+    Ok(())
+}
+
+fn execute_response_probe(
+    script: &std::path::Path,
+    options: ExecutionOptions,
+    buffer_limit: Option<usize>,
+) -> Result<Vec<WorkerResponseFrame>, Box<dyn std::error::Error>> {
+    let identity = WorkerIdentity::new(
+        0,
+        std::num::NonZeroU64::MIN,
+        NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
+    );
+    let writer = SharedBuffer::default();
+    let mut session = buffer_limit.map_or_else(
+        || WorkerResponseSession::new(writer.clone(), 9, identity),
+        |limit| WorkerResponseSession::with_buffer_limit(writer.clone(), 9, identity, limit),
+    );
+    let sink = session.take_sink()?;
+    let report = RiphtSapi::instance().execute_with_sink_and_options(
+        ripht_php_sapi::ExecutionContext::script(script),
+        sink,
+        options,
+    )?;
+    let completed = completed_request(9, identity)?;
+    session.complete(report, completed)?;
+
+    writer.frames()
+}
+
+fn completed_request(
+    request_id: u64,
+    identity: WorkerIdentity,
+) -> Result<ripht_server_sapi::CompletedRequest, Box<dyn std::error::Error>> {
+    let (reader, mut writer) = UnixStream::pair()?;
+    let input = WorkerInput::<()>::spawn(reader, identity)?;
+    write_frame(
+        &mut writer,
+        &WorkerInputFrame::request(request_id, identity, None, ()),
+    )?;
+    let request = input.next_request()?.ok_or("missing completion request")?;
+    let completed = input.complete(request.request_id(), request.identity())?;
+    drop(writer);
+    assert!(input.next_request()?.is_none());
+    input.join()?;
+
+    Ok(completed)
+}
+
+#[derive(Clone, Default)]
+struct SharedBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl SharedBuffer {
+    fn frames(&self) -> Result<Vec<WorkerResponseFrame>, Box<dyn std::error::Error>> {
+        let bytes = self.0.lock().map_err(|_| "buffer lock poisoned")?.clone();
+        let mut bytes = bytes.as_slice();
+        let mut frames = Vec::new();
+
+        while let Some(frame) = read_frame(&mut bytes)? {
+            frames.push(frame);
+        }
+
+        Ok(frames)
+    }
+}
+
+impl Write for SharedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("buffer lock poisoned"))?
+            .extend_from_slice(bytes);
+
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct FinishSignalSink {
+    finished: bool,
+    finished_tx: Option<mpsc::SyncSender<()>>,
+}
+
+impl FinishSignalSink {
+    fn new(finished_tx: mpsc::SyncSender<()>) -> Self {
+        Self {
+            finished: false,
+            finished_tx: Some(finished_tx),
+        }
+    }
+}
+
+impl ResponseSink for FinishSignalSink {
+    fn send_headers(&mut self, _status: u16, _headers: &[ResponseHeader]) -> SinkResult {
+        SinkResult::Continue
+    }
+
+    fn write(&mut self, _bytes: &[u8]) -> SinkResult {
+        SinkResult::Continue
+    }
+
+    fn flush(&mut self) -> SinkResult {
+        SinkResult::Continue
+    }
+
+    fn finish(&mut self) -> SinkResult {
+        self.finished = true;
+
+        if let Some(finished) = self.finished_tx.take() {
+            let _ = finished.send(());
+        }
+
+        SinkResult::Continue
+    }
+
+    fn abort(&mut self, _reason: AbortReason) {
+        self.finished = true;
+    }
+
+    fn is_finished(&self) -> bool {
+        self.finished
+    }
+}
+
+fn verify_bidirectional_execution_control() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempdir()?;
+    let probe = temp.path().join("control.php");
+    let post_finish = temp.path().join("post-finish.php");
+    std::fs::write(
+        &probe,
+        r#"<?php for ($i = 0; $i < 500; $i++) { echo "x"; usleep(1000); }"#,
+    )?;
+    std::fs::write(
+        &post_finish,
+        r#"<?php echo "response"; fastcgi_finish_request(); usleep(100000);"#,
+    )?;
+
+    let immediate = execute_control_probe(
+        1,
+        probe.clone(),
+        None,
+        true,
+        |writer, request_id, identity, _finished| {
+            write_frame(
+                writer,
+                &WorkerInputFrame::<PathBuf>::control(
+                    request_id,
+                    identity,
+                    WorkerControlAction::ClientClosed,
+                ),
+            )?;
+
+            Ok(None)
+        },
+    )?;
+    assert!(immediate.client_closed);
+    assert!(!immediate.timed_out);
+    assert_eq!(immediate.abort_reason, None);
+
+    let during = execute_control_probe(
+        2,
+        probe.clone(),
+        None,
+        false,
+        |writer, request_id, identity, _finished| {
+            let mut writer = writer.try_clone()?;
+
+            Ok(Some(std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(10));
+                write_frame(
+                    &mut writer,
+                    &WorkerInputFrame::<PathBuf>::control(
+                        request_id,
+                        identity,
+                        WorkerControlAction::HostAbort,
+                    ),
+                )
+                .expect("host-abort control");
+            })))
+        },
+    )?;
+    assert!(during.aborted);
+    assert!(!during.client_closed);
+    assert_eq!(during.abort_reason, Some(AbortReason::HostAbort));
+
+    let deadline = execute_control_probe(
+        3,
+        probe,
+        Some(Duration::ZERO),
+        false,
+        |_writer, _request_id, _identity, _finished| Ok(None),
+    )?;
+    assert!(deadline.aborted);
+    assert!(deadline.timed_out);
+    assert_eq!(deadline.abort_reason, Some(AbortReason::DeadlineExceeded));
+
+    let post_response = execute_control_probe(
+        4,
+        post_finish,
+        None,
+        false,
+        |writer, request_id, identity, finished| {
+            let mut writer = writer.try_clone()?;
+
+            Ok(Some(std::thread::spawn(move || {
+                finished
+                    .expect("finish receiver")
+                    .recv()
+                    .expect("response finish");
+                write_frame(
+                    &mut writer,
+                    &WorkerInputFrame::<PathBuf>::control(
+                        request_id,
+                        identity,
+                        WorkerControlAction::ClientClosed,
+                    ),
+                )
+                .expect("post-response control");
+            })))
+        },
+    )?;
+    assert!(post_response.finalized_early);
+    assert!(post_response.client_closed);
+    assert!(post_response.post_finish_duration.is_some());
+
+    Ok(())
+}
+
+fn execute_control_probe<F>(
+    request_id: u64,
+    script: PathBuf,
+    deadline_remaining: Option<Duration>,
+    wait_for_client_closed: bool,
+    start_control: F,
+) -> Result<ExecutionReport, Box<dyn std::error::Error>>
+where
+    F: FnOnce(
+        &mut UnixStream,
+        u64,
+        WorkerIdentity,
+        Option<mpsc::Receiver<()>>,
+    ) -> Result<Option<std::thread::JoinHandle<()>>, Box<dyn std::error::Error>>,
+{
+    let identity = WorkerIdentity::new(
+        0,
+        std::num::NonZeroU64::MIN,
+        NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
+    );
+    let (reader, mut writer) = UnixStream::pair()?;
+    let input = WorkerInput::<PathBuf>::spawn(reader, identity)?;
+    write_frame(
+        &mut writer,
+        &WorkerInputFrame::request(request_id, identity, deadline_remaining, script),
+    )?;
+    let request = input.next_request()?.ok_or("missing control request")?;
+    let (finish_tx, finish_rx) = mpsc::sync_channel(1);
+    let control = start_control(&mut writer, request_id, identity, Some(finish_rx))?;
+
+    if wait_for_client_closed {
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !request.control().is_client_closed() {
+            if std::time::Instant::now() >= deadline {
+                return Err("immediate control was not applied".into());
+            }
+
+            std::thread::yield_now();
+        }
+    }
+
+    let (script, options) = request.into_payload_and_options();
+    let sink = FinishSignalSink::new(finish_tx);
+    let report = RiphtSapi::instance().execute_with_sink_and_options(
+        ripht_php_sapi::ExecutionContext::script(script),
+        sink,
+        options,
+    )?;
+
+    if let Some(control) = control {
+        control.join().map_err(|_| "control sender panicked")?;
+    }
+
+    input.complete(request_id, identity)?;
+    drop(writer);
+    assert!(input.next_request()?.is_none());
+    input.join()?;
+
+    Ok(report)
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = std::io::stdin().lock();
-    let mut output = std::io::stdout().lock();
+    let mut input = std::io::stdin();
     let init: WorkerInit<TestInit> = read_frame(&mut input)?.ok_or("missing init")?;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero PID")?;
     let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
+    let output = SharedOutput::default();
     let php = RiphtSapi::instance();
 
     write_frame(
-        &mut output,
+        &mut output.clone(),
         &WorkerReady {
             protocol: PROTOCOL_VERSION,
             identity,
         },
     )?;
+    let input = WorkerInput::<PhpRequestFrame>::spawn(input, identity)?;
 
-    while let Some(request) = read_frame::<WorkerRequest<PhpRequestFrame>>(&mut input)? {
-        let (status, headers, body) = match execution_context(&request.payload) {
-            Ok(context) => match php.execute(context) {
-                Ok(mut result) => {
-                    let headers = result
-                        .all_headers()
-                        .map(|header| (header.name().to_string(), header.value().to_string()))
-                        .collect();
-                    (result.status_code(), headers, result.take_body())
-                }
-                Err(_) => error_response(500),
-            },
-            Err(error) => match error.classification() {
-                RequestMapErrorClass::BadRequest => error_response(400),
-                RequestMapErrorClass::Server => error_response(500),
-                _ => error_response(500),
-            },
-        };
+    while let Some(request) = input.next_request()? {
+        let request_id = request.request_id();
+        let request_identity = request.identity();
+        let (payload, options) = request.into_payload_and_options();
 
-        write_worker_response(
-            &mut output,
-            request.request_id,
-            identity,
-            status,
-            headers,
-            body,
-        )?;
+        match execution_context(&payload) {
+            Ok(context) => {
+                let mut session =
+                    WorkerResponseSession::new(output.clone(), request_id, request_identity);
+                let sink = session.take_sink()?;
+                let report = php.execute_with_sink_and_options(context, sink, options)?;
+                let completed = input.complete(request_id, request_identity)?;
+                session.complete(report, completed)?;
+            }
+            Err(error) => {
+                let response = match error.classification() {
+                    RequestMapErrorClass::BadRequest => error_response(400),
+                    RequestMapErrorClass::Server => error_response(500),
+                    _ => error_response(500),
+                };
+                let completed = input.complete(request_id, request_identity)?;
+                write_worker_response(
+                    &mut output.clone(),
+                    completed,
+                    response.0,
+                    response.1,
+                    response.2,
+                )?;
+            }
+        }
     }
 
-    output.flush()?;
-    let mut discard = Vec::new();
-    let _ = input.read_to_end(&mut discard);
+    input.join()?;
 
     Ok(())
+}
+
+#[derive(Clone)]
+struct SharedOutput(Arc<Mutex<std::io::Stdout>>);
+
+impl Default for SharedOutput {
+    fn default() -> Self {
+        Self(Arc::new(Mutex::new(std::io::stdout())))
+    }
+}
+
+impl Write for SharedOutput {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
+            .write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0
+            .lock()
+            .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
+            .flush()
+    }
 }
 
 fn error_response(status: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
@@ -132,12 +526,13 @@ fn error_response(status: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
 
 fn write_worker_response(
     output: &mut impl Write,
-    request_id: u64,
-    identity: WorkerIdentity,
+    completed: ripht_server_sapi::CompletedRequest,
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let request_id = completed.request_id();
+    let identity = completed.identity();
     write_frame(
         output,
         &WorkerResponseFrame::Head {
@@ -169,6 +564,7 @@ fn write_worker_response(
         &WorkerResponseFrame::RequestDone {
             request_id,
             identity,
+            report: WorkerExecutionReport::success(status),
             shutdown: None,
         },
     )?;
@@ -255,6 +651,17 @@ echo json_encode([
     assert_eq!(mapped["cookies"]["first"], "1");
     assert_eq!(mapped["cookies"]["second"], "2");
     let worker_pid = mapped["pid"].clone();
+
+    let rapid_request = "GET / HTTP/1.1\r\nHost: target.test\r\nConnection: close\r\n\r\n";
+    let (first, second) = tokio::join!(
+        request(address, rapid_request),
+        request(address, rapid_request),
+    );
+    for response in [first?, second?] {
+        assert_eq!(response.status, 200);
+        let mapped: Value = serde_json::from_slice(&response.body)?;
+        assert_eq!(mapped["pid"], worker_pid);
+    }
 
     let response = request(
         address,

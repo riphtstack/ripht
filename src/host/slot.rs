@@ -252,6 +252,7 @@ where
             cancel_tx,
             cancelled,
             completion,
+            worker_control,
             _permit: permit,
             deadline,
         } = lease.job.payload;
@@ -270,6 +271,7 @@ where
                                 cancel_tx,
                                 cancelled,
                                 completion,
+                                worker_control,
                                 _permit: permit,
                                 deadline,
                             },
@@ -279,7 +281,14 @@ where
                 .await;
         };
         let result = current
-            .execute(request_id, &payload, deadline, cancelled, frames)
+            .execute(
+                request_id,
+                &payload,
+                deadline,
+                cancelled,
+                frames,
+                worker_control,
+            )
             .await;
         let child_live = current.is_live();
         if !child_live {

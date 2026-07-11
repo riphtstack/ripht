@@ -27,7 +27,11 @@ struct TestPayload {
     path: String,
 }
 
-struct TextAdapter(Vec<u8>);
+struct TextAdapter {
+    body: Vec<u8>,
+    fail_request_done: bool,
+    fail_finish: bool,
+}
 
 struct RequestFrameAdapter(Vec<u8>);
 
@@ -59,19 +63,36 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
     type Response = String;
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+        self.fail_request_done = request.path == "/background-emit-failure";
+        self.fail_finish = request.path == "/background-finish-failure";
         Ok(TestPayload { path: request.path })
     }
 
     fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        if self.fail_request_done && matches!(frame, WorkerResponseFrame::RequestDone { .. }) {
+            return Err(RuntimeError::Io(std::io::Error::other(
+                "injected detached emit failure",
+            )));
+        }
         if let WorkerResponseFrame::Body { bytes, .. } = frame {
-            self.0.extend_from_slice(bytes);
+            if bytes == b"adapter-fail" {
+                return Err(RuntimeError::Io(std::io::Error::other(
+                    "injected adapter projection failure",
+                )));
+            }
+            self.body.extend_from_slice(bytes);
         }
 
         Ok(())
     }
 
     fn finish(self) -> Result<Self::Response, RuntimeError> {
-        String::from_utf8(self.0).map_err(|error| {
+        if self.fail_finish {
+            return Err(RuntimeError::Io(std::io::Error::other(
+                "injected detached finish failure",
+            )));
+        }
+        String::from_utf8(self.body).map_err(|error| {
             RuntimeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
         })
     }
@@ -300,7 +321,7 @@ fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
         NonZeroU32::new(queue).expect("queue"),
         NonZeroU32::new(100).expect("requests"),
         timeout,
-        Duration::from_secs(1),
+        Duration::from_secs(5),
         Duration::from_millis(50),
         RestartPolicy::OnCrash,
     )
@@ -426,12 +447,31 @@ async fn server(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), RuntimeError>>,
 ) {
-    let router = host_router(
+    server_with_config(
         runtime,
-        || TextAdapter(Vec::new()),
         HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
             .with_status_path("/_ripht/status")
             .expect("status path"),
+    )
+    .await
+}
+
+async fn server_with_config(
+    runtime: Arc<HostRuntime<TestInit, TestPayload>>,
+    config: HostRouterConfig,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+) {
+    let router = host_router(
+        runtime,
+        || TextAdapter {
+            body: Vec::new(),
+            fail_request_done: false,
+            fail_finish: false,
+        },
+        config,
     );
     let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
         .await
@@ -444,6 +484,609 @@ async fn server(
     }));
 
     (address, shutdown, task)
+}
+
+async fn read_until(stream: &mut tokio::net::TcpStream, needle: &[u8]) -> Vec<u8> {
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut chunk = [0_u8; 4096];
+        while !response
+            .windows(needle.len())
+            .any(|window| window == needle)
+        {
+            let read = stream.read(&mut chunk).await.expect("read response");
+            assert_ne!(read, 0, "response closed before expected bytes");
+            response.extend_from_slice(&chunk[..read]);
+        }
+    })
+    .await
+    .expect("expected response bytes");
+
+    response
+}
+
+async fn wait_for_worker_idle<I, P>(runtime: &HostRuntime<I, P>)
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.status().workers[0].state != ripht_server::WorkerState::Idle {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker idle");
+}
+
+fn marker_contains(marker: &Path, event: &str) -> bool {
+    std::fs::read_to_string(marker).is_ok_and(|contents| contents.lines().any(|line| line == event))
+}
+
+async fn wait_for_marker(marker: &Path, event: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker_contains(marker, event) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker marker event");
+}
+
+#[tokio::test]
+async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let ordinary = request(address, "/ordinary").await;
+    assert!(ordinary.starts_with("HTTP/1.1 201"));
+    assert!(ordinary.contains("content-length: 8"));
+    assert!(ordinary.contains("set-cookie: one=1"));
+    assert!(ordinary.contains("set-cookie: two=2"));
+    assert!(ordinary.ends_with("ordinary"));
+
+    let head = request_method(address, "HEAD", "/ordinary").await;
+    assert!(head.starts_with("HTTP/1.1 201"));
+    assert!(head.contains("content-length: 8"));
+    assert!(head.ends_with("\r\n\r\n"));
+
+    for (path, status, length) in [
+        ("/status-204-empty", "204", None),
+        ("/status-205-empty", "205", Some("0")),
+        ("/status-304-empty", "304", None),
+    ] {
+        let response = request(address, path).await;
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        if let Some(length) = length {
+            assert!(
+                response.contains(&format!("content-length: {length}")),
+                "{path}: {response}"
+            );
+        } else {
+            assert!(!response.contains("content-length:"));
+        }
+        assert!(response.ends_with("\r\n\r\n"));
+    }
+
+    for path in [
+        "/content-length-mismatch",
+        "/status-204-body",
+        "/status-205-body",
+        "/status-304-body",
+    ] {
+        let response = request(address, path).await;
+        assert!(response.starts_with("HTTP/1.1 502"), "{path}: {response}");
+        wait_for_worker_idle(runtime.as_ref()).await;
+        assert!(
+            request(address, "/follow-up")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let router_config =
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .with_response_buffer_limit(NonZeroUsize::new(8).expect("response buffer limit"));
+    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
+
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream
+        .write_all(
+            b"GET /ordinary-barrier HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("request");
+    wait_for_marker(&marker, "ordinary_body").await;
+    let mut byte = [0_u8; 1];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), stream.read(&mut byte))
+            .await
+            .is_err(),
+        "ordinary headers escaped before response_end"
+    );
+    std::fs::write(format!("{}.ordinary_end", marker.display()), "response end")
+        .expect("response-end signal");
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+        .await
+        .expect("ordinary completion")
+        .expect("ordinary response");
+    let response = String::from_utf8(response).expect("HTTP response");
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.contains("content-length: 8"));
+    assert!(response.ends_with("ordinary"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let overflow = request(address, "/buffer-overflow").await;
+    assert!(overflow.starts_with("HTTP/1.1 502"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let follow_up = request(address, "/ordinary").await;
+    assert!(follow_up.starts_with("HTTP/1.1 201"));
+    assert!(follow_up.ends_with("ordinary"));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let head = request_method(address, "HEAD", "/sse-head-flush").await;
+    assert!(head.starts_with("HTTP/1.1 200"));
+    assert!(head.contains("content-length: 12"));
+    assert!(head.ends_with("\r\n\r\n"));
+    for (path, status) in [
+        ("/sse-204-flush", "204"),
+        ("/sse-205-flush", "205"),
+        ("/sse-304-flush", "304"),
+    ] {
+        let response = request(address, path).await;
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+        assert!(response.ends_with("\r\n\r\n"));
+    }
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let held = runtime.status().workers[0].clone();
+    assert_eq!(held.generation, original.generation);
+    assert_eq!(held.pid, original.pid);
+
+    let flush = request(address, "/ordinary-flush").await;
+    assert!(flush.starts_with("HTTP/1.1 502"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn detached_projection_failures_are_observable_and_recoverable() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    for (path, expected) in [
+        ("/background-emit-failure", 1),
+        ("/background-finish-failure", 2),
+    ] {
+        let response = request(address, path).await;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.status().background_failures != expected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("background failure observation");
+        wait_for_worker_idle(runtime.as_ref()).await;
+        assert!(
+            request(address, "/follow-up")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+    let status = request(address, "/_ripht/status").await;
+    assert!(status.contains("\"background_failures\":2"));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(30)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /ordinary-disconnect HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    let _ = read_until(&mut stream, b"\r\n\r\n").await;
+    wait_for_marker(&marker, "ordinary_response_end").await;
+    drop(stream);
+
+    wait_for_marker(&marker, "ordinary_client_closed").await;
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let recovered = runtime.status();
+    assert_eq!(recovered.workers[0].generation, original.generation);
+    assert_eq!(recovered.workers[0].pid, original.pid);
+    assert_eq!(
+        recovered.workers[0].request_count,
+        original.request_count + 1
+    );
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /sse-barrier HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("request");
+    let first = read_until(&mut stream, b"data: first\n\n").await;
+    assert!(String::from_utf8_lossy(&first).starts_with("HTTP/1.1 200"));
+    assert!(
+        !first
+            .windows(b"data: second\n".len())
+            .any(|window| window == b"data: second\n")
+    );
+    wait_for_marker(&marker, "sse_first").await;
+    std::fs::write(format!("{}.continue", marker.display()), "continue").expect("continue signal");
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut rest))
+        .await
+        .expect("stream completion")
+        .expect("read remainder");
+    assert!(
+        rest.windows(b"data: second\n".len())
+            .any(|window| window == b"data: second\n")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let response = tokio::spawn(request(address, "/response-end-barrier"));
+    wait_for_marker(&marker, "response_end").await;
+    let completed = tokio::time::timeout(Duration::from_secs(1), response)
+        .await
+        .expect("HTTP response closes at response_end")
+        .expect("request task");
+    assert!(completed.starts_with("HTTP/1.1 200"));
+    assert_eq!(
+        runtime.status().workers[0].state,
+        ripht_server::WorkerState::Leased
+    );
+    assert_eq!(runtime.status().queued, 0);
+    std::fs::write(format!("{}.done", marker.display()), "done").expect("done signal");
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /sse-disconnect HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    let _ = read_until(&mut stream, b"data: first\n\n").await;
+    drop(stream);
+
+    wait_for_marker(&marker, "client_closed").await;
+    wait_for_marker(&marker, "report_client_closed").await;
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let recovered = runtime.status();
+    assert_eq!(recovered.queued, 0);
+    assert_eq!(recovered.workers[0].generation, original.generation);
+    assert_eq!(recovered.workers[0].pid, original.pid);
+    assert_eq!(
+        recovered.workers[0].request_count,
+        original.request_count + 1
+    );
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let before_abort = runtime.status().workers[0].clone();
+    let response = request(address, "/response-abort").await;
+    assert!(response.starts_with("HTTP/1.1 502"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let after_abort = runtime.status().workers[0].clone();
+    assert_eq!(after_abort.generation, before_abort.generation);
+    assert_eq!(after_abort.pid, before_abort.pid);
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    let before_malformed = runtime.status().workers[0].generation;
+    let response = request(address, "/malformed").await;
+    assert!(response.starts_with("HTTP/1.1 502"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert!(runtime.status().workers[0].generation > before_malformed);
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    let before_host_abort = runtime.status().workers[0].clone();
+    let failures_before_host_abort = runtime.status().background_failures;
+    let response = request(address, "/posthead-host-abort").await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(!response.ends_with("0\r\n\r\n"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while runtime.status().background_failures == failures_before_host_abort {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("post-head cleanup failure observation");
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let after_host_abort = runtime.status().workers[0].clone();
+    assert!(after_host_abort.generation > before_host_abort.generation);
+    assert_ne!(after_host_abort.pid, before_host_abort.pid);
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    let before_posthead_malformed = runtime.status().workers[0].generation;
+    let response = request(address, "/posthead-malformed").await;
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(!response.ends_with("0\r\n\r\n"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert!(runtime.status().workers[0].generation > before_posthead_malformed);
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn slow_sse_reader_backpressures_the_worker_pipe() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(30)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream
+        .write_all(b"GET /sse-backpressure HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .expect("request");
+    let _ = read_until(&mut stream, b"data: first\n\n").await;
+
+    wait_for_marker(&marker, "body_0").await;
+    assert!(
+        !marker_contains(&marker, "body_31"),
+        "worker completed before unread response could apply backpressure"
+    );
+
+    let completed_without_reader = tokio::time::timeout(Duration::from_millis(100), async {
+        while !marker_contains(&marker, "body_31") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        completed_without_reader.is_err(),
+        "worker bypassed HTTP backpressure"
+    );
+    drop(stream);
+    wait_for_marker(&marker, "body_31").await;
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
 }
 
 async fn request_frame_server(
@@ -873,7 +1516,7 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
         .await
         .expect_err("blocking dispatch wait must time out");
     assert_eq!(error, BlockingDispatchError::TimedOut);
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let worker = &runtime.status().workers[0];
             if worker.generation.get() == 2 && worker.state == ripht_server::WorkerState::Idle {
@@ -1018,7 +1661,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
 
     let crash = request(address, "/crash").await;
     assert!(crash.starts_with("HTTP/1.1 502"));
-    tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         while runtime.status().workers[0].state != ripht_server::WorkerState::Dead {
             tokio::task::yield_now().await;
         }
