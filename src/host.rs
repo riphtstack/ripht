@@ -71,6 +71,12 @@ pub(crate) struct AdmissionReservation {
     deadline: tokio::time::Instant,
 }
 
+impl AdmissionReservation {
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+}
+
 struct AdmissionCapacity {
     total: usize,
     limit: AtomicUsize,
@@ -561,6 +567,7 @@ async fn run_supervisor<I, P>(
     let mut ticker = tokio::time::interval(Duration::from_millis(5));
     let mut admission_open = true;
     let mut control_open = true;
+    let mut event_open = true;
 
     loop {
         tokio::select! {
@@ -580,7 +587,7 @@ async fn run_supervisor<I, P>(
                 }
                 None => control_open = false,
             },
-            event = event_rx.recv() => {
+            event = event_rx.recv(), if event_open => {
                 if let Some(event) = event {
                     handle_slot_event(
                         event,
@@ -591,6 +598,12 @@ async fn run_supervisor<I, P>(
                         &mut stopping,
                         &mut stop_failures,
                     ).await;
+                } else {
+                    event_open = false;
+                    if shutdown_started.is_none() {
+                        shutdown_started = Some(tokio::time::Instant::now());
+                        begin_forced_shutdown(&mut pool);
+                    }
                 }
             }
             command = admission_rx.recv(), if admission_open => match command {

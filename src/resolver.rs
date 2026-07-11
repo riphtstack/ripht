@@ -800,10 +800,15 @@ fn format_script_name(relative: &Path) -> String {
 }
 
 fn slash_redirect_location(path: &RequestPath) -> String {
-    if path.query_string.is_empty() {
-        format!("{}/", path.decoded_path)
+    let (raw_path, query_string) = path
+        .request_uri
+        .split_once('?')
+        .unwrap_or((path.request_uri.as_str(), ""));
+
+    if query_string.is_empty() {
+        format!("{raw_path}/")
     } else {
-        format!("{}/?{}", path.decoded_path, path.query_string)
+        format!("{raw_path}/?{query_string}")
     }
 }
 
@@ -1118,6 +1123,19 @@ mod tests {
             ServePlan::Redirect {
                 status: 308,
                 location: "/docs/?x=1".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn directory_slash_redirect_preserves_raw_request_target() {
+        let fixture = Fixture::front_controller();
+
+        assert_eq!(
+            fixture.resolver.resolve(&ServeRequest::get("/do%63s?x=1")),
+            ServePlan::Redirect {
+                status: 308,
+                location: "/do%63s/?x=1".to_string(),
             }
         );
     }

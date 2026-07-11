@@ -130,6 +130,40 @@ async fn request_body(
     String::from_utf8(response).expect("HTTP text")
 }
 
+async fn slow_body_request(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    content_length: usize,
+    first_chunk: &[u8],
+    pause: Duration,
+    rest: &[u8],
+) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream
+        .write_all(
+            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("write request");
+    stream
+        .write_all(first_chunk)
+        .await
+        .expect("write first body");
+    tokio::time::sleep(pause).await;
+    let _ = stream.write_all(rest).await;
+    let mut response = Vec::new();
+    stream
+        .read_to_end(&mut response)
+        .await
+        .expect("read response");
+
+    String::from_utf8(response).expect("HTTP text")
+}
+
 async fn server(
     runtime: Arc<HostRuntime<TestInit, TestPayload>>,
 ) -> (
@@ -317,6 +351,54 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     let crash = request(address, "/crash").await;
     assert!(crash.starts_with("HTTP/1.1 502"));
     assert!(crash.ends_with("dynamic response unavailable\n"));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn production_router_applies_admission_deadline_to_body_ingest() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_millis(75)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let response = slow_body_request(
+        address,
+        "POST",
+        "/upload",
+        4,
+        b"a",
+        Duration::from_millis(150),
+        b"bcd",
+    )
+    .await;
+
+    assert!(response.starts_with("HTTP/1.1 408"));
+    assert!(response.ends_with("request body timed out\n"));
+    assert_eq!(runtime.status().queued, 0);
+    assert!(
+        runtime
+            .status()
+            .workers
+            .iter()
+            .all(|worker| worker.request_count == 0)
+    );
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

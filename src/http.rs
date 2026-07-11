@@ -10,10 +10,10 @@ use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::State;
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
-    CONTENT_TYPE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, IF_UNMODIFIED_SINCE,
-    LAST_MODIFIED, LOCATION, RANGE, VARY,
+    CONTENT_TYPE, DATE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
+    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, VARY,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -216,20 +216,26 @@ where
     };
     let is_head = method == Method::HEAD;
 
-    let mut response = match state.runtime.resolve(&serve_request) {
+    let response = match state.runtime.resolve(&serve_request) {
         ServePlan::StaticFile(plan) => static_response(plan, &method, &parts.headers)
             .await
             .unwrap_or_else(static_error_response),
         ServePlan::PhpFrontController(plan) | ServePlan::PhpScriptFile(plan) => {
             let reservation = match state.runtime.try_reserve() {
                 Ok(reservation) => reservation,
-                Err(error) => return suppress_head_body(is_head, runtime_error_response(error)),
+                Err(error) => return finalize_response(is_head, runtime_error_response(error)),
             };
-            let body = match to_bytes(body, state.body_limit.get()).await {
-                Ok(body) => body,
-                Err(error) => {
-                    return suppress_head_body(is_head, body_read_error_response(&error));
+            let body = match tokio::time::timeout_at(
+                reservation.deadline(),
+                to_bytes(body, state.body_limit.get()),
+            )
+            .await
+            {
+                Ok(Ok(body)) => body,
+                Ok(Err(error)) => {
+                    return finalize_response(is_head, body_read_error_response(&error));
                 }
+                Err(_) => return finalize_response(is_head, body_timeout_response()),
             };
             let dynamic = DynamicRequest {
                 plan,
@@ -261,9 +267,13 @@ where
         ServePlan::Forbidden(_) => text_response(StatusCode::FORBIDDEN, "forbidden\n"),
     };
 
-    response = suppress_head_body(is_head, response);
+    finalize_response(is_head, response)
+}
 
-    response
+fn finalize_response(is_head: bool, mut response: Response) -> Response {
+    insert_date_header(&mut response);
+
+    suppress_head_body(is_head, response)
 }
 
 fn suppress_head_body(is_head: bool, mut response: Response) -> Response {
@@ -414,6 +424,10 @@ fn body_read_error_response(error: &axum::Error) -> Response {
     }
 }
 
+fn body_timeout_response() -> Response {
+    text_response(StatusCode::REQUEST_TIMEOUT, "request body timed out\n")
+}
+
 fn body_read_error_status(error: &(dyn std::error::Error + 'static)) -> StatusCode {
     if error.is::<LengthLimitError>() {
         StatusCode::PAYLOAD_TOO_LARGE
@@ -428,13 +442,15 @@ fn redirect_response(status: u16, location: &str) -> Response {
         .status(status)
         .body(Body::empty())
         .expect("redirect response status and body are valid");
+    let Ok(location) = HeaderValue::from_str(location) else {
+        return text_response(StatusCode::BAD_REQUEST, "invalid redirect location\n");
+    };
 
-    response
-        .headers_mut()
-        .insert(LOCATION, header_value(location));
+    response.headers_mut().insert(LOCATION, location);
     response
         .headers_mut()
         .insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+    insert_date_header(&mut response);
 
     response
 }
@@ -454,6 +470,7 @@ fn text_response(status: StatusCode, body: impl Into<String>) -> Response {
     response
         .headers_mut()
         .insert(CONTENT_LENGTH, header_value(length.to_string()));
+    insert_date_header(&mut response);
 
     response
 }
@@ -527,8 +544,8 @@ impl<'a> Representation<'a> {
             return None;
         }
 
-        let if_match = header_str(headers, IF_MATCH);
-        if let Some(value) = if_match
+        let if_match = header_combined(headers, IF_MATCH);
+        if let Some(value) = if_match.as_deref()
             && value != "*"
             && !self
                 .etag
@@ -540,18 +557,18 @@ impl<'a> Representation<'a> {
 
         if if_match.is_none()
             && let (Some(value), Some(modified)) =
-                (header_str(headers, IF_UNMODIFIED_SINCE), self.modified)
-            && modified_after_date(value, modified).is_some_and(std::convert::identity)
+                (header_combined(headers, IF_UNMODIFIED_SINCE), self.modified)
+            && modified_after_date(&value, modified).is_some_and(std::convert::identity)
         {
             return Some(StatusCode::PRECONDITION_FAILED);
         }
 
-        if let Some(value) = header_str(headers, IF_NONE_MATCH) {
+        if let Some(value) = header_combined(headers, IF_NONE_MATCH) {
             if value == "*"
                 || self
                     .etag
                     .as_deref()
-                    .is_some_and(|etag| weak_match(value, etag))
+                    .is_some_and(|etag| weak_match(&value, etag))
             {
                 return Some(if method == Method::GET || method == Method::HEAD {
                     StatusCode::NOT_MODIFIED
@@ -565,8 +582,8 @@ impl<'a> Representation<'a> {
 
         if (method == Method::GET || method == Method::HEAD)
             && let (Some(value), Some(modified)) =
-                (header_str(headers, IF_MODIFIED_SINCE), self.modified)
-            && modified_after_date(value, modified).is_some_and(|after| !after)
+                (header_combined(headers, IF_MODIFIED_SINCE), self.modified)
+            && modified_after_date(&value, modified).is_some_and(|after| !after)
         {
             return Some(StatusCode::NOT_MODIFIED);
         }
@@ -579,15 +596,18 @@ impl<'a> Representation<'a> {
             return SelectedRange::Full;
         }
 
-        let Some(value) = header_str(headers, RANGE) else {
+        let Some(value) = header_combined(headers, RANGE) else {
+            return SelectedRange::Full;
+        };
+        let Some(value) = normalize_range_header(&value) else {
             return SelectedRange::Full;
         };
 
-        if !value.starts_with("bytes=") || !self.if_range_matches(headers) {
+        if !self.if_range_matches(headers) {
             return SelectedRange::Full;
         }
 
-        let ranges = match HttpRange::parse(value, self.length) {
+        let ranges = match HttpRange::parse(&value, self.length) {
             Ok(ranges) => ranges,
             Err(HttpRangeParseError::InvalidRange) => return SelectedRange::Full,
             Err(HttpRangeParseError::NoOverlap) => return SelectedRange::Unsatisfiable,
@@ -606,7 +626,7 @@ impl<'a> Representation<'a> {
     }
 
     fn if_range_matches(&self, headers: &HeaderMap) -> bool {
-        let Some(value) = header_str(headers, IF_RANGE) else {
+        let Some(value) = header_combined(headers, IF_RANGE) else {
             return true;
         };
 
@@ -614,11 +634,11 @@ impl<'a> Representation<'a> {
             return self
                 .etag
                 .as_deref()
-                .is_some_and(|etag| strong_entity_tag_eq(value, etag));
+                .is_some_and(|etag| strong_entity_tag_eq(&value, etag));
         }
 
         self.modified
-            .is_some_and(|modified| date_allows_range(value, modified))
+            .is_some_and(|modified| date_allows_range(&value, modified))
     }
 
     fn response(&self, status: StatusCode, offset: u64, length: u64, body: Body) -> Response {
@@ -639,6 +659,8 @@ impl<'a> Representation<'a> {
             );
         }
 
+        insert_date_header(&mut response);
+
         response
     }
 
@@ -649,6 +671,7 @@ impl<'a> Representation<'a> {
             .expect("precondition response status and body are valid");
 
         self.insert_representation_headers(response.headers_mut());
+        insert_date_header(&mut response);
 
         response
     }
@@ -750,12 +773,39 @@ fn date_allows_range(value: &str, modified: SystemTime) -> bool {
     modified_after_date(value, modified).is_some_and(|after| !after)
 }
 
-fn header_str(headers: &HeaderMap, name: axum::http::header::HeaderName) -> Option<&str> {
-    headers.get(name).and_then(|value| value.to_str().ok())
+fn header_combined(headers: &HeaderMap, name: HeaderName) -> Option<String> {
+    let values = headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+
+    (!values.is_empty()).then(|| values.join(","))
+}
+
+fn normalize_range_header(value: &str) -> Option<String> {
+    let (unit, spec) = value.split_once('=')?;
+
+    unit.trim()
+        .eq_ignore_ascii_case("bytes")
+        .then(|| format!("bytes={spec}"))
 }
 
 fn header_value(value: impl AsRef<str>) -> HeaderValue {
     HeaderValue::from_str(value.as_ref()).expect("server-generated header value is valid")
+}
+
+fn insert_date_header(response: &mut Response) {
+    if response.headers().contains_key(DATE) {
+        return;
+    }
+
+    response.headers_mut().insert(
+        DATE,
+        header_value(httpdate::fmt_http_date(SystemTime::now())),
+    );
 }
 
 #[cfg(test)]
@@ -892,6 +942,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn range_unit_is_case_insensitive() {
+        let fixture = Fixture::new();
+        let headers = headers(&[(RANGE, "BYTES=0-3")]);
+        let response = static_response(fixture.plan(""), &Method::GET, &headers)
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(body(response).await.as_ref(), b"body");
+    }
+
+    #[tokio::test]
     async fn suffix_and_open_ended_ranges_are_supported() {
         let fixture = Fixture::new();
 
@@ -985,6 +1047,24 @@ mod tests {
             .expect("response");
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn repeated_conditionals_are_combined_before_evaluation() {
+        let fixture = Fixture::new();
+        let initial = static_response(fixture.plan(""), &Method::GET, &HeaderMap::new())
+            .await
+            .expect("response");
+        let etag = initial.headers()[ETAG].clone();
+        let headers = repeated_headers(&[
+            (IF_NONE_MATCH, "\"different\""),
+            (IF_NONE_MATCH, etag.to_str().unwrap()),
+        ]);
+        let response = static_response(fixture.plan(""), &Method::GET, &headers)
+            .await
+            .expect("response");
+
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
     }
 
     #[tokio::test]
@@ -1162,6 +1242,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn clocked_responses_include_date_header() {
+        let fixture = Fixture::new();
+        let ok = static_response(fixture.plan(""), &Method::GET, &HeaderMap::new())
+            .await
+            .expect("response");
+        let not_found = text_response(StatusCode::NOT_FOUND, "not found\n");
+        let redirect = redirect_response(308, "/docs/");
+
+        for response in [ok, not_found, redirect] {
+            assert!(response.headers().contains_key(DATE));
+        }
+    }
+
+    #[tokio::test]
     async fn large_file_is_emitted_in_bounded_frames() {
         let fixture = Fixture::new();
         let contents = vec![b'x'; STREAM_CHUNK_SIZE * 3];
@@ -1263,6 +1357,16 @@ mod tests {
             .iter()
             .map(|(name, value)| (name.clone(), HeaderValue::from_str(value).unwrap()))
             .collect()
+    }
+
+    fn repeated_headers(values: &[(axum::http::header::HeaderName, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+
+        for (name, value) in values {
+            headers.append(name, HeaderValue::from_str(value).unwrap());
+        }
+
+        headers
     }
 
     async fn body(response: Response) -> axum::body::Bytes {
