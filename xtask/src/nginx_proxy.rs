@@ -1929,31 +1929,31 @@ mod tests {
 
     #[test]
     fn socket_deadline_observes_cancellation_during_a_blocked_read() {
-        let (mut client, peer) = connected_streams();
+        let (client, peer) = connected_streams();
         let holder = thread::spawn(move || {
             thread::sleep(Duration::from_millis(500));
             drop(peer);
         });
         let cancelled = Arc::new(AtomicBool::new(false));
-        let signal = Arc::clone(&cancelled);
-        let (start_send, start_receive) = mpsc::sync_channel(0);
-        let (signal_send, signal_receive) = mpsc::sync_channel(1);
-        let canceller = thread::spawn(move || {
-            start_receive.recv().unwrap();
-            thread::sleep(Duration::from_millis(40));
-            let signalled_at = Instant::now();
-            signal.store(true, Ordering::SeqCst);
-            signal_send.send(signalled_at).unwrap();
+        let reader_cancelled = Arc::clone(&cancelled);
+        let (ready_send, ready_receive) = mpsc::sync_channel(0);
+        let reader = thread::spawn(move || {
+            let deadline =
+                SocketDeadline::after(&reader_cancelled, Duration::from_secs(1), "blocked read")
+                    .unwrap();
+            let mut client = client;
+            let mut byte = [0];
+            let read_started_at = Instant::now();
+            ready_send.send(read_started_at).unwrap();
+            let result = deadline.read(&mut client, &mut byte);
+
+            (result, Instant::now())
         });
-        let deadline =
-            SocketDeadline::after(&cancelled, Duration::from_secs(1), "blocked read").unwrap();
-        let mut byte = [0];
-        start_send.send(()).unwrap();
-        let read_started_at = Instant::now();
-        let result = deadline.read(&mut client, &mut byte);
-        let completed_at = Instant::now();
-        let signalled_at = signal_receive.recv().unwrap();
-        canceller.join().unwrap();
+        let read_started_at = ready_receive.recv().unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let signalled_at = Instant::now();
+        cancelled.store(true, Ordering::SeqCst);
+        let (result, completed_at) = reader.join().unwrap();
         holder.join().unwrap();
         let error = result.unwrap_err();
 
