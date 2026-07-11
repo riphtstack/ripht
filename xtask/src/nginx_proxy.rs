@@ -1466,7 +1466,7 @@ mod tests {
     use std::{
         io::Write as _,
         num::{NonZeroU32, NonZeroU64},
-        sync::Arc,
+        sync::{Arc, mpsc},
     };
 
     use clap::Parser;
@@ -1893,29 +1893,74 @@ mod tests {
             error.downcast_ref::<io::Error>().unwrap().kind(),
             io::ErrorKind::TimedOut
         );
+        assert!(error.to_string().contains("slow drip"));
+    }
+
+    #[test]
+    fn socket_deadline_attributes_constructor_and_state_errors() {
+        let cancelled = AtomicBool::new(false);
+        for (timeout, operation) in [
+            (Duration::ZERO, "zero deadline"),
+            (Duration::MAX, "overflow deadline"),
+        ] {
+            let error = SocketDeadline::after(&cancelled, timeout, operation)
+                .err()
+                .unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(operation));
+        }
+
+        let timeout =
+            SocketDeadline::after(&cancelled, Duration::from_millis(1), "labelled timeout")
+                .unwrap();
+        thread::sleep(Duration::from_millis(5));
+        let error = timeout.check_state().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("labelled timeout"));
+
+        let cancelled = AtomicBool::new(true);
+        let cancellation =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "labelled cancellation")
+                .unwrap();
+        let error = cancellation.check_state().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(error.to_string().contains("labelled cancellation"));
     }
 
     #[test]
     fn socket_deadline_observes_cancellation_during_a_blocked_read() {
         let (mut client, peer) = connected_streams();
         let holder = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(500));
             drop(peer);
         });
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = Arc::clone(&cancelled);
+        let (start_send, start_receive) = mpsc::sync_channel(0);
+        let (signal_send, signal_receive) = mpsc::sync_channel(1);
         let canceller = thread::spawn(move || {
+            start_receive.recv().unwrap();
             thread::sleep(Duration::from_millis(40));
+            let signalled_at = Instant::now();
             signal.store(true, Ordering::SeqCst);
+            signal_send.send(signalled_at).unwrap();
         });
         let deadline =
             SocketDeadline::after(&cancelled, Duration::from_secs(1), "blocked read").unwrap();
         let mut byte = [0];
+        start_send.send(()).unwrap();
+        let read_started_at = Instant::now();
         let result = deadline.read(&mut client, &mut byte);
+        let completed_at = Instant::now();
+        let signalled_at = signal_receive.recv().unwrap();
         canceller.join().unwrap();
         holder.join().unwrap();
+        let error = result.unwrap_err();
 
-        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(signalled_at >= read_started_at);
+        assert!(completed_at.saturating_duration_since(signalled_at) <= RAW_IO_POLL * 4);
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(error.to_string().contains("blocked read"));
     }
 
     #[test]
