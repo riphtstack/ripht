@@ -7,15 +7,19 @@ description = "Reusable HTTP host and worker-pool runtime for embedded PHP appli
 license = "MIT"
 readme = "README.md"
 publish = false
+exclude = [".cargo/config.toml"]
 
 [workspace]
-members = [".", "ripht-server-sapi"]
+members = [".", "ripht-server-sapi", "xtask"]
 resolver = "3"
 
 [workspace.dependencies]
 axum = "0.8"
 cap-fs-ext = "4.0"
 cap-std = "4.0"
+cargo_metadata = "0.23"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.5"
 http = "1.4"
 http-body-util = "0.1"
 http-range = "0.1"
