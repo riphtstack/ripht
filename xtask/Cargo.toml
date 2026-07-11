@@ -12,4 +12,5 @@ ctrlc.workspace = true
 ripht-server.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+socket2.workspace = true
 tempfile.workspace = true
