@@ -21,6 +21,7 @@ cargo_metadata = "0.23"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.5"
 http = "1.4"
+http-body = "1.0"
 http-body-util = "0.1"
 http-range = "0.1"
 httpdate = "1.0"
@@ -42,6 +43,7 @@ tokio-stream = "0.1"
 axum.workspace = true
 cap-fs-ext.workspace = true
 cap-std.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 http-range.workspace = true
 httpdate.workspace = true

@@ -22,12 +22,12 @@ use axum::response::Response;
 use axum::serve::IncomingStream;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
+use http_body::{Body as HttpBody, Frame as HttpFrame, SizeHint};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use http_range::{HttpRange, HttpRangeParseError};
 use serde::Serialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
-use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 
@@ -507,9 +507,9 @@ where
         tokio::spawn(complete_background_dispatch(dispatch, None));
         Body::empty()
     } else {
-        let (body, dropped) = SingleFrameStream::new(Bytes::from(body));
-        tokio::spawn(complete_background_dispatch(dispatch, Some(dropped)));
-        Body::from_stream(body)
+        let (body, incomplete) = OrdinaryResponseBody::new(Bytes::from(body));
+        tokio::spawn(complete_background_dispatch(dispatch, Some(incomplete)));
+        Body::new(body)
     };
     response_from_head(head, response_body)
 }
@@ -737,60 +737,73 @@ async fn send_control(control: Option<crate::WorkerRequestControl>, action: Work
     }
 }
 
-struct SingleFrameStream {
-    frame: Option<Bytes>,
-    completed: bool,
-    dropped: Option<tokio::sync::oneshot::Sender<bool>>,
+// The notification covers bytes Hyper never requested. Socket failure after Hyper
+// pulls the final chunk is outside the `http_body` completion boundary.
+struct OrdinaryResponseBody {
+    remaining: Bytes,
+    incomplete: Option<tokio::sync::oneshot::Sender<bool>>,
 }
 
-impl SingleFrameStream {
+impl OrdinaryResponseBody {
     fn new(frame: Bytes) -> (Self, tokio::sync::oneshot::Receiver<bool>) {
-        let (dropped, receiver) = tokio::sync::oneshot::channel();
+        let (incomplete, receiver) = tokio::sync::oneshot::channel();
 
         (
             Self {
-                frame: Some(frame),
-                completed: false,
-                dropped: Some(dropped),
+                remaining: frame,
+                incomplete: Some(incomplete),
             },
             receiver,
         )
     }
 }
 
-impl Stream for SingleFrameStream {
-    type Item = Result<Bytes, io::Error>;
+impl HttpBody for OrdinaryResponseBody {
+    type Data = Bytes;
+    type Error = io::Error;
 
-    fn poll_next(mut self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if let Some(frame) = self.frame.take() {
-            return Poll::Ready(Some(Ok(frame)));
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _context: &mut Context<'_>,
+    ) -> Poll<Option<Result<HttpFrame<Self::Data>, Self::Error>>> {
+        if self.remaining.is_empty() {
+            return Poll::Ready(None);
         }
-        self.completed = true;
+        let length = self.remaining.len().min(STREAM_CHUNK_SIZE);
+        let bytes = self.remaining.split_to(length);
 
-        Poll::Ready(None)
+        Poll::Ready(Some(Ok(HttpFrame::data(bytes))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.remaining.len() as u64)
     }
 }
 
-impl Drop for SingleFrameStream {
+impl Drop for OrdinaryResponseBody {
     fn drop(&mut self) {
-        if let Some(dropped) = self.dropped.take() {
-            let _ = dropped.send(!self.completed);
+        if let Some(incomplete) = self.incomplete.take() {
+            let _ = incomplete.send(!self.remaining.is_empty());
         }
     }
 }
 
 async fn complete_background_dispatch<Request, A>(
     mut dispatch: OwnedDispatch<Request, A>,
-    mut dropped: Option<tokio::sync::oneshot::Receiver<bool>>,
+    mut body_incomplete: Option<tokio::sync::oneshot::Receiver<bool>>,
 ) where
     A: RuntimeAdapter<Request>,
 {
     loop {
-        let next = if let Some(receiver) = dropped.as_mut() {
+        let next = if let Some(receiver) = body_incomplete.as_mut() {
             tokio::select! {
                 frame = dispatch.next_frame() => frame,
                 result = receiver => {
-                    dropped = None;
+                    body_incomplete = None;
                     if result == Ok(true) {
                         send_control(dispatch.control(), WorkerControlAction::ClientClosed).await;
                     }
@@ -1409,6 +1422,48 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::{ResolverConfig, ServePlan, ServeRequest, ServeResolver};
+
+    #[tokio::test]
+    async fn ordinary_body_drop_after_final_frame_is_complete() {
+        let contents = Bytes::from_static(b"complete");
+        let (mut body, dropped) = OrdinaryResponseBody::new(contents.clone());
+
+        assert_eq!(body.size_hint().exact(), Some(contents.len() as u64));
+        assert_eq!(
+            body.frame()
+                .await
+                .expect("body frame")
+                .expect("infallible body")
+                .into_data()
+                .expect("data frame"),
+            contents
+        );
+        assert!(body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(0));
+        drop(body);
+
+        assert_eq!(dropped.await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn ordinary_body_partial_drop_reports_client_close() {
+        let contents = Bytes::from(vec![b'x'; STREAM_CHUNK_SIZE + 1]);
+        let (mut body, dropped) = OrdinaryResponseBody::new(contents);
+
+        let first = body
+            .frame()
+            .await
+            .expect("body frame")
+            .expect("infallible body")
+            .into_data()
+            .expect("data frame");
+        assert_eq!(first.len(), STREAM_CHUNK_SIZE);
+        assert!(!body.is_end_stream());
+        assert_eq!(body.size_hint().exact(), Some(1));
+        drop(body);
+
+        assert_eq!(dropped.await, Ok(true));
+    }
 
     #[test]
     fn status_path_must_be_one_absolute_origin_path() {

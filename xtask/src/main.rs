@@ -3,7 +3,7 @@ use std::{
     error::Error,
     fs::{self, File},
     io::{self, BufReader, Read},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -11,16 +11,19 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use cargo_metadata::{Message, MetadataCommand, TargetKind};
 use clap::{Args, Parser, Subcommand};
+use ripht_server::WorkerResponseFrame;
 use serde::Deserialize;
 
 const DEFAULT_REQUESTS: u64 = 1_000;
 const DEFAULT_RIPHT_PORT: u16 = 19_088;
 const DEFAULT_PHP_PORT: u16 = 19_089;
+const DEFAULT_FINISH_PORT: u16 = 19_090;
+const DEFAULT_HOLD_MS: u64 = 100;
 const WARMUP_REQUESTS: u64 = 25;
 const READINESS_ATTEMPTS: usize = 200;
 const READINESS_DELAY: Duration = Duration::from_millis(25);
@@ -36,8 +39,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
+    /// Prove early HTTP completion while PHP retains its worker lease.
+    FinishHttp(FinishHttp),
     /// Exercise and benchmark the real HTTP response-sink path.
     SinkHttpLatency(SinkHttpLatency),
+}
+
+#[derive(Debug, Args)]
+struct FinishHttp {
+    #[arg(long, default_value_t = DEFAULT_FINISH_PORT, value_parser = parse_nonzero_u16)]
+    ripht_port: u16,
+
+    /// Use an existing sink-http executable instead of building one.
+    #[arg(long)]
+    binary: Option<PathBuf>,
+
+    /// Minimum observation window during which the worker must remain occupied.
+    #[arg(long, default_value_t = DEFAULT_HOLD_MS, value_parser = parse_nonzero_u64)]
+    hold_ms: u64,
 }
 
 #[derive(Debug, Args)]
@@ -80,11 +99,19 @@ struct LatencyPercentiles {
 
 struct ChildGuard {
     child: Option<Child>,
+    release_on_terminate: Option<PathBuf>,
 }
 
 impl ChildGuard {
     fn spawn(command: &mut Command) -> io::Result<Self> {
-        command.spawn().map(|child| Self { child: Some(child) })
+        command.spawn().map(|child| Self {
+            child: Some(child),
+            release_on_terminate: None,
+        })
+    }
+
+    fn release_on_terminate(&mut self, path: PathBuf) {
+        self.release_on_terminate = Some(path);
     }
 
     fn wait_interruptible(&mut self, cancelled: &AtomicBool) -> io::Result<ExitStatus> {
@@ -102,19 +129,32 @@ impl ChildGuard {
         }
     }
 
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let child = self.child.as_mut().expect("child is owned until wait");
+        let status = child.try_wait()?;
+        if status.is_some() {
+            self.child = None;
+        }
+        Ok(status)
+    }
+
     fn terminate(&mut self) -> io::Result<()> {
+        let release_result = self
+            .release_on_terminate
+            .take()
+            .map_or(Ok(()), |path| fs::write(path, b"release"));
         let Some(child) = self.child.as_mut() else {
-            return Ok(());
+            return release_result;
         };
         if child.try_wait()?.is_some() {
             self.child = None;
-            return Ok(());
+            return release_result;
         }
         let kill_result = child.kill();
         let wait_result = child.wait();
         if wait_result.is_ok() {
             self.child = None;
-            return Ok(());
+            return release_result;
         }
         let wait_error = wait_result.expect_err("failed wait has an error");
         match kill_result {
@@ -141,8 +181,105 @@ fn main() {
 
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
+        Task::FinishHttp(args) => run_finish_http(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
+}
+
+fn run_finish_http(args: FinishHttp) -> DynResult<()> {
+    validate_port(args.ripht_port)?;
+    require_command("curl")?;
+
+    let cancelled = cancellation_flag()?;
+    let workspace = workspace_root()?;
+    let temp = tempfile::tempdir()?;
+    let binary = match args.binary {
+        Some(binary) => validate_binary(binary)?,
+        None => build_sink_http(&workspace, temp.path(), &cancelled)?,
+    };
+    let fixture = write_finish_fixture(temp.path())?;
+    let report_file = temp.path().join("request-done.jsonl");
+    let ripht_log = temp.path().join("ripht.log");
+    let app_root = fixture
+        .app_root
+        .to_str()
+        .ok_or("fixture root is not UTF-8")?;
+    let report_path = report_file.to_str().ok_or("report path is not UTF-8")?;
+    let mut ripht = spawn_server(
+        &binary,
+        &[
+            "--addr",
+            &format!("127.0.0.1:{}", args.ripht_port),
+            "--root",
+            app_root,
+            "--report-file",
+            report_path,
+        ],
+        None,
+        &ripht_log,
+    )?;
+    ripht.release_on_terminate(fixture.release.clone());
+    if let Err(error) = wait_tcp_ready(args.ripht_port, &cancelled) {
+        print_log("Ripht", &ripht_log);
+        return Err(error);
+    }
+
+    let finish_body = temp.path().join("finish.body");
+    let finish_headers = temp.path().join("finish.headers");
+    let mut finish = spawn_curl(
+        &format!("http://127.0.0.1:{}/finish", args.ripht_port),
+        &finish_body,
+        Some(&finish_headers),
+    )?;
+    require_success(
+        "early-finish request",
+        &finish.wait_interruptible(&cancelled)?,
+    )?;
+    validate_finished_response(&finish_body, &finish_headers)?;
+    wait_for_path(&fixture.started, "continuation-start marker", &cancelled)?;
+    require_absent(&fixture.completed, "continuation-complete marker")?;
+    require_no_report(&report_file)?;
+
+    let probe_body = temp.path().join("probe.body");
+    let mut probe = spawn_curl(
+        &format!("http://127.0.0.1:{}/probe", args.ripht_port),
+        &probe_body,
+        None,
+    )?;
+    wait_observation_window(Duration::from_millis(args.hold_ms), &cancelled)?;
+    if probe.try_wait()?.is_some() {
+        return Err(io::Error::other(
+            "probe completed while post-finish PHP still held the worker",
+        )
+        .into());
+    }
+
+    fs::write(&fixture.release, b"release")?;
+    wait_for_path(
+        &fixture.completed,
+        "continuation-complete marker",
+        &cancelled,
+    )?;
+    let frame = wait_for_early_report(&report_file, &cancelled)?;
+    validate_early_report(&frame)?;
+    require_success("queued probe", &probe.wait_interruptible(&cancelled)?)?;
+    if fs::read(&probe_body)? != b"probe" {
+        return Err(io::Error::other("queued probe returned an unexpected body").into());
+    }
+
+    ripht.terminate()?;
+    println!(
+        "finish-http proved early response completion and worker occupancy for at least {}ms",
+        args.hold_ms
+    );
+    Ok(())
+}
+
+fn cancellation_flag() -> DynResult<Arc<AtomicBool>> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))?;
+    Ok(cancelled)
 }
 
 fn run_sink_http_latency(args: SinkHttpLatency) -> DynResult<()> {
@@ -151,9 +288,7 @@ fn run_sink_http_latency(args: SinkHttpLatency) -> DynResult<()> {
         require_command(prerequisite)?;
     }
 
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let signal = Arc::clone(&cancelled);
-    ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))?;
+    let cancelled = cancellation_flag()?;
 
     let workspace = workspace_root()?;
     let temp = tempfile::tempdir()?;
@@ -250,6 +385,18 @@ fn validate_ports(ripht: u16, php: u16) -> DynResult<()> {
         })?;
     }
     Ok(())
+}
+
+fn validate_port(port: u16) -> DynResult<()> {
+    TcpListener::bind(("127.0.0.1", port))
+        .map(|_| ())
+        .map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("port {port} is unavailable: {error}"),
+            )
+            .into()
+        })
 }
 
 fn require_command(name: &str) -> DynResult<()> {
@@ -379,6 +526,71 @@ echo 'sink-http';
     Ok(app)
 }
 
+struct FinishFixture {
+    app_root: PathBuf,
+    started: PathBuf,
+    release: PathBuf,
+    completed: PathBuf,
+}
+
+fn write_finish_fixture(temp: &Path) -> DynResult<FinishFixture> {
+    let app_root = temp.join("finish-app");
+    let public = app_root.join("public");
+    fs::create_dir_all(&public)?;
+    let started = temp.join("continuation.started");
+    let release = temp.join("continuation.release");
+    let completed = temp.join("continuation.completed");
+    let script = format!(
+        r#"<?php
+$path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
+if ($path === '/probe') {{
+    header('Content-Type: text/plain');
+    echo 'probe';
+    return;
+}}
+if ($path !== '/finish') {{
+    http_response_code(404);
+    return;
+}}
+header('Content-Type: text/plain');
+header('X-Finish-Phase: before');
+echo 'before';
+fastcgi_finish_request();
+file_put_contents({started}, 'started');
+$deadline = hrtime(true) + 15_000_000_000;
+while (!is_file({release})) {{
+    if (hrtime(true) >= $deadline) {{
+        throw new RuntimeException('finish-http release timed out');
+    }}
+    usleep(1_000);
+}}
+file_put_contents({completed}, 'completed');
+header('X-Finish-Phase: after');
+echo 'after';
+"#,
+        started = php_string(&started)?,
+        release = php_string(&release)?,
+        completed = php_string(&completed)?,
+    );
+    fs::write(public.join("index.php"), script)?;
+    Ok(FinishFixture {
+        app_root,
+        started,
+        release,
+        completed,
+    })
+}
+
+fn php_string(path: &Path) -> DynResult<String> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "fixture path is not UTF-8"))?;
+    Ok(format!(
+        "'{}'",
+        path.replace('\\', "\\\\").replace('\'', "\\'")
+    ))
+}
+
 fn spawn_server(
     program: &Path,
     arguments: &[&str],
@@ -397,6 +609,149 @@ fn spawn_server(
         command.arg(path);
     }
     Ok(ChildGuard::spawn(&mut command)?)
+}
+
+fn spawn_curl(url: &str, body: &Path, headers: Option<&Path>) -> DynResult<ChildGuard> {
+    let mut command = Command::new("curl");
+    command
+        .args(["--fail", "--silent", "--show-error", "--output"])
+        .arg(body)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    if let Some(headers) = headers {
+        command.args(["--dump-header"]).arg(headers);
+    }
+    command.arg(url);
+    Ok(ChildGuard::spawn(&mut command)?)
+}
+
+fn wait_tcp_ready(port: u16, cancelled: &AtomicBool) -> DynResult<()> {
+    for _ in 0..READINESS_ATTEMPTS {
+        check_cancelled(cancelled)?;
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(READINESS_DELAY);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!("server did not listen on 127.0.0.1:{port}"),
+    )
+    .into())
+}
+
+fn wait_for_path(path: &Path, name: &str, cancelled: &AtomicBool) -> DynResult<()> {
+    for _ in 0..READINESS_ATTEMPTS {
+        check_cancelled(cancelled)?;
+        if path.is_file() {
+            return Ok(());
+        }
+        thread::sleep(READINESS_DELAY);
+    }
+    Err(io::Error::new(io::ErrorKind::TimedOut, format!("{name} was not created")).into())
+}
+
+fn require_absent(path: &Path, name: &str) -> DynResult<()> {
+    if path.exists() {
+        Err(io::Error::other(format!("{name} appeared before continuation release")).into())
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_finished_response(body: &Path, headers: &Path) -> DynResult<()> {
+    if fs::read(body)? != b"before" {
+        return Err(io::Error::other("early response body was not exactly `before`").into());
+    }
+    let headers = fs::read_to_string(headers)?;
+    let mut before = false;
+    for line in headers.lines() {
+        if line.eq_ignore_ascii_case("x-finish-phase: before") {
+            before = true;
+        }
+        if line.eq_ignore_ascii_case("x-finish-phase: after") {
+            return Err(io::Error::other("late response header reached the client").into());
+        }
+    }
+    if !before {
+        return Err(io::Error::other("early response header was absent").into());
+    }
+    Ok(())
+}
+
+fn read_response_frames(path: &Path) -> DynResult<Vec<WorkerResponseFrame>> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    fs::read(path)?
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| line.ends_with(b"\n") && line.len() > 1)
+        .map(|line| serde_json::from_slice(&line[..line.len() - 1]).map_err(Into::into))
+        .collect()
+}
+
+fn require_no_report(path: &Path) -> DynResult<()> {
+    if read_response_frames(path)?.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other("RequestDone appeared before continuation release").into())
+    }
+}
+
+fn wait_for_early_report(path: &Path, cancelled: &AtomicBool) -> DynResult<WorkerResponseFrame> {
+    for _ in 0..READINESS_ATTEMPTS {
+        check_cancelled(cancelled)?;
+        if let Some(frame) = read_response_frames(path)?.into_iter().find(|frame| {
+            matches!(
+                frame,
+                WorkerResponseFrame::RequestDone { report, .. } if report.finalized_early
+            )
+        }) {
+            return Ok(frame);
+        }
+        thread::sleep(READINESS_DELAY);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "early-finish RequestDone report was not emitted",
+    )
+    .into())
+}
+
+fn validate_early_report(frame: &WorkerResponseFrame) -> DynResult<()> {
+    let WorkerResponseFrame::RequestDone { report, .. } = frame else {
+        return Err(io::Error::other("report file contained a non-terminal frame").into());
+    };
+    if report.status_code != 200
+        || report.exit_status != 0
+        || !report.php_success
+        || !report.finalized_early
+        || report.aborted
+        || report.client_closed
+        || report.timed_out
+        || report.abort_reason.is_some()
+        || report
+            .post_finish_duration_ns
+            .is_none_or(|duration| duration == 0)
+    {
+        return Err(io::Error::other(format!(
+            "early-finish RequestDone report was inconsistent: {report:?}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn wait_observation_window(duration: Duration, cancelled: &AtomicBool) -> DynResult<()> {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline {
+        check_cancelled(cancelled)?;
+        thread::sleep(
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+    Ok(())
 }
 
 fn wait_ready(url: &str, cancelled: &AtomicBool) -> DynResult<()> {
@@ -567,7 +922,7 @@ fn print_log(name: &str, path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, process::Command, sync::atomic::AtomicBool, time::Duration};
+    use std::{env, io::Write as _, process::Command, sync::atomic::AtomicBool, time::Duration};
 
     use clap::Parser;
     use tempfile::NamedTempFile;
@@ -588,11 +943,88 @@ mod tests {
     #[test]
     fn cli_defaults_are_stable() {
         let cli = Cli::try_parse_from(["xtask", "sink-http-latency"]).unwrap();
-        let Task::SinkHttpLatency(args) = cli.command;
+        let Task::SinkHttpLatency(args) = cli.command else {
+            panic!("unexpected task");
+        };
         assert_eq!(args.requests, DEFAULT_REQUESTS);
         assert_eq!(args.ripht_port, DEFAULT_RIPHT_PORT);
         assert_eq!(args.php_port, DEFAULT_PHP_PORT);
         assert!(args.binary.is_none());
+    }
+
+    #[test]
+    fn finish_cli_defaults_are_stable() {
+        let cli = Cli::try_parse_from(["xtask", "finish-http"]).unwrap();
+        let Task::FinishHttp(args) = cli.command else {
+            panic!("unexpected task");
+        };
+        assert_eq!(args.ripht_port, DEFAULT_FINISH_PORT);
+        assert_eq!(args.hold_ms, DEFAULT_HOLD_MS);
+        assert!(args.binary.is_none());
+    }
+
+    #[test]
+    fn finish_cli_rejects_zero_values() {
+        for arguments in [
+            ["xtask", "finish-http", "--ripht-port", "0"],
+            ["xtask", "finish-http", "--hold-ms", "0"],
+        ] {
+            assert!(Cli::try_parse_from(arguments).is_err());
+        }
+    }
+
+    #[test]
+    fn finish_fixture_uses_release_gated_markers() {
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = write_finish_fixture(temp.path()).unwrap();
+        let script = fs::read_to_string(fixture.app_root.join("public/index.php")).unwrap();
+        let finish = script.find("fastcgi_finish_request()").unwrap();
+        let started = script.find("continuation.started").unwrap();
+        let release = script.find("continuation.release").unwrap();
+        let completed = script.find("continuation.completed").unwrap();
+        assert!(finish < started && started < release && release < completed);
+        assert!(script.contains("header('X-Finish-Phase: after')"));
+        assert!(script.contains("echo 'after'"));
+    }
+
+    #[test]
+    fn finished_response_rejects_late_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let body = temp.path().join("body");
+        let headers = temp.path().join("headers");
+        fs::write(&body, b"before").unwrap();
+        fs::write(&headers, b"HTTP/1.1 200 OK\r\nX-Finish-Phase: before\r\n").unwrap();
+        assert!(validate_finished_response(&body, &headers).is_ok());
+        fs::write(&body, b"beforeafter").unwrap();
+        assert!(validate_finished_response(&body, &headers).is_err());
+        fs::write(&body, b"before").unwrap();
+        fs::write(
+            &headers,
+            b"X-Finish-Phase: before\r\nX-Finish-Phase: after\r\n",
+        )
+        .unwrap();
+        assert!(validate_finished_response(&body, &headers).is_err());
+    }
+
+    #[test]
+    fn typed_request_done_report_is_validated() {
+        let frame: WorkerResponseFrame = serde_json::from_str(request_done_json()).unwrap();
+        assert!(validate_early_report(&frame).is_ok());
+    }
+
+    #[test]
+    fn report_reader_retries_an_unterminated_tail() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "{}", request_done_json()).unwrap();
+        write!(file, "{{\"kind\":\"request_done\"").unwrap();
+
+        let frames = read_response_frames(file.path()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert!(validate_early_report(&frames[0]).is_ok());
+    }
+
+    fn request_done_json() -> &'static str {
+        r#"{"kind":"request_done","request_id":7,"identity":{"slot_id":0,"generation":1,"pid":123},"report":{"status_code":200,"exit_status":0,"php_success":true,"finalized_early":true,"aborted":false,"client_closed":false,"timed_out":false,"post_finish_duration_ns":42,"abort_reason":null,"messages":[]},"shutdown":null}"#
     }
 
     #[test]
@@ -677,6 +1109,23 @@ mod tests {
             .wait_interruptible(&AtomicBool::new(true))
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(child.child.is_none());
+    }
+
+    #[test]
+    fn terminating_server_guard_releases_blocked_fixture_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let release = temp.path().join("release");
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", "tests::child_guard_helper", "--nocapture"])
+            .env("RIPHT_XTASK_CHILD_HELPER", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = ChildGuard::spawn(&mut command).unwrap();
+        child.release_on_terminate(release.clone());
+        child.terminate().unwrap();
+        assert_eq!(fs::read(release).unwrap(), b"release");
         assert!(child.child.is_none());
     }
 
