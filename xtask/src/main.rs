@@ -266,8 +266,10 @@ fn run_finish_http(args: FinishHttp) -> DynResult<()> {
     if fs::read(&probe_body)? != b"probe" {
         return Err(io::Error::other("queued probe returned an unexpected body").into());
     }
-
+    wait_for_report_pair(&report_file, &cancelled)?;
     ripht.terminate()?;
+    let frames = read_response_frames_strict(&report_file)?;
+    validate_report_pair(&frames)?;
     println!(
         "finish-http proved early response completion and worker occupancy for at least {}ms",
         args.hold_ms
@@ -691,11 +693,28 @@ fn read_response_frames(path: &Path) -> DynResult<Vec<WorkerResponseFrame>> {
         .collect()
 }
 
+fn read_response_frames_strict(path: &Path) -> DynResult<Vec<WorkerResponseFrame>> {
+    let bytes = fs::read(path)?;
+    let Some(records) = bytes.strip_suffix(b"\n") else {
+        return Err(io::Error::other("report file is empty or not newline-terminated").into());
+    };
+    records
+        .split(|byte| *byte == b'\n')
+        .map(|record| {
+            if record.is_empty() {
+                Err(io::Error::other("report file contains an empty record").into())
+            } else {
+                serde_json::from_slice(record).map_err(Into::into)
+            }
+        })
+        .collect()
+}
+
 fn require_no_report(path: &Path) -> DynResult<()> {
-    if read_response_frames(path)?.is_empty() {
+    if fs::read(path)?.is_empty() {
         Ok(())
     } else {
-        Err(io::Error::other("RequestDone appeared before continuation release").into())
+        Err(io::Error::other("report bytes appeared before continuation release").into())
     }
 }
 
@@ -720,7 +739,10 @@ fn wait_for_early_report(path: &Path, cancelled: &AtomicBool) -> DynResult<Worke
 }
 
 fn validate_early_report(frame: &WorkerResponseFrame) -> DynResult<()> {
-    let WorkerResponseFrame::RequestDone { report, .. } = frame else {
+    let WorkerResponseFrame::RequestDone {
+        report, shutdown, ..
+    } = frame
+    else {
         return Err(io::Error::other("report file contained a non-terminal frame").into());
     };
     if report.status_code != 200
@@ -734,9 +756,72 @@ fn validate_early_report(frame: &WorkerResponseFrame) -> DynResult<()> {
         || report
             .post_finish_duration_ns
             .is_none_or(|duration| duration == 0)
+        || shutdown.is_some()
     {
         return Err(io::Error::other(format!(
             "early-finish RequestDone report was inconsistent: {report:?}"
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+fn wait_for_report_pair(path: &Path, cancelled: &AtomicBool) -> DynResult<()> {
+    for _ in 0..READINESS_ATTEMPTS {
+        check_cancelled(cancelled)?;
+        let frames = read_response_frames(path)?;
+        if frames.len() >= 2 {
+            return Ok(());
+        }
+        thread::sleep(READINESS_DELAY);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "both RequestDone reports were not emitted",
+    )
+    .into())
+}
+
+fn validate_report_pair(frames: &[WorkerResponseFrame]) -> DynResult<()> {
+    let [early, probe] = frames else {
+        return Err(io::Error::other(format!(
+            "expected exactly two RequestDone reports, observed {}",
+            frames.len()
+        ))
+        .into());
+    };
+
+    validate_early_report(early)?;
+    validate_probe_report(probe)?;
+    if early.request_id() == probe.request_id() {
+        return Err(io::Error::other("early and probe reports reused a request ID").into());
+    }
+    if early.identity() != probe.identity() {
+        return Err(io::Error::other("probe did not reuse the early request worker").into());
+    }
+    Ok(())
+}
+
+fn validate_probe_report(frame: &WorkerResponseFrame) -> DynResult<()> {
+    let WorkerResponseFrame::RequestDone {
+        report, shutdown, ..
+    } = frame
+    else {
+        return Err(io::Error::other("report file contained a non-terminal frame").into());
+    };
+    if report.status_code != 200
+        || report.exit_status != 0
+        || !report.php_success
+        || report.finalized_early
+        || report.aborted
+        || report.client_closed
+        || report.timed_out
+        || report.abort_reason.is_some()
+        || report.post_finish_duration_ns.is_some()
+        || shutdown.is_some()
+    {
+        return Err(io::Error::other(format!(
+            "probe RequestDone report was inconsistent: {report:?}"
         ))
         .into());
     }
@@ -922,9 +1007,17 @@ fn print_log(name: &str, path: &Path) {
 
 #[cfg(test)]
 mod tests {
-    use std::{env, io::Write as _, process::Command, sync::atomic::AtomicBool, time::Duration};
+    use std::{
+        env,
+        io::Write as _,
+        num::{NonZeroU32, NonZeroU64},
+        process::Command,
+        sync::atomic::AtomicBool,
+        time::Duration,
+    };
 
     use clap::Parser;
+    use ripht_server::{ShutdownRelay, WorkerAbortReason, WorkerExecutionReport, WorkerIdentity};
     use tempfile::NamedTempFile;
 
     use super::*;
@@ -1021,6 +1114,164 @@ mod tests {
         let frames = read_response_frames(file.path()).unwrap();
         assert_eq!(frames.len(), 1);
         assert!(validate_early_report(&frames[0]).is_ok());
+    }
+
+    #[test]
+    fn report_reader_rejects_terminated_malformed_json() {
+        let mut file = NamedTempFile::new().unwrap();
+        writeln!(file, "{{").unwrap();
+        assert!(read_response_frames(file.path()).is_err());
+    }
+
+    #[test]
+    fn strict_report_reader_rejects_partial_tail_and_blank_records() {
+        let file = NamedTempFile::new().unwrap();
+        fs::write(file.path(), request_done_json()).unwrap();
+        assert!(read_response_frames_strict(file.path()).is_err());
+
+        fs::write(
+            file.path(),
+            format!("{}\n\n{}\n", request_done_json(), request_done_json()),
+        )
+        .unwrap();
+        assert!(read_response_frames_strict(file.path()).is_err());
+    }
+
+    #[test]
+    fn pre_release_report_file_must_be_exactly_empty() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(require_no_report(&temp.path().join("missing.jsonl")).is_err());
+
+        let mut file = NamedTempFile::new().unwrap();
+        assert!(require_no_report(file.path()).is_ok());
+
+        write!(file, "{{").unwrap();
+        assert!(require_no_report(file.path()).is_err());
+
+        file.as_file_mut().set_len(0).unwrap();
+        fs::write(file.path(), b"\n \n").unwrap();
+        assert!(require_no_report(file.path()).is_err());
+
+        fs::write(file.path(), format!("{}\n", request_done_json())).unwrap();
+        assert!(require_no_report(file.path()).is_err());
+    }
+
+    #[test]
+    fn report_pair_requires_distinct_requests_on_the_same_worker() {
+        let early = request_done(7, 1, 123, true, None);
+        let probe = request_done(8, 1, 123, false, None);
+        assert!(validate_report_pair(&[early, probe]).is_ok());
+
+        let duplicate = request_done(7, 1, 123, false, None);
+        assert!(validate_report_pair(&[request_done(7, 1, 123, true, None), duplicate]).is_err());
+
+        for replacement in [
+            request_done_in_slot(8, 1, 1, 123, false, None),
+            request_done_in_slot(8, 0, 2, 123, false, None),
+            request_done_in_slot(8, 0, 1, 124, false, None),
+        ] {
+            assert!(
+                validate_report_pair(&[request_done(7, 1, 123, true, None), replacement]).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn report_pair_requires_early_then_ordinary_terminal_reports() {
+        let early = request_done(7, 1, 123, true, None);
+        let probe = request_done(8, 1, 123, false, None);
+        assert!(validate_report_pair(&[probe, early]).is_err());
+        assert!(validate_report_pair(&[request_done(7, 1, 123, true, None)]).is_err());
+        assert!(
+            validate_report_pair(&[
+                request_done(7, 1, 123, true, None),
+                request_done(8, 1, 123, false, None),
+                request_done(9, 1, 123, false, None),
+            ])
+            .is_err()
+        );
+
+        let shutdown = ShutdownRelay {
+            reason: Some("test".to_owned()),
+            graceful_remaining_ns: Some(1),
+            hard_remaining_ns: Some(1),
+            cancel: false,
+            force: false,
+        };
+        let probe = request_done(8, 1, 123, false, Some(shutdown));
+        assert!(validate_report_pair(&[request_done(7, 1, 123, true, None), probe]).is_err());
+    }
+
+    #[test]
+    fn report_pair_rejects_shutdown_and_failed_terminal_state() {
+        let shutdown = ShutdownRelay {
+            reason: Some("test".to_owned()),
+            graceful_remaining_ns: Some(1),
+            hard_remaining_ns: Some(1),
+            cancel: false,
+            force: false,
+        };
+        let early = request_done(7, 1, 123, true, Some(shutdown));
+        assert!(validate_report_pair(&[early, request_done(8, 1, 123, false, None)]).is_err());
+
+        let failures = [
+            probe_report(|report| report.status_code = 500),
+            probe_report(|report| report.exit_status = 1),
+            probe_report(|report| report.php_success = false),
+            probe_report(|report| report.finalized_early = true),
+            probe_report(|report| report.aborted = true),
+            probe_report(|report| report.client_closed = true),
+            probe_report(|report| report.timed_out = true),
+            probe_report(|report| report.post_finish_duration_ns = Some(1)),
+            probe_report(|report| report.abort_reason = Some(WorkerAbortReason::HostAbort)),
+        ];
+        for probe in failures {
+            assert!(validate_report_pair(&[request_done(7, 1, 123, true, None), probe]).is_err());
+        }
+    }
+
+    fn probe_report(update: impl FnOnce(&mut WorkerExecutionReport)) -> WorkerResponseFrame {
+        let mut frame = request_done(8, 1, 123, false, None);
+        let WorkerResponseFrame::RequestDone { report, .. } = &mut frame else {
+            unreachable!();
+        };
+        update(report);
+
+        frame
+    }
+
+    fn request_done(
+        request_id: u64,
+        generation: u64,
+        pid: u32,
+        finalized_early: bool,
+        shutdown: Option<ShutdownRelay>,
+    ) -> WorkerResponseFrame {
+        request_done_in_slot(request_id, 0, generation, pid, finalized_early, shutdown)
+    }
+
+    fn request_done_in_slot(
+        request_id: u64,
+        slot_id: u32,
+        generation: u64,
+        pid: u32,
+        finalized_early: bool,
+        shutdown: Option<ShutdownRelay>,
+    ) -> WorkerResponseFrame {
+        let mut report = WorkerExecutionReport::success(200);
+        report.finalized_early = finalized_early;
+        report.post_finish_duration_ns = finalized_early.then_some(42);
+
+        WorkerResponseFrame::RequestDone {
+            request_id,
+            identity: WorkerIdentity::new(
+                slot_id,
+                NonZeroU64::new(generation).unwrap(),
+                NonZeroU32::new(pid).unwrap(),
+            ),
+            report,
+            shutdown,
+        }
     }
 
     fn request_done_json() -> &'static str {
