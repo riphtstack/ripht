@@ -15,6 +15,7 @@ mod http;
 mod lifecycle;
 mod pool;
 mod protocol;
+mod request;
 mod resolver;
 mod runtime;
 mod worker;
@@ -40,6 +41,9 @@ pub use pool::{
 pub use protocol::{
     DEFAULT_FRAME_LIMIT, PROTOCOL_VERSION, ProtocolError, ShutdownRelay, WorkerIdentity,
     WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame, read_frame, write_frame,
+};
+pub use request::{
+    ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
 };
 pub use resolver::{PhpPlan, PublicRoot, ServePlan, ServeRequest, ServeResolver, StaticPlan};
 pub use runtime::{RuntimeError, WorkerCommand, serve_router};

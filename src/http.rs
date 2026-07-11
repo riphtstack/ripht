@@ -1,19 +1,20 @@
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
+use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, DATE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
     IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, VARY,
 };
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
@@ -90,11 +91,18 @@ impl std::error::Error for HostRouterConfigError {}
 
 /// Dynamic PHP request selected by the host router.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct DynamicRequest {
     /// Validated PHP execution plan selected by the resolver.
     pub plan: PhpPlan,
     /// HTTP method token.
     pub method: Method,
+    /// HTTP protocol version observed by the listener.
+    pub version: Version,
+    /// Absolute-form request authority when the request target supplies one.
+    pub authority: Option<axum::http::uri::Authority>,
+    /// Listener-observed network metadata.
+    pub connection: Option<crate::ConnectionMetadata>,
     /// Request target, including query string when present.
     pub uri: String,
     /// Request path without query string.
@@ -196,6 +204,17 @@ where
 {
     let (parts, body) = request.into_parts();
     let method = parts.method.clone();
+    let version = parts.version;
+    let authority = parts.uri.authority().cloned();
+    let connection = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .and_then(|remote| {
+            parts
+                .extensions
+                .get::<LocalAddress>()
+                .map(|local| crate::ConnectionMetadata::new(remote.0, local.0, false))
+        });
     let uri = parts
         .uri
         .path_and_query()
@@ -240,6 +259,9 @@ where
             let dynamic = DynamicRequest {
                 plan,
                 method,
+                version,
+                authority,
+                connection,
                 uri,
                 path,
                 headers: parts.headers,
@@ -269,6 +291,9 @@ where
 
     finalize_response(is_head, response)
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct LocalAddress(pub(crate) SocketAddr);
 
 fn finalize_response(is_head: bool, mut response: Response) -> Response {
     insert_date_header(&mut response);

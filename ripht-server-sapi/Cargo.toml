@@ -1,0 +1,20 @@
+[package]
+name = "ripht-server-sapi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Worker-side Ripht server request mapping for ripht-php-sapi"
+license = "MIT"
+publish = false
+
+[dependencies]
+http = "1.4"
+ripht-php-sapi = { version = "0.2.0-beta.1", path = "../../ripht-php-sapi", default-features = false, features = ["http"] }
+ripht-server = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3.27"
+tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt-multi-thread", "sync"] }

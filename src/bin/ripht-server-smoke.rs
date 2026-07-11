@@ -2,8 +2,8 @@ use std::io::Write;
 use std::num::NonZeroU32;
 
 use ripht_server::{
-    PROTOCOL_VERSION, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest, WorkerResponseFrame,
-    read_frame, write_frame,
+    PROTOCOL_VERSION, PhpRequestFrame, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
+    WorkerResponseFrame, read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,6 +15,13 @@ struct SmokeInit {
 #[derive(Deserialize, Serialize)]
 struct SmokeRequest {
     path: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum SmokePayload {
+    Path(SmokeRequest),
+    Php(Box<PhpRequestFrame>),
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -80,16 +87,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
-    while let Some(request) = read_frame::<WorkerRequest<SmokeRequest>>(&mut input)? {
-        if request.payload.path == "/crash" {
+    while let Some(request) = read_frame::<WorkerRequest<SmokePayload>>(&mut input)? {
+        let path = match &request.payload {
+            SmokePayload::Path(payload) => payload.path.as_str(),
+            SmokePayload::Php(payload) => payload.request_uri(),
+        };
+        if path == "/crash" {
             std::process::exit(42);
         }
 
-        if request.payload.path == "/hang" {
+        if path == "/hang" {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
 
-        if request.payload.path == "/malformed" {
+        if path == "/malformed" {
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::RequestDone {
@@ -102,31 +113,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
 
-        let body = match request.payload.path.as_str() {
-            "/asset.txt" => b"static-smoke".to_vec(),
-            path if path.starts_with("/env/") => {
-                let key = path.trim_start_matches("/env/");
-                format!(
-                    "{key}={}",
-                    std::env::var(key).unwrap_or_else(|_| "<missing>".to_string())
-                )
-                .into_bytes()
-            }
-            path if path.contains("/sleep/") => {
-                let millis = path
-                    .rsplit_once('/')
-                    .and_then(|(_, millis)| millis.parse::<u64>().ok())
-                    .unwrap_or(250);
-                std::thread::sleep(std::time::Duration::from_millis(millis));
+        let body = match &request.payload {
+            SmokePayload::Php(payload) => serde_json::to_vec(payload)?,
+            SmokePayload::Path(payload) => match payload.path.as_str() {
+                "/asset.txt" => b"static-smoke".to_vec(),
+                path if path.starts_with("/env/") => {
+                    let key = path.trim_start_matches("/env/");
+                    format!(
+                        "{key}={}",
+                        std::env::var(key).unwrap_or_else(|_| "<missing>".to_string())
+                    )
+                    .into_bytes()
+                }
+                path if path.contains("/sleep/") => {
+                    let millis = path
+                        .rsplit_once('/')
+                        .and_then(|(_, millis)| millis.parse::<u64>().ok())
+                        .unwrap_or(250);
+                    std::thread::sleep(std::time::Duration::from_millis(millis));
 
-                format!(
-                    "pid-{}:generation-{}:{path}",
-                    std::process::id(),
-                    identity.generation().get()
-                )
-                .into_bytes()
-            }
-            path => format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
+                    format!(
+                        "pid-{}:generation-{}:{path}",
+                        std::process::id(),
+                        identity.generation().get()
+                    )
+                    .into_bytes()
+                }
+                path => format!("generation-{}:{path}", identity.generation().get()).into_bytes(),
+            },
         };
 
         write_frame(

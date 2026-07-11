@@ -9,7 +9,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::Router;
+use axum::{Extension, Router};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,6 +20,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::{mpsc, watch};
 
 use crate::TimeoutPhase;
+use crate::http::LocalAddress;
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
     WorkerResponseFrame,
@@ -547,7 +548,12 @@ pub async fn serve_router(
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RuntimeError> {
-    axum::serve(listener, router)
+    let local_addr = listener.local_addr().map_err(RuntimeError::Io)?;
+    let service = router
+        .layer(Extension(LocalAddress(local_addr)))
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+
+    axum::serve(listener, service)
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(RuntimeError::Serve)
@@ -568,6 +574,8 @@ pub enum RuntimeError {
     Io(std::io::Error),
     /// Framed protocol validation failed.
     Protocol(ProtocolError),
+    /// PHP request-frame projection failed.
+    RequestFrame(crate::PhpRequestFrameError),
     /// Spawned process did not expose a PID.
     MissingPid,
     /// Spawned process did not expose piped stdin.
@@ -650,6 +658,7 @@ impl std::fmt::Display for RuntimeError {
                 formatter.write_str("worker executable path must be absolute")
             }
             Self::Protocol(error) => write!(formatter, "worker protocol failed: {error}"),
+            Self::RequestFrame(error) => write!(formatter, "PHP request mapping failed: {error}"),
             Self::MissingPid => formatter.write_str("spawned worker has no process identifier"),
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
@@ -749,6 +758,12 @@ impl From<std::io::Error> for RuntimeError {
 impl From<ProtocolError> for RuntimeError {
     fn from(error: ProtocolError) -> Self {
         Self::Protocol(error)
+    }
+}
+
+impl From<crate::PhpRequestFrameError> for RuntimeError {
+    fn from(error: crate::PhpRequestFrameError) -> Self {
+        Self::RequestFrame(error)
     }
 }
 

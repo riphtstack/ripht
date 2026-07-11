@@ -8,6 +8,10 @@ license = "MIT"
 readme = "README.md"
 publish = false
 
+[workspace]
+members = [".", "ripht-server-sapi"]
+resolver = "3"
+
 [dependencies]
 axum = "0.8"
 cap-fs-ext = "4.0"

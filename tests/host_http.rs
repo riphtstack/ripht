@@ -8,9 +8,9 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_server::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PoolConfig, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand, WorkerCount,
-    WorkerResponseFrame, host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestFrame, PoolConfig, ResolverConfig,
+    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
+    WorkerCount, WorkerResponseFrame, host_router, serve_router,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -28,6 +28,31 @@ struct TestPayload {
 }
 
 struct TextAdapter(Vec<u8>);
+
+struct RequestFrameAdapter(Vec<u8>);
+
+impl RuntimeAdapter<DynamicRequest> for RequestFrameAdapter {
+    type Payload = PhpRequestFrame;
+    type Response = String;
+
+    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+        PhpRequestFrame::try_from_dynamic(request).map_err(Into::into)
+    }
+
+    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+            self.0.extend_from_slice(bytes);
+        }
+
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        String::from_utf8(self.0).map_err(|error| {
+            RuntimeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
+        })
+    }
+}
 
 impl RuntimeAdapter<DynamicRequest> for TextAdapter {
     type Payload = TestPayload;
@@ -418,6 +443,88 @@ async fn server(
     }));
 
     (address, shutdown, task)
+}
+
+async fn request_frame_server(
+    runtime: Arc<HostRuntime<TestInit, PhpRequestFrame>>,
+) -> (
+    std::net::SocketAddr,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), RuntimeError>>,
+) {
+    let router = host_router(
+        runtime,
+        || RequestFrameAdapter(Vec::new()),
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit")),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("listener");
+    let address = listener.local_addr().expect("address");
+    let (shutdown, signal) = oneshot::channel();
+    let task = tokio::spawn(serve_router(listener, router, async move {
+        let _ = signal.await;
+    }));
+
+    (address, shutdown, task)
+}
+
+#[tokio::test]
+async fn real_tcp_request_projects_listener_and_resolver_facts() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(1)),
+            vec![command(&marker)],
+            TestInit {
+                application: "request-map",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = request_frame_server(Arc::clone(&runtime)).await;
+
+    let response = raw_request(
+        address,
+        "POST /users?active=1 HTTP/1.1\r\nHost: example.test:8080\r\nCookie: first=1\r\nCookie: second=2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+    )
+    .await;
+    let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
+    let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+    let connection = frame.connection().expect("connection metadata");
+
+    assert_eq!(frame.method(), "POST");
+    assert_eq!(frame.protocol(), "HTTP/1.1");
+    assert_eq!(frame.request_uri(), "/users?active=1");
+    assert_eq!(frame.query_string(), "active=1");
+    assert_eq!(frame.script_name(), "/index.php");
+    assert_eq!(frame.path_info(), "");
+    assert_eq!(frame.body(), b"{}");
+    assert!(frame.script_filename().ends_with("/public/index.php"));
+    assert!(frame.document_root().ends_with("/public"));
+    assert_eq!(frame.authority(), None);
+    assert_eq!(connection.local_addr(), address);
+    assert_eq!(connection.remote_addr().ip(), address.ip());
+    assert_ne!(connection.remote_addr().port(), 0);
+    assert!(!connection.tls());
+    assert_eq!(
+        frame
+            .headers()
+            .iter()
+            .filter(|(name, _)| name == "cookie")
+            .count(),
+        2
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
 }
 
 #[tokio::test]
