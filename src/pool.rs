@@ -48,6 +48,11 @@ struct WorkerSlot {
     active_request: Option<u64>,
 }
 
+pub(crate) enum FailedSpawnOwnership {
+    Reaped,
+    Retained(Option<WorkerIdentity>),
+}
+
 /// One admitted request and host-defined payload.
 pub struct Job<T> {
     /// Host-unique request identifier.
@@ -384,6 +389,7 @@ impl<T> WorkerPool<T> {
         &mut self,
         slot_id: u32,
         generation: NonZeroU64,
+        ownership: FailedSpawnOwnership,
     ) -> Result<(), PoolError> {
         let slot = self.slot_mut(slot_id)?;
 
@@ -394,6 +400,54 @@ impl<T> WorkerPool<T> {
             return Err(PoolError::InvalidState);
         }
 
+        match ownership {
+            FailedSpawnOwnership::Retained(identity) => {
+                if let Some(identity) = identity {
+                    if identity.slot_id() != slot_id || identity.generation() != generation {
+                        return Err(PoolError::InvalidWorkerIdentity);
+                    }
+                    slot.status.pid = Some(identity.pid().get());
+                }
+                slot.status.state = WorkerState::Unavailable;
+            }
+            FailedSpawnOwnership::Reaped => slot.status.state = WorkerState::Dead,
+        }
+
+        Ok(())
+    }
+
+    pub(crate) fn retain_unexpected_worker(
+        &mut self,
+        slot_id: u32,
+        expected_generation: NonZeroU64,
+        actual: WorkerIdentity,
+    ) -> Result<(), PoolError> {
+        let slot = self.slot_mut(slot_id)?;
+        if slot.status.generation != expected_generation
+            || slot.status.state != WorkerState::Starting
+            || actual.slot_id() != slot_id
+        {
+            return Err(PoolError::InvalidState);
+        }
+
+        slot.status.generation = actual.generation();
+        slot.status.pid = Some(actual.pid().get());
+        slot.status.state = WorkerState::Unavailable;
+        slot.active_request = None;
+
+        Ok(())
+    }
+
+    pub(crate) fn failed_spawn_reaped(
+        &mut self,
+        slot_id: u32,
+        generation: NonZeroU64,
+    ) -> Result<(), PoolError> {
+        let slot = self.slot_mut(slot_id)?;
+        if slot.status.generation != generation || slot.status.state != WorkerState::Unavailable {
+            return Err(PoolError::InvalidState);
+        }
+        slot.status.pid = None;
         slot.status.state = WorkerState::Dead;
 
         Ok(())
@@ -453,7 +507,7 @@ impl<T> WorkerPool<T> {
                     .checked_add(1)
                     .ok_or(PoolError::GenerationExhausted)?,
             )
-            .expect("incremented generation remains nonzero");
+            .ok_or(PoolError::GenerationExhausted)?;
             slot.status.state = WorkerState::Starting;
 
             Ok(ExitAction::Restart {
@@ -576,9 +630,13 @@ impl<T> WorkerPool<T> {
     }
 
     pub(crate) fn has_owned_workers(&self) -> bool {
-        self.slots
-            .iter()
-            .any(|slot| slot.status.pid.is_some() || slot.status.state == WorkerState::Starting)
+        self.slots.iter().any(|slot| {
+            slot.status.pid.is_some()
+                || matches!(
+                    slot.status.state,
+                    WorkerState::Starting | WorkerState::Unavailable
+                )
+        })
     }
 
     pub(crate) fn has_serviceable_workers(&self) -> bool {
@@ -613,7 +671,9 @@ impl<T> WorkerPool<T> {
         let count = self.queue.len();
 
         for _ in 0..count {
-            let job = self.queue.pop_front().expect("captured queue length");
+            let Some(job) = self.queue.pop_front() else {
+                break;
+            };
             if predicate(&job) {
                 removed.push(job);
             } else {
@@ -959,5 +1019,45 @@ mod tests {
         assert_eq!(snapshot.phase, ShutdownPhase::Stopped);
         assert_eq!(abandoned.len(), 1);
         assert_eq!(abandoned[0].request_id, 7);
+    }
+
+    #[test]
+    fn failed_spawn_remains_owned_until_confirmed_reap() {
+        let mut pool = WorkerPool::<()>::from_fixed(config(10)).expect("fixed pool");
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+
+        pool.start_failed(
+            0,
+            NonZeroU64::MIN,
+            FailedSpawnOwnership::Retained(Some(identity)),
+        )
+        .expect("retained failed spawn");
+        assert!(pool.has_owned_workers());
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Unavailable
+        );
+
+        pool.failed_spawn_reaped(0, NonZeroU64::MIN)
+            .expect("confirmed reap");
+        assert!(!pool.has_owned_workers());
+        assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
+    }
+
+    #[test]
+    fn failed_spawn_without_pid_is_unavailable_until_confirmed_reap() {
+        let mut pool = WorkerPool::<()>::from_fixed(config(10)).expect("fixed pool");
+
+        pool.start_failed(0, NonZeroU64::MIN, FailedSpawnOwnership::Retained(None))
+            .expect("retained failed spawn without pid");
+        let status = pool.status().next().expect("slot");
+        assert_eq!(status.state, WorkerState::Unavailable);
+        assert_eq!(status.pid, None);
+        assert!(pool.has_owned_workers());
+
+        pool.failed_spawn_reaped(0, NonZeroU64::MIN)
+            .expect("confirmed reap");
+        assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
+        assert!(!pool.has_owned_workers());
     }
 }

@@ -65,6 +65,15 @@ impl std::fmt::Display for DeadlineError {
 
 impl std::error::Error for DeadlineError {}
 
+pub(crate) fn tokio_deadline_after(
+    started_at: tokio::time::Instant,
+    timeout: Duration,
+) -> Result<tokio::time::Instant, DeadlineError> {
+    started_at
+        .checked_add(timeout)
+        .ok_or(DeadlineError::Overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,5 +90,13 @@ mod tests {
             Duration::from_secs(1)
         );
         assert!(deadline.is_expired(started_at + Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn tokio_deadline_rejects_overflow() {
+        assert_eq!(
+            tokio_deadline_after(tokio::time::Instant::now(), Duration::MAX),
+            Err(DeadlineError::Overflow)
+        );
     }
 }

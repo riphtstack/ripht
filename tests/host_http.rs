@@ -100,6 +100,15 @@ async fn raw_request(address: std::net::SocketAddr, request: &str) -> String {
     String::from_utf8(response).expect("HTTP text")
 }
 
+fn assert_has_date(response: &str) {
+    let value = response
+        .lines()
+        .find_map(|line| line.strip_prefix("date: "))
+        .expect("response Date header");
+
+    httpdate::parse_http_date(value).expect("valid HTTP Date header");
+}
+
 async fn request_method(address: std::net::SocketAddr, method: &str, path: &str) -> String {
     request_body(address, method, path, &[]).await
 }
@@ -130,36 +139,50 @@ async fn request_body(
     String::from_utf8(response).expect("HTTP text")
 }
 
+struct SlowBodyRequest {
+    method: &'static str,
+    path: &'static str,
+    content_length: usize,
+    first_chunk: &'static [u8],
+    pause: Duration,
+    rest: &'static [u8],
+}
+
 async fn slow_body_request(
     address: std::net::SocketAddr,
-    method: &str,
-    path: &str,
-    content_length: usize,
-    first_chunk: &[u8],
-    pause: Duration,
-    rest: &[u8],
+    request: SlowBodyRequest,
+    started: oneshot::Sender<()>,
 ) -> String {
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("connect");
     stream
         .write_all(
-            format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n")
+            format!(
+                "{} {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                request.method, request.path, request.content_length
+            )
                 .as_bytes(),
         )
         .await
         .expect("write request");
     stream
-        .write_all(first_chunk)
+        .write_all(request.first_chunk)
         .await
         .expect("write first body");
-    tokio::time::sleep(pause).await;
-    let _ = stream.write_all(rest).await;
+    started.send(()).expect("report partial body");
+    let (mut reader, mut writer) = stream.into_split();
+    let delayed_write = tokio::spawn(async move {
+        tokio::time::sleep(request.pause).await;
+        let _ = writer.write_all(request.rest).await;
+    });
     let mut response = Vec::new();
-    stream
+    reader
         .read_to_end(&mut response)
         .await
         .expect("read response");
+    delayed_write.abort();
+    let _ = delayed_write.await;
 
     String::from_utf8(response).expect("HTTP text")
 }
@@ -211,6 +234,7 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let static_response = request(address, "/asset.txt").await;
     assert!(static_response.starts_with("HTTP/1.1 200"));
     assert!(static_response.ends_with("static-http"));
+    assert_has_date(&static_response);
     let encoded = raw_request(
         address,
         "GET /asset.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: identity;q=0\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n",
@@ -218,15 +242,18 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     .await;
     assert!(encoded.contains("content-encoding: gzip"));
     assert!(encoded.ends_with("gzip-http"));
+    assert_has_date(&encoded);
     let status = request(address, "/_ripht/status").await;
     assert!(status.starts_with("HTTP/1.1 200"));
     assert!(status.contains("application/json"));
     assert!(status.contains("\"queued\":0"));
     assert!(!status.contains("RIPHT_"));
+    assert_has_date(&status);
     let head_refusal = request_method(address, "HEAD", "/.env").await;
     assert!(head_refusal.starts_with("HTTP/1.1 403"));
     assert!(head_refusal.contains("content-length: 10"));
     assert!(head_refusal.ends_with("\r\n\r\n"));
+    assert_has_date(&head_refusal);
 
     let started = tokio::time::Instant::now();
     let (first, second) = tokio::join!(
@@ -236,6 +263,8 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     assert!(started.elapsed() < Duration::from_millis(275));
     assert!(first.starts_with("HTTP/1.1 200"));
     assert!(second.starts_with("HTTP/1.1 200"));
+    assert_has_date(&first);
+    assert_has_date(&second);
     assert_eq!(runtime.status().workers.len(), 2);
 
     shutdown.send(()).expect("server shutdown");
@@ -267,6 +296,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let rejected = request_body(address, "POST", "/upload", &oversized).await;
     assert!(rejected.starts_with("HTTP/1.1 413"));
     assert!(rejected.ends_with("request body too large\n"));
+    assert_has_date(&rejected);
     assert_eq!(runtime.status().queued, 0);
     let head_rejected = request_body(address, "HEAD", "/upload", &oversized).await;
     assert!(head_rejected.starts_with("HTTP/1.1 413"));
@@ -293,6 +323,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let overloaded = request(address, "/excess").await;
     assert!(overloaded.starts_with("HTTP/1.1 503"));
     assert!(overloaded.contains("content-length: 29"));
+    assert_has_date(&overloaded);
     assert_eq!(runtime.status().queued, 1);
 
     runtime
@@ -340,6 +371,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     let timeout = request(address, "/hang").await;
     assert!(timeout.starts_with("HTTP/1.1 504"));
     assert!(timeout.ends_with("dynamic response unavailable\n"));
+    assert_has_date(&timeout);
 
     tokio::time::timeout(Duration::from_secs(1), async {
         while runtime.status().workers[0].state != ripht_server::WorkerState::Idle {
@@ -351,6 +383,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     let crash = request(address, "/crash").await;
     assert!(crash.starts_with("HTTP/1.1 502"));
     assert!(crash.ends_with("dynamic response unavailable\n"));
+    assert_has_date(&crash);
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -361,12 +394,12 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
 }
 
 #[tokio::test]
-async fn production_router_applies_admission_deadline_to_body_ingest() {
+async fn body_timeout_releases_capacity_for_queued_dynamic_request() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
         HostRuntime::start(
-            config(1, 1, Duration::from_millis(75)),
+            config(1, 1, Duration::from_millis(300)),
             vec![command(&marker)],
             TestInit {
                 application: "http",
@@ -378,27 +411,58 @@ async fn production_router_applies_admission_deadline_to_body_ingest() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
-    let response = slow_body_request(
+    let (body_started, body_started_rx) = oneshot::channel();
+    let slow = tokio::spawn(slow_body_request(
         address,
-        "POST",
-        "/upload",
-        4,
-        b"a",
-        Duration::from_millis(150),
-        b"bcd",
-    )
-    .await;
+        SlowBodyRequest {
+            method: "POST",
+            path: "/upload",
+            content_length: 4,
+            first_chunk: b"a",
+            pause: Duration::from_millis(600),
+            rest: b"bcd",
+        },
+        body_started,
+    ));
+    body_started_rx.await.expect("partial body started");
+    tokio::time::sleep(Duration::from_millis(75)).await;
+
+    let active = tokio::spawn(request(address, "/hang"));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while runtime.status().workers[0].state != ripht_server::WorkerState::Leased {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("active request");
+    let overloaded = request(address, "/capacity-proof").await;
+    assert!(overloaded.starts_with("HTTP/1.1 503"));
+    assert_has_date(&overloaded);
+
+    let response = slow.await.expect("slow body task");
 
     assert!(response.starts_with("HTTP/1.1 408"));
     assert!(response.ends_with("request body timed out\n"));
+    assert_has_date(&response);
+
+    let follow_up = tokio::spawn(request(address, "/after-body-timeout"));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while runtime.status().queued != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("follow-up queued with active worker");
+
+    let active_response = active.await.expect("active task");
+    let follow_up_response = follow_up.await.expect("follow-up task");
+    assert!(active_response.starts_with("HTTP/1.1 504"));
+    assert_has_date(&active_response);
+    assert!(follow_up_response.starts_with("HTTP/1.1 200"));
+    assert!(follow_up_response.ends_with("generation-2:/after-body-timeout"));
+    assert_has_date(&follow_up_response);
     assert_eq!(runtime.status().queued, 0);
-    assert!(
-        runtime
-            .status()
-            .workers
-            .iter()
-            .all(|worker| worker.request_count == 0)
-    );
+    assert_eq!(runtime.status().workers[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");

@@ -215,6 +215,40 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
 }
 
 #[tokio::test]
+async fn forced_shutdown_ignores_configured_long_worker_grace() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let config = PoolConfig::new(
+        WorkerCount::Fixed(NonZeroU32::MIN),
+        NonZeroU32::MIN,
+        NonZeroU32::new(10).expect("max requests"),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        Duration::from_secs(30),
+        RestartPolicy::OnCrash,
+    )
+    .expect("pool config");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config,
+        vec![command("ignore-eof", &marker)],
+        init("forced zero grace"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    let started = tokio::time::Instant::now();
+    let outcome = runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("forced shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
 async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

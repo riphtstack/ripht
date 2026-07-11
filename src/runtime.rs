@@ -4,6 +4,11 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+#[cfg(test)]
+use std::sync::Arc;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use axum::Router;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -12,6 +17,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, watch};
 
+use crate::TimeoutPhase;
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
     WorkerResponseFrame,
@@ -30,6 +36,57 @@ pub struct WorkerCommand {
     env: BTreeMap<String, String>,
     /// Optional application working directory.
     current_dir: Option<PathBuf>,
+    process_faults: ProcessFaults,
+}
+
+#[derive(Clone, Default)]
+struct ProcessFaults {
+    #[cfg(test)]
+    try_wait: Arc<AtomicUsize>,
+    #[cfg(test)]
+    kill: Arc<AtomicUsize>,
+    #[cfg(test)]
+    wait: Arc<AtomicUsize>,
+}
+
+impl ProcessFaults {
+    #[cfg(test)]
+    fn consume(counter: &AtomicUsize) -> bool {
+        counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    fn try_wait(&self, child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(test)]
+        if Self::consume(&self.try_wait) {
+            return Err(injected_process_error("try_wait"));
+        }
+        child.try_wait()
+    }
+
+    async fn kill(&self, child: &mut Child) -> std::io::Result<()> {
+        #[cfg(test)]
+        if Self::consume(&self.kill) {
+            return Err(injected_process_error("kill"));
+        }
+        child.kill().await
+    }
+
+    async fn wait(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+        #[cfg(test)]
+        if Self::consume(&self.wait) {
+            return Err(injected_process_error("wait"));
+        }
+        child.wait().await
+    }
+}
+
+#[cfg(test)]
+fn injected_process_error(operation: &str) -> std::io::Error {
+    std::io::Error::other(format!("injected process {operation} failure"))
 }
 
 impl WorkerCommand {
@@ -51,6 +108,7 @@ impl WorkerCommand {
             args: Vec::new(),
             env: BTreeMap::new(),
             current_dir: None,
+            process_faults: ProcessFaults::default(),
         })
     }
 
@@ -69,6 +127,16 @@ impl WorkerCommand {
     /// Sets the worker application directory.
     pub fn current_dir(mut self, path: PathBuf) -> Self {
         self.current_dir = Some(path);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_process_failures(self, try_wait: usize, kill: usize, wait: usize) -> Self {
+        self.process_faults
+            .try_wait
+            .store(try_wait, Ordering::SeqCst);
+        self.process_faults.kill.store(kill, Ordering::SeqCst);
+        self.process_faults.wait.store(wait, Ordering::SeqCst);
         self
     }
 }
@@ -92,9 +160,69 @@ pub(crate) struct ChildWorker {
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     live: bool,
+    process_faults: ProcessFaults,
+}
+
+pub(crate) struct SpawnFailure {
+    error: RuntimeError,
+    retained: Option<FailedSpawnChild>,
+}
+
+impl SpawnFailure {
+    pub(crate) fn into_parts(self) -> (RuntimeError, Option<FailedSpawnChild>) {
+        (self.error, self.retained)
+    }
+}
+
+pub(crate) struct FailedSpawnChild {
+    identity: Option<WorkerIdentity>,
+    child: Child,
+    live: bool,
+    process_faults: ProcessFaults,
+}
+
+impl FailedSpawnChild {
+    pub(crate) fn identity(&self) -> Option<WorkerIdentity> {
+        self.identity
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.live
+    }
+
+    pub(crate) async fn stop(&mut self) -> Result<(), RuntimeError> {
+        reap_failed_spawn(&mut self.child, &self.process_faults).await?;
+        self.live = false;
+
+        Ok(())
+    }
 }
 
 impl ChildWorker {
+    #[cfg(test)]
+    pub(crate) fn from_test_child(
+        mut child: Child,
+        slot_id: u32,
+        generation: NonZeroU64,
+        command: &WorkerCommand,
+    ) -> Result<Self, RuntimeError> {
+        let pid = child
+            .id()
+            .and_then(NonZeroU32::new)
+            .ok_or(RuntimeError::MissingPid)?;
+        let stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
+        let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
+
+        Ok(Self {
+            identity: WorkerIdentity::new(slot_id, generation, pid),
+            child,
+            stdin: Some(stdin),
+            stdout,
+            live: true,
+            process_faults: command.process_faults.clone(),
+        })
+    }
+
     /// Spawns and validates one exact worker generation handshake.
     pub(crate) async fn spawn<T: Serialize>(
         command: &WorkerCommand,
@@ -102,7 +230,12 @@ impl ChildWorker {
         generation: NonZeroU64,
         payload: T,
         timeout: Duration,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<Self, SpawnFailure> {
+        let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
+            .map_err(|_| SpawnFailure {
+                error: RuntimeError::DeadlineOverflow(TimeoutPhase::Startup),
+                retained: None,
+            })?;
         let mut process = Command::new(&command.program);
         process
             .args(&command.args)
@@ -117,19 +250,22 @@ impl ChildWorker {
             process.current_dir(current_dir);
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
-        let mut child = process.spawn()?;
+        let mut child = process.spawn().map_err(|error| SpawnFailure {
+            error: RuntimeError::from(error),
+            retained: None,
+        })?;
+        let expected_identity = child
+            .id()
+            .and_then(NonZeroU32::new)
+            .map(|pid| WorkerIdentity::new(slot_id, generation, pid));
         let setup = async {
-            let pid = child
-                .id()
-                .and_then(NonZeroU32::new)
-                .ok_or(RuntimeError::MissingPid)?;
+            let identity = expected_identity.ok_or(RuntimeError::MissingPid)?;
             let mut stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
             let mut stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
 
             write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
             let ready: WorkerReady = read_required(&mut stdout).await?;
-            let identity = ready.validate(slot_id, generation, pid)?;
+            let identity = ready.validate(slot_id, generation, identity.pid())?;
 
             Ok::<_, RuntimeError>((identity, stdin, stdout))
         };
@@ -140,14 +276,25 @@ impl ChildWorker {
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
-                if let Err(cleanup) = reap_failed_spawn(&mut child).await {
-                    return Err(RuntimeError::StartupCleanup {
-                        startup: Box::new(error),
-                        cleanup: Box::new(cleanup),
+                if let Err(cleanup) = reap_failed_spawn(&mut child, &command.process_faults).await {
+                    return Err(SpawnFailure {
+                        error: RuntimeError::StartupCleanup {
+                            startup: Box::new(error),
+                            cleanup: Box::new(cleanup),
+                        },
+                        retained: Some(FailedSpawnChild {
+                            identity: expected_identity,
+                            child,
+                            live: true,
+                            process_faults: command.process_faults.clone(),
+                        }),
                     });
                 }
 
-                return Err(error);
+                return Err(SpawnFailure {
+                    error,
+                    retained: None,
+                });
             }
         };
 
@@ -157,6 +304,7 @@ impl ChildWorker {
             stdin: Some(stdin),
             stdout,
             live: true,
+            process_faults: command.process_faults.clone(),
         })
     }
 
@@ -226,7 +374,7 @@ impl ChildWorker {
 
     /// Observes process exit without waiting or changing process identity.
     pub(crate) fn try_wait(&mut self) -> Result<Option<ExitStatus>, RuntimeError> {
-        let status = self.child.try_wait()?;
+        let status = self.process_faults.try_wait(&mut self.child)?;
         if status.is_some() {
             self.live = false;
         }
@@ -237,20 +385,25 @@ impl ChildWorker {
     /// Stops and reaps this exact child, escalating after the grace period.
     pub(crate) async fn stop(&mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
         if !self.live {
-            return self.child.wait().await.map_err(RuntimeError::from);
+            return self
+                .process_faults
+                .wait(&mut self.child)
+                .await
+                .map_err(RuntimeError::from);
         }
 
         self.stdin.take();
 
-        match tokio::time::timeout(grace, self.child.wait()).await {
+        match tokio::time::timeout(grace, self.process_faults.wait(&mut self.child)).await {
             Ok(status) => {
+                let status = status?;
                 self.live = false;
 
-                Ok(status?)
+                Ok(status)
             }
             Err(_) => {
-                self.child.kill().await?;
-                let status = self.child.wait().await?;
+                self.process_faults.kill(&mut self.child).await?;
+                let status = self.process_faults.wait(&mut self.child).await?;
                 self.live = false;
 
                 Ok(status)
@@ -260,14 +413,14 @@ impl ChildWorker {
 
     async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
         if self.live {
-            if self.child.try_wait()?.is_some() {
+            if self.process_faults.try_wait(&mut self.child)?.is_some() {
                 self.live = false;
 
                 return Ok(());
             }
 
-            self.child.kill().await?;
-            self.child.wait().await?;
+            self.process_faults.kill(&mut self.child).await?;
+            self.process_faults.wait(&mut self.child).await?;
             self.live = false;
         }
 
@@ -310,6 +463,8 @@ pub enum RuntimeError {
     RequestTimeout,
     /// Request execution was cancelled by its caller or host shutdown.
     RequestCancelled,
+    /// A lifecycle deadline cannot be represented by Tokio's monotonic clock.
+    DeadlineOverflow(TimeoutPhase),
     /// The request response receiver was dropped before completion.
     ResponseReceiverClosed,
     /// The runtime supervisor is no longer available.
@@ -384,6 +539,12 @@ impl std::fmt::Display for RuntimeError {
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
             Self::RequestCancelled => formatter.write_str("worker request was cancelled"),
+            Self::DeadlineOverflow(phase) => {
+                write!(
+                    formatter,
+                    "{phase:?} deadline exceeds the monotonic clock range"
+                )
+            }
             Self::ResponseReceiverClosed => {
                 formatter.write_str("worker response receiver closed before completion")
             }
@@ -432,9 +593,12 @@ impl std::fmt::Display for RuntimeError {
     }
 }
 
-async fn reap_failed_spawn(child: &mut Child) -> Result<(), RuntimeError> {
+async fn reap_failed_spawn(
+    child: &mut Child,
+    process_faults: &ProcessFaults,
+) -> Result<(), RuntimeError> {
     let mut failures = Vec::new();
-    let exited = match child.try_wait() {
+    let exited = match process_faults.try_wait(child) {
         Ok(status) => status.is_some(),
         Err(error) => {
             failures.push(format!("status check failed: {error}"));
@@ -442,11 +606,11 @@ async fn reap_failed_spawn(child: &mut Child) -> Result<(), RuntimeError> {
         }
     };
 
-    if !exited && let Err(error) = child.kill().await {
+    if !exited && let Err(error) = process_faults.kill(child).await {
         failures.push(format!("kill failed: {error}"));
     }
 
-    if let Err(error) = child.wait().await {
+    if let Err(error) = process_faults.wait(child).await {
         failures.push(format!("wait failed: {error}"));
     }
 
@@ -545,4 +709,42 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
     serde_json::from_slice(&bytes)
         .map_err(ProtocolError::from)
         .map_err(RuntimeError::from)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_spawn_cleanup_failure_retains_child_for_exact_retry() {
+        let command = WorkerCommand::new(PathBuf::from("/bin/sleep"))
+            .expect("absolute command")
+            .arg("30")
+            .with_process_failures(0, 1, 1);
+        let mut process = Command::new(&command.program);
+        process
+            .args(&command.args)
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = process.spawn().expect("sleep process");
+        let mut retained = FailedSpawnChild {
+            identity: child
+                .id()
+                .and_then(NonZeroU32::new)
+                .map(|pid| WorkerIdentity::new(0, NonZeroU64::MIN, pid)),
+            child,
+            live: true,
+            process_faults: command.process_faults.clone(),
+        };
+
+        assert!(matches!(
+            retained.stop().await,
+            Err(RuntimeError::SpawnCleanup(_))
+        ));
+        assert!(retained.is_live());
+        retained.stop().await.expect("retry reaps exact child");
+        assert!(!retained.is_live());
+    }
 }

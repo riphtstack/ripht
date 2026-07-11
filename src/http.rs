@@ -180,7 +180,7 @@ where
         .headers_mut()
         .insert(CONTENT_LENGTH, header_value(length.to_string()));
 
-    response
+    finalize_response(false, response)
 }
 
 async fn route_host_request<I, P, F, A>(
