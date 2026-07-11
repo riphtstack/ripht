@@ -3,6 +3,8 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use ripht_server::{
@@ -47,6 +49,58 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
         String::from_utf8(self.0).map_err(|error| {
             RuntimeError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
         })
+    }
+}
+
+struct BlockingAdapter {
+    entered: Option<oneshot::Sender<()>>,
+    release: mpsc::Receiver<()>,
+}
+
+impl RuntimeAdapter<&'static str> for BlockingAdapter {
+    type Payload = TestPayload;
+    type Response = String;
+
+    fn project(&mut self, path: &'static str) -> Result<Self::Payload, RuntimeError> {
+        if let Some(entered) = self.entered.take() {
+            let _ = entered.send(());
+        }
+        let _ = self.release.recv();
+
+        Ok(TestPayload {
+            path: path.to_string(),
+        })
+    }
+
+    fn emit(&mut self, _frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok(String::new())
+    }
+}
+
+struct BlockingDispatch {
+    release: Option<mpsc::Sender<()>>,
+    thread: Option<thread::JoinHandle<Result<String, RuntimeError>>>,
+}
+
+impl BlockingDispatch {
+    fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+
+    fn take_thread(&mut self) -> thread::JoinHandle<Result<String, RuntimeError>> {
+        self.thread.take().expect("blocking dispatch thread")
+    }
+}
+
+impl Drop for BlockingDispatch {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -394,7 +448,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
 }
 
 #[tokio::test]
-async fn body_timeout_releases_capacity_for_queued_dynamic_request() {
+async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -411,6 +465,30 @@ async fn body_timeout_releases_capacity_for_queued_dynamic_request() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
+    let (blocker_entered, blocker_entered_rx) = oneshot::channel();
+    let (release_blocker, blocker_release) = mpsc::channel();
+    let blocker_runtime = Arc::clone(&runtime);
+    let runtime_handle = tokio::runtime::Handle::current();
+    let blocker_thread = thread::spawn(move || {
+        runtime_handle.block_on(blocker_runtime.dispatch(
+            "/reservation-blocker",
+            BlockingAdapter {
+                entered: Some(blocker_entered),
+                release: blocker_release,
+            },
+        ))
+    });
+    let mut blocker = BlockingDispatch {
+        release: Some(release_blocker),
+        thread: Some(blocker_thread),
+    };
+    blocker_entered_rx.await.expect("blocker reserved capacity");
+    let initial = runtime.status();
+    assert_eq!(initial.queued, 0);
+    assert_eq!(initial.workers[0].generation.get(), 1);
+    assert_eq!(initial.workers[0].state, ripht_server::WorkerState::Idle);
+    assert_eq!(initial.workers[0].request_count, 0);
+
     let (body_started, body_started_rx) = oneshot::channel();
     let slow = tokio::spawn(slow_body_request(
         address,
@@ -425,44 +503,58 @@ async fn body_timeout_releases_capacity_for_queued_dynamic_request() {
         body_started,
     ));
     body_started_rx.await.expect("partial body started");
-    tokio::time::sleep(Duration::from_millis(75)).await;
-
-    let active = tokio::spawn(request(address, "/hang"));
-    tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_server::WorkerState::Leased {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("active request");
-    let overloaded = request(address, "/capacity-proof").await;
-    assert!(overloaded.starts_with("HTTP/1.1 503"));
-    assert_has_date(&overloaded);
-
     let response = slow.await.expect("slow body task");
 
     assert!(response.starts_with("HTTP/1.1 408"));
     assert!(response.ends_with("request body timed out\n"));
     assert_has_date(&response);
+    let after_timeout = runtime.status();
+    assert_eq!(after_timeout.queued, 0);
+    assert_eq!(after_timeout.workers[0].generation.get(), 1);
+    assert_eq!(
+        after_timeout.workers[0].state,
+        ripht_server::WorkerState::Idle
+    );
+    assert_eq!(after_timeout.workers[0].request_count, 0);
 
-    let follow_up = tokio::spawn(request(address, "/after-body-timeout"));
+    let follow_up_response = request(address, "/after-body-timeout").await;
+    assert!(follow_up_response.starts_with("HTTP/1.1 200"));
+    assert!(follow_up_response.ends_with("generation-1:/after-body-timeout"));
+    assert_has_date(&follow_up_response);
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().queued != 1 {
+        loop {
+            let status = runtime.status();
+            if status.queued == 0
+                && status.workers[0].state == ripht_server::WorkerState::Idle
+                && status.workers[0].request_count == 1
+            {
+                break;
+            }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("follow-up queued with active worker");
+    .expect("follow-up completion status");
 
-    let active_response = active.await.expect("active task");
-    let follow_up_response = follow_up.await.expect("follow-up task");
-    assert!(active_response.starts_with("HTTP/1.1 504"));
-    assert_has_date(&active_response);
-    assert!(follow_up_response.starts_with("HTTP/1.1 200"));
-    assert!(follow_up_response.ends_with("generation-2:/after-body-timeout"));
-    assert_has_date(&follow_up_response);
-    assert_eq!(runtime.status().queued, 0);
-    assert_eq!(runtime.status().workers[0].request_count, 1);
+    blocker.release();
+    let blocker_thread = blocker.take_thread();
+    let blocker_result = tokio::time::timeout(
+        Duration::from_secs(1),
+        tokio::task::spawn_blocking(move || blocker_thread.join()),
+    )
+    .await
+    .expect("blocking dispatch deadline")
+    .expect("blocking join task")
+    .expect("blocking dispatch thread");
+    assert!(matches!(blocker_result, Err(RuntimeError::RequestTimeout)));
+    let final_status = runtime.status();
+    assert_eq!(final_status.queued, 0);
+    assert_eq!(final_status.workers[0].generation.get(), 1);
+    assert_eq!(
+        final_status.workers[0].state,
+        ripht_server::WorkerState::Idle
+    );
+    assert_eq!(final_status.workers[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
