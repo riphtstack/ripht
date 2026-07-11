@@ -293,7 +293,7 @@ async fn startup_deadline_covers_blocked_init_write() {
     .await;
 
     assert!(matches!(result, Err(RuntimeError::StartupTimeout)));
-    assert_all_reaped(&marker);
+    wait_until_all_reaped(&marker).await;
 }
 
 #[tokio::test]
@@ -310,7 +310,7 @@ async fn partial_startup_failure_reaps_ready_slots() {
 
     assert!(matches!(result, Err(RuntimeError::StartupTimeout)));
     assert_eq!(marker_pids(&marker).len(), 2);
-    assert_all_reaped(&marker);
+    wait_until_all_reaped(&marker).await;
 }
 
 #[tokio::test]
@@ -631,6 +631,21 @@ fn assert_all_reaped(marker: &Path) {
     for pid in marker_pids(marker) {
         assert!(!process_exists(pid), "worker {pid} remains alive");
     }
+}
+
+async fn wait_until_all_reaped(marker: &Path) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let pids = marker_pids(marker);
+            if pids.into_iter().all(|pid| !process_exists(pid)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("worker reap deadline");
+    assert_all_reaped(marker);
 }
 
 fn marker_pids(marker: &Path) -> Vec<u32> {

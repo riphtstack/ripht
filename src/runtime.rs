@@ -7,7 +7,7 @@ use std::time::Duration;
 #[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use axum::Router;
 use serde::Serialize;
@@ -15,6 +15,8 @@ use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+#[cfg(test)]
+use tokio::sync::Semaphore;
 use tokio::sync::{mpsc, watch};
 
 use crate::TimeoutPhase;
@@ -47,6 +49,45 @@ struct ProcessFaults {
     kill: Arc<AtomicUsize>,
     #[cfg(test)]
     wait: Arc<AtomicUsize>,
+    #[cfg(test)]
+    kill_block: Arc<ProcessBlock>,
+}
+
+#[cfg(test)]
+struct ProcessBlock {
+    enabled: AtomicBool,
+    entered: Semaphore,
+    release: Semaphore,
+}
+
+#[cfg(test)]
+impl Default for ProcessBlock {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            entered: Semaphore::new(0),
+            release: Semaphore::new(0),
+        }
+    }
+}
+
+#[cfg(test)]
+impl ProcessBlock {
+    async fn enter_if_enabled(&self) {
+        if !self.enabled.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.entered.add_permits(1);
+        if let Ok(permit) = self.release.acquire().await {
+            permit.forget();
+        }
+    }
+
+    fn drain(semaphore: &Semaphore) {
+        while let Ok(permit) = semaphore.try_acquire() {
+            permit.forget();
+        }
+    }
 }
 
 impl ProcessFaults {
@@ -73,6 +114,8 @@ impl ProcessFaults {
 
     async fn kill(&self, child: &mut Child) -> std::io::Result<()> {
         #[cfg(test)]
+        self.kill_block.enter_if_enabled().await;
+        #[cfg(test)]
         if Self::consume(&self.kill) {
             return Err(injected_process_error("kill"));
         }
@@ -93,7 +136,52 @@ impl ProcessFaults {
 pub(crate) struct ProcessFaultControl(ProcessFaults);
 
 #[cfg(test)]
+pub(crate) struct ProcessKillBlockGuard {
+    block: Arc<ProcessBlock>,
+    released: bool,
+}
+
+#[cfg(test)]
+impl ProcessKillBlockGuard {
+    pub(crate) async fn wait_until_blocked(&self) {
+        if let Ok(permit) = self.block.entered.acquire().await {
+            permit.forget();
+        }
+    }
+
+    pub(crate) fn release(mut self) {
+        self.release_once();
+    }
+
+    fn release_once(&mut self) {
+        if self.released {
+            return;
+        }
+        self.block.enabled.store(false, Ordering::SeqCst);
+        self.block.release.add_permits(1);
+        self.released = true;
+    }
+}
+
+#[cfg(test)]
+impl Drop for ProcessKillBlockGuard {
+    fn drop(&mut self) {
+        self.release_once();
+    }
+}
+
+#[cfg(test)]
 impl ProcessFaultControl {
+    pub(crate) fn block_next_kill(&self) -> ProcessKillBlockGuard {
+        ProcessBlock::drain(&self.0.kill_block.entered);
+        ProcessBlock::drain(&self.0.kill_block.release);
+        self.0.kill_block.enabled.store(true, Ordering::SeqCst);
+        ProcessKillBlockGuard {
+            block: Arc::clone(&self.0.kill_block),
+            released: false,
+        }
+    }
+
     pub(crate) fn fail_persistently(&self, try_wait: bool, kill: bool, wait: bool) {
         self.0
             .try_wait

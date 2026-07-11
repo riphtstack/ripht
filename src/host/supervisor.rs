@@ -254,8 +254,7 @@ where
                     ready,
                     failed,
                 } = failure;
-                let mut retained = bootstrap_owned_children(ready, failed);
-                cleanup_bootstrap_pass(&mut retained).await;
+                let retained = bootstrap_owned_children(ready, failed);
                 let _ = self.ready_tx.send(Err(error));
                 cleanup_bootstrap_children(retained).await;
                 return;
@@ -303,7 +302,7 @@ where
         Ok(children)
     }
 
-    async fn launch_slot_runtime(mut self, children: BTreeMap<u32, ChildWorker>) {
+    async fn launch_slot_runtime(self, children: BTreeMap<u32, ChildWorker>) {
         let event_capacity = self.commands.len().saturating_mul(4).max(1);
         let (event_tx, event_rx) = mpsc::channel(event_capacity);
         let mut slots = BTreeMap::new();
@@ -335,17 +334,13 @@ where
         }
         drop(event_tx);
         publish_status(&self.status_tx, &self.pool);
-        if self.ready_tx.send(Ok(())).is_err() {
-            let _ = self.pool.request_shutdown(ShutdownRequest::forced(Some(
-                "runtime startup receiver dropped".to_string(),
-            )));
-        }
+        let ready_dropped = self.ready_tx.send(Ok(())).is_err();
 
         let idle_since = slots
             .keys()
             .map(|slot_id| (*slot_id, tokio::time::Instant::now()))
             .collect::<BTreeMap<_, _>>();
-        SupervisorRuntime {
+        let mut runtime = SupervisorRuntime {
             config: self.config,
             pool: self.pool,
             _init: std::marker::PhantomData::<I>,
@@ -375,9 +370,13 @@ where
             admission_open: true,
             control_open: true,
             event_open: true,
+        };
+        if ready_dropped {
+            let _ = runtime.transition_shutdown(ShutdownRequest::forced(Some(
+                "runtime startup receiver dropped".to_string(),
+            )));
         }
-        .run()
-        .await;
+        runtime.run().await;
     }
 }
 

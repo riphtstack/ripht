@@ -30,7 +30,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
     )
     .expect("pool config");
     let faults = ProcessFaultControl::default();
-    faults.fail_persistently(false, true, true);
+    let kill_gate = faults.block_next_kill();
     let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
         .expect("absolute command")
         .arg("30")
@@ -58,14 +58,108 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         .expect("startup result was prompt")
         .expect("startup channel remained owned");
     assert!(matches!(startup, Err(RuntimeError::StartupTimeout)));
+    tokio::time::timeout(Duration::from_millis(250), kill_gate.wait_until_blocked())
+        .await
+        .expect("supervisor entered retained-child cleanup");
     assert!(!task.is_finished());
 
-    faults.release();
+    kill_gate.release();
     tokio::time::timeout(Duration::from_secs(1), task)
         .await
         .expect("cleanup completed after release")
         .expect("supervisor task joined");
     drop((admission_tx, control_tx));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_open() {
+    use std::process::Stdio;
+
+    let config = PoolConfig::new(
+        WorkerCount::Fixed(NonZeroU32::MIN),
+        NonZeroU32::MIN,
+        NonZeroU32::MIN,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        RestartPolicy::Never,
+    )
+    .expect("pool config");
+    let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+        .expect("absolute command")
+        .arg("30");
+    let mut process = tokio::process::Command::new("/bin/sleep");
+    process
+        .arg("30")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = ChildWorker::from_test_child(
+        process.spawn().expect("sleep process"),
+        0,
+        NonZeroU64::MIN,
+        &command,
+    )
+    .expect("owned child");
+    let identity = child.identity();
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    pool.mark_ready(identity).expect("ready worker");
+    let (admission, admission_rx) = mpsc::unbounded_channel();
+    let (control, control_rx) = mpsc::channel(2);
+    let (status_tx, mut status) = watch::channel(host_status(&pool));
+    let (ready_tx, ready_rx) = oneshot::channel();
+    drop(ready_rx);
+    let supervisor = Supervisor {
+        config,
+        pool,
+        commands: BTreeMap::from([(0, command)]),
+        init: Arc::new(()),
+        admission_rx,
+        control_rx,
+        status_tx,
+        ready_tx,
+        capacity: AdmissionCapacity::new(2),
+    };
+    let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while status.borrow().control.phase != ShutdownPhase::Stopped {
+            status.changed().await.expect("supervisor status sender");
+        }
+    })
+    .await
+    .expect("dropped startup receiver converged");
+    assert!(control.try_reserve().is_ok());
+    assert!(!process_exists(identity.pid().get()));
+    let (waiter, completion) = oneshot::channel();
+    control
+        .send(ControlCommand::WaitStopped(waiter))
+        .await
+        .expect("wait command");
+    let outcome = completion
+        .await
+        .expect("wait response")
+        .expect("confirmed shutdown");
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+
+    drop((control, admission));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("supervisor exit")
+        .expect("supervisor task");
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(unix)]
