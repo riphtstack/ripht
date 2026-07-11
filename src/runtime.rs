@@ -466,7 +466,11 @@ pub async fn serve_router(
 }
 
 /// Concrete host runtime failure.
+///
+/// Additional variants may be added as lifecycle coverage expands. Downstream
+/// matches must include a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RuntimeError {
     /// Worker executable path is empty.
     MissingProgram,
