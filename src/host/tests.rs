@@ -1,7 +1,41 @@
+use std::num::NonZeroU64;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::{AdmissionCapacity, reserve_admission};
-use crate::runtime::RuntimeError;
+use tempfile::TempDir;
+use tokio::sync::{mpsc, watch};
+
+use super::{AdmissionCapacity, HostRuntime, RuntimeAdapter, Work, reserve_admission};
+use crate::{
+    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerResponseFrame,
+    WorkerState, WorkerStatus,
+};
+
+struct PayloadAdapter(Vec<u8>);
+
+impl RuntimeAdapter<()> for PayloadAdapter {
+    type Payload = Vec<u8>;
+    type Response = ();
+
+    fn project(&mut self, (): ()) -> Result<Self::Payload, RuntimeError> {
+        Ok(std::mem::take(&mut self.0))
+    }
+
+    fn emit(&mut self, _frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok(())
+    }
+}
+
+fn assert_status_unchanged(actual: &HostStatus, expected: &HostStatus) {
+    assert_eq!(actual.control, expected.control);
+    assert_eq!(actual.workers, expected.workers);
+    assert_eq!(actual.queued, expected.queued);
+}
 
 #[test]
 fn unavailable_worker_reduces_capacity_before_released_permits_can_be_reused() {
@@ -31,4 +65,71 @@ fn request_deadline_overflow_releases_admission_permit() {
         Err(RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))
     ));
     assert!(capacity.try_acquire().is_ok());
+}
+
+#[tokio::test]
+async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
+    let temp = TempDir::new().expect("temporary project");
+    let public = temp.path().join("public");
+    std::fs::create_dir(&public).expect("public directory");
+    std::fs::write(public.join("index.php"), "<?php").expect("entry script");
+    let resolver = ServeResolver::new(temp.path(), &ResolverConfig::default()).expect("resolver");
+    let worker = WorkerStatus {
+        slot_id: 0,
+        generation: NonZeroU64::new(7).expect("generation"),
+        pid: Some(42),
+        state: WorkerState::Idle,
+        request_count: 3,
+        last_request_id: Some(11),
+    };
+    let initial_status = HostStatus {
+        control: HostControl::running(0).snapshot(),
+        workers: vec![worker],
+        queued: 0,
+    };
+    let (status_tx, status) = watch::channel(initial_status.clone());
+    let (admission, mut admission_rx) = mpsc::unbounded_channel();
+    let (control, _control_rx) = mpsc::channel(1);
+    let capacity = AdmissionCapacity::new(1);
+    let runtime = HostRuntime {
+        resolver,
+        admission,
+        control,
+        status,
+        capacity: Arc::clone(&capacity),
+        request_timeout: Duration::from_secs(1),
+        frame_limit: 150,
+        _init: Arc::new(()),
+    };
+
+    assert!(matches!(
+        runtime.dispatch((), PayloadAdapter(vec![u8::MAX; 8])).await,
+        Err(RuntimeError::RequestPayloadTooLarge { length, limit })
+            if length > limit && limit == 150
+    ));
+    assert!(matches!(
+        admission_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(capacity.used.load(Ordering::SeqCst), 0);
+    assert_status_unchanged(&status_tx.borrow(), &initial_status);
+
+    let service = async {
+        let command = admission_rx.recv().await.expect("admission command");
+        command.admitted.send(Ok(12)).expect("admitted response");
+        let Work {
+            payload,
+            frames,
+            completion,
+            ..
+        } = command.work;
+        assert!(payload.is_empty());
+        drop(frames);
+        completion.send(Ok(())).expect("completion response");
+    };
+    let (result, ()) = tokio::join!(runtime.dispatch((), PayloadAdapter(Vec::new())), service);
+
+    result.expect("valid follow-up dispatch");
+    assert_eq!(capacity.used.load(Ordering::SeqCst), 0);
+    assert_status_unchanged(&status_tx.borrow(), &initial_status);
 }

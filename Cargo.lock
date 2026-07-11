@@ -637,6 +637,7 @@ name = "ripht-server-sapi"
 version = "0.1.0"
 dependencies = [
  "http",
+ "mime",
  "ripht-php-sapi",
  "ripht-server",
  "serde",

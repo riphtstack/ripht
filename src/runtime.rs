@@ -9,7 +9,7 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use axum::{Extension, Router};
+use axum::Router;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -20,7 +20,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::{mpsc, watch};
 
 use crate::TimeoutPhase;
-use crate::http::LocalAddress;
+use crate::http::AcceptedSocketFacts;
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerReady, WorkerRequest,
     WorkerResponseFrame,
@@ -548,10 +548,7 @@ pub async fn serve_router(
     router: Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), RuntimeError> {
-    let local_addr = listener.local_addr().map_err(RuntimeError::Io)?;
-    let service = router
-        .layer(Extension(LocalAddress(local_addr)))
-        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let service = router.into_make_service_with_connect_info::<AcceptedSocketFacts>();
 
     axum::serve(listener, service)
         .with_graceful_shutdown(shutdown)
@@ -576,6 +573,13 @@ pub enum RuntimeError {
     Protocol(ProtocolError),
     /// PHP request-frame projection failed.
     RequestFrame(crate::PhpRequestFrameError),
+    /// Encoded worker request exceeds the transport frame limit.
+    RequestPayloadTooLarge {
+        /// Encoded request length.
+        length: usize,
+        /// Maximum accepted frame length.
+        limit: usize,
+    },
     /// Spawned process did not expose a PID.
     MissingPid,
     /// Spawned process did not expose piped stdin.
@@ -659,6 +663,10 @@ impl std::fmt::Display for RuntimeError {
             }
             Self::Protocol(error) => write!(formatter, "worker protocol failed: {error}"),
             Self::RequestFrame(error) => write!(formatter, "PHP request mapping failed: {error}"),
+            Self::RequestPayloadTooLarge { length, limit } => write!(
+                formatter,
+                "encoded worker request length {length} exceeds limit {limit}"
+            ),
             Self::MissingPid => formatter.write_str("spawned worker has no process identifier"),
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),

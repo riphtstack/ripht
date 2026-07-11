@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
+use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
@@ -16,6 +17,7 @@ use axum::http::header::{
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
+use axum::serve::IncomingStream;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
 use http_body_util::LengthLimitError;
@@ -23,6 +25,7 @@ use http_range::{HttpRange, HttpRangeParseError};
 use serde::Serialize;
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+use tokio::net::TcpListener;
 use tokio_util::io::ReaderStream;
 
 use crate::{
@@ -99,11 +102,13 @@ pub struct DynamicRequest {
     pub method: Method,
     /// HTTP protocol version observed by the listener.
     pub version: Version,
-    /// Absolute-form request authority when the request target supplies one.
+    /// Authority from an absolute-form target or HTTP/2+ control field.
     pub authority: Option<axum::http::uri::Authority>,
+    /// Scheme from an absolute-form target or HTTP/2+ control field.
+    pub target_scheme: Option<axum::http::uri::Scheme>,
     /// Listener-observed network metadata.
     pub connection: Option<crate::ConnectionMetadata>,
-    /// Request target, including query string when present.
+    /// Resolver input path and query, excluding any target scheme or authority.
     pub uri: String,
     /// Request path without query string.
     pub path: String,
@@ -206,15 +211,11 @@ where
     let method = parts.method.clone();
     let version = parts.version;
     let authority = parts.uri.authority().cloned();
+    let target_scheme = parts.uri.scheme().cloned();
     let connection = parts
         .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .and_then(|remote| {
-            parts
-                .extensions
-                .get::<LocalAddress>()
-                .map(|local| crate::ConnectionMetadata::new(remote.0, local.0, false))
-        });
+        .get::<ConnectInfo<AcceptedSocketFacts>>()
+        .and_then(|facts| facts.0.metadata());
     let uri = parts
         .uri
         .path_and_query()
@@ -261,6 +262,7 @@ where
                 method,
                 version,
                 authority,
+                target_scheme,
                 connection,
                 uri,
                 path,
@@ -293,7 +295,26 @@ where
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct LocalAddress(pub(crate) SocketAddr);
+pub(crate) struct AcceptedSocketFacts {
+    remote_addr: SocketAddr,
+    local_addr: Option<SocketAddr>,
+}
+
+impl AcceptedSocketFacts {
+    fn metadata(self) -> Option<crate::ConnectionMetadata> {
+        self.local_addr
+            .map(|local_addr| crate::ConnectionMetadata::new(self.remote_addr, local_addr, false))
+    }
+}
+
+impl Connected<IncomingStream<'_, TcpListener>> for AcceptedSocketFacts {
+    fn connect_info(stream: IncomingStream<'_, TcpListener>) -> Self {
+        Self {
+            remote_addr: *stream.remote_addr(),
+            local_addr: stream.io().local_addr().ok(),
+        }
+    }
+}
 
 fn finalize_response(is_head: bool, mut response: Response) -> Response {
     insert_date_header(&mut response);
@@ -427,6 +448,7 @@ fn runtime_error_response(error: RuntimeError) -> Response {
             StatusCode::SERVICE_UNAVAILABLE
         }
         RuntimeError::RequestTimeout => StatusCode::GATEWAY_TIMEOUT,
+        RuntimeError::RequestPayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         RuntimeError::Io(_)
         | RuntimeError::Protocol(_)
         | RuntimeError::UnexpectedEof
@@ -435,7 +457,11 @@ fn runtime_error_response(error: RuntimeError) -> Response {
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
 
-    text_response(status, "dynamic response unavailable\n")
+    if status == StatusCode::PAYLOAD_TOO_LARGE {
+        text_response(status, "request too large\n")
+    } else {
+        text_response(status, "dynamic response unavailable\n")
+    }
 }
 
 fn body_read_error_response(error: &axum::Error) -> Response {
@@ -1245,6 +1271,14 @@ mod tests {
                 runtime_error_response(RuntimeError::WorkerUnavailable),
                 StatusCode::SERVICE_UNAVAILABLE,
                 "dynamic response unavailable\n",
+            ),
+            (
+                runtime_error_response(RuntimeError::RequestPayloadTooLarge {
+                    length: 65,
+                    limit: 64,
+                }),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request too large\n",
             ),
             (
                 static_error_response(StaticFileError::Open(io::Error::new(

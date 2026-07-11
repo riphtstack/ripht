@@ -433,10 +433,11 @@ async fn server(
             .with_status_path("/_ripht/status")
             .expect("status path"),
     );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0")
         .await
         .expect("listener");
-    let address = listener.local_addr().expect("address");
+    let bound = listener.local_addr().expect("address");
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
     let (shutdown, signal) = oneshot::channel();
     let task = tokio::spawn(serve_router(listener, router, async move {
         let _ = signal.await;
@@ -489,7 +490,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
 
     let response = raw_request(
         address,
-        "POST /users?active=1 HTTP/1.1\r\nHost: example.test:8080\r\nCookie: first=1\r\nCookie: second=2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+        "POST http://example.test:8080/users?active=1 HTTP/1.1\r\nHost: example.test:8080\r\nCookie: first=1\r\nCookie: second=2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
     )
     .await;
     let (_, body) = response.split_once("\r\n\r\n").expect("HTTP response body");
@@ -505,7 +506,8 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     assert_eq!(frame.body(), b"{}");
     assert!(frame.script_filename().ends_with("/public/index.php"));
     assert!(frame.document_root().ends_with("/public"));
-    assert_eq!(frame.authority(), None);
+    assert_eq!(frame.authority(), Some("example.test:8080"));
+    assert_eq!(frame.target_scheme(), Some("http"));
     assert_eq!(connection.local_addr(), address);
     assert_eq!(connection.remote_addr().ip(), address.ip());
     assert_ne!(connection.remote_addr().port(), 0);

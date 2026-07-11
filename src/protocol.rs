@@ -10,6 +10,23 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 
+struct EncodedLength(usize);
+
+impl Write for EncodedLength {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("encoded frame length exceeds addressable memory"))?;
+
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Exact identity of one process generation in a fixed worker slot.
 pub struct WorkerIdentity {
@@ -115,6 +132,28 @@ pub struct WorkerRequest<T> {
     pub identity: WorkerIdentity,
     /// Host-defined execution payload.
     pub payload: T,
+}
+
+pub(crate) fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
+    payload: &T,
+    limit: usize,
+) -> Result<(), ProtocolError> {
+    let request = WorkerRequest {
+        request_id: u64::MAX,
+        identity: WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
+        payload,
+    };
+    let mut length = EncodedLength(0);
+    serde_json::to_writer(&mut length, &request)?;
+
+    if length.0 > limit {
+        return Err(ProtocolError::FrameTooLarge {
+            length: length.0,
+            limit,
+        });
+    }
+
+    Ok(())
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -361,6 +400,12 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<
 mod tests {
     use super::*;
 
+    #[derive(Serialize)]
+    struct BytePayload {
+        bytes: Vec<u8>,
+        headers: Vec<(String, Vec<u8>)>,
+    }
+
     #[test]
     fn ready_requires_exact_slot_generation_and_pid() {
         let ready = WorkerReady {
@@ -438,5 +483,45 @@ mod tests {
             read_frame::<WorkerReady>(&mut body),
             Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn request_size_gate_counts_json_byte_expansion_and_maximum_envelope() {
+        let payload = BytePayload {
+            bytes: vec![u8::MAX; 8],
+            headers: vec![
+                ("x-repeat".to_string(), vec![u8::MAX; 4]),
+                ("x-repeat".to_string(), vec![u8::MAX; 4]),
+            ],
+        };
+        let request = WorkerRequest {
+            request_id: 1,
+            identity: WorkerIdentity::new(
+                1,
+                NonZeroU64::new(1).expect("generation"),
+                NonZeroU32::new(1).expect("pid"),
+            ),
+            payload: &payload,
+        };
+        let actual = serde_json::to_vec(&request).expect("encoded request").len();
+        let mut maximum = EncodedLength(0);
+        serde_json::to_writer(
+            &mut maximum,
+            &WorkerRequest {
+                request_id: u64::MAX,
+                identity: WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
+                payload: &payload,
+            },
+        )
+        .expect("count maximum request");
+
+        assert!(maximum.0 > actual);
+        assert!(validate_worker_request_size_with_limit(&payload, maximum.0).is_ok());
+        assert!(matches!(
+            validate_worker_request_size_with_limit(&payload, maximum.0 - 1),
+            Err(ProtocolError::FrameTooLarge { length, limit })
+                if length == maximum.0 && limit == maximum.0 - 1
+        ));
+        assert!(maximum.0 >= 32 + actual);
     }
 }

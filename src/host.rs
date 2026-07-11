@@ -7,7 +7,10 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::protocol::WorkerResponseFrame;
+use crate::protocol::{
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
+    validate_worker_request_size_with_limit,
+};
 use crate::runtime::{RuntimeError, WorkerCommand};
 use crate::{
     ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
@@ -62,6 +65,7 @@ pub struct HostRuntime<I, P> {
     status: watch::Receiver<HostStatus>,
     capacity: Arc<AdmissionCapacity>,
     request_timeout: Duration,
+    frame_limit: usize,
     _init: Arc<I>,
 }
 
@@ -204,6 +208,7 @@ where
             status,
             capacity,
             request_timeout,
+            frame_limit: DEFAULT_FRAME_LIMIT,
             _init: init,
         })
     }
@@ -253,6 +258,7 @@ where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
         let payload = adapter.project(request)?;
+        validate_payload_size(&payload, self.frame_limit)?;
         let (frames_tx, mut frames_rx) = mpsc::channel(1);
         let (completion_tx, completion_rx) = oneshot::channel();
         let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -348,6 +354,19 @@ where
     ) -> Result<ShutdownOutcome, RuntimeError> {
         self.request_shutdown(request).await?;
         self.wait_stopped().await
+    }
+}
+
+fn validate_payload_size<T: Serialize + ?Sized>(
+    payload: &T,
+    limit: usize,
+) -> Result<(), RuntimeError> {
+    match validate_worker_request_size_with_limit(payload, limit) {
+        Err(ProtocolError::FrameTooLarge { length, limit }) => {
+            Err(RuntimeError::RequestPayloadTooLarge { length, limit })
+        }
+        Err(error) => Err(error.into()),
+        Ok(()) => Ok(()),
     }
 }
 

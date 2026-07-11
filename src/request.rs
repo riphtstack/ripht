@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::DynamicRequest;
 
 /// Current schema version for PHP request payloads.
-pub const PHP_REQUEST_FRAME_VERSION: u32 = 1;
+pub const PHP_REQUEST_FRAME_VERSION: u32 = 2;
 
 /// Network facts observed by the HTTP listener.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -59,51 +59,62 @@ pub struct PhpRequestFrame {
     path_info: String,
     document_root: String,
     authority: Option<String>,
+    target_scheme: Option<String>,
     connection: Option<ConnectionMetadata>,
 }
 
 impl PhpRequestFrame {
     /// Projects a resolved dynamic request into the stable worker payload.
     pub fn try_from_dynamic(request: DynamicRequest) -> Result<Self, PhpRequestFrameError> {
-        let protocol = protocol_name(request.version)?;
-        let script_filename = request
-            .plan
-            .script_filename
-            .clone()
+        let DynamicRequest {
+            plan,
+            method,
+            version,
+            authority,
+            target_scheme,
+            connection,
+            headers,
+            body,
+            ..
+        } = request;
+        let crate::PhpPlan {
+            script_filename,
+            script_name,
+            path_info,
+            document_root,
+            request_uri,
+            query_string,
+        } = plan;
+        let protocol = protocol_name(version)?;
+        let script_filename = script_filename
             .unstrict()
             .into_os_string()
             .into_string()
             .map_err(|_| PhpRequestFrameError::NonUtf8ScriptFilename)?;
-        let document_root = request
-            .plan
-            .document_root
-            .clone()
+        let document_root = document_root
             .into_strictpath()
             .map_err(|_| PhpRequestFrameError::InvalidDocumentRootBoundary)?
             .unstrict()
             .into_os_string()
             .into_string()
             .map_err(|_| PhpRequestFrameError::NonUtf8DocumentRoot)?;
-        let headers = request
-            .headers
-            .iter()
-            .map(|(name, value)| (name.as_str().to_string(), value.as_bytes().to_vec()))
-            .collect();
+        let headers = request_headers(&headers);
 
         Ok(Self {
             version: PHP_REQUEST_FRAME_VERSION,
-            method: request.method.as_str().to_string(),
+            method: method.as_str().to_string(),
             protocol: protocol.to_string(),
-            request_uri: request.plan.request_uri,
-            query_string: request.plan.query_string,
+            request_uri,
+            query_string,
             headers,
-            body: request.body.to_vec(),
+            body: body.to_vec(),
             script_filename,
-            script_name: request.plan.script_name,
-            path_info: request.plan.path_info,
+            script_name,
+            path_info,
             document_root,
-            authority: request.authority.map(|authority| authority.to_string()),
-            connection: request.connection,
+            authority: authority.map(|authority| authority.to_string()),
+            target_scheme: target_scheme.map(|scheme| scheme.to_string()),
+            connection,
         })
     }
 
@@ -135,6 +146,13 @@ impl PhpRequestFrame {
         ) {
             return Err(PhpRequestFrameError::InvalidProtocol);
         }
+        if self
+            .target_scheme
+            .as_deref()
+            .is_some_and(|scheme| !matches!(scheme, "http" | "https"))
+        {
+            return Err(PhpRequestFrameError::InvalidTargetScheme);
+        }
         if !valid_uri_path(&self.script_name) {
             return Err(PhpRequestFrameError::InvalidScriptName);
         }
@@ -157,7 +175,7 @@ impl PhpRequestFrame {
     pub fn protocol(&self) -> &str {
         &self.protocol
     }
-    /// Returns the original request target.
+    /// Returns the resolver-selected path and query.
     pub fn request_uri(&self) -> &str {
         &self.request_uri
     }
@@ -165,7 +183,7 @@ impl PhpRequestFrame {
     pub fn query_string(&self) -> &str {
         &self.query_string
     }
-    /// Returns ordered request header names and raw values.
+    /// Returns normalized names in lexical order with repeated values in insertion order.
     pub fn headers(&self) -> &[(String, Vec<u8>)] {
         &self.headers
     }
@@ -189,9 +207,13 @@ impl PhpRequestFrame {
     pub fn document_root(&self) -> &str {
         &self.document_root
     }
-    /// Returns the absolute-form request authority when present.
+    /// Returns authority from an absolute-form target or HTTP/2+ control field.
     pub fn authority(&self) -> Option<&str> {
         self.authority.as_deref()
+    }
+    /// Returns scheme from an absolute-form target or HTTP/2+ control field.
+    pub fn target_scheme(&self) -> Option<&str> {
+        self.target_scheme.as_deref()
     }
     /// Returns listener-observed connection metadata when available.
     pub fn connection(&self) -> Option<ConnectionMetadata> {
@@ -208,6 +230,21 @@ fn protocol_name(version: Version) -> Result<&'static str, PhpRequestFrameError>
         Version::HTTP_3 => Ok("HTTP/3.0"),
         _ => Err(PhpRequestFrameError::UnsupportedHttpVersion),
     }
+}
+
+fn request_headers(headers: &axum::http::HeaderMap) -> Vec<(String, Vec<u8>)> {
+    let mut names = headers.keys().collect::<Vec<_>>();
+    names.sort_unstable_by_key(|name| name.as_str());
+
+    names
+        .into_iter()
+        .flat_map(|name| {
+            headers
+                .get_all(name)
+                .iter()
+                .map(move |value| (name.as_str().to_string(), value.as_bytes().to_vec()))
+        })
+        .collect()
 }
 
 fn valid_uri_path(value: &str) -> bool {
@@ -233,6 +270,8 @@ pub enum PhpRequestFrameError {
     InvalidRequestUri,
     /// The CGI HTTP protocol token is invalid.
     InvalidProtocol,
+    /// The absolute-form request target uses an unsupported scheme.
+    InvalidTargetScheme,
     /// The resolver-provided script name is not an absolute URI path.
     InvalidScriptName,
     /// The resolver-provided path info is not an absolute URI path.
@@ -258,6 +297,9 @@ impl fmt::Display for PhpRequestFrameError {
                 formatter.write_str("invalid or inconsistent origin-form request URI")
             }
             Self::InvalidProtocol => formatter.write_str("invalid HTTP protocol token"),
+            Self::InvalidTargetScheme => {
+                formatter.write_str("invalid absolute-form request target scheme")
+            }
             Self::InvalidScriptName => formatter.write_str("invalid PHP script name"),
             Self::InvalidPathInfo => formatter.write_str("invalid PHP path info"),
             Self::NonUtf8ScriptFilename => {
@@ -276,6 +318,7 @@ impl std::error::Error for PhpRequestFrameError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{HeaderMap, HeaderValue};
 
     fn sample_frame() -> PhpRequestFrame {
         PhpRequestFrame {
@@ -294,6 +337,7 @@ mod tests {
             path_info: "/items".to_string(),
             document_root: "/srv/app/public".to_string(),
             authority: Some("example.test:8080".to_string()),
+            target_scheme: Some("http".to_string()),
             connection: Some(ConnectionMetadata::new(
                 "127.0.0.1:49152".parse().expect("remote address"),
                 "127.0.0.1:8080".parse().expect("local address"),
@@ -312,6 +356,7 @@ mod tests {
         assert_eq!(decoded, frame);
         assert_eq!(decoded.headers()[0].1, b"first=1");
         assert_eq!(decoded.headers()[1].1, b"second=2");
+        assert_eq!(decoded.target_scheme(), Some("http"));
         assert_eq!(decoded.connection(), frame.connection());
     }
 
@@ -343,6 +388,13 @@ mod tests {
         assert_eq!(frame.validate(), Err(PhpRequestFrameError::InvalidProtocol));
 
         let mut frame = sample_frame();
+        frame.target_scheme = Some("ftp".to_string());
+        assert_eq!(
+            frame.validate(),
+            Err(PhpRequestFrameError::InvalidTargetScheme)
+        );
+
+        let mut frame = sample_frame();
         frame.script_name = "index.php".to_string();
         assert_eq!(
             frame.validate(),
@@ -352,5 +404,34 @@ mod tests {
         let mut frame = sample_frame();
         frame.path_info = "users".to_string();
         assert_eq!(frame.validate(), Err(PhpRequestFrameError::InvalidPathInfo));
+    }
+
+    #[test]
+    fn headers_are_name_sorted_with_repeated_values_in_insertion_order() {
+        let mut headers = HeaderMap::new();
+        headers.append("x-zeta", HeaderValue::from_static("last-name"));
+        headers.append("x-alpha", HeaderValue::from_static("first-value"));
+        headers.append(
+            "x-alpha",
+            HeaderValue::from_bytes(&[0x80]).expect("obs-text"),
+        );
+
+        assert_eq!(
+            request_headers(&headers),
+            [
+                ("x-alpha".to_string(), b"first-value".to_vec()),
+                ("x-alpha".to_string(), vec![0x80]),
+                ("x-zeta".to_string(), b"last-name".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn every_supported_http_version_has_a_stable_cgi_name() {
+        assert_eq!(protocol_name(Version::HTTP_09), Ok("HTTP/0.9"));
+        assert_eq!(protocol_name(Version::HTTP_10), Ok("HTTP/1.0"));
+        assert_eq!(protocol_name(Version::HTTP_11), Ok("HTTP/1.1"));
+        assert_eq!(protocol_name(Version::HTTP_2), Ok("HTTP/2.0"));
+        assert_eq!(protocol_name(Version::HTTP_3), Ok("HTTP/3.0"));
     }
 }

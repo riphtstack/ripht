@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let document_root = PathBuf::from(args.next().ok_or("missing document-root argument")?);
     let script = PathBuf::from(args.next().ok_or("missing script argument")?);
     let frame: PhpRequestFrame = serde_json::from_value(json!({
-        "version": 1,
+        "version": 2,
         "method": "GET",
         "protocol": "HTTP/1.1",
         "request_uri": "/status?full=1",
@@ -22,6 +22,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         "path_info": "/status",
         "document_root": document_root,
         "authority": null,
+        "target_scheme": null,
         "connection": {
             "remote_addr": "127.0.0.1:49152",
             "local_addr": "127.0.0.1:8080",
