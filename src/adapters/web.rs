@@ -501,6 +501,10 @@ impl WebRequest {
 #[cfg(feature = "http")]
 impl WebRequest {
     /// Creates a configurable web request from validated HTTP parts and body.
+    ///
+    /// Header values that cannot be represented as text are omitted. Callers that
+    /// require rejection or byte-preserving behavior must validate headers
+    /// before calling this generic constructor.
     #[must_use]
     pub fn from_http_parts(parts: http::request::Parts, body: Vec<u8>) -> Self {
         let mut request = Self {
