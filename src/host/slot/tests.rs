@@ -1,4 +1,24 @@
-use super::super::*;
+use std::num::{NonZeroU32, NonZeroU64};
+
+use super::matches_expected_identity;
+use crate::protocol::WorkerIdentity;
+
+#[cfg(unix)]
+use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
+
+#[cfg(unix)]
+use tokio::sync::{Mutex, mpsc};
+
+#[cfg(unix)]
+use super::{OwnedChild, SlotCommand, SlotEvent, run_slot};
+#[cfg(unix)]
+use crate::WorkerExit;
+#[cfg(unix)]
+use crate::host::supervisor::OperationId;
+#[cfg(unix)]
+use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 
 #[test]
 fn stale_run_identity_is_rejected() {

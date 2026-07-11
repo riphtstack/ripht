@@ -1,5 +1,28 @@
-use super::super::*;
-use crate::RestartPolicy;
+use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use super::{
+    ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
+    SlotEventContext, SpawnIntent, StopIntent, StopSendError, Supervisor, SupervisorRuntime,
+    finalize_shutdown_lifecycle, flush_pending_spawns, handle_slot_event, host_status,
+    publish_terminal_shutdown, send_stop,
+};
+use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
+use crate::host::{
+    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
+};
+use crate::pool::FailedSpawnOwnership;
+use crate::protocol::WorkerIdentity;
+use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
+use crate::{
+    ExitAction, Job, Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount,
+    WorkerExit, WorkerPool, WorkerState,
+};
 
 #[test]
 fn operation_allocator_never_reuses_terminal_identifier() {

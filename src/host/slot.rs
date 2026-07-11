@@ -1,5 +1,18 @@
+use std::any::Any;
+use std::future::Future;
+use std::num::NonZeroU64;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::{Mutex, mpsc, oneshot};
+
+use super::Work;
 use super::supervisor::{OperationId, SpawnIntent};
-use super::*;
+use crate::protocol::WorkerIdentity;
+use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
+use crate::{Job, Lease, WorkerExit};
 
 pub(super) enum SlotCommand<P> {
     Run {
@@ -505,3 +518,6 @@ fn panic_message(payload: Box<dyn Any + Send>) -> String {
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "worker slot actor panicked".to_string())
 }
+
+#[cfg(test)]
+mod tests;

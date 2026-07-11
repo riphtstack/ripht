@@ -1,5 +1,25 @@
-use super::slot::*;
-use super::*;
+use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use super::slot::{
+    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, finish_slot, run_slot,
+};
+use super::{
+    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
+};
+use crate::pool::FailedSpawnOwnership;
+use crate::protocol::WorkerIdentity;
+use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
+use crate::{
+    CompletionAction, ControlSnapshot, ExitAction, Job, Lease, PoolConfig, ShutdownPhase,
+    ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
+};
 
 #[derive(Debug)]
 enum StopSendError {
@@ -1753,5 +1773,4 @@ fn publish_status<P>(status: &watch::Sender<HostStatus>, pool: &WorkerPool<P>) {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

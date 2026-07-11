@@ -1,23 +1,17 @@
-use std::any::Any;
-use std::collections::{BTreeMap, HashMap};
-use std::future::Future;
-use std::num::{NonZeroU32, NonZeroU64};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::{Mutex, mpsc, oneshot, watch};
-use tokio::task::JoinSet;
+use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::pool::FailedSpawnOwnership;
-use crate::protocol::{WorkerIdentity, WorkerResponseFrame};
-use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
+use crate::protocol::WorkerResponseFrame;
+use crate::runtime::{RuntimeError, WorkerCommand};
 use crate::{
-    CompletionAction, ControlSnapshot, ExitAction, Job, Lease, PoolConfig, ServePlan, ServeRequest,
-    ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit, WorkerPool,
-    WorkerState, WorkerStatus,
+    ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
+    WorkerCount, WorkerPool, WorkerState, WorkerStatus,
 };
 
 /// Application seam for projecting one dynamic request and its response frames.
@@ -433,3 +427,6 @@ mod slot;
 mod supervisor;
 
 use supervisor::{ControlCommand, Supervisor, host_status, run_supervisor};
+
+#[cfg(test)]
+mod tests;
