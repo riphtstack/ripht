@@ -2,13 +2,13 @@ use std::{
     error::Error,
     fmt::Write as _,
     fs::{self, File},
-    io::{self, BufReader, Read, Write as _},
-    net::{TcpListener, TcpStream},
+    io::{self, Read, Write as _},
+    net::{SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use clap::Args;
@@ -33,6 +33,127 @@ const RESPONSE_HEADER_LIMIT: usize = 64 * 1024;
 const RESPONSE_HEADER_COUNT_LIMIT: usize = 64;
 const UPLOAD_BODY_SIZE: usize = 64 * 1024;
 const LARGE_BODY_SIZE: usize = 16 * 1024 * 1024;
+const RAW_IO_POLL: Duration = Duration::from_millis(25);
+const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(15);
+const RESPONSE_SPILL_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const SSE_IO_TIMEOUT: Duration = Duration::from_secs(10);
+
+struct SocketDeadline<'a> {
+    cancelled: &'a AtomicBool,
+    deadline: Instant,
+    operation: &'static str,
+}
+
+impl<'a> SocketDeadline<'a> {
+    fn after(
+        cancelled: &'a AtomicBool,
+        timeout: Duration,
+        operation: &'static str,
+    ) -> io::Result<Self> {
+        if timeout.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{operation} timeout must be nonzero"),
+            ));
+        }
+        let deadline = Instant::now().checked_add(timeout).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{operation} deadline overflowed"),
+            )
+        })?;
+
+        Ok(Self {
+            cancelled,
+            deadline,
+            operation,
+        })
+    }
+
+    fn connect(&self, address: SocketAddr) -> io::Result<TcpStream> {
+        loop {
+            let timeout = self.poll_timeout()?;
+            let result = TcpStream::connect_timeout(&address, timeout);
+            self.check_state()?;
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(error) if is_retryable_io(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn read(&self, stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let timeout = self.poll_timeout()?;
+            stream.set_read_timeout(Some(timeout))?;
+            self.check_state()?;
+            let result = stream.read(buffer);
+            self.check_state()?;
+            match result {
+                Ok(read) => return Ok(read),
+                Err(error) if is_retryable_io(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn write_all(&self, stream: &mut TcpStream, mut bytes: &[u8]) -> io::Result<()> {
+        while !bytes.is_empty() {
+            let timeout = self.poll_timeout()?;
+            stream.set_write_timeout(Some(timeout))?;
+            self.check_state()?;
+            let result = stream.write(bytes);
+            self.check_state()?;
+            match result {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        format!("{} wrote zero bytes", self.operation),
+                    ));
+                }
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if is_retryable_io(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+
+        Ok(())
+    }
+
+    fn poll_timeout(&self) -> io::Result<Duration> {
+        self.remaining().map(|remaining| remaining.min(RAW_IO_POLL))
+    }
+
+    fn check_state(&self) -> io::Result<()> {
+        self.remaining().map(drop)
+    }
+
+    fn remaining(&self) -> io::Result<Duration> {
+        if self.cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("{} cancelled", self.operation),
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{} timed out", self.operation),
+            ));
+        }
+
+        Ok(remaining)
+    }
+}
+
+fn is_retryable_io(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
+}
 
 #[derive(Debug, Args)]
 pub(super) struct NginxProxy {
@@ -936,20 +1057,20 @@ fn prove_request_buffering(
     let first_size = 48 * 1024;
     let mut request_body = vec![b'A'; first_size];
     request_body.extend(vec![b'Z'; body_size - first_size]);
-    let mut stream = TcpStream::connect(("127.0.0.1", nginx_port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    write!(
-        stream,
+    let prefix = SocketDeadline::after(cancelled, UPLOAD_IO_TIMEOUT, "upload prefix")?;
+    let mut stream = prefix.connect(SocketAddr::from(([127, 0, 0, 1], nginx_port)))?;
+    let headers = format!(
         "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {body_size}\r\nConnection: close\r\n\r\n"
-    )?;
-    stream.write_all(&request_body[..first_size])?;
-    stream.flush()?;
+    );
+    prefix.write_all(&mut stream, headers.as_bytes())?;
+    prefix.write_all(&mut stream, &request_body[..first_size])?;
     wait_for_client_temp_warning(&temp.join("nginx-error.log"), cancelled)?;
     require_absent(dispatched, "PHP upload dispatch marker")?;
     require_report_bytes_unchanged(report_file, &report_snapshot)?;
 
-    stream.write_all(&request_body[first_size..])?;
-    let response = read_http_response(stream, UPLOAD_BODY_SIZE)
+    let completion = SocketDeadline::after(cancelled, UPLOAD_IO_TIMEOUT, "upload completion")?;
+    completion.write_all(&mut stream, &request_body[first_size..])?;
+    let response = read_http_response(&mut stream, UPLOAD_BODY_SIZE, &completion)
         .map_err(|error| io::Error::other(format!("request buffering response failed: {error}")))?;
     if response != request_body {
         return Err(io::Error::other("buffered upload did not preserve its body").into());
@@ -974,13 +1095,15 @@ fn prove_response_spill(
     cancelled: &AtomicBool,
 ) -> DynResult<()> {
     let before = read_report_file_strict(report_file)?.len();
-    let mut stream = TcpStream::connect(("127.0.0.1", nginx_port))?;
+    let deadline = SocketDeadline::after(cancelled, RESPONSE_SPILL_IO_TIMEOUT, "response spill")?;
+    let mut stream = deadline.connect(SocketAddr::from(([127, 0, 0, 1], nginx_port)))?;
     SockRef::from(&stream).set_recv_buffer_size(32 * 1024)?;
-    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
-    stream.write_all(b"GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    stream.flush()?;
+    deadline.write_all(
+        &mut stream,
+        b"GET /large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )?;
     wait_for_proxy_temp_warning(&temp.join("nginx-error.log"), cancelled)?;
-    let response = read_http_response(stream, LARGE_BODY_SIZE)
+    let response = read_http_response(&mut stream, LARGE_BODY_SIZE, &deadline)
         .map_err(|error| io::Error::other(format!("response spill response failed: {error}")))?;
     if response.len() != LARGE_BODY_SIZE || response.iter().any(|byte| *byte != b'R') {
         return Err(io::Error::other("spilled nginx response was not byte-exact").into());
@@ -1034,23 +1157,19 @@ fn prove_downstream_abort(
     cancelled: &AtomicBool,
 ) -> DynResult<()> {
     let before = read_report_file_strict(report_file)?.len();
-    let mut stream = TcpStream::connect(("127.0.0.1", nginx_port))?;
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.write_all(b"GET /sse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
-    let mut reader = BufReader::new(stream);
-    let mut observed = Vec::new();
-    while !observed
-        .windows(b"data: first\n\n".len())
-        .any(|window| window == b"data: first\n\n")
-    {
-        let mut byte = [0];
-        reader.read_exact(&mut byte)?;
-        observed.push(byte[0]);
-        if observed.len() > 64 * 1024 {
-            return Err(io::Error::other("SSE first event was not observed").into());
-        }
-    }
-    drop(reader);
+    let deadline = SocketDeadline::after(cancelled, SSE_IO_TIMEOUT, "SSE first event")?;
+    let mut stream = deadline.connect(SocketAddr::from(([127, 0, 0, 1], nginx_port)))?;
+    deadline.write_all(
+        &mut stream,
+        b"GET /sse HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )?;
+    read_until_marker(
+        &mut stream,
+        b"data: first\n\n",
+        RESPONSE_HEADER_LIMIT,
+        &deadline,
+    )?;
+    drop(stream);
     wait_for_report_count(report_file, before + 1, cancelled)?;
     let frames = read_response_frames(report_file)?;
     validate_client_closed_report(&frames[before])?;
@@ -1128,19 +1247,64 @@ fn tree_has_file(root: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-fn read_http_response(mut stream: TcpStream, max_body_size: usize) -> DynResult<Vec<u8>> {
+fn read_http_response(
+    stream: &mut TcpStream,
+    max_body_size: usize,
+    deadline: &SocketDeadline<'_>,
+) -> DynResult<Vec<u8>> {
     let wire_limit = max_body_size
         .checked_add(RESPONSE_HEADER_LIMIT)
         .and_then(|limit| limit.checked_add(1))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "response limit overflow"))?;
     let mut response = Vec::new();
-    (&mut stream)
-        .take(u64::try_from(wire_limit)?)
-        .read_to_end(&mut response)?;
+    let mut buffer = [0; 8 * 1024];
+    while response.len() < wire_limit {
+        let available = (wire_limit - response.len()).min(buffer.len());
+        let read = deadline.read(stream, &mut buffer[..available])?;
+        if read == 0 {
+            break;
+        }
+        response.extend_from_slice(&buffer[..read]);
+    }
     if response.len() == wire_limit {
         return Err(io::Error::other("HTTP response exceeded its bounded wire limit").into());
     }
     parse_http_response(&response, max_body_size)
+}
+
+fn read_until_marker(
+    stream: &mut TcpStream,
+    marker: &[u8],
+    limit: usize,
+    deadline: &SocketDeadline<'_>,
+) -> DynResult<Vec<u8>> {
+    if marker.is_empty() || limit == usize::MAX {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid marker limit").into());
+    }
+    let wire_limit = limit + 1;
+    let mut observed = Vec::new();
+    let mut buffer = [0; 8 * 1024];
+    loop {
+        if observed.len() == wire_limit {
+            return Err(io::Error::other("SSE first event exceeded the wire limit").into());
+        }
+        if observed
+            .windows(marker.len())
+            .any(|window| window == marker)
+        {
+            return Ok(observed);
+        }
+        let available = (wire_limit - observed.len()).min(buffer.len());
+        let read = deadline.read(stream, &mut buffer[..available])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "SSE response ended before the first event",
+            )
+            .into());
+        }
+        observed.extend_from_slice(&buffer[..read]);
+    }
 }
 
 fn parse_http_response(response: &[u8], max_body_size: usize) -> DynResult<Vec<u8>> {
@@ -1302,6 +1466,7 @@ mod tests {
     use std::{
         io::Write as _,
         num::{NonZeroU32, NonZeroU64},
+        sync::Arc,
     };
 
     use clap::Parser;
@@ -1517,6 +1682,15 @@ mod tests {
         response
     }
 
+    fn connected_streams() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = thread::spawn(move || listener.accept().unwrap().0);
+        let client = TcpStream::connect(address).unwrap();
+
+        (client, peer.join().unwrap())
+    }
+
     #[test]
     fn http_response_requires_exact_http11_success_and_complete_headers() {
         assert_eq!(
@@ -1649,12 +1823,151 @@ mod tests {
             stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nbefore").unwrap();
             thread::sleep(Duration::from_millis(100));
         });
-        let stream = TcpStream::connect(address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(20)))
-            .unwrap();
-        assert!(read_http_response(stream, 6).is_err());
+        let mut stream = TcpStream::connect(address).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_millis(20), "close-delimited")
+                .unwrap();
+        let error = read_http_response(&mut stream, 6, &deadline).unwrap_err();
         peer.join().unwrap();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn socket_deadline_reads_a_complete_multi_read_response() {
+        let (mut client, mut peer) = connected_streams();
+        let writer = thread::spawn(move || {
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nbe")
+                .unwrap();
+            thread::sleep(Duration::from_millis(10));
+            peer.write_all(b"fore").unwrap();
+        });
+        let cancelled = AtomicBool::new(false);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "multi-read").unwrap();
+        let result = read_http_response(&mut client, 6, &deadline);
+        writer.join().unwrap();
+
+        assert_eq!(result.unwrap(), b"before");
+    }
+
+    #[test]
+    fn socket_deadline_rejects_wire_overflow_at_the_sentinel() {
+        let (mut client, mut peer) = connected_streams();
+        let writer = thread::spawn(move || {
+            let bytes = vec![b'x'; RESPONSE_HEADER_LIMIT + 1];
+            peer.write_all(&bytes).unwrap();
+        });
+        let cancelled = AtomicBool::new(false);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "wire overflow").unwrap();
+        let error = read_http_response(&mut client, 0, &deadline).unwrap_err();
+        writer.join().unwrap();
+
+        assert!(error.to_string().contains("bounded wire limit"));
+    }
+
+    #[test]
+    fn socket_deadline_stops_a_slow_drip_at_the_absolute_deadline() {
+        let (mut client, mut peer) = connected_streams();
+        let writer = thread::spawn(move || {
+            let _ = peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na");
+            for byte in [b'b', b'c', b'd'] {
+                thread::sleep(Duration::from_millis(20));
+                if peer.write_all(&[byte]).is_err() {
+                    break;
+                }
+            }
+        });
+        let cancelled = AtomicBool::new(false);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_millis(50), "slow drip").unwrap();
+        let result = read_http_response(&mut client, 4, &deadline);
+        writer.join().unwrap();
+        let error = result.unwrap_err();
+
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
+
+    #[test]
+    fn socket_deadline_observes_cancellation_during_a_blocked_read() {
+        let (mut client, peer) = connected_streams();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            drop(peer);
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let signal = Arc::clone(&cancelled);
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            signal.store(true, Ordering::SeqCst);
+        });
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "blocked read").unwrap();
+        let mut byte = [0];
+        let result = deadline.read(&mut client, &mut byte);
+        canceller.join().unwrap();
+        holder.join().unwrap();
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
+
+    #[test]
+    fn socket_deadline_stops_a_stalled_write() {
+        let (mut client, peer) = connected_streams();
+        SockRef::from(&client).set_send_buffer_size(1024).unwrap();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(peer);
+        });
+        let cancelled = AtomicBool::new(false);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_millis(60), "stalled write").unwrap();
+        let bytes = vec![b'x'; 16 * 1024 * 1024];
+        let result = deadline.write_all(&mut client, &bytes);
+        holder.join().unwrap();
+
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn marker_reader_handles_split_markers_eof_and_limits() {
+        let (mut client, mut peer) = connected_streams();
+        let writer = thread::spawn(move || {
+            peer.write_all(b"HTTP/1.1 200 OK\r\n\r\ndata: fi").unwrap();
+            thread::sleep(Duration::from_millis(10));
+            peer.write_all(b"rst\n\n").unwrap();
+        });
+        let cancelled = AtomicBool::new(false);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "split marker").unwrap();
+        let observed = read_until_marker(&mut client, b"data: first\n\n", 1024, &deadline);
+        writer.join().unwrap();
+        assert!(observed.unwrap().ends_with(b"data: first\n\n"));
+
+        let (mut client, peer) = connected_streams();
+        drop(peer);
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "marker EOF").unwrap();
+        let error = read_until_marker(&mut client, b"event", 16, &deadline).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+
+        let (mut client, mut peer) = connected_streams();
+        let writer = thread::spawn(move || peer.write_all(b"12345").unwrap());
+        let deadline =
+            SocketDeadline::after(&cancelled, Duration::from_secs(1), "marker limit").unwrap();
+        let error = read_until_marker(&mut client, b"event", 4, &deadline).unwrap_err();
+        writer.join().unwrap();
+        assert!(error.to_string().contains("wire limit"));
     }
 
     #[test]
