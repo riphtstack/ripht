@@ -7,20 +7,20 @@ use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::body::{Body, Bytes, to_bytes};
+use axum::body::{Body, Bytes};
 use axum::extract::connect_info::Connected;
 use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, DATE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
-    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, VARY,
+    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, TRAILER, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
 use axum::serve::IncomingStream;
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::fs::{Dir, OpenOptions};
-use http_body_util::LengthLimitError;
+use http_body_util::{BodyExt, LengthLimitError, Limited};
 use http_range::{HttpRange, HttpRangeParseError};
 use serde::Serialize;
 use tokio::fs::File;
@@ -236,6 +236,13 @@ where
     };
     let is_head = method == Method::HEAD;
 
+    if parts.headers.contains_key(TRAILER) {
+        return finalize_response(
+            is_head,
+            request_body_error_response(RequestBodyError::DeclaredTrailers),
+        );
+    }
+
     let response = match state.runtime.resolve(&serve_request) {
         ServePlan::StaticFile(plan) => static_response(plan, &method, &parts.headers)
             .await
@@ -247,13 +254,13 @@ where
             };
             let body = match tokio::time::timeout_at(
                 reservation.deadline(),
-                to_bytes(body, state.body_limit.get()),
+                collect_dynamic_body(body, state.body_limit.get()),
             )
             .await
             {
                 Ok(Ok(body)) => body,
                 Ok(Err(error)) => {
-                    return finalize_response(is_head, body_read_error_response(&error));
+                    return finalize_response(is_head, request_body_error_response(error));
                 }
                 Err(_) => return finalize_response(is_head, body_timeout_response()),
             };
@@ -292,6 +299,26 @@ where
     };
 
     finalize_response(is_head, response)
+}
+
+#[derive(Debug)]
+enum RequestBodyError {
+    DeclaredTrailers,
+    ActualTrailers,
+    Read(Box<dyn std::error::Error + Send + Sync>),
+}
+
+async fn collect_dynamic_body(body: Body, limit: usize) -> Result<Bytes, RequestBodyError> {
+    let collected = Limited::new(body, limit)
+        .collect()
+        .await
+        .map_err(RequestBodyError::Read)?;
+
+    if collected.trailers().is_some() {
+        return Err(RequestBodyError::ActualTrailers);
+    }
+
+    Ok(collected.to_bytes())
 }
 
 #[derive(Clone, Copy)]
@@ -464,9 +491,14 @@ fn runtime_error_response(error: RuntimeError) -> Response {
     }
 }
 
-fn body_read_error_response(error: &axum::Error) -> Response {
-    let status =
-        std::error::Error::source(error).map_or(StatusCode::BAD_REQUEST, body_read_error_status);
+fn request_body_error_response(error: RequestBodyError) -> Response {
+    let RequestBodyError::Read(error) = error else {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "request trailers are not supported\n",
+        );
+    };
+    let status = body_read_error_status(error.as_ref());
 
     if status == StatusCode::PAYLOAD_TOO_LARGE {
         text_response(StatusCode::PAYLOAD_TOO_LARGE, "request body too large\n")

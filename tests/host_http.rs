@@ -530,6 +530,100 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
 }
 
 #[tokio::test]
+async fn dynamic_request_trailers_are_rejected_before_worker_use() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(1)),
+            vec![command(&marker)],
+            TestInit {
+                application: "trailers",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let initial = runtime.status();
+    let initial_worker = &initial.workers[0];
+
+    let declared = raw_request(
+        address,
+        concat!(
+            "POST /declared HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Trailer: X-Checksum\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "2\r\n{}\r\n",
+            "0\r\n\r\n",
+        ),
+    )
+    .await;
+    assert!(declared.starts_with("HTTP/1.1 400"));
+    assert!(declared.ends_with("request trailers are not supported\n"));
+    assert_has_date(&declared);
+
+    let actual = raw_request(
+        address,
+        concat!(
+            "POST /undeclared HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "2\r\n{}\r\n",
+            "0\r\n",
+            "X-Checksum: undeclared\r\n",
+            "\r\n",
+        ),
+    )
+    .await;
+    assert!(actual.starts_with("HTTP/1.1 400"));
+    assert!(actual.ends_with("request trailers are not supported\n"));
+    assert_has_date(&actual);
+
+    let after_rejections = runtime.status();
+    assert_eq!(after_rejections.queued, 0);
+    assert_eq!(
+        after_rejections.workers[0].generation,
+        initial_worker.generation
+    );
+    assert_eq!(after_rejections.workers[0].pid, initial_worker.pid);
+    assert_eq!(
+        after_rejections.workers[0].state,
+        ripht_server::WorkerState::Idle
+    );
+    assert_eq!(
+        after_rejections.workers[0].request_count,
+        initial_worker.request_count
+    );
+
+    let follow_up = request(address, "/after-trailers").await;
+    assert!(follow_up.starts_with("HTTP/1.1 200"));
+    assert!(follow_up.ends_with("generation-1:/after-trailers"));
+    assert_has_date(&follow_up);
+    let final_status = runtime.status();
+    assert_eq!(final_status.queued, 0);
+    assert_eq!(final_status.workers[0].generation.get(), 1);
+    assert_eq!(
+        final_status.workers[0].state,
+        ripht_server::WorkerState::Idle
+    );
+    assert_eq!(final_status.workers[0].request_count, 1);
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
 async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

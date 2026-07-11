@@ -21,14 +21,13 @@ use thiserror::Error;
 pub fn execution_context(frame: &PhpRequestFrame) -> Result<ExecutionContext, RequestMapError> {
     frame.validate()?;
 
-    let (document_root, script) = canonical_paths(frame.script_filename(), frame.document_root())?;
     let method = Method::from_bytes(frame.method().as_bytes())?;
     let uri = frame.request_uri().parse::<Uri>()?;
     let connection = frame
         .connection()
         .ok_or(RequestMapError::MissingConnectionMetadata)?;
-    let projection = project_headers(frame, frame.body().len())?;
-    validate_target_scheme(frame, connection.tls())?;
+    let projection = project_headers(frame, frame.body().len(), connection.tls())?;
+    let (document_root, script) = canonical_paths(frame.script_filename(), frame.document_root())?;
     let request = Request::builder().method(method).uri(uri).body(())?;
     let (mut parts, ()) = request.into_parts();
     parts.headers = projection.headers;
@@ -89,32 +88,24 @@ struct FieldLines {
     values: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HttpFlavor {
+    Http09,
+    Http10,
+    Http11,
+    Http2,
+    Http3,
+}
+
 fn project_headers(
     frame: &PhpRequestFrame,
     body_length: usize,
+    tls: bool,
 ) -> Result<HeaderProjection, RequestMapError> {
     let fields = field_lines(frame.headers())?;
-    let host = field(&fields, &HOST);
-    let received_authority = received_authority(frame.protocol(), host)?;
-    let target_authority = frame
-        .authority()
-        .map(str::parse)
-        .transpose()
-        .map_err(RequestMapError::Authority)?;
-
-    if matches!(frame.protocol(), "HTTP/2.0" | "HTTP/3.0") {
-        let target = target_authority
-            .as_ref()
-            .ok_or(RequestMapError::MissingAuthority)?;
-        if let Some(received) = &received_authority
-            && !same_authority(target, received, frame.target_scheme())
-        {
-            return Err(RequestMapError::AuthorityHostMismatch);
-        }
-    }
-
-    let authority = target_authority.or(received_authority);
-    let excluded = excluded_headers(&fields)?;
+    let flavor = http_flavor(frame.protocol());
+    let authority = request_authority(frame, &fields, flavor, tls)?;
+    let excluded = excluded_headers(&fields, flavor)?;
     reject_cgi_collisions(&fields, &excluded)?;
 
     let mut headers = http::HeaderMap::with_capacity(fields.len());
@@ -161,14 +152,134 @@ fn project_headers(
     Ok(HeaderProjection { headers, authority })
 }
 
-fn validate_target_scheme(frame: &PhpRequestFrame, tls: bool) -> Result<(), RequestMapError> {
-    match (frame.target_scheme(), frame.authority(), tls) {
-        (Some("http"), Some(_), false) | (Some("https"), Some(_), true) => Ok(()),
-        (Some("http" | "https"), Some(_), _) => Err(RequestMapError::TargetSchemeMismatch),
-        (Some("http" | "https"), None, _) => Err(RequestMapError::InvalidTargetScheme),
-        (Some(_), _, _) => Err(RequestMapError::InvalidTargetScheme),
-        (None, Some(_), _) => Err(RequestMapError::MissingTargetScheme),
-        (None, None, _) => Ok(()),
+fn http_flavor(protocol: &str) -> HttpFlavor {
+    match protocol {
+        "HTTP/0.9" => HttpFlavor::Http09,
+        "HTTP/1.0" => HttpFlavor::Http10,
+        "HTTP/1.1" => HttpFlavor::Http11,
+        "HTTP/2.0" => HttpFlavor::Http2,
+        "HTTP/3.0" => HttpFlavor::Http3,
+        _ => unreachable!("validated request protocol"),
+    }
+}
+
+fn request_authority(
+    frame: &PhpRequestFrame,
+    fields: &[FieldLines],
+    flavor: HttpFlavor,
+    tls: bool,
+) -> Result<Option<http::uri::Authority>, RequestMapError> {
+    let target_authority = target_authority(frame.authority())?;
+
+    let authority = match flavor {
+        HttpFlavor::Http11 => {
+            let received_authority = host_authority(field(fields, &HOST))?;
+            let received_authority = received_authority.ok_or(RequestMapError::MissingHost)?;
+            target_authority.clone().or(Some(received_authority))
+        }
+        HttpFlavor::Http2 => {
+            let target = target_authority
+                .as_ref()
+                .ok_or(RequestMapError::MissingAuthority)?;
+            let received_authority = host_authority(field(fields, &HOST))?;
+            reject_authority_disagreement(
+                target,
+                received_authority.as_ref(),
+                frame.target_scheme(),
+            )?;
+            Some(target.clone())
+        }
+        HttpFlavor::Http3 => {
+            let received_authority = host_authority(field(fields, &HOST))?;
+            let authority = target_authority
+                .clone()
+                .or(received_authority.clone())
+                .ok_or(RequestMapError::MissingAuthorityOrHost)?;
+            if let Some(target) = &target_authority {
+                reject_authority_disagreement(
+                    target,
+                    received_authority.as_ref(),
+                    frame.target_scheme(),
+                )?;
+            }
+            Some(authority)
+        }
+        HttpFlavor::Http09 | HttpFlavor::Http10 => {
+            if target_authority.is_some() {
+                target_authority.clone()
+            } else {
+                host_authority(field(fields, &HOST))?
+            }
+        }
+    };
+
+    validate_scheme(
+        flavor,
+        frame.target_scheme(),
+        target_authority.as_ref(),
+        tls,
+    )?;
+
+    Ok(authority)
+}
+
+fn target_authority(
+    authority: Option<&str>,
+) -> Result<Option<http::uri::Authority>, RequestMapError> {
+    let Some(authority) = authority else {
+        return Ok(None);
+    };
+    if authority.is_empty() {
+        return Err(RequestMapError::EmptyAuthority);
+    }
+
+    authority
+        .parse()
+        .map(Some)
+        .map_err(RequestMapError::Authority)
+}
+
+fn reject_authority_disagreement(
+    target: &http::uri::Authority,
+    received: Option<&http::uri::Authority>,
+    scheme: Option<&str>,
+) -> Result<(), RequestMapError> {
+    if received.is_some_and(|received| !same_authority(target, received, scheme)) {
+        return Err(RequestMapError::AuthorityHostMismatch);
+    }
+
+    Ok(())
+}
+
+fn validate_scheme(
+    flavor: HttpFlavor,
+    scheme: Option<&str>,
+    target_authority: Option<&http::uri::Authority>,
+    tls: bool,
+) -> Result<(), RequestMapError> {
+    match flavor {
+        HttpFlavor::Http3 => match (scheme, tls) {
+            (None, _) => Err(RequestMapError::MissingTargetScheme),
+            (Some("http"), _) => Err(RequestMapError::UnsupportedHttp3Scheme),
+            (Some("https"), false) => Err(RequestMapError::Http3RequiresTls),
+            (Some("https"), true) => Ok(()),
+            (Some(_), _) => Err(RequestMapError::InvalidTargetScheme),
+        },
+        HttpFlavor::Http2 => match (scheme, tls) {
+            (None, _) => Err(RequestMapError::MissingTargetScheme),
+            (Some("http"), false) | (Some("https"), true) => Ok(()),
+            (Some("http" | "https"), _) => Err(RequestMapError::TargetSchemeMismatch),
+            (Some(_), _) => Err(RequestMapError::InvalidTargetScheme),
+        },
+        HttpFlavor::Http09 | HttpFlavor::Http10 | HttpFlavor::Http11 => {
+            match (scheme, target_authority, tls) {
+                (None, None, _) => Ok(()),
+                (None, Some(_), _) => Err(RequestMapError::MissingTargetScheme),
+                (Some("http"), Some(_), false) | (Some("https"), Some(_), true) => Ok(()),
+                (Some("http" | "https"), Some(_), _) => Err(RequestMapError::TargetSchemeMismatch),
+                (Some(_), _, _) => Err(RequestMapError::InvalidTargetScheme),
+            }
+        }
     }
 }
 
@@ -194,19 +305,17 @@ fn field_lines(headers: &[(String, Vec<u8>)]) -> Result<Vec<FieldLines>, Request
     Ok(fields)
 }
 
-fn received_authority(
-    protocol: &str,
+fn host_authority(
     host: Option<&FieldLines>,
 ) -> Result<Option<http::uri::Authority>, RequestMapError> {
     let Some(host) = host else {
-        return if protocol == "HTTP/1.1" {
-            Err(RequestMapError::MissingHost)
-        } else {
-            Ok(None)
-        };
+        return Ok(None);
     };
     if host.values.len() != 1 {
         return Err(RequestMapError::AmbiguousHost);
+    }
+    if host.values[0].is_empty() {
+        return Err(RequestMapError::EmptyAuthority);
     }
 
     host.values[0]
@@ -236,25 +345,112 @@ fn field<'a>(fields: &'a [FieldLines], name: &HeaderName) -> Option<&'a FieldLin
     fields.iter().find(|field| field.name == name)
 }
 
-fn excluded_headers(fields: &[FieldLines]) -> Result<Vec<HeaderName>, RequestMapError> {
+fn excluded_headers(
+    fields: &[FieldLines],
+    flavor: HttpFlavor,
+) -> Result<Vec<HeaderName>, RequestMapError> {
+    let proxy_connection = HeaderName::from_static("proxy-connection");
+    let keep_alive = HeaderName::from_static("keep-alive");
+
+    if matches!(flavor, HttpFlavor::Http2 | HttpFlavor::Http3) {
+        for name in [
+            &CONNECTION,
+            &proxy_connection,
+            &keep_alive,
+            &TRANSFER_ENCODING,
+            &UPGRADE,
+        ] {
+            if field(fields, name).is_some() {
+                return Err(RequestMapError::ForbiddenConnectionHeader(name.clone()));
+            }
+        }
+
+        if let Some(te) = field(fields, &TE)
+            && !only_trailers(&te.values)
+        {
+            return Err(RequestMapError::InvalidTeHeader);
+        }
+        if field(fields, &TRAILER).is_some() {
+            return Err(RequestMapError::DeclaredRequestTrailers);
+        }
+
+        return Ok(vec![TE]);
+    }
+
+    if field(fields, &TRAILER).is_some() {
+        return Err(RequestMapError::DeclaredRequestTrailers);
+    }
+
+    let transfer_encoding = field(fields, &TRANSFER_ENCODING);
+    match flavor {
+        HttpFlavor::Http09 | HttpFlavor::Http10 if transfer_encoding.is_some() => {
+            return Err(RequestMapError::InvalidTransferEncoding);
+        }
+        HttpFlavor::Http11 => {
+            if transfer_encoding.is_some() && field(fields, &CONTENT_LENGTH).is_some() {
+                return Err(RequestMapError::AmbiguousTransferFraming);
+            }
+            if let Some(transfer_encoding) = transfer_encoding
+                && (transfer_encoding.values.len() != 1
+                    || !transfer_encoding.values[0]
+                        .trim()
+                        .eq_ignore_ascii_case("chunked"))
+            {
+                return Err(RequestMapError::InvalidTransferEncoding);
+            }
+        }
+        HttpFlavor::Http09 | HttpFlavor::Http10 => {}
+        HttpFlavor::Http2 | HttpFlavor::Http3 => unreachable!("handled modern HTTP flavor"),
+    }
+
     let mut excluded = vec![
         CONNECTION,
         TE,
-        TRAILER,
         TRANSFER_ENCODING,
         UPGRADE,
-        HeaderName::from_static("proxy-connection"),
+        proxy_connection,
+        keep_alive,
     ];
 
     if let Some(connection) = field(fields, &CONNECTION) {
         for value in &connection.values {
             for option in value.split(',').map(str::trim) {
-                excluded.push(HeaderName::from_bytes(option.as_bytes())?);
+                let option = HeaderName::from_bytes(option.as_bytes())
+                    .map_err(|_| RequestMapError::InvalidConnectionOption(option.to_string()))?;
+                if is_protected_connection_option(&option) {
+                    return Err(RequestMapError::ProtectedConnectionOption(option));
+                }
+                excluded.push(option);
             }
         }
     }
 
     Ok(excluded)
+}
+
+fn only_trailers(values: &[String]) -> bool {
+    let mut members = values
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim);
+    let Some(first) = members.next() else {
+        return false;
+    };
+
+    first.eq_ignore_ascii_case("trailers")
+        && members.all(|member| member.eq_ignore_ascii_case("trailers"))
+}
+
+fn is_protected_connection_option(name: &HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "host"
+            | "content-length"
+            | "content-type"
+            | "cookie"
+            | "authorization"
+            | "proxy-authorization"
+    )
 }
 
 fn reject_cgi_collisions(
@@ -362,21 +558,57 @@ pub enum RequestMapError {
     /// HTTP/2 or HTTP/3 authority disagrees with the Host field.
     #[error("request authority and Host field disagree")]
     AuthorityHostMismatch,
-    /// HTTP/2 or HTTP/3 omitted its required request authority.
-    #[error("HTTP/2 or HTTP/3 request is missing authority")]
+    /// HTTP/2 omitted its required request authority.
+    #[error("HTTP/2 request is missing authority")]
     MissingAuthority,
+    /// HTTP/3 omitted both request authority and Host.
+    #[error("HTTP/3 request is missing both authority and Host")]
+    MissingAuthorityOrHost,
+    /// A request authority or Host field was empty.
+    #[error("request authority cannot be empty")]
+    EmptyAuthority,
     /// The effective request authority is invalid.
     #[error("invalid request authority: {0}")]
     Authority(#[source] http::uri::InvalidUri),
-    /// An absolute-form target omitted its scheme.
-    #[error("request-target authority is missing its scheme")]
+    /// A request requiring target scheme metadata omitted it.
+    #[error("request is missing required target scheme metadata")]
     MissingTargetScheme,
-    /// An absolute-form target used an unsupported scheme.
+    /// Target scheme metadata was unsupported for the request form.
     #[error("request-target scheme must be http or https")]
     InvalidTargetScheme,
     /// The target scheme disagrees with listener-observed TLS.
     #[error("request-target scheme disagrees with listener TLS")]
     TargetSchemeMismatch,
+    /// Direct HTTP/3 origin handling does not support the target scheme.
+    #[error("direct HTTP/3 requests require the https scheme")]
+    UnsupportedHttp3Scheme,
+    /// HTTP/3 connection metadata did not report TLS.
+    #[error("HTTP/3 requests require a TLS connection")]
+    Http3RequiresTls,
+    /// HTTP/2 or HTTP/3 carried a forbidden connection-specific field.
+    #[error("request protocol forbids connection-specific header `{0}`")]
+    ForbiddenConnectionHeader(HeaderName),
+    /// An HTTP/2 or HTTP/3 TE field contained a member other than `trailers`.
+    #[error("HTTP/2 or HTTP/3 TE header must contain only `trailers`")]
+    InvalidTeHeader,
+    /// Request trailers were declared even though the host does not accept them.
+    #[error("request trailers are not supported")]
+    DeclaredRequestTrailers,
+    /// HTTP/1.x transfer framing was unsupported or malformed.
+    ///
+    /// Frame v2 has decoded bytes but no proof for extension transfer codings,
+    /// so HTTP/1.1 accepts only a single `chunked` coding.
+    #[error("request Transfer-Encoding is invalid")]
+    InvalidTransferEncoding,
+    /// Content-Length and Transfer-Encoding made request framing ambiguous.
+    #[error("request contains both Content-Length and Transfer-Encoding")]
+    AmbiguousTransferFraming,
+    /// A Connection option was not a valid field-name token.
+    #[error("request contains invalid Connection option `{0}`")]
+    InvalidConnectionOption(String),
+    /// A Connection option attempted to remove protected request metadata.
+    #[error("Connection option cannot nominate protected header `{0}`")]
+    ProtectedConnectionOption(HeaderName),
     /// A singleton request header was repeated.
     #[error("singleton request header `{0}` was repeated")]
     AmbiguousSingletonHeader(HeaderName),
@@ -466,10 +698,21 @@ impl RequestMapError {
             | Self::AmbiguousHost
             | Self::AuthorityHostMismatch
             | Self::MissingAuthority
+            | Self::MissingAuthorityOrHost
+            | Self::EmptyAuthority
             | Self::Authority(_)
             | Self::MissingTargetScheme
             | Self::InvalidTargetScheme
             | Self::TargetSchemeMismatch
+            | Self::UnsupportedHttp3Scheme
+            | Self::Http3RequiresTls
+            | Self::ForbiddenConnectionHeader(_)
+            | Self::InvalidTeHeader
+            | Self::DeclaredRequestTrailers
+            | Self::InvalidTransferEncoding
+            | Self::AmbiguousTransferFraming
+            | Self::InvalidConnectionOption(_)
+            | Self::ProtectedConnectionOption(_)
             | Self::AmbiguousSingletonHeader(_)
             | Self::InvalidContentType
             | Self::InvalidContentLength
@@ -544,6 +787,27 @@ mod tests {
 
     fn frame(root: &Path, script: &Path) -> PhpRequestFrame {
         serde_json::from_value(frame_value(root, script)).expect("request frame")
+    }
+
+    fn add_header(value: &mut Value, name: &str, bytes: &[u8]) {
+        value["headers"]
+            .as_array_mut()
+            .expect("headers")
+            .push(json!([name, bytes]));
+    }
+
+    fn modern_frame_value(root: &Path, script: &Path, protocol: &str) -> Value {
+        let mut value = frame_value(root, script);
+        value["protocol"] = json!(protocol);
+        value["authority"] = json!("example.test:8080");
+        if protocol == "HTTP/3.0" {
+            value["target_scheme"] = json!("https");
+            value["connection"]["tls"] = json!(true);
+        } else {
+            value["target_scheme"] = json!("http");
+        }
+
+        value
     }
 
     fn server_var<'a>(context: &'a ExecutionContext, name: &str) -> Option<&'a str> {
@@ -747,7 +1011,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_target_scheme_and_http2_http3_authority() {
+    fn validates_versioned_authority_scheme_and_tls() {
         let temp = tempdir().expect("temporary app");
         let root = temp.path().join("public");
         fs::create_dir(&root).expect("public directory");
@@ -765,41 +1029,26 @@ mod tests {
         let context = execution_context(&frame).expect("equivalent HTTP/2 authority");
         assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
 
-        for protocol in ["HTTP/2.0", "HTTP/3.0"] {
-            let mut value = frame_value(&root, &script);
-            value["protocol"] = json!(protocol);
-            value["authority"] = json!("example.test");
-            value["target_scheme"] = json!("http");
-            value["headers"]
-                .as_array_mut()
-                .expect("headers")
-                .retain(|header| header[0] != "host");
-            let frame = serde_json::from_value(value).expect("request frame");
-            let context = execution_context(&frame).expect("authority-only request");
-            assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/2.0");
+        value["target_scheme"] = json!("http");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::MissingAuthority)
+        ));
 
-            let mut value = frame_value(&root, &script);
-            value["protocol"] = json!(protocol);
-            value["target_scheme"] = json!("http");
-            let frame = serde_json::from_value(value).expect("request frame");
-            assert!(matches!(
-                execution_context(&frame),
-                Err(RequestMapError::MissingAuthority)
-            ));
-
-            let mut value = frame_value(&root, &script);
-            value["protocol"] = json!(protocol);
-            value["target_scheme"] = json!("http");
-            value["headers"]
-                .as_array_mut()
-                .expect("headers")
-                .retain(|header| header[0] != "host");
-            let frame = serde_json::from_value(value).expect("request frame");
-            assert!(matches!(
-                execution_context(&frame),
-                Err(RequestMapError::MissingAuthority)
-            ));
-        }
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/2.0");
+        value["authority"] = json!("example.test");
+        value["target_scheme"] = json!("http");
+        value["headers"]
+            .as_array_mut()
+            .expect("headers")
+            .retain(|header| header[0] != "host");
+        let frame = serde_json::from_value(value).expect("request frame");
+        let context = execution_context(&frame).expect("HTTP/2 authority-only request");
+        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
 
         let mut value = frame_value(&root, &script);
         value["protocol"] = json!("HTTP/2.0");
@@ -812,12 +1061,106 @@ mod tests {
         ));
 
         let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+        let frame = serde_json::from_value(value).expect("request frame");
+        let context = execution_context(&frame).expect("HTTP/3 Host-only request");
+        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test:8080"));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
         value["authority"] = json!("example.test");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+        value["headers"]
+            .as_array_mut()
+            .expect("headers")
+            .retain(|header| header[0] != "host");
+        let frame = serde_json::from_value(value).expect("request frame");
+        let context = execution_context(&frame).expect("HTTP/3 authority-only request");
+        assert_eq!(server_var(&context, "HTTP_HOST"), Some("example.test"));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+        value["headers"]
+            .as_array_mut()
+            .expect("headers")
+            .retain(|header| header[0] != "host");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::MissingAuthorityOrHost)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["authority"] = json!("other.test");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::AuthorityHostMismatch)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["target_scheme"] = json!("http");
+        value["connection"]["tls"] = json!(true);
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::UnsupportedHttp3Scheme)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
         value["target_scheme"] = json!("https");
         let frame = serde_json::from_value(value).expect("request frame");
         assert!(matches!(
             execution_context(&frame),
-            Err(RequestMapError::TargetSchemeMismatch)
+            Err(RequestMapError::Http3RequiresTls)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["connection"]["tls"] = json!(true);
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::MissingTargetScheme)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["authority"] = json!("");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::EmptyAuthority)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/1.0");
+        value["authority"] = json!("target.test");
+        value["target_scheme"] = json!("http");
+        value["headers"][0][1] = json!([98, 97, 100, 32, 104, 111, 115, 116]);
+        let frame = serde_json::from_value(value).expect("request frame");
+        let context = execution_context(&frame).expect("HTTP/1.0 absolute authority");
+        assert_eq!(server_var(&context, "HTTP_HOST"), Some("target.test"));
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/1.1");
+        value["headers"][0][1] = json!([]);
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::EmptyAuthority)
         ));
     }
 
@@ -912,6 +1255,214 @@ mod tests {
         assert!(matches!(
             execution_context(&frame),
             Err(RequestMapError::AmbiguousSingletonHeader(name)) if name == AUTHORIZATION
+        ));
+    }
+
+    #[test]
+    fn enforces_versioned_connection_and_transfer_policy() {
+        let temp = tempdir().expect("temporary app");
+        let root = temp.path().join("public");
+        fs::create_dir(&root).expect("public directory");
+        let script = root.join("index.php");
+        fs::write(&script, "<?php").expect("PHP script");
+
+        for protocol in ["HTTP/2.0", "HTTP/3.0"] {
+            for (name, bytes) in [
+                ("connection", b"close".as_slice()),
+                ("proxy-connection", b"close".as_slice()),
+                ("keep-alive", b"timeout=5".as_slice()),
+                ("transfer-encoding", b"chunked".as_slice()),
+                ("upgrade", b"websocket".as_slice()),
+            ] {
+                let mut value = modern_frame_value(&root, &script, protocol);
+                add_header(&mut value, name, bytes);
+                let frame = serde_json::from_value(value).expect("request frame");
+                assert!(matches!(
+                    execution_context(&frame),
+                    Err(RequestMapError::ForbiddenConnectionHeader(field)) if field == name
+                ));
+            }
+
+            for values in [
+                vec![b"trailers".as_slice()],
+                vec![b"Trailers, trailers".as_slice()],
+                vec![b"trailers".as_slice(), b"TRAILERS".as_slice()],
+            ] {
+                let mut value = modern_frame_value(&root, &script, protocol);
+                for value_bytes in values {
+                    add_header(&mut value, "te", value_bytes);
+                }
+                let frame = serde_json::from_value(value).expect("request frame");
+                let context = execution_context(&frame).expect("valid TE trailers");
+                assert_eq!(server_var(&context, "HTTP_TE"), None);
+            }
+
+            for bytes in [b"gzip".as_slice(), b"trailers, gzip".as_slice()] {
+                let mut value = modern_frame_value(&root, &script, protocol);
+                add_header(&mut value, "te", bytes);
+                let frame = serde_json::from_value(value).expect("request frame");
+                assert!(matches!(
+                    execution_context(&frame),
+                    Err(RequestMapError::InvalidTeHeader)
+                ));
+            }
+        }
+
+        for protocol in ["HTTP/0.9", "HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0"] {
+            let mut value = if matches!(protocol, "HTTP/2.0" | "HTTP/3.0") {
+                modern_frame_value(&root, &script, protocol)
+            } else {
+                let mut value = frame_value(&root, &script);
+                value["protocol"] = json!(protocol);
+                value
+            };
+            add_header(&mut value, "trailer", b"digest");
+            let frame = serde_json::from_value(value).expect("request frame");
+            assert!(matches!(
+                execution_context(&frame),
+                Err(RequestMapError::DeclaredRequestTrailers)
+            ));
+        }
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/1.0");
+        add_header(&mut value, "transfer-encoding", b"chunked");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::InvalidTransferEncoding)
+        ));
+
+        for bytes in [b"chunked".as_slice(), b" Chunked \t".as_slice()] {
+            let mut value = frame_value(&root, &script);
+            add_header(&mut value, "transfer-encoding", bytes);
+            let frame = serde_json::from_value(value).expect("request frame");
+            let context = execution_context(&frame).expect("valid chunked framing fact");
+            assert_eq!(server_var(&context, "HTTP_TRANSFER_ENCODING"), None);
+        }
+
+        for values in [
+            vec![b"chunked".as_slice(), b"chunked".as_slice()],
+            vec![b"chunked, chunked".as_slice()],
+            vec![b"gzip".as_slice()],
+            vec![b"gzip, chunked".as_slice()],
+        ] {
+            let mut value = frame_value(&root, &script);
+            for value_bytes in values {
+                add_header(&mut value, "transfer-encoding", value_bytes);
+            }
+            let frame = serde_json::from_value(value).expect("request frame");
+            assert!(matches!(
+                execution_context(&frame),
+                Err(RequestMapError::InvalidTransferEncoding)
+            ));
+        }
+
+        let mut value = frame_value(&root, &script);
+        add_header(&mut value, "transfer-encoding", b"chunked");
+        add_header(&mut value, "content-length", b"2");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::AmbiguousTransferFraming)
+        ));
+
+        for protected in [
+            "host",
+            "content-length",
+            "content-type",
+            "cookie",
+            "authorization",
+            "proxy-authorization",
+        ] {
+            let mut value = frame_value(&root, &script);
+            add_header(&mut value, "connection", protected.as_bytes());
+            let frame = serde_json::from_value(value).expect("request frame");
+            assert!(matches!(
+                execution_context(&frame),
+                Err(RequestMapError::ProtectedConnectionOption(field)) if field == protected
+            ));
+        }
+
+        let mut value = frame_value(&root, &script);
+        add_header(
+            &mut value,
+            "connection",
+            b"close, keep-alive, upgrade, x-remove",
+        );
+        add_header(&mut value, "keep-alive", b"timeout=5");
+        add_header(&mut value, "upgrade", b"websocket");
+        add_header(&mut value, "x-remove", b"secret");
+        add_header(&mut value, "te", b"gzip");
+        let frame = serde_json::from_value(value).expect("request frame");
+        let context = execution_context(&frame).expect("permitted HTTP/1 connection options");
+        for name in [
+            "HTTP_CONNECTION",
+            "HTTP_KEEP_ALIVE",
+            "HTTP_UPGRADE",
+            "HTTP_X_REMOVE",
+            "HTTP_TE",
+        ] {
+            assert_eq!(server_var(&context, name), None);
+        }
+
+        let mut value = frame_value(&root, &script);
+        add_header(&mut value, "connection", b"bad option");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::InvalidConnectionOption(_))
+        ));
+    }
+
+    #[test]
+    fn preserves_request_validation_precedence() {
+        let temp = tempdir().expect("temporary app");
+        let root = temp.path().join("public");
+        fs::create_dir(&root).expect("public directory");
+        let script = root.join("index.php");
+        fs::write(&script, "<?php").expect("PHP script");
+
+        let mut value = frame_value(&root, &script);
+        value["protocol"] = json!("HTTP/3.0");
+        value["target_scheme"] = json!("https");
+        value["connection"]["tls"] = json!(true);
+        value["headers"]
+            .as_array_mut()
+            .expect("headers")
+            .retain(|header| header[0] != "host");
+        add_header(&mut value, "connection", b"close");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::MissingAuthorityOrHost)
+        ));
+
+        let mut value = modern_frame_value(&root, &script, "HTTP/3.0");
+        add_header(&mut value, "connection", b"close");
+        add_header(&mut value, "trailer", b"digest");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::ForbiddenConnectionHeader(field)) if field == CONNECTION
+        ));
+
+        let mut value = frame_value(&root, &script);
+        add_header(&mut value, "trailer", b"digest");
+        add_header(&mut value, "transfer-encoding", b"gzip");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::DeclaredRequestTrailers)
+        ));
+
+        let mut value = frame_value(&root, &script);
+        add_header(&mut value, "transfer-encoding", b"gzip");
+        add_header(&mut value, "connection", b"host");
+        let frame = serde_json::from_value(value).expect("request frame");
+        assert!(matches!(
+            execution_context(&frame),
+            Err(RequestMapError::InvalidTransferEncoding)
         ));
     }
 

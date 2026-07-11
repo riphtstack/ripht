@@ -14,7 +14,7 @@ use ripht_server::{
 };
 use ripht_server_sapi::{RequestMapErrorClass, execution_context};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -194,6 +194,7 @@ echo json_encode([
         'cookie' => $_SERVER['HTTP_COOKIE'] ?? null,
         'content_type' => $_SERVER['CONTENT_TYPE'] ?? null,
         'content_length' => $_SERVER['CONTENT_LENGTH'] ?? null,
+        'te' => $_SERVER['HTTP_TE'] ?? null,
     ],
     'cookies' => $_COOKIE,
 ]);
@@ -289,6 +290,61 @@ echo json_encode([
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await?;
+
+    verify_modern_php_projection(&public)?;
+
+    Ok(())
+}
+
+fn verify_modern_php_projection(
+    public: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let script = public.join("index.php");
+    for (protocol, authority, scheme, tls, headers) in [
+        (
+            "HTTP/2.0",
+            Some("h2.test:8443"),
+            "http",
+            false,
+            vec![("te", b"trailers".as_slice())],
+        ),
+        (
+            "HTTP/3.0",
+            None,
+            "https",
+            true,
+            vec![
+                ("host", b"h3.test:9443".as_slice()),
+                ("te", b"Trailers, trailers".as_slice()),
+            ],
+        ),
+    ] {
+        let frame: PhpRequestFrame = serde_json::from_value(json!({
+            "version": 2,
+            "method": "GET",
+            "protocol": protocol,
+            "request_uri": "/",
+            "query_string": "",
+            "headers": headers,
+            "body": [],
+            "script_filename": script,
+            "script_name": "/index.php",
+            "path_info": "",
+            "document_root": public,
+            "authority": authority,
+            "target_scheme": scheme,
+            "connection": {
+                "remote_addr": "127.0.0.1:49152",
+                "local_addr": "127.0.0.1:9000",
+                "tls": tls
+            }
+        }))?;
+        let expected_host = authority.unwrap_or("h3.test:9443");
+        let mut result = RiphtSapi::instance().execute(execution_context(&frame)?)?;
+        let mapped: Value = serde_json::from_slice(&result.take_body())?;
+        assert_eq!(mapped["server"]["host"], expected_host);
+        assert_eq!(mapped["server"]["te"], Value::Null);
+    }
 
     Ok(())
 }
