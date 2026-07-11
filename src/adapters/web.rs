@@ -104,9 +104,10 @@ pub struct WebRequest {
     uri: Option<String>,
     remote_addr: String,
     server_addr: String,
-    method: Option<Method>,
+    method: Option<String>,
     server_name: String,
     server_protocol: String,
+    script_name: Option<String>,
     path_info: Option<String>,
     headers: Vec<(String, String)>,
     cookies: Vec<(String, String)>,
@@ -127,6 +128,7 @@ impl Default for WebRequest {
             remote_port: 0,
             server_addr: "127.0.0.1".to_string(),
             https: false,
+            script_name: None,
             headers: Vec::new(),
             cookies: Vec::new(),
             body: Vec::new(),
@@ -150,7 +152,7 @@ impl WebRequest {
     #[must_use]
     pub fn new(method: Method) -> Self {
         Self {
-            method: Some(method),
+            method: Some(method.as_str().to_string()),
             ..Default::default()
         }
     }
@@ -314,6 +316,13 @@ impl WebRequest {
     }
 
     #[must_use]
+    /// Overrides the URI-derived `SCRIPT_NAME` and `PHP_SELF` values.
+    pub fn with_script_name(mut self, name: impl Into<String>) -> Self {
+        self.script_name = Some(name.into());
+        self
+    }
+
+    #[must_use]
     pub fn with_path_info(mut self, path: impl Into<String>) -> Self {
         self.path_info = Some(path.into());
         self
@@ -424,11 +433,16 @@ impl WebRequest {
 
         let mut vars = ServerVars::web_defaults();
 
-        vars.request_method(method.as_str())
+        let script_name = self
+            .script_name
+            .as_deref()
+            .unwrap_or(&path);
+
+        vars.request_method(&method)
             .request_uri(&uri)
             .query_string(&query_string.unwrap_or_default())
             .script_filename(&script_filename)
-            .script_name(&path)
+            .script_name(script_name)
             .document_root(&document_root)
             .server_name(&self.server_name)
             .server_port(self.server_port)
@@ -484,6 +498,35 @@ impl WebRequest {
     }
 }
 
+#[cfg(feature = "http")]
+impl WebRequest {
+    /// Creates a configurable web request from validated HTTP parts and body.
+    #[must_use]
+    pub fn from_http_parts(parts: http::request::Parts, body: Vec<u8>) -> Self {
+        let mut request = Self {
+            method: Some(
+                parts
+                    .method
+                    .as_str()
+                    .to_string(),
+            ),
+            uri: Some(parts.uri.to_string()),
+            body,
+            ..Default::default()
+        };
+
+        for (name, value) in &parts.headers {
+            if let Ok(value) = value.to_str() {
+                request
+                    .headers
+                    .push((name.as_str().to_string(), value.to_string()));
+            }
+        }
+
+        request
+    }
+}
+
 fn parse_uri(uri: &str) -> (String, Option<String>) {
     match uri.find('?') {
         Some(pos) => (uri[..pos].to_string(), Some(uri[pos + 1..].to_string())),
@@ -508,22 +551,7 @@ mod http_compat {
         body: Vec<u8>,
         script_path: impl AsRef<Path>,
     ) -> Result<ExecutionContext, WebRequestError> {
-        let method = Method::try_from(parts.method.as_str()).map_err(|_| {
-            WebRequestError::InvalidMethod(parts.method.to_string())
-        })?;
-
-        let mut builder =
-            WebRequest::new(method).with_uri(parts.uri.to_string());
-
-        for (name, value) in parts.headers.iter() {
-            if let Ok(value_str) = value.to_str() {
-                builder = builder.with_header(name.as_str(), value_str);
-            }
-        }
-
-        builder = builder.with_body(body);
-
-        builder.build(script_path)
+        WebRequest::from_http_parts(parts, body).build(script_path)
     }
 }
 
@@ -539,6 +567,74 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("tests/php_scripts")
             .join(name)
+    }
+
+    fn server_var<'a>(
+        context: &'a ExecutionContext,
+        name: &str,
+    ) -> Option<&'a str> {
+        context
+            .server_vars
+            .iter()
+            .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn http_parts_builder_preserves_method_and_allows_script_name_override() {
+        let request = http::Request::builder()
+            .method("PROPFIND")
+            .uri("/collection/item?depth=1")
+            .header("x-request-id", "request-7")
+            .body(())
+            .expect("HTTP request");
+        let (parts, _) = request.into_parts();
+
+        let context =
+            WebRequest::from_http_parts(parts, b"request body".to_vec())
+                .with_script_name("/index.php")
+                .build(php_script_path("hello.php"))
+                .expect("web execution context");
+
+        assert_eq!(server_var(&context, "REQUEST_METHOD"), Some("PROPFIND"));
+        assert_eq!(
+            server_var(&context, "REQUEST_URI"),
+            Some("/collection/item?depth=1")
+        );
+        assert_eq!(server_var(&context, "QUERY_STRING"), Some("depth=1"));
+        assert_eq!(server_var(&context, "SCRIPT_NAME"), Some("/index.php"));
+        assert_eq!(server_var(&context, "PHP_SELF"), Some("/index.php"));
+        assert_eq!(
+            server_var(&context, "HTTP_X_REQUEST_ID"),
+            Some("request-7")
+        );
+        assert_eq!(context.input, b"request body");
+    }
+
+    #[cfg(feature = "http")]
+    #[test]
+    fn free_http_constructors_delegate_without_narrowing_method() {
+        let request = http::Request::builder()
+            .method("MKCOL")
+            .uri("/collection")
+            .body(Vec::<u8>::new())
+            .expect("HTTP request");
+        let (parts, body) = request.into_parts();
+        let from_parts =
+            from_http_parts(parts, body, php_script_path("hello.php"))
+                .expect("context from parts");
+
+        let request = http::Request::builder()
+            .method("MKCOL")
+            .uri("/collection")
+            .body(Vec::<u8>::new())
+            .expect("HTTP request");
+        let from_request =
+            from_http_request(request, php_script_path("hello.php"))
+                .expect("context from request");
+
+        assert_eq!(server_var(&from_parts, "REQUEST_METHOD"), Some("MKCOL"));
+        assert_eq!(server_var(&from_request, "REQUEST_METHOD"), Some("MKCOL"));
     }
 
     #[test]
