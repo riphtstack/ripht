@@ -107,6 +107,9 @@ where
         mut self,
         source: impl Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync + 'static,
     ) -> Result<Self, WorkerResponseError> {
+        if !self.sink_available {
+            return Err(WorkerResponseError::ShutdownRelaySourceAfterSink);
+        }
         let shared = Arc::get_mut(&mut self.shared)
             .ok_or(WorkerResponseError::ShutdownRelaySourceAfterSink)?;
         shared.shutdown_relay_source = Some(Arc::new(source));
@@ -866,7 +869,10 @@ mod tests {
     fn shutdown_relay_source_cannot_be_configured_after_sink_handoff() {
         let writer = SharedWriter::default();
         let mut session = WorkerResponseSession::new(writer, 7, identity());
-        let _sink = session.take_sink().expect("response sink");
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.finish(), SinkResult::Continue);
+        drop(sink);
 
         assert!(matches!(
             session.with_shutdown_relay_source(|| Ok(None)),
