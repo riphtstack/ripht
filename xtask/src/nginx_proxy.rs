@@ -1,5 +1,5 @@
 #[cfg(test)]
-use std::sync::mpsc::SyncSender;
+use std::{num::NonZeroUsize, sync::mpsc::SyncSender};
 
 use std::{
     error::Error,
@@ -41,12 +41,19 @@ const UPLOAD_IO_TIMEOUT: Duration = Duration::from_secs(15);
 const RESPONSE_SPILL_IO_TIMEOUT: Duration = Duration::from_secs(30);
 const SSE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ReadTimeoutObservation {
+    attempt: NonZeroUsize,
+    error_kind: io::ErrorKind,
+}
+
 struct SocketDeadline<'a> {
     cancelled: &'a AtomicBool,
     deadline: Instant,
     operation: &'static str,
     #[cfg(test)]
-    read_timeout_observer: Option<SyncSender<()>>,
+    read_timeout_observer: Option<SyncSender<ReadTimeoutObservation>>,
 }
 
 impl<'a> SocketDeadline<'a> {
@@ -78,7 +85,7 @@ impl<'a> SocketDeadline<'a> {
     }
 
     #[cfg(test)]
-    fn with_read_timeout_observer(mut self, observer: SyncSender<()>) -> Self {
+    fn with_read_timeout_observer(mut self, observer: SyncSender<ReadTimeoutObservation>) -> Self {
         self.read_timeout_observer = Some(observer);
         self
     }
@@ -97,10 +104,22 @@ impl<'a> SocketDeadline<'a> {
     }
 
     fn read(&self, stream: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(test)]
+        let mut read_attempt = 0usize;
+
         loop {
             let timeout = self.poll_timeout()?;
             stream.set_read_timeout(Some(timeout))?;
             self.check_state()?;
+            #[cfg(test)]
+            let read_attempt = {
+                read_attempt = read_attempt.checked_add(1).ok_or_else(|| {
+                    io::Error::other(format!("{} read attempt overflowed", self.operation))
+                })?;
+                NonZeroUsize::new(read_attempt).ok_or_else(|| {
+                    io::Error::other(format!("{} read attempt was zero", self.operation))
+                })?
+            };
             let result = stream.read(buffer);
             self.check_state()?;
             match result {
@@ -112,7 +131,10 @@ impl<'a> SocketDeadline<'a> {
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) && let Some(observer) = &self.read_timeout_observer
                     {
-                        let _ = observer.try_send(());
+                        let _ = observer.try_send(ReadTimeoutObservation {
+                            attempt: read_attempt,
+                            error_kind: error.kind(),
+                        });
                     }
                 }
                 Err(error) => return Err(error),
@@ -1994,7 +2016,12 @@ mod tests {
         let error = result.unwrap_err();
 
         assert_eq!(RAW_IO_POLL, Duration::from_millis(25));
-        assert!(timeout_observation.is_ok());
+        let timeout_observation = timeout_observation.unwrap();
+        assert!(timeout_observation.attempt.get() >= 1);
+        assert!(matches!(
+            timeout_observation.error_kind,
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ));
         assert!(timeout_observed_at >= read_started_at);
         assert!(timeout_observed_at.saturating_duration_since(read_started_at) <= RAW_IO_POLL * 4);
         assert!(signalled_at >= read_started_at);
