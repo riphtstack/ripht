@@ -305,6 +305,9 @@ pub(crate) fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
 pub struct ShutdownRelay {
     /// Operator-provided shutdown reason.
     pub reason: Option<String>,
+    /// Process-local origin projected by the worker.
+    #[serde(default)]
+    pub source: Option<String>,
     /// Remaining duration until cancellation begins.
     pub graceful_remaining_ns: Option<u64>,
     /// Remaining duration until forced termination begins.
@@ -694,6 +697,14 @@ mod tests {
 
     #[test]
     fn frames_round_trip_without_losing_identity() {
+        let relay = ShutdownRelay {
+            reason: Some("maintenance".to_string()),
+            source: Some("php-worker:77".to_string()),
+            graceful_remaining_ns: Some(10),
+            hard_remaining_ns: Some(20),
+            cancel: false,
+            force: false,
+        };
         let frame = WorkerResponseFrame::ResponseEnd {
             request_id: 9,
             identity: WorkerIdentity::new(
@@ -701,7 +712,7 @@ mod tests {
                 NonZeroU64::new(5).expect("generation"),
                 NonZeroU32::new(77).expect("pid"),
             ),
-            shutdown: None,
+            shutdown: Some(relay.clone()),
         };
         let mut bytes = Vec::new();
 
@@ -713,6 +724,43 @@ mod tests {
 
         assert_eq!(decoded.request_id(), 9);
         assert_eq!(decoded.identity().pid().get(), 77);
+        assert!(matches!(
+            decoded,
+            WorkerResponseFrame::ResponseEnd {
+                shutdown: Some(decoded),
+                ..
+            } if decoded == relay
+        ));
+    }
+
+    #[test]
+    fn shutdown_relay_decodes_payloads_without_source() {
+        let old = serde_json::json!({
+            "kind": "response_end",
+            "request_id": 9,
+            "identity": {
+                "slot_id": 2,
+                "generation": 5,
+                "pid": 77,
+            },
+            "shutdown": {
+                "reason": "maintenance",
+                "graceful_remaining_ns": 10,
+                "hard_remaining_ns": 20,
+                "cancel": false,
+                "force": false,
+            },
+        });
+
+        let decoded: WorkerResponseFrame = serde_json::from_value(old).expect("old response frame");
+
+        assert!(matches!(
+            decoded,
+            WorkerResponseFrame::ResponseEnd {
+                shutdown: Some(ShutdownRelay { source: None, .. }),
+                ..
+            }
+        ));
     }
 
     #[test]

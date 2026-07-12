@@ -1,9 +1,10 @@
 #![cfg(unix)]
 
-use std::io::Write;
+use std::io::{self, Write};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,13 +15,14 @@ use ripht_php_sapi::{
 };
 use ripht_server::{
     DynamicRequest, HostRouterConfig, HostRuntime, PROTOCOL_VERSION, PhpRequestFrame, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    WorkerAbortReason, WorkerCommand, WorkerControlAction, WorkerCount, WorkerExecutionReport,
-    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, host_router,
-    read_frame, serve_router, write_frame,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRelay,
+    ShutdownRequest, WorkerAbortReason, WorkerCommand, WorkerControlAction, WorkerCount,
+    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    WorkerResponseFrame, host_router, read_frame, serve_router, write_frame,
 };
 use ripht_server_sapi::{
-    RequestMapErrorClass, WorkerInput, WorkerResponseSession, execution_context,
+    RequestMapErrorClass, WorkerInput, WorkerResponseError, WorkerResponseSession,
+    execution_context,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -75,6 +77,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .block_on(async {
             verify_bidirectional_execution_control()?;
             verify_worker_response_bridge()?;
+            verify_dynamic_shutdown_relay_bridge()?;
             real_php_request_mapping().await
         })
 }
@@ -102,10 +105,10 @@ echo 'late';
     assert!(matches!(
         &frames[..],
         [
-            WorkerResponseFrame::Head { status: 200, headers, .. },
+            WorkerResponseFrame::Head { status: 200, headers, shutdown: None, .. },
             WorkerResponseFrame::Body { bytes, .. },
-            WorkerResponseFrame::ResponseEnd { .. },
-            WorkerResponseFrame::RequestDone { report, .. },
+            WorkerResponseFrame::ResponseEnd { shutdown: None, .. },
+            WorkerResponseFrame::RequestDone { report, shutdown: None, .. },
         ] if headers.windows(2).any(|headers| headers == [
             ("X-Order".to_string(), "first".to_string()),
             ("X-Order".to_string(), "second".to_string()),
@@ -142,6 +145,110 @@ echo 'late';
     ));
 
     Ok(())
+}
+
+fn verify_dynamic_shutdown_relay_bridge() -> Result<(), Box<dyn std::error::Error>> {
+    let temp = tempdir()?;
+    let early = temp.path().join("relay-early.php");
+    std::fs::write(
+        &early,
+        "<?php echo 'before'; fastcgi_finish_request(); echo 'late';",
+    )?;
+    let identity = WorkerIdentity::new(
+        0,
+        std::num::NonZeroU64::MIN,
+        NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
+    );
+    let writer = SharedBuffer::default();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let source_samples = Arc::clone(&samples);
+    let mut session = WorkerResponseSession::new(writer.clone(), 10, identity)
+        .with_shutdown_relay_source(move || {
+            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
+
+            Ok(Some(shutdown_relay(format!("sample-{sample}"))))
+        })?;
+    let sink = session.take_sink()?;
+    let report = RiphtSapi::instance()
+        .execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
+    let completed = completed_request(10, identity)?;
+    session.complete(report, completed)?;
+
+    let frames = writer.frames()?;
+    assert_eq!(samples.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        &frames[..],
+        [
+            WorkerResponseFrame::Head {
+                shutdown: Some(head),
+                ..
+            },
+            WorkerResponseFrame::Body { bytes, .. },
+            WorkerResponseFrame::ResponseEnd {
+                shutdown: Some(end),
+                ..
+            },
+            WorkerResponseFrame::RequestDone {
+                shutdown: Some(done),
+                report,
+                ..
+            },
+        ] if head.reason.as_deref() == Some("sample-1")
+            && head.source.as_deref() == Some("source-sample-1")
+            && end.reason.as_deref() == Some("sample-2")
+            && end.source.as_deref() == Some("source-sample-2")
+            && done.reason.as_deref() == Some("sample-3")
+            && done.source.as_deref() == Some("source-sample-3")
+            && bytes == b"before"
+            && report.finalized_early
+    ));
+
+    let writer = SharedBuffer::default();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let source_samples = Arc::clone(&samples);
+    let mut session = WorkerResponseSession::new(writer.clone(), 11, identity)
+        .with_shutdown_relay_source(move || {
+            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
+            if sample == 3 {
+                Err(io::Error::other("injected terminal relay failure"))
+            } else {
+                Ok(Some(shutdown_relay(format!("sample-{sample}"))))
+            }
+        })?;
+    let sink = session.take_sink()?;
+    let report = RiphtSapi::instance()
+        .execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
+    let completed = completed_request(11, identity)?;
+    let error = session.complete(report, completed).unwrap_err();
+
+    assert!(matches!(
+        error,
+        WorkerResponseError::ShutdownRelaySource(error)
+            if error.to_string() == "injected terminal relay failure"
+    ));
+    assert_eq!(samples.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        &writer.frames()?[..],
+        [
+            WorkerResponseFrame::Head { .. },
+            WorkerResponseFrame::Body { bytes, .. },
+            WorkerResponseFrame::ResponseEnd { .. },
+        ] if bytes == b"before"
+    ));
+
+    Ok(())
+}
+
+fn shutdown_relay(reason: String) -> ShutdownRelay {
+    let source = format!("source-{reason}");
+    ShutdownRelay {
+        reason: Some(reason),
+        source: Some(source),
+        graceful_remaining_ns: Some(1_000),
+        hard_remaining_ns: Some(2_000),
+        cancel: false,
+        force: false,
+    }
 }
 
 fn execute_response_probe(

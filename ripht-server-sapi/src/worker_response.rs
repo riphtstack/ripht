@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_sapi::{
@@ -6,7 +6,7 @@ use ripht_php_sapi::{
     SyslogLevel,
 };
 use ripht_server::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerAbortReason, WorkerExecutionMessage,
+    DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, WorkerAbortReason, WorkerExecutionMessage,
     WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame,
     validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
     write_frame,
@@ -41,7 +41,10 @@ struct Shared<W> {
     frame_limit: usize,
     writer: Mutex<W>,
     state: Mutex<ResponseState>,
+    shutdown_relay_source: Option<Arc<ShutdownRelaySource>>,
 }
+
+type ShutdownRelaySource = dyn Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync;
 
 /// Request-scoped owner that emits the terminal report after PHP cleanup.
 pub struct WorkerResponseSession<W> {
@@ -89,9 +92,26 @@ where
                 frame_limit,
                 writer: Mutex::new(writer),
                 state: Mutex::new(ResponseState::default()),
+                shutdown_relay_source: None,
             }),
             sink_available: true,
         }
+    }
+
+    /// Samples process-local shutdown state for each relay-capable response frame.
+    ///
+    /// The source is called independently for `Head`, `ResponseEnd`, and
+    /// `RequestDone`, allowing shutdown changes during PHP execution to reach
+    /// the host without sharing process-local monotonic timestamps.
+    pub fn with_shutdown_relay_source(
+        mut self,
+        source: impl Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync + 'static,
+    ) -> Result<Self, WorkerResponseError> {
+        let shared = Arc::get_mut(&mut self.shared)
+            .ok_or(WorkerResponseError::ShutdownRelaySourceAfterSink)?;
+        shared.shutdown_relay_source = Some(Arc::new(source));
+
+        Ok(self)
     }
 
     /// Takes the sole sink passed to `RiphtSapi::execute_with_sink_and_options`.
@@ -134,7 +154,7 @@ where
                 request_id: self.shared.request_id,
                 identity: self.shared.identity,
                 report: report.clone(),
-                shutdown: None,
+                shutdown: shutdown_relay(&self.shared)?,
             },
         )?;
 
@@ -250,7 +270,15 @@ where
         state.head_sent = true;
         drop(state);
 
-        self.emit(&head_frame(&self.shared, head))
+        let frame = match head_frame(&self.shared, head) {
+            Ok(frame) => frame,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
+
+        self.emit(&frame)
     }
 
     fn write(&mut self, bytes: &[u8]) -> SinkResult {
@@ -350,7 +378,14 @@ where
         drop(state);
 
         if let Some(head) = head {
-            let result = self.emit(&head_frame(&self.shared, head));
+            let frame = match head_frame(&self.shared, head) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    record_failure(&self.shared, error);
+                    return SinkResult::Abort;
+                }
+            };
+            let result = self.emit(&frame);
             if result != SinkResult::Continue {
                 return result;
             }
@@ -361,10 +396,17 @@ where
                 return result;
             }
         }
+        let shutdown = match shutdown_relay(&self.shared) {
+            Ok(shutdown) => shutdown,
+            Err(error) => {
+                record_failure(&self.shared, error);
+                return SinkResult::Abort;
+            }
+        };
         let result = self.emit(&WorkerResponseFrame::ResponseEnd {
             request_id: self.shared.request_id,
             identity: self.shared.identity,
-            shutdown: None,
+            shutdown,
         });
         if result == SinkResult::Continue
             && let Ok(mut state) = self.shared.state.lock()
@@ -410,14 +452,26 @@ where
     }
 }
 
-fn head_frame<W>(shared: &Shared<W>, head: ResponseHead) -> WorkerResponseFrame {
-    WorkerResponseFrame::Head {
+fn head_frame<W>(
+    shared: &Shared<W>,
+    head: ResponseHead,
+) -> Result<WorkerResponseFrame, WorkerResponseError> {
+    Ok(WorkerResponseFrame::Head {
         request_id: shared.request_id,
         identity: shared.identity,
         status: head.status,
         headers: head.headers,
-        shutdown: None,
-    }
+        shutdown: shutdown_relay(shared)?,
+    })
+}
+
+fn shutdown_relay<W>(shared: &Shared<W>) -> Result<Option<ShutdownRelay>, WorkerResponseError> {
+    shared
+        .shutdown_relay_source
+        .as_ref()
+        .map_or(Ok(None), |source| {
+            source().map_err(WorkerResponseError::ShutdownRelaySource)
+        })
 }
 
 fn emit<W>(shared: &Shared<W>, frame: &WorkerResponseFrame) -> Result<(), WorkerResponseError>
@@ -520,6 +574,12 @@ pub enum WorkerResponseError {
     /// The response writer failed outside protocol serialization.
     #[error("worker response writer failed: {0}")]
     Io(#[source] std::io::Error),
+    /// Sampling process-local shutdown state failed.
+    #[error("worker shutdown relay source failed: {0}")]
+    ShutdownRelaySource(#[source] std::io::Error),
+    /// A shutdown relay source was configured after the response sink was taken.
+    #[error("worker shutdown relay source must be configured before taking the response sink")]
+    ShutdownRelaySourceAfterSink,
     /// Worker protocol serialization or I/O failed.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -544,6 +604,7 @@ pub enum WorkerResponseError {
 mod tests {
     use std::io::{self, Cursor};
     use std::num::{NonZeroU32, NonZeroU64};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
     use ripht_server::{WorkerResponseFrame, read_frame};
@@ -600,6 +661,19 @@ mod tests {
             NonZeroU64::new(2).expect("generation"),
             NonZeroU32::new(42).expect("pid"),
         )
+    }
+
+    fn relay(reason: impl Into<String>) -> ShutdownRelay {
+        let reason = reason.into();
+        let source = format!("source-{reason}");
+        ShutdownRelay {
+            reason: Some(reason),
+            source: Some(source),
+            graceful_remaining_ns: Some(30),
+            hard_remaining_ns: Some(60),
+            cancel: false,
+            force: false,
+        }
     }
 
     #[test]
@@ -678,6 +752,103 @@ mod tests {
             WorkerResponseFrame::Head { status: 200, headers, .. } if headers.is_empty()
         ));
         assert!(matches!(frames[1], WorkerResponseFrame::ResponseEnd { .. }));
+    }
+
+    #[test]
+    fn default_session_emits_no_shutdown_relay() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        assert!(matches!(
+            &writer.frames()[..],
+            [
+                WorkerResponseFrame::Head { shutdown: None, .. },
+                WorkerResponseFrame::ResponseEnd { shutdown: None, .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn shutdown_relay_source_is_sampled_for_head_and_response_end() {
+        let writer = SharedWriter::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source_calls = Arc::clone(&calls);
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity())
+            .with_shutdown_relay_source(move || {
+                let sample = source_calls.fetch_add(1, Ordering::SeqCst) + 1;
+
+                Ok(Some(relay(format!("sample-{sample}"))))
+            })
+            .expect("shutdown relay source");
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.write(b"body"), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Continue);
+
+        let frames = writer.frames();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            &frames[..],
+            [
+                WorkerResponseFrame::Head {
+                    shutdown: Some(head),
+                    ..
+                },
+                WorkerResponseFrame::Body { .. },
+                WorkerResponseFrame::ResponseEnd {
+                    shutdown: Some(end),
+                    ..
+                },
+            ] if head.reason.as_deref() == Some("sample-1")
+                && head.source.as_deref() == Some("source-sample-1")
+                && end.reason.as_deref() == Some("sample-2")
+                && end.source.as_deref() == Some("source-sample-2")
+        ));
+    }
+
+    #[test]
+    fn shutdown_relay_source_failure_is_a_terminal_sink_failure() {
+        let writer = SharedWriter::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let source_calls = Arc::clone(&calls);
+        let mut session = WorkerResponseSession::new(writer.clone(), 7, identity())
+            .with_shutdown_relay_source(move || {
+                let sample = source_calls.fetch_add(1, Ordering::SeqCst);
+                if sample == 0 {
+                    Ok(None)
+                } else {
+                    Err(io::Error::other("injected shutdown source failure"))
+                }
+            })
+            .expect("shutdown relay source");
+        let mut sink = session.take_sink().expect("response sink");
+
+        assert_eq!(sink.write(b"body"), SinkResult::Continue);
+        assert_eq!(sink.finish(), SinkResult::Abort);
+        assert!(!sink.is_finished());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(matches!(
+            &writer.frames()[..],
+            [
+                WorkerResponseFrame::Head { shutdown: None, .. },
+                WorkerResponseFrame::Body { bytes, .. },
+            ] if bytes == b"body"
+        ));
+    }
+
+    #[test]
+    fn shutdown_relay_source_cannot_be_configured_after_sink_handoff() {
+        let writer = SharedWriter::default();
+        let mut session = WorkerResponseSession::new(writer, 7, identity());
+        let _sink = session.take_sink().expect("response sink");
+
+        assert!(matches!(
+            session.with_shutdown_relay_source(|| Ok(None)),
+            Err(WorkerResponseError::ShutdownRelaySourceAfterSink)
+        ));
     }
 
     #[test]

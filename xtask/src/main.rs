@@ -1208,6 +1208,7 @@ mod tests {
 
         let shutdown = ShutdownRelay {
             reason: Some("test".to_owned()),
+            source: Some("test-worker".to_owned()),
             graceful_remaining_ns: Some(1),
             hard_remaining_ns: Some(1),
             cancel: false,
@@ -1221,6 +1222,7 @@ mod tests {
     fn report_pair_rejects_shutdown_and_failed_terminal_state() {
         let shutdown = ShutdownRelay {
             reason: Some("test".to_owned()),
+            source: Some("test-worker".to_owned()),
             graceful_remaining_ns: Some(1),
             hard_remaining_ns: Some(1),
             cancel: false,
