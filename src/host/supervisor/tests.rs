@@ -9,8 +9,9 @@ use tokio::task::JoinSet;
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
     RETAINED_RETRY_DELAY, SlotEventContext, SpawnIntent, StopIntent, StopSendError, Supervisor,
-    SupervisorRuntime, finalize_shutdown_lifecycle, flush_pending_spawns, handle_slot_event,
-    host_status, publish_status_if_changed, publish_terminal_shutdown, send_stop,
+    SupervisorRuntime, cleanup_bootstrap_children, finalize_shutdown_lifecycle,
+    flush_pending_spawns, handle_slot_event, host_status, publish_status_if_changed,
+    publish_terminal_shutdown, send_stop,
 };
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
 use crate::host::{
@@ -445,6 +446,160 @@ async fn runtime_without_deadlines_stays_quiescent_until_explicit_wake() {
 
     senders.maintenance.send(()).expect("maintenance wake");
     receive.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_idle_deadline_becomes_inert_during_shutdown() {
+    let idle_timeout = Duration::from_secs(5);
+    let config = test_config()
+        .with_idle_timeout(idle_timeout)
+        .expect("idle timeout");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
+        .expect("ready worker");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let started = tokio::time::Instant::now();
+    runtime.idle_since.insert(
+        0,
+        started.checked_sub(idle_timeout).expect("idle timestamp"),
+    );
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(
+                None,
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(20)),
+            )
+            .expect("shutdown request"),
+        )
+        .expect("shutdown transition");
+
+    assert!(runtime.idle_since.is_empty());
+    runtime.idle_since.insert(
+        0,
+        started.checked_sub(idle_timeout).expect("idle timestamp"),
+    );
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(started + Duration::from_secs(10))
+    );
+
+    let receive = runtime.receive_once();
+    tokio::pin!(receive);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(9), &mut receive)
+            .await
+            .is_err()
+    );
+
+    receive.await;
+
+    assert_eq!(
+        tokio::time::Instant::now(),
+        started + Duration::from_secs(10)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bootstrap_cleanup_retries_exact_children_with_capped_progress_backoff() {
+    use std::process::Stdio;
+
+    use crate::runtime::ProcessFaultControl;
+
+    let persistent = ProcessFaultControl::default();
+    persistent.fail_persistently(false, false, true);
+    let progressing = ProcessFaultControl::default();
+    progressing.fail_persistently(false, false, true);
+
+    let mut children = BTreeMap::new();
+    let mut pids = Vec::new();
+    for (slot_id, faults) in [(0, &persistent), (1, &progressing)] {
+        let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+            .expect("absolute command")
+            .arg("30")
+            .with_process_fault_control(faults);
+        let mut process = tokio::process::Command::new("/bin/sleep");
+        process
+            .arg("30")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = ChildWorker::from_test_child(
+            process.spawn().expect("sleep process"),
+            slot_id,
+            NonZeroU64::MIN,
+            &command,
+        )
+        .expect("owned child");
+        pids.push(child.identity().pid().get());
+        children.insert(slot_id, OwnedChild::Ready(child));
+    }
+
+    let task = tokio::spawn(cleanup_bootstrap_children(children));
+    wait_for_process_attempts(&persistent, 1).await;
+    assert!(pids.iter().all(|pid| process_exists(*pid)));
+
+    for delay in [100, 200, 400, 800, 1_000, 1_000].map(Duration::from_millis) {
+        let attempts = persistent.wait_attempts();
+        tokio::time::advance(delay - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(persistent.wait_attempts(), attempts);
+        assert!(pids.iter().all(|pid| process_exists(*pid)));
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        wait_for_process_attempts(&persistent, attempts + 1).await;
+    }
+
+    progressing.release();
+    let attempts = persistent.wait_attempts();
+    tokio::time::advance(Duration::from_millis(999)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(persistent.wait_attempts(), attempts);
+    assert!(process_exists(pids[1]));
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait_for_process_attempts(&persistent, attempts + 1).await;
+    wait_for_process_exit(pids[1]).await;
+    assert!(process_exists(pids[0]));
+
+    let attempts = persistent.wait_attempts();
+    tokio::time::advance(Duration::from_millis(99)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(persistent.wait_attempts(), attempts);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait_for_process_attempts(&persistent, attempts + 1).await;
+
+    persistent.release();
+    tokio::time::advance(Duration::from_millis(200)).await;
+    task.await.expect("bootstrap cleanup task");
+    assert!(pids.iter().all(|pid| !process_exists(*pid)));
+}
+
+#[cfg(unix)]
+async fn wait_for_process_attempts(faults: &crate::runtime::ProcessFaultControl, expected: usize) {
+    for _ in 0..32 {
+        if faults.wait_attempts() >= expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    panic!("cleanup attempt {expected} was not observed");
+}
+
+#[cfg(unix)]
+async fn wait_for_process_exit(pid: u32) {
+    for _ in 0..32 {
+        if !process_exists(pid) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    panic!("process {pid} remained live after cleanup progress");
 }
 
 #[tokio::test(start_paused = true)]

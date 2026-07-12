@@ -53,6 +53,8 @@ struct ProcessFaults {
     #[cfg(test)]
     wait: Arc<AtomicUsize>,
     #[cfg(test)]
+    wait_attempts: Arc<AtomicUsize>,
+    #[cfg(test)]
     kill_block: Arc<ProcessBlock>,
 }
 
@@ -126,6 +128,8 @@ impl ProcessFaults {
     }
 
     async fn wait(&self, child: &mut Child) -> std::io::Result<ExitStatus> {
+        #[cfg(test)]
+        self.wait_attempts.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         if Self::consume(&self.wait) {
             return Err(injected_process_error("wait"));
@@ -201,6 +205,10 @@ impl ProcessFaultControl {
         self.0.try_wait.store(0, Ordering::SeqCst);
         self.0.kill.store(0, Ordering::SeqCst);
         self.0.wait.store(0, Ordering::SeqCst);
+    }
+
+    pub(crate) fn wait_attempts(&self) -> usize {
+        self.0.wait_attempts.load(Ordering::SeqCst)
     }
 }
 

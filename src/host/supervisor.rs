@@ -22,6 +22,8 @@ use crate::{
 };
 
 const RETAINED_RETRY_DELAY: Duration = Duration::from_millis(100);
+const BOOTSTRAP_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const BOOTSTRAP_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 enum StopSendError {
@@ -456,12 +458,16 @@ where
             .queued_jobs()
             .map(|job| job.payload.deadline)
             .min();
-        let idle = self.config.idle_timeout().and_then(|timeout| {
-            self.idle_since
-                .values()
-                .filter_map(|started| started.checked_add(timeout))
-                .min()
-        });
+        let idle = if self.pool.control_snapshot().phase == ShutdownPhase::Running {
+            self.config.idle_timeout().and_then(|timeout| {
+                self.idle_since
+                    .values()
+                    .filter_map(|started| started.checked_add(timeout))
+                    .min()
+            })
+        } else {
+            None
+        };
         let shutdown = self.next_shutdown_deadline();
 
         [queued, idle, shutdown, self.retained_retry_at]
@@ -603,9 +609,15 @@ where
     ) -> Result<ControlSnapshot, RuntimeError> {
         self.shutdown_started
             .get_or_insert_with(tokio::time::Instant::now);
-        self.pool
+        let snapshot = self
+            .pool
             .request_shutdown(request)
-            .map_err(RuntimeError::from)
+            .map_err(RuntimeError::from)?;
+        if snapshot.phase != ShutdownPhase::Running {
+            self.idle_since.clear();
+        }
+
+        Ok(snapshot)
     }
 
     fn enforce_operation_capacity(&mut self) {
@@ -1807,24 +1819,53 @@ fn bootstrap_owned_children(
     children
 }
 
-async fn cleanup_bootstrap_pass(children: &mut BTreeMap<u32, OwnedChild>) {
+async fn cleanup_bootstrap_pass(children: &mut BTreeMap<u32, OwnedChild>) -> bool {
     let mut reaped = Vec::new();
     for (&slot_id, child) in children.iter_mut() {
         if child.stop().await.is_ok() && !child.is_live() {
             reaped.push(slot_id);
         }
     }
+
+    let made_progress = !reaped.is_empty();
     for slot_id in reaped {
         children.remove(&slot_id);
     }
+
+    made_progress
 }
 
 async fn cleanup_bootstrap_children(mut children: BTreeMap<u32, OwnedChild>) {
+    let mut backoff = BootstrapCleanupBackoff::default();
     while !children.is_empty() {
-        cleanup_bootstrap_pass(&mut children).await;
+        let made_progress = cleanup_bootstrap_pass(&mut children).await;
         if !children.is_empty() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(backoff.next_delay(made_progress)).await;
         }
+    }
+}
+
+struct BootstrapCleanupBackoff {
+    delay: Duration,
+}
+
+impl Default for BootstrapCleanupBackoff {
+    fn default() -> Self {
+        Self {
+            delay: BOOTSTRAP_RETRY_INITIAL_DELAY,
+        }
+    }
+}
+
+impl BootstrapCleanupBackoff {
+    fn next_delay(&mut self, made_progress: bool) -> Duration {
+        if made_progress {
+            self.delay = BOOTSTRAP_RETRY_INITIAL_DELAY;
+        }
+        let delay = self.delay;
+        self.delay = self.delay.saturating_mul(2).min(BOOTSTRAP_RETRY_MAX_DELAY);
+
+        delay
     }
 }
 
