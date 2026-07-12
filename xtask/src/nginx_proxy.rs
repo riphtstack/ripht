@@ -1961,7 +1961,7 @@ mod tests {
         });
         let cancelled = Arc::new(AtomicBool::new(false));
         let reader_cancelled = Arc::clone(&cancelled);
-        let (ready_send, ready_receive) = mpsc::sync_channel(0);
+        let (ready_send, ready_receive) = mpsc::sync_channel(1);
         let (timeout_send, timeout_receive) = mpsc::sync_channel(1);
         let reader = thread::spawn(move || {
             let deadline =
@@ -1971,7 +1971,7 @@ mod tests {
             let mut client = client;
             let mut byte = [0];
             let read_started_at = Instant::now();
-            ready_send.send(read_started_at).unwrap();
+            let _ = ready_send.try_send(read_started_at);
             let result = deadline.read(&mut client, &mut byte);
 
             (result, Instant::now())
@@ -2003,6 +2003,17 @@ mod tests {
         assert_eq!(error.to_string(), "blocked read cancelled");
         assert!(release_sent.is_ok());
         assert!(peer_release.is_ok());
+    }
+
+    #[test]
+    fn readiness_notification_is_nonblocking_after_receiver_disconnects() {
+        let (ready_send, ready_receive) = mpsc::sync_channel(1);
+        drop(ready_receive);
+
+        assert!(matches!(
+            ready_send.try_send(Instant::now()),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ));
     }
 
     #[test]
