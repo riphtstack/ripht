@@ -736,12 +736,10 @@ impl ChildWorker {
         }
     }
 
-    /// Observes process exit without waiting or changing process identity.
-    pub(crate) fn try_wait(&mut self) -> Result<Option<ExitStatus>, RuntimeError> {
-        let status = self.process_faults.try_wait(&mut self.child)?;
-        if status.is_some() {
-            self.live = false;
-        }
+    /// Waits for this exact child to exit without polling.
+    pub(crate) async fn wait(&mut self) -> Result<ExitStatus, RuntimeError> {
+        let status = self.process_faults.wait(&mut self.child).await?;
+        self.live = false;
 
         Ok(status)
     }

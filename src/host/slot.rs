@@ -14,6 +14,10 @@ use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
 use crate::{Job, Lease, WorkerExit};
 
+const FAILED_SPAWN_RETRY_DELAY: Duration = Duration::from_millis(100);
+const CHILD_WAIT_RETRY_DELAY: Duration = Duration::from_millis(100);
+const STOP_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 pub(super) enum SlotCommand<P> {
     Run {
         expected: WorkerIdentity,
@@ -155,7 +159,15 @@ struct SlotActor<I, P> {
     startup_timeout: Duration,
     commands: mpsc::Receiver<SlotCommand<P>>,
     events: mpsc::Sender<SlotEvent<P>>,
-    ticker: tokio::time::Interval,
+    failed_retry_at: Option<tokio::time::Instant>,
+    child_wait_retry_at: Option<tokio::time::Instant>,
+    stop_retry_at: Option<tokio::time::Instant>,
+}
+
+enum SlotWake<P> {
+    Command(Option<SlotCommand<P>>),
+    ChildExited(Result<std::process::ExitStatus, RuntimeError>),
+    RetryChildWait,
 }
 
 pub(super) async fn run_slot<I, P>(
@@ -179,7 +191,9 @@ where
         startup_timeout,
         commands,
         events,
-        ticker: tokio::time::interval(Duration::from_millis(10)),
+        failed_retry_at: None,
+        child_wait_retry_at: None,
+        stop_retry_at: None,
     };
     let actor_failure = catch_unwind_future(actor.run(&mut child))
         .await
@@ -196,12 +210,55 @@ where
 {
     async fn run(mut self, child: &mut Option<OwnedChild>) {
         loop {
-            let flow = tokio::select! {
-                command = self.commands.recv() => match command {
-                    Some(command) => self.handle_command(command, child).await,
-                    None => SlotFlow::Break,
-                },
-                _ = self.ticker.tick() => self.poll_child(child).await,
+            if matches!(child, Some(OwnedChild::Failed { .. })) {
+                let retry_at = self
+                    .failed_retry_at
+                    .unwrap_or_else(tokio::time::Instant::now);
+                let flow = tokio::select! {
+                    command = self.commands.recv() => match command {
+                        Some(command) => self.handle_command(command, child).await,
+                        None => SlotFlow::Break,
+                    },
+                    _ = tokio::time::sleep_until(retry_at) => self.reap_failed_spawn(child).await,
+                };
+                if matches!(flow, SlotFlow::Break) {
+                    return;
+                }
+                self.failed_retry_at = child
+                    .as_ref()
+                    .is_some_and(OwnedChild::is_live)
+                    .then(|| tokio::time::Instant::now() + FAILED_SPAWN_RETRY_DELAY);
+
+                continue;
+            }
+
+            let wake = match child.as_mut() {
+                Some(OwnedChild::Ready(current)) => {
+                    if let Some(retry_at) = self.child_wait_retry_at {
+                        tokio::select! {
+                            biased;
+                            command = self.commands.recv() => SlotWake::Command(command),
+                            _ = tokio::time::sleep_until(retry_at) => SlotWake::RetryChildWait,
+                        }
+                    } else {
+                        tokio::select! {
+                            biased;
+                            command = self.commands.recv() => SlotWake::Command(command),
+                            result = current.wait() => SlotWake::ChildExited(result),
+                        }
+                    }
+                }
+                Some(OwnedChild::Failed { .. }) => unreachable!("failed spawn handled above"),
+                None => SlotWake::Command(self.commands.recv().await),
+            };
+            let flow = match wake {
+                SlotWake::Command(Some(command)) => self.handle_command(command, child).await,
+                SlotWake::Command(None) => SlotFlow::Break,
+                SlotWake::ChildExited(result) => self.handle_child_exit(result, child).await,
+                SlotWake::RetryChildWait => {
+                    self.child_wait_retry_at = None;
+                    SlotFlow::Continue
+                }
             };
             if matches!(flow, SlotFlow::Break) {
                 return;
@@ -210,7 +267,7 @@ where
     }
 
     async fn handle_command(
-        &self,
+        &mut self,
         command: SlotCommand<P>,
         child: &mut Option<OwnedChild>,
     ) -> SlotFlow {
@@ -222,14 +279,19 @@ where
                 expected,
                 grace,
                 exit,
-            } => self.stop(operation, expected, grace, exit, child).await,
+            } => {
+                if let Some(retry_at) = self.stop_retry_at.take() {
+                    tokio::time::sleep_until(retry_at).await;
+                }
+                self.stop(operation, expected, grace, exit, child).await
+            }
             #[cfg(test)]
             SlotCommand::Panic => panic!("injected slot actor panic"),
         }
     }
 
     async fn run_request(
-        &self,
+        &mut self,
         expected: WorkerIdentity,
         lease: Lease<Work<P>>,
         child: &mut Option<OwnedChild>,
@@ -293,6 +355,7 @@ where
         let child_live = current.is_live();
         if !child_live {
             *child = None;
+            self.clear_child_retry_state();
         }
         let flow = self
             .send(SlotEvent::RequestFinished {
@@ -307,7 +370,7 @@ where
         flow
     }
 
-    async fn spawn(&self, intent: SpawnIntent, child: &mut Option<OwnedChild>) -> SlotFlow {
+    async fn spawn(&mut self, intent: SpawnIntent, child: &mut Option<OwnedChild>) -> SlotFlow {
         if child.is_some() {
             return self
                 .send(SlotEvent::SpawnRejected {
@@ -318,6 +381,7 @@ where
                 })
                 .await;
         }
+        self.clear_child_retry_state();
         match ChildWorker::spawn(
             &self.command,
             self.slot_id,
@@ -361,7 +425,7 @@ where
     }
 
     async fn stop(
-        &self,
+        &mut self,
         operation: OperationId,
         expected: WorkerIdentity,
         grace: Duration,
@@ -392,6 +456,9 @@ where
         let child_live = current.is_live();
         if !child_live {
             *child = None;
+            self.clear_child_retry_state();
+        } else if result.is_err() {
+            self.stop_retry_at = Some(tokio::time::Instant::now() + STOP_RETRY_DELAY);
         }
         self.send(SlotEvent::Stopped {
             operation: Some(operation),
@@ -403,53 +470,63 @@ where
         .await
     }
 
-    async fn poll_child(&self, child: &mut Option<OwnedChild>) -> SlotFlow {
-        let Some(owned) = child.as_mut() else {
-            return SlotFlow::Continue;
-        };
-        if let OwnedChild::Failed {
+    async fn reap_failed_spawn(&mut self, child: &mut Option<OwnedChild>) -> SlotFlow {
+        let Some(OwnedChild::Failed {
             operation,
             generation,
             child: failed,
-        } = owned
-        {
-            let result = failed.stop().await;
-            let child_live = failed.is_live();
-            let operation = *operation;
-            let generation = *generation;
-            if !child_live {
-                *child = None;
-            }
-            return self
-                .send(SlotEvent::FailedSpawnReaped {
-                    operation,
-                    slot_id: self.slot_id,
-                    generation,
-                    result,
-                    child_live,
-                })
-                .await;
+        }) = child.as_mut()
+        else {
+            return SlotFlow::Continue;
+        };
+        let result = failed.stop().await;
+        let child_live = failed.is_live();
+        let operation = *operation;
+        let generation = *generation;
+        if !child_live {
+            *child = None;
+            self.clear_child_retry_state();
         }
-        let OwnedChild::Ready(current) = owned else {
+
+        self.send(SlotEvent::FailedSpawnReaped {
+            operation,
+            slot_id: self.slot_id,
+            generation,
+            result,
+            child_live,
+        })
+        .await
+    }
+
+    async fn handle_child_exit(
+        &mut self,
+        result: Result<std::process::ExitStatus, RuntimeError>,
+        child: &mut Option<OwnedChild>,
+    ) -> SlotFlow {
+        let Some(OwnedChild::Ready(current)) = child.as_mut() else {
             return SlotFlow::Continue;
         };
         let identity = current.identity();
-        match current.try_wait() {
-            Ok(Some(status)) => {
+        match result {
+            Ok(status) => {
                 let exit = if status.success() {
                     WorkerExit::Clean
                 } else {
                     WorkerExit::Crash
                 };
                 *child = None;
+                self.clear_child_retry_state();
                 self.send(SlotEvent::Exited { identity, exit }).await
             }
-            Ok(None) => SlotFlow::Continue,
             Err(operation) => {
                 let cleanup = current.stop(Duration::ZERO).await.map(|_| ());
                 let child_live = current.is_live();
                 if !child_live {
                     *child = None;
+                    self.clear_child_retry_state();
+                } else {
+                    self.child_wait_retry_at =
+                        Some(tokio::time::Instant::now() + CHILD_WAIT_RETRY_DELAY);
                 }
                 let result = match cleanup {
                     Ok(()) => Err(operation),
@@ -468,6 +545,12 @@ where
                 .await
             }
         }
+    }
+
+    fn clear_child_retry_state(&mut self) {
+        self.failed_retry_at = None;
+        self.child_wait_retry_at = None;
+        self.stop_retry_at = None;
     }
 
     async fn send(&self, event: SlotEvent<P>) -> SlotFlow {

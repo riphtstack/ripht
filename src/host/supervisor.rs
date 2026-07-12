@@ -21,6 +21,8 @@ use crate::{
     ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
 };
 
+const RETAINED_RETRY_DELAY: Duration = Duration::from_millis(100);
+
 #[derive(Debug)]
 enum StopSendError {
     Full,
@@ -208,6 +210,7 @@ pub(super) struct Supervisor<I, P> {
     pub(super) commands: BTreeMap<u32, WorkerCommand>,
     pub(super) init: Arc<I>,
     pub(super) admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
+    pub(super) maintenance_rx: mpsc::UnboundedReceiver<()>,
     pub(super) control_rx: mpsc::Receiver<ControlCommand>,
     pub(super) status_tx: watch::Sender<HostStatus>,
     pub(super) ready_tx: oneshot::Sender<Result<(), RuntimeError>>,
@@ -225,6 +228,7 @@ struct SupervisorRuntime<I, P> {
     pool: WorkerPool<Work<P>>,
     _init: std::marker::PhantomData<I>,
     admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
+    maintenance_rx: mpsc::UnboundedReceiver<()>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<SlotEvent<P>>,
     status_tx: watch::Sender<HostStatus>,
@@ -242,12 +246,13 @@ struct SupervisorRuntime<I, P> {
     stop_failures: FailureLedger,
     retained_exits: BTreeMap<u32, OwnedChild>,
     retained_failure_ops: BTreeMap<u32, OperationId>,
+    retained_retry_at: Option<tokio::time::Instant>,
     shutdown_started: Option<tokio::time::Instant>,
     shutdown_waiters: Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
     completed_shutdown: Option<ShutdownCompletion>,
     abandoned_request_ids: Vec<u64>,
-    ticker: tokio::time::Interval,
     admission_open: bool,
+    maintenance_open: bool,
     control_open: bool,
     event_open: bool,
 }
@@ -365,6 +370,7 @@ where
             pool: self.pool,
             _init: std::marker::PhantomData::<I>,
             admission_rx: self.admission_rx,
+            maintenance_rx: self.maintenance_rx,
             control_rx: self.control_rx,
             event_rx,
             status_tx: self.status_tx,
@@ -382,12 +388,13 @@ where
             stop_failures: FailureLedger::default(),
             retained_exits: BTreeMap::new(),
             retained_failure_ops: BTreeMap::new(),
+            retained_retry_at: None,
             shutdown_started: None,
             shutdown_waiters: Vec::new(),
             completed_shutdown: None,
             abandoned_request_ids: Vec::new(),
-            ticker: tokio::time::interval(Duration::from_millis(5)),
             admission_open: true,
+            maintenance_open: true,
             control_open: true,
             event_open: true,
         };
@@ -407,16 +414,25 @@ where
 {
     async fn run(mut self) {
         loop {
-            self.receive_once().await;
             self.maintain_runtime().await;
-            publish_status(&self.status_tx, &self.pool);
+            publish_status_if_changed(&self.status_tx, &self.pool);
             if self.can_exit() {
                 break;
             }
+            self.receive_once().await;
         }
     }
 
     async fn receive_once(&mut self) {
+        let deadline = self.next_deadline();
+        let deadline = async move {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(deadline);
+
         tokio::select! {
             biased;
             command = self.control_rx.recv(), if self.control_open => self.handle_control(command),
@@ -425,8 +441,48 @@ where
                 self.handle_joined_slot(joined).await;
             }
             command = self.admission_rx.recv(), if self.admission_open => self.handle_admission(command),
-            _ = self.ticker.tick() => {}
+            wake = self.maintenance_rx.recv(), if self.maintenance_open => {
+                if wake.is_none() {
+                    self.maintenance_open = false;
+                }
+            }
+            _ = &mut deadline => {}
         }
+    }
+
+    fn next_deadline(&self) -> Option<tokio::time::Instant> {
+        let queued = self
+            .pool
+            .queued_jobs()
+            .map(|job| job.payload.deadline)
+            .min();
+        let idle = self.config.idle_timeout().and_then(|timeout| {
+            self.idle_since
+                .values()
+                .filter_map(|started| started.checked_add(timeout))
+                .min()
+        });
+        let shutdown = self.next_shutdown_deadline();
+
+        [queued, idle, shutdown, self.retained_retry_at]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn next_shutdown_deadline(&self) -> Option<tokio::time::Instant> {
+        let started = self.shutdown_started?;
+        let snapshot = self.pool.control_snapshot();
+        let timeout = match snapshot.phase {
+            ShutdownPhase::Draining => [snapshot.soft_deadline, snapshot.hard_deadline]
+                .into_iter()
+                .flatten()
+                .min(),
+            ShutdownPhase::Cancelling => snapshot.hard_deadline,
+            ShutdownPhase::Running | ShutdownPhase::Forced | ShutdownPhase::Stopped => None,
+        }?;
+
+        started.checked_add(timeout)
     }
 
     fn handle_control(&mut self, command: Option<ControlCommand>) {
@@ -626,7 +682,7 @@ where
             return;
         }
         let snapshot = finalize_shutdown_lifecycle(&mut self.pool, &mut self.abandoned_request_ids);
-        publish_status(&self.status_tx, &self.pool);
+        publish_status_if_changed(&self.status_tx, &self.pool);
         publish_terminal_shutdown(
             snapshot,
             &mut self.completed_shutdown,
@@ -684,6 +740,7 @@ where
         if let Some(retained) = exit.retained.take() {
             let Some(operation) = self.operations.next() else {
                 self.retained_exits.insert(exit.slot_id, retained);
+                self.retained_retry_at = Some(tokio::time::Instant::now());
                 self.enforce_operation_capacity();
                 return;
             };
@@ -701,6 +758,7 @@ where
             self.stop_failures.record(operation, subject, message);
             self.retained_failure_ops.insert(exit.slot_id, operation);
             self.retained_exits.insert(exit.slot_id, retained);
+            self.retained_retry_at = Some(tokio::time::Instant::now());
             self.force_shutdown();
             self.enforce_operation_capacity();
             return;
@@ -752,6 +810,13 @@ where
     }
 
     async fn retry_retained_exits(&mut self) {
+        let now = tokio::time::Instant::now();
+        if self
+            .retained_retry_at
+            .is_some_and(|retry_at| now < retry_at)
+        {
+            return;
+        }
         let slots = self.retained_exits.keys().copied().collect::<Vec<_>>();
         let mut reaped = Vec::new();
         for slot_id in slots {
@@ -770,6 +835,9 @@ where
             }
             self.reconcile_slot_exit(slot_id, identity, generation);
         }
+
+        self.retained_retry_at = (!self.retained_exits.is_empty())
+            .then(|| tokio::time::Instant::now() + RETAINED_RETRY_DELAY);
     }
 
     fn reconcile_slot_exit(
@@ -1771,6 +1839,13 @@ pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostStatus {
 
 fn publish_status<P>(status: &watch::Sender<HostStatus>, pool: &WorkerPool<P>) {
     status.send_replace(host_status(pool));
+}
+
+fn publish_status_if_changed<P>(status: &watch::Sender<HostStatus>, pool: &WorkerPool<P>) {
+    let next = host_status(pool);
+    if *status.borrow() != next {
+        status.send_replace(next);
+    }
 }
 
 #[cfg(test)]

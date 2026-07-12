@@ -684,6 +684,10 @@ impl<T> WorkerPool<T> {
         removed
     }
 
+    pub(crate) fn queued_jobs(&self) -> impl Iterator<Item = &Job<T>> {
+        self.queue.iter()
+    }
+
     pub(crate) fn abandon_queued(&mut self) -> Vec<Job<T>> {
         self.queue.drain(..).collect()
     }

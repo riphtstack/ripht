@@ -46,7 +46,7 @@ pub trait RuntimeAdapter<Request>: Sized {
 }
 
 /// Immutable host, queue, and exact-worker status.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostStatus {
     /// Current shutdown control state.
     pub control: ControlSnapshot,
@@ -80,6 +80,7 @@ pub struct HostRuntime<I, P> {
     request_timeout: Duration,
     frame_limit: usize,
     background_failures: BackgroundFailures,
+    maintenance: mpsc::UnboundedSender<()>,
     _init: Arc<I>,
 }
 
@@ -215,6 +216,7 @@ where
         let background_failures = BackgroundFailures::new();
         let request_timeout = config.request_timeout();
         let (admission, admission_rx) = mpsc::unbounded_channel();
+        let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
 
@@ -224,6 +226,7 @@ where
             commands,
             init: Arc::clone(&init),
             admission_rx,
+            maintenance_rx,
             control_rx,
             status_tx,
             ready_tx,
@@ -242,6 +245,7 @@ where
             request_timeout,
             frame_limit: DEFAULT_FRAME_LIMIT,
             background_failures,
+            maintenance,
             _init: init,
         })
     }
@@ -339,7 +343,7 @@ where
             admitted: admitted_tx,
         };
 
-        let mut cancellation = CancellationGuard::new(cancel_tx);
+        let mut cancellation = CancellationGuard::new(cancel_tx, self.maintenance.clone());
         self.admission
             .send(command)
             .map_err(|_| RuntimeError::SupervisorClosed)?;
@@ -464,19 +468,22 @@ fn reserve_admission(
 
 struct CancellationGuard {
     sender: watch::Sender<bool>,
+    maintenance: mpsc::UnboundedSender<()>,
     armed: bool,
 }
 
 impl CancellationGuard {
-    fn new(sender: watch::Sender<bool>) -> Self {
+    fn new(sender: watch::Sender<bool>, maintenance: mpsc::UnboundedSender<()>) -> Self {
         Self {
             sender,
+            maintenance,
             armed: true,
         }
     }
 
     fn cancel(&mut self) {
         let _ = self.sender.send(true);
+        let _ = self.maintenance.send(());
         self.armed = false;
     }
 
@@ -489,6 +496,7 @@ impl Drop for CancellationGuard {
     fn drop(&mut self) {
         if self.armed {
             let _ = self.sender.send(true);
+            let _ = self.maintenance.send(());
         }
     }
 }

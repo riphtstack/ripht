@@ -90,6 +90,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     };
     let (status_tx, status) = watch::channel(initial_status.clone());
     let (admission, mut admission_rx) = mpsc::unbounded_channel();
+    let (maintenance, _maintenance_rx) = mpsc::unbounded_channel();
     let (control, _control_rx) = mpsc::channel(1);
     let capacity = AdmissionCapacity::new(1);
     let frame_limit = serde_json::to_vec(&WorkerInputFrame::request(
@@ -109,6 +110,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         request_timeout: Duration::from_secs(1),
         frame_limit,
         background_failures: super::BackgroundFailures::new(),
+        maintenance,
         _init: Arc::new(()),
     };
 
