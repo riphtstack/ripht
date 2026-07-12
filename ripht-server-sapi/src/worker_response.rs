@@ -132,12 +132,35 @@ where
         report: ExecutionReport,
         completed: CompletedRequest,
     ) -> Result<WorkerExecutionReport, WorkerResponseError> {
+        self.complete_report(completed, || worker_report(report))
+    }
+
+    /// Emits `RequestDone` for a response completed before PHP execution began.
+    ///
+    /// The caller must finish or abort the canonical response sink and release
+    /// the active input request before supplying its protocol report.
+    pub fn complete_without_execution(
+        self,
+        report: WorkerExecutionReport,
+        completed: CompletedRequest,
+    ) -> Result<WorkerExecutionReport, WorkerResponseError> {
+        self.complete_report(completed, || Ok(report))
+    }
+
+    fn complete_report<F>(
+        self,
+        completed: CompletedRequest,
+        report: F,
+    ) -> Result<WorkerExecutionReport, WorkerResponseError>
+    where
+        F: FnOnce() -> Result<WorkerExecutionReport, WorkerResponseError>,
+    {
         if completed.request_id() != self.shared.request_id
             || completed.identity() != self.shared.identity
         {
             return Err(WorkerResponseError::CompletionIdentity);
         }
-        let report = worker_report(report)?;
+        let report = report()?;
         let mut state = lock(&self.shared.state)?;
 
         if let Some(error) = state.failure.take() {

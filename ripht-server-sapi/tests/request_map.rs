@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             verify_bidirectional_execution_control()?;
             verify_worker_response_bridge()?;
             verify_dynamic_shutdown_relay_bridge()?;
+            verify_pre_execution_completion()?;
             real_php_request_mapping().await
         })
 }
@@ -248,6 +249,163 @@ fn shutdown_relay(reason: String) -> ShutdownRelay {
         hard_remaining_ns: Some(2_000),
         cancel: false,
         force: false,
+    }
+}
+
+fn verify_pre_execution_completion() -> Result<(), Box<dyn std::error::Error>> {
+    let identity = WorkerIdentity::new(
+        0,
+        std::num::NonZeroU64::MIN,
+        NonZeroU32::new(std::process::id()).ok_or("zero PID")?,
+    );
+    let writer = SharedBuffer::default();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let source_samples = Arc::clone(&samples);
+    let mut session = WorkerResponseSession::new(writer.clone(), 12, identity)
+        .with_shutdown_relay_source(move || {
+            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
+
+            Ok(Some(shutdown_relay(format!("pre-execution-{sample}"))))
+        })?;
+    let mut sink = session.take_sink()?;
+
+    assert_eq!(
+        sink.send_headers(400, &[ResponseHeader::new("content-type", "text/plain")]),
+        SinkResult::Continue
+    );
+    assert_eq!(sink.write(b"bad request\n"), SinkResult::Continue);
+    assert_eq!(sink.finish(), SinkResult::Continue);
+    let completed = completed_request(12, identity)?;
+    let report = session.complete_without_execution(error_report(400), completed)?;
+
+    assert_eq!(report.status_code, 400);
+    assert!(!report.php_success);
+    assert_eq!(samples.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        &writer.frames()?[..],
+        [
+            WorkerResponseFrame::Head {
+                status: 400,
+                shutdown: Some(head),
+                ..
+            },
+            WorkerResponseFrame::Body { bytes, .. },
+            WorkerResponseFrame::ResponseEnd {
+                shutdown: Some(end),
+                ..
+            },
+            WorkerResponseFrame::RequestDone {
+                report,
+                shutdown: Some(done),
+                ..
+            },
+        ] if bytes == b"bad request\n"
+            && head.reason.as_deref() == Some("pre-execution-1")
+            && end.reason.as_deref() == Some("pre-execution-2")
+            && done.reason.as_deref() == Some("pre-execution-3")
+            && report.status_code == 400
+            && !report.php_success
+    ));
+
+    let writer = SharedBuffer::default();
+    let mut session = WorkerResponseSession::new(writer, 13, identity);
+    let _sink = session.take_sink()?;
+    let completed = completed_request(13, identity)?;
+    assert!(matches!(
+        session.complete_without_execution(error_report(500), completed),
+        Err(WorkerResponseError::ResponseOpen)
+    ));
+
+    let writer = SharedBuffer::default();
+    let mut session = WorkerResponseSession::new(writer, 14, identity);
+    let mut sink = session.take_sink()?;
+    assert_eq!(sink.finish(), SinkResult::Continue);
+    let completed = completed_request(15, identity)?;
+    assert!(matches!(
+        session.complete_without_execution(error_report(500), completed),
+        Err(WorkerResponseError::CompletionIdentity)
+    ));
+
+    let writer = SharedBuffer::default();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let source_samples = Arc::clone(&samples);
+    let mut session = WorkerResponseSession::new(writer.clone(), 16, identity)
+        .with_shutdown_relay_source(move || {
+            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
+            if sample == 3 {
+                Err(io::Error::other("injected pre-execution relay failure"))
+            } else {
+                Ok(None)
+            }
+        })?;
+    let mut sink = session.take_sink()?;
+    assert_eq!(sink.finish(), SinkResult::Continue);
+    let completed = completed_request(16, identity)?;
+    let error = session
+        .complete_without_execution(error_report(500), completed)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerResponseError::ShutdownRelaySource(error)
+            if error.to_string() == "injected pre-execution relay failure"
+    ));
+    assert_eq!(samples.load(Ordering::SeqCst), 3);
+    assert!(matches!(
+        &writer.frames()?[..],
+        [
+            WorkerResponseFrame::Head { .. },
+            WorkerResponseFrame::ResponseEnd { .. },
+        ]
+    ));
+
+    let writer = SharedBuffer::default();
+    let samples = Arc::new(AtomicUsize::new(0));
+    let source_samples = Arc::clone(&samples);
+    let mut session = WorkerResponseSession::new(writer.clone(), 17, identity)
+        .with_shutdown_relay_source(move || {
+            let sample = source_samples.fetch_add(1, Ordering::SeqCst) + 1;
+            if sample == 2 {
+                Err(io::Error::other("injected sink relay failure"))
+            } else {
+                Ok(None)
+            }
+        })?;
+    let mut sink = session.take_sink()?;
+    assert_eq!(sink.write(b"failed"), SinkResult::Continue);
+    assert_eq!(sink.finish(), SinkResult::Abort);
+    let completed = completed_request(17, identity)?;
+    let error = session
+        .complete_without_execution(error_report(500), completed)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        WorkerResponseError::ShutdownRelaySource(error)
+            if error.to_string() == "injected sink relay failure"
+    ));
+    assert_eq!(samples.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        &writer.frames()?[..],
+        [
+            WorkerResponseFrame::Head { .. },
+            WorkerResponseFrame::Body { bytes, .. },
+        ] if bytes == b"failed"
+    ));
+
+    Ok(())
+}
+
+fn error_report(status: u16) -> WorkerExecutionReport {
+    WorkerExecutionReport {
+        status_code: status,
+        exit_status: 1,
+        php_success: false,
+        finalized_early: false,
+        aborted: false,
+        client_closed: false,
+        timed_out: false,
+        post_finish_duration_ns: None,
+        abort_reason: None,
+        messages: Vec::new(),
     }
 }
 
@@ -572,19 +730,28 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
                 session.complete(report, completed)?;
             }
             Err(error) => {
-                let response = match error.classification() {
-                    RequestMapErrorClass::BadRequest => error_response(400),
-                    RequestMapErrorClass::Server => error_response(500),
-                    _ => error_response(500),
+                let status = match error.classification() {
+                    RequestMapErrorClass::BadRequest => 400,
+                    RequestMapErrorClass::Server => 500,
+                    _ => 500,
                 };
+                let response = error_response(status);
+                let mut session =
+                    WorkerResponseSession::new(output.clone(), request_id, request_identity);
+                let mut sink = session.take_sink()?;
+                let headers = response
+                    .1
+                    .iter()
+                    .map(|(name, value)| ResponseHeader::new(name, value))
+                    .collect::<Vec<_>>();
+                if sink.send_headers(response.0, &headers) != SinkResult::Continue
+                    || sink.write(&response.2) != SinkResult::Continue
+                    || sink.finish() != SinkResult::Continue
+                {
+                    return Err("pre-execution response sink failed".into());
+                }
                 let completed = input.complete(request_id, request_identity)?;
-                write_worker_response(
-                    &mut output.clone(),
-                    completed,
-                    response.0,
-                    response.1,
-                    response.2,
-                )?;
+                session.complete_without_execution(error_report(status), completed)?;
             }
         }
     }
@@ -629,54 +796,6 @@ fn error_response(status: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
             b"server error\n".to_vec()
         },
     )
-}
-
-fn write_worker_response(
-    output: &mut impl Write,
-    completed: ripht_server_sapi::CompletedRequest,
-    status: u16,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let request_id = completed.request_id();
-    let identity = completed.identity();
-    write_frame(
-        output,
-        &WorkerResponseFrame::Head {
-            request_id,
-            identity,
-            status,
-            headers,
-            shutdown: None,
-        },
-    )?;
-    write_frame(
-        output,
-        &WorkerResponseFrame::Body {
-            request_id,
-            identity,
-            bytes: body,
-        },
-    )?;
-    write_frame(
-        output,
-        &WorkerResponseFrame::ResponseEnd {
-            request_id,
-            identity,
-            shutdown: None,
-        },
-    )?;
-    write_frame(
-        output,
-        &WorkerResponseFrame::RequestDone {
-            request_id,
-            identity,
-            report: WorkerExecutionReport::success(status),
-            shutdown: None,
-        },
-    )?;
-
-    Ok(())
 }
 
 async fn real_php_request_mapping() -> Result<(), Box<dyn std::error::Error>> {
