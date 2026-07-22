@@ -43,7 +43,9 @@ pub struct SapiConfig {
     pub ini_entries: Vec<(String, String)>,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
+    pub phpinfo_as_text: bool,
     pub ini_path: Option<String>,
+    pub executable_location: Option<String>,
     native_functions: Vec<zend_function_entry>,
 }
 
@@ -59,7 +61,9 @@ impl Default for SapiConfig {
                 .collect(),
             ignore_php_ini: false,
             ignore_cwd_ini: true,
+            phpinfo_as_text: false,
             ini_path: None,
+            executable_location: None,
             native_functions: Vec::new(),
         }
     }
@@ -119,8 +123,20 @@ impl SapiConfig {
     }
 
     #[must_use]
+    pub fn phpinfo_as_text(mut self, enabled: bool) -> Self {
+        self.phpinfo_as_text = enabled;
+        self
+    }
+
+    #[must_use]
     pub fn ini_path(mut self, path: impl Into<String>) -> Self {
         self.ini_path = Some(path.into());
+        self
+    }
+
+    #[must_use]
+    pub fn executable_location(mut self, path: impl Into<String>) -> Self {
+        self.executable_location = Some(path.into());
         self
     }
 
@@ -144,11 +160,12 @@ impl SapiConfig {
 
     /// Validate the configuration and leak its strings to `'static`.
     ///
-    /// PHP holds the SAPI module's `name`, `pretty_name`, `ini_entries`, and
-    /// `php_ini_path_override` pointers for the lifetime of the process, so the
-    /// resolved buffers are intentionally leaked (`Box::leak`) rather than
-    /// owned. Call this exactly once, from the one-time engine init in
-    /// [`super::RiphtSapi`]; repeated calls leak additional memory.
+    /// PHP holds the SAPI module's `name`, `pretty_name`, `ini_entries`,
+    /// `php_ini_path_override`, and `executable_location` pointers for the
+    /// lifetime of the process, so the resolved buffers are intentionally
+    /// leaked (`Box::leak`) rather than owned. Call this exactly once, from the
+    /// one-time engine init in [`super::RiphtSapi`]; repeated calls leak
+    /// additional memory.
     pub(crate) fn resolve(self) -> Result<ResolvedConfig, SapiError> {
         fn leak_null_terminated(s: String) -> &'static [u8] {
             let mut bytes = s.into_bytes();
@@ -204,6 +221,15 @@ impl SapiConfig {
             None => None,
         };
 
+        let executable_location = match self.executable_location {
+            Some(path) => {
+                let cstring = CString::new(path)
+                    .map_err(|_| SapiError::InvalidExecutableLocation)?;
+                Some(Box::leak(cstring.into_boxed_c_str()) as &'static CStr)
+            }
+            None => None,
+        };
+
         let mut native_entries = native_functions::entries()
             .iter()
             .copied()
@@ -220,7 +246,9 @@ impl SapiConfig {
             ini_entries,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
+            phpinfo_as_text: self.phpinfo_as_text,
             ini_path,
+            executable_location,
             native_functions,
         })
     }
@@ -235,7 +263,9 @@ pub(crate) struct ResolvedConfig {
     pub ini_entries: &'static [u8],
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
+    pub phpinfo_as_text: bool,
     pub ini_path: Option<&'static CStr>,
+    pub executable_location: Option<&'static CStr>,
     pub native_functions: &'static [zend_function_entry],
 }
 
@@ -293,6 +323,7 @@ mod tests {
         let config = SapiConfig::default();
         assert!(!config.ignore_php_ini);
         assert!(config.ignore_cwd_ini);
+        assert!(!config.phpinfo_as_text);
     }
 
     #[test]
@@ -303,14 +334,23 @@ mod tests {
             .server_software("Test/1.0")
             .ignore_php_ini(true)
             .ignore_cwd_ini(false)
-            .ini_path("/etc/php.ini");
+            .phpinfo_as_text(true)
+            .ini_path("/etc/php.ini")
+            .executable_location("/usr/bin/php");
 
         assert_eq!(config.sapi_name, "cli");
         assert_eq!(config.pretty_name, "Test SAPI");
         assert_eq!(config.server_software, "Test/1.0");
         assert!(config.ignore_php_ini);
         assert!(!config.ignore_cwd_ini);
+        assert!(config.phpinfo_as_text);
         assert_eq!(config.ini_path.as_deref(), Some("/etc/php.ini"));
+        assert_eq!(
+            config
+                .executable_location
+                .as_deref(),
+            Some("/usr/bin/php")
+        );
     }
 
     #[test]
@@ -421,6 +461,14 @@ mod tests {
     }
 
     #[test]
+    fn resolve_rejects_null_in_executable_location() {
+        let result = SapiConfig::new()
+            .executable_location("/usr/bin/ph\0p")
+            .resolve();
+        assert!(matches!(result, Err(SapiError::InvalidExecutableLocation)));
+    }
+
+    #[test]
     fn resolve_ini_path_produces_valid_cstr() {
         let resolved = SapiConfig::new()
             .ini_path("/etc/php.ini")
@@ -428,6 +476,18 @@ mod tests {
             .unwrap();
         let cstr = resolved.ini_path.unwrap();
         assert_eq!(cstr.to_str().unwrap(), "/etc/php.ini");
+    }
+
+    #[test]
+    fn resolve_executable_location_produces_valid_cstr() {
+        let resolved = SapiConfig::new()
+            .executable_location("/usr/bin/php")
+            .resolve()
+            .unwrap();
+        let cstr = resolved
+            .executable_location
+            .unwrap();
+        assert_eq!(cstr.to_str().unwrap(), "/usr/bin/php");
     }
 
     #[test]
@@ -443,6 +503,9 @@ mod tests {
         assert!(!resolved.ignore_php_ini);
         assert!(resolved.ignore_cwd_ini);
         assert!(resolved.ini_path.is_none());
+        assert!(resolved
+            .executable_location
+            .is_none());
 
         let ini = std::str::from_utf8(
             &resolved.ini_entries[..resolved.ini_entries.len() - 1],

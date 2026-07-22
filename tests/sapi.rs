@@ -1716,6 +1716,110 @@ fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
 }
 
 #[test]
+fn cli_request_preserves_the_callers_working_directory() {
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("cli_argv.php");
+    let caller_dir = std::env::current_dir().expect("current directory");
+    let expected_dir =
+        std::fs::canonicalize(&caller_dir).expect("canonical caller directory");
+
+    let exec = CliRequest::new()
+        .with_working_dir(&caller_dir)
+        .build(&script_path)
+        .expect("failed to build CLI request");
+    let result = php
+        .execute(exec)
+        .expect("cli_argv.php execution failed");
+    let json: serde_json::Value = serde_json::from_str(&result.body_string())
+        .expect("failed to parse response body as JSON");
+
+    assert_eq!(
+        json["cwd"],
+        expected_dir
+            .to_string_lossy()
+            .as_ref()
+    );
+}
+
+#[test]
+fn cli_request_executes_extensionless_shebang_script_like_php_cli() {
+    let php = RiphtSapi::instance();
+    let script_path = std::env::temp_dir().join(format!(
+        "ripht-shebang-{}-{}",
+        std::process::id(),
+        std::thread::current()
+            .name()
+            .unwrap_or("test")
+    ));
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env php
+<?php declare(strict_types=1);
+
+echo json_encode([
+    'argv' => $argv,
+    'argc' => $argc,
+    'file' => __FILE__,
+    'dir' => __DIR__,
+    'stdin' => is_resource(STDIN) ? get_resource_type(STDIN) : null,
+    'stdout' => is_resource(STDOUT) ? get_resource_type(STDOUT) : null,
+    'stderr' => is_resource(STDERR) ? get_resource_type(STDERR) : null,
+    'stderr_write' => fwrite(STDERR, '') === 0,
+]), "\n";
+"#,
+    )
+    .expect("failed to write shebang script");
+
+    let exec = CliRequest::new()
+        .with_arg("--configuration")
+        .with_arg("phpunit.xml")
+        .build(&script_path)
+        .expect("failed to build CLI request");
+
+    let result = php
+        .execute(exec)
+        .expect("shebang script execution failed");
+    let canonical_script_path = std::fs::canonicalize(&script_path)
+        .unwrap_or_else(|_| script_path.clone());
+    let canonical_script_dir = canonical_script_path
+        .parent()
+        .expect("script parent")
+        .to_path_buf();
+
+    let _ = std::fs::remove_file(&script_path);
+
+    assert_eq!(result.exit_status(), 0);
+
+    let json: serde_json::Value = serde_json::from_str(&result.body_string())
+        .expect("failed to parse response body as JSON");
+    let script_name = script_path
+        .file_name()
+        .expect("script file name")
+        .to_string_lossy();
+
+    assert_eq!(json["argv"][0], script_name.as_ref());
+    assert_eq!(json["argv"][1], "--configuration");
+    assert_eq!(json["argv"][2], "phpunit.xml");
+    assert_eq!(json["argc"], 3);
+    assert_eq!(
+        json["file"],
+        canonical_script_path
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(
+        json["dir"],
+        canonical_script_dir
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(json["stdin"], "stream");
+    assert_eq!(json["stdout"], "stream");
+    assert_eq!(json["stderr"], "stream");
+    assert_eq!(json["stderr_write"], true);
+}
+
+#[test]
 fn web_request_does_not_populate_cli_argv_or_argc() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("cli_argv.php");

@@ -212,6 +212,7 @@ fn compile_sapi_shim(php_prefix: &Path) {
         r#"#include <stdarg.h>
 #include <stdint.h>
 #include <main/php.h>
+#include <main/php_streams.h>
 #include <main/php_variables.h>
 
 int ripht_php_sapi_exit_status(void) {
@@ -227,25 +228,88 @@ void ripht_sapi_error_shim(int type, const char *error_msg, ...) {
     (void) error_msg;
 }
 
+void ripht_sapi_set_skip_shebang(uint8_t skip) {
+    CG(skip_shebang) = skip != 0;
+}
+
+void ripht_sapi_disable_script_chdir(void) {
+    SG(options) |= SAPI_OPTION_NO_CHDIR;
+}
+
+void ripht_sapi_register_cli_file_handles(void) {
+    php_stream *stream_in;
+    php_stream *stream_out;
+    php_stream *stream_err;
+    zend_constant constant_in;
+    zend_constant constant_out;
+    zend_constant constant_err;
+
+    stream_in = php_stream_open_wrapper_ex("php://stdin", "rb", 0, NULL, NULL);
+    stream_out = php_stream_open_wrapper_ex("php://stdout", "wb", 0, NULL, NULL);
+    stream_err = php_stream_open_wrapper_ex("php://stderr", "wb", 0, NULL, NULL);
+
+    if (stream_in) {
+        stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
+    if (stream_out) {
+        stream_out->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
+    if (stream_err) {
+        stream_err->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
+
+    if (stream_in == NULL || stream_out == NULL || stream_err == NULL) {
+        if (stream_in) {
+            php_stream_close(stream_in);
+        }
+        if (stream_out) {
+            php_stream_close(stream_out);
+        }
+        if (stream_err) {
+            php_stream_close(stream_err);
+        }
+        return;
+    }
+
+    php_stream_to_zval(stream_in, &constant_in.value);
+    php_stream_to_zval(stream_out, &constant_out.value);
+    php_stream_to_zval(stream_err, &constant_err.value);
+
+    Z_CONSTANT_FLAGS(constant_in.value) = 0;
+    constant_in.name = zend_string_init_interned("STDIN", sizeof("STDIN") - 1, 0);
+    zend_register_constant(&constant_in);
+
+    Z_CONSTANT_FLAGS(constant_out.value) = 0;
+    constant_out.name = zend_string_init_interned("STDOUT", sizeof("STDOUT") - 1, 0);
+    zend_register_constant(&constant_out);
+
+    Z_CONSTANT_FLAGS(constant_err.value) = 0;
+    constant_err.name = zend_string_init_interned("STDERR", sizeof("STDERR") - 1, 0);
+    zend_register_constant(&constant_err);
+}
+
 void ripht_sapi_register_cli_args(
     zval *track_vars_array,
     uint32_t argc,
     const char * const *argv,
     const size_t *argv_lens
 ) {
-    zval server_argv;
-    zval server_argc;
     zval global_argv;
     zval global_argc;
 
-    array_init_size(&server_argv, argc);
-    for (uint32_t i = 0; i < argc; i++) {
-        add_next_index_stringl(&server_argv, argv[i], argv_lens[i]);
-    }
-    php_register_variable_ex("argv", &server_argv, track_vars_array);
+    if (track_vars_array != NULL) {
+        zval server_argv;
+        zval server_argc;
 
-    ZVAL_LONG(&server_argc, argc);
-    php_register_variable_ex("argc", &server_argc, track_vars_array);
+        array_init_size(&server_argv, argc);
+        for (uint32_t i = 0; i < argc; i++) {
+            add_next_index_stringl(&server_argv, argv[i], argv_lens[i]);
+        }
+        php_register_variable_ex("argv", &server_argv, track_vars_array);
+
+        ZVAL_LONG(&server_argc, argc);
+        php_register_variable_ex("argc", &server_argc, track_vars_array);
+    }
 
     array_init_size(&global_argv, argc);
     for (uint32_t i = 0; i < argc; i++) {

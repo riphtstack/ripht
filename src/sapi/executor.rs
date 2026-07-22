@@ -12,10 +12,10 @@ use thiserror::Error;
 #[cfg(feature = "tracing")]
 use tracing::{debug, error, trace};
 
-use super::ffi;
 use super::response::StreamingResponseSink;
 use super::server_context::ServerContext;
 use super::SapiError;
+use super::{callbacks, ffi};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
     ExecutionResult, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
@@ -112,6 +112,8 @@ impl<'sapi> Executor<'sapi> {
             }
 
             Self::apply_ini_overrides(&*ctx_ptr);
+            Self::register_cli_file_handles();
+            Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
             Self::run_script(&script_cstr);
 
@@ -204,6 +206,8 @@ impl<'sapi> Executor<'sapi> {
             }
 
             Self::apply_ini_overrides(&*ctx_ptr);
+            Self::register_cli_file_handles();
+            Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
 
             #[cfg(feature = "tracing")]
@@ -295,6 +299,8 @@ impl<'sapi> Executor<'sapi> {
             }
 
             Self::apply_ini_overrides(&*ctx_ptr);
+            Self::register_cli_file_handles();
+            Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
 
             hooks
@@ -428,6 +434,10 @@ impl<'sapi> Executor<'sapi> {
         let mut file_handle = ffi::zend_file_handle::default();
         ffi::zend_stream_init_filename(&mut file_handle, script_cstr.as_ptr());
         file_handle.primary_script = 1;
+        ffi::ripht_sapi_set_skip_shebang(1);
+
+        // Match PHP CLI: execute primary scripts from the caller's directory.
+        ffi::ripht_sapi_disable_script_chdir();
 
         let exec_result = ffi::php_execute_script(&mut file_handle);
         ffi::zend_destroy_file_handle(&mut file_handle);
@@ -479,5 +489,17 @@ impl<'sapi> Executor<'sapi> {
                 ffi::ZEND_INI_STAGE_RUNTIME,
             );
         }
+    }
+
+    unsafe fn register_cli_file_handles() {
+        ffi::ripht_sapi_register_cli_file_handles();
+    }
+
+    unsafe fn register_cli_arg_globals(ctx: &ServerContext) {
+        let Some(argv) = ctx.cli_argv() else {
+            return;
+        };
+
+        callbacks::register_cli_arg_globals(argv);
     }
 }

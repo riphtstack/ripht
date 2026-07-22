@@ -206,6 +206,44 @@ impl CliRequest {
             log_to_stderr: true,
         })
     }
+
+    pub fn build_interpreter_probe(
+        self,
+        script_path: impl AsRef<Path>,
+    ) -> Result<ExecutionContext, CliRequestError> {
+        let script_path = script_path
+            .as_ref()
+            .to_path_buf();
+
+        #[cfg(feature = "tracing")]
+        debug!(
+            script_path = %script_path.display(),
+            "Building CLI interpreter probe request"
+        );
+
+        if !script_path.exists() {
+            return Err(CliRequestError::ScriptNotFound(script_path));
+        }
+
+        let mut vars = ServerVars::cli_defaults();
+        vars.set("PHP_SELF", "")
+            .set("SCRIPT_NAME", "")
+            .set("SCRIPT_FILENAME", "")
+            .set("PATH_TRANSLATED", "");
+
+        if let Some(ref wd) = self.working_dir {
+            vars.pwd(wd);
+        }
+
+        Ok(ExecutionContext {
+            script_path,
+            server_vars: vars,
+            input: self.stdin,
+            env_vars: self.env_vars,
+            ini_overrides: self.ini_overrides,
+            log_to_stderr: true,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -230,6 +268,45 @@ mod tests {
         assert!(
             ctx.log_to_stderr,
             "CLI request should set log_to_stderr to true"
+        );
+    }
+
+    #[test]
+    fn test_interpreter_probe_blanks_script_globals_and_omits_argv() {
+        let script_path = php_script_path("hello.php");
+
+        let ctx = CliRequest::new()
+            .with_arg("ignored")
+            .build_interpreter_probe(&script_path)
+            .expect("failed to build CLI interpreter probe");
+
+        let vars = ctx
+            .server_vars
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<std::collections::HashMap<_, _>>();
+
+        for key in [
+            "SCRIPT_FILENAME",
+            "SCRIPT_NAME",
+            "PATH_TRANSLATED",
+            "PHP_SELF",
+        ] {
+            assert!(
+                vars.get(key)
+                    .is_some_and(|value| value.is_empty()),
+                "interpreter probe must blank {key}"
+            );
+        }
+
+        let cstring_vars = ctx
+            .server_vars
+            .into_cstring_pairs();
+        assert!(
+            cstring_vars
+                .cli_argv
+                .is_none(),
+            "interpreter probe must not synthesize PHP argv"
         );
     }
 

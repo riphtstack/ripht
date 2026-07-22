@@ -310,6 +310,14 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
 
 #[inline]
 unsafe fn register_cli_args(array: *mut ffi::zval, argv: &[Vec<u8>]) {
+    register_cli_args_for(array, argv);
+}
+
+pub(crate) unsafe fn register_cli_arg_globals(argv: &[Vec<u8>]) {
+    register_cli_args_for(std::ptr::null_mut(), argv);
+}
+
+unsafe fn register_cli_args_for(array: *mut ffi::zval, argv: &[Vec<u8>]) {
     let argc = match c_uint::try_from(argv.len()) {
         Ok(argc) => argc,
         Err(_) => return,

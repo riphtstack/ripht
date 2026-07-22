@@ -81,6 +81,9 @@ pub enum SapiError {
     #[error("INI path contains null byte")]
     InvalidIniPath,
 
+    #[error("executable location contains null byte")]
+    InvalidExecutableLocation,
+
     #[error("Failed to set INI: {0}")]
     IniSetFailed(String),
 
@@ -194,10 +197,18 @@ impl RiphtSapi {
                     i32::from(resolved.ignore_php_ini);
                 ffi::sapi_module.php_ini_ignore_cwd =
                     i32::from(resolved.ignore_cwd_ini);
+                ffi::sapi_module.phpinfo_as_text =
+                    i32::from(resolved.phpinfo_as_text);
 
                 if let Some(ini_path) = resolved.ini_path {
                     ffi::sapi_module.php_ini_path_override =
                         ini_path.as_ptr() as *mut _;
+                }
+
+                if let Some(executable_location) = resolved.executable_location
+                {
+                    ffi::sapi_module.executable_location =
+                        executable_location.as_ptr() as *mut _;
                 }
 
                 ffi::sapi_module.input_filter =

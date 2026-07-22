@@ -16,4 +16,5 @@ echo json_encode([
     'global_argc_type' => gettype($globalArgc),
     'global_argv' => $globalArgv,
     'global_argc' => $globalArgc,
+    'cwd' => getcwd(),
 ], JSON_PRETTY_PRINT);
