@@ -55,23 +55,25 @@ pub fn invalid_prefix_message(prefix: &Path) -> String {
 }
 
 pub fn parse_manifest_tokens(manifest: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
+    let dependencies = manifest
+        .lines()
+        .find_map(|line| line.strip_prefix("deps="))
+        .or_else(|| {
+            manifest
+                .lines()
+                .find_map(|line| line.strip_prefix("libs="))
+        })
+        .unwrap_or_default();
 
-    for line in manifest.lines() {
-        let line = line.trim();
-
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let Some((_, value)) = line.split_once('=') else {
-            continue;
-        };
-
-        tokens.extend(split_shell_words(value));
-    }
-
-    tokens
+    split_shell_words(dependencies)
+        .into_iter()
+        .filter(|token| {
+            !token.starts_with("-L")
+                && token != "-lphp"
+                && token != "libphp.a"
+                && !token.ends_with("/libphp.a")
+        })
+        .collect()
 }
 
 pub fn link_directives(

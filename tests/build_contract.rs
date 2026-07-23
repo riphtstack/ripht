@@ -22,7 +22,7 @@ fn shell_words_handle_quotes_and_whitespace() {
 }
 
 #[test]
-fn manifest_parser_ignores_comments_and_malformed_lines() {
+fn manifest_parser_uses_only_dependency_entries() {
     let tokens = parse_manifest_tokens(
         r#"
 # generated
@@ -35,14 +35,25 @@ libs=-lphp -framework CoreFoundation -pthread -Wl,-rpath,/prefix/lib
     assert_eq!(
         tokens,
         vec![
-            "-L/prefix/lib",
-            "-lphp",
             "-framework",
             "CoreFoundation",
             "-pthread",
             "-Wl,-rpath,/prefix/lib"
         ]
     );
+}
+
+#[test]
+fn manifest_parser_prefers_current_dependency_entries() {
+    let tokens = parse_manifest_tokens(
+        r#"
+ldflags=-L/stale/runtime/lib
+libs=-lphp -lssl
+deps=-lphp -lxml2 -framework Security
+"#,
+    );
+
+    assert_eq!(tokens, vec!["-lxml2", "-framework", "Security"]);
 }
 
 #[test]
