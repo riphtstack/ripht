@@ -171,26 +171,21 @@ impl CliRequest {
             return Err(CliRequestError::ScriptNotFound(script_path));
         }
 
-        let script_filename = std::fs::canonicalize(&script_path)
-            .unwrap_or_else(|_| script_path.clone());
-
-        let script_name = script_filename
-            .file_name()
-            .map(|s| {
-                s.to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_default();
-
-        let argv = std::iter::once(script_name.clone())
+        // PHP CLI preserves the script token supplied by its caller. The resolved
+        // file identity comes from the executor, but argv[0] and the CLI script
+        // globals must retain relative or absolute invocation spelling.
+        let script_invocation = script_path
+            .to_string_lossy()
+            .into_owned();
+        let argv = std::iter::once(script_invocation.clone())
             .chain(self.argv.iter().cloned())
             .collect::<Vec<_>>();
 
         let mut vars = ServerVars::cli_defaults();
 
-        vars.script_filename(&script_filename)
-            .script_name(&script_name)
-            .path_translated(&script_filename)
+        vars.script_filename(&script_path)
+            .script_name(&script_invocation)
+            .path_translated(&script_path)
             .cli_argv(argv);
 
         if let Some(ref wd) = self.working_dir {

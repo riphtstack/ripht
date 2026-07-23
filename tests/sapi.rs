@@ -1671,7 +1671,7 @@ fn cli_request_populates_argv_and_argc_like_php_cli() {
         .expect("failed to parse response body as JSON");
 
     let expected_argv = serde_json::json!([
-        "cli_argv.php",
+        script_path.to_string_lossy(),
         "alpha",
         "two words",
         "--flag=value",
@@ -1705,7 +1705,7 @@ fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
     let json: serde_json::Value = serde_json::from_str(&result.body_string())
         .expect("failed to parse response body as JSON");
 
-    let expected_argv = serde_json::json!(["cli_argv.php"]);
+    let expected_argv = serde_json::json!([script_path.to_string_lossy()]);
 
     assert_eq!(json["server_argv_is_array"], true);
     assert_eq!(json["global_argv_is_array"], true);
@@ -1792,12 +1792,12 @@ echo json_encode([
 
     let json: serde_json::Value = serde_json::from_str(&result.body_string())
         .expect("failed to parse response body as JSON");
-    let script_name = script_path
-        .file_name()
-        .expect("script file name")
-        .to_string_lossy();
-
-    assert_eq!(json["argv"][0], script_name.as_ref());
+    assert_eq!(
+        json["argv"][0],
+        script_path
+            .to_string_lossy()
+            .as_ref()
+    );
     assert_eq!(json["argv"][1], "--configuration");
     assert_eq!(json["argv"][2], "phpunit.xml");
     assert_eq!(json["argc"], 3);
