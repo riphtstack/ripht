@@ -117,6 +117,8 @@ fn schema_four_plan_rejects_undeclared_or_escaped_prefix_archives() {
     let static_by_name =
         write_directive_plan(&prefix, "rustc-link-lib=static=unlisted");
     assert!(cargo_plan("macos", "aarch64", &prefix, &static_by_name).is_err());
+    let bare_by_name = write_directive_plan(&prefix, "rustc-link-lib=unlisted");
+    assert!(cargo_plan("macos", "aarch64", &prefix, &bare_by_name).is_err());
     let _ = fs::remove_dir_all(prefix);
 }
 
