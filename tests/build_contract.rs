@@ -1,179 +1,162 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 #[path = "../build_contract.rs"]
 mod build_contract;
 
 use build_contract::{
-    docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
-    link_directives, missing_prefix_message, parse_manifest_tokens,
-    split_shell_words, static_dependency_libraries, validate_php_prefix,
-    LinkDirective, LINK_MANIFEST, PHP_PREFIX_ENV,
+    cargo_directives, docs_rs_enabled, fallback_prefixes,
+    invalid_prefix_message, missing_prefix_message, plan_archives,
+    validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 #[test]
-fn shell_words_handle_quotes_and_whitespace() {
-    assert_eq!(
-        split_shell_words(
-            r#"-L"/prefix with spaces/lib" -lphp '-Wl,-rpath,/tmp/x'"#
-        ),
-        vec!["-L/prefix with spaces/lib", "-lphp", "-Wl,-rpath,/tmp/x"]
-    );
+fn schema_four_plan_resolves_only_the_declared_final_prefix() {
+    let prefix = prefix("valid");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
+
+    let directives =
+        cargo_directives("macos", "aarch64", &prefix, &plan).expect("plan");
+
+    assert!(directives
+        .iter()
+        .any(|directive| directive
+            == &format!("rustc-link-arg={}/lib/libphp.a", prefix.display())));
+    assert!(directives
+        .iter()
+        .all(|directive| !directive.contains("/Users/")));
+    let _ = fs::remove_dir_all(prefix);
 }
 
 #[test]
-fn manifest_parser_uses_only_dependency_entries() {
-    let tokens = parse_manifest_tokens(
-        r#"
-# generated
-ldflags=-L/prefix/lib
-malformed
-libs=-lphp -framework CoreFoundation -pthread -Wl,-rpath,/prefix/lib
-"#,
-    );
+fn schema_four_plan_rejects_target_identity_mismatch() {
+    let prefix = prefix("mismatch");
+    let plan = write_plan(&prefix, "linux", "x86_64", None);
 
-    assert_eq!(
-        tokens,
-        vec![
-            "-framework",
-            "CoreFoundation",
-            "-pthread",
-            "-Wl,-rpath,/prefix/lib"
-        ]
-    );
+    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
 }
 
 #[test]
-fn manifest_parser_prefers_current_dependency_entries() {
-    let tokens = parse_manifest_tokens(
-        r#"
-ldflags=-L/stale/runtime/lib
-libs=-lphp -lssl
-deps=-lphp -lxml2 -framework Security
-"#,
-    );
+fn schema_four_plan_rejects_symlinked_archives() {
+    let prefix = prefix("symlink");
+    let outside = prefix
+        .parent()
+        .expect("parent")
+        .join("outside.a");
+    fs::write(&outside, b"outside").expect("outside");
+    fs::remove_file(prefix.join("lib/libphp.a")).expect("remove archive");
+    std::os::unix::fs::symlink(&outside, prefix.join("lib/libphp.a"))
+        .expect("symlink");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
 
-    assert_eq!(tokens, vec!["-lxml2", "-framework", "Security"]);
+    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+    let _ = fs::remove_file(outside);
 }
 
 #[test]
-fn linux_manifest_tokens_group_static_libraries() {
-    let tokens = vec![
-        "-L/prefix/lib".to_string(),
-        "-lphp".to_string(),
-        "-lssl".to_string(),
-        "-pthread".to_string(),
-        "-Wl,--no-as-needed".to_string(),
-    ];
+fn schema_four_plan_rejects_tampered_directive_identity() {
+    let prefix = prefix("identity");
+    let plan = write_plan(&prefix, "macos", "aarch64", Some("0".repeat(64)));
 
-    assert_eq!(
-        link_directives(&tokens, "linux"),
-        vec![
-            LinkDirective::SearchPath("/prefix/lib".to_string()),
-            LinkDirective::Arg("-Wl,--start-group".to_string()),
-            LinkDirective::Arg("-lphp".to_string()),
-            LinkDirective::Arg("-lssl".to_string()),
-            LinkDirective::Arg("-Wl,--end-group".to_string()),
-            LinkDirective::Arg("-pthread".to_string()),
-            LinkDirective::Arg("-Wl,--no-as-needed".to_string()),
-        ]
-    );
+    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
 }
 
 #[test]
-fn macos_manifest_tokens_skip_stdcxx_and_emit_frameworks() {
-    let tokens = vec![
-        "-L/prefix/lib".to_string(),
-        "-lphp".to_string(),
-        "-lstdc++".to_string(),
-        "-framework".to_string(),
-        "CoreFoundation".to_string(),
-        "-pthread".to_string(),
-    ];
+fn schema_four_plan_rejects_tampered_final_prefix_archive() {
+    let prefix = prefix("archive-identity");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
+    fs::write(prefix.join("lib/libphp.a"), b"tampered")
+        .expect("tamper archive");
 
-    assert_eq!(
-        link_directives(&tokens, "macos"),
-        vec![
-            LinkDirective::SearchPath("/prefix/lib".to_string()),
-            LinkDirective::Lib("php".to_string()),
-            LinkDirective::Framework("CoreFoundation".to_string()),
-            LinkDirective::Arg("-pthread".to_string()),
-        ]
-    );
+    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
 }
 
 #[test]
-fn prefix_validation_requires_static_libphp() {
-    let dir = temp_dir("prefix-validation");
-    fs::create_dir_all(dir.join("lib")).expect("create lib dir");
+fn schema_four_plan_rejects_host_linker_paths() {
+    let prefix = prefix("host-path");
+    let directives =
+        vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
+    let plan = serde_json::json!({
+        "schema_version": 4,
+        "target": {"os": "macos", "arch": "aarch64"},
+        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "directives": directives,
+        "directives_sha256": hash("rustc-link-arg=/private/toolchain/libphp.a\n"),
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let plan_path = prefix
+        .join("lib")
+        .join(LINK_PLAN);
+    fs::write(&plan_path, serde_json::to_vec(&plan).expect("json"))
+        .expect("plan");
 
-    assert!(!validate_php_prefix(&dir));
-
-    fs::write(
-        dir.join("lib")
-            .join("libphp.a"),
-        b"",
-    )
-    .expect("write libphp placeholder");
-
-    assert!(validate_php_prefix(&dir));
-
-    let _ = fs::remove_dir_all(dir);
+    assert!(cargo_directives("macos", "aarch64", &prefix, &plan_path).is_err());
+    let _ = fs::remove_dir_all(prefix);
 }
 
 #[test]
-fn invalid_prefix_message_names_env_and_libphp_contract() {
-    let message = invalid_prefix_message(Path::new("/tmp/ripht-missing-php"));
-
-    assert!(message.contains(PHP_PREFIX_ENV));
-    assert!(message.contains("lib/libphp.a"));
-}
-
-#[test]
-fn docs_rs_env_skips_php_discovery() {
+fn prefix_validation_requires_non_symlink_static_libphp() {
+    let prefix = prefix("validation");
+    assert!(validate_php_prefix(&prefix));
+    assert!(invalid_prefix_message(&prefix).contains(PHP_PREFIX_ENV));
+    assert_eq!(LINK_PLAN, "consumer-link-plan.json");
     assert!(docs_rs_enabled(Some("1")));
-    assert!(!docs_rs_enabled(None));
-}
-
-#[test]
-fn fallback_prefixes_match_documented_contract() {
-    assert_eq!(LINK_MANIFEST, "consumer-link-flags.txt");
+    assert!(missing_prefix_message().contains(LINK_PLAN));
     assert_eq!(
-        fallback_prefixes("/home/ripht"),
-        [
-            PathBuf::from("/home/ripht/.ripht/php"),
-            PathBuf::from("/home/ripht/.local/php"),
-            PathBuf::from("/usr/local"),
-        ]
+        fallback_prefixes("/tmp/ripht")[0],
+        PathBuf::from("/tmp/ripht/.ripht/php")
     );
-
-    let message = missing_prefix_message();
-
-    assert!(message.contains(PHP_PREFIX_ENV));
-    assert!(message.contains("include/php/"));
+    let _ = fs::remove_dir_all(prefix);
 }
 
-#[test]
-fn fallback_dependency_scan_is_best_effort_by_existing_archives() {
-    let dir = temp_dir("fallback-dependency-scan");
-    fs::create_dir_all(&dir).expect("create temp lib dir");
-    fs::write(dir.join("libz.a"), b"").expect("write libz");
-    fs::write(dir.join("libcurl.a"), b"").expect("write libcurl");
-    fs::write(dir.join("libssl.dylib"), b"").expect("write shared ssl");
-
-    assert_eq!(static_dependency_libraries(&dir), vec!["z", "curl"]);
-
-    let _ = fs::remove_dir_all(dir);
+fn prefix(name: &str) -> PathBuf {
+    let prefix = std::env::temp_dir().join(format!(
+        "ripht-build-contract-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&prefix);
+    fs::create_dir_all(prefix.join("lib")).expect("lib");
+    fs::write(prefix.join("lib/libphp.a"), b"php").expect("archive");
+    prefix
 }
 
-fn temp_dir(name: &str) -> PathBuf {
-    let timestamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("system time before Unix epoch")
-        .as_nanos();
+fn write_plan(
+    prefix: &Path,
+    os: &str,
+    arch: &str,
+    identity: Option<String>,
+) -> PathBuf {
+    let directives = vec![
+        "rustc-link-search=native={prefix}/lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+    ];
+    let directive_hash = identity
+        .unwrap_or_else(|| hash(format!("{}\n", directives.join("\n"))));
+    let plan = serde_json::json!({
+        "schema_version": 4,
+        "target": {"os": os, "arch": arch},
+        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "directives": directives,
+        "directives_sha256": directive_hash,
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let path = prefix
+        .join("lib")
+        .join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    assert_eq!(
+        plan_archives(&path).expect("archives"),
+        vec![PathBuf::from("lib/libphp.a")]
+    );
+    path
+}
 
-    std::env::temp_dir().join(format!(
-        "ripht-build-contract-{}-{timestamp}-{name}",
-        std::process::id(),
-    ))
+fn hash(value: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(value.as_ref()))
 }

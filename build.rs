@@ -8,9 +8,8 @@
 //! - `lib/libphp.a` (PHP embed SAPI built as static library)
 //! - `include/php/` (PHP headers for FFI validation)
 //!
-//! If the prefix also contains `lib/consumer-link-flags.txt`, that linker manifest is
-//! used instead of heuristic dependency scanning. This is the preferred path for
-//! Static PHP CLI/Consumer-generated prefixes.
+//! The prefix must contain Consumer's schema-4 `lib/consumer-link-plan.json`. Both Consumer and
+//! ripht consume that exact final-prefix plan; neither guesses linker inputs.
 //!
 //! Configure which PHP build to use via environment variables:
 //! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root
@@ -31,17 +30,14 @@
 //! When `DOCS_RS` is set (docs.rs builds), this script skips all PHP discovery/linking.
 
 use std::env;
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 mod build_contract;
 
 use build_contract::{
-    docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
-    link_directives, missing_prefix_message, parse_manifest_tokens,
-    static_dependency_libraries, validate_php_prefix, LinkDirective,
-    LINK_MANIFEST, PHP_PREFIX_ENV,
+    cargo_directives, docs_rs_enabled, fallback_prefixes,
+    invalid_prefix_message, missing_prefix_message, plan_archives,
+    validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 fn main() {
@@ -70,8 +66,8 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
 
-    let link_flags = lib_dir.join(LINK_MANIFEST);
-    println!("cargo:rerun-if-changed={}", link_flags.display());
+    let link_plan = lib_dir.join(LINK_PLAN);
+    println!("cargo:rerun-if-changed={}", link_plan.display());
 
     let libphp_path = lib_dir.join("libphp.a");
     if !libphp_path.exists() {
@@ -84,15 +80,13 @@ fn main() {
 
     println!("Linking against: {}", libphp_path.display());
 
-    if link_flags.is_file() {
-        println!("Using PHP linker manifest: {}", link_flags.display());
-        emit_link_flags(&link_flags);
-        emit_macos_compiler_runtime();
-    } else {
-        println!("cargo:rustc-link-lib=static=php");
-        link_php_dependencies(&lib_dir);
-        link_platform_libraries();
+    if !link_plan.is_file() {
+        panic!(
+            "RIPHT_LINK_PLAN_REQUIRED: schema-4 Consumer link plan not found at {}; regenerate the static PHP runtime with Consumer.",
+            link_plan.display()
+        );
     }
+    emit_link_plan(&prefix, &link_plan);
 
     compile_sapi_shim(&prefix);
     generate_bindgen_validation(&prefix);
@@ -118,82 +112,18 @@ fn find_php_prefix() -> PathBuf {
     panic!("{}", missing_prefix_message());
 }
 
-fn emit_link_flags(path: &Path) {
-    let manifest =
-        fs::read_to_string(path).expect("failed to read PHP linker manifest");
-    let tokens = parse_manifest_tokens(&manifest);
+fn emit_link_plan(prefix: &Path, path: &Path) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-
-    emit_directives(&link_directives(&tokens, &target_os));
-}
-
-fn emit_macos_compiler_runtime() {
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-
-    if target_os != "macos" {
-        return;
-    }
-
-    let clang = env::var_os("CC").unwrap_or_else(|| "clang".into());
-    let Ok(output) = Command::new(clang)
-        .arg("-print-file-name=libclang_rt.osx.a")
-        .output()
-    else {
-        return;
-    };
-
-    if !output.status.success() {
-        return;
-    }
-
-    let path = String::from_utf8_lossy(&output.stdout)
-        .trim()
-        .to_string();
-
-    if path.is_empty()
-        || path == "libclang_rt.osx.a"
-        || !Path::new(&path).is_file()
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    for archive in plan_archives(path)
+        .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"))
     {
-        return;
+        println!("cargo:rerun-if-changed={}", prefix.join(archive).display());
     }
-
-    println!("cargo:rustc-link-arg={path}");
-}
-
-fn emit_directives(directives: &[LinkDirective]) {
-    for directive in directives {
-        match directive {
-            LinkDirective::SearchPath(path) => {
-                println!("cargo:rustc-link-search=native={path}");
-            }
-            LinkDirective::Lib(lib) => {
-                println!("cargo:rustc-link-lib={lib}");
-            }
-            LinkDirective::Framework(name) => {
-                println!("cargo:rustc-link-lib=framework={name}");
-            }
-            LinkDirective::Arg(arg) => {
-                println!("cargo:rustc-link-arg={arg}");
-            }
-        }
-    }
-}
-
-fn link_php_dependencies(lib_dir: &Path) {
-    for lib in static_dependency_libraries(lib_dir) {
-        println!("cargo:rustc-link-lib=static={lib}");
-    }
-}
-
-fn link_platform_libraries() {
-    #[cfg(target_os = "macos")]
+    for directive in cargo_directives(&target_os, &target_arch, prefix, path)
+        .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"))
     {
-        println!("cargo:rustc-link-lib=resolv");
-        println!("cargo:rustc-link-lib=iconv");
-        println!("cargo:rustc-link-lib=z");
-        println!("cargo:rustc-link-lib=c++");
-        println!("cargo:rustc-link-lib=framework=CoreFoundation");
-        println!("cargo:rustc-link-lib=framework=SystemConfiguration");
+        println!("cargo:{directive}");
     }
 }
 

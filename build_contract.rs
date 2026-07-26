@@ -1,14 +1,40 @@
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
-pub const LINK_MANIFEST: &str = "consumer-link-flags.txt";
+pub const LINK_PLAN: &str = "consumer-link-plan.json";
+const LINK_PLAN_SCHEMA: u32 = 4;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LinkDirective {
-    SearchPath(String),
-    Lib(String),
-    Framework(String),
-    Arg(String),
+#[derive(Deserialize)]
+struct LinkPlan {
+    schema_version: u32,
+    target: LinkTarget,
+    archives: Vec<LinkArchive>,
+    directives: Vec<String>,
+    directives_sha256: String,
+    platform_inputs: PlatformInputs,
+}
+
+#[derive(Deserialize)]
+struct LinkTarget {
+    os: String,
+    arch: String,
+}
+
+#[derive(Deserialize)]
+struct LinkArchive {
+    path: String,
+    sha256: String,
+}
+
+#[derive(Deserialize)]
+struct PlatformInputs {
+    compiler_sha256: String,
+    sdk_sha256: String,
 }
 
 pub fn docs_rs_enabled(value: Option<&str>) -> bool {
@@ -28,219 +54,172 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
 }
 
 pub fn validate_php_prefix(prefix: &Path) -> bool {
-    prefix
-        .join("lib")
-        .join("libphp.a")
-        .exists()
+    regular_file(&prefix.join("lib/libphp.a"))
 }
 
 pub fn missing_prefix_message() -> String {
     format!(
-        "Could not locate a PHP build.\n\
+        "Could not locate a PHP build with a schema-4 Consumer link plan.\n\
          \n\
-         Set {PHP_PREFIX_ENV} to your PHP installation root containing:\n\
-         - lib/libphp.a (PHP embed SAPI)\n\
-         - include/php/ (PHP headers)\n\
-         \n\
-         Build PHP with: ./configure --enable-embed=static --disable-zts"
+         Set {PHP_PREFIX_ENV} to a Consumer static runtime prefix containing:\n\
+         - lib/libphp.a\n\
+         - lib/{LINK_PLAN}\n\
+         - include/php/"
     )
 }
 
 pub fn invalid_prefix_message(prefix: &Path) -> String {
     format!(
         "{PHP_PREFIX_ENV} points to an invalid PHP prefix: {}\n\
-         ripht-php-sapi requires lib/libphp.a at the selected prefix.",
+         ripht-php-sapi requires a non-symlink lib/libphp.a and schema-4 lib/{LINK_PLAN}.",
         prefix.display()
     )
 }
 
-pub fn parse_manifest_tokens(manifest: &str) -> Vec<String> {
-    let dependencies = manifest
-        .lines()
-        .find_map(|line| line.strip_prefix("deps="))
-        .or_else(|| {
-            manifest
-                .lines()
-                .find_map(|line| line.strip_prefix("libs="))
-        })
-        .unwrap_or_default();
-
-    split_shell_words(dependencies)
-        .into_iter()
-        .filter(|token| {
-            !token.starts_with("-L")
-                && token != "-lphp"
-                && token != "libphp.a"
-                && !token.ends_with("/libphp.a")
-        })
-        .collect()
-}
-
-pub fn link_directives(
-    tokens: &[String],
+pub fn cargo_directives(
     target_os: &str,
-) -> Vec<LinkDirective> {
-    if target_os == "linux" {
-        return linux_link_directives(tokens);
+    target_arch: &str,
+    prefix: &Path,
+    plan_path: &Path,
+) -> Result<Vec<String>, String> {
+    let bytes = fs::read(plan_path)
+        .map_err(|error| format!("read {}: {error}", plan_path.display()))?;
+    let plan: LinkPlan = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse {}: {error}", plan_path.display()))?;
+    if plan.schema_version != LINK_PLAN_SCHEMA {
+        return Err(format!(
+            "link plan schema {} is unsupported",
+            plan.schema_version
+        ));
     }
-
-    cargo_link_directives(tokens, target_os)
-}
-
-pub fn split_shell_words(value: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut quote = None;
-
-    for ch in value.chars() {
-        match (quote, ch) {
-            (Some(active), ch) if ch == active => {
-                quote = None;
-            }
-            (Some(_), ch) => current.push(ch),
-            (None, '\'' | '"') => {
-                quote = Some(ch);
-            }
-            (None, ch) if ch.is_whitespace() => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                }
-            }
-            (None, ch) => current.push(ch),
+    if plan.target.os != target_os || plan.target.arch != target_arch {
+        return Err(format!(
+            "link plan targets {}/{} but Cargo targets {target_os}/{target_arch}",
+            plan.target.os, plan.target.arch
+        ));
+    }
+    if plan.archives.is_empty() || plan.directives.is_empty() {
+        return Err(
+            "link plan must declare archives and directives".to_string()
+        );
+    }
+    if !is_sha256(&plan.directives_sha256)
+        || !optional_sha256(
+            &plan
+                .platform_inputs
+                .compiler_sha256,
+        )
+        || !optional_sha256(
+            &plan
+                .platform_inputs
+                .sdk_sha256,
+        )
+        || directives_sha256(&plan.directives) != plan.directives_sha256
+    {
+        return Err(
+            "link plan has invalid directive or platform identity".to_string()
+        );
+    }
+    let mut paths = BTreeSet::new();
+    for archive in &plan.archives {
+        let path = Path::new(&archive.path);
+        if !safe_relative(path)
+            || !archive
+                .path
+                .starts_with("lib/")
+            || !is_sha256(&archive.sha256)
+            || !paths.insert(&archive.path)
+        {
+            return Err(format!(
+                "link plan archive {} is invalid or unavailable",
+                archive.path
+            ));
+        }
+        let archive_path = prefix.join(path);
+        if !regular_file(&archive_path)
+            || sha256_file(&archive_path)? != archive.sha256
+        {
+            return Err(format!(
+                "link plan archive {} is invalid or unavailable",
+                archive.path
+            ));
         }
     }
-
-    if !current.is_empty() {
-        words.push(current);
-    }
-
-    words
-}
-
-pub fn static_dependency_libraries(lib_dir: &Path) -> Vec<&'static str> {
-    PHP_DEPENDENCY_LIBS
+    plan.directives
         .iter()
-        .copied()
-        .filter(|lib| {
-            lib_dir
-                .join(format!("lib{lib}.a"))
-                .exists()
-        })
+        .map(|directive| resolve_directive(directive, prefix))
         .collect()
 }
 
-fn linux_link_directives(tokens: &[String]) -> Vec<LinkDirective> {
-    let mut directives = Vec::new();
-
-    for token in tokens {
-        if token.starts_with("-L") && token.len() > 2 {
-            directives.push(LinkDirective::SearchPath(token[2..].to_string()));
-        }
-    }
-
-    directives.push(LinkDirective::Arg("-Wl,--start-group".to_string()));
-
-    for token in tokens {
-        if token.starts_with("-l") && token.len() > 2 {
-            directives.push(LinkDirective::Arg(token.clone()));
-        }
-    }
-
-    directives.push(LinkDirective::Arg("-Wl,--end-group".to_string()));
-
-    for token in tokens {
-        match token.as_str() {
-            "-pthread" => {
-                directives.push(LinkDirective::Arg("-pthread".to_string()));
-            }
-            token if token.starts_with("-Wl,") => {
-                directives.push(LinkDirective::Arg(token.to_string()));
-            }
-            _ => {}
-        }
-    }
-
-    directives
+pub fn plan_archives(plan_path: &Path) -> Result<Vec<PathBuf>, String> {
+    let bytes = fs::read(plan_path)
+        .map_err(|error| format!("read {}: {error}", plan_path.display()))?;
+    let plan: LinkPlan = serde_json::from_slice(&bytes)
+        .map_err(|error| format!("parse {}: {error}", plan_path.display()))?;
+    Ok(plan
+        .archives
+        .into_iter()
+        .map(|archive| PathBuf::from(archive.path))
+        .collect())
 }
 
-fn cargo_link_directives(
-    tokens: &[String],
-    target_os: &str,
-) -> Vec<LinkDirective> {
-    let mut directives = Vec::new();
-    let mut i = 0;
-
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "-framework" => {
-                if let Some(name) = tokens.get(i + 1) {
-                    directives.push(LinkDirective::Framework(name.clone()));
-                    i += 2;
-                    continue;
-                }
-            }
-            "-pthread" => {
-                directives.push(LinkDirective::Arg("-pthread".to_string()));
-            }
-            token if token.starts_with("-L") && token.len() > 2 => {
-                directives
-                    .push(LinkDirective::SearchPath(token[2..].to_string()));
-            }
-            token if token.starts_with("-l") && token.len() > 2 => {
-                let lib = &token[2..];
-
-                if target_os == "macos" && lib == "stdc++" {
-                    i += 1;
-                    continue;
-                }
-
-                directives.push(LinkDirective::Lib(lib.to_string()));
-            }
-            token => {
-                directives.push(LinkDirective::Arg(token.to_string()));
-            }
-        }
-
-        i += 1;
+fn resolve_directive(directive: &str, prefix: &Path) -> Result<String, String> {
+    if !directive.starts_with("rustc-link-") || directive.contains(['\n', '\r'])
+    {
+        return Err("link plan contains an invalid Cargo directive".to_string());
     }
-
-    directives
+    if directive
+        .split([',', '='])
+        .any(|value| value.contains('/') && !value.starts_with("{prefix}/"))
+        || directive.contains("..")
+    {
+        return Err("link plan contains a host filesystem path".to_string());
+    }
+    let resolved = directive.replace("{prefix}", &prefix.display().to_string());
+    if resolved.contains("{prefix}") || resolved.contains("/Users/") {
+        return Err(
+            "link plan contains an unresolved or machine-specific path"
+                .to_string(),
+        );
+    }
+    Ok(resolved)
 }
 
-const PHP_DEPENDENCY_LIBS: &[&str] = &[
-    "charset",
-    "iconv",
-    "z",
-    "crypto",
-    "ssl",
-    "curl",
-    "xml2",
-    "bz2",
-    "zip",
-    "sqlite3",
-    "pgcommon",
-    "pgport",
-    "pq",
-    "png16",
-    "png",
-    "onig",
-    "gmp",
-    "ncurses",
-    "edit",
-    "icudata",
-    "icuuc",
-    "icuio",
-    "icutu",
-    "icui18n",
-    "brotli",
-    "brotlicommon",
-    "brotlidec",
-    "brotlienc",
-    "cares",
-    "ffi",
-    "lzma",
-    "nghttp2",
-    "sodium",
-    "yaml",
-    "zstd",
-];
+fn safe_relative(path: &Path) -> bool {
+    !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    fs::read(path)
+        .map(|bytes| format!("{:x}", Sha256::digest(bytes)))
+        .map_err(|error| format!("read {}: {error}", path.display()))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+}
+
+fn optional_sha256(value: &str) -> bool {
+    value.is_empty() || is_sha256(value)
+}
+
+fn directives_sha256(directives: &[String]) -> String {
+    let mut digest = Sha256::new();
+    for directive in directives {
+        digest.update(directive);
+        digest.update(b"\n");
+    }
+    format!("{:x}", digest.finalize())
+}

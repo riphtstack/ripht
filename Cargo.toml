@@ -35,6 +35,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_bytes = "0.11"
 rmp-serde = "1"
+sha2 = "0.10"
 criterion = { version = "0.5", features = ["html_reports"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
@@ -49,6 +50,9 @@ harness = false
 [build-dependencies]
 bindgen = "0.72"
 cc = "1.2"
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
 
 [features]
 default = ["serde", "http"]

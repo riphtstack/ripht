@@ -12,9 +12,9 @@ This crate requires PHP built with `--enable-embed=static` (and typically `--dis
 
 [Static PHP CLI](https://github.com/crazywhalecc/static-php-cli) can simplify building PHP with the embed SAPI. For local development, prefer installing the generated prefix at `~/.ripht/php` so multiple Rust/PHP tools can share one static PHP build.
 
-Ripht consumes a PHP installation prefix, not an SPC or Consumer source checkout. A compatible prefix contains `lib/libphp.a`; full shim and bindgen validation also use `include/php/`. Keep SPC work/cache directories outside this repo.
+Ripht consumes a PHP installation prefix, not an SPC or Consumer source checkout. A compatible prefix contains `lib/libphp.a`, `lib/consumer-link-plan.json` (schema 4), and `include/php/`. Keep SPC work/cache directories outside this repo.
 
-Ripht automatically checks `~/.ripht/php` when `RIPHT_PHP_SAPI_PREFIX` is not set. Consumer/static-php-cli prefixes should include `lib/consumer-link-flags.txt`; Ripht consumes that linker manifest when present. Without the manifest, Ripht falls back to best-effort static dependency scanning from the prefix `lib/` directory.
+Ripht automatically checks `~/.ripht/php` when `RIPHT_PHP_SAPI_PREFIX` is not set. Consumer-generated prefixes carry one schema-4 final-prefix link plan; Ripht validates and consumes it directly.
 
 #### Option B: Manual PHP Build
 
