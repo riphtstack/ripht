@@ -176,7 +176,11 @@ fn resolve_directive(
     let values = directive
         .split([',', '='])
         .collect::<Vec<_>>();
-    if directive.contains("..")
+    if directive.starts_with("rustc-link-lib=static=")
+        || values
+            .iter()
+            .any(|value| value.starts_with("-l"))
+        || directive.contains("..")
         || values
             .iter()
             .any(|value| value.contains('/') && !value.starts_with("{prefix}/"))

@@ -112,6 +112,11 @@ fn schema_four_plan_rejects_undeclared_or_escaped_prefix_archives() {
         "rustc-link-arg={prefix}escape/lib/libphp.a",
     );
     assert!(cargo_plan("macos", "aarch64", &prefix, &escaped).is_err());
+    let by_name = write_directive_plan(&prefix, "rustc-link-arg=-lunlisted");
+    assert!(cargo_plan("macos", "aarch64", &prefix, &by_name).is_err());
+    let static_by_name =
+        write_directive_plan(&prefix, "rustc-link-lib=static=unlisted");
+    assert!(cargo_plan("macos", "aarch64", &prefix, &static_by_name).is_err());
     let _ = fs::remove_dir_all(prefix);
 }
 
