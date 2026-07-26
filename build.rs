@@ -35,9 +35,8 @@ use std::path::{Path, PathBuf};
 mod build_contract;
 
 use build_contract::{
-    cargo_directives, docs_rs_enabled, fallback_prefixes,
-    invalid_prefix_message, missing_prefix_message, plan_archives,
-    validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
+    cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
+    missing_prefix_message, validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 fn main() {
@@ -115,14 +114,12 @@ fn find_php_prefix() -> PathBuf {
 fn emit_link_plan(prefix: &Path, path: &Path) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    for archive in plan_archives(path)
-        .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"))
-    {
+    let plan = cargo_plan(&target_os, &target_arch, prefix, path)
+        .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
+    for archive in plan.archives {
         println!("cargo:rerun-if-changed={}", prefix.join(archive).display());
     }
-    for directive in cargo_directives(&target_os, &target_arch, prefix, path)
-        .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"))
-    {
+    for directive in plan.directives {
         println!("cargo:{directive}");
     }
 }

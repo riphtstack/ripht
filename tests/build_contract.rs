@@ -7,9 +7,8 @@ use sha2::{Digest, Sha256};
 mod build_contract;
 
 use build_contract::{
-    cargo_directives, docs_rs_enabled, fallback_prefixes,
-    invalid_prefix_message, missing_prefix_message, plan_archives,
-    validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
+    cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
+    missing_prefix_message, validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 #[test]
@@ -17,8 +16,9 @@ fn schema_four_plan_resolves_only_the_declared_final_prefix() {
     let prefix = prefix("valid");
     let plan = write_plan(&prefix, "macos", "aarch64", None);
 
-    let directives =
-        cargo_directives("macos", "aarch64", &prefix, &plan).expect("plan");
+    let plan = cargo_plan("macos", "aarch64", &prefix, &plan).expect("plan");
+    assert_eq!(plan.archives, vec![PathBuf::from("lib/libphp.a")]);
+    let directives = plan.directives;
 
     assert!(directives
         .iter()
@@ -35,7 +35,7 @@ fn schema_four_plan_rejects_target_identity_mismatch() {
     let prefix = prefix("mismatch");
     let plan = write_plan(&prefix, "linux", "x86_64", None);
 
-    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    assert!(cargo_plan("macos", "aarch64", &prefix, &plan).is_err());
     let _ = fs::remove_dir_all(prefix);
 }
 
@@ -52,7 +52,7 @@ fn schema_four_plan_rejects_symlinked_archives() {
         .expect("symlink");
     let plan = write_plan(&prefix, "macos", "aarch64", None);
 
-    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    assert!(cargo_plan("macos", "aarch64", &prefix, &plan).is_err());
     let _ = fs::remove_dir_all(prefix);
     let _ = fs::remove_file(outside);
 }
@@ -62,7 +62,7 @@ fn schema_four_plan_rejects_tampered_directive_identity() {
     let prefix = prefix("identity");
     let plan = write_plan(&prefix, "macos", "aarch64", Some("0".repeat(64)));
 
-    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    assert!(cargo_plan("macos", "aarch64", &prefix, &plan).is_err());
     let _ = fs::remove_dir_all(prefix);
 }
 
@@ -73,7 +73,7 @@ fn schema_four_plan_rejects_tampered_final_prefix_archive() {
     fs::write(prefix.join("lib/libphp.a"), b"tampered")
         .expect("tamper archive");
 
-    assert!(cargo_directives("macos", "aarch64", &prefix, &plan).is_err());
+    assert!(cargo_plan("macos", "aarch64", &prefix, &plan).is_err());
     let _ = fs::remove_dir_all(prefix);
 }
 
@@ -96,7 +96,22 @@ fn schema_four_plan_rejects_host_linker_paths() {
     fs::write(&plan_path, serde_json::to_vec(&plan).expect("json"))
         .expect("plan");
 
-    assert!(cargo_directives("macos", "aarch64", &prefix, &plan_path).is_err());
+    assert!(cargo_plan("macos", "aarch64", &prefix, &plan_path).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn schema_four_plan_rejects_undeclared_or_escaped_prefix_archives() {
+    let prefix = prefix("archive-operands");
+    let plan =
+        write_directive_plan(&prefix, "rustc-link-arg={prefix}/lib/unlisted.a");
+
+    assert!(cargo_plan("macos", "aarch64", &prefix, &plan).is_err());
+    let escaped = write_directive_plan(
+        &prefix,
+        "rustc-link-arg={prefix}escape/lib/libphp.a",
+    );
+    assert!(cargo_plan("macos", "aarch64", &prefix, &escaped).is_err());
     let _ = fs::remove_dir_all(prefix);
 }
 
@@ -150,10 +165,22 @@ fn write_plan(
         .join("lib")
         .join(LINK_PLAN);
     fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
-    assert_eq!(
-        plan_archives(&path).expect("archives"),
-        vec![PathBuf::from("lib/libphp.a")]
-    );
+    path
+}
+
+fn write_directive_plan(prefix: &Path, directive: &str) -> PathBuf {
+    let plan = serde_json::json!({
+        "schema_version": 4,
+        "target": {"os": "macos", "arch": "aarch64"},
+        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "directives": [directive],
+        "directives_sha256": hash(format!("{directive}\n")),
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let path = prefix
+        .join("lib")
+        .join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
     path
 }
 

@@ -37,6 +37,11 @@ struct PlatformInputs {
     sdk_sha256: String,
 }
 
+pub struct LinkPlanOutput {
+    pub directives: Vec<String>,
+    pub archives: Vec<PathBuf>,
+}
+
 pub fn docs_rs_enabled(value: Option<&str>) -> bool {
     value.is_some()
 }
@@ -76,12 +81,12 @@ pub fn invalid_prefix_message(prefix: &Path) -> String {
     )
 }
 
-pub fn cargo_directives(
+pub fn cargo_plan(
     target_os: &str,
     target_arch: &str,
     prefix: &Path,
     plan_path: &Path,
-) -> Result<Vec<String>, String> {
+) -> Result<LinkPlanOutput, String> {
     let bytes = fs::read(plan_path)
         .map_err(|error| format!("read {}: {error}", plan_path.display()))?;
     let plan: LinkPlan = serde_json::from_slice(&bytes)
@@ -145,35 +150,58 @@ pub fn cargo_directives(
             ));
         }
     }
-    plan.directives
+    let directives = plan
+        .directives
         .iter()
-        .map(|directive| resolve_directive(directive, prefix))
-        .collect()
+        .map(|directive| resolve_directive(directive, prefix, &paths))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LinkPlanOutput {
+        directives,
+        archives: paths
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+    })
 }
 
-pub fn plan_archives(plan_path: &Path) -> Result<Vec<PathBuf>, String> {
-    let bytes = fs::read(plan_path)
-        .map_err(|error| format!("read {}: {error}", plan_path.display()))?;
-    let plan: LinkPlan = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse {}: {error}", plan_path.display()))?;
-    Ok(plan
-        .archives
-        .into_iter()
-        .map(|archive| PathBuf::from(archive.path))
-        .collect())
-}
-
-fn resolve_directive(directive: &str, prefix: &Path) -> Result<String, String> {
+fn resolve_directive(
+    directive: &str,
+    prefix: &Path,
+    archives: &BTreeSet<&String>,
+) -> Result<String, String> {
     if !directive.starts_with("rustc-link-") || directive.contains(['\n', '\r'])
     {
         return Err("link plan contains an invalid Cargo directive".to_string());
     }
-    if directive
+    let values = directive
         .split([',', '='])
-        .any(|value| value.contains('/') && !value.starts_with("{prefix}/"))
-        || directive.contains("..")
+        .collect::<Vec<_>>();
+    if directive.contains("..")
+        || values
+            .iter()
+            .any(|value| value.contains('/') && !value.starts_with("{prefix}/"))
     {
         return Err("link plan contains a host filesystem path".to_string());
+    }
+    for value in values {
+        let Some(path) = value.strip_prefix("{prefix}/") else {
+            continue;
+        };
+        if path == "lib" && directive.starts_with("rustc-link-search=native=") {
+            continue;
+        }
+        let archive = path.to_string();
+        if !archive.starts_with("lib/")
+            || !archive.ends_with(".a")
+            || !safe_relative(Path::new(&archive))
+            || !archives
+                .iter()
+                .any(|declared| declared.as_str() == archive)
+        {
+            return Err(
+                "link plan references an undeclared static archive".to_string()
+            );
+        }
     }
     let resolved = directive.replace("{prefix}", &prefix.display().to_string());
     if resolved.contains("{prefix}") || resolved.contains("/Users/") {

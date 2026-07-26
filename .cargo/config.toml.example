@@ -2,9 +2,9 @@
 [env]
 #### Build
 
-# Path to PHP build root containing lib/libphp.a (REQUIRED)
+# Path to Consumer static runtime root containing lib/libphp.a and lib/consumer-link-plan.json.
 # Omit this when using the recommended ~/.ripht/php fallback.
-# Prefixes may also provide lib/consumer-link-flags.txt for exact static link flags.
+# The schema-4 link plan is required; Ripht does not discover linker inputs.
 #RIPHT_PHP_SAPI_PREFIX = "/path/to/php-prefix"
 
 #### Benchmarking 
