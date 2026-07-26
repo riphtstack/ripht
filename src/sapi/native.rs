@@ -58,6 +58,15 @@ impl Function {
     pub const fn required_num_args(&self) -> u32 {
         self.entry.num_args
     }
+
+    /// The name this entry registers the function under.
+    ///
+    /// Lets a host assert that its own name table and the entries it built from
+    /// that table still agree — the kind of index slip that otherwise registers
+    /// a handler under a neighbour's name and compiles cleanly.
+    pub const fn registered_name(&self) -> *const c_char {
+        self.entry.fname
+    }
 }
 
 pub struct Call<'frame> {
