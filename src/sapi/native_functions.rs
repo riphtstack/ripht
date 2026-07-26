@@ -7,7 +7,14 @@ unsafe extern "C" fn zif_fastcgi_finish_request(
     _execute_data: *mut c_void,
     return_value: *mut zval,
 ) {
-    let finished = std::panic::catch_unwind(callbacks::finish_current_request)
+    if return_value.is_null() {
+        return;
+    }
+
+    let finished =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            callbacks::finish_current_request()
+        }))
         .unwrap_or(false);
 
     (*return_value).set_bool(finished);
@@ -67,6 +74,16 @@ mod tests {
         {
             assert_eq!(entry.num_args, 0);
             assert!(!entry.arg_info.is_null());
+        }
+    }
+
+    #[test]
+    fn fastcgi_finish_request_handler_tolerates_null_return_value() {
+        unsafe {
+            zif_fastcgi_finish_request(
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
         }
     }
 }

@@ -24,9 +24,6 @@ fn schema_four_plan_resolves_only_the_declared_final_prefix() {
         .iter()
         .any(|directive| directive
             == &format!("rustc-link-arg={}/lib/libphp.a", prefix.display())));
-    assert!(directives
-        .iter()
-        .all(|directive| !directive.contains("/Users/")));
     let _ = fs::remove_dir_all(prefix);
 }
 

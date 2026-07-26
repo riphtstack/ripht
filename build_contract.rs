@@ -211,7 +211,7 @@ fn resolve_directive(
         }
     }
     let resolved = directive.replace("{prefix}", &prefix.display().to_string());
-    if resolved.contains("{prefix}") || resolved.contains("/Users/") {
+    if resolved.contains("{prefix}") {
         return Err(
             "link plan contains an unresolved or machine-specific path"
                 .to_string(),

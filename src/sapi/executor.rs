@@ -459,6 +459,10 @@ impl<'sapi> Executor<'sapi> {
         ffi::sapi_globals
             .request_info
             .cookie_data = std::ptr::null_mut();
+
+        ffi::sapi_globals
+            .request_info
+            .request_method = std::ptr::null();
     }
 
     /// Applies per-request INI overrides from the server context.
@@ -501,5 +505,50 @@ impl<'sapi> Executor<'sapi> {
         };
 
         callbacks::register_cli_arg_globals(argv);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_globals_clears_request_local_method_pointer() {
+        unsafe {
+            ffi::sapi_globals
+                .request_info
+                .request_method = c"POST".as_ptr();
+            ffi::sapi_globals
+                .request_info
+                .content_type = c"text/plain".as_ptr();
+            ffi::sapi_globals
+                .request_info
+                .query_string = c"a=b".as_ptr().cast_mut();
+            ffi::sapi_globals
+                .request_info
+                .cookie_data = c"sid=1".as_ptr().cast_mut();
+
+            Executor::cleanup_globals();
+
+            assert!(ffi::sapi_globals
+                .server_context
+                .is_null());
+            assert!(ffi::sapi_globals
+                .request_info
+                .request_method
+                .is_null());
+            assert!(ffi::sapi_globals
+                .request_info
+                .content_type
+                .is_null());
+            assert!(ffi::sapi_globals
+                .request_info
+                .query_string
+                .is_null());
+            assert!(ffi::sapi_globals
+                .request_info
+                .cookie_data
+                .is_null());
+        }
     }
 }

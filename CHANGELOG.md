@@ -22,7 +22,7 @@
 - `CliRequest` now registers CLI-compatible `$argv`/`$argc` globals and
   `$_SERVER` values without relying on PHP embed's query-string argv
   derivation.
-- Build discovery now prefers `lib/consumer-link-flags.txt` when present, fails
+- Build discovery now requires schema-4 `lib/consumer-link-plan.json`, fails
   invalid explicit `RIPHT_PHP_SAPI_PREFIX` values, and keeps docs.rs builds
   from requiring a local PHP prefix.
 
