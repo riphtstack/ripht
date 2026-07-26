@@ -2,7 +2,7 @@
 
 `ripht-server` is the reusable HTTP host boundary for embedded PHP applications. It resolves public paths, streams static representations, defines framed worker messages, and manages bounded worker leases and shutdown state.
 
-The crate is pre-1.0 and currently marked `publish = false` while its host integration is completed.
+The crate is pre-1.0 and prepared for an alpha package release. Companion worker-side crates remain unpublished until their package boundary is finalized.
 
 ## Host runtime
 

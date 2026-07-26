@@ -1,12 +1,16 @@
 [package]
 name = "ripht-server"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 rust-version = "1.95"
 description = "Reusable HTTP host and worker-pool runtime for embedded PHP applications"
 license = "MIT"
 readme = "README.md"
-publish = false
+repository = "https://github.com/jhavenz/ripht-server"
+homepage = "https://github.com/jhavenz/ripht-server"
+documentation = "https://docs.rs/ripht-server"
+keywords = ["php", "http", "server", "worker-pool", "ripht"]
+categories = ["web-programming::http-server"]
 exclude = [".cargo/config.toml"]
 
 [workspace]
@@ -31,7 +35,7 @@ mime = "0.3"
 mime_guess = "2.0"
 percent-encoding = "2.3"
 ripht-php-sapi = { version = "0.2.0-beta.1", path = "../ripht-php-sapi", default-features = false, features = ["http"] }
-ripht-server = { version = "0.1.0", path = "." }
+ripht-server = { version = "0.1.0-alpha.1", path = "." }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 socket2 = "0.6"
