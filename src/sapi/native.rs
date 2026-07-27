@@ -691,6 +691,8 @@ pub unsafe fn set_value(
         return Err(NativeError::MissingReturnValue);
     }
 
+    validate_value_depth(value, 0)?;
+
     unsafe { write_value(return_value, value) }
 }
 
@@ -724,9 +726,27 @@ pub unsafe fn respond_with_value<F>(
 {
     let value = catch_unwind(AssertUnwindSafe(respond))
         .unwrap_or(Err(NativeError::Panic))
-        .unwrap_or(fallback);
+        .unwrap_or_else(|_| fallback.clone());
 
-    let _ = unsafe { set_value(return_value, &value) };
+    let primary = catch_unwind(AssertUnwindSafe(|| unsafe {
+        set_value(return_value, &value)
+    }))
+    .unwrap_or(Err(NativeError::Panic));
+
+    if primary.is_ok() {
+        return;
+    }
+
+    let fallback_write = catch_unwind(AssertUnwindSafe(|| unsafe {
+        set_value(return_value, &fallback)
+    }))
+    .unwrap_or(Err(NativeError::Panic));
+
+    if fallback_write.is_err() {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            set_null(return_value);
+        }));
+    }
 }
 
 /// # Safety
@@ -819,6 +839,32 @@ unsafe fn write_value(
     Ok(())
 }
 
+fn validate_value_depth(value: &PhpValue, depth: usize) -> NativeResult<()> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(NativeError::RecursionLimit);
+    }
+
+    match value {
+        PhpValue::List(values) => {
+            for value in values {
+                validate_value_depth(value, depth + 1)?;
+            }
+        }
+        PhpValue::Array(entries) => {
+            for (_, value) in entries {
+                validate_value_depth(value, depth + 1)?;
+            }
+        }
+        PhpValue::Null
+        | PhpValue::Bool(_)
+        | PhpValue::Int(_)
+        | PhpValue::Float(_)
+        | PhpValue::String(_) => {}
+    }
+
+    Ok(())
+}
+
 fn uninit_zval() -> ReturnValue {
     ReturnValue {
         value: ffi::zend_value { lval: 0 },
@@ -902,5 +948,19 @@ mod tests {
         assert_eq!(call.arg(1).unwrap().as_ptr(), &mut frame[5] as *mut _);
         assert_eq!(call.arg(2).unwrap().as_ptr(), &mut frame[6] as *mut _);
         assert!(call.arg(3).is_none());
+    }
+
+    #[test]
+    fn php_value_write_depth_is_bounded_before_zval_mutation() {
+        let mut value = PhpValue::Null;
+
+        for _ in 0..=MAX_VALUE_DEPTH {
+            value = PhpValue::List(vec![value]);
+        }
+
+        assert!(matches!(
+            validate_value_depth(&value, 0),
+            Err(NativeError::RecursionLimit)
+        ));
     }
 }

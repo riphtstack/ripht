@@ -2,10 +2,12 @@
 //!
 //! Run: `cargo run --example native_function`
 
-use std::os::raw::{c_char, c_void};
+use std::os::raw::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use ripht_php_sapi::native::{Call, Function, ReturnValue};
+use ripht_php_sapi::native::{
+    ArgInfo, Call, Function, NativeType, ReturnValue,
+};
 use ripht_php_sapi::{native, RiphtSapi, SapiConfig, WebRequest};
 
 unsafe extern "C" fn zif_ripht_content_hash(
@@ -38,45 +40,9 @@ unsafe extern "C" fn zif_ripht_content_hash(
     }
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ZendType {
-    ptr: *const c_void,
-    type_mask: u32,
-    _padding: u32,
-}
-
-#[repr(C)]
-struct ArgInfo {
-    name: *const c_char,
-    type_info: ZendType,
-    default_value: *const c_char,
-}
-
-// SAFETY: arginfo rows are immutable process-lifetime static metadata.
-unsafe impl Sync for ArgInfo {}
-
-const IS_STRING: u32 = 6;
-
-const fn string_type() -> ZendType {
-    ZendType {
-        ptr: std::ptr::null(),
-        type_mask: 1 << IS_STRING,
-        _padding: 0,
-    }
-}
-
 static ARGINFO: [ArgInfo; 2] = [
-    ArgInfo {
-        name: std::ptr::null(),
-        type_info: string_type(),
-        default_value: std::ptr::null(),
-    },
-    ArgInfo {
-        name: c"value".as_ptr(),
-        type_info: string_type(),
-        default_value: std::ptr::null(),
-    },
+    ArgInfo::return_type(NativeType::String),
+    ArgInfo::required(c"value".as_ptr(), NativeType::String),
 ];
 
 fn native_functions() -> &'static [Function] {
