@@ -247,6 +247,163 @@ void ripht_sapi_register_cli_args(
     ZVAL_LONG(&global_argc, argc);
     zend_hash_str_update(&EG(symbol_table), "argc", sizeof("argc") - 1, &global_argc);
 }
+
+typedef int (*ripht_array_visit_func)(
+    uint8_t key_kind,
+    const char *key,
+    size_t key_len,
+    uint64_t index,
+    const zval *value,
+    void *ctx
+);
+
+uint32_t ripht_zval_type(const zval *value) {
+    if (value == NULL) {
+        return IS_UNDEF;
+    }
+
+    ZVAL_DEREF(value);
+
+    return Z_TYPE_P(value);
+}
+
+int64_t ripht_zval_long(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_LVAL_P(value);
+}
+
+double ripht_zval_double(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_DVAL_P(value);
+}
+
+const char *ripht_zval_string_ptr(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_STRVAL_P(value);
+}
+
+size_t ripht_zval_string_len(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_STRLEN_P(value);
+}
+
+uint32_t ripht_array_len(const zval *value) {
+    ZVAL_DEREF(value);
+
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_num_elements(Z_ARRVAL_P(value));
+}
+
+int ripht_array_is_list(const zval *value) {
+    ZVAL_DEREF(value);
+
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_array_is_list(Z_ARRVAL_P(value)) ? 1 : 0;
+}
+
+int ripht_array_visit(const zval *value, ripht_array_visit_func visit, void *ctx) {
+    zend_string *key;
+    zend_ulong index;
+    zval *item;
+
+    if (value == NULL || visit == NULL) {
+        return 0;
+    }
+
+    ZVAL_DEREF(value);
+
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return 0;
+    }
+
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(value), index, key, item) {
+        ZVAL_DEREF(item);
+
+        if (key != NULL) {
+            if (!visit(1, ZSTR_VAL(key), ZSTR_LEN(key), 0, item, ctx)) {
+                return 0;
+            }
+        } else if (!visit(0, NULL, 0, index, item, ctx)) {
+            return 0;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return 1;
+}
+
+int ripht_array_init(zval *value, uint32_t capacity) {
+    if (value == NULL) {
+        return 0;
+    }
+
+    array_init_size(value, capacity);
+
+    return 1;
+}
+
+void ripht_zval_set_null(zval *value) {
+    if (value != NULL) {
+        ZVAL_NULL(value);
+    }
+}
+
+void ripht_zval_set_bool(zval *value, uint8_t enabled) {
+    if (value != NULL) {
+        ZVAL_BOOL(value, enabled != 0);
+    }
+}
+
+void ripht_zval_set_long(zval *value, int64_t number) {
+    if (value != NULL) {
+        ZVAL_LONG(value, number);
+    }
+}
+
+void ripht_zval_set_double(zval *value, double number) {
+    if (value != NULL) {
+        ZVAL_DOUBLE(value, number);
+    }
+}
+
+void ripht_zval_set_stringl(zval *value, const char *bytes, size_t len) {
+    if (value != NULL) {
+        ZVAL_STRINGL(value, bytes, len);
+    }
+}
+
+int ripht_array_add_next_zval(zval *array, zval *value) {
+    if (array == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_next_index_insert(Z_ARRVAL_P(array), value) != NULL;
+}
+
+int ripht_array_add_index_zval(zval *array, uint64_t index, zval *value) {
+    if (array == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_index_update(Z_ARRVAL_P(array), index, value) != NULL;
+}
+
+int ripht_array_add_assoc_zval(zval *array, const char *key, size_t key_len, zval *value) {
+    if (array == NULL || key == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_str_update(Z_ARRVAL_P(array), key, key_len, value) != NULL;
+}
 "#,
     )
     .expect("Failed to write SAPI shim");

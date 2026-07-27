@@ -6,7 +6,7 @@
 #![allow(non_camel_case_types)]
 #![allow(non_snake_case)]
 
-use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
+use std::os::raw::{c_char, c_double, c_int, c_uchar, c_uint, c_void};
 
 pub const SUCCESS: c_int = 0;
 pub const FAILURE: c_int = -1;
@@ -18,10 +18,17 @@ pub const ZEND_INI_USER: c_int = 1;
 pub const ZEND_INI_SYSTEM: c_int = 4;
 pub const ZEND_INI_STAGE_RUNTIME: c_int = 16;
 
+pub const IS_UNDEF: u32 = 0;
+pub const IS_NULL: u32 = 1;
 pub const IS_FALSE: u32 = 2;
 pub const IS_TRUE: u32 = 3;
 pub const IS_LONG: u32 = 4;
+pub const IS_DOUBLE: u32 = 5;
+pub const IS_STRING: u32 = 6;
 pub const IS_STRING_EX: u32 = 6 | (1 << 2);
+pub const IS_ARRAY: u32 = 7;
+pub const IS_OBJECT: u32 = 8;
+pub const IS_REFERENCE: u32 = 10;
 
 #[cfg(unix)]
 pub type uid_t = libc::uid_t;
@@ -73,7 +80,7 @@ impl zval {
     }
 
     pub unsafe fn set_null(&mut self) {
-        self.type_info = 1;
+        self.type_info = IS_NULL;
     }
 
     pub fn ztype(&self) -> u32 {
@@ -125,6 +132,17 @@ pub unsafe fn call_arg_unchecked(
 
     base.add(5 + n - 1)
 }
+
+pub type ripht_array_visit_func = Option<
+    unsafe extern "C" fn(
+        key_kind: c_uchar,
+        key: *const c_char,
+        key_len: usize,
+        index: u64,
+        value: *const zval,
+        ctx: *mut c_void,
+    ) -> c_int,
+>;
 
 #[repr(C)]
 pub struct HashTable {
@@ -540,6 +558,43 @@ extern "C" {
     );
     pub fn ripht_sapi_set_skip_shebang(skip: u8);
     pub fn ripht_sapi_disable_script_chdir();
+    pub fn ripht_zval_type(value: *const zval) -> u32;
+    pub fn ripht_zval_long(value: *const zval) -> i64;
+    pub fn ripht_zval_double(value: *const zval) -> f64;
+    pub fn ripht_zval_string_ptr(value: *const zval) -> *const c_char;
+    pub fn ripht_zval_string_len(value: *const zval) -> usize;
+    pub fn ripht_array_len(value: *const zval) -> u32;
+    pub fn ripht_array_is_list(value: *const zval) -> c_int;
+    pub fn ripht_array_visit(
+        value: *const zval,
+        visit: ripht_array_visit_func,
+        ctx: *mut c_void,
+    ) -> c_int;
+    pub fn ripht_array_init(value: *mut zval, capacity: u32) -> c_int;
+    pub fn ripht_zval_set_null(value: *mut zval);
+    pub fn ripht_zval_set_bool(value: *mut zval, enabled: u8);
+    pub fn ripht_zval_set_long(value: *mut zval, number: i64);
+    pub fn ripht_zval_set_double(value: *mut zval, number: f64);
+    pub fn ripht_zval_set_stringl(
+        value: *mut zval,
+        bytes: *const c_char,
+        len: usize,
+    );
+    pub fn ripht_array_add_next_zval(
+        array: *mut zval,
+        value: *mut zval,
+    ) -> c_int;
+    pub fn ripht_array_add_index_zval(
+        array: *mut zval,
+        index: u64,
+        value: *mut zval,
+    ) -> c_int;
+    pub fn ripht_array_add_assoc_zval(
+        array: *mut zval,
+        key: *const c_char,
+        key_len: usize,
+        value: *mut zval,
+    ) -> c_int;
     pub fn zend_stream_init_filename(
         handle: *mut zend_file_handle,
         filename: *const c_char,
