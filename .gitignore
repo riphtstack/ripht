@@ -5,4 +5,3 @@ target/
 !.gitignore
 !.cargo/
 .cargo/*
-!.cargo/config.toml
