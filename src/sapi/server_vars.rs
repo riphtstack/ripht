@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct ServerVars {
     cookie: Option<String>,
     vars: Vec<(String, String)>,
-    cli_argv: Option<Vec<String>>,
+    cli_argv: Option<Vec<Vec<u8>>>,
     content_type: Option<String>,
     query_string: Option<String>,
     request_method: Option<String>,
@@ -206,10 +206,17 @@ impl ServerVars {
         self.set("HTTP_COOKIE", cookie_str)
     }
 
+    /// Sets the CLI argument vector.
+    ///
+    /// Takes bytes rather than `String` because an operating system argument is
+    /// a byte string: PHP hands `$argv` entries straight through, and a caller
+    /// that has to spell them as UTF-8 first has already lost anything that was
+    /// not. `&str` and `String` still satisfy the bound, so ordinary callers read
+    /// the same as before.
     pub fn cli_argv<I, S>(&mut self, args: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Into<Vec<u8>>,
     {
         self.cli_argv = Some(
             args.into_iter()
@@ -266,12 +273,6 @@ impl ServerVars {
     }
 
     pub fn into_cstring_pairs(self) -> ServerVarsCString {
-        let cli_argv = self.cli_argv.map(|args| {
-            args.into_iter()
-                .map(String::into_bytes)
-                .collect()
-        });
-
         let vars: Vec<(CString, CString)> = self
             .vars
             .into_iter()
@@ -298,7 +299,7 @@ impl ServerVars {
 
         ServerVarsCString {
             vars,
-            cli_argv,
+            cli_argv: self.cli_argv,
             content_type,
             query_string,
             cookie,

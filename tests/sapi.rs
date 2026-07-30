@@ -1687,6 +1687,45 @@ fn cli_request_populates_argv_and_argc_like_php_cli() {
     assert_eq!(json["global_argc"], 4);
 }
 
+/// An argument is a byte string, not text.
+///
+/// The CLI argv registration was `Into<String>` at its public edge while every
+/// layer beneath it -- `ServerVarsCString`, `register_cli_arg_globals`, and the C
+/// shim's ptr+len pairs -- already carried bytes. A host holding an `OsString`
+/// therefore had to narrow it lossily to say it, and PHP received U+FFFD where
+/// the caller had given a stray byte.
+#[test]
+fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("cli_argv_bytes.php");
+
+    let exec = CliRequest::new()
+        .with_arg(b"pkg-\xff".to_vec())
+        .with_arg("plain")
+        .build(&script_path)
+        .expect("failed to build CLI request");
+
+    let result = php
+        .execute(exec)
+        .expect("cli_argv_bytes.php execution failed");
+
+    assert_eq!(result.status_code(), 200);
+
+    let body = result.body_string();
+    let lines = body.lines().collect::<Vec<_>>();
+
+    assert_eq!(
+        lines.get(1).copied(),
+        Some("1=706b672dff"),
+        "the stray byte did not survive: {body}"
+    );
+    assert_eq!(
+        lines.get(2).copied(),
+        Some("2=706c61696e"),
+        "a plain argument beside it was disturbed: {body}"
+    );
+}
+
 #[test]
 fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
     let php = RiphtSapi::instance();

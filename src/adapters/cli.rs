@@ -36,7 +36,7 @@ impl std::fmt::Display for CliRequestError {
 #[derive(Debug, Clone)]
 pub struct CliRequest {
     stdin: Vec<u8>,
-    argv: Vec<String>,
+    argv: Vec<Vec<u8>>,
     working_dir: Option<PathBuf>,
     env_vars: Vec<(String, String)>,
     ini_overrides: Vec<(String, String)>,
@@ -68,8 +68,13 @@ impl CliRequest {
         Self::default()
     }
 
+    /// Appends one CLI argument.
+    ///
+    /// Bytes, not `String` -- see [`ServerVars::cli_argv`]. `&str` and `String`
+    /// satisfy the bound, so string callers are unaffected; a caller holding an
+    /// `OsString` passes `into_vec()` and keeps every byte the shell gave it.
     #[must_use]
-    pub fn with_arg(mut self, s: impl Into<String>) -> Self {
+    pub fn with_arg(mut self, s: impl Into<Vec<u8>>) -> Self {
         self.argv.push(s.into());
         self
     }
@@ -78,7 +83,7 @@ impl CliRequest {
     pub fn with_args<I, S>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: Into<Vec<u8>>,
     {
         self.argv.extend(
             iter.into_iter()
@@ -177,9 +182,13 @@ impl CliRequest {
         let script_invocation = script_path
             .to_string_lossy()
             .into_owned();
-        let argv = std::iter::once(script_invocation.clone())
-            .chain(self.argv.iter().cloned())
-            .collect::<Vec<_>>();
+        let argv = std::iter::once(
+            script_invocation
+                .clone()
+                .into_bytes(),
+        )
+        .chain(self.argv.iter().cloned())
+        .collect::<Vec<_>>();
 
         let mut vars = ServerVars::cli_defaults();
 
