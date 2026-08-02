@@ -84,15 +84,14 @@ async fn serve(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let resolver = ServeResolver::new(&root, &ResolverConfig::default())?;
     let command = WorkerCommand::new(std::env::current_exe()?)?.arg("--worker");
-    let config = PoolConfig::new(
-        WorkerCount::Fixed(NonZeroU32::MIN),
-        NonZeroU32::new(128).ok_or("queue capacity")?,
-        NonZeroU32::new(1_000_000).ok_or("request limit")?,
-        Duration::from_secs(30),
-        Duration::from_secs(5),
-        Duration::from_millis(100),
-        RestartPolicy::OnCrash,
-    )?;
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::new(128).ok_or("queue capacity")?)
+        .max_requests(NonZeroU32::new(1_000_000).ok_or("request limit")?)
+        .request_timeout(Duration::from_secs(30))
+        .startup_timeout(Duration::from_secs(5))
+        .shutdown_grace(Duration::from_millis(100))
+        .restart(RestartPolicy::OnCrash)
+        .build()?;
     let runtime = Arc::new(
         HostRuntime::start(
             config,

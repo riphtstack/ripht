@@ -825,15 +825,16 @@ echo json_encode([
 
     let resolver = ServeResolver::new(temp.path(), &ResolverConfig::default())?;
     let command = WorkerCommand::new(std::env::current_exe()?)?.arg("--worker");
-    let pool = PoolConfig::new(
-        WorkerCount::Fixed(NonZeroU32::new(1).ok_or("worker count")?),
-        NonZeroU32::new(1).ok_or("queue capacity")?,
-        NonZeroU32::new(100).ok_or("request limit")?,
-        Duration::from_secs(3),
-        Duration::from_secs(1),
-        Duration::from_millis(50),
-        RestartPolicy::OnCrash,
-    )?;
+    let pool = PoolConfig::builder(WorkerCount::Fixed(
+        NonZeroU32::new(1).ok_or("worker count")?,
+    ))
+    .queue(NonZeroU32::new(1).ok_or("queue capacity")?)
+    .max_requests(NonZeroU32::new(100).ok_or("request limit")?)
+    .request_timeout(Duration::from_secs(3))
+    .startup_timeout(Duration::from_secs(1))
+    .shutdown_grace(Duration::from_millis(50))
+    .restart(RestartPolicy::OnCrash)
+    .build()?;
     let runtime = Arc::new(
         HostRuntime::start(
             pool,
