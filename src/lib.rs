@@ -17,7 +17,7 @@
 //!   ▼
 //! ServeResolver ── ServePlan::StaticFile ──► static_response ──► client
 //!   │
-//!   └─ ServePlan::FrontController / ScriptFile
+//!   └─ ServePlan::PhpFrontController / PhpScriptFile
 //!        │  RuntimeAdapter::project (your code)
 //!        ▼
 //!   HostRuntime ── framed protocol ──► worker process pool

@@ -4,27 +4,49 @@
 //!
 //! Every frame is a 4-byte **big-endian u32 length prefix** followed by
 //! that many bytes of **JSON**, flushed per frame. Frames larger than
-//! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Any language that
-//! can read stdin and parse JSON can implement a worker.
+//! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Enum frames carry a
+//! serde tag: `{"kind": "<snake_case variant>", ...}` — input kinds are
+//! `request` and `control`; response kinds are `head`, `body`, `flush`,
+//! `response_end`, `response_abort`, and `request_done`.
+//!
+//! Two encoding facts trip non-Rust implementations:
+//!
+//! - **Body bytes are a JSON array of integers 0-255**, not a base64
+//!   string (that array is why
+//!   [`worker_body_frame_chunk_capacity_with_limit`] divides by four —
+//!   `"255,"` is four characters per byte in the worst case).
+//! - The worker's **stdout carries frames exclusively** — one stray print
+//!   corrupts framing and fails the request. Log to **stderr**, which the
+//!   host leaves inherited.
 //!
 //! # Handshake and request flow
 //!
 //! ```text
-//! host → worker   WorkerInit { slot_id, generation, init }        (stdin)
-//! worker → host   WorkerReady { protocol, identity }              (stdout)
-//! host → worker   WorkerInputFrame::Request { request_id, payload }
+//! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
+//! worker → host   WorkerReady { protocol, identity }                     (stdout)
+//! host → worker   WorkerInputFrame::Request { request_id, identity,
+//!                                             deadline_remaining_ns, payload }
 //! worker → host   WorkerResponseFrame::Head { status, headers, .. }
 //!                 WorkerResponseFrame::Body { bytes, .. }*
 //!                 WorkerResponseFrame::ResponseEnd { .. }
 //!                 WorkerResponseFrame::RequestDone { report, .. }
 //! ```
 //!
-//! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`]; identity
+//! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`] (a worker should
+//! refuse a mismatched `WorkerInit.protocol` too); identity
 //! (slot + generation + pid) rides every response frame and is validated
 //! against the lease. [`ResponseSequence`](crate::ResponseSequence)
 //! enforces Head → Body* → ResponseEnd → RequestDone ordering
 //! (`Flush` may interleave with `Body`; `ResponseAbort` replaces the tail
 //! on failure).
+//!
+//! # Shutdown
+//!
+//! Graceful stop is **stdin close**: the host closes the worker's stdin
+//! and expects it to exit on clean EOF; after the pool's shutdown grace it
+//! is SIGKILLed. No SIGTERM is ever sent to workers — a worker's read
+//! loop ending on EOF (as `examples/echo_host.rs` models) *is* the
+//! shutdown handler.
 
 use std::fmt;
 use std::io::{self, Read, Write};

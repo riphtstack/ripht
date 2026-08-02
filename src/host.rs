@@ -38,8 +38,11 @@ use crate::{
 /// finish() → response                   once, after RequestDone
 /// ```
 ///
-/// Frames arriving at `emit` are already identity- and sequence-validated —
-/// `Head`, then `Body`*, then `RequestDone`.
+/// Frames arriving at `emit` are already identity- and sequence-validated:
+/// `Head`, `Body`* (with `Flush` possibly interleaved), then
+/// `ResponseEnd` — the complete-the-HTTP-response signal while worker
+/// cleanup continues — or `ResponseAbort` on failure, then `RequestDone`.
+/// Handle the frames you care about and ignore the rest.
 ///
 /// # Examples
 ///
@@ -241,9 +244,12 @@ where
     ///
     /// # Errors
     ///
-    /// [`RuntimeError::WorkerCommandCount`](crate::RuntimeError) on the
-    /// count mismatch; spawn, handshake, and protocol failures surface as
-    /// their respective [`RuntimeError`](crate::RuntimeError) variants.
+    /// [`RuntimeError::MissingCommands`](crate::RuntimeError) for an empty
+    /// command list, [`RuntimeError::TooManyCommands`](crate::RuntimeError)
+    /// past `u32::MAX`, [`RuntimeError::WorkerCommandCount`](crate::RuntimeError)
+    /// on the count mismatch; spawn, handshake, and protocol failures
+    /// surface as their respective [`RuntimeError`](crate::RuntimeError)
+    /// variants.
     pub async fn start(
         config: PoolConfig,
         commands: Vec<WorkerCommand>,

@@ -12,9 +12,11 @@
 //!                                  └── JoinSet<SlotExit> reaps slot tasks
 //! ```
 //!
-//! Failure handling is intent-based: every stop/spawn is an `OperationId`d
-//! intent recorded in the `FailureLedger` until the matching event resolves
-//! it — shutdown cannot report success while any intent is unresolved.
+//! Failure handling is intent-based: stops and spawns carry `OperationId`s
+//! (spawn intents tracked in `pending_spawns`), and the `FailureLedger`
+//! records the ones that FAIL until a later success resolves them —
+//! shutdown reports success only once the ledger is empty and every slot
+//! has drained.
 
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64};

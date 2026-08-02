@@ -142,7 +142,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    // Request loop: Head -> Body -> RequestDone per request.
+    // Request loop: Head -> Body* -> ResponseEnd -> RequestDone per request.
     while let Some(frame) = read_frame::<WorkerInputFrame<EchoPayload>>(&mut stdin)? {
         let WorkerInputFrame::Request {
             request_id,
