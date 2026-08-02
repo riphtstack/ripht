@@ -129,8 +129,12 @@ fn compile_sapi_shim(php_prefix: &Path) {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let Some(include_dir) = php_include_dir(php_prefix) else {
-        println!("cargo:warning=PHP headers not found, skipping SAPI shim");
-        return;
+        panic!(
+            "RIPHT_SAPI_SHIM_REQUIRED: PHP headers not found under {} (include/php/ or php/ with main/SAPI.h).\n\
+             The SAPI shim is mandatory for linking; a prefix without headers cannot build this crate.\n\
+             Docs-only builds set DOCS_RS=1, which skips PHP discovery entirely.",
+            php_prefix.display()
+        );
     };
 
     let shim_path = out_dir.join("ripht_sapi_shim.c");

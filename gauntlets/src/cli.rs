@@ -110,7 +110,11 @@ fn execute_ripht_cli(case: &GauntletCase) -> RuntimeResult {
         request = request.with_arg(*arg);
     }
 
-    let ctx = match request.build(case.script_path()) {
+    // Mirror the php_cli invocation exactly — run from the scripts directory
+    // with the relative script name — so cwd and argv[0] compare 1:1.
+    let _cwd = RestoreCwd::enter(scripts_dir());
+
+    let ctx = match request.build(case.script) {
         Ok(ctx) => ctx,
         Err(err) => {
             return RuntimeResult::failure(
@@ -370,6 +374,25 @@ struct PhpCliBinary {
 enum PhpCliDiscoveryError {
     Missing(String),
     InvalidExplicit(String),
+}
+
+/// Restores the process working directory when the parity invocation ends.
+struct RestoreCwd(Option<PathBuf>);
+
+impl RestoreCwd {
+    fn enter(target: PathBuf) -> Self {
+        let previous = env::current_dir().ok();
+        let _ = env::set_current_dir(target);
+        Self(previous)
+    }
+}
+
+impl Drop for RestoreCwd {
+    fn drop(&mut self) {
+        if let Some(previous) = self.0.take() {
+            let _ = env::set_current_dir(previous);
+        }
+    }
 }
 
 impl PhpCliDiscoveryError {

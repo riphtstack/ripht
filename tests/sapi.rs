@@ -1712,7 +1712,9 @@ fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
     assert_eq!(result.status_code(), 200);
 
     let body = result.body_string();
-    let lines = body.lines().collect::<Vec<_>>();
+    let lines = body
+        .lines()
+        .collect::<Vec<_>>();
 
     assert_eq!(
         lines.get(1).copied(),

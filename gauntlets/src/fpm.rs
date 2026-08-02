@@ -258,8 +258,25 @@ impl FpmAdapter {
 
 impl Drop for FpmAdapter {
     fn drop(&mut self) {
+        // SIGTERM lets the php-fpm master reap its pool workers; SIGKILL
+        // orphans them, and an orphaned worker keeps inherited descriptors
+        // open, wedging any pipeline still reading this process's output.
         if matches!(self.process.try_wait(), Ok(None)) {
-            let _ = self.process.kill();
+            unsafe {
+                libc::kill(self.process.id() as libc::pid_t, libc::SIGTERM);
+            }
+
+            for _ in 0..40 {
+                if !matches!(self.process.try_wait(), Ok(None)) {
+                    break;
+                }
+
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            if matches!(self.process.try_wait(), Ok(None)) {
+                let _ = self.process.kill();
+            }
         }
 
         let _ = self.process.wait();
