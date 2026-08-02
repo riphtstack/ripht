@@ -70,7 +70,8 @@ impl CliRequest {
 
     /// Appends one CLI argument.
     ///
-    /// Bytes, not `String` -- see [`ServerVars::cli_argv`]. `&str` and `String`
+    /// Bytes, not `String` -- argv carries raw bytes end to end (the internal
+    /// `ServerVars::cli_argv` path is byte-exact). `&str` and `String`
     /// satisfy the bound, so string callers are unaffected; a caller holding an
     /// `OsString` passes `into_vec()` and keeps every byte the shell gave it.
     #[must_use]
