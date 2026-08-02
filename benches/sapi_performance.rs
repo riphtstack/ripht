@@ -3,7 +3,7 @@
 //! # Usage
 //!
 //! ```bash
-//! cargo bench --bench sapi_comparison
+//! cargo bench --bench sapi_performance
 //! ```
 //!
 //! # Environment Variables

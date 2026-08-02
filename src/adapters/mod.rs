@@ -4,7 +4,7 @@ pub mod web;
 use std::path::Path;
 
 pub use cli::{CliRequest, CliRequestError};
-pub use web::{Method, WebRequest, WebRequestError};
+pub use web::{InvalidMethod, Method, WebRequest, WebRequestError};
 
 #[cfg(feature = "http")]
 pub use web::{from_http_parts, from_http_request};

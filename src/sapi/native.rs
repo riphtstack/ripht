@@ -28,6 +28,7 @@ const MAY_BE_ANY: u32 = (1 << 18) - 1;
 pub type NativeResult<T> = Result<T, NativeError>;
 
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum NativeError {
     #[error("PHP did not provide an execute_data call frame")]
     MissingCallFrame,
@@ -35,6 +36,8 @@ pub enum NativeError {
     MissingReturnValue,
     #[error("argument #{index} is missing")]
     MissingArgument { index: usize },
+    #[error("expected {expected} argument(s), got {actual}")]
+    ArgumentCountMismatch { expected: u32, actual: u32 },
     #[error("argument #{index} must be {expected}, got {actual}")]
     TypeMismatch {
         index: usize,
@@ -390,6 +393,10 @@ impl<'frame> Call<'frame> {
         self.num_args
     }
 
+    /// Returns the raw slot for argument `n`.
+    ///
+    /// Arguments are **1-based**, matching PHP's call-frame convention:
+    /// `arg(1)` is the first argument, and `arg(0)` always returns `None`.
     pub fn arg(&self, n: usize) -> Option<NonNull<ReturnValue>> {
         if n == 0 || n as u32 > self.num_args {
             return None;
@@ -399,23 +406,27 @@ impl<'frame> Call<'frame> {
         NonNull::new(unsafe { ffi::call_arg_unchecked(self.execute_data, n) })
     }
 
+    /// Returns a typed view of argument `n` (1-based; see [`Call::arg`]).
     pub fn arg_value(&'frame self, n: usize) -> NativeResult<ZvalRef<'frame>> {
         self.arg(n)
             .map(ZvalRef::new)
             .ok_or(NativeError::MissingArgument { index: n })
     }
 
+    /// Fails with [`NativeError::ArgumentCountMismatch`] unless PHP passed
+    /// exactly `expected` arguments.
     pub fn expect_argc(&self, expected: u32) -> NativeResult<()> {
         if self.num_args == expected {
             Ok(())
         } else {
-            Err(NativeError::ValueTypeMismatch {
-                expected: "expected argument count",
-                actual: "different argument count",
+            Err(NativeError::ArgumentCountMismatch {
+                expected,
+                actual: self.num_args,
             })
         }
     }
 
+    /// Returns argument `n` as raw bytes (1-based; see [`Call::arg`]).
     pub fn arg_string(&'frame self, n: usize) -> Option<&'frame [u8]> {
         self.arg_value(n)
             .ok()?
@@ -487,6 +498,13 @@ impl<'frame> ZvalRef<'frame> {
         }
     }
 
+    /// Returns the raw bytes of a PHP string argument.
+    ///
+    /// The borrow is tied to `'frame`, the active native call: the argument
+    /// zval is owned by PHP's call frame for exactly that duration, so the
+    /// slice can never outlive the zend_string it points into. Nothing
+    /// mutates an argument string during the call — the bridge takes no
+    /// `&mut` path to arguments.
     pub fn bytes(&self) -> NativeResult<&'frame [u8]> {
         if self.kind() != ffi::IS_STRING {
             return Err(NativeError::ValueTypeMismatch {

@@ -7,7 +7,14 @@ use super::result::ExecutionResult;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OutputAction {
+    /// Keep the chunk: it stays in the buffered [`ExecutionResult`] body in
+    /// addition to whatever the hook did with it.
+    ///
+    /// [`ExecutionResult`]: crate::execution::ExecutionResult
     Continue,
+    /// The hook consumed the chunk: it is dropped from the buffered result
+    /// body. This does **not** stop script execution or further output —
+    /// it only controls buffering of this chunk.
     Done,
 }
 
@@ -60,7 +67,14 @@ pub trait ExecutionHooks {
         let _ = success;
     }
 
-    /// Called when PHP writes to its output buffer.
+    /// Called with the complete buffered output after the request finishes.
+    ///
+    /// The return value decides whether the chunk stays in the buffered
+    /// [`ExecutionResult`] body ([`OutputAction::Continue`]) or is treated
+    /// as consumed and dropped from it ([`OutputAction::Done`]); it never
+    /// affects script execution itself.
+    ///
+    /// [`ExecutionResult`]: crate::execution::ExecutionResult
     fn on_output(&mut self, data: &[u8]) -> OutputAction {
         let _ = data;
 

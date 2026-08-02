@@ -7,8 +7,11 @@
 //! - **Threading**: NTS build only. One request executes at a time.
 //! - **Context lifetime**: `sapi_globals.server_context` is valid only during
 //!   request execution (between `php_request_startup` and `php_request_shutdown`).
-//! - **Panic safety**: Callbacks wrap Rust code in `catch_unwind` to prevent
-//!   unwinding across FFI.
+//! - **Panic safety**: Callbacks wrap Rust code in `catch_unwind` (via
+//!   [`contain_panic`]) to prevent unwinding across FFI. A contained panic is
+//!   recorded on the active [`ServerContext`] and the callback returns its
+//!   default value; hosts observe the recordings through
+//!   `ExecutionResult::callback_panics` and `ExecutionReport::callback_panics`.
 //! - **Pointer validity**: PHP-provided pointers are valid for the callback duration.
 
 #![allow(clippy::missing_safety_doc)]
@@ -45,9 +48,35 @@ pub(crate) unsafe fn get_context() -> Option<*mut ServerContext> {
     Some(ptr)
 }
 
+/// Panic boundary for callback bodies.
+///
+/// Runs `body` under `catch_unwind` so a panic never crosses into C. A
+/// contained panic is recorded on the active [`ServerContext`] under `site`
+/// — the recording itself is panic-guarded, best effort — and `default` is
+/// returned in the body's place.
+unsafe fn contain_panic<T>(
+    site: &'static str,
+    default: T,
+    body: impl FnOnce() -> T,
+) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(ctx_ptr) = get_context() {
+                        (*ctx_ptr).record_callback_panic(site);
+                    }
+                }));
+
+            default
+        }
+    }
+}
+
 pub fn finish_current_request() -> bool {
-    let result =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+    unsafe {
+        contain_panic("finish_current_request", false, || {
             let Some(ctx_ptr) = get_context() else {
                 return false;
             };
@@ -63,9 +92,8 @@ pub fn finish_current_request() -> bool {
             }
 
             (*ctx_ptr).finalize_response_early()
-        }));
-
-    result.unwrap_or(false)
+        })
+    }
 }
 
 #[no_mangle]
@@ -102,7 +130,7 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
         return 0;
     }
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_ub_write", 0, || {
         if ffi::sapi_globals.headers_sent == 0 {
             ffi::sapi_send_headers();
         }
@@ -117,15 +145,13 @@ pub unsafe extern "C" fn ripht_sapi_ub_write(
         trace!(bytes_written = str_length, "Output captured");
 
         (*ctx_ptr).write_output(bytes)
-    }));
-
-    result.unwrap_or(0)
+    })
 }
 
 /// Flush output callback.
 #[no_mangle]
 pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_flush", (), || {
         #[cfg(feature = "tracing")]
         trace!("Flush called");
 
@@ -138,7 +164,7 @@ pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
         };
 
         (*ctx_ptr).flush();
-    }));
+    });
 }
 
 #[no_mangle]
@@ -147,7 +173,7 @@ pub unsafe extern "C" fn ripht_sapi_header_handler(
     _op: c_int,
     _sapi_headers: *mut ffi::sapi_headers_struct,
 ) -> c_int {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_header_handler", 0, || {
         let Some(ctx_ptr) = get_context() else {
             return ffi::SAPI_HEADER_ADD;
         };
@@ -157,9 +183,7 @@ pub unsafe extern "C" fn ripht_sapi_header_handler(
         }
 
         ffi::SAPI_HEADER_ADD
-    }));
-
-    result.unwrap_or(0)
+    })
 }
 
 /// Send all response headers callback.
@@ -171,38 +195,40 @@ pub unsafe extern "C" fn ripht_sapi_send_headers(
         return ffi::SAPI_HEADER_SEND_FAILED;
     }
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(ctx_ptr) = get_context() else {
-            return ffi::SAPI_HEADER_SEND_FAILED;
-        };
-
-        let status = (*sapi_headers).http_response_code;
-        let status_code: u16 =
-            if !(HTTP_STATUS_MIN..=HTTP_STATUS_MAX).contains(&status) {
-                HTTP_STATUS_FALLBACK
-            } else {
-                status as u16
+    contain_panic(
+        "ripht_sapi_send_headers",
+        ffi::SAPI_HEADER_SEND_FAILED,
+        || {
+            let Some(ctx_ptr) = get_context() else {
+                return ffi::SAPI_HEADER_SEND_FAILED;
             };
 
-        if !(*ctx_ptr).start_headers(status_code) {
-            return ffi::SAPI_HEADER_SENT_SUCCESSFULLY;
-        }
+            let status = (*sapi_headers).http_response_code;
+            let status_code: u16 =
+                if !(HTTP_STATUS_MIN..=HTTP_STATUS_MAX).contains(&status) {
+                    HTTP_STATUS_FALLBACK
+                } else {
+                    status as u16
+                };
 
-        // Iterate PHP's header list
-        let mut elem = (*sapi_headers).headers.head;
-        while !elem.is_null() {
-            let header_ptr =
-                (*elem).data.as_ptr() as *mut ffi::sapi_header_struct;
-            ripht_sapi_send_header(header_ptr, std::ptr::null_mut());
-            elem = (*elem).next;
-        }
+            if !(*ctx_ptr).start_headers(status_code) {
+                return ffi::SAPI_HEADER_SENT_SUCCESSFULLY;
+            }
 
-        (*ctx_ptr).finalize_headers();
+            // Iterate PHP's header list
+            let mut elem = (*sapi_headers).headers.head;
+            while !elem.is_null() {
+                let header_ptr =
+                    (*elem).data.as_ptr() as *mut ffi::sapi_header_struct;
+                ripht_sapi_send_header(header_ptr, std::ptr::null_mut());
+                elem = (*elem).next;
+            }
 
-        ffi::SAPI_HEADER_SENT_SUCCESSFULLY
-    }));
+            (*ctx_ptr).finalize_headers();
 
-    result.unwrap_or(ffi::SAPI_HEADER_SEND_FAILED)
+            ffi::SAPI_HEADER_SENT_SUCCESSFULLY
+        },
+    )
 }
 
 /// Send single response header callback.
@@ -215,7 +241,7 @@ pub unsafe extern "C" fn ripht_sapi_send_header(
         return;
     }
 
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_send_header", (), || {
         let Some(ctx_ptr) = get_context() else {
             return;
         };
@@ -233,7 +259,7 @@ pub unsafe extern "C" fn ripht_sapi_send_header(
         if let Some(h) = ResponseHeader::parse(bytes) {
             (*ctx_ptr).add_header(h);
         }
-    }));
+    });
 }
 
 /// Read POST body callback. May be called multiple times.
@@ -246,7 +272,7 @@ pub unsafe extern "C" fn ripht_sapi_read_post(
         return 0;
     }
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_read_post", 0, || {
         let Some(ctx_ptr) = get_context() else {
             return 0;
         };
@@ -254,22 +280,18 @@ pub unsafe extern "C" fn ripht_sapi_read_post(
         let slice =
             std::slice::from_raw_parts_mut(buffer as *mut u8, count_bytes);
         (*ctx_ptr).read_post(slice)
-    }));
-
-    result.unwrap_or(0)
+    })
 }
 
 /// Read cookies callback. Returns pointer to Cookie header value.
 #[no_mangle]
 pub unsafe extern "C" fn ripht_sapi_read_cookies() -> *mut c_char {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_read_cookies", std::ptr::null_mut(), || {
         let Some(ctx_ptr) = get_context() else {
             return std::ptr::null_mut();
         };
         (*ctx_ptr).cookie_data_ptr()
-    }));
-
-    result.unwrap_or(std::ptr::null_mut())
+    })
 }
 
 /// Register $_SERVER variables callback.
@@ -281,7 +303,7 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
         return;
     }
 
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_register_server_variables", (), || {
         let sw = RESOLVED_CONFIG
             .get()
             .map(|c| c.server_software)
@@ -305,7 +327,7 @@ pub unsafe extern "C" fn ripht_sapi_register_server_variables(
         if let Some(argv) = ctx.cli_argv() {
             register_cli_args(track_vars_array, argv);
         }
-    }));
+    });
 }
 
 #[inline]
@@ -367,9 +389,9 @@ pub unsafe extern "C" fn ripht_sapi_treat_data(
     str: *mut c_char,
     dest_array: *mut ffi::zval,
 ) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_treat_data", (), || {
         ffi::php_default_treat_data(arg, str, dest_array);
-    }));
+    });
 }
 
 #[no_mangle]
@@ -380,11 +402,9 @@ pub unsafe extern "C" fn ripht_sapi_input_filter(
     _val_len: usize,
     _new_val_len: *mut usize,
 ) -> c_uint {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_input_filter", 0, || {
         ffi::php_default_input_filter(_arg, _var, _val, _val_len, _new_val_len)
-    }));
-
-    result.unwrap_or(0)
+    })
 }
 
 /// Log message callback (errors, warnings, notices).
@@ -393,7 +413,7 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
     message: *const c_char,
     syslog_type: c_int,
 ) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_log_message", (), || {
         if message.is_null() {
             return;
         }
@@ -423,7 +443,7 @@ pub unsafe extern "C" fn ripht_sapi_log_message(
                 msg.to_string(),
             ));
         }
-    }));
+    });
 }
 
 /// Get request time callback.
@@ -435,7 +455,7 @@ pub unsafe extern "C" fn ripht_sapi_get_request_time(
         return ffi::FAILURE;
     }
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_get_request_time", ffi::FAILURE, || {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let now = SystemTime::now()
@@ -445,9 +465,7 @@ pub unsafe extern "C" fn ripht_sapi_get_request_time(
 
         *request_time = now;
         ffi::SUCCESS
-    }));
-
-    result.unwrap_or(ffi::FAILURE)
+    })
 }
 
 /// PHP's asking for an environment variable
@@ -460,7 +478,7 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
         return std::ptr::null_mut();
     }
 
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    contain_panic("ripht_sapi_getenv", std::ptr::null_mut(), || {
         let name_bytes =
             std::slice::from_raw_parts(name as *const u8, name_len);
 
@@ -471,9 +489,7 @@ pub unsafe extern "C" fn ripht_sapi_getenv(
         }
 
         std::ptr::null_mut()
-    }));
-
-    result.unwrap_or(std::ptr::null_mut())
+    })
 }
 
 #[cfg(test)]

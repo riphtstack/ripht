@@ -13,6 +13,7 @@ pub struct ExecutionResult {
     body: Vec<u8>,
     headers: Vec<ResponseHeader>,
     messages: Vec<ExecutionMessage>,
+    callback_panics: Vec<&'static str>,
 }
 
 impl ExecutionResult {
@@ -29,6 +30,7 @@ impl ExecutionResult {
             body,
             headers,
             messages,
+            callback_panics: Vec::new(),
         }
     }
 
@@ -80,6 +82,20 @@ impl ExecutionResult {
 
     pub fn all_messages(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages.iter()
+    }
+
+    /// SAPI callback sites whose bodies panicked during this request.
+    /// Empty for a clean request; non-empty means the response may be
+    /// partial even though the request completed.
+    pub fn callback_panics(&self) -> &[&'static str] {
+        &self.callback_panics
+    }
+
+    pub(crate) fn set_callback_panics(
+        &mut self,
+        callback_panics: Vec<&'static str>,
+    ) {
+        self.callback_panics = callback_panics;
     }
 
     pub fn all_headers(&self) -> impl Iterator<Item = &ResponseHeader> {
@@ -135,6 +151,7 @@ impl Default for ExecutionResult {
             body: Vec::new(),
             headers: Vec::new(),
             messages: Vec::new(),
+            callback_panics: Vec::new(),
         }
     }
 }

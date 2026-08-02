@@ -3366,3 +3366,140 @@ fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
         "display_errors should not leak across requests"
     );
 }
+
+#[test]
+fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
+    struct PanickingStartHooks;
+
+    impl ExecutionHooks for PanickingStartHooks {
+        fn on_request_started(&mut self) {
+            panic!("host hook panic: on_request_started");
+        }
+    }
+
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("hello.php");
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build WebRequest");
+
+    // The hook panics host-side, mid raw-pointer window. The panic must
+    // reach this caller (there is no C frame between the hook and here),
+    // with the RequestGuard restoring between-requests engine state on
+    // the unwind path.
+    let unwound =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = php.execute_with_hooks(exec, PanickingStartHooks);
+        }));
+    assert!(
+        unwound.is_err(),
+        "host hook panic should unwind to the caller"
+    );
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build follow-up WebRequest");
+
+    let result = php
+        .execute(exec)
+        .expect("engine should execute normally after a host hook panic");
+    assert!(result
+        .body_string()
+        .contains("Hello"));
+    assert!(
+        result
+            .callback_panics()
+            .is_empty(),
+        "recovery request should carry no callback panics"
+    );
+}
+
+#[test]
+fn php_driven_flush_hook_panic_is_contained_and_recorded() {
+    struct PanickingFlushHooks;
+
+    impl ExecutionHooks for PanickingFlushHooks {
+        fn on_flush(&mut self) {
+            panic!("host hook panic: on_flush");
+        }
+    }
+
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("sink_events.php");
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build WebRequest");
+
+    // `flush()` in the script drives PHP back into the SAPI flush callback,
+    // so the panic is contained at that boundary instead of unwinding, and
+    // the request runs to completion.
+    let result = php
+        .execute_with_hooks(exec, PanickingFlushHooks)
+        .expect("request should complete despite the on_flush panic");
+
+    assert_eq!(result.body(), b"alphaomega");
+    assert_eq!(
+        result.callback_panics(),
+        &["ripht_sapi_flush"],
+        "the flush-callback panic should be recorded on the result"
+    );
+}
+
+#[test]
+fn sink_write_panic_is_contained_and_recorded_on_report() {
+    struct PanickingWriteSink {
+        finished: bool,
+    }
+
+    impl ResponseSink for PanickingWriteSink {
+        fn send_headers(
+            &mut self,
+            _status: u16,
+            _headers: &[ResponseHeader],
+        ) -> SinkResult {
+            SinkResult::Continue
+        }
+
+        fn write(&mut self, _bytes: &[u8]) -> SinkResult {
+            panic!("sink panic: write");
+        }
+
+        fn flush(&mut self) -> SinkResult {
+            SinkResult::Continue
+        }
+
+        fn finish(&mut self) -> SinkResult {
+            self.finished = true;
+            SinkResult::Continue
+        }
+
+        fn abort(&mut self, _reason: AbortReason) {}
+
+        fn is_finished(&self) -> bool {
+            self.finished
+        }
+    }
+
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("hello.php");
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build WebRequest");
+
+    // The sink's write runs inside the SAPI unbuffered-write callback, so
+    // the panic is contained at that boundary and the request completes.
+    let report = php
+        .execute_with_sink(exec, PanickingWriteSink { finished: false })
+        .expect("request should complete despite the sink write panic");
+
+    assert!(
+        report
+            .callback_panics
+            .contains(&"ripht_sapi_ub_write"),
+        "the write-callback panic should be recorded on the report, got {:?}",
+        report.callback_panics
+    );
+}

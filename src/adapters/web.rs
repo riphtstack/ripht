@@ -34,8 +34,25 @@ impl std::fmt::Display for WebRequestError {
 
 impl std::error::Error for WebRequestError {}
 
+/// Error from converting a string into a [`Method`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidMethod(String);
+
+impl std::fmt::Display for InvalidMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid HTTP method: {}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidMethod {}
+
 /// HTTP request method.
+///
+/// The builder surface covers the common methods; requests arriving through
+/// the `http` adapters carry extension methods (for example WebDAV's
+/// `PROPFIND`) as raw strings without needing a variant here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Method {
     Get,
     Post,
@@ -47,7 +64,7 @@ pub enum Method {
 }
 
 impl TryFrom<&str> for Method {
-    type Error = String;
+    type Error = InvalidMethod;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         match value.to_uppercase().as_str() {
@@ -58,13 +75,13 @@ impl TryFrom<&str> for Method {
             "PATCH" => Ok(Method::Patch),
             "HEAD" => Ok(Method::Head),
             "OPTIONS" => Ok(Method::Options),
-            _ => Err(format!("Invalid HTTP method: {}", value)),
+            _ => Err(InvalidMethod(value.to_string())),
         }
     }
 }
 
 impl TryFrom<String> for Method {
-    type Error = String;
+    type Error = InvalidMethod;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         Method::try_from(value.as_str())

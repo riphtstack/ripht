@@ -33,8 +33,8 @@ pub mod execution;
 mod sapi;
 
 pub use adapters::{
-    AdapterError, CliRequest, CliRequestError, Method, PhpSapiAdapter,
-    WebRequest, WebRequestError,
+    AdapterError, CliRequest, CliRequestError, InvalidMethod, Method,
+    PhpSapiAdapter, WebRequest, WebRequestError,
 };
 
 pub use sapi::{
@@ -76,3 +76,10 @@ pub fn php_script_path(name: &str) -> PathBuf {
         .join("tests/php_scripts")
         .join(name)
 }
+
+/// Compiles every README code block as a doctest so the published
+/// quick-start can never drift from the real API. `no_run` blocks
+/// compile-check without executing PHP.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}

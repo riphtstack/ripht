@@ -15,7 +15,9 @@
 //! - Section 4.1.4: `GATEWAY_INTERFACE` set to `CGI/1.1`
 
 use std::ffi::CString;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::thread::ThreadId;
 
 use thiserror::Error;
 
@@ -46,6 +48,47 @@ use config::ResolvedConfig;
 static PHP_INIT_RESULT: OnceLock<Result<(), SapiError>> = OnceLock::new();
 static SAPI_CONFIG: OnceLock<SapiConfig> = OnceLock::new();
 pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
+
+/// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
+static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Thread currently pinned to the engine, with a liveness sentinel. The
+/// non-ZTS engine stores request state in process globals, so PHP calls must
+/// stay on one thread at a time; the `!Send`/`!Sync` handle marker cannot
+/// stop a second thread from minting its own handle, which is why this is
+/// checked at runtime. The pin follows the sentinel, not process lifetime:
+/// while the pinned thread lives, other threads are refused; once it has
+/// provably exited (its thread-local sentinel dropped), the next caller
+/// re-pins between requests. A dead thread cannot hold an active request —
+/// requests run synchronously on the pinned thread and the request guard
+/// restores between-requests state even on unwind — so migration is safe.
+/// This also keeps serial test harnesses working: libtest runs each test on
+/// a fresh thread even with `--test-threads=1`.
+static THREAD_PIN: Mutex<Option<(ThreadId, Weak<()>)>> = Mutex::new(None);
+
+thread_local! {
+    /// Dropped when the thread exits, killing the `Weak` in [`THREAD_PIN`].
+    static THREAD_LIVENESS: Arc<()> = Arc::new(());
+}
+
+/// True on the pinned thread, pinning the caller when the slot is free or
+/// the previously pinned thread has exited.
+pub(crate) fn on_init_thread() -> bool {
+    let current = std::thread::current().id();
+    let mut pin = THREAD_PIN
+        .lock()
+        .expect("thread pin lock");
+
+    match pin.as_ref() {
+        Some((thread, _)) if *thread == current => true,
+        Some((_, liveness)) if liveness.upgrade().is_some() => false,
+        _ => {
+            let sentinel = THREAD_LIVENESS.with(Arc::downgrade);
+            *pin = Some((current, sentinel));
+            true
+        }
+    }
+}
 
 /// Errors from SAPI initialization and configuration.
 #[derive(Debug, Clone, Error)]
@@ -88,17 +131,36 @@ pub enum SapiError {
     IniSetFailed(String),
 
     #[error(
-        "PHP library not found. Build PHP with --enable-embed=static and set RIPHT_PHP_SAPI_PREFIX"
+        "PHP engine symbols unavailable. The crate statically links a Consumer-generated PHP prefix \
+         (RIPHT_PHP_SAPI_PREFIX with lib/libphp.a and lib/consumer-link-plan.json) at build time; \
+         see README \"Getting a PHP prefix\""
     )]
     LibraryNotFound,
+
+    #[error(
+        "PHP engine has been shut down; the non-ZTS engine cannot restart in this process"
+    )]
+    ShutDown,
+
+    #[error(
+        "PHP call attempted while the engine is pinned to another live thread. This non-ZTS \
+         build keeps request state in process globals, so all PHP calls must happen on one \
+         thread — dedicate a thread to PHP and route work to it"
+    )]
+    WrongThread,
 }
 
 /// Finalizes the active PHP request response, if one is currently executing.
 ///
 /// This is intended for host native functions that provide compatibility with
-/// PHP runtimes such as FastCGI. It is a no-op outside an active request and
+/// PHP runtimes such as FastCGI. It is a no-op outside an active request, a
+/// no-op off the initializing thread (requests only ever run there), and
 /// never unwinds across the caller's native boundary.
 pub fn finish_current_request() -> bool {
+    if !on_init_thread() || ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
+        return false;
+    }
+
     callbacks::finish_current_request()
 }
 
@@ -131,13 +193,38 @@ impl RiphtSapi {
             .map_err(|_| SapiError::AlreadyConfigured)
     }
 
-    // Note: will panic if initialization fails
+    /// Returns the engine handle, initializing PHP on first call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if initialization fails, if the engine has been shut down, or
+    /// if called from a thread other than the engine's pinned thread while
+    /// that thread is still alive. Use
+    /// [`RiphtSapi::try_instance`] for the fallible form.
     #[must_use]
     pub fn instance() -> Self {
-        Self::init().expect("SAPI initialization failure")
+        Self::try_instance().expect("SAPI initialization failure")
+    }
+
+    /// Fallible form of [`RiphtSapi::instance`].
+    ///
+    /// Returns [`SapiError::ShutDown`] after [`RiphtSapi::shutdown`] and
+    /// [`SapiError::WrongThread`] when called off the initializing thread —
+    /// the `!Send` handle marker cannot prevent a second thread from calling
+    /// this constructor, so the thread contract is enforced here.
+    pub fn try_instance() -> Result<Self, SapiError> {
+        Self::init()
     }
 
     fn init() -> Result<Self, SapiError> {
+        if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
+            return Err(SapiError::ShutDown);
+        }
+
+        if !on_init_thread() {
+            return Err(SapiError::WrongThread);
+        }
+
         let init_result = PHP_INIT_RESULT.get_or_init(|| {
             #[cfg(feature = "tracing")]
             info!("Initializing RiphtSapi");
@@ -265,8 +352,28 @@ impl RiphtSapi {
         }
     }
 
-    /// Shuts down the PHP engine. Calling `execute()` after this is undefined behavior.
+    /// Shuts down the PHP engine for the remainder of the process.
+    ///
+    /// Idempotent, and a no-op when the engine never initialized, failed to
+    /// initialize, or the caller is not on the initializing thread. After
+    /// shutdown, [`RiphtSapi::is_initialized`] returns `false`, execution
+    /// APIs fail with [`ExecutionError::NotInitialized`], and
+    /// [`RiphtSapi::try_instance`] fails with [`SapiError::ShutDown`] — the
+    /// non-ZTS engine cannot restart in-process.
     pub fn shutdown() {
+        if PHP_INIT_RESULT
+            .get()
+            .map(Result::is_ok)
+            != Some(true)
+            || !on_init_thread()
+            || ENGINE_SHUT_DOWN.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+
+        // SAFETY: Runs at most once, on the initializing thread, after a
+        // successful module init; the latch above is set first, so no
+        // execution path can re-enter the engine once these begin.
         unsafe {
             ffi::php_module_shutdown();
             ffi::sapi_shutdown();
@@ -345,7 +452,7 @@ impl RiphtSapi {
         ctx: ExecutionContext,
     ) -> Result<ExecutionResult, ExecutionError> {
         self.executor()
-            .map_err(|_| ExecutionError::NotInitialized)?
+            .map_err(ExecutionError::from)?
             .execute(ctx)
     }
 
@@ -358,7 +465,7 @@ impl RiphtSapi {
         F: FnMut(&[u8]) + 'static,
     {
         self.executor()
-            .map_err(|_| ExecutionError::NotInitialized)?
+            .map_err(ExecutionError::from)?
             .execute_streaming(ctx, on_output)
     }
 
@@ -368,7 +475,7 @@ impl RiphtSapi {
         hooks: H,
     ) -> Result<ExecutionResult, ExecutionError> {
         self.executor()
-            .map_err(|_| ExecutionError::NotInitialized)?
+            .map_err(ExecutionError::from)?
             .execute_with_hooks(ctx, hooks)
     }
 
@@ -381,7 +488,7 @@ impl RiphtSapi {
         S: ResponseSink + 'static,
     {
         self.executor()
-            .map_err(|_| ExecutionError::NotInitialized)?
+            .map_err(ExecutionError::from)?
             .execute_with_sink(ctx, sink)
     }
 
@@ -395,14 +502,39 @@ impl RiphtSapi {
         S: ResponseSink + 'static,
     {
         self.executor()
-            .map_err(|_| ExecutionError::NotInitialized)?
+            .map_err(ExecutionError::from)?
             .execute_with_sink_and_options(ctx, sink, options)
     }
 
+    /// Distinguishes why the engine cannot execute, for typed error paths.
+    pub(crate) fn engine_ready(&self) -> Result<(), SapiError> {
+        if PHP_INIT_RESULT
+            .get()
+            .map(Result::is_ok)
+            != Some(true)
+        {
+            return Err(SapiError::NotInitialized);
+        }
+
+        if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
+            return Err(SapiError::ShutDown);
+        }
+
+        if !on_init_thread() {
+            return Err(SapiError::WrongThread);
+        }
+
+        Ok(())
+    }
+
+    /// True while the engine is initialized, not shut down, and the caller
+    /// is on the initializing thread.
     pub fn is_initialized(&self) -> bool {
         PHP_INIT_RESULT
             .get()
             .map(|result| result.is_ok())
             .unwrap_or(false)
+            && !ENGINE_SHUT_DOWN.load(Ordering::Acquire)
+            && on_init_thread()
     }
 }

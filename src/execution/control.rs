@@ -94,6 +94,18 @@ impl ExecutionControl {
     }
 }
 
+/// Per-request execution options: a deadline and/or a shared
+/// [`ExecutionControl`].
+///
+/// # Deadlines are cooperative, not preemptive
+///
+/// The engine observes the deadline at output edges — unbuffered writes,
+/// flushes, and header sends — and once more after the script returns. A
+/// CPU-bound script that emits no output runs to completion; the report then
+/// records `timed_out` and post-deadline output is suppressed, but nothing
+/// interrupts the computation itself. Hosts that need a hard wall-clock stop
+/// must supervise at the process level (for example `ripht-server`'s
+/// request timeout), with this deadline as the in-request delivery cutoff.
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionOptions {
     deadline: Option<Instant>,

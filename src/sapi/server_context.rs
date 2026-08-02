@@ -169,6 +169,7 @@ pub struct ServerContext {
     pub response_headers: Vec<ResponseHeader>,
     pub flush_callback: Option<FlushCallback>,
     pub log_to_stderr: bool,
+    callback_panics: Vec<&'static str>,
 }
 
 impl Default for ServerContext {
@@ -218,6 +219,7 @@ impl ServerContext {
             response_headers: Vec::with_capacity(16),
             flush_callback: None,
             log_to_stderr: false,
+            callback_panics: Vec::new(),
         }
     }
 
@@ -396,6 +398,19 @@ impl ServerContext {
 
     pub fn add_message(&mut self, message: ExecutionMessage) {
         self.messages.push(message);
+    }
+
+    /// Records a SAPI callback whose body panicked. Sites are the static
+    /// callback names in `callbacks.rs`; the list surfaces through
+    /// [`ExecutionResult`] and [`ExecutionReport`] so hosts can tell a
+    /// poisoned request from a clean one.
+    pub(crate) fn record_callback_panic(&mut self, site: &'static str) {
+        self.callback_panics
+            .push(site);
+    }
+
+    pub(crate) fn take_callback_panics(&mut self) -> Vec<&'static str> {
+        std::mem::take(&mut self.callback_panics)
     }
 
     pub fn set_flush_callback<F: FnMut() + 'static>(&mut self, callback: F) {
@@ -595,17 +610,21 @@ impl ServerContext {
     }
 
     pub fn into_result(
-        self,
+        mut self,
         exit_status: i32,
         body: Vec<u8>,
     ) -> ExecutionResult {
-        ExecutionResult::new(
+        let callback_panics = self.take_callback_panics();
+
+        let mut result = ExecutionResult::new(
             self.status_code.get(),
             exit_status,
             body,
             self.response_headers,
             self.messages,
-        )
+        );
+        result.set_callback_panics(callback_panics);
+        result
     }
 
     pub fn into_report(
@@ -624,6 +643,7 @@ impl ServerContext {
             post_finish_duration: self.post_finish_duration(),
             abort_reason: self.report_abort_reason(),
             messages: self.messages,
+            callback_panics: self.callback_panics,
         })
     }
 

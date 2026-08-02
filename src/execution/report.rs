@@ -15,6 +15,11 @@ pub struct ExecutionReport {
     pub post_finish_duration: Option<Duration>,
     pub abort_reason: Option<AbortReason>,
     pub messages: Vec<ExecutionMessage>,
+
+    /// SAPI callback sites whose bodies panicked during this request.
+    /// Empty for a clean request; non-empty means the response may be
+    /// partial even though the request completed.
+    pub callback_panics: Vec<&'static str>,
 }
 
 impl ExecutionReport {
@@ -30,6 +35,7 @@ impl ExecutionReport {
             post_finish_duration: parts.post_finish_duration,
             abort_reason: parts.abort_reason,
             messages: parts.messages,
+            callback_panics: parts.callback_panics,
         }
     }
 }
@@ -45,4 +51,5 @@ pub(crate) struct ExecutionReportParts {
     pub(crate) post_finish_duration: Option<Duration>,
     pub(crate) abort_reason: Option<AbortReason>,
     pub(crate) messages: Vec<ExecutionMessage>,
+    pub(crate) callback_panics: Vec<&'static str>,
 }

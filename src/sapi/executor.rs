@@ -39,6 +39,30 @@ pub enum ExecutionError {
 
     #[error("Execution control has already been used for a request")]
     ControlAlreadyUsed,
+
+    #[error("PHP engine has been shut down; the non-ZTS engine cannot restart in this process")]
+    ShutDown,
+
+    #[error(
+        "PHP call attempted off the initializing thread; non-ZTS PHP keeps request state in \
+         process globals, so dedicate one thread to PHP and route work to it"
+    )]
+    WrongThread,
+
+    #[error(
+        "INI override {key:?} could not be applied; refusing to run the script without it"
+    )]
+    IniOverrideFailed { key: String },
+}
+
+impl From<SapiError> for ExecutionError {
+    fn from(error: SapiError) -> Self {
+        match error {
+            SapiError::ShutDown => Self::ShutDown,
+            SapiError::WrongThread => Self::WrongThread,
+            _ => Self::NotInitialized,
+        }
+    }
 }
 
 /// Executes PHP scripts within an initialized SAPI.
@@ -50,9 +74,7 @@ impl<'sapi> Executor<'sapi> {
     pub(super) fn new(
         sapi: &'sapi super::RiphtSapi,
     ) -> Result<Self, SapiError> {
-        if !sapi.is_initialized() {
-            return Err(SapiError::NotInitialized);
-        }
+        sapi.engine_ready()?;
 
         Ok(Self { sapi })
     }
@@ -78,9 +100,9 @@ impl<'sapi> Executor<'sapi> {
             "Executing PHP (streaming)"
         );
 
-        if !self.sapi.is_initialized() {
-            return Err(ExecutionError::NotInitialized);
-        }
+        self.sapi
+            .engine_ready()
+            .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
             return Err(ExecutionError::ScriptNotFound(
@@ -96,34 +118,26 @@ impl<'sapi> Executor<'sapi> {
         );
 
         // SAFETY: Ownership transfer for request execution. ServerContext is boxed,
-        // stored in sapi_globals.server_context, then reclaimed after php_request_shutdown.
-        // All error paths clean up properly.
+        // stored in sapi_globals.server_context, then reclaimed by the guard after
+        // php_request_shutdown — on both return and unwind paths.
         unsafe {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
+            let guard = RequestGuard::new(ctx_ptr);
 
             if ffi::php_request_startup() == ffi::FAILURE {
-                ffi::php_request_shutdown(std::ptr::null_mut());
-                ffi::sapi_globals.server_context = std::ptr::null_mut();
-                let _ = Box::from_raw(ctx_ptr);
-                Self::cleanup_globals();
+                drop(guard);
                 return Err(ExecutionError::StartupFailed);
             }
 
-            Self::apply_ini_overrides(&*ctx_ptr);
+            Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
             Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
             Self::run_script(&script_cstr);
 
-            ffi::sapi_globals.post_read = 1;
-            ffi::php_request_shutdown(std::ptr::null_mut());
-            let exit_status = ffi::ripht_php_sapi_exit_status();
-            ffi::sapi_globals.server_context = std::ptr::null_mut();
-
-            let mut server_ctx = Box::from_raw(ctx_ptr);
-            Self::cleanup_globals();
+            let (mut server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
 
             Ok((*server_ctx).into_result(exit_status, Vec::new()))
@@ -160,11 +174,9 @@ impl<'sapi> Executor<'sapi> {
             "Executing PHP with response sink"
         );
 
-        if !self.sapi.is_initialized() {
-            #[cfg(feature = "tracing")]
-            error!("Execute before init");
-            return Err(ExecutionError::NotInitialized);
-        }
+        self.sapi
+            .engine_ready()
+            .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
             return Err(ExecutionError::ScriptNotFound(
@@ -184,11 +196,12 @@ impl<'sapi> Executor<'sapi> {
             control,
         );
 
-        // SAFETY: Same ownership transfer pattern as execute_with_hooks.
+        // SAFETY: Same ownership transfer pattern as execute_streaming.
         unsafe {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
+            let guard = RequestGuard::new(ctx_ptr);
 
             #[cfg(feature = "tracing")]
             trace!("Starting PHP request");
@@ -198,14 +211,11 @@ impl<'sapi> Executor<'sapi> {
             if startup_result == ffi::FAILURE {
                 #[cfg(feature = "tracing")]
                 error!("Request startup failed");
-                ffi::php_request_shutdown(std::ptr::null_mut());
-                ffi::sapi_globals.server_context = std::ptr::null_mut();
-                let _ = Box::from_raw(ctx_ptr);
-                Self::cleanup_globals();
+                drop(guard);
                 return Err(ExecutionError::StartupFailed);
             }
 
-            Self::apply_ini_overrides(&*ctx_ptr);
+            Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
             Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
@@ -219,14 +229,8 @@ impl<'sapi> Executor<'sapi> {
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
 
-            ffi::sapi_globals.post_read = 1;
-            ffi::php_request_shutdown(std::ptr::null_mut());
-            let exit_status = ffi::ripht_php_sapi_exit_status();
+            let (mut server_ctx, exit_status) = guard.finish();
             let success = exec_result != ffi::FAILURE && exit_status == 0;
-            ffi::sapi_globals.server_context = std::ptr::null_mut();
-
-            let mut server_ctx = Box::from_raw(ctx_ptr);
-            Self::cleanup_globals();
 
             server_ctx.finalize_response();
 
@@ -245,11 +249,9 @@ impl<'sapi> Executor<'sapi> {
             "Executing PHP"
         );
 
-        if !self.sapi.is_initialized() {
-            #[cfg(feature = "tracing")]
-            error!("Execute before init");
-            return Err(ExecutionError::NotInitialized);
-        }
+        self.sapi
+            .engine_ready()
+            .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
             return Err(ExecutionError::ScriptNotFound(
@@ -273,11 +275,15 @@ impl<'sapi> Executor<'sapi> {
                 .on_flush();
         });
 
-        // SAFETY: Same ownership transfer pattern as execute_streaming.
+        // SAFETY: Same ownership transfer pattern as execute_streaming. Host
+        // hook methods run inside the raw-pointer window; the guard restores
+        // the between-requests engine state if one of them panics, so the
+        // panic reaches the caller with the engine still usable.
         unsafe {
             let ctx_ptr = Box::into_raw(server_ctx);
             ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
             Self::setup_globals(&*ctx_ptr);
+            let guard = RequestGuard::new(ctx_ptr);
 
             hooks
                 .borrow_mut()
@@ -291,14 +297,11 @@ impl<'sapi> Executor<'sapi> {
             if startup_result == ffi::FAILURE {
                 #[cfg(feature = "tracing")]
                 error!("Request startup failed");
-                ffi::php_request_shutdown(std::ptr::null_mut());
-                ffi::sapi_globals.server_context = std::ptr::null_mut();
-                let _ = Box::from_raw(ctx_ptr);
-                Self::cleanup_globals();
+                drop(guard);
                 return Err(ExecutionError::StartupFailed);
             }
 
-            Self::apply_ini_overrides(&*ctx_ptr);
+            Self::apply_ini_overrides(&*ctx_ptr)?;
             Self::register_cli_file_handles();
             Self::register_cli_arg_globals(&*ctx_ptr);
             ffi::ripht_php_sapi_reset_exit_status();
@@ -328,15 +331,7 @@ impl<'sapi> Executor<'sapi> {
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
 
-            ffi::sapi_globals.post_read = 1;
-            ffi::php_request_shutdown(std::ptr::null_mut());
-            let exit_status = ffi::ripht_php_sapi_exit_status();
-            ffi::sapi_globals.server_context = std::ptr::null_mut();
-
-            let mut server_ctx = Box::from_raw(ctx_ptr);
-
-            // SAFETY: Defensive cleanup of request-related pointers.
-            Self::cleanup_globals();
+            let (mut server_ctx, exit_status) = guard.finish();
             server_ctx.finalize_response();
 
             let headers: Vec<ResponseHeader> =
@@ -390,13 +385,19 @@ impl<'sapi> Executor<'sapi> {
                 }
             );
 
-            let result = ExecutionResult::new(
+            // The hooks path builds its result directly instead of through
+            // `into_result`, so callback-panic recordings are carried over
+            // here explicitly.
+            let callback_panics = server_ctx.take_callback_panics();
+
+            let mut result = ExecutionResult::new(
                 status,
                 exit_status,
                 body,
                 headers,
                 server_ctx.messages,
             );
+            result.set_callback_panics(callback_panics);
 
             hooks
                 .borrow_mut()
@@ -430,6 +431,17 @@ impl<'sapi> Executor<'sapi> {
     }
 
     /// Runs the PHP script via `php_execute_script`.
+    ///
+    /// # Bailout audit
+    ///
+    /// The C calls between `php_request_startup` and `php_execute_script`
+    /// (INI alters, CLI stream/constant registration, argv registration) can
+    /// in principle raise a fatal error. No `zend_try` target is active
+    /// above these frames — `php_request_startup` pops its own before
+    /// returning, and `php_execute_script` installs its own around script
+    /// execution — so a `zend_bailout` here cannot longjmp across the
+    /// executor's Rust frames; the failure mode is process-fatal, matching
+    /// embed-SAPI norms for out-of-memory during request setup.
     unsafe fn run_script(script_cstr: &CString) -> i32 {
         let mut file_handle = ffi::zend_file_handle::default();
         ffi::zend_stream_init_filename(&mut file_handle, script_cstr.as_ptr());
@@ -466,33 +478,54 @@ impl<'sapi> Executor<'sapi> {
     }
 
     /// Applies per-request INI overrides from the server context.
-    unsafe fn apply_ini_overrides(ctx: &ServerContext) {
+    ///
+    /// A failed override fails the request: hosts use these for
+    /// security-relevant settings (`open_basedir`, `disable_functions`), and
+    /// running the script without one would be a silent policy bypass. Keys
+    /// intern as request-lifetime strings (`permanent = false`) — a permanent
+    /// interned string per request per key is a process-lifetime allocation
+    /// that recurs on every request.
+    unsafe fn apply_ini_overrides(
+        ctx: &ServerContext,
+    ) -> Result<(), ExecutionError> {
         if ctx.ini_overrides.is_empty() {
-            return;
+            return Ok(());
         }
 
         let init = ffi::zend_string_init_interned.expect("PHP not initialized");
 
         for (key, value) in &ctx.ini_overrides {
+            let failed_key = || ExecutionError::IniOverrideFailed {
+                key: key
+                    .to_string_lossy()
+                    .into_owned(),
+            };
+
             // SAFETY: Create an interned zend_string for the INI key.
             // CString::as_ptr() returns a valid null-terminated string.
-            let name = init(key.as_ptr(), key.as_bytes().len(), true);
+            let name = init(key.as_ptr(), key.as_bytes().len(), false);
             if name.is_null() {
-                continue;
+                return Err(failed_key());
             }
 
             // SAFETY: zend_alter_ini_entry_chars modifies PHP's INI settings.
             // This is safe to call after php_request_startup().
             // ZEND_INI_USER | ZEND_INI_SYSTEM allows changing most settings.
             // ZEND_INI_STAGE_RUNTIME indicates we're in script execution.
-            ffi::zend_alter_ini_entry_chars(
+            let result = ffi::zend_alter_ini_entry_chars(
                 name,
                 value.as_ptr(),
                 value.as_bytes().len(),
                 ffi::ZEND_INI_USER | ffi::ZEND_INI_SYSTEM,
                 ffi::ZEND_INI_STAGE_RUNTIME,
             );
+
+            if result != ffi::SUCCESS {
+                return Err(failed_key());
+            }
         }
+
+        Ok(())
     }
 
     unsafe fn register_cli_file_handles() {
@@ -505,6 +538,65 @@ impl<'sapi> Executor<'sapi> {
         };
 
         callbacks::register_cli_arg_globals(argv);
+    }
+}
+
+/// Owns the boxed [`ServerContext`] while `sapi_globals.server_context`
+/// points at it.
+///
+/// Every execute path hands the context to PHP as a raw pointer and runs
+/// host code — hook methods, INI application — inside that window. If any of
+/// it unwinds, `Drop` ends the PHP request, clears the globals, and frees the
+/// context, so the panic reaches the caller with the engine back in its
+/// between-requests state instead of wedged mid-request with a dangling
+/// `server_context` and a leaked box.
+struct RequestGuard {
+    ctx_ptr: *mut ServerContext,
+}
+
+impl RequestGuard {
+    /// # Safety
+    ///
+    /// `ctx_ptr` must come from `Box::into_raw` and be the pointer currently
+    /// stored in `sapi_globals.server_context`.
+    unsafe fn new(ctx_ptr: *mut ServerContext) -> Self {
+        Self { ctx_ptr }
+    }
+
+    /// Ends the PHP request and reclaims the context on the normal path.
+    fn finish(self) -> (Box<ServerContext>, std::ffi::c_int) {
+        let ctx_ptr = self.ctx_ptr;
+        std::mem::forget(self);
+
+        // SAFETY: Pointer validity guaranteed by `new`'s contract; `forget`
+        // above ensures teardown runs exactly once.
+        unsafe { Self::teardown(ctx_ptr) }
+    }
+
+    /// Ends the request, restores between-requests state, and reclaims the
+    /// context. Mirrors the pre-guard teardown order: request shutdown, exit
+    /// status read, context reclaim, global cleanup.
+    unsafe fn teardown(
+        ctx_ptr: *mut ServerContext,
+    ) -> (Box<ServerContext>, std::ffi::c_int) {
+        ffi::sapi_globals.post_read = 1;
+        ffi::php_request_shutdown(std::ptr::null_mut());
+        let exit_status = ffi::ripht_php_sapi_exit_status();
+        ffi::sapi_globals.server_context = std::ptr::null_mut();
+
+        let server_ctx = Box::from_raw(ctx_ptr);
+        Executor::cleanup_globals();
+
+        (server_ctx, exit_status)
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        // Unwind or early-return path: same teardown, context dropped here.
+        unsafe {
+            let _ = Self::teardown(self.ctx_ptr);
+        }
     }
 }
 

@@ -1,17 +1,57 @@
 # Changelog
 
-## [0.2.0-beta.1] - 2026-07-07
+## [0.2.0-beta.1] - 2026-08-01
 
 ### Added
+- Typed native zval bridge in `native`: `PhpValue`, `PhpKey`, `Call` with
+  1-based argument accessors, `ZvalRef` typed readers (byte-preserving
+  strings included), list/map array read/write with integer-key
+  preservation, crate-owned `ArgInfo`/`NativeType` arginfo helpers, and
+  panic-safe `respond_with_value`/`respond_with_string` response helpers —
+  hosts pass PHP values directly instead of JSON-string payloads.
+- Byte-faithful CLI argv: `CliRequest::with_arg`/`with_args` accept
+  `impl Into<Vec<u8>>`, so arguments that are not valid UTF-8 reach PHP
+  unchanged, `argv[0]` included.
+- `RiphtSapi::try_instance()` — fallible engine initialization alongside the
+  panicking `instance()`.
+- Engine state machine: `RiphtSapi::shutdown()` is idempotent and latches;
+  post-shutdown execution fails with typed `ExecutionError::ShutDown`
+  instead of being undefined behavior, and cross-thread use of the non-ZTS
+  engine fails with `ExecutionError::WrongThread`/`SapiError::WrongThread`.
+- `SapiConfig` controls: `phpinfo_as_text`, `executable_location`,
+  `ignore_cwd_ini`, plus CLI-parity shims (shebang skip, CLI file handles
+  `STDIN`/`STDOUT`/`STDERR`, script-directory chdir disabled to match PHP
+  CLI).
+- `WebRequest::with_script_name()` and extended `$_SERVER`/http-parts
+  mapping; `CliRequest::build_interpreter_probe()`.
+- Examples: `sink_and_control` (response sink + deadline + report) and
+  `early_finish` (`fastcgi_finish_request()` observed from the host);
+  `native_function` and `native_bridge` for the native boundary.
 - Host sink execution APIs for observing response headers, body chunks,
   flushes, finish, and abort outcomes.
 - `ExecutionControl` and execution options for request-scoped host
-  cancellation, client-closed state, and deadlines.
+  cancellation, client-closed state, and deadlines. Deadlines are
+  documented as cooperative: observed at output edges, not preemptive.
 - `ExecutionReport` fields for PHP success, exit status, timeout,
   client-closed state, and post-finish continuation duration.
 - A gauntlet verification crate covering Ripht execution modes, lifecycle,
   resiliency, reporting, PHP CLI argv/argc parity, PHP-FPM parity,
   FrankenPHP parity, and the composed battery gate.
+
+### Changed (breaking against 0.1.0-rc.9)
+- `NativeError` is `#[non_exhaustive]` and gains
+  `ArgumentCountMismatch { expected, actual }`; `Call::expect_argc` returns
+  it instead of a mislabeled type-mismatch error.
+- `Method` is `#[non_exhaustive]`; its `TryFrom<&str>`/`TryFrom<String>`
+  conversions return the typed `InvalidMethod` error instead of `String`.
+- A failed per-request INI override now fails the request with
+  `ExecutionError::IniOverrideFailed` instead of silently running the
+  script without the override; override keys intern per-request instead of
+  leaking process-lifetime allocations.
+- Host-side hook panics tear the request down cleanly (engine stays usable)
+  and propagate to the caller; PHP-driven callback panics are contained and
+  recorded on the result instead of being silently swallowed.
+- Minimum supported Rust version: 1.87.
 
 ### Changed
 - `fastcgi_finish_request()` now finalizes through the shared response
@@ -24,7 +64,10 @@
   derivation.
 - Build discovery now requires schema-4 `lib/consumer-link-plan.json`, fails
   invalid explicit `RIPHT_PHP_SAPI_PREFIX` values, and keeps docs.rs builds
-  from requiring a local PHP prefix.
+  from requiring a local PHP prefix. Plan archives are emitted as
+  propagating link directives so downstream crates link `libphp.a`
+  correctly; unrecognized archive-bearing linker args are rejected; missing
+  PHP headers are a hard error instead of a silent shim skip.
 
 ## [0.1.0-rc.9] - 2026-06-12
 

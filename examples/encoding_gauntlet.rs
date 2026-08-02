@@ -1,6 +1,6 @@
 //! Tests UTF-8, multi-byte character encodings, and emoji handling in query params and POST bodies.
 //!
-//! Run: `cargo run --example encoding_gaunlet`
+//! Run: `cargo run --example encoding_gauntlet`
 
 use std::path::PathBuf;
 
