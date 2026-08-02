@@ -467,9 +467,9 @@ fn build_sink_http(workspace: &Path, temp: &Path, cancelled: &AtomicBool) -> Dyn
         .exec()?
         .packages
         .into_iter()
-        .find(|package| package.name == "ripht-server-sapi")
+        .find(|package| package.name == "ripht-php-worker")
         .map(|package| package.id.repr)
-        .ok_or_else(|| io::Error::other("workspace has no ripht-server-sapi package"))?;
+        .ok_or_else(|| io::Error::other("workspace has no ripht-php-worker package"))?;
     let messages = temp.join("cargo-messages.json");
     let stdout = File::create(&messages)?;
     let mut command = Command::new("cargo");
@@ -479,7 +479,7 @@ fn build_sink_http(workspace: &Path, temp: &Path, cancelled: &AtomicBool) -> Dyn
             "build",
             "--release",
             "--package",
-            "ripht-server-sapi",
+            "ripht-php-worker",
             "--example",
             "sink-http",
             "--message-format=json-render-diagnostics",
@@ -1348,12 +1348,12 @@ mod tests {
 
     #[test]
     fn cargo_artifact_selection_uses_the_sink_example() {
-        const PACKAGE_ID: &str = "path+file:///tmp#ripht-server-sapi@0.1.0";
+        const PACKAGE_ID: &str = "path+file:///tmp#ripht-php-worker@0.1.0";
         let mut messages = NamedTempFile::new().unwrap();
         std::io::Write::write_all(
             &mut messages,
             br#"{"reason":"compiler-artifact","package_id":"path+file:///tmp#wrong@0.1.0","manifest_path":"/tmp/wrong/Cargo.toml","target":{"kind":["example"],"crate_types":["bin"],"name":"sink-http","src_path":"/tmp/wrong/sink-http.rs","edition":"2024","doc":false,"doctest":false,"test":false},"profile":{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false},"features":[],"filenames":["/tmp/wrong/sink-http"],"executable":"/tmp/wrong/sink-http","fresh":false}
-{"reason":"compiler-artifact","package_id":"path+file:///tmp#ripht-server-sapi@0.1.0","manifest_path":"/tmp/Cargo.toml","target":{"kind":["example"],"crate_types":["bin"],"name":"sink-http","src_path":"/tmp/sink-http.rs","edition":"2024","doc":false,"doctest":false,"test":false},"profile":{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false},"features":[],"filenames":["/tmp/sink-http"],"executable":"/tmp/sink-http","fresh":false}
+{"reason":"compiler-artifact","package_id":"path+file:///tmp#ripht-php-worker@0.1.0","manifest_path":"/tmp/Cargo.toml","target":{"kind":["example"],"crate_types":["bin"],"name":"sink-http","src_path":"/tmp/sink-http.rs","edition":"2024","doc":false,"doctest":false,"test":false},"profile":{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false},"features":[],"filenames":["/tmp/sink-http"],"executable":"/tmp/sink-http","fresh":false}
 "#,
         )
         .unwrap();

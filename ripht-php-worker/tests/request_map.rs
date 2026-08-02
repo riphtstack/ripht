@@ -13,16 +13,16 @@ use ripht_php_sapi::{
     AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader, ResponseSink,
     RiphtSapi, SinkResult,
 };
+use ripht_php_worker::{
+    RequestMapErrorClass, WorkerInput, WorkerResponseError, WorkerResponseSession,
+    execution_context,
+};
 use ripht_server::{
     DynamicRequest, HostRouterConfig, HostRuntime, PROTOCOL_VERSION, PhpRequestFrame, PoolConfig,
     ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRelay,
     ShutdownRequest, WorkerAbortReason, WorkerCommand, WorkerControlAction, WorkerCount,
     WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
     WorkerResponseFrame, host_router, read_frame, serve_router, write_frame,
-};
-use ripht_server_sapi::{
-    RequestMapErrorClass, WorkerInput, WorkerResponseError, WorkerResponseSession,
-    execution_context,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -439,7 +439,7 @@ fn execute_response_probe(
 fn completed_request(
     request_id: u64,
     identity: WorkerIdentity,
-) -> Result<ripht_server_sapi::CompletedRequest, Box<dyn std::error::Error>> {
+) -> Result<ripht_php_worker::CompletedRequest, Box<dyn std::error::Error>> {
     let (reader, mut writer) = UnixStream::pair()?;
     let input = WorkerInput::<()>::spawn(reader, identity)?;
     write_frame(

@@ -2,7 +2,7 @@
 
 `ripht-server` is a library, not a runnable server — `cargo install` yields no server binary. It is the reusable HTTP host boundary for embedded PHP applications: applications build a host process with it. The crate resolves public paths, streams static representations, defines framed worker messages, and manages bounded worker leases and shutdown state.
 
-The published crate cannot execute PHP by itself. The PHP bridge lives in the unpublished `ripht-server-sapi` companion crate. What works today from crates.io: static file serving, resolver policy, worker-pool and framed-protocol primitives, and the `RuntimeAdapter` seam for wiring an application worker.
+The published crate cannot execute PHP by itself. The PHP bridge lives in the unpublished `ripht-php-worker` companion crate. What works today from crates.io: static file serving, resolver policy, worker-pool and framed-protocol primitives, and the `RuntimeAdapter` seam for wiring an application worker.
 
 The crate is pre-1.0 and prepared for an alpha package release. Companion worker-side crates remain unpublished until their package boundary is finalized.
 

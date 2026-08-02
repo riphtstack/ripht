@@ -1,8 +1,8 @@
 use std::error::Error;
 use std::path::PathBuf;
 
+use ripht_php_worker::execution_context;
 use ripht_server::PhpRequestFrame;
-use ripht_server_sapi::execution_context;
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn Error>> {

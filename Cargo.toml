@@ -14,7 +14,7 @@ categories = ["web-programming::http-server"]
 exclude = [".cargo/config.toml", "src/bin/**", "tests/**"]
 
 [workspace]
-members = [".", "ripht-server-sapi", "xtask"]
+members = [".", "ripht-php-worker", "xtask"]
 resolver = "3"
 
 [workspace.dependencies]

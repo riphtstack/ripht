@@ -876,6 +876,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripht-php-worker"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "mime",
+ "ripht-php-sapi",
+ "ripht-server",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "ripht-server"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -895,21 +910,6 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
-]
-
-[[package]]
-name = "ripht-server-sapi"
-version = "0.1.0"
-dependencies = [
- "http",
- "mime",
- "ripht-php-sapi",
- "ripht-server",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]

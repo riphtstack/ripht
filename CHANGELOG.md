@@ -17,5 +17,5 @@ worker-pool runtime for embedded PHP applications.
   seam for projecting requests into application worker payloads.
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
-the unpublished `ripht-server-sapi` companion crate. The public API is alpha
+the unpublished `ripht-php-worker` companion crate. The public API is alpha
 and may change before a stable release.

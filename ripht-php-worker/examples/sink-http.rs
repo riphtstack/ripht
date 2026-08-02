@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_php_sapi::RiphtSapi;
+use ripht_php_worker::{WorkerInput, WorkerResponseSession, execution_context};
 use ripht_server::{
     DynamicRequest, HostRouterConfig, HostRuntime, PROTOCOL_VERSION, PhpRequestFrame, PoolConfig,
     ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, WorkerCommand,
     WorkerCount, WorkerInit, WorkerReady, WorkerResponseFrame, host_router, read_frame,
     serve_router, write_frame,
 };
-use ripht_server_sapi::{WorkerInput, WorkerResponseSession, execution_context};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Deserialize, Serialize)]
