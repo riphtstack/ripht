@@ -165,7 +165,7 @@ pub fn cargo_plan(
         .iter()
         .map(|directive| {
             resolve_directive(directive, prefix, &paths)
-                .map(propagating_directive)
+                .and_then(propagating_directive)
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(LinkPlanOutput {
@@ -243,18 +243,31 @@ fn resolve_directive(
 /// The plan stays the authority on WHAT links; emission owns HOW. `-bundle`
 /// keeps the archives out of the rlib so the final link resolves them through
 /// the propagated search path, and is required for `+whole-archive` in rlibs.
-pub fn propagating_directive(resolved: String) -> String {
+///
+/// An archive-bearing linker arg in any other spelling (for example ELF's
+/// `--whole-archive` forms) is a hard error rather than a pass-through: an
+/// untranslated raw arg would silently reinstate the disjoint-scope breakage
+/// for that plan's target.
+pub fn propagating_directive(resolved: String) -> Result<String, String> {
     let Some(argument) = resolved.strip_prefix("rustc-link-arg=") else {
-        return resolved;
+        return Ok(resolved);
     };
     let (modifiers, archive) = match argument.strip_prefix("-Wl,-force_load,") {
         Some(path) => ("+whole-archive,-bundle", path),
         None => ("-bundle", argument),
     };
-    match static_archive_name(archive) {
-        Some(name) => format!("rustc-link-lib=static:{modifiers}={name}"),
-        None => resolved,
+    if let Some(name) = static_archive_name(archive) {
+        return Ok(format!("rustc-link-lib=static:{modifiers}={name}"));
     }
+    let carries_archive = argument
+        .split(',')
+        .any(|token| token.ends_with(".a") || token.contains("whole-archive"));
+    if carries_archive {
+        return Err(format!(
+            "unsupported archive-bearing linker argument: {argument}"
+        ));
+    }
+    Ok(resolved)
 }
 
 fn static_archive_name(path: &str) -> Option<&str> {

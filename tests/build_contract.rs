@@ -36,13 +36,15 @@ fn archive_linker_args_become_propagating_link_libs() {
     assert_eq!(
         propagating_directive(
             "rustc-link-arg=-Wl,-force_load,/opt/php/lib/libphp.a".to_string()
-        ),
+        )
+        .expect("force_load"),
         "rustc-link-lib=static:+whole-archive,-bundle=php"
     );
     assert_eq!(
         propagating_directive(
             "rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string()
-        ),
+        )
+        .expect("plain archive"),
         "rustc-link-lib=static:-bundle=clang_rt.osx"
     );
 }
@@ -55,7 +57,24 @@ fn non_archive_directives_pass_through_unchanged() {
         "rustc-link-search=native=/opt/php/lib",
         "rustc-link-arg=/opt/php/lib/notanarchive.txt",
     ] {
-        assert_eq!(propagating_directive(directive.to_string()), directive);
+        assert_eq!(
+            propagating_directive(directive.to_string()).expect("pass-through"),
+            directive
+        );
+    }
+}
+
+#[test]
+fn unrecognized_archive_linker_args_are_rejected() {
+    for directive in [
+        "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive",
+        "rustc-link-arg=-Wl,--whole-archive",
+        "rustc-link-arg=-Wl,/opt/php/lib/extra.a",
+    ] {
+        assert!(
+            propagating_directive(directive.to_string()).is_err(),
+            "expected rejection: {directive}"
+        );
     }
 }
 
