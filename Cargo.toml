@@ -1,0 +1,26 @@
+[package]
+name = "ripht-php-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Worker-side Ripht request and response bridge for ripht-php-sapi"
+license = "MIT"
+publish = false
+
+[dependencies]
+http.workspace = true
+mime.workspace = true
+ripht-php-sapi.workspace = true
+ripht-server.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync"] }
+
+[[test]]
+name = "request_map"
+path = "tests/request_map.rs"
+harness = false
