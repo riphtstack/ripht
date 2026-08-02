@@ -97,7 +97,9 @@ impl CliRequest {
         self
     }
 
-    /// Sets the bytes the script reads from stdin, replacing any previous input.
+    /// Sets the request input bytes — the script reads them via
+    /// `php://input`; the `STDIN` constant stays bound to the host
+    /// process's real stdin.
     #[must_use]
     pub fn with_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = bytes.into();

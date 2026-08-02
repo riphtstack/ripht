@@ -1,7 +1,9 @@
 //! Web request builder for HTTP-style execution.
 //!
-//! Populates `$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`, and handles
-//! the mapping from HTTP semantics to PHP superglobals.
+//! Provides the inputs PHP derives its superglobals from: server
+//! variables for `$_SERVER`/`$_GET`/`$_COOKIE`, and the request body for
+//! `php://input`. `$_POST` materializes only for form/multipart content
+//! types.
 
 use std::path::{Path, PathBuf};
 
@@ -449,11 +451,12 @@ impl WebRequest {
     /// the document root to the script's parent directory, and
     /// `Content-Type`/`Content-Length` are filled in for a non-empty body.
     ///
-    /// # Errors
-    ///
     /// A body without an explicit Content-Type is sent as
     /// `application/octet-stream`, which PHP does **not** parse into
     /// `$_POST` — set a form/multipart Content-Type when you want `$_POST`.
+    ///
+    /// # Errors
+    ///
     /// Returns [`WebRequestError::MissingMethod`] if no HTTP method was set,
     /// or [`WebRequestError::ScriptNotFound`] if `script_path` does not exist.
     pub fn build(
@@ -639,12 +642,13 @@ mod http_compat {
     /// followed by [`WebRequest::build`]. See [`from_http_request`] for the
     /// header and URI mapping.
     ///
-    /// # Errors
-    ///
-    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not exist.
     /// Bodies without a Content-Type header become
     /// `application/octet-stream` — PHP will not populate `$_POST` for
     /// them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WebRequestError::ScriptNotFound`] if `script_path` does not exist.
     pub fn from_http_parts(
         parts: http::request::Parts,
         body: Vec<u8>,

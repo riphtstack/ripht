@@ -507,7 +507,7 @@ impl<'sapi> Executor<'sapi> {
     /// Applies per-request INI overrides from the server context.
     ///
     /// A failed override fails the request: hosts use these for
-    /// security-relevant settings (`open_basedir`, `open_basedir`), and
+    /// security-relevant settings (for example `open_basedir`), and
     /// running the script without one would be a silent policy bypass. Keys
     /// intern as request-lifetime strings (`permanent = false`) — a permanent
     /// interned string per request per key is a process-lifetime allocation

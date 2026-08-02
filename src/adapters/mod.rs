@@ -117,22 +117,6 @@ pub trait PhpSapiAdapter {
     /// configuration is converted into the appropriate server variables, environment
     /// variables, and execution parameters.
     ///
-    /// # Arguments
-    ///
-    /// * `script_path` - Path to the PHP script to execute. Must exist and be readable.
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(ExecutionContext)` - Ready to execute
-    /// - `Err(AdapterError)` - Configuration or validation error
-    ///
-    /// # Errors
-    ///
-    /// This method will return an error if:
-    /// - The script file does not exist
-    /// - Required configuration is missing
-    /// - Configuration values are invalid
-    /// - Adapter-specific validation fails
     fn build(
         self,
         script_path: impl AsRef<Path>,
@@ -143,14 +127,6 @@ pub trait PhpSapiAdapter {
     /// This is a utility method that adapters can use for consistent path validation.
     /// It converts the path to an absolute path when possible and checks for existence.
     ///
-    /// # Arguments
-    ///
-    /// * `script_path` - Path to validate
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(PathBuf)` - Validated, absolute path
-    /// - `Err(AdapterError::ScriptNotFound)` - Path does not exist
     fn validate_script_path(
         script_path: impl AsRef<Path>,
     ) -> Result<std::path::PathBuf, AdapterError>
@@ -173,15 +149,6 @@ pub trait PhpSapiAdapter {
     ///
     /// Utility method for validating string configuration fields.
     ///
-    /// # Arguments
-    ///
-    /// * `field_name` - Name of the field for error reporting
-    /// * `value` - Value to validate
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(())` - Value is non-empty
-    /// - `Err(AdapterError::MissingConfiguration)` - Value is empty
     fn validate_non_empty(
         field_name: &str,
         value: &str,
@@ -200,17 +167,6 @@ pub trait PhpSapiAdapter {
     ///
     /// Utility method for custom field validation.
     ///
-    /// # Arguments
-    ///
-    /// * `field_name` - Name of the field for error reporting
-    /// * `value` - Value to validate
-    /// * `predicate` - Validation function
-    /// * `error_reason` - Reason for validation failure
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(())` - Validation passed
-    /// - `Err(AdapterError::InvalidConfiguration)` - Validation failed
     fn validate_field<T, F>(
         field_name: &str,
         value: &T,

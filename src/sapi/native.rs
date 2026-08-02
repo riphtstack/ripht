@@ -324,7 +324,9 @@ impl Function {
         self.entry
     }
 
-    /// Returns the required-argument count recorded in this entry's metadata.
+    /// The declared argument count (`num_args`) recorded in this entry —
+    /// the arginfo parameter-row count, not Zend's required-argument
+    /// figure (that lives in arginfo row 0).
     pub const fn required_num_args(&self) -> u32 {
         self.entry.num_args
     }

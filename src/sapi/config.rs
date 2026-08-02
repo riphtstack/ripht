@@ -4,8 +4,8 @@
 //! startup: the SAPI name (`php_sapi_name()`), pretty name, `SERVER_SOFTWARE`,
 //! module-level INI entries, and `php.ini` discovery behavior. Apply it via
 //! [`super::RiphtSapi::configure`] before the first
-//! [`super::RiphtSapi::instance`] call. Defaults reproduce the values that
-//! were hardcoded in prior releases, so omitting configuration is a no-op.
+//! [`super::RiphtSapi::instance`] call. The defaults below are live at
+//! module startup.
 
 use std::ffi::{CStr, CString};
 

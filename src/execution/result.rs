@@ -132,7 +132,6 @@ impl ExecutionResult {
         self.headers.iter()
     }
 
-    /// Returns the first header value for a given header name, if any.
     /// First value for `name` (case-insensitive), if present.
     pub fn header_val(&self, name: &str) -> Option<&str> {
         self.headers
@@ -144,8 +143,6 @@ impl ExecutionResult {
             .map(|h| h.value())
     }
 
-    /// Returns all headers for a given header name
-    /// e.g. "cookie" -> vec!["SESSID=abc123", "lang=en", "..."]
     /// All values for `name` (case-insensitive).
     pub fn header_vals(&self, name: &str) -> Vec<&str> {
         self.headers
