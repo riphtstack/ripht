@@ -15,6 +15,7 @@ use tracing::debug;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum CliRequestError {
+    /// The script path did not exist on disk.
     ScriptNotFound(PathBuf),
 }
 
@@ -63,6 +64,7 @@ impl Default for CliRequest {
 }
 
 impl CliRequest {
+    /// Creates a CLI request with PHP CLI-style `php.ini` defaults.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -80,6 +82,7 @@ impl CliRequest {
         self
     }
 
+    /// Appends multiple CLI arguments; see [`CliRequest::with_arg`] for byte handling.
     #[must_use]
     pub fn with_args<I, S>(mut self, iter: I) -> Self
     where
@@ -94,12 +97,14 @@ impl CliRequest {
         self
     }
 
+    /// Sets the bytes the script reads from stdin, replacing any previous input.
     #[must_use]
     pub fn with_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = bytes.into();
         self
     }
 
+    /// Adds an environment variable visible to the script.
     #[must_use]
     pub fn with_env(
         mut self,
@@ -111,6 +116,7 @@ impl CliRequest {
         self
     }
 
+    /// Adds multiple environment variables; see [`CliRequest::with_env`].
     #[must_use]
     pub fn with_envs<I, K, V>(mut self, iter: I) -> Self
     where
@@ -126,6 +132,7 @@ impl CliRequest {
         self
     }
 
+    /// Adds a `php.ini` override applied for this request.
     #[must_use]
     pub fn with_ini(
         mut self,
@@ -137,6 +144,7 @@ impl CliRequest {
         self
     }
 
+    /// Adds multiple `php.ini` overrides; see [`CliRequest::with_ini`].
     #[must_use]
     pub fn with_ini_overrides<I, K, V>(mut self, iter: I) -> Self
     where
@@ -151,6 +159,8 @@ impl CliRequest {
         self
     }
 
+    /// Sets the `$_SERVER['PWD']` working-directory value; it does not change
+    /// the host process's working directory.
     #[must_use]
     pub fn with_working_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.working_dir = Some(path.into());
@@ -158,6 +168,15 @@ impl CliRequest {
         self
     }
 
+    /// Builds an [`ExecutionContext`] for running `script_path` as a CLI script.
+    ///
+    /// The script path is prepended as `$argv[0]` exactly as spelled (a
+    /// relative path stays relative), ahead of arguments added with
+    /// [`CliRequest::with_arg`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] if `script_path` does not exist.
     pub fn build(
         self,
         script_path: impl AsRef<Path>,
@@ -212,6 +231,15 @@ impl CliRequest {
         })
     }
 
+    /// Builds an [`ExecutionContext`] that mimics invoking the interpreter
+    /// itself (as `php -v` or `php -r` would) rather than a named script:
+    /// `PHP_SELF`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, and `PATH_TRANSLATED` are
+    /// blank and no `$argv` is synthesized. The script at `script_path` still
+    /// runs, but arguments added with [`CliRequest::with_arg`] are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] if `script_path` does not exist.
     pub fn build_interpreter_probe(
         self,
         script_path: impl AsRef<Path>,

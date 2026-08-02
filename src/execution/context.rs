@@ -11,15 +11,31 @@ use crate::ExecutionError;
 /// POST body, environment variables, and INI overrides.
 #[derive(Debug, Clone)]
 pub struct ExecutionContext {
+    /// Raw request body PHP reads through `php://input` (and parses into
+    /// `$_POST` for form/multipart content types).
     pub input: Vec<u8>,
+    /// The script to execute.
     pub script_path: PathBuf,
+    /// CGI-style server variables backing `$_SERVER` (internal
+    /// representation; use the builders or request adapters to set them).
     pub server_vars: ServerVars,
+    /// Environment variables visible to the script via `getenv()`/`$_ENV`.
     pub env_vars: Vec<(String, String)>,
+    /// Per-request INI overrides, applied after request startup and
+    /// restored afterwards. A failed override fails the request.
+    ///
+    /// Startup-consumed settings (`output_buffering`, `variables_order`,
+    /// `request_order`, `session.auto_start`, ...) cannot take effect
+    /// here — set those through
+    /// [`SapiConfig`](crate::SapiConfig) at engine startup instead.
     pub ini_overrides: Vec<(String, String)>,
+    /// Mirror PHP diagnostics to the host's stderr (CLI requests default
+    /// `true`, web requests `false`).
     pub log_to_stderr: bool,
 }
 
 impl ExecutionContext {
+    /// Starts a context for `path` with empty inputs.
     pub fn script(path: impl Into<PathBuf>) -> Self {
         Self {
             input: Vec::new(),
@@ -31,6 +47,7 @@ impl ExecutionContext {
         }
     }
 
+    /// Sets one server variable (a `$_SERVER` key).
     pub fn var(
         mut self,
         key: impl Into<String>,
@@ -41,6 +58,7 @@ impl ExecutionContext {
         self
     }
 
+    /// Sets many server variables at once.
     pub fn vars<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -51,11 +69,13 @@ impl ExecutionContext {
         self
     }
 
+    /// Sets the raw request body.
     pub fn input(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.input = bytes.into();
         self
     }
 
+    /// Sets one environment variable for the script.
     pub fn env(
         mut self,
         key: impl Into<String>,
@@ -66,6 +86,7 @@ impl ExecutionContext {
         self
     }
 
+    /// Sets many environment variables at once.
     pub fn envs<I, K, V>(mut self, iter: I) -> Self
     where
         I: IntoIterator<Item = (K, V)>,
@@ -79,6 +100,9 @@ impl ExecutionContext {
         self
     }
 
+    /// Adds a per-request INI override — see
+    /// [`ini_overrides`](Self::ini_overrides) for what can and cannot
+    /// change per request.
     pub fn ini(
         mut self,
         key: impl Into<String>,
@@ -89,6 +113,12 @@ impl ExecutionContext {
         self
     }
 
+    /// The script path as a C string.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutionError::InvalidPath`](crate::ExecutionError::InvalidPath)
+    /// when the path contains a null byte.
     pub fn path_as_cstring(&self) -> Result<CString, ExecutionError> {
         let path_str = self
             .script_path

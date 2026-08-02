@@ -109,42 +109,56 @@ pub(crate) fn on_init_thread() -> bool {
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum SapiError {
+    /// No engine exists yet — call [`RiphtSapi::instance`] first.
     #[error("PHP engine not initialized")]
     NotInitialized,
 
+    /// Engine startup failed; the message carries the stage that failed.
     #[error("PHP initialization failed: {0}")]
     InitializationFailed(String),
 
+    /// [`RiphtSapi::configure`] came after the engine already started.
     #[error("PHP engine already initialized — configure() must be called before instance()")]
     AlreadyInitialized,
 
+    /// [`RiphtSapi::configure`] was called twice.
     #[error("SAPI already configured — configure() can only be called once")]
     AlreadyConfigured,
 
+    /// Configured SAPI name contains a null byte.
     #[error("SAPI name contains null byte: {0:?}")]
     InvalidSapiName(String),
 
+    /// Configured pretty name contains a null byte.
     #[error("pretty name contains null byte: {0:?}")]
     InvalidPrettyName(String),
 
+    /// Configured server-software string contains a null byte.
     #[error("server software string contains null byte: {0:?}")]
     InvalidServerSoftware(String),
 
+    /// INI key contains a null byte.
     #[error("INI key contains null byte")]
     InvalidIniKey,
 
+    /// INI value contains a null byte.
     #[error("INI value contains null byte")]
     InvalidIniValue,
 
+    /// Configured `php.ini` path contains a null byte.
     #[error("INI path contains null byte")]
     InvalidIniPath,
 
+    /// Configured executable location contains a null byte.
     #[error("executable location contains null byte")]
     InvalidExecutableLocation,
 
+    /// PHP refused the INI change (unknown key or not runtime-changeable).
     #[error("Failed to set INI: {0}")]
     IniSetFailed(String),
 
+    /// The engine's linked PHP symbols are unavailable (build contract
+    /// violation — should not occur in a correctly built binary).
     #[error(
         "PHP engine symbols unavailable. The crate statically links a Consumer-generated PHP prefix \
          (RIPHT_PHP_SAPI_PREFIX with lib/libphp.a and lib/consumer-link-plan.json) at build time; \
@@ -152,11 +166,14 @@ pub enum SapiError {
     )]
     LibraryNotFound,
 
+    /// [`RiphtSapi::shutdown`] ran; the engine cannot restart in-process.
     #[error(
         "PHP engine has been shut down; the non-ZTS engine cannot restart in this process"
     )]
     ShutDown,
 
+    /// The call came from a thread other than the engine's (live) pinned
+    /// thread — see the crate docs' thread model.
     #[error(
         "PHP call attempted while the engine is pinned to another live thread. This non-ZTS \
          build keeps request state in process globals, so all PHP calls must happen on one \
@@ -179,7 +196,15 @@ pub fn finish_current_request() -> bool {
     callbacks::finish_current_request()
 }
 
-/// PHP SAPI instance. Initialize once, execute scripts repeatedly.
+/// Handle to the embedded PHP engine. Initialize once, execute repeatedly.
+///
+/// Obtain one with [`instance`](Self::instance) (panicking) or
+/// [`try_instance`](Self::try_instance) (fallible). The handle is `!Send` —
+/// PHP runs on the thread that first initialized it, one request at a time
+/// (see the crate docs' [thread model](crate#one-engine-one-thread)).
+///
+/// Pick an execute method with the crate docs'
+/// [decision table](crate#which-execute-method).
 pub struct RiphtSapi {
     _marker: std::marker::PhantomData<*mut ()>,
 }
@@ -320,9 +345,6 @@ impl RiphtSapi {
                 ffi::sapi_module.treat_data =
                     Some(callbacks::ripht_sapi_treat_data);
 
-                ffi::sapi_module.ini_entries =
-                    resolved.ini_entries.as_ptr() as *const _;
-
                 ffi::sapi_module.additional_functions = resolved
                     .native_functions
                     .as_ptr();
@@ -331,6 +353,14 @@ impl RiphtSapi {
                 trace!("Starting SAPI");
 
                 ffi::sapi_startup(&mut ffi::sapi_module);
+
+                // sapi_startup() nulls `ini_entries` as its first statement,
+                // so the blob must be assigned afterwards — the same order
+                // php_embed.c uses. Entries are parsed at the end of
+                // php_init_config() during module startup, overriding any
+                // discovered php.ini.
+                ffi::sapi_module.ini_entries =
+                    resolved.ini_entries.as_ptr() as *const _;
 
                 #[cfg(feature = "tracing")]
                 trace!("Initializing SAPI module");
@@ -395,6 +425,19 @@ impl RiphtSapi {
         }
     }
 
+    /// Sets a PHP INI value on the engine's current INI state.
+    ///
+    /// PHP's modified-INI bookkeeping may restore the previous value when
+    /// a subsequent request shuts down — treat this as best-effort between
+    /// requests, and prefer per-request overrides
+    /// ([`ExecutionContext::ini`](crate::ExecutionContext)) for
+    /// request-scoped needs.
+    ///
+    /// # Errors
+    ///
+    /// [`SapiError::InvalidIniKey`]/[`SapiError::InvalidIniValue`] for
+    /// embedded null bytes; [`SapiError::IniSetFailed`] when PHP refuses
+    /// the change (unknown key, or the entry is not changeable at runtime).
     pub fn set_ini(
         &self,
         key: impl Into<Vec<u8>>,
@@ -438,6 +481,7 @@ impl RiphtSapi {
         }
     }
 
+    /// Reads a PHP INI value; `None` when the key is unknown.
     pub fn get_ini(&self, key: &str) -> Option<String> {
         #[cfg(feature = "tracing")]
         trace!(ini_key = key, "Getting INI value");
@@ -458,10 +502,34 @@ impl RiphtSapi {
         }
     }
 
+    /// Borrows an [`Executor`] — the same execute methods without going
+    /// through the handle each call.
+    ///
+    /// # Errors
+    ///
+    /// [`SapiError::NotInitialized`], [`SapiError::ShutDown`], or
+    /// [`SapiError::WrongThread`] when the engine cannot execute.
     pub fn executor(&self) -> Result<Executor<'_>, SapiError> {
         Executor::new(self)
     }
 
+    /// Runs a script and returns the complete, buffered response.
+    ///
+    /// The simple path: body, headers, status, and diagnostics land in one
+    /// [`ExecutionResult`]. The body is buffered without a size cap — use
+    /// [`execute_streaming`](Self::execute_streaming) or
+    /// [`execute_with_sink`](Self::execute_with_sink) for large output.
+    ///
+    /// # Errors
+    ///
+    /// [`ExecutionError::ScriptNotFound`] / [`ExecutionError::InvalidPath`]
+    /// for bad script paths; [`ExecutionError::StartupFailed`] when the
+    /// engine cannot start the request;
+    /// [`ExecutionError::IniOverrideFailed`] when a per-request INI
+    /// override does not apply; [`ExecutionError::NotInitialized`] /
+    /// [`ExecutionError::ShutDown`] / [`ExecutionError::WrongThread`] for
+    /// engine-state problems. A PHP-level failure (fatal error, non-zero
+    /// `exit`) is **not** an `Err` — check the result's `exit_status`.
     pub fn execute(
         &self,
         ctx: ExecutionContext,
@@ -471,6 +539,15 @@ impl RiphtSapi {
             .execute(ctx)
     }
 
+    /// Runs a script, calling `on_output` with each chunk as PHP writes it.
+    ///
+    /// The returned [`ExecutionResult`] carries status, headers, and
+    /// diagnostics; its body is empty because the chunks went to your
+    /// callback.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute`](Self::execute).
     pub fn execute_streaming<F>(
         &self,
         ctx: ExecutionContext,
@@ -484,6 +561,16 @@ impl RiphtSapi {
             .execute_streaming(ctx, on_output)
     }
 
+    /// Runs a script with [`ExecutionHooks`] observing the lifecycle:
+    /// request start, headers, status, messages, output, finish.
+    ///
+    /// Host-side hook panics tear the request down cleanly and propagate;
+    /// engine-driven callback panics are contained and recorded on the
+    /// result's `callback_panics`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute`](Self::execute).
     pub fn execute_with_hooks<H: ExecutionHooks + 'static>(
         &self,
         ctx: ExecutionContext,
@@ -494,6 +581,16 @@ impl RiphtSapi {
             .execute_with_hooks(ctx, hooks)
     }
 
+    /// Runs a script, streaming the response into a [`ResponseSink`] and
+    /// returning an [`ExecutionReport`] describing the outcome.
+    ///
+    /// The host-grade path: your sink sees status, headers, body chunks,
+    /// flushes, and finish/abort in order; the report tells you what
+    /// happened (`php_success`, `timed_out`, `finalized_early`, ...).
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute`](Self::execute).
     pub fn execute_with_sink<S>(
         &self,
         ctx: ExecutionContext,
@@ -507,6 +604,16 @@ impl RiphtSapi {
             .execute_with_sink(ctx, sink)
     }
 
+    /// [`execute_with_sink`](Self::execute_with_sink) plus
+    /// [`ExecutionOptions`]: a cooperative deadline and/or a shared
+    /// [`ExecutionControl`](crate::ExecutionControl) for host-side
+    /// cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`execute`](Self::execute), plus
+    /// [`ExecutionError::ControlAlreadyUsed`] when the options carry a
+    /// control that already drove a request.
     pub fn execute_with_sink_and_options<S>(
         &self,
         ctx: ExecutionContext,

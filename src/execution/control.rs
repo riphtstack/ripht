@@ -4,6 +4,30 @@ use std::time::Instant;
 
 use super::AbortReason;
 
+/// Shared handle for controlling a request from another thread.
+///
+/// Wrap one in an `Arc`, hand it to
+/// [`ExecutionOptions::with_control`], keep a clone on the host side, and
+/// you can cancel the request or mark the client gone while PHP runs.
+///
+/// Like deadlines, control signals are **cooperative**: the engine observes
+/// them at output edges, so they cut off delivery rather than interrupting
+/// a computing script. One control drives at most one request — reusing a
+/// claimed control fails the next execute call with
+/// [`ExecutionError::ControlAlreadyUsed`](crate::ExecutionError::ControlAlreadyUsed).
+///
+/// # Examples
+///
+/// ```
+/// use std::sync::Arc;
+/// use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
+///
+/// let control = Arc::new(ExecutionControl::default());
+/// let options = ExecutionOptions::with_control(Arc::clone(&control));
+///
+/// // ...from any thread, while the request runs:
+/// control.cancel();
+/// ```
 #[derive(Debug, Default)]
 pub struct ExecutionControl {
     claimed: AtomicBool,
@@ -14,6 +38,7 @@ pub struct ExecutionControl {
 }
 
 impl ExecutionControl {
+    /// Creates a control that already carries a deadline.
     pub fn with_deadline(deadline: Instant) -> Self {
         Self {
             deadline: Mutex::new(Some(deadline)),
@@ -27,37 +52,49 @@ impl ExecutionControl {
             .is_ok()
     }
 
+    /// Asks the engine to stop delivering this request's response
+    /// ([`AbortReason::HostAbort`]). The script itself is not interrupted.
     pub fn cancel(&self) {
         self.cancelled
             .store(true, Ordering::SeqCst);
     }
 
+    /// Records that the client is gone; delivery stops at the next output
+    /// edge and the report sets `client_closed`.
     pub fn mark_client_closed(&self) {
         self.client_closed
             .store(true, Ordering::SeqCst);
     }
 
+    /// Sets or replaces the deadline, even mid-request.
     pub fn set_deadline(&self, deadline: Instant) {
         if let Ok(mut current) = self.deadline.lock() {
             *current = Some(deadline);
         }
     }
 
+    /// Whether [`cancel`](Self::cancel) has been called.
     pub fn is_cancelled(&self) -> bool {
         self.cancelled
             .load(Ordering::SeqCst)
     }
 
+    /// Whether [`mark_client_closed`](Self::mark_client_closed) has been
+    /// called (or a sink returned `Closed`).
     pub fn is_client_closed(&self) -> bool {
         self.client_closed
             .load(Ordering::SeqCst)
     }
 
+    /// Whether the deadline has already been observed as missed. Does not
+    /// re-check the clock — see [`deadline_exceeded`](Self::deadline_exceeded).
     pub fn is_deadline_exceeded(&self) -> bool {
         self.deadline_exceeded
             .load(Ordering::SeqCst)
     }
 
+    /// Checks the deadline against `now`, **latching** the result: once this
+    /// returns `true`, the control stays deadline-exceeded permanently.
     pub fn deadline_exceeded(&self, now: Instant) -> bool {
         if self.is_deadline_exceeded() {
             return true;
@@ -81,6 +118,8 @@ impl ExecutionControl {
         true
     }
 
+    /// The abort cause this control would report right now — deadline takes
+    /// precedence over cancellation; `None` when neither has fired.
     pub fn abort_reason(&self) -> Option<AbortReason> {
         if self.is_deadline_exceeded() {
             return Some(AbortReason::DeadlineExceeded);
@@ -113,6 +152,7 @@ pub struct ExecutionOptions {
 }
 
 impl ExecutionOptions {
+    /// Options carrying a shared [`ExecutionControl`].
     pub fn with_control(control: Arc<ExecutionControl>) -> Self {
         Self {
             deadline: None,
@@ -120,6 +160,7 @@ impl ExecutionOptions {
         }
     }
 
+    /// Options carrying only a deadline.
     pub fn with_deadline(deadline: Instant) -> Self {
         Self {
             deadline: Some(deadline),
@@ -127,11 +168,13 @@ impl ExecutionOptions {
         }
     }
 
+    /// Adds or replaces the deadline.
     pub fn deadline(mut self, deadline: Instant) -> Self {
         self.deadline = Some(deadline);
         self
     }
 
+    /// Adds or replaces the shared control.
     pub fn control(mut self, control: Arc<ExecutionControl>) -> Self {
         self.control = Some(control);
         self

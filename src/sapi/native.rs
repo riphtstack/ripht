@@ -13,11 +13,17 @@ use super::ffi::zend_function_entry;
 use super::ffi::zend_string;
 use thiserror::Error;
 
+/// Raw C signature PHP calls for a native function.
+///
+/// Write handlers with the safe helpers ([`Call`], [`respond_with_value`])
+/// rather than touching the raw pointers directly.
 pub type Handler = unsafe extern "C" fn(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 );
 
+/// PHP's return-value slot (a raw `zval`). Fill it through
+/// [`respond_with_value`]/[`respond_with_string`] or the typed setters.
 pub type ReturnValue = ffi::zval;
 
 const ARRAY_KEY_INDEX: u8 = 0;
@@ -25,47 +31,89 @@ const ARRAY_KEY_STRING: u8 = 1;
 const MAX_VALUE_DEPTH: usize = 128;
 const MAY_BE_ANY: u32 = (1 << 18) - 1;
 
+/// Result alias used throughout the native bridge.
 pub type NativeResult<T> = Result<T, NativeError>;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
+/// Why a native-bridge operation failed.
+///
+/// These surface inside native function handlers; converting one into a
+/// PHP-visible failure is the handler's choice (commonly via the fallback
+/// value in [`respond_with_value`]).
 pub enum NativeError {
+    /// PHP invoked the handler without a call frame (engine anomaly).
     #[error("PHP did not provide an execute_data call frame")]
     MissingCallFrame,
+    /// PHP invoked the handler without a return-value slot.
     #[error("PHP did not provide a return_value slot")]
     MissingReturnValue,
+    /// The 1-based argument index is beyond what PHP passed.
     #[error("argument #{index} is missing")]
-    MissingArgument { index: usize },
+    MissingArgument {
+        /// The 1-based argument position that was requested.
+        index: usize,
+    },
+    /// `expect_argc` mismatch.
     #[error("expected {expected} argument(s), got {actual}")]
-    ArgumentCountMismatch { expected: u32, actual: u32 },
+    ArgumentCountMismatch {
+        /// Arguments the handler required.
+        expected: u32,
+        /// Arguments PHP actually passed.
+        actual: u32,
+    },
+    /// A typed argument accessor met the wrong PHP type.
     #[error("argument #{index} must be {expected}, got {actual}")]
     TypeMismatch {
+        /// The 1-based argument position.
         index: usize,
+        /// The type the accessor required.
         expected: &'static str,
+        /// The PHP type actually present.
         actual: &'static str,
     },
+    /// A typed value accessor met the wrong PHP type.
     #[error("PHP value must be {expected}, got {actual}")]
     ValueTypeMismatch {
+        /// The type the accessor required.
         expected: &'static str,
+        /// The PHP type actually present.
         actual: &'static str,
     },
+    /// `string()` on bytes that are not UTF-8 — use `bytes()` instead.
     #[error("PHP string is not valid UTF-8")]
     InvalidUtf8,
+    /// The zval type has no [`PhpValue`] mapping (objects, resources,
+    /// references-to-unsupported).
     #[error("PHP value type {actual} is not supported by this native bridge")]
-    UnsupportedType { actual: &'static str },
+    UnsupportedType {
+        /// The unsupported PHP type's name.
+        actual: &'static str,
+    },
+    /// Array nesting exceeded the bridge depth limit (guards against
+    /// cycles and runaway recursion).
     #[error("PHP array nesting exceeds the native bridge limit")]
     RecursionLimit,
+    /// The engine reported failure while iterating an array.
     #[error("PHP array iteration failed")]
     ArrayIterationFailed,
+    /// The engine reported failure while building an array.
     #[error("PHP array write failed")]
     ArrayWriteFailed,
+    /// The handler closure panicked; the panic was contained.
     #[error("native function panicked")]
     Panic,
 }
 
+/// A PHP array key: integer index or (byte) string.
+///
+/// `From` impls cover `u64`, `&str`, and `String`, so
+/// [`PhpValue::assoc`] accepts plain literals as keys.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhpKey {
+    /// An integer key, like `$arr[3]`.
     Index(u64),
+    /// A string key (raw bytes — PHP strings are not required to be UTF-8).
     String(Vec<u8>),
 }
 
@@ -87,18 +135,37 @@ impl From<u64> for PhpKey {
     }
 }
 
+/// A PHP value crossing the boundary as data — no JSON, no serialization.
+///
+/// | Variant | PHP side |
+/// |---|---|
+/// | `Null` / `Bool` / `Int` / `Float` | the matching scalar |
+/// | `String` | a PHP string (raw bytes; embedded NULs fine) |
+/// | `List` | a packed array `[0 => .., 1 => ..]` |
+/// | `Array` | an ordered key/value array |
+///
+/// Objects, resources, and closures have no mapping —
+/// [`NativeError::UnsupportedType`] by design.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhpValue {
+    /// PHP `null`.
     Null,
+    /// PHP `bool`.
     Bool(bool),
+    /// PHP `int`.
     Int(i64),
+    /// PHP `float`.
     Float(f64),
+    /// PHP string as raw bytes.
     String(Vec<u8>),
+    /// Packed (sequential-integer-key) array.
     List(Vec<PhpValue>),
+    /// Ordered key/value array; insertion order is preserved.
     Array(Vec<(PhpKey, PhpValue)>),
 }
 
 impl PhpValue {
+    /// Builds a [`PhpValue::Array`] from key/value pairs, preserving insertion order.
     pub fn assoc(
         fields: impl IntoIterator<Item = (impl Into<PhpKey>, PhpValue)>,
     ) -> Self {
@@ -110,6 +177,7 @@ impl PhpValue {
         )
     }
 
+    /// Builds a [`PhpValue::String`] from raw bytes (PHP strings are bytes, not UTF-8).
     pub fn string(value: impl Into<Vec<u8>>) -> Self {
         Self::String(value.into())
     }
@@ -215,6 +283,12 @@ impl TryFrom<serde_json::Value> for PhpValue {
 
 #[derive(Clone, Copy, Debug)]
 #[repr(transparent)]
+/// A registrable native function: name, handler, and arginfo, in the exact
+/// `#[repr(C)]` shape PHP's function table wants.
+///
+/// Build entries in a `static` table and hand them to
+/// [`SapiConfig::native_functions`](crate::SapiConfig::native_functions) —
+/// PHP holds the pointers for the life of the process.
 pub struct Function {
     entry: zend_function_entry,
 }
@@ -250,6 +324,7 @@ impl Function {
         self.entry
     }
 
+    /// Returns the required-argument count recorded in this entry's metadata.
     pub const fn required_num_args(&self) -> u32 {
         self.entry.num_args
     }
@@ -264,19 +339,30 @@ impl Function {
     }
 }
 
+/// PHP parameter/return type used in arginfo declarations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum NativeType {
+    /// `mixed` — any value.
     Mixed = 16,
+    /// `null`.
     Null = ffi::IS_NULL,
+    /// `bool`.
     Bool = 18,
+    /// `int`.
     Int = ffi::IS_LONG,
+    /// `float`.
     Float = ffi::IS_DOUBLE,
+    /// `string`.
     String = ffi::IS_STRING,
+    /// `array`.
     Array = ffi::IS_ARRAY,
+    /// `object`.
     Object = ffi::IS_OBJECT,
 }
 
+/// The engine's packed type descriptor inside an [`ArgInfo`] row. Built by
+/// the [`ArgInfo`] constructors; not used directly.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ZendType {
@@ -285,6 +371,12 @@ pub struct ZendType {
     _padding: u32,
 }
 
+/// One row of a function's arginfo table: the return-type row first, then
+/// one row per parameter.
+///
+/// Rows are `#[repr(C)]` and must live in `static` tables — PHP keeps
+/// pointers to them for the life of the process. See
+/// `examples/native_function.rs` for the full registration shape.
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub struct ArgInfo {
@@ -297,10 +389,12 @@ pub struct ArgInfo {
 unsafe impl Sync for ArgInfo {}
 
 impl ArgInfo {
+    /// Generates the return-type row of an arginfo table (row 0), with `null` not allowed.
     pub const fn return_type(native_type: NativeType) -> Self {
         Self::return_type_nullable(native_type, false)
     }
 
+    /// Generates the return-type row of an arginfo table, optionally allowing `null`.
     pub const fn return_type_nullable(
         native_type: NativeType,
         allow_null: bool,
@@ -312,6 +406,9 @@ impl ArgInfo {
         }
     }
 
+    /// Generates a required-argument row named `name`, with `null` not allowed.
+    ///
+    /// `name` must point to a process-lifetime nul-terminated string; PHP keeps the pointer.
     pub const fn required(
         name: *const c_char,
         native_type: NativeType,
@@ -319,6 +416,9 @@ impl ArgInfo {
         Self::nullable(name, native_type, false)
     }
 
+    /// Generates an argument row named `name`, optionally allowing `null`.
+    ///
+    /// `name` must point to a process-lifetime nul-terminated string; PHP keeps the pointer.
     pub const fn nullable(
         name: *const c_char,
         native_type: NativeType,
@@ -349,6 +449,11 @@ const fn type_mask(native_type: NativeType) -> u32 {
     }
 }
 
+/// The active native call: typed access to the arguments PHP passed.
+///
+/// Arguments are **1-based** ([`arg_value(1)`](Self::arg_value) is the
+/// first). Borrowed views ([`ZvalRef`]) live only as long as the call
+/// frame — nothing PHP owns escapes the callback.
 pub struct Call<'frame> {
     execute_data: *mut c_void,
     num_args: u32,
@@ -389,6 +494,7 @@ impl<'frame> Call<'frame> {
         Ok(unsafe { Self::from_execute_data(execute_data) })
     }
 
+    /// Returns the number of arguments PHP passed to this call.
     pub fn num_args(&self) -> u32 {
         self.num_args
     }
@@ -436,6 +542,11 @@ impl<'frame> Call<'frame> {
 }
 
 #[derive(Clone, Copy)]
+/// A borrowed, typed view of one PHP value in the active call frame.
+///
+/// Accessors are strict about types (except [`float`](Self::float), which
+/// also accepts PHP ints); [`owned_value`](Self::owned_value) converts to
+/// an owned [`PhpValue`]. The borrow cannot outlive the call.
 pub struct ZvalRef<'frame> {
     value: NonNull<ReturnValue>,
     _marker: PhantomData<&'frame ReturnValue>,
@@ -449,18 +560,23 @@ impl<'frame> ZvalRef<'frame> {
         }
     }
 
+    /// Returns the value's raw PHP type tag.
     pub fn kind(&self) -> u32 {
         unsafe { ffi::ripht_zval_type(self.value.as_ptr()) }
     }
 
+    /// Returns a readable name for the value's type, such as `"string"` or `"int"`.
     pub fn kind_name(&self) -> &'static str {
         kind_name(self.kind())
     }
 
+    /// Returns `true` when the value is PHP `null`.
     pub fn is_null(&self) -> bool {
         self.kind() == ffi::IS_NULL
     }
 
+    /// Returns the value as a bool, or [`NativeError::ValueTypeMismatch`] for
+    /// any other PHP type.
     pub fn bool(&self) -> NativeResult<bool> {
         match self.kind() {
             ffi::IS_FALSE => Ok(false),
@@ -472,6 +588,8 @@ impl<'frame> ZvalRef<'frame> {
         }
     }
 
+    /// Returns the value as an int, or [`NativeError::ValueTypeMismatch`] for
+    /// any other PHP type.
     pub fn int(&self) -> NativeResult<i64> {
         if self.kind() != ffi::IS_LONG {
             return Err(NativeError::ValueTypeMismatch {
@@ -483,6 +601,8 @@ impl<'frame> ZvalRef<'frame> {
         Ok(unsafe { ffi::ripht_zval_long(self.value.as_ptr()) })
     }
 
+    /// Returns the value as a float; PHP ints are converted, and any other
+    /// type is a [`NativeError::ValueTypeMismatch`].
     pub fn float(&self) -> NativeResult<f64> {
         match self.kind() {
             ffi::IS_DOUBLE => {
@@ -526,10 +646,16 @@ impl<'frame> ZvalRef<'frame> {
         Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
     }
 
+    /// Returns the value as UTF-8 text: non-strings are a
+    /// [`NativeError::ValueTypeMismatch`], non-UTF-8 bytes a
+    /// [`NativeError::InvalidUtf8`]. Use [`ZvalRef::bytes`] for raw bytes.
     pub fn string(&self) -> NativeResult<&'frame str> {
         std::str::from_utf8(self.bytes()?).map_err(|_| NativeError::InvalidUtf8)
     }
 
+    /// Deep-copies the value into an owned [`PhpValue`], recursing into arrays
+    /// up to a depth limit; objects and other unsupported types are a
+    /// [`NativeError::UnsupportedType`].
     pub fn owned_value(&self) -> NativeResult<PhpValue> {
         self.owned_value_at(0)
     }

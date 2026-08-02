@@ -18,12 +18,21 @@ pub enum OutputAction {
     Done,
 }
 
+/// Hooks that observe nothing — the default for plain
+/// [`execute`](crate::RiphtSapi::execute).
 pub struct NoOpHooks;
 
 impl ExecutionHooks for NoOpHooks {}
 
-/// Wraps a closure implementation for streaming output.
-/// Called at least once during execution.
+/// Adapts a closure into [`ExecutionHooks`] whose `on_output` consumes the
+/// output ([`OutputAction::Done`]).
+///
+/// Despite the name, this does **not** stream: through
+/// [`execute_with_hooks`](crate::RiphtSapi::execute_with_hooks) the closure
+/// runs once, after the request completes, with the full buffered output.
+/// For chunk-by-chunk delivery use
+/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) or a
+/// [`ResponseSink`](crate::ResponseSink).
 pub struct StreamingCallback<F> {
     output_fn: F,
 }
@@ -32,6 +41,7 @@ impl<F> StreamingCallback<F>
 where
     F: FnMut(&[u8]),
 {
+    /// Wraps `output_fn`; see the type docs for when it runs.
     pub fn new(output_fn: F) -> Self {
         Self { output_fn }
     }
@@ -47,14 +57,26 @@ where
     }
 }
 
-/// Callbacks invoked during PHP request execution.
+/// Callbacks observing the request lifecycle, in call order:
 ///
-/// Default implementations allow for selective participation.
-/// Method names are purposefully self-explanatory/self-documenting.
+/// ```text
+/// on_context_created → on_request_starting → on_request_started
+///   → on_script_executing → [script runs; on_flush fires on flushes]
+///   → on_script_executed(success) → on_request_finishing
+///   → on_header* → on_status → on_php_message* → on_output
+///   → on_request_finished(&result)
+/// ```
+///
+/// Every method has a default, so implement only what you need. Panics in
+/// hook methods called from engine callbacks (like `on_flush`) are
+/// contained and recorded; panics in host-side methods tear the request
+/// down cleanly and propagate to the caller.
 pub trait ExecutionHooks {
     /// Called after server context is created.
     fn on_context_created(&mut self) {}
+    /// Called just before PHP request startup.
     fn on_request_starting(&mut self) {}
+    /// Called once PHP request startup succeeded.
     fn on_request_started(&mut self) {}
 
     /// Called before script execution begins.
@@ -100,7 +122,12 @@ pub trait ExecutionHooks {
         let _ = message;
     }
 
-    /// Return false to abort execution (e.g., client disconnected).
+    /// Reserved: the engine does not currently call this method.
+    ///
+    /// It exists for forward compatibility with connection-liveness
+    /// checks; today, client-disconnect signaling goes through
+    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed)
+    /// or a sink returning [`SinkResult::Closed`](crate::SinkResult::Closed).
     fn is_connection_alive(&self) -> bool {
         true
     }

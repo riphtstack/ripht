@@ -1,5 +1,22 @@
+//! Ready-made [`ResponseSink`] implementations and the response state
+//! machine.
+
 use crate::execution::{AbortReason, ResponseHeader, ResponseSink, SinkResult};
 
+/// The one-way response state machine every request moves through.
+///
+/// ```text
+/// open ──finish/finish_early──► finished     (terminal)
+///   │──abort(reason)──────────► aborted      (terminal)
+///   └──mark_client_closed─────► client-gone  (terminal)
+/// ```
+///
+/// Terminal states are mutually exclusive and first-wins: once any is set,
+/// the other transitions return `false` and writes/flushes stop
+/// (`can_write`/`can_flush`/`can_finish` all require the open state). The
+/// fields here are the source of truth behind every `ExecutionReport` flag:
+/// `finalized_early` records *which* finish happened, `abort_reason`
+/// records *why* an abort happened.
 #[derive(Debug, Default)]
 pub(crate) struct ResponseLifecycle {
     headers_finalized: bool,
@@ -97,6 +114,32 @@ impl ResponseLifecycle {
     }
 }
 
+/// A [`ResponseSink`] that collects the body into memory.
+///
+/// This is what buffered execution uses internally. Note that
+/// [`execute_with_sink`](crate::RiphtSapi::execute_with_sink) consumes its
+/// sink by value and does not return it — to read collected output back
+/// after sink execution, wrap shared state (`Arc<Mutex<..>>`) in your own
+/// sink instead. Use this type directly when you drive it yourself.
+///
+/// # `take_output` and `finish`
+///
+/// Output moves to a finalized buffer when the response finishes:
+/// `take_output()` returns the **finalized** body after `finish()` and the
+/// in-progress buffer before it. Post-finish writes are refused
+/// (`SinkResult::Closed`) and an abort clears the buffer — an aborted sink
+/// yields an empty take.
+///
+/// # Examples
+///
+/// ```
+/// use ripht_php_sapi::{BufferedResponseSink, ResponseSink, SinkResult};
+///
+/// let mut sink = BufferedResponseSink::with_capacity(64);
+/// assert_eq!(sink.write(b"hello"), SinkResult::Continue);
+/// assert_eq!(sink.finish(), SinkResult::Continue);
+/// assert_eq!(sink.take_output(), b"hello");
+/// ```
 pub struct BufferedResponseSink {
     output: Vec<u8>,
     finalized_output: Vec<u8>,
@@ -105,6 +148,7 @@ pub struct BufferedResponseSink {
 }
 
 impl BufferedResponseSink {
+    /// Creates a sink whose buffer starts with `capacity` bytes reserved.
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             output: Vec::with_capacity(capacity),
@@ -114,23 +158,29 @@ impl BufferedResponseSink {
         }
     }
 
+    /// Current buffer capacity in bytes.
     pub fn capacity(&self) -> usize {
         self.output.capacity()
     }
 
+    /// Bytes currently buffered (pre-finish buffer only).
     pub fn len(&self) -> usize {
         self.output.len()
     }
 
+    /// Whether the pre-finish buffer is empty.
     pub fn is_empty(&self) -> bool {
         self.output.is_empty()
     }
 
+    /// Reserves room for at least `additional` more bytes.
     pub fn reserve(&mut self, additional: usize) {
         self.output
             .reserve(additional);
     }
 
+    /// Takes the body: the finalized output after `finish()`, the
+    /// in-progress buffer before it. Leaves the sink empty either way.
     pub fn take_output(&mut self) -> Vec<u8> {
         if self.finished {
             std::mem::take(&mut self.finalized_output)
@@ -140,6 +190,12 @@ impl BufferedResponseSink {
     }
 }
 
+/// A [`ResponseSink`] that forwards each body chunk to a closure.
+///
+/// The closure sees chunks in write order; headers, flushes, and
+/// completion are handled internally. This is what
+/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) wraps around
+/// your callback.
 pub struct StreamingResponseSink<F>
 where
     F: FnMut(&[u8]),
@@ -153,6 +209,7 @@ impl<F> StreamingResponseSink<F>
 where
     F: FnMut(&[u8]),
 {
+    /// Wraps `output`; it will be called once per body chunk.
     pub fn new(output: F) -> Self {
         Self {
             output,

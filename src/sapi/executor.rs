@@ -25,34 +25,48 @@ use crate::execution::{
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ExecutionError {
+    /// The script path contains a null byte or is otherwise unusable.
     #[error("Invalid path: {0}")]
     InvalidPath(String),
 
+    /// No file exists at the script path.
     #[error("Script not found: {0}")]
     ScriptNotFound(std::path::PathBuf),
 
+    /// No engine exists — call [`RiphtSapi`](super::RiphtSapi) first.
     #[error("PHP engine not initialized")]
     NotInitialized,
 
+    /// PHP could not start the request (engine-level failure).
     #[error("Request startup failed")]
     StartupFailed,
 
+    /// The supplied [`ExecutionControl`](crate::ExecutionControl) already
+    /// drove a request; controls are single-use.
     #[error("Execution control has already been used for a request")]
     ControlAlreadyUsed,
 
+    /// The engine was shut down for this process.
     #[error("PHP engine has been shut down; the non-ZTS engine cannot restart in this process")]
     ShutDown,
 
+    /// The call came from the wrong thread — see the crate docs' thread
+    /// model.
     #[error(
         "PHP call attempted off the initializing thread; non-ZTS PHP keeps request state in \
          process globals, so dedicate one thread to PHP and route work to it"
     )]
     WrongThread,
 
+    /// A per-request INI override failed to apply; the request is refused
+    /// rather than run without it.
     #[error(
         "INI override {key:?} could not be applied; refusing to run the script without it"
     )]
-    IniOverrideFailed { key: String },
+    IniOverrideFailed {
+        /// The INI key that failed to apply.
+        key: String,
+    },
 }
 
 impl From<SapiError> for ExecutionError {
@@ -65,7 +79,11 @@ impl From<SapiError> for ExecutionError {
     }
 }
 
-/// Executes PHP scripts within an initialized SAPI.
+/// Borrowed execution surface of [`RiphtSapi`](super::RiphtSapi).
+///
+/// Same five execute methods as the handle, with identical semantics —
+/// obtain one via [`RiphtSapi::executor`](super::RiphtSapi::executor) when
+/// you want to check engine state once and execute many times.
 pub struct Executor<'sapi> {
     sapi: &'sapi super::RiphtSapi,
 }
@@ -79,6 +97,7 @@ impl<'sapi> Executor<'sapi> {
         Ok(Self { sapi })
     }
 
+    /// Buffered execution — see [`RiphtSapi::execute`](super::RiphtSapi::execute).
     pub fn execute(
         &self,
         ctx: ExecutionContext,
@@ -86,6 +105,7 @@ impl<'sapi> Executor<'sapi> {
         self.execute_with_hooks(ctx, NoOpHooks)
     }
 
+    /// Streaming execution — see [`RiphtSapi::execute_streaming`](super::RiphtSapi::execute_streaming).
     pub fn execute_streaming<F>(
         &self,
         ctx: ExecutionContext,
@@ -144,6 +164,7 @@ impl<'sapi> Executor<'sapi> {
         }
     }
 
+    /// Sink execution — see [`RiphtSapi::execute_with_sink`](super::RiphtSapi::execute_with_sink).
     pub fn execute_with_sink<S>(
         &self,
         ctx: ExecutionContext,
@@ -159,6 +180,7 @@ impl<'sapi> Executor<'sapi> {
         )
     }
 
+    /// Sink execution with options — see [`RiphtSapi::execute_with_sink_and_options`](super::RiphtSapi::execute_with_sink_and_options).
     pub fn execute_with_sink_and_options<S>(
         &self,
         ctx: ExecutionContext,
@@ -238,6 +260,7 @@ impl<'sapi> Executor<'sapi> {
         }
     }
 
+    /// Hook execution — see [`RiphtSapi::execute_with_hooks`](super::RiphtSapi::execute_with_hooks).
     pub fn execute_with_hooks<H: ExecutionHooks + 'static>(
         &self,
         ctx: ExecutionContext,
@@ -484,7 +507,7 @@ impl<'sapi> Executor<'sapi> {
     /// Applies per-request INI overrides from the server context.
     ///
     /// A failed override fails the request: hosts use these for
-    /// security-relevant settings (`open_basedir`, `disable_functions`), and
+    /// security-relevant settings (`open_basedir`, `open_basedir`), and
     /// running the script without one would be a silent policy bypass. Keys
     /// intern as request-lifetime strings (`permanent = false`) — a permanent
     /// interned string per request per key is a process-lifetime allocation

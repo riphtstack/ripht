@@ -1,3 +1,15 @@
+//! Request execution: contexts in, results and reports out.
+//!
+//! | You're looking for | Type |
+//! |---|---|
+//! | What to run and with what inputs | [`ExecutionContext`] (usually built via [`WebRequest`](crate::WebRequest)/[`CliRequest`](crate::CliRequest)) |
+//! | The buffered outcome | [`ExecutionResult`] |
+//! | The sink-execution outcome | [`ExecutionReport`] |
+//! | Streaming the response yourself | [`ResponseSink`], [`SinkResult`], [`AbortReason`] |
+//! | Lifecycle callbacks | [`ExecutionHooks`], [`OutputAction`] |
+//! | Deadlines and cancellation | [`ExecutionOptions`], [`ExecutionControl`] |
+//! | Diagnostics | [`ExecutionMessage`], [`SyslogLevel`] |
+
 mod context;
 mod control;
 mod header;

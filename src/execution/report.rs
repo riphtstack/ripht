@@ -2,18 +2,57 @@ use std::time::Duration;
 
 use super::{AbortReason, ExecutionMessage};
 
+/// What happened to a sink-executed request, from the host's point of view.
+///
+/// Returned by
+/// [`RiphtSapi::execute_with_sink`](crate::RiphtSapi::execute_with_sink)
+/// and its `_and_options` sibling. The response itself went to your
+/// [`ResponseSink`](crate::ResponseSink); this is the outcome.
+///
+/// # Reading the flags
+///
+/// | Situation | `php_success` | `finalized_early` | `aborted` | `client_closed` | `timed_out` |
+/// |---|---|---|---|---|---|
+/// | Clean request | `true` | `false` | `false` | `false` | `false` |
+/// | Script called `fastcgi_finish_request()` then kept working | `true` | `true` | `false` | `false` | `false` |
+/// | Sink said the client left ([`SinkResult::Closed`](crate::SinkResult::Closed)) | either | either | `false` | `true` | `false` |
+/// | Host cancelled or deadline passed | either | either | `true` | `false` | deadline: `true` |
+/// | Script fatal / non-zero `exit()` | `false` | — | — | — | — |
+///
+/// The flags are independent facts, not exclusive states — a request can
+/// finish early *and* time out afterwards. A closed client is not an
+/// abort at the report level, though the sink itself still receives
+/// `abort(ClientClosed)`. When `aborted` is set, `abort_reason` names the
+/// cause (deadline takes precedence over host cancellation).
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct ExecutionReport {
+    /// HTTP status the response carried (200 unless the script changed it).
     pub status_code: u16,
+    /// PHP's exit status: 0 for success, the `exit($n)` value otherwise.
     pub exit_status: i32,
+    /// True when the script ran to completion with exit status 0.
     pub php_success: bool,
+    /// The script finalized its response early via
+    /// `fastcgi_finish_request()`; see [`post_finish_duration`](Self::post_finish_duration).
     pub finalized_early: bool,
+    /// Response delivery stopped before a normal finish;
+    /// [`abort_reason`](Self::abort_reason) says why.
     pub aborted: bool,
+    /// The client is gone — reported by the sink or by
+    /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed);
+    /// the script kept running with delivery suppressed.
     pub client_closed: bool,
+    /// The request deadline passed. Deadlines are cooperative — the script
+    /// was not interrupted, but delivery stopped at the next output edge.
     pub timed_out: bool,
+    /// How long the script kept running after `fastcgi_finish_request()`;
+    /// `None` when the response was never finalized early.
     pub post_finish_duration: Option<Duration>,
+    /// First cause of the abort when [`aborted`](Self::aborted) is set.
     pub abort_reason: Option<AbortReason>,
+    /// Engine and script diagnostics (warnings, notices, `error_log()`
+    /// output) collected during the request.
     pub messages: Vec<ExecutionMessage>,
 
     /// SAPI callback sites whose bodies panicked during this request.

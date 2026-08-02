@@ -8,6 +8,7 @@ pub struct ResponseHeader {
 }
 
 impl ResponseHeader {
+    /// Builds a header from a name and value.
     pub fn new(name: impl Into<String>, value: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -15,15 +16,17 @@ impl ResponseHeader {
         }
     }
 
+    /// Header name as sent (original casing).
     pub fn name(&self) -> &str {
         &self.name
     }
 
+    /// Header value.
     pub fn value(&self) -> &str {
         &self.value
     }
 
-    /// Parses "Name: Value" format per RFC 7230.
+    /// Parses "Name: Value" format colon-split, whitespace-trimmed.
     pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
         let colon_pos = memchr::memchr(b':', bytes)?;
         if colon_pos == 0 {

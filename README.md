@@ -228,6 +228,9 @@ Start here:
 - [`post_form.rs`](examples/post_form.rs) - Form data handling
 - [`post_json.rs`](examples/post_json.rs) - JSON request processing
 - [`env_and_ini.rs`](examples/env_and_ini.rs) - Environment variables and INI overrides
+- [`cli_script.rs`](examples/cli_script.rs) - CLI-style execution: argv, env, piped input, exit codes
+- [`http_interop.rs`](examples/http_interop.rs) - `http`-crate requests in, `http::Response` out
+- [`config_and_ini.rs`](examples/config_and_ini.rs) - Engine config vs per-request INI
 - [`hooks_basic.rs`](examples/hooks_basic.rs) - Basic hook implementation
 - [`streaming_output.rs`](examples/streaming_output.rs) - Output streaming
 - [`sink_and_control.rs`](examples/sink_and_control.rs) - Response sink, deadline, and execution report
@@ -240,8 +243,6 @@ Start here:
 More lifecycle and integration examples:
 
 - [`hooks_comprehensive.rs`](examples/hooks_comprehensive.rs) - Full hook lifecycle
-- [`hooks_output_handling.rs`](examples/hooks_output_handling.rs) - Output processing
-- [`hooks_streaming_callback.rs`](examples/hooks_streaming_callback.rs) - StreamingCallback helper
 - [`session_handling.rs`](examples/session_handling.rs) - PHP sessions
 - [`file_upload.rs`](examples/file_upload.rs) - File upload handling
 - [`tracing_demo.rs`](examples/tracing_demo.rs) - Observability integration

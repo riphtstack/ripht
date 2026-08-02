@@ -38,6 +38,17 @@
   resiliency, reporting, PHP CLI argv/argc parity, PHP-FPM parity,
   FrankenPHP parity, and the composed battery gate.
 
+### Fixed
+- `SapiConfig` startup INI entries (`ini_entry`/`ini_entries`) were never
+  parsed by PHP: the blob was assigned before `sapi_startup()`, whose first
+  statement nulls the field. The assignment now follows `sapi_startup()`
+  (php_embed.c ordering), making startup INI live — entries are parsed at
+  the end of module startup and override any discovered `php.ini`. The
+  default `output_buffering` entry is `0` (previously an inert `4096`), so
+  effective delivery behavior is unchanged: output reaches sinks and
+  streaming callbacks as PHP writes it, and cooperative controls keep their
+  per-write observation points.
+
 ### Changed (breaking against 0.1.0-rc.9)
 - `NativeError` is `#[non_exhaustive]` and gains
   `ArgumentCountMismatch { expected, actual }`; `Call::expect_argc` returns

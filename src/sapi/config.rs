@@ -22,7 +22,7 @@ const DEFAULT_SERVER_SOFTWARE: &str =
 const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
     ("variables_order", "EGPCS"),
     ("request_order", "GP"),
-    ("output_buffering", "4096"),
+    ("output_buffering", "0"),
     ("implicit_flush", "0"),
     ("html_errors", "0"),
     ("display_errors", "1"),
@@ -31,20 +31,62 @@ const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
 
 /// SAPI identity and PHP startup configuration.
 ///
-/// Apply before first [`super::RiphtSapi::instance()`] call via
-/// [`super::RiphtSapi::configure()`]. Defaults match the hardcoded
-/// values from prior releases.
+/// Apply before the first [`super::RiphtSapi::instance()`] call via
+/// [`super::RiphtSapi::configure()`]. Everything here is read once at
+/// engine startup; INI entries are parsed at the end of module startup
+/// and override any discovered `php.ini`. Omitting configuration keeps
+/// the defaults below.
+///
+/// # Default INI entries
+///
+/// | Entry | Default | Meaning |
+/// |---|---|---|
+/// | `variables_order` | `EGPCS` | populate `$_ENV`, `$_GET`, `$_POST`, `$_COOKIE`, `$_SERVER` |
+/// | `request_order` | `GP` | `$_REQUEST` = GET then POST |
+/// | `output_buffering` | `0` | deliver output as PHP writes it (streaming-friendly; raise to buffer) |
+/// | `implicit_flush` | `0` | no flush after every write |
+/// | `html_errors` | `0` | plain-text error output |
+/// | `display_errors` | `1` | errors appear in the response |
+/// | `log_errors` | `1` | errors also reach the message log |
+///
+/// [`ini_entry`](Self::ini_entry) appends to these;
+/// [`ini_entries`](Self::ini_entries) replaces the whole set.
+///
+/// # Examples
+///
+/// ```no_run
+/// use ripht_php_sapi::{RiphtSapi, SapiConfig};
+///
+/// RiphtSapi::configure(
+///     SapiConfig::new()
+///         .sapi_name("my-host")
+///         .ini_entry("memory_limit", "256M")
+///         .ignore_php_ini(true),
+/// )
+/// .expect("configure before first instance()");
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SapiConfig {
+    /// Value PHP reports from `php_sapi_name()`. Default: `"ripht"`.
     pub sapi_name: String,
+    /// Human-readable engine name (shows in `phpinfo()`).
     pub pretty_name: String,
+    /// Default `$_SERVER['SERVER_SOFTWARE']` value.
     pub server_software: String,
+    /// Module-level INI entries applied at startup (see the type docs for
+    /// the defaults).
     pub ini_entries: Vec<(String, String)>,
+    /// Skip loading any system `php.ini`. Default: `false`.
     pub ignore_php_ini: bool,
+    /// Skip `php.ini` lookup in the current working directory. Default:
+    /// `true` (CLI-style cwd scanning is surprising for embedded hosts).
     pub ignore_cwd_ini: bool,
+    /// Render `phpinfo()` as plain text instead of HTML. Default: `false`.
     pub phpinfo_as_text: bool,
+    /// Explicit `php.ini` path or directory, like `PHPRC`.
     pub ini_path: Option<String>,
+    /// Path PHP reports as the executable location (`PHP_BINARY`).
     pub executable_location: Option<String>,
     native_functions: Vec<zend_function_entry>,
 }
@@ -70,35 +112,41 @@ impl Default for SapiConfig {
 }
 
 impl SapiConfig {
+    /// Starts from the documented defaults.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Sets the `php_sapi_name()` value.
     #[must_use]
     pub fn sapi_name(mut self, name: impl Into<String>) -> Self {
         self.sapi_name = name.into();
         self
     }
 
+    /// Sets the human-readable engine name.
     #[must_use]
     pub fn pretty_name(mut self, name: impl Into<String>) -> Self {
         self.pretty_name = name.into();
         self
     }
 
+    /// Sets the default `SERVER_SOFTWARE` server variable.
     #[must_use]
     pub fn server_software(mut self, software: impl Into<String>) -> Self {
         self.server_software = software.into();
         self
     }
 
+    /// Replaces the entire INI entry set, defaults included.
     #[must_use]
     pub fn ini_entries(mut self, entries: Vec<(String, String)>) -> Self {
         self.ini_entries = entries;
         self
     }
 
+    /// Appends one INI entry after the defaults (later entries win).
     #[must_use]
     pub fn ini_entry(
         mut self,
@@ -110,30 +158,35 @@ impl SapiConfig {
         self
     }
 
+    /// Skips loading any system `php.ini` when `true`.
     #[must_use]
     pub fn ignore_php_ini(mut self, ignore: bool) -> Self {
         self.ignore_php_ini = ignore;
         self
     }
 
+    /// Skips current-directory `php.ini` scanning when `true` (the default).
     #[must_use]
     pub fn ignore_cwd_ini(mut self, ignore: bool) -> Self {
         self.ignore_cwd_ini = ignore;
         self
     }
 
+    /// Renders `phpinfo()` as plain text when `true`.
     #[must_use]
     pub fn phpinfo_as_text(mut self, enabled: bool) -> Self {
         self.phpinfo_as_text = enabled;
         self
     }
 
+    /// Points PHP at an explicit `php.ini` file or directory.
     #[must_use]
     pub fn ini_path(mut self, path: impl Into<String>) -> Self {
         self.ini_path = Some(path.into());
         self
     }
 
+    /// Sets the path PHP reports as `PHP_BINARY`.
     #[must_use]
     pub fn executable_location(mut self, path: impl Into<String>) -> Self {
         self.executable_location = Some(path.into());

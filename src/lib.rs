@@ -1,31 +1,72 @@
 //! Rust bindings to PHP's Server API (SAPI) for embedding PHP in Rust applications.
 //!
-//! This crate provides a safe interface to execute PHP scripts from Rust, handling
-//! the request lifecycle, I/O callbacks, and superglobal population automatically.
+//! Execute PHP scripts from Rust with real request semantics: superglobals,
+//! headers, request bodies, INI control, streaming output, and native Rust
+//! functions callable from PHP. The engine binary is statically linked —
+//! no PHP installation provides *code* at runtime, though PHP still
+//! discovers a `php.ini` unless [`SapiConfig`]'s `ignore_php_ini` is set.
 //!
-//! # Execution Model
-//!
-//! PHP runs in NTS (non-thread-safe) mode with one request executing at a time.
-//! Each request gets isolated state that's cleaned up after execution.
-//!
-//! # Example
+//! # Quick start
 //!
 //! ```no_run
 //! use ripht_php_sapi::{RiphtSapi, WebRequest};
 //!
 //! let php = RiphtSapi::instance();
-//! let script = std::path::Path::new("/var/www/index.php");
 //!
 //! let request = WebRequest::get()
 //!     .with_uri("/api/users?id=42")
-//!     .build(script)
-//!     .expect("...");
+//!     .build("/var/www/index.php")
+//!     .expect("valid request");
 //!
-//! let result = php.execute(request).expect("execute");
-//! println!("Status: {}, Body: {}", result.status_code(), result.body_string());
+//! let result = php.execute(request).expect("execution");
+//! println!("{}: {}", result.status_code(), result.body_string());
 //! ```
+//!
+//! Building the crate needs a Consumer-generated static PHP prefix
+//! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
+//! docs.rs builds work without one; compiling your project does not.
+//!
+//! # One engine, one thread
+//!
+//! The embedded PHP is non-ZTS: request state lives in process globals, so
+//! all PHP calls happen on one thread and one request runs at a time.
+//!
+//! | Rule | What enforces it |
+//! |---|---|
+//! | First caller's thread becomes the engine thread | [`RiphtSapi::instance`] / [`RiphtSapi::try_instance`] |
+//! | Other live threads are refused | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
+//! | The engine can move only after its thread exits | liveness-tracked pin, re-pins between requests |
+//! | Shutdown is permanent for the process | [`RiphtSapi::shutdown`], then [`SapiError::ShutDown`] |
+//!
+//! In async hosts, dedicate one thread to PHP and route requests to it.
+//!
+//! # Which execute method?
+//!
+//! | You want | Call | Returns |
+//! |---|---|---|
+//! | The whole response, buffered | [`RiphtSapi::execute`] | [`ExecutionResult`] |
+//! | Output chunks as PHP writes them | [`RiphtSapi::execute_streaming`] | [`ExecutionResult`] |
+//! | Lifecycle callbacks (start, headers, output, finish) | [`RiphtSapi::execute_with_hooks`] | [`ExecutionResult`] |
+//! | Full host control: status/header/body events + outcome report | [`RiphtSapi::execute_with_sink`] | [`ExecutionReport`] |
+//! | Sink plus a deadline or host-side cancellation | [`RiphtSapi::execute_with_sink_and_options`] | [`ExecutionReport`] |
+//!
+//! `execute` buffers the entire body in memory with no size cap — switch to
+//! a sink or streaming for large or unbounded output.
+//!
+//! # Feature flags
+//!
+//! | Feature | Default | Adds |
+//! |---|---|---|
+//! | `serde` | yes | `TryFrom<serde_json::Value>` for [`native::PhpValue`] |
+//! | `http` | yes | [`from_http_parts`] / [`from_http_request`] interop with the `http` crate |
+//! | `tracing` | no | instrumentation via the `tracing` crate |
+//!
+//! # Prelude
+//!
+//! `use ripht_php_sapi::prelude::*;` imports the types most programs touch.
 
 #![allow(static_mut_refs)]
+#![warn(missing_docs)]
 
 pub mod adapters;
 pub mod execution;
@@ -49,6 +90,11 @@ pub use execution::{
     StreamingCallback, SyslogLevel,
 };
 
+/// The types most programs touch, importable in one line.
+///
+/// ```
+/// use ripht_php_sapi::prelude::*;
+/// ```
 pub mod prelude {
     pub use crate::{
         finish_current_request, AbortReason, AdapterError,
@@ -70,6 +116,7 @@ pub use adapters::{from_http_parts, from_http_request};
 #[cfg(test)]
 use std::path::PathBuf;
 
+/// Test helper: absolute path to a fixture under tests/php_scripts.
 #[cfg(test)]
 pub fn php_script_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

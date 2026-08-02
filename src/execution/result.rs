@@ -1,10 +1,25 @@
 use super::header::ResponseHeader;
 use super::message::{ExecutionMessage, SyslogLevel};
 
-/// Result of PHP script execution.
+/// The completed response: status, headers, body, and diagnostics.
 ///
-/// Contains the HTTP status code, response headers, body output,
-/// and any PHP errors/warnings/notices logged during execution.
+/// Returned by [`execute`](crate::RiphtSapi::execute),
+/// [`execute_streaming`](crate::RiphtSapi::execute_streaming) (body
+/// **empty** — the chunks went to your callback), and
+/// [`execute_with_hooks`](crate::RiphtSapi::execute_with_hooks) (body
+/// empty for chunks your hook consumed with `OutputAction::Done`).
+///
+/// A PHP-level failure is not a Rust error: check
+/// [`exit_status`](Self::exit_status) / [`has_errors`](Self::has_errors).
+///
+/// # The four body accessors
+///
+/// | Method | Returns | Cost |
+/// |---|---|---|
+/// | [`body`](Self::body) | `Vec<u8>` | **clones** the body |
+/// | [`take_body`](Self::take_body) | `Vec<u8>` | moves it out (result keeps an empty body) |
+/// | [`body_string`](Self::body_string) | `String` | clones, lossy UTF-8 |
+/// | [`body_str`](Self::body_str) | `&str` | borrows, strict UTF-8 |
 #[must_use]
 #[derive(Debug, Clone)]
 pub struct ExecutionResult {
@@ -17,6 +32,7 @@ pub struct ExecutionResult {
 }
 
 impl ExecutionResult {
+    /// Assembles a result; hosts normally receive one rather than build one.
     pub fn new(
         status: u16,
         exit_status: i32,
@@ -34,14 +50,18 @@ impl ExecutionResult {
         }
     }
 
+    /// The body, **cloned**. Prefer [`body_str`](Self::body_str) to borrow
+    /// or [`take_body`](Self::take_body) to move.
     pub fn body(&self) -> Vec<u8> {
         self.body.to_owned()
     }
 
+    /// Moves the body out, leaving this result's body empty.
     pub fn take_body(&mut self) -> Vec<u8> {
         std::mem::take(&mut self.body)
     }
 
+    /// The body as an owned `String`, invalid UTF-8 replaced.
     pub fn body_string(&self) -> String {
         if self.body.is_empty() {
             return String::default();
@@ -50,36 +70,45 @@ impl ExecutionResult {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
+    /// The body borrowed as `&str`; errors on invalid UTF-8.
     pub fn body_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.body)
     }
 
+    /// HTTP status the script set (200 unless changed).
     pub fn status_code(&self) -> u16 {
         self.status
     }
 
+    /// PHP exit status: 0 for success, the `exit($n)` value or 255 for a
+    /// fatal error otherwise.
     pub fn exit_status(&self) -> i32 {
         self.exit_status
     }
 
+    /// Whether any diagnostic reached `Error` severity. `error_log()`
+    /// output does not count — it arrives at `Notice`.
     pub fn has_errors(&self) -> bool {
         self.messages
             .iter()
             .any(|m| m.is_error())
     }
 
+    /// Whether any diagnostic is exactly `level`.
     pub fn has_message_level(&self, level: SyslogLevel) -> bool {
         self.messages
             .iter()
             .any(|m| m.level == level)
     }
 
+    /// Diagnostics at `Error` severity or worse.
     pub fn errors(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages
             .iter()
             .filter(|m| m.is_error())
     }
 
+    /// Every diagnostic captured during the request.
     pub fn all_messages(&self) -> impl Iterator<Item = &ExecutionMessage> {
         self.messages.iter()
     }
@@ -98,11 +127,13 @@ impl ExecutionResult {
         self.callback_panics = callback_panics;
     }
 
+    /// Every response header, in the order PHP sent them.
     pub fn all_headers(&self) -> impl Iterator<Item = &ResponseHeader> {
         self.headers.iter()
     }
 
     /// Returns the first header value for a given header name, if any.
+    /// First value for `name` (case-insensitive), if present.
     pub fn header_val(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -115,6 +146,7 @@ impl ExecutionResult {
 
     /// Returns all headers for a given header name
     /// e.g. "cookie" -> vec!["SESSID=abc123", "lang=en", "..."]
+    /// All values for `name` (case-insensitive).
     pub fn header_vals(&self, name: &str) -> Vec<&str> {
         self.headers
             .iter()
@@ -126,18 +158,22 @@ impl ExecutionResult {
             .collect()
     }
 
+    /// Status is 2xx.
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
 
+    /// Status is 3xx.
     pub fn is_redirect(&self) -> bool {
         (300..400).contains(&self.status)
     }
 
+    /// Status is 4xx.
     pub fn is_client_error(&self) -> bool {
         (400..500).contains(&self.status)
     }
 
+    /// Status is 5xx.
     pub fn is_server_error(&self) -> bool {
         (500..600).contains(&self.status)
     }
@@ -158,6 +194,8 @@ impl Default for ExecutionResult {
 
 #[cfg(feature = "http")]
 impl ExecutionResult {
+    /// Converts into an `http::Response`, carrying status, headers, and
+    /// body (`http` feature).
     pub fn into_http_response(self) -> http::Response<Vec<u8>> {
         let mut builder = http::Response::builder().status(self.status);
 
