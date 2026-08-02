@@ -51,6 +51,11 @@
 - Host-side hook panics tear the request down cleanly (engine stays usable)
   and propagate to the caller; PHP-driven callback panics are contained and
   recorded on the result instead of being silently swallowed.
+- The engine's thread contract is liveness-pinned: cross-thread calls are
+  refused while the pinned thread lives, and the engine migrates between
+  requests once it has exited. Stack-limit bounds are recomputed per request
+  for the executing thread, so migration cannot leave the engine checking a
+  dead thread's stack range.
 - Minimum supported Rust version: 1.87.
 
 ### Changed

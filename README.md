@@ -218,7 +218,7 @@ arbitrary bytes, lists, and maps — without JSON tunneling.
 - Tests run serially (`cargo test -- --test-threads=1`) because the target
   PHP build is non-ZTS.
 - Example debug/run helpers and bench configuration are in `.cargo/config.toml.example`.
-- Minimum supported Rust version: 1.87.
+- Declared minimum supported Rust version: 1.87 (the feature floor; developed and gated against current stable).
 
 ## Examples
 

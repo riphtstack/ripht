@@ -73,20 +73,35 @@ thread_local! {
 
 /// True on the pinned thread, pinning the caller when the slot is free or
 /// the previously pinned thread has exited.
+///
+/// Both arms consult liveness, not just thread identity: a thread in TLS
+/// teardown has already dropped its sentinel, and authorizing it on identity
+/// alone would overlap with another thread re-pinning against the same dead
+/// `Weak` — two threads authorized against non-ZTS globals at once. A caller
+/// whose own sentinel is gone is refused, and re-pinning uses `try_with` so
+/// TLS destruction gets a clean refusal instead of a panic.
 pub(crate) fn on_init_thread() -> bool {
     let current = std::thread::current().id();
     let mut pin = THREAD_PIN
         .lock()
         .expect("thread pin lock");
 
-    match pin.as_ref() {
-        Some((thread, _)) if *thread == current => true,
-        Some((_, liveness)) if liveness.upgrade().is_some() => false,
-        _ => {
-            let sentinel = THREAD_LIVENESS.with(Arc::downgrade);
+    if let Some((thread, liveness)) = pin.as_ref() {
+        if *thread == current {
+            return liveness.upgrade().is_some();
+        }
+
+        if liveness.upgrade().is_some() {
+            return false;
+        }
+    }
+
+    match THREAD_LIVENESS.try_with(Arc::downgrade) {
+        Ok(sentinel) => {
             *pin = Some((current, sentinel));
             true
         }
+        Err(_) => false,
     }
 }
 

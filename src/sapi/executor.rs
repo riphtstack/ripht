@@ -443,6 +443,10 @@ impl<'sapi> Executor<'sapi> {
     /// executor's Rust frames; the failure mode is process-fatal, matching
     /// embed-SAPI norms for out-of-memory during request setup.
     unsafe fn run_script(script_cstr: &CString) -> i32 {
+        // The engine may have migrated to this thread between requests; the
+        // stack-limit detector's bounds must describe the executing thread.
+        ffi::ripht_sapi_refresh_stack_limits();
+
         let mut file_handle = ffi::zend_file_handle::default();
         ffi::zend_stream_init_filename(&mut file_handle, script_cstr.as_ptr());
         file_handle.primary_script = 1;

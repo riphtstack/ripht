@@ -145,6 +145,7 @@ fn compile_sapi_shim(php_prefix: &Path) {
 #include <main/php.h>
 #include <main/php_streams.h>
 #include <main/php_variables.h>
+#include <Zend/zend_call_stack.h>
 
 int ripht_php_sapi_exit_status(void) {
     return EG(exit_status);
@@ -165,6 +166,18 @@ void ripht_sapi_set_skip_shebang(uint8_t skip) {
 
 void ripht_sapi_disable_script_chdir(void) {
     SG(options) |= SAPI_OPTION_NO_CHDIR;
+}
+
+/* Recomputes the engine's stack bounds for the calling thread. The bounds
+ * are captured once per zend_call_stack_init call, not per request; a host
+ * whose engine thread changed between requests would otherwise run scripts
+ * against a dead thread's stack range and trip (or miss) the stack-limit
+ * detector arbitrarily. No-op when the engine was built without
+ * ZEND_CHECK_STACK_LIMIT. */
+void ripht_sapi_refresh_stack_limits(void) {
+#ifdef ZEND_CHECK_STACK_LIMIT
+    zend_call_stack_init();
+#endif
 }
 
 void ripht_sapi_register_cli_file_handles(void) {

@@ -558,6 +558,7 @@ extern "C" {
     );
     pub fn ripht_sapi_set_skip_shebang(skip: u8);
     pub fn ripht_sapi_disable_script_chdir();
+    pub fn ripht_sapi_refresh_stack_limits();
     pub fn ripht_zval_type(value: *const zval) -> u32;
     pub fn ripht_zval_long(value: *const zval) -> i64;
     pub fn ripht_zval_double(value: *const zval) -> f64;
