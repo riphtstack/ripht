@@ -1,3 +1,9 @@
+//! Worker response-frame sequence validation.
+//!
+//! [`ResponseSequence`] enforces per-request frame ordering
+//! (head → body/flush → response end or abort → request done) and exact
+//! request and worker identity on every frame.
+
 use crate::protocol::{ProtocolError, WorkerIdentity, WorkerResponseFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +45,15 @@ impl ResponseSequence {
     }
 
     /// Validates and applies the next response frame.
+    ///
+    /// # Errors
+    ///
+    /// - [`ProtocolError::RequestIdentity`] — the frame belongs to a
+    ///   different request.
+    /// - [`ProtocolError::WorkerIdentity`] — the frame came from a different
+    ///   worker generation.
+    /// - [`ProtocolError::FrameOrder`] — the frame kind is not valid at the
+    ///   current sequence phase.
     pub fn accept(&mut self, frame: &WorkerResponseFrame) -> Result<ResponsePhase, ProtocolError> {
         if frame.request_id() != self.request_id {
             return Err(ProtocolError::RequestIdentity {

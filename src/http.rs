@@ -1,3 +1,9 @@
+//! HTTP serving surface for the host.
+//!
+//! Owns the production router ([`host_router`]), capability-safe static-file
+//! responses ([`static_response`]), and projection of worker response frames
+//! into buffered or streaming HTTP responses.
+
 use std::fmt;
 use std::fs::Metadata;
 use std::io;
@@ -66,6 +72,13 @@ impl HostRouterConfig {
     }
 
     /// Enables a status route at one absolute, query-free origin path.
+    ///
+    /// # Errors
+    ///
+    /// - [`HostRouterConfigError::InvalidStatusPath`] — the path is not
+    ///   exactly one absolute origin path: it must start with a single `/`
+    ///   and carry no scheme, authority, query, fragment, whitespace, or
+    ///   router meta-characters (`{`, `}`, `*`, `:`).
     pub fn with_status_path(
         mut self,
         path: impl Into<String>,
@@ -151,7 +164,29 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
     }
 }
 
-/// Builds a production router for static files and dynamic PHP worker dispatch.
+/// Builds the production axum `Router`: static files served directly,
+/// dynamic requests dispatched to the worker pool through your adapter.
+///
+/// `adapter_factory` runs **once per dynamic request** to mint a fresh
+/// [`RuntimeAdapter`]. Refusals (missing files, bad requests, pool
+/// pressure) become sanitized HTTP error responses — queue-full maps to
+/// `503`, request timeout to `504`. Serve the returned router with
+/// [`serve_router`](crate::serve_router) or any axum server.
+///
+/// # Examples
+///
+/// ```no_run
+/// use std::sync::Arc;
+/// use ripht_server::{host_router, HostRouterConfig};
+/// # fn demo<I, P, A>(runtime: ripht_server::SharedHostRuntime<I, P>, factory: impl Fn() -> A + Clone + Send + Sync + 'static)
+/// # where I: Clone + serde::Serialize + Send + Sync + 'static, P: serde::Serialize + Send + Sync + 'static,
+/// #       A: ripht_server::RuntimeAdapter<ripht_server::DynamicRequest, Payload = P> + Send + 'static, A::Response: Send + 'static,
+/// #       axum::body::Body: From<A::Response> {
+/// let limit = std::num::NonZeroUsize::new(8 * 1024 * 1024).expect("nonzero");
+/// let config = HostRouterConfig::new(limit);
+/// let router = host_router(runtime, factory, config);
+/// # }
+/// ```
 pub fn host_router<I, P, F, A>(
     runtime: SharedHostRuntime<I, P>,
     adapter_factory: F,
@@ -924,6 +959,18 @@ impl std::error::Error for StaticFileError {
 }
 
 /// Capability-opens and streams the static representation selected by a [`StaticPlan`].
+///
+/// # Errors
+///
+/// - [`StaticFileError::OpenTask`] — the blocking capability-open task did
+///   not complete.
+/// - [`StaticFileError::Open`] — opening the file inside the public-root
+///   capability failed (includes not-found and permission-denied).
+/// - [`StaticFileError::Metadata`] — metadata could not be read from the
+///   open file.
+/// - [`StaticFileError::NotAFile`] — the opened path is no longer a regular
+///   file.
+/// - [`StaticFileError::Seek`] — seeking to the selected range offset failed.
 pub async fn static_response(
     plan: StaticPlan,
     method: &Method,

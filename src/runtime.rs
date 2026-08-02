@@ -1,3 +1,9 @@
+//! Worker process runtime.
+//!
+//! Owns [`WorkerCommand`] spawning, the serialized framed stdin/stdout
+//! transport to child workers, [`serve_router`] for the HTTP listener, and
+//! the crate-wide [`RuntimeError`] taxonomy.
+
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
@@ -31,6 +37,13 @@ use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 
 /// Concrete command used to spawn an application worker.
+///
+/// [`HostRuntime::start`](crate::HostRuntime::start) takes exactly one
+/// command per worker slot: with
+/// [`WorkerCount::Fixed`](crate::WorkerCount::Fixed) the command count must
+/// equal the configured count, and with
+/// [`WorkerCount::Auto`](crate::WorkerCount::Auto) the command count itself
+/// becomes the worker count.
 #[derive(Clone)]
 pub struct WorkerCommand {
     /// Worker executable.
@@ -222,6 +235,13 @@ impl WorkerCommand {
     ///
     /// Workers inherit no ambient environment. Callers must add every required
     /// environment value explicitly with [`Self::env`].
+    ///
+    /// # Errors
+    ///
+    /// - [`RuntimeError::MissingProgram`] — `program` is empty.
+    /// - [`RuntimeError::ProgramMustBeAbsolute`] — `program` is a relative
+    ///   path. Workers spawn with a cleared environment and possibly a
+    ///   changed working directory, so only absolute paths are accepted.
     pub fn new(program: PathBuf) -> Result<Self, RuntimeError> {
         if program.as_os_str().is_empty() {
             return Err(RuntimeError::MissingProgram);
@@ -522,6 +542,16 @@ impl WorkerRequestControl {
     }
 
     /// Sends one request-scoped action through the serialized worker input pipe.
+    ///
+    /// # Errors
+    ///
+    /// - [`RuntimeError::Protocol`] — the control frame failed JSON encoding
+    ///   or exceeds the frame limit.
+    /// - [`RuntimeError::RequestControlInactive`] — the request no longer
+    ///   owns the active input epoch.
+    /// - [`RuntimeError::InputWriterClosed`] — the dedicated worker input
+    ///   owner is gone.
+    /// - [`RuntimeError::Io`] — writing the frame to worker stdin failed.
     pub async fn send(&self, action: WorkerControlAction) -> Result<(), RuntimeError> {
         self.input
             .control(self.request_id, self.identity, action)
@@ -811,6 +841,11 @@ impl ChildWorker {
 }
 
 /// Serves an Axum router until the supplied shutdown signal resolves.
+///
+/// # Errors
+///
+/// - [`RuntimeError::Serve`] — the Axum server failed while accepting or
+///   serving connections.
 pub async fn serve_router(
     listener: TcpListener,
     router: Router,
@@ -913,6 +948,9 @@ pub enum RuntimeError {
     /// Command cardinality cannot be represented by the worker protocol.
     TooManyCommands,
     /// Fixed worker count and supplied command count differ.
+    ///
+    /// [`HostRuntime::start`](crate::HostRuntime::start) requires the
+    /// command count to equal the fixed worker count — one command per slot.
     WorkerCommandCount {
         /// Worker count required by validated configuration.
         expected: u32,

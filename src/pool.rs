@@ -1,3 +1,9 @@
+//! Fixed worker-pool state machine.
+//!
+//! [`WorkerPool`] owns bounded FIFO admission, per-slot [`WorkerState`]
+//! transitions, generation-checked leases, restart policy, and drain-aware
+//! shutdown progression. It performs no process or transport I/O.
+
 use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
@@ -177,6 +183,20 @@ pub enum WorkerExit {
 }
 
 /// Fixed worker-pool state machine with bounded FIFO admission.
+///
+/// Call sequence for one request:
+///
+/// 1. [`Self::admit`] — queue the job. Valid while slots are still starting.
+/// 2. [`Self::mark_ready`] — record a slot handshake; the slot becomes idle.
+/// 3. [`Self::lease_next`] — assign the oldest queued job to an idle slot.
+/// 4. [`Self::complete`] — finish the lease; the returned
+///    [`CompletionAction`] says whether to reuse, recycle, or stop the
+///    worker.
+/// 5. [`Self::worker_exited`] — record process exit; the returned
+///    [`ExitAction`] says whether to spawn the next generation.
+///
+/// [`Self::worker_exited`] is also valid at any other time the slot owns a
+/// live process — a crash does not wait for a lease to finish.
 pub struct WorkerPool<T> {
     config: PoolConfig,
     queue: VecDeque<Job<T>>,
@@ -186,6 +206,11 @@ pub struct WorkerPool<T> {
 
 impl<T> WorkerPool<T> {
     /// Creates slots from a validated fixed-count policy.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolBuildError::FixedCountRequired`] — the config worker count is
+    ///   not [`WorkerCount::Fixed`].
     pub fn from_fixed(config: PoolConfig) -> Result<Self, PoolBuildError> {
         let WorkerCount::Fixed(workers) = config.workers() else {
             return Err(PoolBuildError::FixedCountRequired);
@@ -195,6 +220,11 @@ impl<T> WorkerPool<T> {
     }
 
     /// Resolves an automatic count once and creates fixed runtime slots.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolBuildError::AutoCountRequired`] — the config worker count is
+    ///   not [`WorkerCount::Auto`].
     pub fn from_auto(
         config: PoolConfig,
         resolve: impl FnOnce() -> NonZeroU32,
@@ -231,6 +261,13 @@ impl<T> WorkerPool<T> {
     }
 
     /// Admits a job when the host is running and queue capacity remains.
+    ///
+    /// # Errors
+    ///
+    /// - [`AdmissionError::Draining`] — shutdown has been requested, so new
+    ///   admission is refused.
+    /// - [`AdmissionError::QueueFull`] — the queue already holds the
+    ///   configured capacity.
     pub fn admit(&mut self, job: Job<T>) -> Result<(), AdmissionError> {
         if !self.control.snapshot().admits_work() {
             return Err(AdmissionError::Draining);
@@ -278,6 +315,12 @@ impl<T> WorkerPool<T> {
     }
 
     /// Records a successful handshake for the exact starting generation.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolError::UnknownSlot`] — the identity names no configured slot.
+    /// - [`PoolError::InvalidWorkerIdentity`] — the generation does not match
+    ///   the slot, or the slot is not starting.
     pub fn mark_ready(&mut self, identity: WorkerIdentity) -> Result<(), PoolError> {
         let slot = self.slot_mut(identity.slot_id())?;
 
@@ -294,6 +337,14 @@ impl<T> WorkerPool<T> {
     }
 
     /// Leases the oldest admitted job to an idle worker slot.
+    ///
+    /// Returns `Ok(None)` when no job is queued.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolError::UnknownSlot`] — `slot_id` names no configured slot.
+    /// - [`PoolError::InvalidState`] — the slot is neither idle nor
+    ///   draining, or a job is available but the slot has no live PID.
     pub fn lease_next(&mut self, slot_id: u32) -> Result<Option<Lease<T>>, PoolError> {
         let slot = self.slot(slot_id)?;
 
@@ -321,6 +372,14 @@ impl<T> WorkerPool<T> {
     }
 
     /// Completes an exact request lease and returns the required process action.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolError::UnknownSlot`] — the identity names no configured slot.
+    /// - [`PoolError::InvalidWorkerIdentity`] — the generation or PID does
+    ///   not match the slot.
+    /// - [`PoolError::InvalidRequest`] — the slot is not leased, or
+    ///   `request_id` does not own the active lease.
     pub fn complete(
         &mut self,
         worker: WorkerIdentity,
@@ -355,6 +414,14 @@ impl<T> WorkerPool<T> {
     }
 
     /// Records process exit and decides whether to start another generation.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolError::UnknownSlot`] — the identity names no configured slot.
+    /// - [`PoolError::InvalidWorkerIdentity`] — the generation or PID does
+    ///   not match the slot.
+    /// - [`PoolError::GenerationExhausted`] — the next `u64` generation
+    ///   number would overflow.
     pub fn worker_exited(
         &mut self,
         worker: WorkerIdentity,
@@ -521,6 +588,11 @@ impl<T> WorkerPool<T> {
     }
 
     /// Stops admission and begins draining admitted work.
+    ///
+    /// # Errors
+    ///
+    /// - [`ControlError::GenerationExhausted`] — the `u64` shutdown-request
+    ///   generation would overflow.
     pub fn request_shutdown(
         &mut self,
         request: ShutdownRequest,
@@ -537,6 +609,16 @@ impl<T> WorkerPool<T> {
     }
 
     /// Marks an idle worker for recycling after its configured idle interval.
+    ///
+    /// Returns `Ok(false)` when no idle timeout is configured or the
+    /// interval has not yet elapsed.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolError::UnknownSlot`] — the identity names no configured slot.
+    /// - [`PoolError::InvalidWorkerIdentity`] — the generation or PID does
+    ///   not match the slot.
+    /// - [`PoolError::InvalidState`] — the slot is not idle.
     pub fn idle_expired(
         &mut self,
         worker: WorkerIdentity,

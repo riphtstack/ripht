@@ -1,3 +1,9 @@
+//! Request-target resolution.
+//!
+//! [`ServeResolver`] maps a method, URI, and `Accept-Encoding` value onto a
+//! [`ServePlan`] — static file, PHP execution, redirect, or refusal — using
+//! boundary-checked paths and no response I/O.
+
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -305,6 +311,27 @@ impl std::error::Error for ResolverBuildError {
 
 impl ServeResolver {
     /// Validates resolver configuration relative to a project root.
+    ///
+    /// # Errors
+    ///
+    /// - [`ResolverBuildError::PublicRootInvalid`] — the public root failed
+    ///   path-boundary validation.
+    /// - [`ResolverBuildError::PublicRootOpen`] — the public root could not
+    ///   be opened as a directory capability.
+    /// - [`ResolverBuildError::EntryInvalid`] — the entry script could not
+    ///   be canonicalized.
+    /// - [`ResolverBuildError::PublicRootUnresolvable`] — the public root
+    ///   could not be canonicalized.
+    /// - [`ResolverBuildError::EntryOutsidePublicRoot`] — the canonical
+    ///   entry path is not under the public root.
+    /// - [`ResolverBuildError::EntryEscapesPublicRoot`] — strict-join
+    ///   validation of the entry inside the public root failed.
+    /// - [`ResolverBuildError::EntryNotAFile`] — the entry does not resolve
+    ///   to a regular file.
+    /// - [`ResolverBuildError::EntryNotPhp`] — the entry does not use the
+    ///   `php` extension.
+    /// - [`ResolverBuildError::UnsupportedTryFile`] — a `try_files`
+    ///   candidate is not `{path}`, `{path}/`, or `/index.php`.
     pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, ResolverBuildError> {
         let public_root_path = resolve_project_path(project_root, &config.public_root);
         let public_root =

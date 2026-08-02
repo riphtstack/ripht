@@ -54,6 +54,14 @@ if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
 # }
 ```
 
+## Examples
+
+- [`static_serve.rs`](examples/static_serve.rs) - Resolver policy + streamed static delivery, precompressed negotiation included
+- [`echo_host.rs`](examples/echo_host.rs) - The full host: `HostRuntime` + worker pool + framed protocol, with a self-spawned echo worker (no PHP needed)
+- [`pool_tuning.rs`](examples/pool_tuning.rs) - `PoolConfig::builder` profiles and validation
+
+Run any of them with `cargo run --example <name>`.
+
 ## Development
 
 `ripht-server-smoke` is a protocol test fixture used by the integration tests; it is excluded from the published package.

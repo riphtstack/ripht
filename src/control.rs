@@ -1,3 +1,9 @@
+//! Host shutdown control state machine.
+//!
+//! [`HostControl`] advances [`ShutdownPhase`] transitions driven by validated
+//! [`ShutdownRequest`]s, elapsed time, and remaining work. It holds no worker
+//! or process state of its own.
+
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +54,11 @@ pub struct ShutdownRequest {
 
 impl ShutdownRequest {
     /// Creates a graceful shutdown request with ordered relative deadlines.
+    ///
+    /// # Errors
+    ///
+    /// - [`ShutdownRequestError::DeadlinesOutOfOrder`] — both deadlines are
+    ///   set and the soft deadline exceeds the hard deadline.
     pub fn graceful(
         reason: Option<String>,
         soft_deadline: Option<Duration>,
@@ -108,6 +119,15 @@ impl std::error::Error for ControlError {}
 
 #[derive(Debug)]
 /// Concrete shutdown controller used by the worker pool.
+///
+/// [`WorkerPool`](crate::WorkerPool) embeds one, so
+/// [`HostRuntime`](crate::HostRuntime) drives it indirectly:
+/// [`HostRuntime::shutdown`](crate::HostRuntime::shutdown) is the usual entry
+/// point for hosts. Each accepted [`ShutdownRequest`] moves the phase forward
+/// (`Running → Draining → Cancelling → Forced → Stopped`), never backward.
+/// A controller can also be constructed independently with [`Self::running`]
+/// when a host manages its own pool. The library installs no signal
+/// handlers — SIGTERM-to-shutdown wiring is owned by the consumer.
 pub struct HostControl {
     generation: u64,
     phase: ShutdownPhase,
@@ -140,6 +160,11 @@ impl HostControl {
     }
 
     /// Begins draining or forces immediate termination.
+    ///
+    /// # Errors
+    ///
+    /// - [`ControlError::GenerationExhausted`] — the `u64` shutdown-request
+    ///   generation would overflow.
     pub fn request_shutdown(
         &mut self,
         request: ShutdownRequest,

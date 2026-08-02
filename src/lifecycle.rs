@@ -1,3 +1,8 @@
+//! Monotonic lifecycle deadlines.
+//!
+//! [`PhaseDeadline`] pairs a [`TimeoutPhase`] with a monotonic expiry so the
+//! host can query remaining time and expiry per lifecycle phase.
+
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +27,11 @@ pub struct PhaseDeadline {
 
 impl PhaseDeadline {
     /// Creates a deadline when the timeout fits the monotonic clock range.
+    ///
+    /// # Errors
+    ///
+    /// - [`DeadlineError::Overflow`] — `started_at + timeout` exceeds the
+    ///   monotonic clock range.
     pub fn after(
         phase: TimeoutPhase,
         started_at: Instant,

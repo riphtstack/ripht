@@ -1,3 +1,10 @@
+//! Per-slot worker actor: owns one child process, one lease at a time.
+//!
+//! Each slot task loops on `SlotCommand`s from the supervisor, drives the
+//! child's stdin/stdout frames for one request at a time, and reports
+//! `SlotEvent`s back. The child handle is the only place signals are sent
+//! from, so a recycled OS pid can never be targeted.
+
 use std::any::Any;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -14,6 +21,9 @@ use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
 use crate::{Job, Lease, WorkerExit};
 
+// Retry cadence for the three externally-paced operations: respawning
+// after a failed spawn, reaping a child that has not exited yet, and
+// re-sending a stop that could not be delivered.
 const FAILED_SPAWN_RETRY_DELAY: Duration = Duration::from_millis(100);
 const CHILD_WAIT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const STOP_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -195,6 +205,12 @@ where
         child_wait_retry_at: None,
         stop_retry_at: None,
     };
+    // The actor body is fallible host logic; a panic in it must not kill
+    // the slot task silently — catch it, record it as the slot's failure,
+    // and still run finish_slot so the child is stopped and reaped. The
+    // AssertUnwindSafe is sound because neither `actor` nor `child` is
+    // observed again on the panic path except by finish_slot, which only
+    // stops/reaps the child handle.
     let actor_failure = catch_unwind_future(actor.run(&mut child))
         .await
         .err()

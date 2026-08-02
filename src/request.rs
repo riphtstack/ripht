@@ -1,3 +1,9 @@
+//! Versioned PHP worker request payload.
+//!
+//! [`PhpRequestFrame`] projects a resolved
+//! [`DynamicRequest`](crate::DynamicRequest) into the stable, independently
+//! versioned payload delivered to PHP workers.
+
 use std::fmt;
 use std::net::SocketAddr;
 
@@ -65,6 +71,17 @@ pub struct PhpRequestFrame {
 
 impl PhpRequestFrame {
     /// Projects a resolved dynamic request into the stable worker payload.
+    ///
+    /// # Errors
+    ///
+    /// - [`PhpRequestFrameError::UnsupportedHttpVersion`] — the HTTP version
+    ///   has no CGI protocol name.
+    /// - [`PhpRequestFrameError::NonUtf8ScriptFilename`] — the validated
+    ///   script path is not UTF-8.
+    /// - [`PhpRequestFrameError::InvalidDocumentRootBoundary`] — the
+    ///   document-root boundary could not be projected to a path.
+    /// - [`PhpRequestFrameError::NonUtf8DocumentRoot`] — the validated
+    ///   document root is not UTF-8.
     pub fn try_from_dynamic(request: DynamicRequest) -> Result<Self, PhpRequestFrameError> {
         let DynamicRequest {
             plan,
@@ -119,6 +136,23 @@ impl PhpRequestFrame {
     }
 
     /// Validates the independently versioned payload schema.
+    ///
+    /// # Errors
+    ///
+    /// - [`PhpRequestFrameError::Version`] — the payload schema is not
+    ///   [`PHP_REQUEST_FRAME_VERSION`].
+    /// - [`PhpRequestFrameError::InvalidMethod`] — the method is not a valid
+    ///   HTTP token.
+    /// - [`PhpRequestFrameError::InvalidRequestUri`] — the target is not
+    ///   origin-form, or its query differs from `query_string`.
+    /// - [`PhpRequestFrameError::InvalidProtocol`] — the protocol token is
+    ///   not a known `HTTP/x.y` name.
+    /// - [`PhpRequestFrameError::InvalidTargetScheme`] — a target scheme is
+    ///   present and is neither `http` nor `https`.
+    /// - [`PhpRequestFrameError::InvalidScriptName`] — the script name is
+    ///   not an absolute URI path.
+    /// - [`PhpRequestFrameError::InvalidPathInfo`] — non-empty path info is
+    ///   not an absolute URI path.
     pub fn validate(&self) -> Result<(), PhpRequestFrameError> {
         if self.version != PHP_REQUEST_FRAME_VERSION {
             return Err(PhpRequestFrameError::Version {

@@ -1,3 +1,21 @@
+//! The supervisor: single owner of pool state, slot tasks, and shutdown.
+//!
+//! One `run_supervisor` task per `HostRuntime`. It owns the `WorkerPool`
+//! ledger and a `JoinSet` of per-slot tasks, and reduces everything —
+//! admission commands, slot events, control commands, shutdown phases —
+//! in one select loop, so pool state never needs a lock.
+//!
+//! ```text
+//! admission (mpsc) ──┐
+//! slot events (mpsc) ─┼──► supervisor select loop ──► SlotCommand (mpsc, cap 1) per slot
+//! control (mpsc)    ──┘            │                  watch: ControlSnapshot
+//!                                  └── JoinSet<SlotExit> reaps slot tasks
+//! ```
+//!
+//! Failure handling is intent-based: every stop/spawn is an `OperationId`d
+//! intent recorded in the `FailureLedger` until the matching event resolves
+//! it — shutdown cannot report success while any intent is unresolved.
+
 use std::collections::{BTreeMap, HashMap};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
@@ -21,7 +39,11 @@ use crate::{
     ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
 };
 
+// Retry cadence for stopping a worker that still holds a retained exit —
+// the slot must confirm the reap before shutdown can complete.
 const RETAINED_RETRY_DELAY: Duration = Duration::from_millis(100);
+// Bootstrap respawn backoff: first retry fast, then doubling up to the max,
+// so a crash-looping worker command cannot spin the supervisor.
 const BOOTSTRAP_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
 const BOOTSTRAP_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 

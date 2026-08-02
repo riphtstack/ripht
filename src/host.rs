@@ -1,3 +1,9 @@
+//! Concurrent host runtime.
+//!
+//! [`HostRuntime`] owns request admission, payload projection through
+//! [`RuntimeAdapter`], and the supervisor task that leases work to child
+//! workers. Submodules `slot` and `supervisor` hold the actor internals.
+
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -18,7 +24,51 @@ use crate::{
     WorkerCount, WorkerPool, WorkerState, WorkerStatus,
 };
 
-/// Application seam for projecting one dynamic request and its response frames.
+/// The application seam: turns one HTTP request into a worker payload and
+/// its response frames into a response.
+///
+/// One adapter instance handles one request (the factory you give
+/// [`host_router`](crate::host_router) is called per request). The host
+/// drives it in a fixed order:
+///
+/// ```text
+/// project(request) → payload            once
+/// [control(sender)]                     once, only if accepts_control()
+/// emit(&frame)                          per validated frame, in order
+/// finish() → response                   once, after RequestDone
+/// ```
+///
+/// Frames arriving at `emit` are already identity- and sequence-validated —
+/// `Head`, then `Body`*, then `RequestDone`.
+///
+/// # Examples
+///
+/// An adapter that forwards the request as JSON and collects the body:
+///
+/// ```no_run
+/// use ripht_server::{DynamicRequest, RuntimeAdapter, RuntimeError, WorkerResponseFrame};
+///
+/// #[derive(Default)]
+/// struct Collect(Vec<u8>);
+///
+/// impl RuntimeAdapter<DynamicRequest> for Collect {
+///     type Payload = serde_json::Value;
+///     type Response = Vec<u8>;
+///
+///     fn project(&mut self, req: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+///         Ok(serde_json::json!({ "path": req.path }))
+///     }
+///     fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+///         if let WorkerResponseFrame::Body { bytes, .. } = frame {
+///             self.0.extend_from_slice(bytes);
+///         }
+///         Ok(())
+///     }
+///     fn finish(self) -> Result<Self::Response, RuntimeError> {
+///         Ok(self.0)
+///     }
+/// }
+/// ```
 pub trait RuntimeAdapter<Request>: Sized {
     /// Serializable payload delivered to an application worker.
     type Payload: Serialize;
@@ -180,6 +230,20 @@ where
     P: Serialize + Send + Sync + 'static,
 {
     /// Starts every configured slot and validates each worker handshake.
+    ///
+    /// `commands` supplies one [`WorkerCommand`](crate::WorkerCommand) per
+    /// worker slot: its length **must equal** the pool's fixed worker
+    /// count, or startup fails with
+    /// [`RuntimeError::WorkerCommandCount`](crate::RuntimeError) before
+    /// anything spawns. Each worker must complete the
+    /// `WorkerInit`/`WorkerReady` handshake within the pool's startup
+    /// timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::WorkerCommandCount`](crate::RuntimeError) on the
+    /// count mismatch; spawn, handshake, and protocol failures surface as
+    /// their respective [`RuntimeError`](crate::RuntimeError) variants.
     pub async fn start(
         config: PoolConfig,
         commands: Vec<WorkerCommand>,

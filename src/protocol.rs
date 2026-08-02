@@ -1,3 +1,31 @@
+//! The framed worker protocol: how the host and worker processes talk.
+//!
+//! # Wire format
+//!
+//! Every frame is a 4-byte **big-endian u32 length prefix** followed by
+//! that many bytes of **JSON**, flushed per frame. Frames larger than
+//! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Any language that
+//! can read stdin and parse JSON can implement a worker.
+//!
+//! # Handshake and request flow
+//!
+//! ```text
+//! host → worker   WorkerInit { slot_id, generation, init }        (stdin)
+//! worker → host   WorkerReady { protocol, identity }              (stdout)
+//! host → worker   WorkerInputFrame::Request { request_id, payload }
+//! worker → host   WorkerResponseFrame::Head { status, headers, .. }
+//!                 WorkerResponseFrame::Body { bytes, .. }*
+//!                 WorkerResponseFrame::ResponseEnd { .. }
+//!                 WorkerResponseFrame::RequestDone { report, .. }
+//! ```
+//!
+//! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`]; identity
+//! (slot + generation + pid) rides every response frame and is validated
+//! against the lease. [`ResponseSequence`](crate::ResponseSequence)
+//! enforces Head → Body* → ResponseEnd → RequestDone ordering
+//! (`Flush` may interleave with `Body`; `ResponseAbort` replaces the tail
+//! on failure).
+
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
@@ -59,6 +87,13 @@ fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
 }
 
 /// Validates one borrowed body frame against an explicit transport bound.
+///
+/// # Errors
+///
+/// - [`ProtocolError::FrameTooLarge`] — the encoded body frame exceeds
+///   `limit`.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the
+///   frame.
 pub fn validate_worker_body_frame_size_with_limit(
     request_id: u64,
     identity: WorkerIdentity,
@@ -76,6 +111,13 @@ pub fn validate_worker_body_frame_size_with_limit(
 }
 
 /// Returns a worst-case-safe raw body chunk capacity for an encoded frame bound.
+///
+/// # Errors
+///
+/// - [`ProtocolError::FrameTooLarge`] — `limit` cannot hold even an empty or
+///   one-byte body frame.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the
+///   frame envelope.
 pub fn worker_body_frame_chunk_capacity_with_limit(
     request_id: u64,
     identity: WorkerIdentity,
@@ -180,6 +222,13 @@ pub struct WorkerReady {
 
 impl WorkerReady {
     /// Validates protocol, slot, generation, and spawned process identifier.
+    ///
+    /// # Errors
+    ///
+    /// - [`ProtocolError::Version`] — the worker reported a protocol other
+    ///   than [`PROTOCOL_VERSION`].
+    /// - [`ProtocolError::WorkerIdentity`] — the reported identity does not
+    ///   match the expected slot, generation, and spawned PID.
     pub fn validate(
         self,
         slot_id: u32,
@@ -610,6 +659,13 @@ impl From<serde_json::Error> for ProtocolError {
 }
 
 /// Writes one length-prefixed JSON frame and flushes the stream.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Json`] — the value failed JSON serialization.
+/// - [`ProtocolError::FrameTooLarge`] — the encoded frame exceeds
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Io`] — writing or flushing the stream failed.
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), ProtocolError> {
     let bytes = serde_json::to_vec(value)?;
 
@@ -628,6 +684,14 @@ pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(
 }
 
 /// Reads one length-prefixed JSON frame, returning `None` only on clean EOF.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Io`] — the stream failed, or ended inside a frame
+///   (`UnexpectedEof`).
+/// - [`ProtocolError::FrameTooLarge`] — the length prefix exceeds
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Json`] — the frame bytes are not valid protocol JSON.
 pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, ProtocolError> {
     let mut length = [0_u8; 4];
 

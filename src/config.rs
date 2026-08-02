@@ -1,9 +1,30 @@
+//! Validated serving and worker-pool policy.
+//!
+//! [`ResolverConfig`] describes static/PHP request-resolution policy consumed
+//! by `ServeResolver`. [`PoolConfig`], built through [`PoolConfigBuilder`],
+//! is the validated fixed-worker-pool policy consumed by `WorkerPool`.
+
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Policy used to resolve an HTTP request to a static file or PHP script.
+///
+/// [`Default`] produces the conventional front-controller layout:
+///
+/// | Field | Default |
+/// |---|---|
+/// | `public_root` | `public` |
+/// | `entry` | `public/index.php` |
+/// | `mode` | [`ServeMode::FrontController`] |
+/// | `index` | `index.php`, `index.html` |
+/// | `try_files` | `{path}`, `{path}/`, `/index.php` |
+/// | `hidden_files` | [`HiddenFiles::Deny`] |
+/// | `symlinks` | [`SymlinkPolicy::DenyEscape`] |
+/// | `precompressed` | [`Br`](PrecompressedEncoding::Br), [`Gz`](PrecompressedEncoding::Gz), [`Zst`](PrecompressedEncoding::Zst) |
+/// | `range` | `true` |
+/// | `conditional` | `true` |
 pub struct ResolverConfig {
     /// Public directory relative to the project root.
     pub public_root: PathBuf,
@@ -107,11 +128,32 @@ pub struct PoolConfig {
 
 impl PoolConfig {
     /// Starts a pool-policy builder for the given worker-count policy.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::num::NonZeroU32;
+    /// use std::time::Duration;
+    /// use ripht_server::{PoolConfig, RestartPolicy, WorkerCount};
+    ///
+    /// let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+    ///     .queue(NonZeroU32::new(32).unwrap())
+    ///     .request_timeout(Duration::from_secs(10))
+    ///     .restart(RestartPolicy::OnCrash)
+    ///     .build()?;
+    ///
+    /// assert_eq!(config.request_timeout(), Duration::from_secs(10));
+    /// # Ok::<(), ripht_server::PoolConfigError>(())
+    /// ```
     pub fn builder(workers: WorkerCount) -> PoolConfigBuilder {
         PoolConfigBuilder::new(workers)
     }
 
     /// Enables worker recycling after a nonzero idle interval.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolConfigError::InvalidIdleTimeout`] — `idle_timeout` is zero.
     pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Result<Self, PoolConfigError> {
         if idle_timeout.is_zero() {
             return Err(PoolConfigError::InvalidIdleTimeout);
@@ -239,6 +281,12 @@ impl PoolConfigBuilder {
     }
 
     /// Validates the accumulated policy and produces a [`PoolConfig`].
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolConfigError::RequestTimeoutRequired`] — the request timeout is zero.
+    /// - [`PoolConfigError::StartupTimeoutRequired`] — the startup timeout is zero.
+    /// - [`PoolConfigError::InvalidIdleTimeout`] — an idle timeout was set to zero.
     pub fn build(self) -> Result<PoolConfig, PoolConfigError> {
         if self.request_timeout.is_zero() {
             return Err(PoolConfigError::RequestTimeoutRequired);

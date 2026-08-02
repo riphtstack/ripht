@@ -2,12 +2,48 @@
 
 //! Reusable HTTP host mechanics for embedded PHP applications.
 //!
-//! The crate owns public-root resolution, static HTTP delivery, framed worker
-//! protocol types, bounded worker admission, exact process generations, and
-//! shutdown state. It projects validated HTTP requests into worker frames and
-//! delivers validated worker response/control frames over HTTP with bounded
-//! buffering and backpressure. Application policy, PHP bootstrap, and public
-//! SAPI integration remain outside this crate.
+//! This is a **library, not a runnable server** — you build a host process
+//! with it. And by itself it cannot execute PHP: the PHP bridge lives in a
+//! companion crate that is not yet published. What works from this crate
+//! today: capability-safe static file serving, resolver policy, a
+//! supervised worker pool with a framed protocol, and the
+//! [`RuntimeAdapter`] seam for wiring your own worker.
+//!
+//! # The five-minute tour
+//!
+//! ```text
+//! HTTP request
+//!   │  host_router (axum Router)
+//!   ▼
+//! ServeResolver ── ServePlan::StaticFile ──► static_response ──► client
+//!   │
+//!   └─ ServePlan::FrontController / ScriptFile
+//!        │  RuntimeAdapter::project (your code)
+//!        ▼
+//!   HostRuntime ── framed protocol ──► worker process pool
+//! ```
+//!
+//! | Area | Start with | Backed by |
+//! |---|---|---|
+//! | Static serving | [`ServeResolver`], [`static_response`] | [`ResolverConfig`], [`ServePlan`], [`StaticPlan`] |
+//! | HTTP hosting | [`host_router`], [`serve_router`] | [`HostRouterConfig`], [`DynamicRequest`] |
+//! | Worker runtime | [`HostRuntime`], [`RuntimeAdapter`] | [`WorkerCommand`], [`HostControl`], [`HostStatus`] |
+//! | Pool policy | [`PoolConfig::builder`](PoolConfig::builder) | [`WorkerCount`], [`RestartPolicy`], [`WorkerPool`] |
+//! | Worker protocol | [`read_frame`], [`write_frame`] | [`WorkerInit`], [`WorkerReady`], [`WorkerInputFrame`], [`WorkerResponseFrame`] |
+//! | PHP request shape | [`PhpRequestFrame`] | [`ConnectionMetadata`] |
+//!
+//! Runnable walkthroughs live in `examples/`: `static_serve` (resolver +
+//! static delivery), `echo_host` (full host + self-spawned worker), and
+//! `pool_tuning` (policy configuration).
+//!
+//! The library installs no signal handlers — SIGTERM-to-drain wiring
+//! belongs to your host process via [`HostControl`] /
+//! [`HostRuntime::shutdown`]. Await `shutdown` before dropping a runtime;
+//! Rust has no async `Drop`, and dropping a shutdown future does not reap
+//! children.
+//!
+//! Application policy, PHP bootstrap, and public SAPI integration remain
+//! outside this crate.
 
 mod config;
 mod control;
@@ -54,3 +90,10 @@ pub use resolver::{
 };
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
 pub use worker::{ResponsePhase, ResponseSequence};
+
+/// Compiles every README code block as a doctest so the published
+/// quick-start can never drift from the real API. `no_run` blocks
+/// compile-check without executing.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
