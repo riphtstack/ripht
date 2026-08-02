@@ -139,15 +139,16 @@ fn config(
     request_timeout: Duration,
     startup_timeout: Duration,
 ) -> PoolConfig {
-    PoolConfig::new(
-        WorkerCount::Fixed(NonZeroU32::new(workers).expect("workers")),
-        NonZeroU32::new(queue).expect("queue"),
-        NonZeroU32::new(max_requests).expect("max requests"),
-        request_timeout,
-        startup_timeout,
-        Duration::from_millis(50),
-        RestartPolicy::OnCrash,
-    )
+    PoolConfig::builder(WorkerCount::Fixed(
+        NonZeroU32::new(workers).expect("workers"),
+    ))
+    .queue(NonZeroU32::new(queue).expect("queue"))
+    .max_requests(NonZeroU32::new(max_requests).expect("max requests"))
+    .request_timeout(request_timeout)
+    .startup_timeout(startup_timeout)
+    .shutdown_grace(Duration::from_millis(50))
+    .restart(RestartPolicy::OnCrash)
+    .build()
     .expect("pool config")
 }
 
@@ -378,16 +379,15 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
 async fn forced_shutdown_ignores_configured_long_worker_grace() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let config = PoolConfig::new(
-        WorkerCount::Fixed(NonZeroU32::MIN),
-        NonZeroU32::MIN,
-        NonZeroU32::new(10).expect("max requests"),
-        Duration::from_secs(1),
-        Duration::from_secs(1),
-        Duration::from_secs(30),
-        RestartPolicy::OnCrash,
-    )
-    .expect("pool config");
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(10).expect("max requests"))
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(30))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
     let runtime = HostRuntime::<TestInit, TestRequest>::start(
         config,
         vec![command("ignore-eof", &marker)],

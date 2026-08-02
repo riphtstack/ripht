@@ -169,46 +169,178 @@ struct RequestPath {
     trailing_slash: bool,
 }
 
+/// Refusal returned while validating resolver configuration.
+///
+/// Additional variants may be added as configuration coverage expands.
+/// Downstream matches must include a wildcard arm.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum ResolverBuildError {
+    /// The public root failed path-boundary validation.
+    PublicRootInvalid {
+        /// Resolved public-root path.
+        path: PathBuf,
+        /// Exact boundary validation failure.
+        source: StrictPathError,
+    },
+    /// The public root could not be canonicalized.
+    PublicRootUnresolvable {
+        /// Resolved public-root path.
+        path: PathBuf,
+        /// Exact filesystem failure.
+        source: std::io::Error,
+    },
+    /// The public root could not be opened as a directory capability.
+    PublicRootOpen {
+        /// Resolved public-root path.
+        path: PathBuf,
+        /// Exact filesystem failure.
+        source: std::io::Error,
+    },
+    /// The entry script could not be canonicalized.
+    EntryInvalid {
+        /// Configured entry path.
+        entry: PathBuf,
+        /// Exact filesystem failure.
+        source: std::io::Error,
+    },
+    /// The entry script resolves outside the public root.
+    EntryOutsidePublicRoot {
+        /// Configured entry path.
+        entry: PathBuf,
+        /// Canonicalized public-root path.
+        public_root: PathBuf,
+    },
+    /// The entry script failed strict-join validation inside the public root.
+    EntryEscapesPublicRoot {
+        /// Configured entry path.
+        entry: PathBuf,
+        /// Exact boundary validation failure.
+        source: StrictPathError,
+    },
+    /// The entry script does not resolve to a regular file.
+    EntryNotAFile {
+        /// Configured entry path.
+        entry: PathBuf,
+    },
+    /// The entry script does not use the `php` extension.
+    EntryNotPhp {
+        /// Configured entry path.
+        entry: PathBuf,
+    },
+    /// A configured try-files candidate is not supported.
+    UnsupportedTryFile {
+        /// Rejected candidate value.
+        candidate: String,
+    },
+}
+
+impl std::fmt::Display for ResolverBuildError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PublicRootInvalid { path, source } => write!(
+                formatter,
+                "[serve] public-root `{}` is invalid: {source}",
+                path.display()
+            ),
+            Self::PublicRootUnresolvable { path, source } => write!(
+                formatter,
+                "[serve] public-root `{}` is invalid: {source}",
+                path.display()
+            ),
+            Self::PublicRootOpen { path, source } => write!(
+                formatter,
+                "[serve] public-root `{}` could not be opened: {source}",
+                path.display()
+            ),
+            Self::EntryInvalid { entry, source } => write!(
+                formatter,
+                "[serve] entry `{}` is invalid: {source}",
+                entry.display()
+            ),
+            Self::EntryOutsidePublicRoot { entry, public_root } => write!(
+                formatter,
+                "[serve] entry `{}` must resolve inside public-root `{}`",
+                entry.display(),
+                public_root.display()
+            ),
+            Self::EntryEscapesPublicRoot { entry, source } => write!(
+                formatter,
+                "[serve] entry `{}` must resolve inside public-root: {source}",
+                entry.display()
+            ),
+            Self::EntryNotAFile { entry } => write!(
+                formatter,
+                "[serve] entry `{}` must resolve to a PHP file inside public-root",
+                entry.display()
+            ),
+            Self::EntryNotPhp { entry } => write!(
+                formatter,
+                "[serve] entry `{}` must be a PHP file",
+                entry.display()
+            ),
+            Self::UnsupportedTryFile { candidate } => write!(
+                formatter,
+                "[serve] try-files candidate `{candidate}` is not supported"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ResolverBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PublicRootInvalid { source, .. }
+            | Self::EntryEscapesPublicRoot { source, .. } => Some(source),
+            Self::PublicRootUnresolvable { source, .. }
+            | Self::PublicRootOpen { source, .. }
+            | Self::EntryInvalid { source, .. } => Some(source),
+            Self::EntryOutsidePublicRoot { .. }
+            | Self::EntryNotAFile { .. }
+            | Self::EntryNotPhp { .. }
+            | Self::UnsupportedTryFile { .. } => None,
+        }
+    }
+}
+
 impl ServeResolver {
     /// Validates resolver configuration relative to a project root.
-    pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, String> {
+    pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, ResolverBuildError> {
         let public_root_path = resolve_project_path(project_root, &config.public_root);
         let public_root =
-            PathBoundary::<PublicRoot>::try_new(&public_root_path).map_err(|error| {
-                format!(
-                    "[serve] public-root `{}` is invalid: {error}",
-                    public_root_path.display()
-                )
+            PathBoundary::<PublicRoot>::try_new(&public_root_path).map_err(|source| {
+                ResolverBuildError::PublicRootInvalid {
+                    path: public_root_path.clone(),
+                    source,
+                }
             })?;
         let public_dir =
-            Dir::open_ambient_dir(&public_root_path, ambient_authority()).map_err(|error| {
-                format!(
-                    "[serve] public-root `{}` could not be opened: {error}",
-                    public_root_path.display()
-                )
+            Dir::open_ambient_dir(&public_root_path, ambient_authority()).map_err(|source| {
+                ResolverBuildError::PublicRootOpen {
+                    path: public_root_path.clone(),
+                    source,
+                }
             })?;
 
         let entry_relative =
             entry_relative_to_public_root(project_root, &public_root_path, config)?;
-        let entry = strict_public_path(&public_root, &entry_relative).map_err(|error| {
-            format!(
-                "[serve] entry `{}` must resolve inside public-root: {error}",
-                config.entry.display()
-            )
+        let entry = strict_public_path(&public_root, &entry_relative).map_err(|source| {
+            ResolverBuildError::EntryEscapesPublicRoot {
+                entry: config.entry.clone(),
+                source,
+            }
         })?;
 
         if !entry.is_file() {
-            return Err(format!(
-                "[serve] entry `{}` must resolve to a PHP file inside public-root",
-                config.entry.display()
-            ));
+            return Err(ResolverBuildError::EntryNotAFile {
+                entry: config.entry.clone(),
+            });
         }
 
         if strict_path_buf(&entry).extension().and_then(OsStr::to_str) != Some("php") {
-            return Err(format!(
-                "[serve] entry `{}` must be a PHP file",
-                config.entry.display()
-            ));
+            return Err(ResolverBuildError::EntryNotPhp {
+                entry: config.entry.clone(),
+            });
         }
 
         Ok(Self {
@@ -627,30 +759,27 @@ fn entry_relative_to_public_root(
     project_root: &Path,
     public_root_path: &Path,
     config: &ResolverConfig,
-) -> Result<PathBuf, String> {
+) -> Result<PathBuf, ResolverBuildError> {
     let entry = resolve_project_path(project_root, &config.entry);
-    let entry = entry.canonicalize().map_err(|error| {
-        format!(
-            "[serve] entry `{}` is invalid: {error}",
-            config.entry.display()
-        )
-    })?;
-    let public_root = public_root_path.canonicalize().map_err(|error| {
-        format!(
-            "[serve] public-root `{}` is invalid: {error}",
-            public_root_path.display()
-        )
+    let entry = entry
+        .canonicalize()
+        .map_err(|source| ResolverBuildError::EntryInvalid {
+            entry: config.entry.clone(),
+            source,
+        })?;
+    let public_root = public_root_path.canonicalize().map_err(|source| {
+        ResolverBuildError::PublicRootUnresolvable {
+            path: public_root_path.to_path_buf(),
+            source,
+        }
     })?;
 
     entry
         .strip_prefix(&public_root)
         .map(Path::to_path_buf)
-        .map_err(|_| {
-            format!(
-                "[serve] entry `{}` must resolve inside public-root `{}`",
-                config.entry.display(),
-                public_root.display()
-            )
+        .map_err(|_| ResolverBuildError::EntryOutsidePublicRoot {
+            entry: config.entry.clone(),
+            public_root,
         })
 }
 
@@ -661,15 +790,15 @@ fn strict_public_path(
     public_root.strict_join(relative)
 }
 
-fn parse_try_files(raw: &[String]) -> Result<Vec<TryFileCandidate>, String> {
+fn parse_try_files(raw: &[String]) -> Result<Vec<TryFileCandidate>, ResolverBuildError> {
     raw.iter()
         .map(|candidate| match candidate.as_str() {
             "{path}" => Ok(TryFileCandidate::Path),
             "{path}/" => Ok(TryFileCandidate::PathDirectory),
             "/index.php" => Ok(TryFileCandidate::Absolute("index.php")),
-            other => Err(format!(
-                "[serve] try-files candidate `{other}` is not supported"
-            )),
+            other => Err(ResolverBuildError::UnsupportedTryFile {
+                candidate: other.to_string(),
+            }),
         })
         .collect()
 }

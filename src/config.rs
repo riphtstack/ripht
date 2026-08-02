@@ -106,34 +106,9 @@ pub struct PoolConfig {
 }
 
 impl PoolConfig {
-    /// Creates a pool policy with no idle recycling.
-    pub fn new(
-        workers: WorkerCount,
-        queue: NonZeroU32,
-        max_requests: NonZeroU32,
-        request_timeout: Duration,
-        startup_timeout: Duration,
-        shutdown_grace: Duration,
-        restart: RestartPolicy,
-    ) -> Result<Self, PoolConfigError> {
-        if request_timeout.is_zero() {
-            return Err(PoolConfigError::RequestTimeoutRequired);
-        }
-
-        if startup_timeout.is_zero() {
-            return Err(PoolConfigError::StartupTimeoutRequired);
-        }
-
-        Ok(Self {
-            workers,
-            queue,
-            max_requests,
-            idle_timeout: None,
-            request_timeout,
-            startup_timeout,
-            shutdown_grace,
-            restart,
-        })
+    /// Starts a pool-policy builder for the given worker-count policy.
+    pub fn builder(workers: WorkerCount) -> PoolConfigBuilder {
+        PoolConfigBuilder::new(workers)
     }
 
     /// Enables worker recycling after a nonzero idle interval.
@@ -188,6 +163,108 @@ impl PoolConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+/// Builder for [`PoolConfig`] with validated construction.
+///
+/// The worker-count policy is the only required input. Every other field
+/// starts from an explicit default: queue capacity 64, 500 requests per
+/// worker generation, no idle recycling, a 30-second request timeout, a
+/// 10-second startup timeout, a 10-second shutdown grace period, and
+/// [`RestartPolicy::OnCrash`].
+pub struct PoolConfigBuilder {
+    workers: WorkerCount,
+    queue: NonZeroU32,
+    max_requests: NonZeroU32,
+    idle_timeout: Option<Duration>,
+    request_timeout: Duration,
+    startup_timeout: Duration,
+    shutdown_grace: Duration,
+    restart: RestartPolicy,
+}
+
+impl PoolConfigBuilder {
+    fn new(workers: WorkerCount) -> Self {
+        Self {
+            workers,
+            queue: NonZeroU32::new(64).expect("default queue capacity"),
+            max_requests: NonZeroU32::new(500).expect("default request budget"),
+            idle_timeout: None,
+            request_timeout: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(10),
+            shutdown_grace: Duration::from_secs(10),
+            restart: RestartPolicy::OnCrash,
+        }
+    }
+
+    /// Sets the bounded admission queue capacity.
+    pub fn queue(mut self, queue: NonZeroU32) -> Self {
+        self.queue = queue;
+        self
+    }
+
+    /// Sets the maximum requests served by one worker generation.
+    pub fn max_requests(mut self, max_requests: NonZeroU32) -> Self {
+        self.max_requests = max_requests;
+        self
+    }
+
+    /// Enables worker recycling after a nonzero idle interval.
+    pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = Some(idle_timeout);
+        self
+    }
+
+    /// Sets the end-to-end request timeout.
+    pub fn request_timeout(mut self, request_timeout: Duration) -> Self {
+        self.request_timeout = request_timeout;
+        self
+    }
+
+    /// Sets the worker handshake timeout.
+    pub fn startup_timeout(mut self, startup_timeout: Duration) -> Self {
+        self.startup_timeout = startup_timeout;
+        self
+    }
+
+    /// Sets the grace period used to stop a worker process.
+    pub fn shutdown_grace(mut self, shutdown_grace: Duration) -> Self {
+        self.shutdown_grace = shutdown_grace;
+        self
+    }
+
+    /// Sets the unexpected-exit restart policy.
+    pub fn restart(mut self, restart: RestartPolicy) -> Self {
+        self.restart = restart;
+        self
+    }
+
+    /// Validates the accumulated policy and produces a [`PoolConfig`].
+    pub fn build(self) -> Result<PoolConfig, PoolConfigError> {
+        if self.request_timeout.is_zero() {
+            return Err(PoolConfigError::RequestTimeoutRequired);
+        }
+
+        if self.startup_timeout.is_zero() {
+            return Err(PoolConfigError::StartupTimeoutRequired);
+        }
+
+        if self.idle_timeout.is_some_and(|timeout| timeout.is_zero()) {
+            return Err(PoolConfigError::InvalidIdleTimeout);
+        }
+
+        Ok(PoolConfig {
+            workers: self.workers,
+            queue: self.queue,
+            max_requests: self.max_requests,
+            idle_timeout: self.idle_timeout,
+            request_timeout: self.request_timeout,
+            startup_timeout: self.startup_timeout,
+            shutdown_grace: self.shutdown_grace,
+            restart: self.restart,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Refusal returned while constructing a pool policy.
 pub enum PoolConfigError {
@@ -231,4 +308,89 @@ pub enum RestartPolicy {
     OnCrash,
     /// Restart after clean and unexpected exits.
     Always,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builder_defaults_produce_a_documented_policy() {
+        let config = PoolConfig::builder(WorkerCount::Auto)
+            .build()
+            .expect("default pool config");
+
+        assert_eq!(config.workers(), WorkerCount::Auto);
+        assert_eq!(config.queue(), NonZeroU32::new(64).expect("queue"));
+        assert_eq!(config.max_requests(), NonZeroU32::new(500).expect("budget"));
+        assert_eq!(config.idle_timeout(), None);
+        assert_eq!(config.request_timeout(), Duration::from_secs(30));
+        assert_eq!(config.startup_timeout(), Duration::from_secs(10));
+        assert_eq!(config.shutdown_grace(), Duration::from_secs(10));
+        assert_eq!(config.restart(), RestartPolicy::OnCrash);
+    }
+
+    #[test]
+    fn builder_setters_override_every_field() {
+        let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .queue(NonZeroU32::MIN)
+            .max_requests(NonZeroU32::MIN)
+            .idle_timeout(Duration::from_secs(5))
+            .request_timeout(Duration::from_secs(1))
+            .startup_timeout(Duration::from_secs(2))
+            .shutdown_grace(Duration::from_secs(3))
+            .restart(RestartPolicy::Never)
+            .build()
+            .expect("pool config");
+
+        assert_eq!(config.workers(), WorkerCount::Fixed(NonZeroU32::MIN));
+        assert_eq!(config.queue(), NonZeroU32::MIN);
+        assert_eq!(config.max_requests(), NonZeroU32::MIN);
+        assert_eq!(config.idle_timeout(), Some(Duration::from_secs(5)));
+        assert_eq!(config.request_timeout(), Duration::from_secs(1));
+        assert_eq!(config.startup_timeout(), Duration::from_secs(2));
+        assert_eq!(config.shutdown_grace(), Duration::from_secs(3));
+        assert_eq!(config.restart(), RestartPolicy::Never);
+    }
+
+    #[test]
+    fn builder_rejects_zero_lifecycle_intervals() {
+        assert_eq!(
+            PoolConfig::builder(WorkerCount::Auto)
+                .request_timeout(Duration::ZERO)
+                .build(),
+            Err(PoolConfigError::RequestTimeoutRequired)
+        );
+        assert_eq!(
+            PoolConfig::builder(WorkerCount::Auto)
+                .startup_timeout(Duration::ZERO)
+                .build(),
+            Err(PoolConfigError::StartupTimeoutRequired)
+        );
+        assert_eq!(
+            PoolConfig::builder(WorkerCount::Auto)
+                .idle_timeout(Duration::ZERO)
+                .build(),
+            Err(PoolConfigError::InvalidIdleTimeout)
+        );
+    }
+
+    #[test]
+    fn idle_recycling_still_validates_after_construction() {
+        let config = PoolConfig::builder(WorkerCount::Auto)
+            .build()
+            .expect("pool config");
+
+        assert_eq!(
+            config.clone().with_idle_timeout(Duration::ZERO),
+            Err(PoolConfigError::InvalidIdleTimeout)
+        );
+        assert_eq!(
+            config
+                .with_idle_timeout(Duration::from_secs(5))
+                .expect("idle recycling")
+                .idle_timeout(),
+            Some(Duration::from_secs(5))
+        );
+    }
 }

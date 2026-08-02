@@ -740,16 +740,15 @@ mod tests {
     use crate::config::WorkerCount;
 
     fn config(max_requests: u32) -> PoolConfig {
-        PoolConfig::new(
-            WorkerCount::Fixed(NonZeroU32::new(1).expect("one")),
-            NonZeroU32::new(1).expect("one"),
-            NonZeroU32::new(max_requests).expect("nonzero"),
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(1),
-            RestartPolicy::OnCrash,
-        )
-        .expect("pool config")
+        PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(1).expect("one")))
+            .queue(NonZeroU32::new(1).expect("one"))
+            .max_requests(NonZeroU32::new(max_requests).expect("nonzero"))
+            .request_timeout(Duration::from_secs(1))
+            .startup_timeout(Duration::from_secs(2))
+            .shutdown_grace(Duration::from_secs(1))
+            .restart(RestartPolicy::OnCrash)
+            .build()
+            .expect("pool config")
     }
 
     fn ready(pool: &mut WorkerPool<&'static str>) -> WorkerIdentity {
@@ -809,16 +808,15 @@ mod tests {
     #[test]
     fn construction_cannot_override_validated_worker_count_policy() {
         let fixed = config(10);
-        let auto = PoolConfig::new(
-            WorkerCount::Auto,
-            NonZeroU32::MIN,
-            NonZeroU32::MIN,
-            Duration::from_secs(1),
-            Duration::from_secs(2),
-            Duration::from_secs(1),
-            RestartPolicy::OnCrash,
-        )
-        .expect("auto config");
+        let auto = PoolConfig::builder(WorkerCount::Auto)
+            .queue(NonZeroU32::MIN)
+            .max_requests(NonZeroU32::MIN)
+            .request_timeout(Duration::from_secs(1))
+            .startup_timeout(Duration::from_secs(2))
+            .shutdown_grace(Duration::from_secs(1))
+            .restart(RestartPolicy::OnCrash)
+            .build()
+            .expect("auto config");
 
         assert!(matches!(
             WorkerPool::<()>::from_auto(fixed, || NonZeroU32::MIN),

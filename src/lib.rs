@@ -22,8 +22,8 @@ mod runtime;
 mod worker;
 
 pub use config::{
-    HiddenFiles, PoolConfig, PrecompressedEncoding, ResolverConfig, RestartPolicy, ServeMode,
-    SymlinkPolicy, WorkerCount,
+    HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
+    ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount,
 };
 pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
@@ -49,6 +49,8 @@ pub use protocol::{
 pub use request::{
     ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
 };
-pub use resolver::{PhpPlan, PublicRoot, ServePlan, ServeRequest, ServeResolver, StaticPlan};
+pub use resolver::{
+    PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
+};
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
 pub use worker::{ResponsePhase, ResponseSequence};

@@ -15,7 +15,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE,
     CONTENT_TYPE, DATE, ETAG, IF_MATCH, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE,
-    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, TRAILER, VARY,
+    IF_UNMODIFIED_SINCE, LAST_MODIFIED, LOCATION, RANGE, TRAILER, TRANSFER_ENCODING, VARY,
 };
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri, Version};
 use axum::response::Response;
@@ -226,7 +226,16 @@ where
     A: RuntimeAdapter<DynamicRequest, Payload = P> + Send + 'static,
     A::Response: Send + 'static,
 {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
+    // Hyper already applied request `Transfer-Encoding` while framing the body
+    // stream, so the header describes listener transport state, not the fully
+    // decoded body delivered to workers. Forwarding it would hand PHP an
+    // HTTP_TRANSFER_ENCODING fact that contradicts the buffered body.
+    //
+    // Stripping is safe only because hyper rejects requests whose transfer
+    // codings it cannot fully decode — a removed header can never mask an
+    // un-decoded body. Re-verify that invariant on any hyper major upgrade.
+    parts.headers.remove(TRANSFER_ENCODING);
     let method = parts.method.clone();
     let version = parts.version;
     let authority = parts.uri.authority().cloned();

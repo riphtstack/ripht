@@ -316,15 +316,16 @@ fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
 }
 
 fn config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
-    PoolConfig::new(
-        WorkerCount::Fixed(NonZeroU32::new(workers).expect("workers")),
-        NonZeroU32::new(queue).expect("queue"),
-        NonZeroU32::new(100).expect("requests"),
-        timeout,
-        Duration::from_secs(5),
-        Duration::from_millis(50),
-        RestartPolicy::OnCrash,
-    )
+    PoolConfig::builder(WorkerCount::Fixed(
+        NonZeroU32::new(workers).expect("workers"),
+    ))
+    .queue(NonZeroU32::new(queue).expect("queue"))
+    .max_requests(NonZeroU32::new(100).expect("requests"))
+    .request_timeout(timeout)
+    .startup_timeout(Duration::from_secs(5))
+    .shutdown_grace(Duration::from_millis(50))
+    .restart(RestartPolicy::OnCrash)
+    .build()
     .expect("config")
 }
 
@@ -1162,6 +1163,85 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
             .filter(|(name, _)| name == "cookie")
             .count(),
         2
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(1)),
+            vec![command(&marker)],
+            TestInit {
+                application: "transfer-coding",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = request_frame_server(Arc::clone(&runtime)).await;
+
+    let chunked = raw_request(
+        address,
+        concat!(
+            "POST /chunked HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "2\r\n{}\r\n",
+            "0\r\n\r\n",
+        ),
+    )
+    .await;
+    assert!(chunked.starts_with("HTTP/1.1 200"));
+    let (_, body) = chunked.split_once("\r\n\r\n").expect("HTTP response body");
+    let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+    assert_eq!(frame.body(), b"{}");
+    assert!(
+        frame
+            .headers()
+            .iter()
+            .all(|(name, _)| name != "transfer-encoding"),
+        "decoded transfer coding must not reach worker facts"
+    );
+
+    let conflicting = raw_request(
+        address,
+        concat!(
+            "POST /conflicting HTTP/1.1\r\n",
+            "Host: localhost\r\n",
+            "Transfer-Encoding: chunked\r\n",
+            "Content-Length: 5\r\n",
+            "Connection: close\r\n",
+            "\r\n",
+            "2\r\n{}\r\n",
+            "0\r\n\r\n",
+        ),
+    )
+    .await;
+    assert!(conflicting.starts_with("HTTP/1.1 200"));
+    let (_, body) = conflicting
+        .split_once("\r\n\r\n")
+        .expect("HTTP response body");
+    let frame: PhpRequestFrame = serde_json::from_str(body).expect("request frame response");
+    assert_eq!(frame.body(), b"{}");
+    assert!(
+        frame
+            .headers()
+            .iter()
+            .all(|(name, _)| name != "transfer-encoding" && name != "content-length"),
+        "conflicting transport framing facts must not reach workers"
     );
 
     shutdown.send(()).expect("server shutdown");

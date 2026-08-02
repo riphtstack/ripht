@@ -11,7 +11,7 @@ homepage = "https://github.com/jhavenz/ripht-server"
 documentation = "https://docs.rs/ripht-server"
 keywords = ["php", "http", "server", "worker-pool", "ripht"]
 categories = ["web-programming::http-server"]
-exclude = [".cargo/config.toml"]
+exclude = [".cargo/config.toml", "src/bin/**", "tests/**"]
 
 [workspace]
 members = [".", "ripht-server-sapi", "xtask"]
