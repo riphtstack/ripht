@@ -1,0 +1,12 @@
+Inspect or build a PHP runtime bundle
+
+Usage: ripht runtime [OPTIONS] [COMMAND]
+
+Commands:
+  build  Delegate immutable runtime composition to the Consumer/SPC provider
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

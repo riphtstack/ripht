@@ -1,0 +1,11 @@
+Check the selected runtime against the application's Composer lock file
+
+Usage: ripht ext check [OPTIONS]
+
+Options:
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --app <APP>                      Application root containing `composer.json` [default: .]
+      --dev                            Include Composer require-dev platform requirements
+      --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

@@ -1,7 +1,8 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -11,6 +12,30 @@ use ripht_host::{
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+
+fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Value {
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("error:"),
+        "JSON mode emitted a duplicate human error: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let keys = report
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        keys,
+        BTreeSet::from(["command", "data", "error", "ok", "schema", "schema_version"])
+    );
+    assert_eq!(report["schema"], "ripht.cli");
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["command"], command);
+    assert_eq!(report["ok"], ok);
+    report
+}
 
 fn metadata(link_plan_digest: &str, worker_digest: &str) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
@@ -206,6 +231,96 @@ fi
 
 #[cfg(unix)]
 #[test]
+fn runtime_json_uses_the_versioned_response_envelope() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle(&generation);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "runtime",
+            "--json",
+            "--runtime-store",
+            store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let report = json_report(&output, "runtime", true);
+    assert_eq!(report["data"]["profile"]["php_version"], "8.5.0");
+    assert!(report["error"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn extension_list_json_uses_a_leaf_local_flag() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle(&generation);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "ext",
+            "list",
+            "--json",
+            "--runtime-store",
+            store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    let report = json_report(&output, "ext.list", true);
+    assert!(report["data"]["extensions"].is_array());
+    assert!(report["error"].is_null());
+}
+
+#[test]
+fn json_command_load_failures_use_the_versioned_error_envelope() {
+    let temp = tempdir().unwrap();
+    let missing_store = temp.path().join("runtime/missing");
+
+    let runtime_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "runtime",
+            "--json",
+            "--runtime-store",
+            missing_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!runtime_output.status.success());
+    let runtime_report = json_report(&runtime_output, "runtime", false);
+    assert!(runtime_report["data"].is_null());
+    assert_eq!(runtime_report["error"]["code"], "runtime_load_failed");
+
+    let extension_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "ext",
+            "list",
+            "--json",
+            "--runtime-store",
+            missing_store.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!extension_output.status.success());
+    let extension_report = json_report(&extension_output, "ext.list", false);
+    assert!(extension_report["data"].is_null());
+    assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
+}
+
+#[cfg(unix)]
+#[test]
 fn doctor_json_reports_a_missing_lock_file() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
@@ -229,10 +344,9 @@ fn doctor_json_reports_a_missing_lock_file() {
         .unwrap();
 
     assert!(!output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["ok"], false);
-    assert_eq!(report["composer"]["status"], "failed");
-    assert_eq!(report["composer"]["lock"], "missing");
+    let report = json_report(&output, "doctor", false);
+    assert_eq!(report["data"]["composer"]["status"], "failed");
+    assert_eq!(report["data"]["composer"]["lock"], "missing");
 }
 
 #[cfg(unix)]
@@ -267,12 +381,11 @@ fn doctor_json_executes_the_application_probe() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["ok"], true);
-    assert_eq!(report["worker_startup"], "ok");
-    assert_eq!(report["application_probe"]["path"], "/");
-    assert_eq!(report["application_probe"]["outcome"], "ok");
-    assert_eq!(report["application_probe"]["status"], 200);
+    let report = json_report(&output, "doctor", true);
+    assert_eq!(report["data"]["worker_startup"], "ok");
+    assert_eq!(report["data"]["application_probe"]["path"], "/");
+    assert_eq!(report["data"]["application_probe"]["outcome"], "ok");
+    assert_eq!(report["data"]["application_probe"]["status"], 200);
 }
 
 #[cfg(unix)]
@@ -294,10 +407,11 @@ fn doctor_json_reports_preflight_failures_as_json() {
         .unwrap();
 
     assert!(!output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["ok"], false);
-    assert_eq!(report["phase"], "runtime");
-    assert!(!report["error"].as_str().unwrap().is_empty());
+    let report = json_report(&output, "doctor", false);
+    assert!(report["data"].is_null());
+    assert_eq!(report["error"]["code"], "preflight_failed");
+    assert_eq!(report["error"]["phase"], "runtime");
+    assert!(!report["error"]["message"].as_str().unwrap().is_empty());
 }
 
 #[cfg(unix)]
@@ -338,10 +452,9 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["ok"], true);
-    assert_eq!(report["application_probe"]["path"], "/status-500");
-    assert_eq!(report["application_probe"]["status"], 500);
+    let report = json_report(&output, "doctor", true);
+    assert_eq!(report["data"]["application_probe"]["path"], "/status-500");
+    assert_eq!(report["data"]["application_probe"]["status"], 500);
 }
 
 #[cfg(unix)]
@@ -374,11 +487,10 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
         .unwrap();
 
     assert!(!output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["ok"], false);
-    assert_eq!(report["application_probe"]["phase"], "response");
-    assert_eq!(report["application_probe"]["observed_status"], 200);
-    assert_eq!(report["application_probe"]["report_status"], 201);
+    let report = json_report(&output, "doctor", false);
+    assert_eq!(report["data"]["application_probe"]["phase"], "response");
+    assert_eq!(report["data"]["application_probe"]["observed_status"], 200);
+    assert_eq!(report["data"]["application_probe"]["report_status"], 201);
 }
 
 #[cfg(unix)]
@@ -409,6 +521,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .args([
             "ext",
+            "check",
             "--json",
             "--runtime-store",
             store.to_str().unwrap(),
@@ -416,7 +529,6 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             app.to_str().unwrap(),
             "--composer-bin",
             composer.to_str().unwrap(),
-            "check",
         ])
         .env("RIPHT_TEST_PHP_ARGS", &php_args)
         .env("RIPHT_TEST_COMPOSER_OUTPUT", &composer_output)
@@ -428,10 +540,10 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["status"], "passed");
-    assert_eq!(report["lock"], "used");
-    assert_eq!(report["dev"], false);
+    let report = json_report(&output, "ext.check", true);
+    assert_eq!(report["data"]["composer"]["status"], "passed");
+    assert_eq!(report["data"]["composer"]["lock"], "used");
+    assert_eq!(report["data"]["composer"]["dev"], false);
 
     let args = fs::read_to_string(&php_args).unwrap();
     assert!(args.contains(composer.to_str().unwrap()));
@@ -443,6 +555,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let dev_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .args([
             "ext",
+            "check",
             "--dev",
             "--runtime-store",
             store.to_str().unwrap(),
@@ -450,7 +563,6 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
             app.to_str().unwrap(),
             "--composer-bin",
             composer.to_str().unwrap(),
-            "check",
         ])
         .env("RIPHT_TEST_PHP_ARGS", &php_args)
         .env("RIPHT_TEST_COMPOSER_OUTPUT", &composer_output)
@@ -477,20 +589,20 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
     let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .args([
             "ext",
+            "check",
             "--json",
             "--runtime-store",
             store.to_str().unwrap(),
             "--app",
             app.to_str().unwrap(),
-            "check",
         ])
         .output()
         .unwrap();
 
     assert!(output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["status"], "not_applicable");
-    assert_eq!(report["lock"], "not_applicable");
+    let report = json_report(&output, "ext.check", true);
+    assert_eq!(report["data"]["composer"]["status"], "not_applicable");
+    assert_eq!(report["data"]["composer"]["lock"], "not_applicable");
 }
 
 #[cfg(unix)]

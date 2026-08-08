@@ -17,9 +17,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use http_body_util::BodyExt;
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpResponseEvent,
-    PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeBundle, RuntimeError,
-    RuntimeProfileMetadata, ServePlan, ServeResolver, WorkerCommand, WorkerCount, host_router,
-    serve_router,
+    PoolConfig, ResolvedExtensions, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeBundle,
+    RuntimeError, RuntimeProfileMetadata, ServePlan, ServeResolver, WorkerCommand, WorkerCount,
+    host_router, serve_router,
 };
 use ripht_php_worker::PhpRequestFrame;
 use semver::Version as SemverVersion;
@@ -178,6 +178,20 @@ enum BuildTarget {
 struct ExtArgs {
     #[command(subcommand)]
     command: ExtCommand,
+}
+
+#[derive(Debug, Args)]
+struct ExtListArgs {
+    /// Runtime store containing `current`.
+    #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
+    runtime_store: PathBuf,
+    /// Emit machine-readable output.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ExtCheckArgs {
     /// Runtime store containing `current`.
     #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
     runtime_store: PathBuf,
@@ -198,9 +212,9 @@ struct ExtArgs {
 #[derive(Debug, Subcommand)]
 enum ExtCommand {
     /// List extensions recorded in the runtime profile.
-    List,
+    List(ExtListArgs),
     /// Check the selected runtime against the application's Composer lock file.
-    Check,
+    Check(ExtCheckArgs),
 }
 
 #[derive(Debug, Args)]
@@ -230,6 +244,72 @@ struct DoctorArgs {
     #[arg(long)]
     json: bool,
 }
+
+const CLI_SCHEMA: &str = "ripht.cli";
+const CLI_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize)]
+struct CliResponse<T> {
+    schema: &'static str,
+    schema_version: u32,
+    command: &'static str,
+    ok: bool,
+    data: Option<T>,
+    error: Option<CliResponseError>,
+}
+
+#[derive(Debug, Serialize)]
+struct CliResponseError {
+    code: &'static str,
+    message: String,
+    phase: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct RuntimeData<'a> {
+    profile: &'a RuntimeProfileMetadata,
+}
+
+#[derive(Debug, Serialize)]
+struct ExtensionListData<'a> {
+    extensions: &'a ResolvedExtensions,
+}
+
+#[derive(Debug, Serialize)]
+struct ComposerData<'a> {
+    composer: &'a composer::ComposerReport,
+}
+
+#[derive(Debug, Serialize)]
+struct DoctorData<'a> {
+    runtime: &'a RuntimeProfileMetadata,
+    composer: &'a composer::ComposerReport,
+    worker_startup: &'static str,
+    worker_error: Option<String>,
+    application_probe: ApplicationProbeData,
+}
+
+#[derive(Debug, Serialize)]
+struct ApplicationProbeData {
+    path: String,
+    outcome: &'static str,
+    status: Option<u16>,
+    phase: Option<ProbePhase>,
+    observed_status: Option<u16>,
+    report_status: Option<u16>,
+    error: Option<String>,
+}
+
+#[derive(Debug)]
+struct JsonAlreadyRendered;
+
+impl std::fmt::Display for JsonAlreadyRendered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("JSON output was already rendered")
+    }
+}
+
+impl Error for JsonAlreadyRendered {}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct HostInit {
@@ -401,7 +481,9 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            if error.downcast_ref::<JsonAlreadyRendered>().is_none() {
+                eprintln!("error: {error}");
+            }
             ExitCode::from(1)
         }
     }
@@ -417,13 +499,33 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_runtime(args: RuntimeArgs) -> Result<(), Box<dyn Error>> {
-    if let Some(RuntimeCommand::Build(build)) = args.command {
-        return run_runtime_build(build);
+    if let Some(command) = args.command {
+        return match command {
+            RuntimeCommand::Build(_build) if args.json => {
+                Err("--json is only valid for runtime inspection, not runtime build".into())
+            }
+            RuntimeCommand::Build(build) => run_runtime_build(build),
+        };
     }
 
-    let bundle = RuntimeBundle::load_current(args.runtime_store)?;
+    let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
+        command_error(
+            args.json,
+            "runtime",
+            "runtime_load_failed",
+            None,
+            error.to_string(),
+        )
+    })?;
     if args.json {
-        println!("{}", serde_json::to_string_pretty(bundle.metadata())?);
+        emit_json_response(
+            "runtime",
+            true,
+            Some(RuntimeData {
+                profile: bundle.metadata(),
+            }),
+            None,
+        )?;
     } else {
         print_profile(bundle.metadata());
     }
@@ -762,14 +864,26 @@ fn redact_diagnostic_line(line: &str) -> String {
 }
 
 fn run_ext(args: ExtArgs) -> Result<(), Box<dyn Error>> {
-    let bundle = RuntimeBundle::load_current(args.runtime_store)?;
     match args.command {
-        ExtCommand::List => {
+        ExtCommand::List(args) => {
+            let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
+                command_error(
+                    args.json,
+                    "ext.list",
+                    "runtime_load_failed",
+                    None,
+                    error.to_string(),
+                )
+            })?;
             if args.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(bundle.metadata().extensions())?
-                );
+                emit_json_response(
+                    "ext.list",
+                    true,
+                    Some(ExtensionListData {
+                        extensions: bundle.metadata().extensions(),
+                    }),
+                    None,
+                )?;
             } else {
                 for extension in bundle.metadata().extensions() {
                     let sources = extension
@@ -783,8 +897,25 @@ fn run_ext(args: ExtArgs) -> Result<(), Box<dyn Error>> {
             }
             Ok(())
         }
-        ExtCommand::Check => {
-            let app = args.app.canonicalize()?;
+        ExtCommand::Check(args) => {
+            let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
+                command_error(
+                    args.json,
+                    "ext.check",
+                    "runtime_load_failed",
+                    None,
+                    error.to_string(),
+                )
+            })?;
+            let app = args.app.canonicalize().map_err(|error| {
+                command_error(
+                    args.json,
+                    "ext.check",
+                    "application_unavailable",
+                    None,
+                    error.to_string(),
+                )
+            })?;
             let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
             render_composer_check(&report, args.json)
         }
@@ -876,33 +1007,41 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
         Err(_) => "not_run",
     };
     let application_probe = match &probe {
-        Ok(outcome) => serde_json::json!({
-            "path": args.probe_path,
-            "outcome": "ok",
-            "status": outcome.http_status,
-        }),
-        Err(error) => serde_json::json!({
-            "path": args.probe_path,
-            "outcome": "failed",
-            "status": serde_json::Value::Null,
-            "phase": error.phase,
-            "observed_status": error.observed_status,
-            "report_status": error.report_status,
-            "error": error.to_string(),
-        }),
+        Ok(outcome) => ApplicationProbeData {
+            path: args.probe_path.clone(),
+            outcome: "ok",
+            status: Some(outcome.http_status),
+            phase: None,
+            observed_status: None,
+            report_status: None,
+            error: None,
+        },
+        Err(error) => ApplicationProbeData {
+            path: args.probe_path.clone(),
+            outcome: "failed",
+            status: None,
+            phase: Some(error.phase),
+            observed_status: error.observed_status,
+            report_status: error.report_status,
+            error: Some(error.to_string()),
+        },
     };
-    let report = serde_json::json!({
-        "ok": healthy,
-        "runtime": bundle.metadata(),
-        "composer": composer,
-        "worker_startup": worker_startup,
-        "worker_error": worker_error,
-        "application_probe": application_probe,
-    });
+    let data = DoctorData {
+        runtime: bundle.metadata(),
+        composer: &composer,
+        worker_startup,
+        worker_error: worker_error.clone(),
+        application_probe,
+    };
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let error = (!healthy).then(|| CliResponseError {
+            code: "doctor_failed",
+            message: "runtime doctor found unsatisfied requirements".to_string(),
+            phase: None,
+        });
+        emit_json_response("doctor", healthy, Some(data), error)?;
         if !healthy {
-            return Err("runtime doctor found unsatisfied requirements".into());
+            return Err(Box::new(JsonAlreadyRendered));
         }
     } else if healthy {
         println!(
@@ -931,10 +1070,19 @@ fn doctor_preflight_error(
     error: impl std::fmt::Display,
 ) -> Box<dyn Error> {
     if json {
-        println!(
-            "{}",
-            serde_json::json!({"ok": false, "phase": phase, "error": error.to_string()})
-        );
+        return match emit_json_response(
+            "doctor",
+            false,
+            None::<()>,
+            Some(CliResponseError {
+                code: "preflight_failed",
+                message: error.to_string(),
+                phase: Some(phase),
+            }),
+        ) {
+            Ok(()) => Box::new(JsonAlreadyRendered),
+            Err(render_error) => render_error,
+        };
     }
     format!("runtime doctor {phase} preflight failed: {error}").into()
 }
@@ -1283,12 +1431,69 @@ fn print_profile(profile: &RuntimeProfileMetadata) {
     );
 }
 
+fn emit_json_response<T: Serialize>(
+    command: &'static str,
+    ok: bool,
+    data: Option<T>,
+    error: Option<CliResponseError>,
+) -> Result<(), Box<dyn Error>> {
+    let response = CliResponse {
+        schema: CLI_SCHEMA,
+        schema_version: CLI_SCHEMA_VERSION,
+        command,
+        ok,
+        data,
+        error,
+    };
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
+fn command_error(
+    json: bool,
+    command: &'static str,
+    code: &'static str,
+    phase: Option<&'static str>,
+    message: String,
+) -> Box<dyn Error> {
+    if !json {
+        return message.into();
+    }
+
+    match emit_json_response(
+        command,
+        false,
+        None::<()>,
+        Some(CliResponseError {
+            code,
+            message,
+            phase,
+        }),
+    ) {
+        Ok(()) => Box::new(JsonAlreadyRendered),
+        Err(error) => error,
+    }
+}
+
 fn render_composer_check(
     report: &composer::ComposerReport,
     json: bool,
 ) -> Result<(), Box<dyn Error>> {
     if json {
-        println!("{}", serde_json::to_string_pretty(report)?);
+        let error = (!report.is_satisfied()).then(|| CliResponseError {
+            code: "composer_unsatisfied",
+            message: "Composer platform check is not satisfied".to_string(),
+            phase: None,
+        });
+        emit_json_response(
+            "ext.check",
+            report.is_satisfied(),
+            Some(ComposerData { composer: report }),
+            error,
+        )?;
+        if !report.is_satisfied() {
+            return Err(Box::new(JsonAlreadyRendered));
+        }
     } else if report.is_satisfied() {
         println!("ok: Composer platform check {}", report.summary());
     } else {
@@ -1331,6 +1536,46 @@ mod tests {
 
         assert!(!diagnostic.contains("secret-value"));
         assert!(diagnostic.contains("<redacted>"));
+    }
+
+    #[test]
+    fn json_flags_are_local_to_their_leaf_commands() {
+        let parsed = Cli::try_parse_from(["ripht", "ext", "check", "--json"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            CommandKind::Ext(ExtArgs {
+                command: ExtCommand::Check(ExtCheckArgs { json: true, .. })
+            })
+        ));
+
+        assert!(Cli::try_parse_from(["ripht", "ext", "--json", "check"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "ripht",
+                "runtime",
+                "build",
+                "--json",
+                "--source",
+                ".",
+                "--ripht-source",
+                "."
+            ])
+            .is_err()
+        );
+
+        let error = run(Cli::try_parse_from([
+            "ripht",
+            "runtime",
+            "--json",
+            "build",
+            "--source",
+            ".",
+            "--ripht-source",
+            ".",
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(error.to_string().contains("runtime build"));
     }
 
     #[cfg(unix)]

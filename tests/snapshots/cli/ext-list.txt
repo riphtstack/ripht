@@ -1,0 +1,8 @@
+List extensions recorded in the runtime profile
+
+Usage: ripht ext list [OPTIONS]
+
+Options:
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

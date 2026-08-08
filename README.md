@@ -71,7 +71,13 @@ The same `--document-root` and `--entry-script` flags apply to `doctor`; `--prob
 When `composer.json` exists, Ripht requires `composer.lock` and runs Composer's lock-authoritative platform check. The default excludes development requirements; add `--dev` for a development check. `--composer-bin` overrides the Composer PHAR or script, otherwise Ripht resolves `composer` from `PATH`. The check never falls back to system PHP.
 
 ```bash
-cargo run --locked --bin ripht -- ext --runtime-store .ripht/runtime/default --app . check
+cargo run --locked --bin ripht -- ext check --runtime-store .ripht/runtime/default --app .
+```
+
+Add `--json` after `list` or `check` for the versioned `ripht.cli` response envelope. The envelope contains `schema`, `schema_version`, `command`, `ok`, `data`, and `error`; failed checks return a nonzero exit status while keeping the diagnostic in JSON.
+
+```bash
+cargo run --locked --bin ripht -- ext check --runtime-store .ripht/runtime/default --app . --json
 ```
 
 ```bash

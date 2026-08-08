@@ -1,0 +1,11 @@
+Inspect the extensions selected by a runtime bundle
+
+Usage: ripht ext <COMMAND>
+
+Commands:
+  list   List extensions recorded in the runtime profile
+  check  Check the selected runtime against the application's Composer lock file
+  help   Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
