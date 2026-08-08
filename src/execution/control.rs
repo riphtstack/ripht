@@ -143,7 +143,7 @@ impl ExecutionControl {
 /// CPU-bound script that emits no output runs to completion; the report then
 /// records `timed_out` and post-deadline output is suppressed, but nothing
 /// interrupts the computation itself. Hosts that need a hard wall-clock stop
-/// must supervise at the process level (for example `ripht-server`'s
+/// must supervise at the process level (for example `ripht-host`'s
 /// request timeout), with this deadline as the in-request delivery cutoff.
 #[derive(Debug, Clone, Default)]
 pub struct ExecutionOptions {

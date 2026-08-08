@@ -6,7 +6,7 @@
 //! report afterwards carries `php_success`, `timed_out`, `abort_reason`, and
 //! `finalized_early`. Deadlines are cooperative: they cut off delivery at
 //! output edges rather than preempting a computing script — pair them with a
-//! process-level timeout (for example `ripht-server`'s request timeout) when
+//! process-level timeout (for example `ripht-host`'s request timeout) when
 //! a hard stop is required.
 //!
 //! Run: `cargo run --example sink_and_control`

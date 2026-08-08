@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
 pub const LINK_PLAN: &str = "consumer-link-plan.json";
 const LINK_PLAN_SCHEMA: u32 = 4;
+const REQUIRED_PHP_HEADERS: [&str; 5] = [
+    "main/SAPI.h",
+    "main/php.h",
+    "main/php_streams.h",
+    "main/php_variables.h",
+    "Zend/zend_call_stack.h",
+];
 
 #[derive(Deserialize)]
 struct LinkPlan {
@@ -17,6 +24,31 @@ struct LinkPlan {
     directives: Vec<String>,
     directives_sha256: String,
     platform_inputs: PlatformInputs,
+    #[serde(default)]
+    source_inputs: Option<SourceInputs>,
+}
+
+/// Identity of the PHP source a prefix was built from.
+///
+/// Every other digest in the plan covers an *output* — the archives, the
+/// directives, the compiler that produced them. None covers the input, so a
+/// prefix built from a different php-src, or from a tree whose patches
+/// silently stopped applying, is indistinguishable from a correct one.
+///
+/// Optional because prefixes produced before this field existed remain
+/// loadable. It becomes required when every producer emits it.
+#[derive(Deserialize)]
+struct SourceInputs {
+    /// Resolved PHP version, e.g. `8.5.9` — not the requested `8.5`.
+    php_version: String,
+    /// Release tarball the source was extracted from.
+    php_tarball: String,
+    /// Upstream digest of that tarball, as published. SHA-1 today, so this
+    /// is checked for non-emptiness rather than a fixed width.
+    php_tarball_hash: String,
+    /// Digest over the source files the build pipeline patches, taken after
+    /// patching. A patch that stops matching changes this value.
+    patched_files_sha256: String,
 }
 
 #[derive(Deserialize)]
@@ -37,9 +69,18 @@ struct PlatformInputs {
     sdk_sha256: String,
 }
 
+/// Resolved linker inputs from a validated Consumer static-prefix link plan.
 pub struct LinkPlanOutput {
+    /// Linker directives with `{prefix}` expanded to the validated prefix.
     pub directives: Vec<String>,
+    /// Archive paths relative to the validated prefix.
     pub archives: Vec<PathBuf>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PrefixSelectionError {
+    ExplicitInvalid(PathBuf),
+    NoUsableFallback,
 }
 
 pub fn docs_rs_enabled(value: Option<&str>) -> bool {
@@ -60,6 +101,27 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
 
 pub fn validate_php_prefix(prefix: &Path) -> bool {
     regular_file(&prefix.join("lib/libphp.a"))
+        && schema_four_link_plan(prefix)
+        && php_include_dir(prefix).is_some()
+}
+
+pub fn select_php_prefix(
+    explicit: Option<&Path>,
+    fallbacks: &[PathBuf],
+) -> Result<PathBuf, PrefixSelectionError> {
+    if let Some(prefix) = explicit {
+        return validate_php_prefix(prefix)
+            .then(|| prefix.to_path_buf())
+            .ok_or_else(|| {
+                PrefixSelectionError::ExplicitInvalid(prefix.to_path_buf())
+            });
+    }
+
+    fallbacks
+        .iter()
+        .find(|prefix| validate_php_prefix(prefix))
+        .cloned()
+        .ok_or(PrefixSelectionError::NoUsableFallback)
 }
 
 pub fn missing_prefix_message() -> String {
@@ -91,6 +153,7 @@ pub fn invalid_prefix_message(prefix: &Path) -> String {
     )
 }
 
+/// Validates and resolves a schema-4 Consumer link plan for a Cargo target.
 pub fn cargo_plan(
     target_os: &str,
     target_arch: &str,
@@ -135,6 +198,26 @@ pub fn cargo_plan(
             "link plan has invalid directive or platform identity".to_string()
         );
     }
+    if let Some(source) = &plan.source_inputs {
+        if source
+            .php_version
+            .trim()
+            .is_empty()
+            || source
+                .php_tarball
+                .trim()
+                .is_empty()
+            || source
+                .php_tarball_hash
+                .trim()
+                .is_empty()
+            || !is_sha256(&source.patched_files_sha256)
+        {
+            return Err(
+                "link plan declares invalid source identity".to_string()
+            );
+        }
+    }
     let mut paths = BTreeSet::new();
     for archive in &plan.archives {
         let path = Path::new(&archive.path);
@@ -175,6 +258,25 @@ pub fn cargo_plan(
             .map(PathBuf::from)
             .collect(),
     })
+}
+
+/// Validates every artifact required by the runtime static-prefix contract.
+#[allow(dead_code)]
+pub fn validate_runtime_prefix(
+    prefix: &Path,
+    target_os: &str,
+    target_arch: &str,
+) -> Result<(), String> {
+    if !regular_file(&prefix.join("lib/libphp.a")) {
+        return Err("lib/libphp.a is not a regular file".to_string());
+    }
+    if php_include_dir(prefix).is_none() {
+        return Err("required PHP headers are missing".to_string());
+    }
+    let plan = prefix
+        .join("lib")
+        .join(LINK_PLAN);
+    cargo_plan(target_os, target_arch, prefix, &plan).map(|_| ())
 }
 
 fn resolve_directive(
@@ -244,24 +346,44 @@ fn resolve_directive(
 /// keeps the archives out of the rlib so the final link resolves them through
 /// the propagated search path, and is required for `+whole-archive` in rlibs.
 ///
-/// An archive-bearing linker arg in any other spelling (for example ELF's
-/// `--whole-archive` forms) is a hard error rather than a pass-through: an
-/// untranslated raw arg would silently reinstate the disjoint-scope breakage
-/// for that plan's target.
+/// The complete macOS `-force_load` form and GNU
+/// `--whole-archive,<archive>,--no-whole-archive` form are normalized to the
+/// same propagating directive. Any other archive-bearing linker arg is a hard
+/// error rather than a pass-through: an untranslated raw arg would silently
+/// reinstate the disjoint-scope breakage for that plan's target.
 pub fn propagating_directive(resolved: String) -> Result<String, String> {
     let Some(argument) = resolved.strip_prefix("rustc-link-arg=") else {
         return Ok(resolved);
     };
-    let (modifiers, archive) = match argument.strip_prefix("-Wl,-force_load,") {
-        Some(path) => ("+whole-archive,-bundle", path),
-        None => ("-bundle", argument),
+    let archive = if let Some(path) = argument.strip_prefix("-Wl,-force_load,")
+    {
+        Some(("+whole-archive,-bundle", path))
+    } else {
+        argument
+            .strip_prefix("-Wl,--whole-archive,")
+            .and_then(|path| path.strip_suffix(",--no-whole-archive"))
+            .map(|path| ("+whole-archive,-bundle", path))
     };
-    if let Some(name) = static_archive_name(archive) {
-        return Ok(format!("rustc-link-lib=static:{modifiers}={name}"));
+
+    if let Some((modifiers, archive)) = archive {
+        if let Some(name) = static_archive_name(archive) {
+            return Ok(format!("rustc-link-lib=static:{modifiers}={name}"));
+        }
     }
+
+    if !argument.starts_with("-Wl,") {
+        if let Some(name) = static_archive_name(argument) {
+            return Ok(format!("rustc-link-lib=static:-bundle={name}"));
+        }
+    }
+
     let carries_archive = argument
         .split(',')
-        .any(|token| token.ends_with(".a") || token.contains("whole-archive"));
+        .any(|token| {
+            token.ends_with(".a")
+                || token.contains("force_load")
+                || token.contains("whole-archive")
+        });
     if carries_archive {
         return Err(format!(
             "unsupported archive-bearing linker argument: {argument}"
@@ -283,6 +405,45 @@ fn safe_relative(path: &Path) -> bool {
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
+}
+
+pub fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
+    let include_candidates = [
+        php_prefix
+            .join("include")
+            .join("php"),
+        php_prefix.join("php"),
+    ];
+
+    include_candidates
+        .into_iter()
+        .find(|include_dir| {
+            REQUIRED_PHP_HEADERS
+                .iter()
+                .all(|header| {
+                    fs::metadata(include_dir.join(header))
+                        .map(|metadata| metadata.is_file())
+                        .unwrap_or(false)
+                })
+        })
+}
+
+fn schema_four_link_plan(prefix: &Path) -> bool {
+    let path = prefix
+        .join("lib")
+        .join(LINK_PLAN);
+    if !regular_file(&path) {
+        return false;
+    }
+
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<LinkPlan>(&bytes).ok())
+        .is_some_and(|plan| {
+            plan.schema_version == LINK_PLAN_SCHEMA
+                && !plan.archives.is_empty()
+                && !plan.directives.is_empty()
+        })
 }
 
 fn regular_file(path: &Path) -> bool {

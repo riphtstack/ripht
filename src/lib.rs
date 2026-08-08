@@ -68,6 +68,12 @@
 #![allow(static_mut_refs)]
 #![warn(missing_docs)]
 
+#[path = "../build_contract.rs"]
+#[allow(dead_code)]
+mod build_contract;
+
+pub use build_contract::{cargo_plan, validate_runtime_prefix, LinkPlanOutput};
+
 pub mod adapters;
 pub mod execution;
 

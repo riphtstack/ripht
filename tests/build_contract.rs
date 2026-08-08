@@ -8,8 +8,8 @@ mod build_contract;
 
 use build_contract::{
     cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
-    missing_prefix_message, propagating_directive, validate_php_prefix,
-    LINK_PLAN, PHP_PREFIX_ENV,
+    missing_prefix_message, propagating_directive, select_php_prefix,
+    validate_php_prefix, PrefixSelectionError, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 #[test]
@@ -47,6 +47,14 @@ fn archive_linker_args_become_propagating_link_libs() {
         .expect("plain archive"),
         "rustc-link-lib=static:-bundle=clang_rt.osx"
     );
+    assert_eq!(
+        propagating_directive(
+            "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive"
+                .to_string()
+        )
+        .expect("gnu whole-archive"),
+        "rustc-link-lib=static:+whole-archive,-bundle=php"
+    );
 }
 
 #[test]
@@ -67,8 +75,9 @@ fn non_archive_directives_pass_through_unchanged() {
 #[test]
 fn unrecognized_archive_linker_args_are_rejected() {
     for directive in [
-        "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive",
         "rustc-link-arg=-Wl,--whole-archive",
+        "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a",
+        "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive,extra",
         "rustc-link-arg=-Wl,/opt/php/lib/extra.a",
     ] {
         assert!(
@@ -183,7 +192,7 @@ fn schema_four_plan_rejects_undeclared_or_escaped_prefix_archives() {
 }
 
 #[test]
-fn prefix_validation_requires_non_symlink_static_libphp() {
+fn prefix_validation_requires_complete_static_php_prefix() {
     let prefix = prefix("validation");
     assert!(validate_php_prefix(&prefix));
     assert!(invalid_prefix_message(&prefix).contains(PHP_PREFIX_ENV));
@@ -197,6 +206,143 @@ fn prefix_validation_requires_non_symlink_static_libphp() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[test]
+fn fallback_selection_skips_incomplete_prefixes() {
+    let incomplete = prefix("fallback-incomplete");
+    fs::remove_file(
+        incomplete
+            .join("lib")
+            .join(LINK_PLAN),
+    )
+    .expect("remove link plan");
+    let complete = prefix("fallback-complete");
+
+    let selected =
+        select_php_prefix(None, &[incomplete.clone(), complete.clone()])
+            .expect("complete fallback");
+
+    assert_eq!(selected, complete);
+    let _ = fs::remove_dir_all(incomplete);
+    let _ = fs::remove_dir_all(complete);
+}
+
+#[test]
+fn explicit_incomplete_prefix_fails_without_trying_fallbacks() {
+    let explicit = prefix("explicit-incomplete");
+    fs::remove_dir_all(explicit.join("include")).expect("remove headers");
+    let fallback = prefix("explicit-fallback");
+
+    let error =
+        select_php_prefix(Some(&explicit), std::slice::from_ref(&fallback))
+            .expect_err("invalid explicit prefix");
+
+    assert_eq!(
+        error,
+        PrefixSelectionError::ExplicitInvalid(explicit.clone())
+    );
+    let _ = fs::remove_dir_all(explicit);
+    let _ = fs::remove_dir_all(fallback);
+}
+
+#[test]
+fn prefix_validation_requires_schema_four_plan_and_usable_headers() {
+    let prefix = prefix("validation-contract");
+
+    fs::write(
+        prefix
+            .join("lib")
+            .join(LINK_PLAN),
+        serde_json::json!({"schema_version": 3}).to_string(),
+    )
+    .expect("write old plan");
+    assert!(!validate_php_prefix(&prefix));
+
+    write_plan(&prefix, "macos", "aarch64", None);
+    fs::remove_file(prefix.join("include/php/main/SAPI.h"))
+        .expect("remove header");
+    assert!(!validate_php_prefix(&prefix));
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn plan_accepts_declared_source_identity() {
+    let prefix = prefix("source-identity");
+    let plan = write_source_plan(
+        &prefix,
+        serde_json::json!({
+            "php_version": "8.5.9",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "2e30a7fe5679de1acb776915247bc4bfdf79ef0b",
+            "patched_files_sha256": hash(b"patched sources"),
+        }),
+    );
+
+    cargo_plan("macos", "aarch64", &prefix, &plan)
+        .expect("plan with source identity");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn plan_rejects_incomplete_source_identity() {
+    // A build that cannot say which php-src it used is the failure this field
+    // exists to surface, so a half-filled record is refused rather than kept.
+    let cases = [
+        serde_json::json!({
+            "php_version": "",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "2e30a7fe",
+            "patched_files_sha256": hash(b"sources"),
+        }),
+        serde_json::json!({
+            "php_version": "8.5.9",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "",
+            "patched_files_sha256": hash(b"sources"),
+        }),
+        serde_json::json!({
+            "php_version": "8.5.9",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "2e30a7fe",
+            "patched_files_sha256": "not-a-digest",
+        }),
+    ];
+
+    for (index, source) in cases.into_iter().enumerate() {
+        let prefix = prefix(&format!("source-identity-invalid-{index}"));
+        let plan = write_source_plan(&prefix, source);
+        assert!(
+            cargo_plan("macos", "aarch64", &prefix, &plan).is_err(),
+            "case {index} should be rejected"
+        );
+        let _ = fs::remove_dir_all(prefix);
+    }
+}
+
+fn write_source_plan(
+    prefix: &Path,
+    source_inputs: serde_json::Value,
+) -> PathBuf {
+    let directives = vec![
+        "rustc-link-search=native={prefix}/lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+    ];
+    let plan = serde_json::json!({
+        "schema_version": 4,
+        "target": {"os": "macos", "arch": "aarch64"},
+        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "directives": directives,
+        "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
+        "source_inputs": source_inputs,
+    });
+    let path = prefix
+        .join("lib")
+        .join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    path
+}
+
 fn prefix(name: &str) -> PathBuf {
     let prefix = std::env::temp_dir().join(format!(
         "ripht-build-contract-{}-{name}",
@@ -205,6 +351,24 @@ fn prefix(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&prefix);
     fs::create_dir_all(prefix.join("lib")).expect("lib");
     fs::write(prefix.join("lib/libphp.a"), b"php").expect("archive");
+    for header in [
+        "main/SAPI.h",
+        "main/php.h",
+        "main/php_streams.h",
+        "main/php_variables.h",
+        "Zend/zend_call_stack.h",
+    ] {
+        let path = prefix
+            .join("include/php")
+            .join(header);
+        fs::create_dir_all(
+            path.parent()
+                .expect("header parent"),
+        )
+        .expect("header directory");
+        fs::write(path, b"header").expect("header");
+    }
+    write_plan(&prefix, "macos", "aarch64", None);
     prefix
 }
 

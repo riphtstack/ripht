@@ -19,11 +19,11 @@
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
 //!
-//! # Building PHP
-//! ```sh
-//! ./configure --enable-embed=static --disable-zts [other options...]
-//! make && make install INSTALL_ROOT=/path/to/prefix
-//! ```
+//! # Runtime provider
+//!
+//! The PHP prefix and its schema-4 link plan are produced by Consumer. This build
+//! script consumes that complete final-prefix artifact; it does not infer
+//! linker inputs from a PHP source or installation tree.
 //!
 //! # Documentation Builds
 //!
@@ -36,7 +36,8 @@ mod build_contract;
 
 use build_contract::{
     cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
-    missing_prefix_message, validate_php_prefix, LINK_PLAN, PHP_PREFIX_ENV,
+    missing_prefix_message, php_include_dir, select_php_prefix,
+    PrefixSelectionError, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 fn main() {
@@ -81,7 +82,7 @@ fn main() {
 
     if !link_plan.is_file() {
         panic!(
-            "RIPHT_LINK_PLAN_REQUIRED: schema-4 Consumer link plan not found at {}; regenerate the static PHP runtime with Consumer.",
+            "RIPHT_LINK_PLAN_REQUIRED: schema-4 Consumer link plan not found at {}; provide a complete Consumer-generated static PHP runtime prefix.",
             link_plan.display()
         );
     }
@@ -92,23 +93,19 @@ fn main() {
 }
 
 fn find_php_prefix() -> PathBuf {
-    if let Ok(prefix) = env::var(PHP_PREFIX_ENV) {
-        let path = PathBuf::from(&prefix);
-        if validate_php_prefix(&path) {
-            return path;
-        }
-
-        panic!("{}", invalid_prefix_message(&path));
-    }
-
+    let explicit = env::var_os(PHP_PREFIX_ENV).map(PathBuf::from);
     let home = env::var("HOME").unwrap_or_else(|_| String::from("/root"));
-    for path in fallback_prefixes(&home) {
-        if validate_php_prefix(&path) {
-            return path;
+    let fallbacks = fallback_prefixes(&home);
+
+    match select_php_prefix(explicit.as_deref(), &fallbacks) {
+        Ok(prefix) => prefix,
+        Err(PrefixSelectionError::ExplicitInvalid(prefix)) => {
+            panic!("{}", invalid_prefix_message(&prefix));
+        }
+        Err(PrefixSelectionError::NoUsableFallback) => {
+            panic!("{}", missing_prefix_message());
         }
     }
-
-    panic!("{}", missing_prefix_message());
 }
 
 fn emit_link_plan(prefix: &Path, path: &Path) {
@@ -524,21 +521,4 @@ fn generate_bindgen_validation(php_prefix: &Path) {
             .expect("Failed to write error stub");
         }
     }
-}
-
-fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
-    let include_candidates = [
-        php_prefix
-            .join("include")
-            .join("php"),
-        php_prefix.join("php"),
-    ];
-
-    include_candidates
-        .into_iter()
-        .find(|p| {
-            p.join("main")
-                .join("SAPI.h")
-                .exists()
-        })
 }

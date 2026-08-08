@@ -5,7 +5,7 @@
 //! send), not preemptively: a script that computes silently runs to
 //! completion, and the deadline shows up as a timed-out, aborted report with
 //! post-deadline output suppressed. Preemptive interruption is a
-//! host/process-supervision concern (for example `ripht-server`'s
+//! host/process-supervision concern (for example `ripht-host`'s
 //! request-level timeout), not an embed-level guarantee.
 
 use std::path::PathBuf;
