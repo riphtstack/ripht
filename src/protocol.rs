@@ -1,0 +1,256 @@
+//! Private host view of the worker-owned framed protocol.
+//!
+//! The wire contract lives with `ripht-php-worker`; this facade keeps the
+//! host's internal modules focused on scheduling and HTTP policy without
+//! reintroducing a dependency from the worker back into the host.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+pub(crate) use ripht_php_worker::protocol::{
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    WorkerResponseFrame, validate_worker_request_size_with_limit,
+};
+#[cfg(test)]
+pub(crate) use ripht_php_worker::protocol::{WorkerAbortReason, WorkerExecutionReport};
+pub(crate) use ripht_php_worker::protocol::{
+    WorkerControlAction as WireWorkerControlAction,
+    WorkerRuntimeIdentity as WireWorkerRuntimeIdentity,
+};
+
+/// Immutable identity of the PHP runtime linked into a worker.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkerRuntimeIdentity {
+    fingerprint: String,
+    php_version: String,
+    extensions: Vec<String>,
+}
+
+impl WorkerRuntimeIdentity {
+    /// Creates a canonical runtime identity.
+    pub fn try_new(
+        fingerprint: impl Into<String>,
+        php_version: impl Into<String>,
+        extensions: Vec<String>,
+    ) -> Result<Self, WorkerRuntimeIdentityError> {
+        let identity = Self {
+            fingerprint: fingerprint.into(),
+            php_version: php_version.into(),
+            extensions,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    /// Returns the runtime profile fingerprint.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Returns the compiled PHP version.
+    pub fn php_version(&self) -> &str {
+        &self.php_version
+    }
+
+    /// Returns canonical loaded extension names in sorted order.
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    pub(crate) fn from_wire(identity: WireWorkerRuntimeIdentity) -> Self {
+        Self {
+            fingerprint: identity.fingerprint().to_owned(),
+            php_version: identity.php_version().to_owned(),
+            extensions: identity.extensions().to_vec(),
+        }
+    }
+
+    fn validate(&self) -> Result<(), WorkerRuntimeIdentityError> {
+        validate_field("fingerprint", &self.fingerprint)?;
+        validate_field("php_version", &self.php_version)?;
+
+        let mut previous: Option<&str> = None;
+        for (index, extension) in self.extensions.iter().enumerate() {
+            if extension.is_empty()
+                || extension.starts_with("ext-")
+                || extension.chars().any(|character| {
+                    !(character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == '_')
+                })
+            {
+                return Err(WorkerRuntimeIdentityError::InvalidExtension {
+                    index,
+                    name: extension.clone(),
+                });
+            }
+            if let Some(previous) = previous {
+                match previous.cmp(extension.as_str()) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(WorkerRuntimeIdentityError::DuplicateExtension {
+                            name: extension.clone(),
+                        });
+                    }
+                    std::cmp::Ordering::Greater => {
+                        return Err(WorkerRuntimeIdentityError::ExtensionsNotSorted {
+                            previous: previous.to_owned(),
+                            current: extension.clone(),
+                        });
+                    }
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            previous = Some(extension);
+        }
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for WorkerRuntimeIdentity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            fingerprint: String,
+            php_version: String,
+            extensions: Vec<String>,
+        }
+
+        let value = Wire::deserialize(deserializer)?;
+        Self::try_new(value.fingerprint, value.php_version, value.extensions)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_field(field: &'static str, value: &str) -> Result<(), WorkerRuntimeIdentityError> {
+    if value.trim().is_empty() {
+        return Err(WorkerRuntimeIdentityError::EmptyField { field });
+    }
+    if value.contains('\0') {
+        return Err(WorkerRuntimeIdentityError::ContainsNul { field });
+    }
+    Ok(())
+}
+
+/// Error returned when runtime identity facts are not canonical.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerRuntimeIdentityError {
+    /// A required identity field is empty or whitespace-only.
+    EmptyField {
+        /// Field name.
+        field: &'static str,
+    },
+    /// An identity field contains a NUL byte.
+    ContainsNul {
+        /// Field name.
+        field: &'static str,
+    },
+    /// An extension name is not canonical.
+    InvalidExtension {
+        /// Position of the invalid extension.
+        index: usize,
+        /// Invalid extension name.
+        name: String,
+    },
+    /// An extension was repeated.
+    DuplicateExtension {
+        /// Repeated extension name.
+        name: String,
+    },
+    /// Extensions were not strictly sorted.
+    ExtensionsNotSorted {
+        /// Previous extension name.
+        previous: String,
+        /// Current extension name.
+        current: String,
+    },
+}
+
+impl fmt::Display for WorkerRuntimeIdentityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyField { field } => write!(formatter, "{field} must not be empty"),
+            Self::ContainsNul { field } => write!(formatter, "{field} must not contain NUL"),
+            Self::InvalidExtension { index, name } => {
+                write!(
+                    formatter,
+                    "invalid runtime extension at index {index}: {name:?}"
+                )
+            }
+            Self::DuplicateExtension { name } => {
+                write!(formatter, "runtime extensions contain duplicate {name:?}")
+            }
+            Self::ExtensionsNotSorted { previous, current } => write!(
+                formatter,
+                "runtime extensions are not sorted: {previous:?} appears before {current:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkerRuntimeIdentityError {}
+
+/// Action applied to one active PHP request.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerControlAction {
+    /// Records that the HTTP client no longer receives the response.
+    ClientClosed,
+    /// Requests host cancellation while preserving PHP shutdown.
+    HostAbort,
+    /// Records that the host request deadline has elapsed.
+    DeadlineExceeded,
+}
+
+impl WorkerControlAction {
+    pub(crate) fn into_wire(self) -> WireWorkerControlAction {
+        match self {
+            Self::ClientClosed => WireWorkerControlAction::ClientClosed,
+            Self::HostAbort => WireWorkerControlAction::HostAbort,
+            Self::DeadlineExceeded => WireWorkerControlAction::DeadlineExceeded,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_v3_requires_canonical_runtime_identity() {
+        assert_eq!(ripht_php_worker::PROTOCOL_VERSION, 3);
+        assert!(WorkerRuntimeIdentity::try_new("", "8.5.0", Vec::new()).is_err());
+        assert!(
+            WorkerRuntimeIdentity::try_new(
+                "sha256:test",
+                "8.5.0",
+                vec!["redis".to_owned(), "curl".to_owned()],
+            )
+            .is_err()
+        );
+
+        let identity = WorkerRuntimeIdentity::try_new(
+            "sha256:test",
+            "8.5.0",
+            vec!["curl".to_owned(), "redis".to_owned()],
+        )
+        .expect("canonical runtime identity");
+        assert_eq!(identity.fingerprint(), "sha256:test");
+        assert_eq!(identity.php_version(), "8.5.0");
+        assert_eq!(identity.extensions(), ["curl", "redis"]);
+    }
+
+    #[test]
+    fn runtime_identity_deserialization_rejects_noncanonical_extensions() {
+        let invalid = r#"{
+            "fingerprint": "sha256:test",
+            "php_version": "8.5.0",
+            "extensions": ["redis", "curl"]
+        }"#;
+
+        assert!(serde_json::from_str::<WorkerRuntimeIdentity>(invalid).is_err());
+    }
+}

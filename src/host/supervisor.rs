@@ -51,7 +51,6 @@ const BOOTSTRAP_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug)]
 enum StopSendError {
-    Full,
     Closed,
     Missing,
 }
@@ -59,7 +58,6 @@ enum StopSendError {
 impl StopSendError {
     fn record(self, intent: StopIntent, failures: &mut FailureLedger) {
         let message = match self {
-            Self::Full => return,
             Self::Closed => "worker slot command channel is closed",
             Self::Missing => "worker slot command channel is missing",
         };
@@ -182,6 +180,11 @@ impl FailureLedger {
 
     fn resolve(&mut self, operation: OperationId) {
         self.0.retain(|_, failure| failure.operation != operation);
+    }
+
+    fn resolve_failed_spawn(&mut self, slot_id: u32) {
+        self.0
+            .retain(|key, _| !matches!(key, FailureKey::FailedSpawn { slot_id: key_slot, .. } if *key_slot == slot_id));
     }
 
     fn is_empty(&self) -> bool {
@@ -1021,7 +1024,14 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         SlotEvent::Spawned {
             operation,
             identity,
-        } => handle_spawned(operation, identity, pool, idle_since, pending_spawns),
+        } => handle_spawned(
+            operation,
+            identity,
+            pool,
+            idle_since,
+            pending_spawns,
+            stop_failures,
+        ),
         SlotEvent::SpawnFailed {
             operation,
             slot_id,
@@ -1040,6 +1050,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             },
             pool,
             pending_spawns,
+            stop_failures,
         ),
         SlotEvent::SpawnRejected {
             operation,
@@ -1167,6 +1178,7 @@ fn handle_spawned<P>(
     pool: &mut WorkerPool<Work<P>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
+    stop_failures: &mut FailureLedger,
 ) {
     let matches = pending_spawns
         .get(&identity.slot_id())
@@ -1175,6 +1187,7 @@ fn handle_spawned<P>(
         });
     if matches && pool.mark_ready(identity).is_ok() {
         pending_spawns.remove(&identity.slot_id());
+        stop_failures.resolve_failed_spawn(identity.slot_id());
         idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
     }
 }
@@ -1192,6 +1205,7 @@ fn handle_spawn_failed<P>(
     event: SpawnFailedEvent,
     pool: &mut WorkerPool<Work<P>>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
+    stop_failures: &mut FailureLedger,
 ) {
     let matches = pending_spawns.get(&event.slot_id).is_some_and(|intent| {
         intent.operation == event.operation && intent.generation == event.generation
@@ -1204,8 +1218,24 @@ fn handle_spawn_failed<P>(
             FailedSpawnOwnership::Reaped
         };
         let _ = pool.start_failed(event.slot_id, event.generation, ownership);
+        stop_failures.record(
+            event.operation,
+            FailureSubject::FailedSpawn {
+                slot_id: event.slot_id,
+                generation: event.generation,
+            },
+            event.error.to_string(),
+        );
+    } else {
+        stop_failures.record(
+            event.operation,
+            FailureSubject::FailedSpawn {
+                slot_id: event.slot_id,
+                generation: event.generation,
+            },
+            format!("stale worker spawn failed: {}", event.error),
+        );
     }
-    drop(event.error);
 }
 
 struct ExitedContext<'a, P> {
@@ -1795,16 +1825,17 @@ async fn send_stop<P>(
     let Some(slot) = slots.get(&intent.expected.slot_id()) else {
         return Err(StopSendError::Missing);
     };
-    if let Err(error) = slot.try_send(SlotCommand::Stop {
-        operation: intent.operation,
-        expected: intent.expected,
-        grace: intent.grace,
-        exit: intent.exit,
-    }) {
-        return Err(match error {
-            mpsc::error::TrySendError::Full(_) => StopSendError::Full,
-            mpsc::error::TrySendError::Closed(_) => StopSendError::Closed,
-        });
+    if slot
+        .send(SlotCommand::Stop {
+            operation: intent.operation,
+            expected: intent.expected,
+            grace: intent.grace,
+            exit: intent.exit,
+        })
+        .await
+        .is_err()
+    {
+        return Err(StopSendError::Closed);
     }
 
     stopping.insert(key, intent);

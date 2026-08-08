@@ -1,9 +1,10 @@
 use std::io::Write;
 use std::num::NonZeroU32;
 
-use ripht_server::{
-    PROTOCOL_VERSION, PhpRequestFrame, WorkerControlAction, WorkerExecutionReport, WorkerIdentity,
-    WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame, read_frame, write_frame,
+use ripht_php_worker::{
+    PROTOCOL_VERSION, PhpRequestFrame, WorkerAbortReason, WorkerControlAction,
+    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -94,12 +95,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         pid
     };
     let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
+    let runtime = WorkerRuntimeIdentity::try_new(
+        std::env::var("RIPHT_SMOKE_RUNTIME_FINGERPRINT")
+            .unwrap_or_else(|_| String::from("fixture:smoke")),
+        std::env::var("RIPHT_SMOKE_RUNTIME_PHP_VERSION").unwrap_or_else(|_| String::from("smoke")),
+        Vec::new(),
+    )?;
 
     write_frame(
         &mut output,
         &WorkerReady {
             protocol: PROTOCOL_VERSION,
             identity: WorkerIdentity::new(init.slot_id, init.generation, ready_pid),
+            runtime,
         },
     )?;
 
@@ -174,13 +182,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if path == "/response-abort" {
             let mut report = WorkerExecutionReport::success(500);
             report.aborted = true;
-            report.abort_reason = Some(ripht_server::WorkerAbortReason::SinkFailure);
+            report.abort_reason = Some(WorkerAbortReason::SinkFailure);
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::ResponseAbort {
                     request_id,
                     identity,
-                    reason: ripht_server::WorkerAbortReason::SinkFailure,
+                    reason: WorkerAbortReason::SinkFailure,
                 },
             )?;
             write_frame(
@@ -379,7 +387,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if path == "/sse-disconnect" {
                 report.aborted = true;
                 report.client_closed = true;
-                report.abort_reason = Some(ripht_server::WorkerAbortReason::ClientClosed);
+                report.abort_reason = Some(WorkerAbortReason::ClientClosed);
                 marker_event(marker.as_ref(), "report_client_closed")?;
             }
             write_frame(
@@ -451,12 +459,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &WorkerResponseFrame::ResponseAbort {
                     request_id,
                     identity,
-                    reason: ripht_server::WorkerAbortReason::HostAbort,
+                    reason: WorkerAbortReason::HostAbort,
                 },
             )?;
             let mut report = WorkerExecutionReport::success(500);
             report.aborted = true;
-            report.abort_reason = Some(ripht_server::WorkerAbortReason::HostAbort);
+            report.abort_reason = Some(WorkerAbortReason::HostAbort);
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::RequestDone {
@@ -520,7 +528,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut report = WorkerExecutionReport::success(200);
             report.aborted = true;
             report.client_closed = true;
-            report.abort_reason = Some(ripht_server::WorkerAbortReason::ClientClosed);
+            report.abort_reason = Some(WorkerAbortReason::ClientClosed);
             write_frame(
                 &mut output,
                 &WorkerResponseFrame::RequestDone {
@@ -600,6 +608,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 vec![("content-length".to_string(), "42".to_string())],
                 true,
             ),
+            "/status-404" => (404, Vec::new(), true),
+            "/status-500" => (500, Vec::new(), true),
+            "/status-mismatch" => (200, Vec::new(), true),
             _ => (
                 200,
                 vec![("content-type".to_string(), "text/plain".to_string())],
@@ -647,12 +658,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             marker_event(marker.as_ref(), "response_end")?;
             wait_for_signal(marker.as_ref(), "done")?;
         }
+        let report_status = if path == "/status-mismatch" {
+            201
+        } else {
+            status
+        };
         write_frame(
             &mut output,
             &WorkerResponseFrame::RequestDone {
                 request_id,
                 identity,
-                report: WorkerExecutionReport::success(status),
+                report: WorkerExecutionReport::success(report_status),
                 shutdown: None,
             },
         )?;

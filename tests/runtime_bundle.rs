@@ -1,0 +1,262 @@
+use std::fs;
+use std::path::Path;
+
+use ripht_host::{
+    ExtensionInputs, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeBundle, RuntimeBundleError,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+fn metadata(link_plan_digest: &str) -> RuntimeProfileMetadata {
+    RuntimeProfileMetadata::new(
+        "sha256:runtime",
+        "8.5.0",
+        RuntimeSapi::Embed,
+        ThreadModel::Nts,
+        RuntimeTarget::new(std::env::consts::OS, std::env::consts::ARCH).unwrap(),
+        ExtensionInputs::new().resolve().unwrap(),
+        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        RuntimeArtifactDigests::new(
+            "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
+            "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
+        )
+        .unwrap(),
+        RuntimeProvenance::new("test")
+            .unwrap()
+            .with_link_plan_digest(link_plan_digest)
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn write_bundle(root: &Path) {
+    fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
+    fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
+    fs::create_dir_all(root.join("prefix/lib")).unwrap();
+    for file in [
+        "prefix/include/php/main/SAPI.h",
+        "prefix/include/php/main/php.h",
+        "prefix/include/php/main/php_streams.h",
+        "prefix/include/php/main/php_variables.h",
+        "prefix/include/php/Zend/zend_call_stack.h",
+        "prefix/lib/libphp.a",
+    ] {
+        fs::write(root.join(file), b"fixture").unwrap();
+    }
+    fs::write(
+        root.join("prefix/lib/consumer-link-plan.json"),
+        serde_json::json!({
+            "schema_version": 4,
+            "target": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH},
+            "archives": [{
+                "path": "lib/libphp.a",
+                "sha256": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"
+            }],
+            "directives": [
+                "rustc-link-search=native={prefix}/lib",
+                "rustc-link-arg={prefix}/lib/libphp.a"
+            ],
+            "directives_sha256": "3cfa8e1bb2fcc9e069f1764427e2329135f2d0cb9a3bbc8beccb589f0bd97f78",
+            "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let link_plan_digest = format!(
+        "{:x}",
+        Sha256::digest(fs::read(root.join("prefix/lib/consumer-link-plan.json")).unwrap())
+    );
+    fs::write(root.join("worker"), b"#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(root.join("php"), b"#!/bin/sh\nexit 0\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for path in [root.join("worker"), root.join("php")] {
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(path, permissions).unwrap();
+        }
+    }
+    fs::write(
+        root.join("ripht-runtime.json"),
+        metadata(&link_plan_digest).to_json().unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn loads_and_validates_a_generation() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+
+    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+
+    assert_eq!(bundle.metadata().php_version(), "8.5.0");
+    assert_eq!(bundle.metadata().provenance().provider(), "test");
+    assert_eq!(bundle.php_executable(), bundle.root().join("php"));
+}
+
+#[test]
+fn accepts_the_legacy_php_include_layout() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::create_dir_all(temp.path().join("prefix/include")).unwrap();
+    fs::rename(
+        temp.path().join("prefix/include/php"),
+        temp.path().join("prefix/php"),
+    )
+    .unwrap();
+
+    assert!(RuntimeBundle::load(temp.path()).is_ok());
+}
+
+#[test]
+fn current_must_be_a_relative_in_store_link() {
+    let temp = tempdir().unwrap();
+    let generation = temp.path().join("generations/abc");
+    write_bundle(&generation);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("generations/abc", temp.path().join("current")).unwrap();
+
+    #[cfg(unix)]
+    assert!(RuntimeBundle::load_current(temp.path()).is_ok());
+}
+
+#[test]
+fn incomplete_static_prefix_is_rejected() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::remove_file(temp.path().join("prefix/lib/libphp.a")).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::Io { .. })
+    ));
+}
+
+#[test]
+fn invalid_link_plan_is_rejected_after_artifact_shape_validation() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::write(
+        temp.path().join("prefix/lib/consumer-link-plan.json"),
+        r#"{"schema_version":3}"#,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::DigestMismatch {
+            label: "link plan",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn missing_link_plan_digest_is_rejected() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let metadata_path = temp.path().join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::MissingLinkPlanDigest)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_executable_php_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let php = temp.path().join("php");
+    let mut permissions = fs::metadata(&php).unwrap().permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&php, permissions).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::NotExecutable(path)) if path.ends_with("php")
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_php_executable_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let outside = temp.path().join("outside-php");
+    fs::rename(temp.path().join("php"), &outside).unwrap();
+    symlink(&outside, temp.path().join("php")).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::SymlinkArtifact {
+            label: "artifact",
+            ..
+        })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_required_artifact_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let outside = temp.path().join("outside.a");
+    fs::write(&outside, b"outside").unwrap();
+    fs::remove_file(temp.path().join("prefix/lib/libphp.a")).unwrap();
+    symlink(&outside, temp.path().join("prefix/lib/libphp.a")).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::SymlinkArtifact { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_required_directory_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let include = temp.path().join("prefix/include");
+    let outside = temp.path().join("outside-include");
+    fs::rename(&include, &outside).unwrap();
+    symlink(&outside, &include).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::SymlinkArtifact { .. })
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_runtime_metadata_is_rejected() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    let outside = temp.path().join("outside-runtime.json");
+    fs::rename(temp.path().join("ripht-runtime.json"), &outside).unwrap();
+    symlink(&outside, temp.path().join("ripht-runtime.json")).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::SymlinkArtifact { .. })
+    ));
+}

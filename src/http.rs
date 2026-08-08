@@ -38,10 +38,11 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 
 use crate::host::OwnedDispatch;
+use crate::protocol::{WorkerControlAction, WorkerResponseFrame};
 use crate::runtime::NoDelayTcpListener;
 use crate::{
     AdmissionError, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
-    SharedHostRuntime, StaticPlan, SymlinkPolicy, WorkerControlAction, WorkerResponseFrame,
+    SharedHostRuntime, StaticPlan, SymlinkPolicy,
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
@@ -177,10 +178,10 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
 ///
 /// ```no_run
 /// use std::sync::Arc;
-/// use ripht_server::{host_router, HostRouterConfig};
-/// # fn demo<I, P, A>(runtime: ripht_server::SharedHostRuntime<I, P>, factory: impl Fn() -> A + Clone + Send + Sync + 'static)
+/// use ripht_host::{host_router, HostRouterConfig};
+/// # fn demo<I, P, A>(runtime: ripht_host::SharedHostRuntime<I, P>, factory: impl Fn() -> A + Clone + Send + Sync + 'static)
 /// # where I: Clone + serde::Serialize + Send + Sync + 'static, P: serde::Serialize + Send + Sync + 'static,
-/// #       A: ripht_server::RuntimeAdapter<ripht_server::DynamicRequest, Payload = P> + Send + 'static, A::Response: Send + 'static,
+/// #       A: ripht_host::RuntimeAdapter<ripht_host::DynamicRequest, Payload = P> + Send + 'static, A::Response: Send + 'static,
 /// #       axum::body::Body: From<A::Response> {
 /// let limit = std::num::NonZeroUsize::new(8 * 1024 * 1024).expect("nonzero");
 /// let config = HostRouterConfig::new(limit);
@@ -874,7 +875,7 @@ async fn complete_background_dispatch<Request, A>(
 }
 
 fn projection_error(message: &'static str) -> RuntimeError {
-    RuntimeError::Io(projection_io_error(message))
+    RuntimeError::ResponseProjection(message)
 }
 
 fn projection_io_error(message: &'static str) -> io::Error {
@@ -1054,6 +1055,7 @@ fn runtime_error_response(error: RuntimeError) -> Response {
         RuntimeError::RequestPayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
         RuntimeError::Io(_)
         | RuntimeError::Protocol(_)
+        | RuntimeError::ResponseProjection(_)
         | RuntimeError::UnexpectedEof
         | RuntimeError::MissingChild(_)
         | RuntimeError::Cleanup { .. } => StatusCode::BAD_GATEWAY,

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::protocol::{
@@ -24,8 +24,227 @@ use crate::{
     WorkerCount, WorkerPool, WorkerState, WorkerStatus,
 };
 
-/// The application seam: turns one HTTP request into a worker payload and
-/// its response frames into a response.
+/// PHP response shutdown state observed while a request is completing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpShutdownState {
+    /// Operator-provided shutdown reason.
+    pub reason: Option<String>,
+    /// Process-local origin projected by the worker.
+    pub source: Option<String>,
+    /// Remaining duration until graceful cancellation begins.
+    pub graceful_remaining_ns: Option<u64>,
+    /// Remaining duration until forced termination begins.
+    pub hard_remaining_ns: Option<u64>,
+    /// Whether active execution should be cancelled.
+    pub cancel: bool,
+    /// Whether the process should be terminated immediately.
+    pub force: bool,
+}
+
+/// PHP request abort classification.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PhpAbortReason {
+    /// The client closed the response.
+    ClientClosed,
+    /// The response sink failed.
+    SinkFailure,
+    /// The host cancelled request execution.
+    HostAbort,
+    /// The request deadline elapsed.
+    DeadlineExceeded,
+}
+
+/// PHP execution message severity.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PhpMessageLevel {
+    /// Emergency condition.
+    Emergency,
+    /// Immediate action required.
+    Alert,
+    /// Critical condition.
+    Critical,
+    /// Error condition.
+    Error,
+    /// Warning condition.
+    Warning,
+    /// Normal but significant message.
+    Notice,
+    /// Informational message.
+    Info,
+    /// Debug message.
+    Debug,
+}
+
+/// One message emitted during PHP execution.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpExecutionMessage {
+    /// Message severity.
+    pub level: PhpMessageLevel,
+    /// Message text.
+    pub message: String,
+}
+
+/// PHP execution outcome available after response delivery and cleanup.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpExecutionReport {
+    /// Final PHP response status.
+    pub status_code: u16,
+    /// PHP script exit status.
+    pub exit_status: i32,
+    /// Whether PHP execution completed successfully.
+    pub php_success: bool,
+    /// Whether response delivery finalized before PHP cleanup.
+    pub finalized_early: bool,
+    /// Whether request execution or response delivery aborted.
+    pub aborted: bool,
+    /// Whether the client closed during the request.
+    pub client_closed: bool,
+    /// Whether the request deadline elapsed.
+    pub timed_out: bool,
+    /// Nanoseconds spent executing after early response finalization.
+    pub post_finish_duration_ns: Option<u64>,
+    /// Request abort classification, when present.
+    pub abort_reason: Option<PhpAbortReason>,
+    /// PHP execution messages in observation order.
+    pub messages: Vec<PhpExecutionMessage>,
+}
+
+/// Validated PHP response event delivered to a request adapter.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PhpResponseEvent {
+    /// Starts the HTTP response.
+    Head {
+        /// HTTP response status code.
+        status: u16,
+        /// Ordered response headers.
+        headers: Vec<(String, String)>,
+        /// Shutdown state observed by the worker, when present.
+        shutdown: Option<PhpShutdownState>,
+    },
+    /// Carries one response-body chunk.
+    Body {
+        /// Response-body bytes.
+        bytes: Vec<u8>,
+    },
+    /// Preserves a semantic response flush barrier.
+    Flush,
+    /// Marks the end of HTTP response delivery.
+    ResponseEnd {
+        /// Shutdown state observed by the worker, when present.
+        shutdown: Option<PhpShutdownState>,
+    },
+    /// Stops response delivery before normal response completion.
+    ResponseAbort {
+        /// Reason response delivery stopped.
+        reason: PhpAbortReason,
+    },
+    /// Marks completion of post-response PHP cleanup.
+    RequestDone {
+        /// Serializable PHP execution outcome.
+        report: PhpExecutionReport,
+        /// Shutdown state observed by the worker, when present.
+        shutdown: Option<PhpShutdownState>,
+    },
+}
+
+impl PhpResponseEvent {
+    fn from_frame(frame: &WorkerResponseFrame) -> Self {
+        match frame {
+            WorkerResponseFrame::Head {
+                status,
+                headers,
+                shutdown,
+                ..
+            } => Self::Head {
+                status: *status,
+                headers: headers.clone(),
+                shutdown: shutdown.as_ref().map(Into::into),
+            },
+            WorkerResponseFrame::Body { bytes, .. } => Self::Body {
+                bytes: bytes.clone(),
+            },
+            WorkerResponseFrame::Flush { .. } => Self::Flush,
+            WorkerResponseFrame::ResponseEnd { shutdown, .. } => Self::ResponseEnd {
+                shutdown: shutdown.as_ref().map(Into::into),
+            },
+            WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
+                reason: (*reason).into(),
+            },
+            WorkerResponseFrame::RequestDone {
+                report, shutdown, ..
+            } => Self::RequestDone {
+                report: report.into(),
+                shutdown: shutdown.as_ref().map(Into::into),
+            },
+        }
+    }
+}
+
+impl From<&ripht_php_worker::ShutdownRelay> for PhpShutdownState {
+    fn from(value: &ripht_php_worker::ShutdownRelay) -> Self {
+        Self {
+            reason: value.reason.clone(),
+            source: value.source.clone(),
+            graceful_remaining_ns: value.graceful_remaining_ns,
+            hard_remaining_ns: value.hard_remaining_ns,
+            cancel: value.cancel,
+            force: value.force,
+        }
+    }
+}
+
+impl From<ripht_php_worker::WorkerAbortReason> for PhpAbortReason {
+    fn from(value: ripht_php_worker::WorkerAbortReason) -> Self {
+        match value {
+            ripht_php_worker::WorkerAbortReason::ClientClosed => Self::ClientClosed,
+            ripht_php_worker::WorkerAbortReason::SinkFailure => Self::SinkFailure,
+            ripht_php_worker::WorkerAbortReason::HostAbort => Self::HostAbort,
+            ripht_php_worker::WorkerAbortReason::DeadlineExceeded => Self::DeadlineExceeded,
+        }
+    }
+}
+
+impl From<ripht_php_worker::WorkerMessageLevel> for PhpMessageLevel {
+    fn from(value: ripht_php_worker::WorkerMessageLevel) -> Self {
+        match value {
+            ripht_php_worker::WorkerMessageLevel::Emergency => Self::Emergency,
+            ripht_php_worker::WorkerMessageLevel::Alert => Self::Alert,
+            ripht_php_worker::WorkerMessageLevel::Critical => Self::Critical,
+            ripht_php_worker::WorkerMessageLevel::Error => Self::Error,
+            ripht_php_worker::WorkerMessageLevel::Warning => Self::Warning,
+            ripht_php_worker::WorkerMessageLevel::Notice => Self::Notice,
+            ripht_php_worker::WorkerMessageLevel::Info => Self::Info,
+            ripht_php_worker::WorkerMessageLevel::Debug => Self::Debug,
+        }
+    }
+}
+
+impl From<&ripht_php_worker::WorkerExecutionReport> for PhpExecutionReport {
+    fn from(value: &ripht_php_worker::WorkerExecutionReport) -> Self {
+        Self {
+            status_code: value.status_code,
+            exit_status: value.exit_status,
+            php_success: value.php_success,
+            finalized_early: value.finalized_early,
+            aborted: value.aborted,
+            client_closed: value.client_closed,
+            timed_out: value.timed_out,
+            post_finish_duration_ns: value.post_finish_duration_ns,
+            abort_reason: value.abort_reason.map(Into::into),
+            messages: value
+                .messages
+                .iter()
+                .map(|message| PhpExecutionMessage {
+                    level: message.level.into(),
+                    message: message.message.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Advanced host seam: turns one PHP request into a worker payload and its
+/// validated PHP response events into a response.
 ///
 /// One adapter instance handles one request (the factory you give
 /// [`host_router`](crate::host_router) is called per request). The host
@@ -34,11 +253,11 @@ use crate::{
 /// ```text
 /// project(request) → payload            once
 /// [control(sender)]                     once, only if accepts_control()
-/// emit(&frame)                          per validated frame, in order
+/// emit(&event)                          per validated event, in order
 /// finish() → response                   once, after RequestDone
 /// ```
 ///
-/// Frames arriving at `emit` are already identity- and sequence-validated:
+/// Events arriving at `emit` are already identity- and sequence-validated:
 /// `Head`, `Body`* (with `Flush` possibly interleaved), then
 /// `ResponseEnd` — the complete-the-HTTP-response signal while worker
 /// cleanup continues — or `ResponseAbort` on failure, then `RequestDone`.
@@ -49,7 +268,7 @@ use crate::{
 /// An adapter that forwards the request as JSON and collects the body:
 ///
 /// ```no_run
-/// use ripht_server::{DynamicRequest, RuntimeAdapter, RuntimeError, WorkerResponseFrame};
+/// use ripht_host::{DynamicRequest, PhpResponseEvent, RuntimeAdapter, RuntimeError};
 ///
 /// #[derive(Default)]
 /// struct Collect(Vec<u8>);
@@ -61,8 +280,8 @@ use crate::{
 ///     fn project(&mut self, req: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
 ///         Ok(serde_json::json!({ "path": req.path }))
 ///     }
-///     fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-///         if let WorkerResponseFrame::Body { bytes, .. } = frame {
+///     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
+///         if let PhpResponseEvent::Body { bytes } = event {
 ///             self.0.extend_from_slice(bytes);
 ///         }
 ///         Ok(())
@@ -75,10 +294,10 @@ use crate::{
 pub trait RuntimeAdapter<Request>: Sized {
     /// Serializable payload delivered to an application worker.
     type Payload: Serialize;
-    /// Host-defined response produced after the complete frame sequence.
+    /// Host-defined response produced after the complete PHP event sequence.
     type Response;
 
-    /// Projects a host request into the worker protocol payload.
+    /// Projects a host request into the worker payload.
     fn project(&mut self, request: Request) -> Result<Self::Payload, RuntimeError>;
 
     /// Reports whether this adapter consumes a cooperative control handle.
@@ -91,8 +310,8 @@ pub trait RuntimeAdapter<Request>: Sized {
         Ok(())
     }
 
-    /// Consumes one identity- and sequence-validated response frame.
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError>;
+    /// Consumes one identity- and sequence-validated PHP response event.
+    fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError>;
 
     /// Finishes response projection after `RequestDone`.
     fn finish(self) -> Result<Self::Response, RuntimeError>;
@@ -593,7 +812,7 @@ where
         self.adapter
             .as_mut()
             .expect("owned dispatch adapter")
-            .emit(frame)
+            .emit(&PhpResponseEvent::from_frame(frame))
     }
 
     pub(crate) fn control(&self) -> Option<WorkerRequestControl> {

@@ -30,8 +30,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
 use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInit,
-    WorkerInputFrame, WorkerReady, WorkerResponseFrame,
+    DEFAULT_FRAME_LIMIT, ProtocolError, WireWorkerControlAction, WorkerControlAction,
+    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame,
+    WorkerRuntimeIdentity,
 };
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
@@ -54,6 +55,8 @@ pub struct WorkerCommand {
     env: BTreeMap<String, String>,
     /// Optional application working directory.
     current_dir: Option<PathBuf>,
+    /// Optional PHP runtime identity required during the worker handshake.
+    runtime: Option<WorkerRuntimeIdentity>,
     process_faults: ProcessFaults,
 }
 
@@ -256,7 +259,22 @@ impl WorkerCommand {
             args: Vec::new(),
             env: BTreeMap::new(),
             current_dir: None,
+            runtime: None,
             process_faults: ProcessFaults::default(),
+        })
+    }
+
+    /// Creates a hermetic worker command from a validated runtime bundle.
+    ///
+    /// The bundle owns path and digest validation; callers cannot substitute
+    /// an arbitrary worker path while retaining the profile identity.
+    pub fn from_runtime_bundle(bundle: &crate::RuntimeBundle) -> Result<Self, RuntimeError> {
+        let profile = bundle.metadata();
+        let program = bundle.root().join(profile.artifacts().worker().as_str());
+        Self::new(program).map(|command| {
+            command
+                .current_dir(bundle.root().to_path_buf())
+                .runtime_identity(profile.worker_identity())
         })
     }
 
@@ -275,6 +293,12 @@ impl WorkerCommand {
     /// Sets the worker application directory.
     pub fn current_dir(mut self, path: PathBuf) -> Self {
         self.current_dir = Some(path);
+        self
+    }
+
+    /// Requires the worker to report an exact static PHP runtime identity.
+    pub fn runtime_identity(mut self, identity: WorkerRuntimeIdentity) -> Self {
+        self.runtime = Some(identity);
         self
     }
 
@@ -303,6 +327,7 @@ impl std::fmt::Debug for WorkerCommand {
             .field("args", &self.args)
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("current_dir", &self.current_dir)
+            .field("runtime", &self.runtime)
             .finish()
     }
 }
@@ -359,7 +384,7 @@ impl WorkerInputWriter {
         &self,
         request_id: u64,
         identity: WorkerIdentity,
-        action: WorkerControlAction,
+        action: WireWorkerControlAction,
     ) -> Result<(), RuntimeError> {
         let bytes = encode_frame(&WorkerInputFrame::<()>::control(
             request_id, identity, action,
@@ -536,11 +561,6 @@ impl WorkerRequestControl {
         self.request_id
     }
 
-    /// Returns the exact worker generation receiving controls from this handle.
-    pub fn identity(&self) -> WorkerIdentity {
-        self.identity
-    }
-
     /// Sends one request-scoped action through the serialized worker input pipe.
     ///
     /// # Errors
@@ -554,7 +574,7 @@ impl WorkerRequestControl {
     /// - [`RuntimeError::Io`] — writing the frame to worker stdin failed.
     pub async fn send(&self, action: WorkerControlAction) -> Result<(), RuntimeError> {
         self.input
-            .control(self.request_id, self.identity, action)
+            .control(self.request_id, self.identity, action.into_wire())
             .await
     }
 }
@@ -664,6 +684,15 @@ impl ChildWorker {
             write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
             let ready: WorkerReady = read_required(&mut stdout).await?;
             let identity = ready.validate(slot_id, generation, identity.pid())?;
+            let actual_runtime = WorkerRuntimeIdentity::from_wire(ready.runtime);
+            if let Some(expected) = command.runtime.as_ref()
+                && actual_runtime != *expected
+            {
+                return Err(RuntimeError::WorkerRuntimeMismatch {
+                    expected: Box::new(expected.clone()),
+                    actual: Box::new(actual_runtime),
+                });
+            }
 
             Ok::<_, RuntimeError>((identity, stdin, stdout))
         };
@@ -896,6 +925,8 @@ pub enum RuntimeError {
     Protocol(ProtocolError),
     /// PHP request-frame projection failed.
     RequestFrame(crate::PhpRequestFrameError),
+    /// A host response adapter could not project a worker response.
+    ResponseProjection(&'static str),
     /// Encoded worker request exceeds the transport frame limit.
     RequestPayloadTooLarge {
         /// Encoded request length.
@@ -911,6 +942,15 @@ pub enum RuntimeError {
     MissingStdout,
     /// Worker handshake exceeded its deadline.
     StartupTimeout,
+    /// Runtime profile metadata failed validation before worker startup.
+    InvalidRuntimeProfile(Box<crate::RuntimeProfileError>),
+    /// Worker reported a different static PHP runtime than requested.
+    WorkerRuntimeMismatch {
+        /// Runtime identity requested by the host.
+        expected: Box<WorkerRuntimeIdentity>,
+        /// Runtime identity reported by the worker.
+        actual: Box<WorkerRuntimeIdentity>,
+    },
     /// Request exchange exceeded its deadline.
     RequestTimeout,
     /// Request execution was cancelled by its caller or host shutdown.
@@ -997,6 +1037,9 @@ impl std::fmt::Display for RuntimeError {
             }
             Self::Protocol(error) => write!(formatter, "worker protocol failed: {error}"),
             Self::RequestFrame(error) => write!(formatter, "PHP request mapping failed: {error}"),
+            Self::ResponseProjection(message) => {
+                write!(formatter, "PHP response mapping failed: {message}")
+            }
             Self::RequestPayloadTooLarge { length, limit } => write!(
                 formatter,
                 "encoded worker request length {length} exceeds limit {limit}"
@@ -1005,6 +1048,14 @@ impl std::fmt::Display for RuntimeError {
             Self::MissingStdin => formatter.write_str("spawned worker has no stdin pipe"),
             Self::MissingStdout => formatter.write_str("spawned worker has no stdout pipe"),
             Self::StartupTimeout => formatter.write_str("worker startup timed out"),
+            Self::InvalidRuntimeProfile(error) => {
+                write!(formatter, "invalid PHP runtime profile: {error}")
+            }
+            Self::WorkerRuntimeMismatch { expected, actual } => write!(
+                formatter,
+                "worker runtime mismatch: {}",
+                describe_runtime_mismatch(expected, actual)
+            ),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
             Self::RequestCancelled => formatter.write_str("worker request was cancelled"),
             Self::DeadlineOverflow(phase) => {
@@ -1099,7 +1150,58 @@ async fn reap_failed_spawn(
     }
 }
 
-impl std::error::Error for RuntimeError {}
+/// Names the field that actually diverged in a runtime handshake mismatch.
+///
+/// `WorkerRuntimeIdentity` compares by fingerprint, PHP version, and extension
+/// set together, so a worker can fail the handshake on a version or extension
+/// difference while both fingerprints are byte-identical. Reporting only the
+/// fingerprints made those cases read as a contradiction: two identical values
+/// presented as a mismatch, with nothing naming the real cause.
+fn describe_runtime_mismatch(
+    expected: &WorkerRuntimeIdentity,
+    actual: &WorkerRuntimeIdentity,
+) -> String {
+    if expected.fingerprint() != actual.fingerprint() {
+        return format!(
+            "expected fingerprint {}, reported {}",
+            expected.fingerprint(),
+            actual.fingerprint()
+        );
+    }
+    if expected.php_version() != actual.php_version() {
+        return format!(
+            "fingerprint {} matches but PHP version differs: expected {}, reported {}",
+            expected.fingerprint(),
+            expected.php_version(),
+            actual.php_version()
+        );
+    }
+    format!(
+        "fingerprint {} and PHP {} match but extensions differ: expected [{}], reported [{}]",
+        expected.fingerprint(),
+        expected.php_version(),
+        expected.extensions().join(", "),
+        actual.extensions().join(", ")
+    )
+}
+
+impl std::error::Error for RuntimeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) | Self::Serve(error) => Some(error),
+            Self::Protocol(error) => Some(error),
+            Self::RequestFrame(error) => Some(error),
+            Self::InvalidRuntimeProfile(error) => Some(error),
+            Self::PoolBuild(error) => Some(error),
+            Self::Pool(error) => Some(error),
+            Self::Admission(error) => Some(error),
+            Self::Control(error) => Some(error),
+            Self::StartupCleanup { startup, .. } => Some(startup),
+            Self::Cleanup { operation, .. } => Some(operation),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for RuntimeError {
     fn from(error: std::io::Error) -> Self {
@@ -1211,6 +1313,55 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_mismatch_names_the_field_that_diverged() {
+        let identity = |fingerprint: &str, version: &str, extensions: &[&str]| {
+            WorkerRuntimeIdentity::try_new(
+                fingerprint,
+                version,
+                extensions.iter().map(|name| (*name).to_string()).collect(),
+            )
+            .expect("identity")
+        };
+        let base = identity("a".repeat(64).as_str(), "8.5.9", &["curl", "swoole"]);
+
+        let fingerprint_differs = describe_runtime_mismatch(
+            &base,
+            &identity("b".repeat(64).as_str(), "8.5.9", &["curl", "swoole"]),
+        );
+        assert!(fingerprint_differs.contains("expected fingerprint"));
+
+        // The two cases that previously printed identical fingerprints and no
+        // explanation.
+        let version_differs = describe_runtime_mismatch(
+            &base,
+            &identity("a".repeat(64).as_str(), "8.5.7", &["curl", "swoole"]),
+        );
+        assert!(version_differs.contains("PHP version differs"));
+        assert!(version_differs.contains("8.5.7"));
+
+        let extensions_differ = describe_runtime_mismatch(
+            &base,
+            &identity("a".repeat(64).as_str(), "8.5.9", &["curl"]),
+        );
+        assert!(extensions_differ.contains("extensions differ"));
+        assert!(extensions_differ.contains("swoole"));
+    }
+
+    #[test]
+    fn runtime_error_preserves_nested_sources() {
+        let operation = RuntimeError::Io(std::io::Error::other("operation"));
+        let cleanup = RuntimeError::Cleanup {
+            operation: Box::new(operation),
+            cleanup: Box::new(RuntimeError::UnexpectedEof),
+        };
+
+        assert_eq!(
+            std::error::Error::source(&cleanup).unwrap().to_string(),
+            "worker I/O failed: operation"
+        );
+    }
 
     #[tokio::test]
     async fn accepted_tcp_socket_has_nodelay_before_handoff() {
@@ -1402,7 +1553,7 @@ mod tests {
             decoded,
             WorkerInputFrame::Control {
                 request_id: 7,
-                action: WorkerControlAction::ClientClosed,
+                action: WireWorkerControlAction::ClientClosed,
                 ..
             }
         ));

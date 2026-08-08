@@ -19,7 +19,7 @@ use std::time::Duration;
 /// | `entry` | `public/index.php` |
 /// | `mode` | [`ServeMode::FrontController`] |
 /// | `index` | `index.php`, `index.html` |
-/// | `try_files` | `{path}`, `{path}/`, `/index.php` |
+/// | `try_files` | `{path}`, `{path}/`, `{entry}` |
 /// | `hidden_files` | [`HiddenFiles::Deny`] |
 /// | `symlinks` | [`SymlinkPolicy::DenyEscape`] |
 /// | `precompressed` | [`Br`](PrecompressedEncoding::Br), [`Gz`](PrecompressedEncoding::Gz), [`Zst`](PrecompressedEncoding::Zst) |
@@ -58,7 +58,7 @@ impl Default for ResolverConfig {
             try_files: vec![
                 "{path}".to_string(),
                 "{path}/".to_string(),
-                "/index.php".to_string(),
+                "{entry}".to_string(),
             ],
             hidden_files: HiddenFiles::Deny,
             symlinks: SymlinkPolicy::DenyEscape,
@@ -134,7 +134,7 @@ impl PoolConfig {
     /// ```
     /// use std::num::NonZeroU32;
     /// use std::time::Duration;
-    /// use ripht_server::{PoolConfig, RestartPolicy, WorkerCount};
+    /// use ripht_host::{PoolConfig, RestartPolicy, WorkerCount};
     ///
     /// let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
     ///     .queue(NonZeroU32::new(32).unwrap())
@@ -143,7 +143,7 @@ impl PoolConfig {
     ///     .build()?;
     ///
     /// assert_eq!(config.request_timeout(), Duration::from_secs(10));
-    /// # Ok::<(), ripht_server::PoolConfigError>(())
+    /// # Ok::<(), ripht_host::PoolConfigError>(())
     /// ```
     pub fn builder(workers: WorkerCount) -> PoolConfigBuilder {
         PoolConfigBuilder::new(workers)

@@ -8,10 +8,10 @@ use tokio::task::JoinSet;
 
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
-    RETAINED_RETRY_DELAY, SlotEventContext, SpawnIntent, StopIntent, StopSendError, Supervisor,
-    SupervisorRuntime, cleanup_bootstrap_children, finalize_shutdown_lifecycle,
-    flush_pending_spawns, handle_slot_event, host_status, publish_status_if_changed,
-    publish_terminal_shutdown, send_stop,
+    RETAINED_RETRY_DELAY, SlotEventContext, SpawnIntent, StopIntent, Supervisor, SupervisorRuntime,
+    cleanup_bootstrap_children, finalize_shutdown_lifecycle, flush_pending_spawns,
+    handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
+    send_stop,
 };
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
 use crate::host::{
@@ -1449,10 +1449,14 @@ async fn full_stop_channel_remains_retryable() {
         exit: WorkerExit::Recycle,
     };
 
-    assert!(matches!(
-        send_stop(intent, &slots, &mut stopping).await,
-        Err(StopSendError::Full)
-    ));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            send_stop(intent, &slots, &mut stopping)
+        )
+        .await
+        .is_err()
+    );
     assert!(!stopping.contains_key(&identity.into()));
     receiver.recv().await.expect("filled command");
     send_stop(intent, &slots, &mut stopping)

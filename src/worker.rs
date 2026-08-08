@@ -248,7 +248,7 @@ mod tests {
                     .accept(&WorkerResponseFrame::ResponseAbort {
                         request_id: 7,
                         identity: identity(),
-                        reason: crate::WorkerAbortReason::SinkFailure,
+                        reason: crate::protocol::WorkerAbortReason::SinkFailure,
                     })
                     .expect("response abort"),
                 ResponsePhase::ResponseAborted

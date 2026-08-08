@@ -6,10 +6,12 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 
-use super::{AdmissionCapacity, HostRuntime, RuntimeAdapter, Work, reserve_admission};
+use super::{
+    AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, Work, reserve_admission,
+};
+use crate::protocol::{WorkerIdentity, WorkerInputFrame};
 use crate::{
-    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerIdentity,
-    WorkerInputFrame, WorkerResponseFrame, WorkerState, WorkerStatus,
+    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerState, WorkerStatus,
 };
 
 struct PayloadAdapter(Vec<u8>);
@@ -22,7 +24,7 @@ impl RuntimeAdapter<()> for PayloadAdapter {
         Ok(std::mem::take(&mut self.0))
     }
 
-    fn emit(&mut self, _frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+    fn emit(&mut self, _event: &PhpResponseEvent) -> Result<(), RuntimeError> {
         Ok(())
     }
 

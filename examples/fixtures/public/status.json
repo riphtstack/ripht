@@ -1,0 +1,6 @@
+{
+  "served_by": "the host, in-process",
+  "reached_php": false,
+  "content_type_from": "the file extension",
+  "note": "static files are answered before a worker is reserved"
+}

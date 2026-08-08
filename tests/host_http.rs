@@ -7,11 +7,12 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ripht_server::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestFrame, PoolConfig, ResolverConfig,
+use ripht_host::{
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
     RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
-    WorkerCount, WorkerResponseFrame, host_router, serve_router,
+    WorkerCount, host_router, serve_router,
 };
+use ripht_php_worker::PhpRequestFrame;
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -40,11 +41,11 @@ impl RuntimeAdapter<DynamicRequest> for RequestFrameAdapter {
     type Response = String;
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from_dynamic(request).map_err(Into::into)
+        PhpRequestFrame::try_from(request).map_err(Into::into)
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if let PhpResponseEvent::Body { bytes } = frame {
             self.0.extend_from_slice(bytes);
         }
 
@@ -68,13 +69,13 @@ impl RuntimeAdapter<DynamicRequest> for TextAdapter {
         Ok(TestPayload { path: request.path })
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        if self.fail_request_done && matches!(frame, WorkerResponseFrame::RequestDone { .. }) {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if self.fail_request_done && matches!(frame, PhpResponseEvent::RequestDone { .. }) {
             return Err(RuntimeError::Io(std::io::Error::other(
                 "injected detached emit failure",
             )));
         }
-        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+        if let PhpResponseEvent::Body { bytes } = frame {
             if bytes == b"adapter-fail" {
                 return Err(RuntimeError::Io(std::io::Error::other(
                     "injected adapter projection failure",
@@ -124,7 +125,7 @@ impl RuntimeAdapter<&'static str> for BlockingAdapter {
         }
     }
 
-    fn emit(&mut self, _frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+    fn emit(&mut self, _frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
         Ok(())
     }
 
@@ -288,8 +289,8 @@ impl RuntimeAdapter<&'static str> for PathAdapter {
         })
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if let PhpResponseEvent::Body { bytes } = frame {
             self.0.extend_from_slice(bytes);
         }
 
@@ -308,7 +309,7 @@ fn command(marker: &Path) -> WorkerCommand {
 }
 
 fn command_mode(mode: &str, marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-server-smoke")))
+    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
         .expect("command")
         .arg("--worker")
         .arg(mode)
@@ -512,7 +513,7 @@ where
     P: Serialize + Send + Sync + 'static,
 {
     tokio::time::timeout(Duration::from_secs(10), async {
-        while runtime.status().workers[0].state != ripht_server::WorkerState::Idle {
+        while runtime.status().workers[0].state != ripht_host::WorkerState::Idle {
             tokio::task::yield_now().await;
         }
     })
@@ -880,7 +881,7 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     assert!(completed.starts_with("HTTP/1.1 200"));
     assert_eq!(
         runtime.status().workers[0].state,
-        ripht_server::WorkerState::Leased
+        ripht_host::WorkerState::Leased
     );
     assert_eq!(runtime.status().queued, 0);
     std::fs::write(format!("{}.done", marker.display()), "done").expect("done signal");
@@ -1318,7 +1319,7 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     assert_eq!(after_rejections.workers[0].pid, initial_worker.pid);
     assert_eq!(
         after_rejections.workers[0].state,
-        ripht_server::WorkerState::Idle
+        ripht_host::WorkerState::Idle
     );
     assert_eq!(
         after_rejections.workers[0].request_count,
@@ -1332,10 +1333,7 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     let final_status = runtime.status();
     assert_eq!(final_status.queued, 0);
     assert_eq!(final_status.workers[0].generation.get(), 1);
-    assert_eq!(
-        final_status.workers[0].state,
-        ripht_server::WorkerState::Idle
-    );
+    assert_eq!(final_status.workers[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(final_status.workers[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
@@ -1438,7 +1436,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let active = tokio::spawn(request(address, "/hang"));
 
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_server::WorkerState::Leased {
+        while runtime.status().workers[0].state != ripht_host::WorkerState::Leased {
             tokio::task::yield_now().await;
         }
     })
@@ -1475,7 +1473,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(active_response.starts_with("HTTP/1.1 503"));
     assert!(queued_response.starts_with("HTTP/1.1 503"));
     let status = runtime.status();
-    assert_eq!(status.control.phase, ripht_server::ShutdownPhase::Stopped);
+    assert_eq!(status.control.phase, ripht_host::ShutdownPhase::Stopped);
     assert_eq!(status.queued, 0);
     assert!(status.workers.iter().all(|worker| worker.pid.is_none()));
 
@@ -1507,7 +1505,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     assert_has_date(&timeout);
 
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_server::WorkerState::Idle {
+        while runtime.status().workers[0].state != ripht_host::WorkerState::Idle {
             tokio::task::yield_now().await;
         }
     })
@@ -1556,7 +1554,7 @@ async fn dropping_blocking_dispatch_aborts_project_and_reclaims_thread() {
     let status = runtime.status();
     assert_eq!(status.queued, 0);
     assert_eq!(status.workers[0].generation.get(), 1);
-    assert_eq!(status.workers[0].state, ripht_server::WorkerState::Idle);
+    assert_eq!(status.workers[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(status.workers[0].request_count, 1);
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
@@ -1584,7 +1582,7 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     entered.await.expect("blocker reserved capacity");
     blocker.continue_project();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_server::WorkerState::Leased {
+        while runtime.status().workers[0].state != ripht_host::WorkerState::Leased {
             tokio::task::yield_now().await;
         }
     })
@@ -1599,7 +1597,7 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let worker = &runtime.status().workers[0];
-            if worker.generation.get() == 2 && worker.state == ripht_server::WorkerState::Idle {
+            if worker.generation.get() == 2 && worker.state == ripht_host::WorkerState::Idle {
                 break;
             }
             tokio::task::yield_now().await;
@@ -1616,7 +1614,7 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     let status = runtime.status();
     assert_eq!(status.queued, 0);
     assert_eq!(status.workers[0].generation.get(), 2);
-    assert_eq!(status.workers[0].state, ripht_server::WorkerState::Idle);
+    assert_eq!(status.workers[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(status.workers[0].request_count, 1);
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
@@ -1648,7 +1646,7 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     let initial = runtime.status();
     assert_eq!(initial.queued, 0);
     assert_eq!(initial.workers[0].generation.get(), 1);
-    assert_eq!(initial.workers[0].state, ripht_server::WorkerState::Idle);
+    assert_eq!(initial.workers[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(initial.workers[0].request_count, 0);
 
     let (body_started, body_started_rx) = oneshot::channel();
@@ -1675,7 +1673,7 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     assert_eq!(after_timeout.workers[0].generation.get(), 1);
     assert_eq!(
         after_timeout.workers[0].state,
-        ripht_server::WorkerState::Idle
+        ripht_host::WorkerState::Idle
     );
     assert_eq!(after_timeout.workers[0].request_count, 0);
 
@@ -1687,7 +1685,7 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
         loop {
             let status = runtime.status();
             if status.queued == 0
-                && status.workers[0].state == ripht_server::WorkerState::Idle
+                && status.workers[0].state == ripht_host::WorkerState::Idle
                 && status.workers[0].request_count == 1
             {
                 break;
@@ -1707,10 +1705,7 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     let final_status = runtime.status();
     assert_eq!(final_status.queued, 0);
     assert_eq!(final_status.workers[0].generation.get(), 1);
-    assert_eq!(
-        final_status.workers[0].state,
-        ripht_server::WorkerState::Idle
-    );
+    assert_eq!(final_status.workers[0].state, ripht_host::WorkerState::Idle);
     assert_eq!(final_status.workers[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
@@ -1742,7 +1737,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     let crash = request(address, "/crash").await;
     assert!(crash.starts_with("HTTP/1.1 502"));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while runtime.status().workers[0].state != ripht_server::WorkerState::Dead {
+        while runtime.status().workers[0].state != ripht_host::WorkerState::Dead {
             tokio::task::yield_now().await;
         }
     })

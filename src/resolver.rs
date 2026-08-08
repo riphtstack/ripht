@@ -163,6 +163,7 @@ pub struct PhpPlan {
 enum TryFileCandidate {
     Path,
     PathDirectory,
+    Entry,
     Absolute(&'static str),
 }
 
@@ -331,7 +332,7 @@ impl ServeResolver {
     /// - [`ResolverBuildError::EntryNotPhp`] — the entry does not use the
     ///   `php` extension.
     /// - [`ResolverBuildError::UnsupportedTryFile`] — a `try_files`
-    ///   candidate is not `{path}`, `{path}/`, or `/index.php`.
+    ///   candidate is not `{path}`, `{path}/`, `{entry}`, or `/index.php`.
     pub fn new(project_root: &Path, config: &ResolverConfig) -> Result<Self, ResolverBuildError> {
         let public_root_path = resolve_project_path(project_root, &config.public_root);
         let public_root =
@@ -429,6 +430,14 @@ impl ServeResolver {
                     ) {
                         return plan;
                     }
+                }
+                TryFileCandidate::Entry => {
+                    return ServePlan::PhpFrontController(self.php_plan(
+                        self.entry.clone(),
+                        self.entry_script_name.clone(),
+                        "",
+                        request_path,
+                    ));
                 }
                 TryFileCandidate::Absolute(path) => {
                     let segments = split_config_path(path);
@@ -822,6 +831,7 @@ fn parse_try_files(raw: &[String]) -> Result<Vec<TryFileCandidate>, ResolverBuil
         .map(|candidate| match candidate.as_str() {
             "{path}" => Ok(TryFileCandidate::Path),
             "{path}/" => Ok(TryFileCandidate::PathDirectory),
+            "{entry}" => Ok(TryFileCandidate::Entry),
             "/index.php" => Ok(TryFileCandidate::Absolute("index.php")),
             other => Err(ResolverBuildError::UnsupportedTryFile {
                 candidate: other.to_string(),
@@ -1337,6 +1347,30 @@ mod tests {
         assert!(boundary_path_buf(&plan.document_root).ends_with("public"));
         assert_eq!(plan.request_uri, "/missing?x=1");
         assert_eq!(plan.query_string, "x=1");
+    }
+
+    #[test]
+    fn front_controller_fallback_uses_custom_entry_instead_of_legacy_index() {
+        let temp = TempDir::new().expect("tempdir");
+        let public = temp.path().join("public");
+        fs::create_dir_all(&public).expect("public dir");
+        fs::write(public.join("front.php"), "<?php echo 'front';").expect("front");
+        fs::write(public.join("index.php"), "<?php echo 'decoy';").expect("legacy index");
+
+        let config = ResolverConfig {
+            entry: PathBuf::from("public/front.php"),
+            index: vec!["front.php".to_string(), "index.html".to_string()],
+            ..ResolverConfig::default()
+        };
+        let resolver = ServeResolver::new(temp.path(), &config).expect("resolver");
+
+        let ServePlan::PhpFrontController(plan) = resolver.resolve(&ServeRequest::get("/missing"))
+        else {
+            panic!("expected custom front controller");
+        };
+
+        assert!(strict_path_buf(&plan.script_filename).ends_with("public/front.php"));
+        assert_eq!(plan.script_name, "/front.php");
     }
 
     #[test]

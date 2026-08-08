@@ -5,10 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use ripht_server::{
-    AdmissionError, HostRuntime, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter,
-    RuntimeError, ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest, WorkerCommand,
-    WorkerControlAction, WorkerCount, WorkerRequestControl, WorkerResponseFrame, WorkerState,
+use ripht_host::{
+    AdmissionError, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy,
+    RuntimeAdapter, RuntimeError, ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest,
+    WorkerCommand, WorkerControlAction, WorkerCount, WorkerRequestControl, WorkerRuntimeIdentity,
+    WorkerState,
 };
 use serde::Serialize;
 use tempfile::TempDir;
@@ -71,8 +72,8 @@ impl RuntimeAdapter<String> for ControlAdapter {
         Ok(())
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if let PhpResponseEvent::Body { bytes } = frame {
             self.body.extend_from_slice(bytes);
         }
 
@@ -109,8 +110,8 @@ impl RuntimeAdapter<String> for TextAdapter {
         Ok(TestRequest { path })
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if let PhpResponseEvent::Body { bytes } = frame {
             self.body.extend_from_slice(bytes);
         }
 
@@ -125,7 +126,7 @@ impl RuntimeAdapter<String> for TextAdapter {
 }
 
 fn command(mode: &str, marker: &Path) -> WorkerCommand {
-    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-server-smoke")))
+    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
         .expect("absolute smoke command")
         .arg("--worker")
         .arg(mode)
@@ -178,6 +179,31 @@ async fn stop(runtime: &HostRuntime<TestInit, TestRequest>) {
         .expect("shutdown");
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+}
+
+#[tokio::test]
+async fn worker_runtime_identity_mismatch_rejects_startup() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("marker");
+    let command = command("normal", &marker)
+        .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "actual")
+        .runtime_identity(
+            WorkerRuntimeIdentity::try_new("expected", "smoke", Vec::new())
+                .expect("valid test runtime identity"),
+        );
+
+    let result = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command],
+        init("runtime identity"),
+        resolver(&temp),
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(RuntimeError::WorkerRuntimeMismatch { .. })
+    ));
 }
 
 #[tokio::test]
