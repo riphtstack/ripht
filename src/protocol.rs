@@ -1,0 +1,1206 @@
+//! The framed worker protocol: how the host and worker processes talk.
+//!
+//! # Wire format
+//!
+//! Every frame is a 4-byte **big-endian u32 length prefix** followed by
+//! that many bytes of **JSON**, flushed per frame. Frames larger than
+//! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Enum frames carry a
+//! serde tag: `{"kind": "<snake_case variant>", ...}` — input kinds are
+//! `request` and `control`; response kinds are `head`, `body`, `flush`,
+//! `response_end`, `response_abort`, and `request_done`.
+//!
+//! Two encoding facts trip non-Rust implementations:
+//!
+//! - **Body bytes are a JSON array of integers 0-255**, not a base64
+//!   string (that array is why
+//!   [`worker_body_frame_chunk_capacity_with_limit`] divides by four —
+//!   `"255,"` is four characters per byte in the worst case).
+//! - The worker's **stdout carries frames exclusively** — one stray print
+//!   corrupts framing and fails the request. Log to **stderr**, which the
+//!   host leaves inherited.
+//!
+//! # Handshake and request flow
+//!
+//! ```text
+//! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
+//! worker → host   WorkerReady { protocol, identity, runtime }             (stdout)
+//! host → worker   WorkerInputFrame::Request { request_id, identity,
+//!                                             deadline_remaining_ns, payload }
+//! worker → host   WorkerResponseFrame::Head { status, headers, .. }
+//!                 WorkerResponseFrame::Body { bytes, .. }*
+//!                 WorkerResponseFrame::ResponseEnd { .. }
+//!                 WorkerResponseFrame::RequestDone { report, .. }
+//! ```
+//!
+//! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`] (a worker should
+//! refuse a mismatched `WorkerInit.protocol` too); identity
+//! (slot + generation + pid) rides every response frame and is validated
+//! against the lease. The host's response-sequence validator
+//! enforces Head → Body* → ResponseEnd → RequestDone ordering
+//! (`Flush` may interleave with `Body`; `ResponseAbort` replaces the tail
+//! on failure).
+//!
+//! # Shutdown
+//!
+//! Graceful stop is **stdin close**: the host closes the worker's stdin
+//! and expects it to exit on clean EOF; after the pool's shutdown grace it
+//! is SIGKILLed. No SIGTERM is ever sent to workers — a worker's read
+//! loop ending on EOF (as `examples/echo_host.rs` models) *is* the
+//! shutdown handler.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::time::Duration;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+/// Current framed worker protocol version.
+pub const PROTOCOL_VERSION: u32 = 3;
+/// Maximum encoded frame size accepted by the transport.
+pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
+
+struct EncodedLength(usize);
+
+impl Write for EncodedLength {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len())
+            .ok_or_else(|| io::Error::other("encoded frame length exceeds addressable memory"))?;
+
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum BorrowedResponseFrame<'a> {
+    Body {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: &'a [u8],
+    },
+}
+
+fn encoded_length<T: Serialize + ?Sized>(value: &T) -> Result<usize, ProtocolError> {
+    let mut length = EncodedLength(0);
+    serde_json::to_writer(&mut length, value)?;
+
+    Ok(length.0)
+}
+
+fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<(), ProtocolError> {
+    let length = encoded_length(value)?;
+
+    if length > limit {
+        return Err(ProtocolError::FrameTooLarge { length, limit });
+    }
+
+    Ok(())
+}
+
+/// Validates one borrowed body frame against an explicit transport bound.
+///
+/// # Errors
+///
+/// - [`ProtocolError::FrameTooLarge`] — the encoded body frame exceeds
+///   `limit`.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the
+///   frame.
+pub fn validate_worker_body_frame_size_with_limit(
+    request_id: u64,
+    identity: WorkerIdentity,
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(), ProtocolError> {
+    validate_frame_size_with_limit(
+        &BorrowedResponseFrame::Body {
+            request_id,
+            identity,
+            bytes,
+        },
+        limit,
+    )
+}
+
+/// Returns a worst-case-safe raw body chunk capacity for an encoded frame bound.
+///
+/// # Errors
+///
+/// - [`ProtocolError::FrameTooLarge`] — `limit` cannot hold even an empty or
+///   one-byte body frame.
+/// - [`ProtocolError::Json`] — JSON encoding failed while measuring the
+///   frame envelope.
+pub fn worker_body_frame_chunk_capacity_with_limit(
+    request_id: u64,
+    identity: WorkerIdentity,
+    limit: usize,
+) -> Result<usize, ProtocolError> {
+    let empty = BorrowedResponseFrame::Body {
+        request_id,
+        identity,
+        bytes: &[],
+    };
+    let empty_length = encoded_length(&empty)?;
+    let remaining = limit
+        .checked_sub(empty_length)
+        .ok_or(ProtocolError::FrameTooLarge {
+            length: empty_length,
+            limit,
+        })?;
+    let capacity = remaining.saturating_add(1) / 4;
+
+    if capacity == 0 {
+        let one_byte = BorrowedResponseFrame::Body {
+            request_id,
+            identity,
+            bytes: &[u8::MAX],
+        };
+        return Err(ProtocolError::FrameTooLarge {
+            length: encoded_length(&one_byte)?,
+            limit,
+        });
+    }
+
+    Ok(capacity)
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// Exact identity of one process generation in a fixed worker slot.
+pub struct WorkerIdentity {
+    slot_id: u32,
+    generation: NonZeroU64,
+    pid: NonZeroU32,
+}
+
+impl WorkerIdentity {
+    /// Creates an exact identity from nonzero generation and process values.
+    pub fn new(slot_id: u32, generation: NonZeroU64, pid: NonZeroU32) -> Self {
+        Self {
+            slot_id,
+            generation,
+            pid,
+        }
+    }
+
+    /// Returns the stable worker slot identifier.
+    pub fn slot_id(self) -> u32 {
+        self.slot_id
+    }
+
+    /// Returns the process generation within the slot.
+    pub fn generation(self) -> NonZeroU64 {
+        self.generation
+    }
+
+    /// Returns the operating-system process identifier.
+    pub fn pid(self) -> NonZeroU32 {
+        self.pid
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+/// First parent-to-worker frame establishing generation and host payload.
+pub struct WorkerInit<T> {
+    /// Framed protocol version.
+    pub protocol: u32,
+    /// Stable slot assigned by the parent.
+    pub slot_id: u32,
+    /// Process generation assigned by the parent.
+    pub generation: NonZeroU64,
+    /// Host-defined worker initialization payload.
+    pub payload: T,
+}
+
+/// Immutable PHP runtime identity reported during worker startup.
+///
+/// A static PHP worker cannot change its extension set after it is linked.
+/// Hosts may attach this identity to a worker command and reject a worker
+/// compiled from a different runtime profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkerRuntimeIdentity {
+    /// Content identity of the runtime profile.
+    fingerprint: String,
+    /// PHP version compiled into the worker.
+    php_version: String,
+    /// Canonical loaded extension names.
+    extensions: Vec<String>,
+}
+
+impl WorkerRuntimeIdentity {
+    /// Creates a runtime identity from canonical, immutable profile facts.
+    pub fn try_new(
+        fingerprint: impl Into<String>,
+        php_version: impl Into<String>,
+        extensions: Vec<String>,
+    ) -> Result<Self, WorkerRuntimeIdentityError> {
+        let identity = Self {
+            fingerprint: fingerprint.into(),
+            php_version: php_version.into(),
+            extensions,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    /// Returns the runtime profile fingerprint.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Returns the compiled PHP version.
+    pub fn php_version(&self) -> &str {
+        &self.php_version
+    }
+
+    /// Returns canonical loaded extension names in sorted order.
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    fn validate(&self) -> Result<(), WorkerRuntimeIdentityError> {
+        validate_runtime_identity_field("fingerprint", &self.fingerprint)?;
+        validate_runtime_identity_field("php_version", &self.php_version)?;
+
+        let mut previous: Option<&str> = None;
+        for (index, extension) in self.extensions.iter().enumerate() {
+            if extension.is_empty()
+                || extension.starts_with("ext-")
+                || extension.chars().any(|character| {
+                    !(character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == '_')
+                })
+            {
+                return Err(WorkerRuntimeIdentityError::InvalidExtension {
+                    index,
+                    name: extension.clone(),
+                });
+            }
+
+            if let Some(previous) = previous {
+                match previous.cmp(extension.as_str()) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(WorkerRuntimeIdentityError::DuplicateExtension {
+                            name: extension.clone(),
+                        });
+                    }
+                    std::cmp::Ordering::Greater => {
+                        return Err(WorkerRuntimeIdentityError::ExtensionsNotSorted {
+                            previous: previous.to_owned(),
+                            current: extension.clone(),
+                        });
+                    }
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            previous = Some(extension);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerRuntimeIdentityWire {
+    fingerprint: String,
+    php_version: String,
+    extensions: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for WorkerRuntimeIdentity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = WorkerRuntimeIdentityWire::deserialize(deserializer)?;
+        Self::try_new(wire.fingerprint, wire.php_version, wire.extensions)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_runtime_identity_field(
+    field: &'static str,
+    value: &str,
+) -> Result<(), WorkerRuntimeIdentityError> {
+    if value.trim().is_empty() {
+        return Err(WorkerRuntimeIdentityError::EmptyField { field });
+    }
+    if value.contains('\0') {
+        return Err(WorkerRuntimeIdentityError::ContainsNul { field });
+    }
+    Ok(())
+}
+
+/// Error returned when runtime identity facts are not canonical.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerRuntimeIdentityError {
+    /// A required identity field is empty or whitespace-only.
+    EmptyField {
+        /// Identity field name.
+        field: &'static str,
+    },
+    /// An identity field contains a NUL byte.
+    ContainsNul {
+        /// Identity field name.
+        field: &'static str,
+    },
+    /// An extension name is not canonical.
+    InvalidExtension {
+        /// Position of the invalid extension.
+        index: usize,
+        /// Invalid extension name.
+        name: String,
+    },
+    /// An extension was repeated.
+    DuplicateExtension {
+        /// Repeated canonical extension name.
+        name: String,
+    },
+    /// Extensions were not strictly sorted.
+    ExtensionsNotSorted {
+        /// Previous extension name.
+        previous: String,
+        /// Current extension name.
+        current: String,
+    },
+}
+
+impl fmt::Display for WorkerRuntimeIdentityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyField { field } => write!(formatter, "{field} must not be empty"),
+            Self::ContainsNul { field } => write!(formatter, "{field} must not contain NUL"),
+            Self::InvalidExtension { index, name } => write!(
+                formatter,
+                "invalid runtime extension at index {index}: {name:?}"
+            ),
+            Self::DuplicateExtension { name } => {
+                write!(formatter, "runtime extensions contain duplicate {name:?}")
+            }
+            Self::ExtensionsNotSorted { previous, current } => write!(
+                formatter,
+                "runtime extensions are not sorted: {previous:?} appears before {current:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkerRuntimeIdentityError {}
+
+impl<T> WorkerInit<T> {
+    /// Creates an initialization frame for the current protocol.
+    pub fn new(slot_id: u32, generation: NonZeroU64, payload: T) -> Self {
+        Self {
+            protocol: PROTOCOL_VERSION,
+            slot_id,
+            generation,
+            payload,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+/// Worker handshake proving protocol and exact process identity.
+pub struct WorkerReady {
+    /// Framed protocol version implemented by the worker.
+    pub protocol: u32,
+    /// Identity observed and reported by the worker.
+    pub identity: WorkerIdentity,
+    /// Static PHP runtime compiled into the worker.
+    pub runtime: WorkerRuntimeIdentity,
+}
+
+impl WorkerReady {
+    /// Validates protocol, slot, generation, and spawned process identifier.
+    ///
+    /// # Errors
+    ///
+    /// - [`ProtocolError::Version`] — the worker reported a protocol other
+    ///   than [`PROTOCOL_VERSION`].
+    /// - [`ProtocolError::WorkerIdentity`] — the reported identity does not
+    ///   match the expected slot, generation, and spawned PID.
+    pub fn validate(
+        &self,
+        slot_id: u32,
+        generation: NonZeroU64,
+        spawned_pid: NonZeroU32,
+    ) -> Result<WorkerIdentity, ProtocolError> {
+        if self.protocol != PROTOCOL_VERSION {
+            return Err(ProtocolError::Version {
+                expected: PROTOCOL_VERSION,
+                actual: self.protocol,
+            });
+        }
+
+        let expected = WorkerIdentity::new(slot_id, generation, spawned_pid);
+
+        if self.identity != expected {
+            return Err(ProtocolError::WorkerIdentity {
+                expected,
+                actual: self.identity,
+            });
+        }
+
+        Ok(self.identity)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+/// Parent action applied to one active worker request.
+pub enum WorkerControlAction {
+    /// Records that the HTTP client no longer receives the response.
+    ClientClosed,
+    /// Requests host cancellation while preserving PHP shutdown.
+    HostAbort,
+    /// Records that the host request deadline has elapsed.
+    DeadlineExceeded,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+/// Tagged parent-to-worker request and control frame.
+pub enum WorkerInputFrame<T> {
+    /// Assigns one request to the exact worker generation.
+    Request {
+        /// Host-unique request identifier.
+        request_id: u64,
+        /// Worker generation authorized to execute the request.
+        identity: WorkerIdentity,
+        /// Remaining host deadline reconstructed on the worker clock.
+        deadline_remaining_ns: Option<u64>,
+        /// Host-defined execution payload.
+        payload: T,
+    },
+    /// Applies an out-of-band action to the active request.
+    Control {
+        /// Request receiving the action.
+        request_id: u64,
+        /// Worker generation receiving the action.
+        identity: WorkerIdentity,
+        /// Action applied to the request-scoped execution control.
+        action: WorkerControlAction,
+    },
+}
+
+impl<T> WorkerInputFrame<T> {
+    /// Creates a request frame with a relative deadline.
+    pub fn request(
+        request_id: u64,
+        identity: WorkerIdentity,
+        deadline_remaining: Option<Duration>,
+        payload: T,
+    ) -> Self {
+        let deadline_remaining_ns = deadline_remaining
+            .map(|remaining| u64::try_from(remaining.as_nanos()).unwrap_or(u64::MAX));
+
+        Self::Request {
+            request_id,
+            identity,
+            deadline_remaining_ns,
+            payload,
+        }
+    }
+
+    /// Creates a control frame for one active request.
+    pub fn control(request_id: u64, identity: WorkerIdentity, action: WorkerControlAction) -> Self {
+        Self::Control {
+            request_id,
+            identity,
+            action,
+        }
+    }
+
+    /// Returns the request identifier carried by the frame.
+    pub fn request_id(&self) -> u64 {
+        match self {
+            Self::Request { request_id, .. } | Self::Control { request_id, .. } => *request_id,
+        }
+    }
+
+    /// Returns the exact worker identity carried by the frame.
+    pub fn identity(&self) -> WorkerIdentity {
+        match self {
+            Self::Request { identity, .. } | Self::Control { identity, .. } => *identity,
+        }
+    }
+}
+
+/// Validates a serialized request payload against an explicit frame bound.
+pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
+    payload: &T,
+    limit: usize,
+) -> Result<(), ProtocolError> {
+    let request = WorkerInputFrame::request(
+        u64::MAX,
+        WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
+        Some(Duration::from_nanos(u64::MAX)),
+        payload,
+    );
+    validate_frame_size_with_limit(&request, limit)
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// Relative shutdown state relayed across process-local monotonic clocks.
+pub struct ShutdownRelay {
+    /// Operator-provided shutdown reason.
+    pub reason: Option<String>,
+    /// Process-local origin projected by the worker.
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Remaining duration until cancellation begins.
+    pub graceful_remaining_ns: Option<u64>,
+    /// Remaining duration until forced termination begins.
+    pub hard_remaining_ns: Option<u64>,
+    /// Whether active execution should be cancelled.
+    pub cancel: bool,
+    /// Whether the process should be terminated immediately.
+    pub force: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+/// Request abort classification projected without depending on SAPI types.
+pub enum WorkerAbortReason {
+    /// Response delivery stopped because the client closed.
+    ClientClosed,
+    /// Response delivery stopped because the sink failed.
+    SinkFailure,
+    /// The host cancelled request execution.
+    HostAbort,
+    /// The request deadline elapsed.
+    DeadlineExceeded,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+/// PHP message severity projected onto the worker wire.
+pub enum WorkerMessageLevel {
+    /// Emergency condition.
+    Emergency,
+    /// Immediate action required.
+    Alert,
+    /// Critical condition.
+    Critical,
+    /// Error condition.
+    Error,
+    /// Warning condition.
+    Warning,
+    /// Normal but significant condition.
+    Notice,
+    /// Informational message.
+    Info,
+    /// Debug message.
+    Debug,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// One PHP execution message projected onto the worker wire.
+pub struct WorkerExecutionMessage {
+    /// Message severity.
+    pub level: WorkerMessageLevel,
+    /// Message text.
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+/// Serializable completion report owned by the server protocol.
+pub struct WorkerExecutionReport {
+    /// Final PHP response status.
+    pub status_code: u16,
+    /// PHP script exit status.
+    pub exit_status: i32,
+    /// Whether PHP execution completed successfully.
+    pub php_success: bool,
+    /// Whether response delivery finalized before PHP cleanup.
+    pub finalized_early: bool,
+    /// Whether request execution or response delivery aborted.
+    pub aborted: bool,
+    /// Whether the client closed during the request.
+    pub client_closed: bool,
+    /// Whether the request deadline elapsed.
+    pub timed_out: bool,
+    /// Nanoseconds spent executing after early response finalization.
+    pub post_finish_duration_ns: Option<u64>,
+    /// Request abort classification, when present.
+    pub abort_reason: Option<WorkerAbortReason>,
+    /// PHP execution messages in observation order.
+    pub messages: Vec<WorkerExecutionMessage>,
+}
+
+impl WorkerExecutionReport {
+    /// Creates the successful empty report used by non-PHP protocol fixtures.
+    pub fn success(status_code: u16) -> Self {
+        Self {
+            status_code,
+            exit_status: 0,
+            php_success: true,
+            finalized_early: false,
+            aborted: false,
+            client_closed: false,
+            timed_out: false,
+            post_finish_duration_ns: None,
+            abort_reason: None,
+            messages: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+/// Worker-to-parent response frame.
+pub enum WorkerResponseFrame {
+    /// Starts an HTTP response.
+    Head {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// HTTP response status code.
+        status: u16,
+        /// Ordered HTTP response headers.
+        headers: Vec<(String, String)>,
+        /// Optional shutdown state observed by the worker.
+        shutdown: Option<ShutdownRelay>,
+    },
+    /// Carries one response-body chunk.
+    Body {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Response-body bytes.
+        bytes: Vec<u8>,
+    },
+    /// Preserves one semantic response flush barrier.
+    Flush {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+    },
+    /// Marks the end of HTTP response delivery.
+    ResponseEnd {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Optional shutdown state observed by the worker.
+        shutdown: Option<ShutdownRelay>,
+    },
+    /// Stops response delivery before normal response completion.
+    ResponseAbort {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Reason response delivery stopped.
+        reason: WorkerAbortReason,
+    },
+    /// Marks completion of post-response request cleanup.
+    RequestDone {
+        /// Request owning the response.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Serializable execution outcome produced after PHP cleanup.
+        report: WorkerExecutionReport,
+        /// Optional shutdown state observed by the worker.
+        shutdown: Option<ShutdownRelay>,
+    },
+}
+
+impl WorkerResponseFrame {
+    /// Returns the request identifier carried by the frame.
+    pub fn request_id(&self) -> u64 {
+        match self {
+            Self::Head { request_id, .. }
+            | Self::Body { request_id, .. }
+            | Self::Flush { request_id, .. }
+            | Self::ResponseEnd { request_id, .. }
+            | Self::ResponseAbort { request_id, .. }
+            | Self::RequestDone { request_id, .. } => *request_id,
+        }
+    }
+
+    /// Returns the exact worker identity carried by the frame.
+    pub fn identity(&self) -> WorkerIdentity {
+        match self {
+            Self::Head { identity, .. }
+            | Self::Body { identity, .. }
+            | Self::Flush { identity, .. }
+            | Self::ResponseEnd { identity, .. }
+            | Self::ResponseAbort { identity, .. }
+            | Self::RequestDone { identity, .. } => *identity,
+        }
+    }
+
+    /// Returns the stable wire name for the frame kind.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Head { .. } => "head",
+            Self::Body { .. } => "body",
+            Self::Flush { .. } => "flush",
+            Self::ResponseEnd { .. } => "response_end",
+            Self::ResponseAbort { .. } => "response_abort",
+            Self::RequestDone { .. } => "request_done",
+        }
+    }
+}
+
+#[derive(Debug)]
+/// Framing, serialization, identity, or response-sequence failure.
+pub enum ProtocolError {
+    /// The underlying byte stream failed.
+    Io(io::Error),
+    /// A frame did not contain valid protocol JSON.
+    Json(serde_json::Error),
+    /// A frame exceeded the configured transport bound.
+    FrameTooLarge {
+        /// Encoded frame length.
+        length: usize,
+        /// Maximum accepted frame length.
+        limit: usize,
+    },
+    /// The peer reported an unsupported protocol version.
+    Version {
+        /// Locally supported version.
+        expected: u32,
+        /// Version reported by the peer.
+        actual: u32,
+    },
+    /// A frame came from a different worker generation.
+    WorkerIdentity {
+        /// Worker generation holding the lease.
+        expected: WorkerIdentity,
+        /// Worker generation carried by the frame.
+        actual: WorkerIdentity,
+    },
+    /// A frame belongs to a different request.
+    RequestIdentity {
+        /// Request holding the lease.
+        expected: u64,
+        /// Request carried by the frame.
+        actual: u64,
+    },
+    /// A response frame violated lifecycle ordering.
+    FrameOrder {
+        /// Frame kind valid at the current phase.
+        expected: &'static str,
+        /// Received frame kind.
+        actual: &'static str,
+    },
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "worker protocol I/O failed: {error}"),
+            Self::Json(error) => write!(formatter, "worker protocol JSON is invalid: {error}"),
+            Self::FrameTooLarge { length, limit } => {
+                write!(
+                    formatter,
+                    "worker frame length {length} exceeds limit {limit}"
+                )
+            }
+            Self::Version { expected, actual } => {
+                write!(
+                    formatter,
+                    "worker protocol version {actual} does not match {expected}"
+                )
+            }
+            Self::WorkerIdentity { expected, actual } => write!(
+                formatter,
+                "worker identity {actual:?} does not match leased identity {expected:?}"
+            ),
+            Self::RequestIdentity { expected, actual } => write!(
+                formatter,
+                "response request {actual} does not match active request {expected}"
+            ),
+            Self::FrameOrder { expected, actual } => {
+                write!(
+                    formatter,
+                    "response frame {actual} arrived while expecting {expected}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for ProtocolError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for ProtocolError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+/// Writes one length-prefixed JSON frame and flushes the stream.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Json`] — the value failed JSON serialization.
+/// - [`ProtocolError::FrameTooLarge`] — the encoded frame exceeds
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Io`] — writing or flushing the stream failed.
+pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), ProtocolError> {
+    let bytes = serde_json::to_vec(value)?;
+
+    if bytes.len() > DEFAULT_FRAME_LIMIT {
+        return Err(ProtocolError::FrameTooLarge {
+            length: bytes.len(),
+            limit: DEFAULT_FRAME_LIMIT,
+        });
+    }
+
+    writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    writer.write_all(&bytes)?;
+    writer.flush()?;
+
+    Ok(())
+}
+
+/// Reads one length-prefixed JSON frame, returning `None` only on clean EOF.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Io`] — the stream failed, or ended inside a frame
+///   (`UnexpectedEof`).
+/// - [`ProtocolError::FrameTooLarge`] — the length prefix exceeds
+///   [`DEFAULT_FRAME_LIMIT`].
+/// - [`ProtocolError::Json`] — the frame bytes are not valid protocol JSON.
+pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<T>, ProtocolError> {
+    let mut length = [0_u8; 4];
+
+    match reader.read(&mut length[..1]) {
+        Ok(0) => return Ok(None),
+        Ok(1) => {}
+        Ok(_) => unreachable!("one-byte buffer cannot accept more than one byte"),
+        Err(error) => return Err(error.into()),
+    }
+
+    reader.read_exact(&mut length[1..])?;
+
+    let length = u32::from_be_bytes(length) as usize;
+
+    if length > DEFAULT_FRAME_LIMIT {
+        return Err(ProtocolError::FrameTooLarge {
+            length,
+            limit: DEFAULT_FRAME_LIMIT,
+        });
+    }
+
+    let mut bytes = vec![0_u8; length];
+    reader.read_exact(&mut bytes)?;
+
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize)]
+    struct BytePayload {
+        bytes: Vec<u8>,
+        headers: Vec<(String, Vec<u8>)>,
+    }
+
+    #[test]
+    fn ready_requires_exact_slot_generation_and_pid() {
+        let ready = WorkerReady {
+            protocol: PROTOCOL_VERSION,
+            identity: WorkerIdentity::new(
+                1,
+                NonZeroU64::new(3).expect("generation"),
+                NonZeroU32::new(42).expect("pid"),
+            ),
+            runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
+                .expect("valid runtime identity"),
+        };
+
+        assert!(
+            ready
+                .validate(
+                    1,
+                    NonZeroU64::new(3).expect("generation"),
+                    NonZeroU32::new(42).expect("pid"),
+                )
+                .is_ok()
+        );
+        assert!(matches!(
+            ready.validate(
+                1,
+                NonZeroU64::new(4).expect("generation"),
+                NonZeroU32::new(42).expect("pid"),
+            ),
+            Err(ProtocolError::WorkerIdentity { .. })
+        ));
+    }
+
+    #[test]
+    fn frames_round_trip_without_losing_identity() {
+        let relay = ShutdownRelay {
+            reason: Some("maintenance".to_string()),
+            source: Some("php-worker:77".to_string()),
+            graceful_remaining_ns: Some(10),
+            hard_remaining_ns: Some(20),
+            cancel: false,
+            force: false,
+        };
+        let frame = WorkerResponseFrame::ResponseEnd {
+            request_id: 9,
+            identity: WorkerIdentity::new(
+                2,
+                NonZeroU64::new(5).expect("generation"),
+                NonZeroU32::new(77).expect("pid"),
+            ),
+            shutdown: Some(relay.clone()),
+        };
+        let mut bytes = Vec::new();
+
+        write_frame(&mut bytes, &frame).expect("write frame");
+
+        let decoded = read_frame::<WorkerResponseFrame>(&mut bytes.as_slice())
+            .expect("read frame")
+            .expect("frame");
+
+        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.identity().pid().get(), 77);
+        assert!(matches!(
+            decoded,
+            WorkerResponseFrame::ResponseEnd {
+                shutdown: Some(decoded),
+                ..
+            } if decoded == relay
+        ));
+    }
+
+    #[test]
+    fn shutdown_relay_decodes_payloads_without_source() {
+        let old = serde_json::json!({
+            "kind": "response_end",
+            "request_id": 9,
+            "identity": {
+                "slot_id": 2,
+                "generation": 5,
+                "pid": 77,
+            },
+            "shutdown": {
+                "reason": "maintenance",
+                "graceful_remaining_ns": 10,
+                "hard_remaining_ns": 20,
+                "cancel": false,
+                "force": false,
+            },
+        });
+
+        let decoded: WorkerResponseFrame = serde_json::from_value(old).expect("old response frame");
+
+        assert!(matches!(
+            decoded,
+            WorkerResponseFrame::ResponseEnd {
+                shutdown: Some(ShutdownRelay { source: None, .. }),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn input_frames_distinguish_requests_from_controls() {
+        let identity = WorkerIdentity::new(
+            2,
+            NonZeroU64::new(5).expect("generation"),
+            NonZeroU32::new(77).expect("pid"),
+        );
+        let request = WorkerInputFrame::request(
+            9,
+            identity,
+            Some(Duration::from_millis(25)),
+            "payload".to_string(),
+        );
+        let control =
+            WorkerInputFrame::<String>::control(9, identity, WorkerControlAction::HostAbort);
+        let mut bytes = Vec::new();
+
+        write_frame(&mut bytes, &request).expect("write request");
+        write_frame(&mut bytes, &control).expect("write control");
+
+        let mut bytes = bytes.as_slice();
+        let request = read_frame::<WorkerInputFrame<String>>(&mut bytes)
+            .expect("read request")
+            .expect("request");
+        let control = read_frame::<WorkerInputFrame<String>>(&mut bytes)
+            .expect("read control")
+            .expect("control");
+
+        assert!(matches!(
+            request,
+            WorkerInputFrame::Request {
+                request_id: 9,
+                deadline_remaining_ns: Some(25_000_000),
+                payload,
+                ..
+            } if payload == "payload"
+        ));
+        assert!(matches!(
+            control,
+            WorkerInputFrame::Control {
+                request_id: 9,
+                action: WorkerControlAction::HostAbort,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn completion_report_round_trips_without_sapi_types() {
+        let report = WorkerExecutionReport {
+            status_code: 503,
+            exit_status: 17,
+            php_success: false,
+            finalized_early: true,
+            aborted: true,
+            client_closed: false,
+            timed_out: true,
+            post_finish_duration_ns: Some(42),
+            abort_reason: Some(WorkerAbortReason::DeadlineExceeded),
+            messages: vec![WorkerExecutionMessage {
+                level: WorkerMessageLevel::Warning,
+                message: "deadline reached".to_string(),
+            }],
+        };
+        let frame = WorkerResponseFrame::RequestDone {
+            request_id: 9,
+            identity: WorkerIdentity::new(
+                2,
+                NonZeroU64::new(5).expect("generation"),
+                NonZeroU32::new(77).expect("pid"),
+            ),
+            report: report.clone(),
+            shutdown: None,
+        };
+        let mut bytes = Vec::new();
+
+        write_frame(&mut bytes, &frame).expect("write completion");
+        let decoded = read_frame::<WorkerResponseFrame>(&mut bytes.as_slice())
+            .expect("read completion")
+            .expect("completion");
+        let WorkerResponseFrame::RequestDone {
+            report: decoded, ..
+        } = decoded
+        else {
+            panic!("completion frame changed kind");
+        };
+
+        assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn clean_eof_is_not_a_frame() {
+        let mut bytes = [].as_slice();
+
+        assert!(
+            read_frame::<WorkerReady>(&mut bytes)
+                .expect("clean eof")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn truncated_prefix_and_body_are_protocol_errors() {
+        let mut prefix = [0_u8, 0].as_slice();
+        let mut body = [0_u8, 0, 0, 4, b'{'].as_slice();
+
+        assert!(matches!(
+            read_frame::<WorkerReady>(&mut prefix),
+            Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        assert!(matches!(
+            read_frame::<WorkerReady>(&mut body),
+            Err(ProtocolError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn request_size_gate_counts_json_byte_expansion_and_maximum_envelope() {
+        let payload = BytePayload {
+            bytes: vec![u8::MAX; 8],
+            headers: vec![
+                ("x-repeat".to_string(), vec![u8::MAX; 4]),
+                ("x-repeat".to_string(), vec![u8::MAX; 4]),
+            ],
+        };
+        let request = WorkerInputFrame::request(
+            1,
+            WorkerIdentity::new(
+                1,
+                NonZeroU64::new(1).expect("generation"),
+                NonZeroU32::new(1).expect("pid"),
+            ),
+            Some(Duration::from_secs(1)),
+            &payload,
+        );
+        let actual = serde_json::to_vec(&request).expect("encoded request").len();
+        let mut maximum = EncodedLength(0);
+        serde_json::to_writer(
+            &mut maximum,
+            &WorkerInputFrame::request(
+                u64::MAX,
+                WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
+                Some(Duration::from_nanos(u64::MAX)),
+                &payload,
+            ),
+        )
+        .expect("count maximum request");
+
+        assert!(maximum.0 > actual);
+        assert!(validate_worker_request_size_with_limit(&payload, maximum.0).is_ok());
+        assert!(matches!(
+            validate_worker_request_size_with_limit(&payload, maximum.0 - 1),
+            Err(ProtocolError::FrameTooLarge { length, limit })
+                if length == maximum.0 && limit == maximum.0 - 1
+        ));
+        assert!(maximum.0 >= 32 + actual);
+    }
+
+    #[test]
+    fn borrowed_body_preflight_finds_exact_worst_case_boundary() {
+        let identity = WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX);
+        let limit = 256;
+        let capacity =
+            worker_body_frame_chunk_capacity_with_limit(9, identity, limit).expect("body capacity");
+        let mut body = vec![u8::MAX; capacity];
+
+        assert!(validate_worker_body_frame_size_with_limit(9, identity, &body, limit).is_ok());
+        body.push(u8::MAX);
+        assert!(matches!(
+            validate_worker_body_frame_size_with_limit(9, identity, &body, limit),
+            Err(ProtocolError::FrameTooLarge { length, limit: 256 }) if length > 256
+        ));
+    }
+}

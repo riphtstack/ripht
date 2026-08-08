@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
-use ripht_server::{
+use crate::protocol::{
     ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
 };
+use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -371,7 +371,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ripht_server::{WorkerControlAction, WorkerInputFrame, write_frame};
+    use crate::protocol::{WorkerControlAction, WorkerInputFrame, write_frame};
 
     use super::*;
 

@@ -7,6 +7,8 @@
 //! protocol frames. It owns no socket, host policy, Consumer behavior, or native
 //! Swoole serving tree.
 
+pub mod protocol;
+pub mod request;
 mod worker_input;
 mod worker_response;
 
@@ -18,9 +20,13 @@ use http::header::{
 };
 use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use ripht_php_sapi::{ExecutionContext, WebRequest, WebRequestError};
-use ripht_server::{PhpRequestFrame, PhpRequestFrameError};
 use thiserror::Error;
 
+pub use protocol::*;
+pub use request::{
+    ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
+    PhpRequestParts,
+};
 pub use worker_input::{CompletedRequest, WorkerExecution, WorkerInput, WorkerInputError};
 pub use worker_response::{WorkerResponseError, WorkerResponseSession, WorkerResponseSink};
 

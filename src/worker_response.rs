@@ -1,15 +1,15 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ripht_php_sapi::{
-    AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
-    SyslogLevel,
-};
-use ripht_server::{
+use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, WorkerAbortReason, WorkerExecutionMessage,
     WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame,
     validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
     write_frame,
+};
+use ripht_php_sapi::{
+    AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
+    SyslogLevel,
 };
 use thiserror::Error;
 
@@ -633,7 +633,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use ripht_server::{WorkerResponseFrame, read_frame};
+    use crate::protocol::{WorkerResponseFrame, read_frame};
 
     use super::*;
 
