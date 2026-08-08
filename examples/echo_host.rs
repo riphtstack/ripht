@@ -7,18 +7,21 @@
 //! wiring; a PHP worker differs only in what runs between `Request` and
 //! the response frames.
 //!
-//! Run: `cargo run --example echo_host` then `curl localhost:9095/hello?x=1`
-//! (stop with Ctrl-C).
+//! Run: `cargo run --example echo_host`, then curl the echo or status route.
+//! Stop with Ctrl-C to drain the host and reap its worker.
 
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripht_server::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PROTOCOL_VERSION, PoolConfig, ResolverConfig,
-    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, WorkerCommand, WorkerCount,
-    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, host_router, read_frame, serve_router, write_frame,
+use ripht_host::{
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
+    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
+    WorkerCount, host_router, serve_router,
+};
+use ripht_php_worker::{
+    PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame,
+    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -54,8 +57,8 @@ impl RuntimeAdapter<DynamicRequest> for EchoAdapter {
         })
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        if let WorkerResponseFrame::Body { bytes, .. } = frame {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        if let PhpResponseEvent::Body { bytes } = frame {
             self.body.extend_from_slice(bytes);
         }
         Ok(())
@@ -109,16 +112,33 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .await?,
     );
 
-    let router = host_router(
-        Arc::clone(&runtime),
-        EchoAdapter::default,
-        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("limit")),
-    );
+    let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("limit"))
+        .with_status_path("/_ripht/status")?;
+    let router = host_router(Arc::clone(&runtime), EchoAdapter::default, router_config);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:9095").await?;
     eprintln!("echo host listening on {}", listener.local_addr()?);
+    eprintln!("try: curl 'http://127.0.0.1:9095/hello?x=1'");
+    eprintln!("status: curl 'http://127.0.0.1:9095/_ripht/status'");
 
-    serve_router(listener, router, std::future::pending()).await?;
+    let shutdown_runtime = Arc::clone(&runtime);
+    serve_router(listener, router, async move {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("install Ctrl-C handler");
+        let request = ShutdownRequest::graceful(
+            Some("Ctrl-C".to_string()),
+            Some(Duration::from_secs(2)),
+            Some(Duration::from_secs(5)),
+        )
+        .expect("ordered shutdown deadlines");
+        shutdown_runtime
+            .shutdown(request)
+            .await
+            .expect("shutdown host");
+    })
+    .await?;
+
     Ok(())
 }
 
@@ -139,6 +159,7 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
         &WorkerReady {
             protocol: PROTOCOL_VERSION,
             identity,
+            runtime: WorkerRuntimeIdentity::try_new("fixture:echo-host", "fixture", Vec::new())?,
         },
     )?;
 

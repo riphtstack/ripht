@@ -9,7 +9,7 @@
 //! Run: `cargo run --example static_serve`
 
 use axum::http::{HeaderMap, Method};
-use ripht_server::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};
+use ripht_host::{ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {

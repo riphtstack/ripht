@@ -16,7 +16,7 @@ use std::{
 
 use clap::Args;
 use getrandom::fill;
-use ripht_server::WorkerResponseFrame;
+use ripht_php_worker::WorkerResponseFrame;
 use socket2::SockRef;
 
 use super::{
@@ -1514,7 +1514,7 @@ mod tests {
     };
 
     use clap::Parser;
-    use ripht_server::{WorkerAbortReason, WorkerExecutionReport, WorkerIdentity};
+    use ripht_php_worker::{WorkerAbortReason, WorkerExecutionReport, WorkerIdentity};
     use tempfile::NamedTempFile;
 
     use crate::{Cli, Task};

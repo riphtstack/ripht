@@ -10,7 +10,7 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use ripht_server::{PoolConfig, RestartPolicy, WorkerCount};
+use ripht_host::{PoolConfig, RestartPolicy, WorkerCount};
 
 fn describe(label: &str, config: &PoolConfig) {
     println!(

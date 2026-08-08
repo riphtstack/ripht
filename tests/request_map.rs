@@ -9,20 +9,23 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ripht_host::{
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
+    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
+    WorkerCount, host_router, serve_router,
+};
 use ripht_php_sapi::{
     AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader, ResponseSink,
     RiphtSapi, SinkResult,
 };
 use ripht_php_worker::{
+    PROTOCOL_VERSION, PhpRequestFrame, ShutdownRelay, WorkerAbortReason, WorkerControlAction,
+    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
+};
+use ripht_php_worker::{
     RequestMapErrorClass, WorkerInput, WorkerResponseError, WorkerResponseSession,
     execution_context,
-};
-use ripht_server::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PROTOCOL_VERSION, PhpRequestFrame, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRelay,
-    ShutdownRequest, WorkerAbortReason, WorkerCommand, WorkerControlAction, WorkerCount,
-    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, host_router, read_frame, serve_router, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -45,13 +48,13 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
     type Response = (http::StatusCode, Vec<u8>);
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from_dynamic(request).map_err(Into::into)
+        PhpRequestFrame::try_from(request).map_err(Into::into)
     }
 
-    fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
         match frame {
-            WorkerResponseFrame::Head { status, .. } => self.status = Some(*status),
-            WorkerResponseFrame::Body { bytes, .. } => self.body.extend_from_slice(bytes),
+            PhpResponseEvent::Head { status, .. } => self.status = Some(*status),
+            PhpResponseEvent::Body { bytes } => self.body.extend_from_slice(bytes),
             _ => {}
         }
 
@@ -71,15 +74,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return worker();
     }
 
+    const MANUAL_CASE_COUNT: usize = 5;
+
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            let mut completed_cases = 0;
+
             verify_bidirectional_execution_control()?;
+            completed_cases += 1;
+
             verify_worker_response_bridge()?;
+            completed_cases += 1;
+
             verify_dynamic_shutdown_relay_bridge()?;
+            completed_cases += 1;
+
             verify_pre_execution_completion()?;
-            real_php_request_mapping().await
+            completed_cases += 1;
+
+            real_php_request_mapping().await?;
+            completed_cases += 1;
+
+            if completed_cases != MANUAL_CASE_COUNT {
+                return Err(io::Error::other(format!(
+                    "request_map completed {completed_cases} of {MANUAL_CASE_COUNT} manual cases"
+                ))
+                .into());
+            }
+
+            eprintln!("request_map: {completed_cases} manual cases passed");
+
+            Ok(())
         })
 }
 
@@ -711,6 +738,8 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
         &WorkerReady {
             protocol: PROTOCOL_VERSION,
             identity,
+            runtime: WorkerRuntimeIdentity::try_new("fixture:request-map", "fixture", Vec::new())
+                .expect("valid test runtime identity"),
         },
     )?;
     let input = WorkerInput::<PhpRequestFrame>::spawn(input, identity)?;

@@ -1,16 +1,13 @@
 //! Versioned PHP worker request payload.
 //!
-//! [`PhpRequestFrame`] projects a resolved
-//! [`DynamicRequest`](crate::DynamicRequest) into the stable, independently
-//! versioned payload delivered to PHP workers.
+//! [`PhpRequestFrame`] projects a resolved host request into the stable,
+//! independently versioned payload delivered to PHP workers.
 
 use std::fmt;
 use std::net::SocketAddr;
 
-use axum::http::{Method, Uri, Version};
+use axum::http::{HeaderMap, Method, Uri, Version};
 use serde::{Deserialize, Serialize};
-
-use crate::DynamicRequest;
 
 /// Current schema version for PHP request payloads.
 pub const PHP_REQUEST_FRAME_VERSION: u32 = 2;
@@ -50,6 +47,36 @@ impl ConnectionMetadata {
     }
 }
 
+/// Inputs used to build a versioned PHP worker request payload.
+pub struct PhpRequestParts<'a> {
+    /// HTTP method.
+    pub method: Method,
+    /// HTTP protocol version.
+    pub version: Version,
+    /// Origin-form request target.
+    pub request_uri: String,
+    /// Query string without the leading question mark.
+    pub query_string: String,
+    /// Listener-observed request headers.
+    pub headers: &'a HeaderMap,
+    /// Request body bytes.
+    pub body: &'a [u8],
+    /// Resolved PHP script filename.
+    pub script_filename: String,
+    /// Resolved PHP script name.
+    pub script_name: String,
+    /// Resolved PHP path info.
+    pub path_info: String,
+    /// Resolved document root.
+    pub document_root: String,
+    /// Resolved authority, when present.
+    pub authority: Option<String>,
+    /// Resolved target scheme, when present.
+    pub target_scheme: Option<String>,
+    /// Listener connection facts, when available.
+    pub connection: Option<ConnectionMetadata>,
+}
+
 /// Versioned worker payload containing HTTP and resolver facts for PHP mapping.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpRequestFrame {
@@ -70,69 +97,31 @@ pub struct PhpRequestFrame {
 }
 
 impl PhpRequestFrame {
-    /// Projects a resolved dynamic request into the stable worker payload.
+    /// Builds the stable worker payload from validated HTTP and resolver facts.
     ///
     /// # Errors
     ///
     /// - [`PhpRequestFrameError::UnsupportedHttpVersion`] — the HTTP version
     ///   has no CGI protocol name.
-    /// - [`PhpRequestFrameError::NonUtf8ScriptFilename`] — the validated
-    ///   script path is not UTF-8.
-    /// - [`PhpRequestFrameError::InvalidDocumentRootBoundary`] — the
-    ///   document-root boundary could not be projected to a path.
-    /// - [`PhpRequestFrameError::NonUtf8DocumentRoot`] — the validated
-    ///   document root is not UTF-8.
-    pub fn try_from_dynamic(request: DynamicRequest) -> Result<Self, PhpRequestFrameError> {
-        let DynamicRequest {
-            plan,
-            method,
-            version,
-            authority,
-            target_scheme,
-            connection,
-            headers,
-            body,
-            ..
-        } = request;
-        let crate::PhpPlan {
-            script_filename,
-            script_name,
-            path_info,
-            document_root,
-            request_uri,
-            query_string,
-        } = plan;
-        let protocol = protocol_name(version)?;
-        let script_filename = script_filename
-            .unstrict()
-            .into_os_string()
-            .into_string()
-            .map_err(|_| PhpRequestFrameError::NonUtf8ScriptFilename)?;
-        let document_root = document_root
-            .into_strictpath()
-            .map_err(|_| PhpRequestFrameError::InvalidDocumentRootBoundary)?
-            .unstrict()
-            .into_os_string()
-            .into_string()
-            .map_err(|_| PhpRequestFrameError::NonUtf8DocumentRoot)?;
-        let headers = request_headers(&headers);
-
-        Ok(Self {
+    pub fn from_http_parts(parts: PhpRequestParts<'_>) -> Result<Self, PhpRequestFrameError> {
+        let frame = Self {
             version: PHP_REQUEST_FRAME_VERSION,
-            method: method.as_str().to_string(),
-            protocol: protocol.to_string(),
-            request_uri,
-            query_string,
-            headers,
-            body: body.to_vec(),
-            script_filename,
-            script_name,
-            path_info,
-            document_root,
-            authority: authority.map(|authority| authority.to_string()),
-            target_scheme: target_scheme.map(|scheme| scheme.to_string()),
-            connection,
-        })
+            method: parts.method.as_str().to_string(),
+            protocol: protocol_name(parts.version)?.to_string(),
+            request_uri: parts.request_uri,
+            query_string: parts.query_string,
+            headers: request_headers(parts.headers),
+            body: parts.body.to_vec(),
+            script_filename: parts.script_filename,
+            script_name: parts.script_name,
+            path_info: parts.path_info,
+            document_root: parts.document_root,
+            authority: parts.authority,
+            target_scheme: parts.target_scheme,
+            connection: parts.connection,
+        };
+        frame.validate()?;
+        Ok(frame)
     }
 
     /// Validates the independently versioned payload schema.

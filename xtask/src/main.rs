@@ -16,7 +16,7 @@ use std::{
 
 use cargo_metadata::{Message, MetadataCommand, TargetKind};
 use clap::{Args, Parser, Subcommand};
-use ripht_server::WorkerResponseFrame;
+use ripht_php_worker::WorkerResponseFrame;
 use serde::Deserialize;
 
 mod nginx_proxy;
@@ -56,7 +56,7 @@ struct FinishHttp {
     #[arg(long, default_value_t = DEFAULT_FINISH_PORT, value_parser = parse_nonzero_u16)]
     ripht_port: u16,
 
-    /// Use an existing sink-http executable instead of building one.
+    /// Use an existing PHP host fixture executable instead of building one.
     #[arg(long)]
     binary: Option<PathBuf>,
 
@@ -76,7 +76,7 @@ struct SinkHttpLatency {
     #[arg(long, default_value_t = DEFAULT_PHP_PORT, value_parser = parse_nonzero_u16)]
     php_port: u16,
 
-    /// Use an existing sink-http executable instead of building one.
+    /// Use an existing PHP host fixture executable instead of building one.
     #[arg(long)]
     binary: Option<PathBuf>,
 }
@@ -467,9 +467,9 @@ fn build_sink_http(workspace: &Path, temp: &Path, cancelled: &AtomicBool) -> Dyn
         .exec()?
         .packages
         .into_iter()
-        .find(|package| package.name == "ripht-php-worker")
+        .find(|package| package.name == "ripht-host")
         .map(|package| package.id.repr)
-        .ok_or_else(|| io::Error::other("workspace has no ripht-php-worker package"))?;
+        .ok_or_else(|| io::Error::other("workspace has no ripht-host package"))?;
     let messages = temp.join("cargo-messages.json");
     let stdout = File::create(&messages)?;
     let mut command = Command::new("cargo");
@@ -479,37 +479,38 @@ fn build_sink_http(workspace: &Path, temp: &Path, cancelled: &AtomicBool) -> Dyn
             "build",
             "--release",
             "--package",
-            "ripht-php-worker",
+            "ripht-host",
             "--example",
-            "sink-http",
+            "php_host",
             "--message-format=json-render-diagnostics",
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout));
     let status = ChildGuard::spawn(&mut command)?.wait_interruptible(cancelled)?;
     if !status.success() {
-        return Err(
-            io::Error::other(format!("release sink-http build failed with {status}")).into(),
-        );
+        return Err(io::Error::other(format!(
+            "release PHP host fixture build failed with {status}"
+        ))
+        .into());
     }
-    find_sink_http_artifact(&messages, &package_id)
+    find_php_host_artifact(&messages, &package_id)
 }
 
-fn find_sink_http_artifact(messages: &Path, package_id: &str) -> DynResult<PathBuf> {
+fn find_php_host_artifact(messages: &Path, package_id: &str) -> DynResult<PathBuf> {
     let reader = BufReader::new(File::open(messages)?);
     for message in Message::parse_stream(reader) {
         let Message::CompilerArtifact(artifact) = message? else {
             continue;
         };
         if artifact.package_id.repr == package_id
-            && artifact.target.name == "sink-http"
+            && artifact.target.name == "php_host"
             && artifact.target.kind.contains(&TargetKind::Example)
             && let Some(executable) = artifact.executable
         {
             return Ok(executable.into_std_path_buf());
         }
     }
-    Err(io::Error::other("Cargo did not report the sink-http executable").into())
+    Err(io::Error::other("Cargo did not report the PHP host fixture executable").into())
 }
 
 fn write_fixture(temp: &Path) -> DynResult<PathBuf> {
@@ -1032,7 +1033,9 @@ mod tests {
     };
 
     use clap::Parser;
-    use ripht_server::{ShutdownRelay, WorkerAbortReason, WorkerExecutionReport, WorkerIdentity};
+    use ripht_php_worker::{
+        ShutdownRelay, WorkerAbortReason, WorkerExecutionReport, WorkerIdentity,
+    };
     use tempfile::NamedTempFile;
 
     use super::*;
@@ -1347,19 +1350,19 @@ mod tests {
     }
 
     #[test]
-    fn cargo_artifact_selection_uses_the_sink_example() {
-        const PACKAGE_ID: &str = "path+file:///tmp#ripht-php-worker@0.1.0";
+    fn cargo_artifact_selection_uses_the_php_host_example() {
+        const PACKAGE_ID: &str = "path+file:///tmp#ripht-host@0.1.0";
         let mut messages = NamedTempFile::new().unwrap();
         std::io::Write::write_all(
             &mut messages,
             br#"{"reason":"compiler-artifact","package_id":"path+file:///tmp#wrong@0.1.0","manifest_path":"/tmp/wrong/Cargo.toml","target":{"kind":["example"],"crate_types":["bin"],"name":"sink-http","src_path":"/tmp/wrong/sink-http.rs","edition":"2024","doc":false,"doctest":false,"test":false},"profile":{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false},"features":[],"filenames":["/tmp/wrong/sink-http"],"executable":"/tmp/wrong/sink-http","fresh":false}
-{"reason":"compiler-artifact","package_id":"path+file:///tmp#ripht-php-worker@0.1.0","manifest_path":"/tmp/Cargo.toml","target":{"kind":["example"],"crate_types":["bin"],"name":"sink-http","src_path":"/tmp/sink-http.rs","edition":"2024","doc":false,"doctest":false,"test":false},"profile":{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false},"features":[],"filenames":["/tmp/sink-http"],"executable":"/tmp/sink-http","fresh":false}
+{"reason":"compiler-artifact","package_id":"path+file:///tmp#ripht-host@0.1.0","manifest_path":"/tmp/Cargo.toml","target":{"kind":["example"],"crate_types":["bin"],"name":"php_host","src_path":"/tmp/php_host.rs","edition":"2024","doc":false,"doctest":false,"test":false},"profile":{"opt_level":"3","debuginfo":0,"debug_assertions":false,"overflow_checks":false,"test":false},"features":[],"filenames":["/tmp/php_host"],"executable":"/tmp/php_host","fresh":false}
 "#,
         )
         .unwrap();
         assert_eq!(
-            find_sink_http_artifact(messages.path(), PACKAGE_ID).unwrap(),
-            PathBuf::from("/tmp/sink-http")
+            find_php_host_artifact(messages.path(), PACKAGE_ID).unwrap(),
+            PathBuf::from("/tmp/php_host")
         );
     }
 
@@ -1425,6 +1428,6 @@ mod tests {
 
     #[test]
     fn missing_supplied_binary_is_rejected() {
-        assert!(validate_binary(PathBuf::from("missing-sink-http-binary")).is_err());
+        assert!(validate_binary(PathBuf::from("missing-php-host-binary")).is_err());
     }
 }

@@ -1,40 +1,54 @@
 #![warn(missing_docs)]
 
-//! Reusable HTTP host mechanics for embedded PHP applications.
+//! PHP-first HTTP host mechanics for embedded PHP applications.
 //!
 //! This is a **library, not a runnable server** — you build a host process
-//! with it. And by itself it cannot execute PHP: the PHP bridge lives in a
-//! companion crate that is not yet published. What works from this crate
-//! today: capability-safe static file serving, resolver policy, a
-//! supervised worker pool with a framed protocol, and the
-//! [`RuntimeAdapter`] seam for wiring your own worker.
+//! with it. The private `ripht-php-worker` bridge owns the framed protocol
+//! and the public `ripht-php-sapi` crate owns embedded PHP execution.
 //!
-//! # The five-minute tour
+//! # Start with a job
 //!
 //! ```text
 //! HTTP request
-//!   │  host_router (axum Router)
-//!   ▼
-//! ServeResolver ── ServePlan::StaticFile ──► static_response ──► client
+//!   ├─ static asset ───────► ServeResolver ──► static_response ──► client
 //!   │
-//!   └─ ServePlan::PhpFrontController / PhpScriptFile
-//!        │  RuntimeAdapter::project (your code)
-//!        ▼
-//!   HostRuntime ── framed protocol ──► worker process pool
+//!   └─ dynamic request ────► host_router ────► RuntimeAdapter::project
+//!                                                    │
+//!                                                    ▼
+//!                                             HostRuntime
+//!                                                    │
+//!                                                    ▼
+//!                                            worker process pool
 //! ```
 //!
-//! | Area | Start with | Backed by |
-//! |---|---|---|
-//! | Static serving | [`ServeResolver`], [`static_response`] | [`ResolverConfig`], [`ServePlan`], [`StaticPlan`] |
-//! | HTTP hosting | [`host_router`], [`serve_router`] | [`HostRouterConfig`], [`DynamicRequest`] |
-//! | Worker runtime | [`HostRuntime`], [`RuntimeAdapter`] | [`WorkerCommand`], [`HostControl`], [`HostStatus`] |
-//! | Pool policy | [`PoolConfig::builder`](PoolConfig::builder) | [`WorkerCount`], [`RestartPolicy`], [`WorkerPool`] |
-//! | Worker protocol | [`read_frame`], [`write_frame`] | [`WorkerInit`], [`WorkerReady`], [`WorkerInputFrame`], [`WorkerResponseFrame`] |
-//! | PHP request shape | [`PhpRequestFrame`] | [`ConnectionMetadata`] |
+//! The smallest useful integration is a resolver plus a static response:
 //!
-//! Runnable walkthroughs live in `examples/`: `static_serve` (resolver +
-//! static delivery), `echo_host` (full host + self-spawned worker), and
-//! `pool_tuning` (policy configuration).
+//! ```rust,no_run
+//! use std::path::Path;
+//!
+//! use axum::http::{HeaderMap, Method};
+//! use ripht_host::{
+//!     ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response,
+//! };
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+//! let request = ServeRequest::get("/assets/app.css");
+//!
+//! if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
+//!     let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
+//!     println!("{}", response.status());
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For a worker-backed host, start with [`host_router`] and [`HostRuntime`].
+//! The complete runnable shape is [`examples/echo_host.rs`](https://github.com/jhavenz/ripht-host/blob/main/examples/echo_host.rs): it starts a real worker process, exposes `/_ripht/status`, and drains on Ctrl-C.
+//!
+//! Runnable walkthroughs live in `examples/`: `static_serve` (asset delivery),
+//! `echo_host` (worker-backed host, status, and shutdown), and `pool_tuning`
+//! (production pool policy).
 //!
 //! The library installs no signal handlers — SIGTERM-to-drain wiring
 //! belongs to your host process via [`HostControl`] /
@@ -42,8 +56,8 @@
 //! Rust has no async `Drop`, and dropping a shutdown future does not reap
 //! children.
 //!
-//! Application policy, PHP bootstrap, and public SAPI integration remain
-//! outside this crate.
+//! The host owns PHP request routing, worker lifecycle, static assets, and
+//! shutdown policy; the SAPI crate owns the embedded engine boundary.
 
 mod config;
 mod control;
@@ -55,6 +69,8 @@ mod protocol;
 mod request;
 mod resolver;
 mod runtime;
+mod runtime_bundle;
+mod runtime_profile;
 mod worker;
 
 pub use config::{
@@ -65,7 +81,11 @@ pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
     ShutdownRequestError,
 };
-pub use host::{HostRuntime, HostStatus, RuntimeAdapter, SharedHostRuntime, ShutdownOutcome};
+pub use host::{
+    HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
+    PhpMessageLevel, PhpResponseEvent, PhpShutdownState, RuntimeAdapter, SharedHostRuntime,
+    ShutdownOutcome,
+};
 pub use http::{
     DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, host_router,
     static_response,
@@ -75,20 +95,20 @@ pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
     WorkerExit, WorkerPool, WorkerState, WorkerStatus,
 };
-pub use protocol::{
-    DEFAULT_FRAME_LIMIT, PROTOCOL_VERSION, ProtocolError, ShutdownRelay, WorkerAbortReason,
-    WorkerControlAction, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerInputFrame, WorkerMessageLevel, WorkerReady, WorkerResponseFrame, read_frame,
-    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
-    write_frame,
-};
-pub use request::{
-    ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
-};
+pub use protocol::{WorkerControlAction, WorkerRuntimeIdentity, WorkerRuntimeIdentityError};
+pub use request::{ConnectionMetadata, PhpRequestFrameError};
 pub use resolver::{
     PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
 };
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
+pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
+pub use runtime_profile::{
+    ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
+    ExtensionNameError, ExtensionResolutionError, ExtensionSource,
+    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
+    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+};
 pub use worker::{ResponsePhase, ResponseSequence};
 
 /// Compiles every README code block as a doctest so the published

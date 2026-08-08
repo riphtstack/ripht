@@ -23,7 +23,7 @@
 //!
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
-//! worker → host   WorkerReady { protocol, identity }                     (stdout)
+//! worker → host   WorkerReady { protocol, identity, runtime }             (stdout)
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
 //!                                             deadline_remaining_ns, payload }
 //! worker → host   WorkerResponseFrame::Head { status, headers, .. }
@@ -35,7 +35,7 @@
 //! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`] (a worker should
 //! refuse a mismatched `WorkerInit.protocol` too); identity
 //! (slot + generation + pid) rides every response frame and is validated
-//! against the lease. [`ResponseSequence`](crate::ResponseSequence)
+//! against the lease. The host's response-sequence validator
 //! enforces Head → Body* → ResponseEnd → RequestDone ordering
 //! (`Flush` may interleave with `Body`; `ResponseAbort` replaces the tail
 //! on failure).
@@ -57,7 +57,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -221,6 +221,182 @@ pub struct WorkerInit<T> {
     pub payload: T,
 }
 
+/// Immutable PHP runtime identity reported during worker startup.
+///
+/// A static PHP worker cannot change its extension set after it is linked.
+/// Hosts may attach this identity to a worker command and reject a worker
+/// compiled from a different runtime profile.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct WorkerRuntimeIdentity {
+    /// Content identity of the runtime profile.
+    fingerprint: String,
+    /// PHP version compiled into the worker.
+    php_version: String,
+    /// Canonical loaded extension names.
+    extensions: Vec<String>,
+}
+
+impl WorkerRuntimeIdentity {
+    /// Creates a runtime identity from canonical, immutable profile facts.
+    pub fn try_new(
+        fingerprint: impl Into<String>,
+        php_version: impl Into<String>,
+        extensions: Vec<String>,
+    ) -> Result<Self, WorkerRuntimeIdentityError> {
+        let identity = Self {
+            fingerprint: fingerprint.into(),
+            php_version: php_version.into(),
+            extensions,
+        };
+        identity.validate()?;
+        Ok(identity)
+    }
+
+    /// Returns the runtime profile fingerprint.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
+    /// Returns the compiled PHP version.
+    pub fn php_version(&self) -> &str {
+        &self.php_version
+    }
+
+    /// Returns canonical loaded extension names in sorted order.
+    pub fn extensions(&self) -> &[String] {
+        &self.extensions
+    }
+
+    fn validate(&self) -> Result<(), WorkerRuntimeIdentityError> {
+        validate_runtime_identity_field("fingerprint", &self.fingerprint)?;
+        validate_runtime_identity_field("php_version", &self.php_version)?;
+
+        let mut previous: Option<&str> = None;
+        for (index, extension) in self.extensions.iter().enumerate() {
+            if extension.is_empty()
+                || extension.starts_with("ext-")
+                || extension.chars().any(|character| {
+                    !(character.is_ascii_lowercase()
+                        || character.is_ascii_digit()
+                        || character == '_')
+                })
+            {
+                return Err(WorkerRuntimeIdentityError::InvalidExtension {
+                    index,
+                    name: extension.clone(),
+                });
+            }
+
+            if let Some(previous) = previous {
+                match previous.cmp(extension.as_str()) {
+                    std::cmp::Ordering::Equal => {
+                        return Err(WorkerRuntimeIdentityError::DuplicateExtension {
+                            name: extension.clone(),
+                        });
+                    }
+                    std::cmp::Ordering::Greater => {
+                        return Err(WorkerRuntimeIdentityError::ExtensionsNotSorted {
+                            previous: previous.to_owned(),
+                            current: extension.clone(),
+                        });
+                    }
+                    std::cmp::Ordering::Less => {}
+                }
+            }
+            previous = Some(extension);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkerRuntimeIdentityWire {
+    fingerprint: String,
+    php_version: String,
+    extensions: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for WorkerRuntimeIdentity {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = WorkerRuntimeIdentityWire::deserialize(deserializer)?;
+        Self::try_new(wire.fingerprint, wire.php_version, wire.extensions)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+fn validate_runtime_identity_field(
+    field: &'static str,
+    value: &str,
+) -> Result<(), WorkerRuntimeIdentityError> {
+    if value.trim().is_empty() {
+        return Err(WorkerRuntimeIdentityError::EmptyField { field });
+    }
+    if value.contains('\0') {
+        return Err(WorkerRuntimeIdentityError::ContainsNul { field });
+    }
+    Ok(())
+}
+
+/// Error returned when runtime identity facts are not canonical.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum WorkerRuntimeIdentityError {
+    /// A required identity field is empty or whitespace-only.
+    EmptyField {
+        /// Identity field name.
+        field: &'static str,
+    },
+    /// An identity field contains a NUL byte.
+    ContainsNul {
+        /// Identity field name.
+        field: &'static str,
+    },
+    /// An extension name is not canonical.
+    InvalidExtension {
+        /// Position of the invalid extension.
+        index: usize,
+        /// Invalid extension name.
+        name: String,
+    },
+    /// An extension was repeated.
+    DuplicateExtension {
+        /// Repeated canonical extension name.
+        name: String,
+    },
+    /// Extensions were not strictly sorted.
+    ExtensionsNotSorted {
+        /// Previous extension name.
+        previous: String,
+        /// Current extension name.
+        current: String,
+    },
+}
+
+impl fmt::Display for WorkerRuntimeIdentityError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyField { field } => write!(formatter, "{field} must not be empty"),
+            Self::ContainsNul { field } => write!(formatter, "{field} must not contain NUL"),
+            Self::InvalidExtension { index, name } => write!(
+                formatter,
+                "invalid runtime extension at index {index}: {name:?}"
+            ),
+            Self::DuplicateExtension { name } => {
+                write!(formatter, "runtime extensions contain duplicate {name:?}")
+            }
+            Self::ExtensionsNotSorted { previous, current } => write!(
+                formatter,
+                "runtime extensions are not sorted: {previous:?} appears before {current:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkerRuntimeIdentityError {}
+
 impl<T> WorkerInit<T> {
     /// Creates an initialization frame for the current protocol.
     pub fn new(slot_id: u32, generation: NonZeroU64, payload: T) -> Self {
@@ -233,13 +409,15 @@ impl<T> WorkerInit<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 /// Worker handshake proving protocol and exact process identity.
 pub struct WorkerReady {
     /// Framed protocol version implemented by the worker.
     pub protocol: u32,
     /// Identity observed and reported by the worker.
     pub identity: WorkerIdentity,
+    /// Static PHP runtime compiled into the worker.
+    pub runtime: WorkerRuntimeIdentity,
 }
 
 impl WorkerReady {
@@ -252,7 +430,7 @@ impl WorkerReady {
     /// - [`ProtocolError::WorkerIdentity`] — the reported identity does not
     ///   match the expected slot, generation, and spawned PID.
     pub fn validate(
-        self,
+        &self,
         slot_id: u32,
         generation: NonZeroU64,
         spawned_pid: NonZeroU32,
@@ -358,7 +536,8 @@ impl<T> WorkerInputFrame<T> {
     }
 }
 
-pub(crate) fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
+/// Validates a serialized request payload against an explicit frame bound.
+pub fn validate_worker_request_size_with_limit<T: Serialize + ?Sized>(
     payload: &T,
     limit: usize,
 ) -> Result<(), ProtocolError> {
@@ -760,6 +939,8 @@ mod tests {
                 NonZeroU64::new(3).expect("generation"),
                 NonZeroU32::new(42).expect("pid"),
             ),
+            runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
+                .expect("valid runtime identity"),
         };
 
         assert!(
