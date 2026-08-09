@@ -14,6 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::access::{AccessObserver, ObserverLease, RequestId, next_request_id};
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
     validate_worker_request_size_with_limit,
@@ -353,6 +354,7 @@ pub struct HostRuntime<I, P> {
     frame_limit: usize,
     background_failures: BackgroundFailures,
     maintenance: mpsc::UnboundedSender<()>,
+    request_ids: AtomicU64,
     _init: Arc<I>,
 }
 
@@ -535,6 +537,7 @@ where
             frame_limit: DEFAULT_FRAME_LIMIT,
             background_failures,
             maintenance,
+            request_ids: AtomicU64::new(0),
             _init: init,
         })
     }
@@ -553,9 +556,15 @@ where
     where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
+        let request_id = self.next_request_id()?;
         let reservation = self.try_reserve()?;
 
-        self.dispatch_reserved(reservation, request, adapter).await
+        self.dispatch_reserved(request_id, reservation, request, adapter)
+            .await
+    }
+
+    pub(crate) fn next_request_id(&self) -> Result<RequestId, RuntimeError> {
+        next_request_id(&self.request_ids)
     }
 
     pub(crate) fn try_reserve(&self) -> Result<AdmissionReservation, RuntimeError> {
@@ -576,6 +585,7 @@ where
 
     pub(crate) async fn dispatch_reserved<Request, Adapter>(
         &self,
+        request_id: RequestId,
         reservation: AdmissionReservation,
         request: Request,
         adapter: Adapter,
@@ -584,7 +594,7 @@ where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
     {
         let mut dispatch = self
-            .begin_dispatch_reserved(reservation, request, adapter, false)
+            .begin_dispatch_reserved(request_id, reservation, request, adapter, false, None)
             .await?;
         while let Some(frame) = dispatch.next_frame().await {
             if let Err(operation) = dispatch.emit(&frame) {
@@ -597,10 +607,12 @@ where
 
     pub(crate) async fn begin_dispatch_reserved<Request, Adapter>(
         &self,
+        request_id: RequestId,
         reservation: AdmissionReservation,
         request: Request,
         mut adapter: Adapter,
         require_control: bool,
+        observer: Option<AccessObserver>,
     ) -> Result<OwnedDispatch<Request, Adapter>, RuntimeError>
     where
         Adapter: RuntimeAdapter<Request, Payload = P> + Send,
@@ -619,6 +631,7 @@ where
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (admitted_tx, admitted_rx) = oneshot::channel();
         let command = AdmissionCommand {
+            request_id,
             work: Work {
                 payload,
                 frames: frames_tx,
@@ -626,6 +639,7 @@ where
                 cancelled: cancel_rx,
                 completion: completion_tx,
                 worker_control: worker_control_tx,
+                observer: ObserverLease::new(observer.clone()),
                 _permit: reservation.permit,
                 deadline: reservation.deadline,
             },
@@ -675,6 +689,7 @@ where
             completion: Some(completion_rx),
             cancellation,
             control,
+            observer,
             _request: PhantomData,
             background_failures: self.background_failures.clone(),
         })
@@ -796,6 +811,7 @@ pub(crate) struct OwnedDispatch<Request, Adapter> {
     completion: Option<oneshot::Receiver<Result<(), RuntimeError>>>,
     cancellation: CancellationGuard,
     control: Option<WorkerRequestControl>,
+    observer: Option<AccessObserver>,
     _request: PhantomData<fn(Request)>,
     background_failures: BackgroundFailures,
 }
@@ -809,14 +825,31 @@ where
     }
 
     pub(crate) fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        self.adapter
+        let event = PhpResponseEvent::from_frame(frame);
+        if let Some(observer) = &self.observer {
+            observer.observe_php_event(&event);
+        }
+        let result = self
+            .adapter
             .as_mut()
             .expect("owned dispatch adapter")
-            .emit(&PhpResponseEvent::from_frame(frame))
+            .emit(&event);
+        if let Err(error) = &result
+            && let Some(observer) = &self.observer
+        {
+            observer.mark_runtime_error(error);
+        }
+        result
     }
 
     pub(crate) fn control(&self) -> Option<WorkerRequestControl> {
         self.control.clone()
+    }
+
+    pub(crate) fn mark_runtime_error(&self, error: &RuntimeError) {
+        if let Some(observer) = &self.observer {
+            observer.mark_runtime_error(error);
+        }
     }
 
     pub(crate) fn background_failures(&self) -> BackgroundFailures {
@@ -824,23 +857,44 @@ where
     }
 
     pub(crate) async fn finish(mut self) -> Result<Adapter::Response, RuntimeError> {
-        self.await_completion().await?;
+        if let Err(error) = self.await_completion().await {
+            if let Some(observer) = &self.observer {
+                observer.mark_runtime_error(&error);
+                observer.mark_php_terminal();
+            }
+            return Err(error);
+        }
         self.cancellation.disarm();
-        self.adapter
+        let result = self
+            .adapter
             .take()
             .expect("owned dispatch adapter")
-            .finish()
+            .finish();
+        if let Err(error) = &result
+            && let Some(observer) = &self.observer
+        {
+            observer.mark_runtime_error(error);
+        }
+        if let Some(observer) = &self.observer {
+            observer.mark_php_terminal();
+        }
+        result
     }
 
     pub(crate) async fn abort_cleanup(mut self, operation: RuntimeError) -> RuntimeError {
         self.cancellation.cancel();
-        match self.await_completion().await {
+        let result = match self.await_completion().await {
             Ok(()) => operation,
             Err(cleanup) => RuntimeError::Cleanup {
                 operation: Box::new(operation),
                 cleanup: Box::new(cleanup),
             },
+        };
+        if let Some(observer) = &self.observer {
+            observer.mark_runtime_error(&result);
+            observer.mark_php_terminal();
         }
+        result
     }
 
     async fn await_completion(&mut self) -> Result<(), RuntimeError> {
@@ -859,11 +913,13 @@ struct Work<P> {
     cancelled: watch::Receiver<bool>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
+    observer: ObserverLease,
     _permit: AdmissionPermit,
     deadline: tokio::time::Instant,
 }
 
 struct AdmissionCommand<P> {
+    request_id: RequestId,
     work: Work<P>,
     admitted: oneshot::Sender<Result<u64, RuntimeError>>,
 }

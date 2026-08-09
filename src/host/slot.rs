@@ -17,6 +17,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 
 use super::Work;
 use super::supervisor::{OperationId, SpawnIntent};
+use crate::access::AccessObserver;
 use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
 use crate::{Job, Lease, WorkerExit};
@@ -51,6 +52,7 @@ pub(super) enum SlotEvent<P> {
         result: Result<(), RuntimeError>,
         child_live: bool,
         completion: oneshot::Sender<Result<(), RuntimeError>>,
+        observer: Option<AccessObserver>,
     },
     RunRejected {
         expected: WorkerIdentity,
@@ -331,6 +333,7 @@ where
             cancelled,
             completion,
             worker_control,
+            observer,
             _permit: permit,
             deadline,
         } = lease.job.payload;
@@ -350,6 +353,7 @@ where
                                 cancelled,
                                 completion,
                                 worker_control,
+                                observer,
                                 _permit: permit,
                                 deadline,
                             },
@@ -380,6 +384,7 @@ where
                 result,
                 child_live,
                 completion,
+                observer: observer.into_observer(),
             })
             .await;
         drop(permit);

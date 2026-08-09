@@ -33,6 +33,7 @@ use super::slot::{
 use super::{
     AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
 };
+use crate::access::AccessObserver;
 use crate::pool::FailedSpawnOwnership;
 use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
@@ -266,7 +267,6 @@ struct SupervisorRuntime<I, P> {
     slot_tasks: JoinSet<SlotExit>,
     slot_owners: BTreeMap<u32, SharedChild>,
     task_slots: HashMap<tokio::task::Id, u32>,
-    next_request_id: u64,
     operations: OperationAllocator,
     active_cancellations: BTreeMap<u32, watch::Sender<bool>>,
     idle_since: BTreeMap<u32, tokio::time::Instant>,
@@ -408,7 +408,6 @@ where
             slot_tasks,
             slot_owners,
             task_slots,
-            next_request_id: 0,
             operations: OperationAllocator::default(),
             active_cancellations: BTreeMap::new(),
             idle_since,
@@ -564,24 +563,16 @@ where
             self.admission_open = false;
             return;
         };
-        let request_id = self.next_request_id.checked_add(1);
         let result = if !self.pool.has_serviceable_workers() {
             Err(RuntimeError::WorkerUnavailable)
         } else {
-            match request_id {
-                Some(request_id) => self
-                    .pool
-                    .admit_reserved(Job {
-                        request_id,
-                        payload: command.work,
-                    })
-                    .map(|()| {
-                        self.next_request_id = request_id;
-                        request_id
-                    })
-                    .map_err(RuntimeError::from),
-                None => Err(RuntimeError::RequestIdExhausted),
-            }
+            self.pool
+                .admit_reserved(Job {
+                    request_id: command.request_id,
+                    payload: command.work,
+                })
+                .map(|()| command.request_id)
+                .map_err(RuntimeError::from)
         };
         let _ = command.admitted.send(result);
     }
@@ -983,6 +974,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
             result,
             child_live,
             completion,
+            observer,
         } => {
             handle_request_finished(
                 RequestFinishedEvent {
@@ -991,6 +983,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
                     result,
                     child_live,
                     completion,
+                    observer,
                 },
                 RequestFinishedContext {
                     pool,
@@ -1292,6 +1285,7 @@ struct RequestFinishedEvent {
     result: Result<(), RuntimeError>,
     child_live: bool,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
+    observer: Option<AccessObserver>,
 }
 
 struct RequestFinishedContext<'a, P> {
@@ -1315,6 +1309,7 @@ async fn handle_request_finished<P>(
         result,
         child_live,
         completion,
+        observer,
     } = event;
     let RequestFinishedContext {
         pool,
@@ -1331,9 +1326,15 @@ async fn handle_request_finished<P>(
     match result {
         Ok(()) => {
             let Ok(action) = pool.complete(identity, request_id) else {
+                if let Some(observer) = observer.as_ref() {
+                    observer.mark_dispatch_terminal(Some(&RuntimeError::WorkerUnavailable));
+                }
                 let _ = completion.send(Err(RuntimeError::WorkerUnavailable));
                 return;
             };
+            if let Some(observer) = observer.as_ref() {
+                observer.mark_dispatch_terminal(None);
+            }
             let _ = completion.send(Ok(()));
             if matches!(action, CompletionAction::Recycle | CompletionAction::Stop) {
                 let Some(operation) = operations.next() else {
@@ -1357,8 +1358,14 @@ async fn handle_request_finished<P>(
         }
         Err(error) if child_live => {
             if pool.cleanup_pending(identity, request_id).is_err() {
+                if let Some(observer) = observer.as_ref() {
+                    observer.mark_dispatch_terminal(Some(&RuntimeError::WorkerUnavailable));
+                }
                 let _ = completion.send(Err(RuntimeError::WorkerUnavailable));
                 return;
+            }
+            if let Some(observer) = observer.as_ref() {
+                observer.mark_dispatch_terminal(Some(&error));
             }
             let _ = completion.send(Err(error));
             let Some(operation) = operations.next() else {
@@ -1378,6 +1385,9 @@ async fn handle_request_finished<P>(
             }
         }
         Err(error) => {
+            if let Some(observer) = observer.as_ref() {
+                observer.mark_dispatch_terminal(Some(&error));
+            }
             let _ = completion.send(Err(error));
             if let Ok(action) = try_record_exit(pool, identity, WorkerExit::Crash) {
                 apply_exit(identity.slot_id(), action, pending_spawns, operations);

@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -113,6 +113,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         frame_limit,
         background_failures: super::BackgroundFailures::new(),
         maintenance,
+        request_ids: AtomicU64::new(0),
         _init: Arc::new(()),
     };
 

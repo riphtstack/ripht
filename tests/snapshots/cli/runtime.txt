@@ -1,6 +1,7 @@
 Inspect or build a PHP runtime bundle
 
-Usage: ripht runtime [OPTIONS] [COMMAND]
+Usage: ripht runtime [OPTIONS]
+       ripht runtime <COMMAND>
 
 Commands:
   build  Delegate immutable runtime composition to the Consumer/SPC provider

@@ -40,11 +40,15 @@ export RIPHT_SOURCE=/path/to/Ripht
 cargo run --bin ripht -- runtime build --consumer-bin consumer --source "$CONSUMER_SOURCE" --ripht-source "$RIPHT_SOURCE" --output .ripht/runtime --name default --allow-dirty
 ```
 
+`--allow-dirty` is for local development only. It permits unreproducible source checkouts; omit it when the runtime must be reproducible from clean inputs.
+
 The resulting store is `.ripht/runtime/default/current`. On `runtime build`, `--php-bin`, `--composer-bin`, `--cargo-bin`, `--rustc-bin`, and `--spc-bin` override provider tools; `--no-cache` forces a clean SPC source/buildroot. Ripht requires Consumer's machine-readable runtime-build capability contract, so an older Consumer binary fails before any build work starts.
 
 ```bash
 cargo run --bin ripht -- runtime --json --runtime-store .ripht/runtime/default
 ```
+
+`--json` and `--runtime-store` apply to runtime inspection only. `runtime build` accepts its own build options and rejects inspection flags.
 
 ```bash
 cargo run --locked --bin ripht -- doctor --runtime-store .ripht/runtime/default
@@ -66,6 +70,18 @@ cargo run --locked --bin ripht -- serve . --document-root web --entry-script app
 
 The same `--document-root` and `--entry-script` flags apply to `doctor`; `--probe-path` changes only the diagnostic request. A completed PHP execution with a 4xx or 5xx status still passes the structural probe; the status is reported for application-level interpretation.
 
+### Read request logs
+
+`serve` writes diagnostics to stderr. `--log-format auto` uses compact, human-readable lines on a terminal and JSON lines when stderr is piped; choose `--log-format compact` or `--log-format json` explicitly. `--log-level` overrides `RUST_LOG`; otherwise `RUST_LOG` is used, with `info` as the default.
+
+```bash
+cargo run --locked --bin ripht -- serve . --runtime-store .ripht/runtime/default --log-format compact --log-level ripht=debug
+```
+
+Each completed request emits one `ripht.access` event named `request.complete`. It includes a host request ID, method, path without query or fragment, route kind, status, duration, response bytes, and outcome. PHP execution fields are added when the worker reports them; request and PHP message text is never logged.
+
+`response_bytes` counts body bytes pulled through Ripht's HTTP body boundary. It is not a socket-level byte counter. Outcomes distinguish normal completion, refusal, client close, sink failure, timeout, worker/projection failure, response-buffer exhaustion, cleanup failure, and host infrastructure failure.
+
 ### Check the Composer platform
 
 When `composer.json` exists, Ripht requires `composer.lock` and runs Composer's lock-authoritative platform check. The default excludes development requirements; add `--dev` for a development check. `--composer-bin` overrides the Composer PHAR or script, otherwise Ripht resolves `composer` from `PATH`. The check never falls back to system PHP.
@@ -73,6 +89,8 @@ When `composer.json` exists, Ripht requires `composer.lock` and runs Composer's 
 ```bash
 cargo run --locked --bin ripht -- ext check --runtime-store .ripht/runtime/default --app .
 ```
+
+When `serve` fails its Composer preflight, compact and JSON diagnostics include a stable `reason_code` such as `composer_lock_missing`, `composer_not_found`, `composer_path_invalid`, `composer_spawn_failed`, `composer_exit_nonzero`, `composer_timeout`, or `composer_invalid_json`. Raw Composer stderr is not emitted by `serve`; use `ext check` or `doctor` for detailed diagnostics.
 
 Add `--json` after `list` or `check` for the versioned `ripht.cli` response envelope. The envelope contains `schema`, `schema_version`, `command`, `ok`, `data`, and `error`; failed checks return a nonzero exit status while keeping the diagnostic in JSON.
 
@@ -167,7 +185,7 @@ Expected: `pool tuning ok`.
 
 `HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, concurrent request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. `host_router` owns resolver dispatch, capability-safe static responses, sanitized refusal responses, and dynamic worker admission. Applications implement `RuntimeAdapter<DynamicRequest>` to project the resolved PHP request into a serializable worker payload and consume validated `PhpResponseEvent` values.
 
-`HostRouterConfig` requires a nonzero dynamic request-body limit; there is no default request-body limit. Ordinary (non-streaming) dynamic responses are buffered with a 128 MiB default cap, adjustable with `with_response_buffer_limit`. An optional, explicitly chosen absolute status path exposes sanitized JSON worker and queue state; no status route is installed by default.
+`HostRouterConfig` requires a nonzero dynamic request-body limit; there is no default request-body limit. Ordinary dynamic responses have a 128 MiB per-response cap, adjustable with `with_response_buffer_limit`. The router-wide aggregate budget defaults to that final per-response limit and can be overridden with `with_response_buffer_budget`; it measures logical body bytes retained by this `HostRouter`, fails fast with sanitized `503` responses when exhausted, and does not measure worker buffers, adapter retention, allocator capacity, process RSS, or another router's bodies. A non-`HEAD` response with a body-eligible `text/event-stream` content type uses the bounded streaming path and does not consume this ordinary-response budget; `HEAD`, `204`, `205`, and `304` responses retain their normal buffered/bodyless HTTP behavior. An optional, explicitly chosen absolute status path exposes sanitized JSON worker and queue state; no status route is installed by default.
 
 The library installs no signal handlers. SIGTERM-to-drain wiring — catching a signal and calling `HostControl`/`HostRuntime::shutdown` — is owned by the consuming host process.
 

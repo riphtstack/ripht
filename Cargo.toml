@@ -53,6 +53,8 @@ thiserror = "2"
 tokio = "1.48"
 tokio-util = "0.7"
 tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 tower = { version = "0.5", features = ["util"] }
 
 [dependencies]
@@ -66,7 +68,6 @@ http-body-util.workspace = true
 http-range.workspace = true
 httpdate.workspace = true
 http.workspace = true
-libc = "0.2"
 mime_guess.workspace = true
 percent-encoding.workspace = true
 ripht-php-sapi.workspace = true
@@ -79,6 +80,8 @@ strict-path.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { workspace = true, features = ["io"] }
 tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 tower.workspace = true
 
 [dev-dependencies]

@@ -1,19 +1,17 @@
 use std::collections::BTreeSet;
 use std::error::Error;
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode, ExitStatus, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-
 use axum::body::Body;
 use axum::http::{Method, Request};
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use command_group::{CommandGroup, GroupChild};
 use http_body_util::BodyExt;
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpResponseEvent,
@@ -26,6 +24,7 @@ use semver::Version as SemverVersion;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
+use tracing_subscriber::EnvFilter;
 
 mod composer;
 
@@ -88,9 +87,23 @@ struct ServeArgs {
     /// Composer executable or PHAR used for the application platform check.
     #[arg(long = "composer-bin", value_name = "PATH")]
     composer_bin: Option<PathBuf>,
+    /// Log output format; auto uses compact output on a TTY and JSON otherwise.
+    #[arg(long, value_enum, default_value_t = LogFormat::Auto)]
+    log_format: LogFormat,
+    /// Tracing filter directive, overriding `RUST_LOG` when provided.
+    #[arg(long, value_name = "DIRECTIVE")]
+    log_level: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum LogFormat {
+    Auto,
+    Compact,
+    Json,
 }
 
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct RuntimeArgs {
     #[command(subcommand)]
     command: Option<RuntimeCommand>,
@@ -285,19 +298,19 @@ struct DoctorData<'a> {
     runtime: &'a RuntimeProfileMetadata,
     composer: &'a composer::ComposerReport,
     worker_startup: &'static str,
-    worker_error: Option<String>,
-    application_probe: ApplicationProbeData,
+    worker_error: Option<&'a str>,
+    application_probe: ApplicationProbeData<'a>,
 }
 
 #[derive(Debug, Serialize)]
-struct ApplicationProbeData {
-    path: String,
+struct ApplicationProbeData<'a> {
+    path: &'a str,
     outcome: &'static str,
     status: Option<u16>,
     phase: Option<ProbePhase>,
     observed_status: Option<u16>,
     report_status: Option<u16>,
-    error: Option<String>,
+    error: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -310,6 +323,31 @@ impl std::fmt::Display for JsonAlreadyRendered {
 }
 
 impl Error for JsonAlreadyRendered {}
+
+#[derive(Debug)]
+struct ServeErrorRendered;
+
+impl std::fmt::Display for ServeErrorRendered {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("serve error was emitted through the configured logger")
+    }
+}
+
+impl Error for ServeErrorRendered {}
+
+#[derive(Debug)]
+struct ServeFailure {
+    reason_code: &'static str,
+    message: String,
+}
+
+impl std::fmt::Display for ServeFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for ServeFailure {}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct HostInit {
@@ -458,6 +496,30 @@ struct ProviderProbeOutput {
     stderr_truncated: bool,
 }
 
+struct ProviderProbeChild {
+    child: GroupChild,
+    armed: bool,
+}
+
+impl ProviderProbeChild {
+    fn new(child: GroupChild) -> Self {
+        Self { child, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ProviderProbeChild {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 struct PhpAdapter;
 
 impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
@@ -481,7 +543,9 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            if error.downcast_ref::<JsonAlreadyRendered>().is_none() {
+            if error.downcast_ref::<JsonAlreadyRendered>().is_none()
+                && error.downcast_ref::<ServeErrorRendered>().is_none()
+            {
                 eprintln!("error: {error}");
             }
             ExitCode::from(1)
@@ -491,19 +555,96 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
     match cli.command {
-        CommandKind::Serve(args) => run_serve(args),
+        CommandKind::Serve(args) => {
+            init_observability(args.log_format, args.log_level.as_deref())?;
+
+            match run_serve(args) {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let error_text = error.to_string().replace(['\r', '\n'], " | ");
+                    if let Some(failure) = error.downcast_ref::<ServeFailure>() {
+                        tracing::error!(
+                            target: "ripht::server",
+                            event = "server.error",
+                            error_code = "serve_failed",
+                            reason_code = failure.reason_code,
+                            error = %error_text,
+                            "ripht serve failed"
+                        );
+                    } else {
+                        tracing::error!(
+                            target: "ripht::server",
+                            event = "server.error",
+                            error_code = "serve_failed",
+                            error = %error_text,
+                            "ripht serve failed"
+                        );
+                    }
+                    Err(Box::new(ServeErrorRendered))
+                }
+            }
+        }
         CommandKind::Runtime(args) => run_runtime(*args),
         CommandKind::Ext(args) => run_ext(args),
         CommandKind::Doctor(args) => run_doctor(args),
     }
 }
 
+fn init_observability(
+    log_format: LogFormat,
+    log_level: Option<&str>,
+) -> Result<(), Box<dyn Error>> {
+    let stderr_is_terminal = std::io::stderr().is_terminal();
+    let format = resolve_log_format(log_format, stderr_is_terminal);
+    let filter = match log_level {
+        Some(level) => parse_log_filter(level)?,
+        None => match std::env::var("RUST_LOG") {
+            Ok(level) => parse_log_filter(&level)?,
+            Err(std::env::VarError::NotPresent) => EnvFilter::new("info"),
+            Err(error) => return Err(std::io::Error::other(error.to_string()).into()),
+        },
+    };
+
+    match format {
+        LogFormat::Auto => unreachable!("auto log format is resolved before subscriber setup"),
+        LogFormat::Compact => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(stderr_is_terminal)
+            .compact()
+            .try_init()
+            .map_err(|error| std::io::Error::other(error.to_string()))?,
+        LogFormat::Json => tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .json()
+            .flatten_event(true)
+            .with_current_span(false)
+            .with_span_list(false)
+            .try_init()
+            .map_err(|error| std::io::Error::other(error.to_string()))?,
+    }
+
+    Ok(())
+}
+
+fn parse_log_filter(value: &str) -> Result<EnvFilter, std::io::Error> {
+    EnvFilter::try_new(value)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error.to_string()))
+}
+
+fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat {
+    match format {
+        LogFormat::Auto if stderr_is_terminal => LogFormat::Compact,
+        LogFormat::Auto => LogFormat::Json,
+        format => format,
+    }
+}
+
 fn run_runtime(args: RuntimeArgs) -> Result<(), Box<dyn Error>> {
     if let Some(command) = args.command {
         return match command {
-            RuntimeCommand::Build(_build) if args.json => {
-                Err("--json is only valid for runtime inspection, not runtime build".into())
-            }
             RuntimeCommand::Build(build) => run_runtime_build(build),
         };
     }
@@ -721,47 +862,45 @@ fn validate_provider_options(
 
 fn run_provider_probe(path: &Path, args: &[&str]) -> Result<ProviderProbeOutput, Box<dyn Error>> {
     let mut command = Command::new(path);
-    #[cfg(unix)]
-    unsafe {
-        // SAFETY: this runs in the freshly spawned probe child before exec;
-        // assigning its own process group lets timeout cleanup target only
-        // this provider invocation and its descendants.
-        command.pre_exec(|| {
-            if libc::setpgid(0, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut child = command
+    let child = command
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .group_spawn()
         .map_err(|error| {
             format!(
                 "unable to inspect Consumer provider `{}`: {error}",
                 path.display()
             )
         })?;
+    let mut child = ProviderProbeChild::new(child);
     let stdout = child
+        .child
+        .inner()
         .stdout
         .take()
         .ok_or("provider probe stdout was not captured")?;
     let stderr = child
+        .child
+        .inner()
         .stderr
         .take()
         .ok_or("provider probe stderr was not captured")?;
     let stdout_reader = thread::spawn(move || read_bounded(stdout));
     let stderr_reader = thread::spawn(move || read_bounded(stderr));
     let deadline = Instant::now() + PROVIDER_PROBE_TIMEOUT;
-    let status = wait_for_provider(&mut child, deadline, path)?;
-    let (stdout, _) = stdout_reader
-        .join()
-        .map_err(|_| "provider stdout reader panicked")?;
-    let (stderr, stderr_truncated) = stderr_reader
-        .join()
-        .map_err(|_| "provider stderr reader panicked")?;
+    let status = wait_for_provider(&mut child.child, deadline, path);
+    let stdout = stdout_reader.join();
+    let stderr = stderr_reader.join();
+    let status = match status {
+        Ok(status) => {
+            child.disarm();
+            status
+        }
+        Err(error) => return Err(error),
+    };
+    let (stdout, _) = stdout.map_err(|_| "provider stdout reader panicked")?;
+    let (stderr, stderr_truncated) = stderr.map_err(|_| "provider stderr reader panicked")?;
 
     Ok(ProviderProbeOutput {
         status,
@@ -772,23 +911,37 @@ fn run_provider_probe(path: &Path, args: &[&str]) -> Result<ProviderProbeOutput,
 }
 
 fn wait_for_provider(
-    child: &mut Child,
+    child: &mut GroupChild,
     deadline: Instant,
     path: &Path,
 ) -> Result<ExitStatus, Box<dyn Error>> {
     loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status);
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                let cleanup_error = cleanup_provider(child);
+                return Err(match cleanup_error {
+                    Some(cleanup_error) => format!(
+                        "Consumer provider `{}` capability probe failed: {error}; cleanup failed: {cleanup_error}",
+                        path.display()
+                    ),
+                    None => format!(
+                        "Consumer provider `{}` capability probe failed: {error}",
+                        path.display()
+                    ),
+                }
+                .into());
+            }
         }
         if Instant::now() >= deadline {
-            #[cfg(unix)]
-            unsafe {
-                // SAFETY: the child created its own process group immediately
-                // before exec; the negative PID cannot target the parent.
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+            if let Some(error) = cleanup_provider(child) {
+                return Err(format!(
+                    "Consumer provider `{}` capability probe cleanup failed: {error}",
+                    path.display()
+                )
+                .into());
             }
-            let _ = child.kill();
-            let _ = child.wait();
             return Err(format!(
                 "Consumer provider `{}` capability probe timed out after {} seconds",
                 path.display(),
@@ -798,6 +951,12 @@ fn wait_for_provider(
         }
         thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn cleanup_provider(child: &mut GroupChild) -> Option<std::io::Error> {
+    let kill_error = child.kill().err();
+    let wait_error = child.wait().err();
+    wait_error.or(kill_error)
 }
 
 fn read_bounded(mut reader: impl Read) -> (Vec<u8>, bool) {
@@ -988,7 +1147,7 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
             ServeResolver::new(&app, &resolver_config)
                 .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))
         })
-        .and_then(|resolver| probe_application(&app, &bundle, resolver, args.probe_path.clone()));
+        .and_then(|resolver| probe_application(&app, &bundle, resolver, args.probe_path.as_str()));
     let worker_error = probe
         .as_ref()
         .err()
@@ -998,8 +1157,8 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
                 ProbePhase::WorkerCommand | ProbePhase::WorkerStartup
             )
         })
-        .map(ToString::to_string);
-    let application_probe_error = probe.as_ref().err().map(ToString::to_string);
+        .map(|error| error.message.as_str());
+    let application_probe_error = probe.as_ref().err().map(|error| error.message.as_str());
     let healthy = composer.is_satisfied() && probe.is_ok();
     let worker_startup = match probe.as_ref() {
         Ok(_) => "ok",
@@ -1008,7 +1167,7 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
     };
     let application_probe = match &probe {
         Ok(outcome) => ApplicationProbeData {
-            path: args.probe_path.clone(),
+            path: args.probe_path.as_str(),
             outcome: "ok",
             status: Some(outcome.http_status),
             phase: None,
@@ -1017,20 +1176,20 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
             error: None,
         },
         Err(error) => ApplicationProbeData {
-            path: args.probe_path.clone(),
+            path: args.probe_path.as_str(),
             outcome: "failed",
             status: None,
             phase: Some(error.phase),
             observed_status: error.observed_status,
             report_status: error.report_status,
-            error: Some(error.to_string()),
+            error: Some(error.message.as_str()),
         },
     };
     let data = DoctorData {
         runtime: bundle.metadata(),
         composer: &composer,
         worker_startup,
-        worker_error: worker_error.clone(),
+        worker_error,
         application_probe,
     };
     if args.json {
@@ -1049,17 +1208,19 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
         );
         print_profile(bundle.metadata());
     } else {
+        let mut details = Vec::new();
         if !composer.is_satisfied() {
-            print_composer_failure(&composer);
+            details.push(composer_failure_message(&composer));
         }
         if let Some(error) = worker_error {
-            println!("error: PHP worker unavailable: {error}");
+            details.push(format!("PHP worker unavailable: {error}"));
         }
         if let Some(error) = application_probe_error {
-            println!("error: application probe failed: {error}");
+            details.push(format!("application probe failed: {error}"));
         }
-        print_profile(bundle.metadata());
-        return Err("runtime doctor found unsatisfied requirements".into());
+        details.push(profile_message(bundle.metadata()));
+        details.push("runtime doctor found unsatisfied requirements".to_string());
+        return Err(details.join("\n").into());
     }
     Ok(())
 }
@@ -1092,8 +1253,16 @@ fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let bundle = RuntimeBundle::load_current(&args.runtime_store)?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {
-        print_composer_failure(&composer);
-        return Err("Composer platform check failed before serve startup".into());
+        return Err(Box::new(ServeFailure {
+            reason_code: composer.failure_code.map_or(
+                "composer_spawn_failed",
+                composer::ComposerFailureCode::as_str,
+            ),
+            message: format!(
+                "{}\nComposer platform check failed before serve startup",
+                composer_serve_failure_message(&composer)
+            ),
+        }));
     }
 
     ensure_consumer_provider(&bundle)?;
@@ -1130,6 +1299,7 @@ fn run_async_serve(
     runtime.block_on(async move {
         let listener = tokio::net::TcpListener::bind(&address).await?;
         let local_address = listener.local_addr()?;
+        let worker_count = commands.len();
         let host = Arc::new(HostRuntime::start(config, commands, host_init(&app), resolver).await?);
         let router = host_router(
             Arc::clone(&host),
@@ -1138,7 +1308,13 @@ fn run_async_serve(
                 NonZeroUsize::new(128 * 1024 * 1024).expect("nonzero body limit"),
             ),
         );
-        eprintln!("ripht listening on {local_address}");
+        tracing::info!(
+            target: "ripht::server",
+            event = "server.ready",
+            address = %local_address,
+            workers = worker_count,
+            "ripht listening on {local_address}"
+        );
         let graceful_shutdown = ripht_host::ShutdownRequest::graceful(
             Some("server signal".to_string()),
             Some(Duration::from_secs(5)),
@@ -1207,9 +1383,9 @@ fn probe_application(
     app: &Path,
     bundle: &RuntimeBundle,
     resolver: ServeResolver,
-    probe_path: String,
+    probe_path: &str,
 ) -> Result<ProbeOutcome, ProbeFailure> {
-    let plan = resolver.resolve(&ripht_host::ServeRequest::get(&probe_path));
+    let plan = resolver.resolve(&ripht_host::ServeRequest::get(probe_path));
     if !matches!(
         plan,
         ServePlan::PhpFrontController(_) | ServePlan::PhpScriptFile(_)
@@ -1262,7 +1438,7 @@ fn probe_application(
                 NonZeroUsize::new(128 * 1024 * 1024).expect("nonzero body limit"),
             ),
         );
-        let operation = execute_probe_request(router, &probe_path, completion_rx).await;
+        let operation = execute_probe_request(router, probe_path, completion_rx).await;
 
         let cleanup = cleanup_probe_host(&host).await;
 
@@ -1407,28 +1583,35 @@ struct ProbeOutcome {
 }
 
 fn print_profile(profile: &RuntimeProfileMetadata) {
-    println!(
-        "PHP {} ({:?}, {:?})",
-        profile.php_version(),
-        profile.sapi(),
-        profile.thread_model()
-    );
-    println!(
-        "target: {}/{}",
-        profile.target().os(),
-        profile.target().arch()
-    );
-    println!("provider: {}", profile.provenance().provider());
-    println!("fingerprint: {}", profile.runtime_fingerprint());
-    println!(
-        "extensions: {}",
-        profile
-            .extensions()
-            .iter()
-            .map(|entry| entry.name())
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
+    println!("{}", profile_message(profile));
+}
+
+fn profile_message(profile: &RuntimeProfileMetadata) -> String {
+    [
+        format!(
+            "PHP {} ({:?}, {:?})",
+            profile.php_version(),
+            profile.sapi(),
+            profile.thread_model()
+        ),
+        format!(
+            "target: {}/{}",
+            profile.target().os(),
+            profile.target().arch()
+        ),
+        format!("provider: {}", profile.provenance().provider()),
+        format!("fingerprint: {}", profile.runtime_fingerprint()),
+        format!(
+            "extensions: {}",
+            profile
+                .extensions()
+                .iter()
+                .map(|entry| entry.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    ]
+    .join("\n")
 }
 
 fn emit_json_response<T: Serialize>(
@@ -1497,22 +1680,43 @@ fn render_composer_check(
     } else if report.is_satisfied() {
         println!("ok: Composer platform check {}", report.summary());
     } else {
-        print_composer_failure(report);
+        return Err(composer_failure_message(report).into());
     }
 
-    if report.is_satisfied() {
-        Ok(())
-    } else {
-        Err("Composer platform check is not satisfied".into())
-    }
+    Ok(())
 }
 
-fn print_composer_failure(report: &composer::ComposerReport) {
-    println!("error: Composer platform check {}", report.summary());
+fn composer_failure_message(report: &composer::ComposerReport) -> String {
+    let mut lines = vec![format!("Composer platform check {}", report.summary())];
 
     if let Some(error) = &report.error {
-        println!("detail: {error}");
+        lines.push(format!("detail: {error}"));
     }
+
+    lines.join("\n")
+}
+
+fn composer_serve_failure_message(report: &composer::ComposerReport) -> String {
+    let lock = match report.lock {
+        composer::ComposerLockStatus::Used => "used",
+        composer::ComposerLockStatus::Missing => "missing",
+        composer::ComposerLockStatus::NotApplicable => "not_applicable",
+    };
+    let exit_code = report
+        .exit_code
+        .map_or_else(|| "none".to_string(), |code| code.to_string());
+    let reason_code = report.failure_code.map_or(
+        "composer_spawn_failed",
+        composer::ComposerFailureCode::as_str,
+    );
+
+    format!(
+        "Composer platform check {} (reason_code={reason_code}, lock={lock}, exit_code={exit_code}, timed_out={}, stdout_truncated={}, stderr_truncated={})",
+        report.summary(),
+        report.timed_out,
+        report.stdout_truncated,
+        report.stderr_truncated,
+    )
 }
 
 #[cfg(test)]
@@ -1563,29 +1767,60 @@ mod tests {
             .is_err()
         );
 
-        let error = run(Cli::try_parse_from([
-            "ripht",
-            "runtime",
-            "--json",
-            "build",
-            "--source",
-            ".",
-            "--ripht-source",
-            ".",
-        ])
-        .unwrap())
-        .unwrap_err();
-        assert!(error.to_string().contains("runtime build"));
+        for args in [
+            vec!["ripht", "runtime", "--json", "build"],
+            vec!["ripht", "runtime", "--runtime-store", "store", "build"],
+            vec!["ripht", "runtime", "build", "--json"],
+            vec!["ripht", "runtime", "build", "--runtime-store", "store"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+    }
+
+    #[test]
+    fn auto_logging_is_compact_for_terminals_and_json_for_pipes() {
+        assert!(matches!(
+            resolve_log_format(LogFormat::Auto, true),
+            LogFormat::Compact
+        ));
+        assert!(matches!(
+            resolve_log_format(LogFormat::Auto, false),
+            LogFormat::Json
+        ));
+        assert!(matches!(
+            resolve_log_format(LogFormat::Json, true),
+            LogFormat::Json
+        ));
+    }
+
+    #[test]
+    fn log_level_rejects_invalid_filter_directives() {
+        assert!(parse_log_filter("ripht::access=info").is_ok());
+        assert!(parse_log_filter("ripht::access=not-a-level").is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn provider_timeout_reaps_the_owned_child() {
-        let mut child = Command::new("sh").args(["-c", "sleep 60"]).spawn().unwrap();
+        let mut child = Command::new("sh")
+            .args(["-c", "sleep 60"])
+            .group_spawn()
+            .unwrap();
 
         let result = wait_for_provider(&mut child, Instant::now(), Path::new("provider"));
 
         assert!(result.is_err());
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn provider_timeout_reaps_descendants_and_joins_readers() {
+        let started = Instant::now();
+
+        let result = run_provider_probe(Path::new("sh"), &["-c", "sleep 60 & wait"]);
+
+        assert!(result.is_err());
+        assert!(started.elapsed() < PROVIDER_PROBE_TIMEOUT + Duration::from_secs(5));
     }
 }

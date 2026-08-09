@@ -15,8 +15,8 @@ use tempfile::tempdir;
 
 fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Value {
     assert!(
-        !String::from_utf8_lossy(&output.stderr).contains("error:"),
-        "JSON mode emitted a duplicate human error: {}",
+        output.stderr.is_empty(),
+        "JSON mode emitted stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
@@ -34,6 +34,14 @@ fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Value {
     assert_eq!(report["schema_version"], 1);
     assert_eq!(report["command"], command);
     assert_eq!(report["ok"], ok);
+    if ok {
+        assert!(!report["data"].is_null());
+        assert!(report["error"].is_null());
+    } else {
+        assert!(!report["error"].is_null());
+        assert!(report["error"]["code"].is_string());
+        assert!(report["error"]["message"].is_string());
+    }
     report
 }
 
@@ -319,6 +327,25 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
     assert_eq!(extension_report["error"]["code"], "runtime_load_failed");
 }
 
+#[test]
+fn runtime_inspection_flags_are_rejected_before_provider_execution() {
+    for args in [
+        vec!["runtime", "--json", "build"],
+        vec!["runtime", "--runtime-store", "store", "build"],
+        vec!["runtime", "build", "--json"],
+        vec!["runtime", "build", "--runtime-store", "store"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+            .args(args)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+        assert!(!output.stderr.is_empty());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn doctor_json_reports_a_missing_lock_file() {
@@ -347,6 +374,37 @@ fn doctor_json_reports_a_missing_lock_file() {
     let report = json_report(&output, "doctor", false);
     assert_eq!(report["data"]["composer"]["status"], "failed");
     assert_eq!(report["data"]["composer"]["lock"], "missing");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_human_failures_use_stderr_without_profile_stdout() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle(&generation);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "doctor",
+            "--runtime-store",
+            store.to_str().unwrap(),
+            app.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("composer.lock is required"));
+    assert!(stderr.contains("runtime doctor found unsatisfied requirements"));
+    assert_eq!(stderr.matches("error:").count(), 1);
 }
 
 #[cfg(unix)]
@@ -607,6 +665,97 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
 
 #[cfg(unix)]
 #[test]
+fn ext_check_json_reports_a_missing_lock() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle(&generation);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+
+    let app = temp.path().join("app");
+    fs::create_dir(&app).unwrap();
+    fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "ext",
+            "check",
+            "--json",
+            "--runtime-store",
+            store.to_str().unwrap(),
+            "--app",
+            app.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let report = json_report(&output, "ext.check", false);
+    assert_eq!(report["data"]["composer"]["status"], "failed");
+    assert_eq!(report["data"]["composer"]["lock"], "missing");
+    assert_eq!(report["error"]["code"], "composer_unsatisfied");
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_json_redacts_external_composer_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle(&generation);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(app.join("composer.json"), r#"{"require":{"php":"^8.5"}}"#).unwrap();
+    fs::write(app.join("composer.lock"), "{}").unwrap();
+    let composer = temp.path().join("composer");
+    fs::write(
+        &composer,
+        "#!/bin/sh\nprintf 'password=secret-composer-value\\n' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&composer).unwrap().permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&composer, permissions).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "serve",
+            "--log-format",
+            "json",
+            "--runtime-store",
+            store.to_str().unwrap(),
+            "--composer-bin",
+            composer.to_str().unwrap(),
+            "--addr",
+            "127.0.0.1:0",
+            app.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("secret-composer-value"));
+    let event: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert_eq!(event["event"], "server.error");
+    assert_eq!(event["error_code"], "serve_failed");
+    assert_eq!(event["reason_code"], "composer_exit_nonzero");
+    assert!(
+        event["error"]
+            .as_str()
+            .unwrap()
+            .contains("stderr_truncated=false")
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn serve_rejects_a_missing_lock_before_binding() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
@@ -632,8 +781,30 @@ fn serve_rejects_a_missing_lock_before_binding() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("composer.lock is required"));
-    assert!(!String::from_utf8_lossy(&output.stdout).contains("listening"));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("lock=missing"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("listening"));
+
+    let json_output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "serve",
+            "--log-format",
+            "json",
+            "--runtime-store",
+            store.to_str().unwrap(),
+            "--addr",
+            "127.0.0.1:0",
+            app.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!json_output.status.success());
+    assert!(json_output.stdout.is_empty());
+    let event: serde_json::Value = serde_json::from_slice(&json_output.stderr).unwrap();
+    assert_eq!(event["event"], "server.error");
+    assert_eq!(event["error_code"], "serve_failed");
+    assert_eq!(event["reason_code"], "composer_lock_missing");
+    assert!(event["error"].as_str().unwrap().contains("lock=missing"));
 }
 
 #[cfg(unix)]
@@ -750,7 +921,12 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
     let (ready_tx, ready_rx) = mpsc::channel();
     std::thread::spawn(move || {
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(address) = line.strip_prefix("ripht listening on ") {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if event["event"] == "server.ready"
+                && let Some(address) = event["address"].as_str()
+            {
                 let _ = ready_tx.send(address.to_string());
                 return;
             }

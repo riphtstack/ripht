@@ -13,4 +13,6 @@ Options:
       --workers <WORKERS>              Number of PHP worker processes [default: 1]
       --dev                            Include Composer require-dev platform requirements
       --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
+      --log-format <LOG_FORMAT>        Log output format; auto uses compact output on a TTY and JSON otherwise [default: auto] [possible values: auto, compact, json]
+      --log-level <DIRECTIVE>          Tracing filter directive, overriding `RUST_LOG` when provided
   -h, --help                           Print help

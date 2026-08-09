@@ -32,6 +32,31 @@ pub(crate) enum ComposerLockStatus {
     NotApplicable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ComposerFailureCode {
+    LockMissing,
+    NotFound,
+    PathInvalid,
+    SpawnFailed,
+    ExitNonzero,
+    Timeout,
+    InvalidJson,
+}
+
+impl ComposerFailureCode {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::LockMissing => "composer_lock_missing",
+            Self::NotFound => "composer_not_found",
+            Self::PathInvalid => "composer_path_invalid",
+            Self::SpawnFailed => "composer_spawn_failed",
+            Self::ExitNonzero => "composer_exit_nonzero",
+            Self::Timeout => "composer_timeout",
+            Self::InvalidJson => "composer_invalid_json",
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct ComposerReport {
     pub(crate) status: ComposerStatus,
@@ -43,6 +68,8 @@ pub(crate) struct ComposerReport {
     pub(crate) timed_out: bool,
     pub(crate) stdout_truncated: bool,
     pub(crate) stderr_truncated: bool,
+    #[serde(skip)]
+    pub(crate) failure_code: Option<ComposerFailureCode>,
 }
 
 impl ComposerReport {
@@ -100,12 +127,13 @@ pub(crate) fn check(
             timed_out: false,
             stdout_truncated: false,
             stderr_truncated: false,
+            failure_code: Some(ComposerFailureCode::LockMissing),
         };
     }
 
     let mut invocation = match resolve_composer(app, composer_bin, bundle.php_executable()) {
         Ok(invocation) => invocation,
-        Err(error) => {
+        Err((failure_code, error)) => {
             return ComposerReport {
                 status: ComposerStatus::Error,
                 lock: ComposerLockStatus::Used,
@@ -116,6 +144,7 @@ pub(crate) fn check(
                 timed_out: false,
                 stdout_truncated: false,
                 stderr_truncated: false,
+                failure_code: Some(failure_code),
             };
         }
     };
@@ -147,6 +176,7 @@ pub(crate) fn check(
             timed_out: false,
             stdout_truncated: false,
             stderr_truncated: false,
+            failure_code: Some(ComposerFailureCode::SpawnFailed),
         },
     }
 }
@@ -155,6 +185,15 @@ async fn run_composer(
     invocation: ComposerInvocation,
     app: &Path,
     dev: bool,
+) -> Result<ComposerReport, std::io::Error> {
+    run_composer_with_timeout(invocation, app, dev, COMPOSER_TIMEOUT).await
+}
+
+async fn run_composer_with_timeout(
+    invocation: ComposerInvocation,
+    app: &Path,
+    dev: bool,
+    timeout: Duration,
 ) -> Result<ComposerReport, std::io::Error> {
     let mut command = Command::new(invocation.program);
     command
@@ -178,31 +217,34 @@ async fn run_composer(
     let stdout_task = tokio::spawn(capture_bounded(stdout, COMPOSER_STDOUT_LIMIT));
     let stderr_task = tokio::spawn(capture_bounded(stderr, COMPOSER_STDERR_LIMIT));
 
-    let status = match tokio::time::timeout(COMPOSER_TIMEOUT, child.wait()).await {
-        Ok(status) => status?,
+    let status = match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            let _ = join_capture_tasks(stdout_task, stderr_task).await;
+            return Err(error);
+        }
         Err(_) => {
             child.kill().await?;
-            let _ = stdout_task.await;
-            let _ = stderr_task.await;
+            let captured = join_capture_tasks(stdout_task, stderr_task).await?;
             return Ok(ComposerReport {
                 status: ComposerStatus::Error,
                 lock: ComposerLockStatus::Used,
                 dev,
                 details: None,
-                error: Some("Composer timed out after 60 seconds".to_string()),
+                error: Some(format!(
+                    "Composer timed out after {} seconds",
+                    timeout.as_secs()
+                )),
                 exit_code: None,
                 timed_out: true,
-                stdout_truncated: false,
-                stderr_truncated: false,
+                stdout_truncated: captured.0.truncated,
+                stderr_truncated: captured.1.truncated,
+                failure_code: Some(ComposerFailureCode::Timeout),
             });
         }
     };
-    let stdout = stdout_task
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))??;
-    let stderr = stderr_task
-        .await
-        .map_err(|error| std::io::Error::other(error.to_string()))??;
+    let (stdout, stderr) = join_capture_tasks(stdout_task, stderr_task).await?;
     let details = serde_json::from_slice(&stdout.bytes).ok();
     let stderr_text = bounded_text(&stderr.bytes);
     let exit_code = status.code();
@@ -222,6 +264,7 @@ async fn run_composer(
             timed_out: false,
             stdout_truncated: stdout.truncated,
             stderr_truncated: stderr.truncated,
+            failure_code: Some(ComposerFailureCode::ExitNonzero),
         });
     }
 
@@ -236,6 +279,7 @@ async fn run_composer(
             timed_out: false,
             stdout_truncated: stdout.truncated,
             stderr_truncated: stderr.truncated,
+            failure_code: Some(ComposerFailureCode::InvalidJson),
         });
     }
 
@@ -249,7 +293,26 @@ async fn run_composer(
         timed_out: false,
         stdout_truncated: stdout.truncated,
         stderr_truncated: stderr.truncated,
+        failure_code: None,
     })
+}
+
+async fn join_capture_tasks(
+    stdout_task: tokio::task::JoinHandle<Result<CapturedOutput, std::io::Error>>,
+    stderr_task: tokio::task::JoinHandle<Result<CapturedOutput, std::io::Error>>,
+) -> Result<(CapturedOutput, CapturedOutput), std::io::Error> {
+    let stdout = stdout_task
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let stderr = stderr_task
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+
+    Ok((stdout?, stderr?))
+}
+
+enum ComposerResolutionFailure {
+    PathInvalid(String),
 }
 
 async fn capture_bounded<R: AsyncRead + Unpin>(
@@ -276,12 +339,16 @@ fn resolve_composer(
     app: &Path,
     explicit: Option<&Path>,
     php: &Path,
-) -> Result<ComposerInvocation, String> {
+) -> Result<ComposerInvocation, (ComposerFailureCode, String)> {
     if let Some(path) = explicit {
-        return invocation_for_path(
-            absolute_path(&env::current_dir().map_err(|e| e.to_string())?, path),
-            php,
-        );
+        let cwd = env::current_dir().map_err(|error| {
+            (
+                ComposerFailureCode::PathInvalid,
+                format!("failed to resolve Composer path: {error}"),
+            )
+        })?;
+        return invocation_for_path(absolute_path(&cwd, path), php)
+            .map_err(|error| (error.code(), error.to_string()));
     }
 
     let local = app.join("composer.phar");
@@ -298,24 +365,30 @@ fn resolve_composer(
         .map(|directory| directory.join("composer"))
         .find(|path| is_executable_file(path))
         .ok_or_else(|| {
-            "Composer was not found on PATH; install Composer or pass --composer-bin PATH"
-                .to_string()
+            (
+                ComposerFailureCode::NotFound,
+                "Composer was not found on PATH; install Composer or pass --composer-bin PATH"
+                    .to_string(),
+            )
         })?;
-    invocation_for_path(path, php)
+    invocation_for_path(path, php).map_err(|error| (error.code(), error.to_string()))
 }
 
-fn invocation_for_path(path: PathBuf, php: &Path) -> Result<ComposerInvocation, String> {
+fn invocation_for_path(
+    path: PathBuf,
+    php: &Path,
+) -> Result<ComposerInvocation, ComposerResolutionFailure> {
     if !path.is_file() {
-        return Err(format!(
+        return Err(ComposerResolutionFailure::PathInvalid(format!(
             "Composer executable is not a file: {}",
             path.display()
-        ));
+        )));
     }
     let path = fs::canonicalize(&path).map_err(|error| {
-        format!(
+        ComposerResolutionFailure::PathInvalid(format!(
             "failed to resolve Composer executable {}: {error}",
             path.display()
-        )
+        ))
     })?;
     if is_executable_file(&path) {
         Ok(ComposerInvocation {
@@ -330,6 +403,22 @@ fn invocation_for_path(path: PathBuf, php: &Path) -> Result<ComposerInvocation, 
     }
 }
 
+impl ComposerResolutionFailure {
+    fn code(&self) -> ComposerFailureCode {
+        match self {
+            Self::PathInvalid(_) => ComposerFailureCode::PathInvalid,
+        }
+    }
+}
+
+impl std::fmt::Display for ComposerResolutionFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PathInvalid(error) => formatter.write_str(error),
+        }
+    }
+}
+
 fn report(status: ComposerStatus, lock: ComposerLockStatus, dev: bool) -> ComposerReport {
     ComposerReport {
         status,
@@ -341,6 +430,7 @@ fn report(status: ComposerStatus, lock: ComposerLockStatus, dev: bool) -> Compos
         timed_out: false,
         stdout_truncated: false,
         stderr_truncated: false,
+        failure_code: None,
     }
 }
 
@@ -371,4 +461,62 @@ fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
 
 fn bounded_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_codes_match_the_serve_contract() {
+        assert_eq!(
+            ComposerFailureCode::LockMissing.as_str(),
+            "composer_lock_missing"
+        );
+        assert_eq!(ComposerFailureCode::NotFound.as_str(), "composer_not_found");
+        assert_eq!(
+            ComposerFailureCode::PathInvalid.as_str(),
+            "composer_path_invalid"
+        );
+        assert_eq!(
+            ComposerFailureCode::SpawnFailed.as_str(),
+            "composer_spawn_failed"
+        );
+        assert_eq!(
+            ComposerFailureCode::ExitNonzero.as_str(),
+            "composer_exit_nonzero"
+        );
+        assert_eq!(ComposerFailureCode::Timeout.as_str(), "composer_timeout");
+        assert_eq!(
+            ComposerFailureCode::InvalidJson.as_str(),
+            "composer_invalid_json"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timed_out_composer_reports_the_typed_timeout_code() {
+        let app = tempfile::tempdir().unwrap();
+        let invocation = ComposerInvocation {
+            program: PathBuf::from("sh"),
+            args: vec!["-c".to_string(), "sleep 60".to_string()],
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+
+        let report = runtime
+            .block_on(run_composer_with_timeout(
+                invocation,
+                app.path(),
+                false,
+                Duration::from_millis(20),
+            ))
+            .unwrap();
+
+        assert_eq!(report.failure_code, Some(ComposerFailureCode::Timeout));
+        assert!(report.timed_out);
+    }
 }

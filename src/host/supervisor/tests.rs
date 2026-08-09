@@ -13,6 +13,7 @@ use super::{
     handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
     send_stop,
 };
+use crate::access::ObserverLease;
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
 use crate::host::{
     AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
@@ -73,7 +74,6 @@ fn deadline_runtime(
         slot_tasks: JoinSet::new(),
         slot_owners: BTreeMap::new(),
         task_slots: HashMap::new(),
-        next_request_id: 0,
         operations: OperationAllocator::default(),
         active_cancellations: BTreeMap::new(),
         idle_since: BTreeMap::new(),
@@ -124,6 +124,7 @@ fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
         cancelled,
         completion,
         worker_control: None,
+        observer: ObserverLease::new(None),
         _permit: capacity.try_acquire().expect("admission permit"),
         deadline,
     }
@@ -389,7 +390,6 @@ fn runtime_with_real_children(
         slot_tasks,
         slot_owners,
         task_slots,
-        next_request_id: 0,
         operations: OperationAllocator::default(),
         active_cancellations: BTreeMap::new(),
         idle_since: (0..count.get())
@@ -1002,6 +1002,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
                 cancelled,
                 completion,
                 worker_control: None,
+                observer: ObserverLease::new(None),
                 _permit: permit,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(1),
             },
@@ -1236,7 +1237,6 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         slot_tasks: JoinSet::new(),
         slot_owners: BTreeMap::new(),
         task_slots: HashMap::new(),
-        next_request_id: 0,
         operations,
         active_cancellations: cancellations,
         idle_since,

@@ -59,6 +59,7 @@
 //! The host owns PHP request routing, worker lifecycle, static assets, and
 //! shutdown policy; the SAPI crate owns the embedded engine boundary.
 
+mod access;
 mod config;
 mod control;
 mod host;

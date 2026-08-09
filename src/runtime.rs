@@ -927,6 +927,8 @@ pub enum RuntimeError {
     RequestFrame(crate::PhpRequestFrameError),
     /// A host response adapter could not project a worker response.
     ResponseProjection(&'static str),
+    /// The router's aggregate ordinary-response buffer budget is exhausted.
+    ResponseBufferExhausted,
     /// Encoded worker request exceeds the transport frame limit.
     RequestPayloadTooLarge {
         /// Encoded request length.
@@ -1039,6 +1041,9 @@ impl std::fmt::Display for RuntimeError {
             Self::RequestFrame(error) => write!(formatter, "PHP request mapping failed: {error}"),
             Self::ResponseProjection(message) => {
                 write!(formatter, "PHP response mapping failed: {message}")
+            }
+            Self::ResponseBufferExhausted => {
+                formatter.write_str("ordinary response buffer budget is exhausted")
             }
             Self::RequestPayloadTooLarge { length, limit } => write!(
                 formatter,

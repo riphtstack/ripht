@@ -1,9 +1,12 @@
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -17,6 +20,11 @@ use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
+use tracing::Subscriber;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
 
 #[derive(Clone, Serialize)]
 struct TestInit {
@@ -26,6 +34,107 @@ struct TestInit {
 #[derive(Serialize)]
 struct TestPayload {
     path: String,
+}
+
+#[derive(Clone, Default)]
+struct AccessCapture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
+
+type AccessEvents = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+
+static ACCESS_CAPTURE: OnceLock<AccessEvents> = OnceLock::new();
+static ACCESS_CAPTURE_INIT: OnceLock<()> = OnceLock::new();
+
+impl<S> Layer<S> for AccessCapture
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+        if event.metadata().target() != "ripht::access" {
+            return;
+        }
+        let mut fields = BTreeMap::new();
+        event.record(&mut AccessFieldCapture(&mut fields));
+        self.0.lock().expect("access capture lock").push(fields);
+    }
+}
+
+struct AccessFieldCapture<'a>(&'a mut BTreeMap<String, String>);
+
+impl Visit for AccessFieldCapture<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+}
+
+fn access_events() -> AccessEvents {
+    let events = ACCESS_CAPTURE
+        .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+        .clone();
+    ACCESS_CAPTURE_INIT.get_or_init(|| {
+        let subscriber = tracing_subscriber::registry().with(AccessCapture(events.clone()));
+        tracing::subscriber::set_global_default(subscriber).expect("install access subscriber");
+    });
+    events
+}
+
+fn unique_access_prefix(label: &str) -> String {
+    static NEXT_ACCESS_PREFIX: AtomicU64 = AtomicU64::new(1);
+
+    format!(
+        "/{label}-{}-{}",
+        std::process::id(),
+        NEXT_ACCESS_PREFIX.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn access_events_for(prefix: &str) -> Vec<BTreeMap<String, String>> {
+    access_events()
+        .lock()
+        .expect("access capture lock")
+        .iter()
+        .filter(|event| {
+            event
+                .get("path")
+                .is_some_and(|path| path.starts_with(prefix))
+        })
+        .cloned()
+        .collect()
+}
+
+async fn wait_for_access_event<F>(prefix: &str, predicate: F) -> BTreeMap<String, String>
+where
+    F: Fn(&BTreeMap<String, String>) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = access_events_for(prefix)
+                .into_iter()
+                .find(|event| predicate(event))
+            {
+                return event;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("access event")
 }
 
 struct TextAdapter {
@@ -338,6 +447,15 @@ fn resolver(temp: &TempDir) -> ServeResolver {
     std::fs::write(public.join("asset.txt.gz"), "gzip-http").expect("gzip asset");
 
     ServeResolver::new(temp.path(), &ResolverConfig::default()).expect("resolver")
+}
+
+fn resolver_with_access_prefix(temp: &TempDir, prefix: &str) -> ServeResolver {
+    let resolver = resolver(temp);
+    let relative = prefix.trim_start_matches('/');
+    let directory = temp.path().join("public").join(relative);
+    std::fs::create_dir_all(&directory).expect("access directory");
+    std::fs::write(directory.join("asset.txt"), "static-http").expect("access asset");
+    resolver
 }
 
 async fn request(address: std::net::SocketAddr, path: &str) -> String {
@@ -664,6 +782,132 @@ async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit
     let follow_up = request(address, "/ordinary").await;
     assert!(follow_up.starts_with("HTTP/1.1 201"));
     assert!(follow_up.ends_with("ordinary"));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn ordinary_response_lease_releases_at_exact_body_boundary_after_drain() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "response-buffer-boundary",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let router_config =
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .with_response_buffer_budget(NonZeroUsize::new(8).expect("exact response budget"));
+    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
+
+    let first = request(address, "/ordinary").await;
+    assert!(first.starts_with("HTTP/1.1 201"));
+    assert!(first.ends_with("ordinary"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let second = request(address, "/ordinary").await;
+    assert!(second.starts_with("HTTP/1.1 201"));
+    assert!(second.ends_with("ordinary"));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() {
+    access_events();
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(2, 2, Duration::from_secs(5)),
+            vec![command(&marker), command(&marker)],
+            TestInit {
+                application: "response-buffer-budget",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let router_config =
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .with_response_buffer_budget(
+                NonZeroUsize::new(8 * 1024 * 1024).expect("aggregate response budget"),
+            );
+    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
+
+    let mut held = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("held response connection");
+    held.write_all(
+        b"GET /ordinary-disconnect HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .expect("held response request");
+    let headers = read_until(&mut held, b"\r\n\r\n").await;
+    assert!(
+        headers.starts_with(b"HTTP/1.1 200"),
+        "held response headers: {}",
+        String::from_utf8_lossy(&headers)
+    );
+    wait_for_marker(&marker, "ordinary_response_end").await;
+    assert!(
+        !marker_contains(&marker, "ordinary_client_closed"),
+        "worker must complete before the slow client releases the body"
+    );
+
+    let started = std::time::Instant::now();
+    let rejected = request(address, "/budget-overload").await;
+    assert!(rejected.starts_with("HTTP/1.1 503"));
+    assert!(rejected.ends_with("dynamic response unavailable\n"));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    let access_event = wait_for_access_event("/budget-overload", |event| {
+        event
+            .get("path")
+            .is_some_and(|path| path == "/budget-overload")
+            && event.get("status").is_some_and(|status| status == "503")
+            && event
+                .get("outcome")
+                .is_some_and(|outcome| outcome == "response_buffer_exhausted")
+    })
+    .await;
+    assert_eq!(
+        access_event.get("schema"),
+        Some(&"ripht.access".to_string())
+    );
+    assert_eq!(
+        access_event.get("event"),
+        Some(&"request.complete".to_string())
+    );
+    assert_eq!(
+        access_event.get("route_kind"),
+        Some(&"front_controller".to_string())
+    );
+
+    drop(held);
+    wait_for_marker(&marker, "ordinary_client_closed").await;
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let recovered = request(address, "/ordinary").await;
+    assert!(recovered.starts_with("HTTP/1.1 201"));
+    assert!(recovered.ends_with("ordinary"));
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -1048,7 +1292,12 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
         .await
         .expect("runtime"),
     );
-    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let router_config =
+        HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("request body limit"))
+            .with_response_buffer_budget(
+                NonZeroUsize::new(1024).expect("aggregate response budget"),
+            );
+    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
         .expect("connect");
@@ -1404,6 +1653,77 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn production_router_emits_one_redacted_access_event_per_request() {
+    let prefix = unique_access_prefix("access-log");
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 2, Duration::from_secs(1)),
+            vec![command(&marker)],
+            TestInit {
+                application: "access-log",
+            },
+            resolver_with_access_prefix(&temp, &prefix),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
+        .with_status_path(format!("{prefix}/_ripht/status"))
+        .expect("status path");
+    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
+
+    let static_response = request(address, &format!("{prefix}/asset.txt?token=secret")).await;
+    assert!(static_response.starts_with("HTTP/1.1 200"));
+    let status_response = request(address, &format!("{prefix}/_ripht/status")).await;
+    assert!(status_response.starts_with("HTTP/1.1 200"));
+    let php_response = request(address, &format!("{prefix}/ordinary?token=secret")).await;
+    assert!(php_response.starts_with("HTTP/1.1 200"));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+
+    let events = access_events_for(&prefix);
+    assert_eq!(events.len(), 3, "one completion event per HTTP request");
+    let request_ids = events
+        .iter()
+        .map(|event| event.get("request_id").expect("request id"))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(request_ids.len(), 3);
+    assert!(events.iter().all(|event| {
+        event.get("schema") == Some(&"ripht.access".to_string())
+            && event.get("event") == Some(&"request.complete".to_string())
+            && event
+                .get("response_bytes")
+                .is_some_and(|value| value != "0")
+            && event
+                .get("path")
+                .is_some_and(|path| !path.contains("secret"))
+    }));
+    assert!(events.iter().any(|event| {
+        event.get("route_kind") == Some(&"static".to_string())
+            && event.get("path") == Some(&format!("{prefix}/asset.txt"))
+    }));
+    assert!(events.iter().any(|event| {
+        event.get("route_kind") == Some(&"status".to_string())
+            && event.get("path") == Some(&format!("{prefix}/_ripht/status"))
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(
+            event.get("route_kind").map(String::as_str),
+            Some("front_controller" | "script_file")
+        ) && event.get("php_success").is_some()
+    }));
 }
 
 #[tokio::test]
