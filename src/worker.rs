@@ -4,11 +4,11 @@
 //! (head → body/flush → response end or abort → request done) and exact
 //! request and worker identity on every frame.
 
-use crate::protocol::{ProtocolError, WorkerIdentity, WorkerResponseFrame};
+use crate::protocol::{ProtocolError, WireWorkerIdentity, WorkerResponseFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Valid response-frame sequence phase.
-pub enum ResponsePhase {
+pub(crate) enum ResponsePhase {
     /// No response headers have arrived.
     AwaitingHead,
     /// Headers arrived and zero or more body frames may follow.
@@ -23,15 +23,15 @@ pub enum ResponsePhase {
 
 #[derive(Debug)]
 /// Validator for one leased worker response sequence.
-pub struct ResponseSequence {
+pub(crate) struct ResponseSequence {
     request_id: u64,
-    worker: WorkerIdentity,
+    worker: WireWorkerIdentity,
     phase: ResponsePhase,
 }
 
 impl ResponseSequence {
     /// Starts validation for one request and exact worker generation.
-    pub fn new(request_id: u64, worker: WorkerIdentity) -> Self {
+    pub(crate) fn new(request_id: u64, worker: WireWorkerIdentity) -> Self {
         Self {
             request_id,
             worker,
@@ -40,10 +40,6 @@ impl ResponseSequence {
     }
 
     /// Returns the last accepted sequence phase.
-    pub fn phase(&self) -> ResponsePhase {
-        self.phase
-    }
-
     /// Validates and applies the next response frame.
     ///
     /// # Errors
@@ -54,7 +50,10 @@ impl ResponseSequence {
     ///   worker generation.
     /// - [`ProtocolError::FrameOrder`] — the frame kind is not valid at the
     ///   current sequence phase.
-    pub fn accept(&mut self, frame: &WorkerResponseFrame) -> Result<ResponsePhase, ProtocolError> {
+    pub(crate) fn accept(
+        &mut self,
+        frame: &WorkerResponseFrame,
+    ) -> Result<ResponsePhase, ProtocolError> {
         if frame.request_id() != self.request_id {
             return Err(ProtocolError::RequestIdentity {
                 expected: self.request_id,
@@ -104,7 +103,7 @@ impl ResponseSequence {
     }
 
     /// Reports whether the worker completed post-response cleanup and is reusable.
-    pub fn is_reusable(&self) -> bool {
+    pub(crate) fn is_reusable(&self) -> bool {
         self.phase == ResponsePhase::Complete
     }
 }
@@ -122,7 +121,7 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::WorkerExecutionReport;
+    use crate::protocol::{WireWorkerIdentity as WorkerIdentity, WorkerExecutionReport};
     use std::num::{NonZeroU32, NonZeroU64};
 
     fn identity() -> WorkerIdentity {

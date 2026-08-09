@@ -159,30 +159,30 @@ impl PhpResponseEvent {
             } => Self::Head {
                 status: *status,
                 headers: headers.clone(),
-                shutdown: shutdown.as_ref().map(Into::into),
+                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
             WorkerResponseFrame::Body { bytes, .. } => Self::Body {
                 bytes: bytes.clone(),
             },
             WorkerResponseFrame::Flush { .. } => Self::Flush,
             WorkerResponseFrame::ResponseEnd { shutdown, .. } => Self::ResponseEnd {
-                shutdown: shutdown.as_ref().map(Into::into),
+                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
             WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
-                reason: (*reason).into(),
+                reason: PhpAbortReason::from_wire(*reason),
             },
             WorkerResponseFrame::RequestDone {
                 report, shutdown, ..
             } => Self::RequestDone {
-                report: report.into(),
-                shutdown: shutdown.as_ref().map(Into::into),
+                report: PhpExecutionReport::from_wire(report),
+                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
         }
     }
 }
 
-impl From<&ripht_php_worker::ShutdownRelay> for PhpShutdownState {
-    fn from(value: &ripht_php_worker::ShutdownRelay) -> Self {
+impl PhpShutdownState {
+    pub(crate) fn from_wire(value: &ripht_php_worker::ShutdownRelay) -> Self {
         Self {
             reason: value.reason.clone(),
             source: value.source.clone(),
@@ -194,8 +194,8 @@ impl From<&ripht_php_worker::ShutdownRelay> for PhpShutdownState {
     }
 }
 
-impl From<ripht_php_worker::WorkerAbortReason> for PhpAbortReason {
-    fn from(value: ripht_php_worker::WorkerAbortReason) -> Self {
+impl PhpAbortReason {
+    pub(crate) fn from_wire(value: ripht_php_worker::WorkerAbortReason) -> Self {
         match value {
             ripht_php_worker::WorkerAbortReason::ClientClosed => Self::ClientClosed,
             ripht_php_worker::WorkerAbortReason::SinkFailure => Self::SinkFailure,
@@ -205,8 +205,8 @@ impl From<ripht_php_worker::WorkerAbortReason> for PhpAbortReason {
     }
 }
 
-impl From<ripht_php_worker::WorkerMessageLevel> for PhpMessageLevel {
-    fn from(value: ripht_php_worker::WorkerMessageLevel) -> Self {
+impl PhpMessageLevel {
+    pub(crate) fn from_wire(value: ripht_php_worker::WorkerMessageLevel) -> Self {
         match value {
             ripht_php_worker::WorkerMessageLevel::Emergency => Self::Emergency,
             ripht_php_worker::WorkerMessageLevel::Alert => Self::Alert,
@@ -220,8 +220,8 @@ impl From<ripht_php_worker::WorkerMessageLevel> for PhpMessageLevel {
     }
 }
 
-impl From<&ripht_php_worker::WorkerExecutionReport> for PhpExecutionReport {
-    fn from(value: &ripht_php_worker::WorkerExecutionReport) -> Self {
+impl PhpExecutionReport {
+    pub(crate) fn from_wire(value: &ripht_php_worker::WorkerExecutionReport) -> Self {
         Self {
             status_code: value.status_code,
             exit_status: value.exit_status,
@@ -231,12 +231,12 @@ impl From<&ripht_php_worker::WorkerExecutionReport> for PhpExecutionReport {
             client_closed: value.client_closed,
             timed_out: value.timed_out,
             post_finish_duration_ns: value.post_finish_duration_ns,
-            abort_reason: value.abort_reason.map(Into::into),
+            abort_reason: value.abort_reason.map(PhpAbortReason::from_wire),
             messages: value
                 .messages
                 .iter()
                 .map(|message| PhpExecutionMessage {
-                    level: message.level.into(),
+                    level: PhpMessageLevel::from_wire(message.level),
                     message: message.message.clone(),
                 })
                 .collect(),
@@ -754,7 +754,7 @@ fn validate_payload_size<T: Serialize + ?Sized>(
         Err(ProtocolError::FrameTooLarge { length, limit }) => {
             Err(RuntimeError::RequestPayloadTooLarge { length, limit })
         }
-        Err(error) => Err(error.into()),
+        Err(error) => Err(RuntimeError::from_wire_protocol(error)),
         Ok(()) => Ok(()),
     }
 }

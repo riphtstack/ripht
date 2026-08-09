@@ -96,8 +96,11 @@ pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
     WorkerExit, WorkerPool, WorkerState, WorkerStatus,
 };
-pub use protocol::{WorkerControlAction, WorkerRuntimeIdentity, WorkerRuntimeIdentityError};
-pub use request::{ConnectionMetadata, PhpRequestFrameError};
+pub use protocol::{
+    WorkerControlAction, WorkerIdentityFacts, WorkerProtocolError, WorkerRuntimeIdentity,
+    WorkerRuntimeIdentityError,
+};
+pub use request::{ConnectionMetadata, PhpRequestPayload, RequestProjectionError, project_request};
 pub use resolver::{
     PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
 };
@@ -110,7 +113,6 @@ pub use runtime_profile::{
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
 };
-pub use worker::{ResponsePhase, ResponseSequence};
 
 /// Compiles every README code block as a doctest so the published
 /// quick-start can never drift from the real API. `no_run` blocks

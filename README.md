@@ -6,6 +6,17 @@ The private `ripht-php-worker` bridge owns the framed worker protocol and reques
 
 The crate is pre-1.0. The worker bridge remains an implementation-facing companion crate while the PHP host surface stabilizes.
 
+The source checkout keeps the three Ripht packages as siblings:
+
+```text
+Ripht/
+├─ ripht-host/       # public PHP host library and CLI
+├─ ripht-php-sapi/   # public embedded-PHP/SAPI boundary
+└─ ripht-php-worker/ # private framed worker bridge
+```
+
+`RIPHT_SOURCE` points at this parent directory. Consumer stages all three packages independently; the worker is not a third published product.
+
 ## API stability
 
 | Surface | Status |
@@ -183,7 +194,7 @@ Expected: `pool tuning ok`.
 
 ## Host runtime
 
-`HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, concurrent request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. `host_router` owns resolver dispatch, capability-safe static responses, sanitized refusal responses, and dynamic worker admission. Applications implement `RuntimeAdapter<DynamicRequest>` to project the resolved PHP request into a serializable worker payload and consume validated `PhpResponseEvent` values.
+`HostRuntime` owns the validated worker pool, exact child processes and generations, bounded admission, concurrent request dispatch, recycling, crash recovery, status, and deadline-driven shutdown. `host_router` owns resolver dispatch, capability-safe static responses, sanitized refusal responses, and dynamic worker admission. Applications implement `RuntimeAdapter<DynamicRequest>` to project the resolved PHP request with `project_request` or their own host-owned payload and consume validated `PhpResponseEvent` values.
 
 `HostRouterConfig` requires a nonzero dynamic request-body limit; there is no default request-body limit. Ordinary dynamic responses have a 128 MiB per-response cap, adjustable with `with_response_buffer_limit`. The router-wide aggregate budget defaults to that final per-response limit and can be overridden with `with_response_buffer_budget`; it measures logical body bytes retained by this `HostRouter`, fails fast with sanitized `503` responses when exhausted, and does not measure worker buffers, adapter retention, allocator capacity, process RSS, or another router's bodies. A non-`HEAD` response with a body-eligible `text/event-stream` content type uses the bounded streaming path and does not consume this ordinary-response budget; `HEAD`, `204`, `205`, and `304` responses retain their normal buffered/bodyless HTTP behavior. An optional, explicitly chosen absolute status path exposes sanitized JSON worker and queue state; no status route is installed by default.
 
@@ -193,7 +204,7 @@ Worker processes inherit the host's stderr: worker diagnostics interleave the ho
 
 `PoolConfig::builder` defaults a 30-second per-request timeout. This is a host-level deadline that fires regardless of PHP's `max_execution_time` — whichever limit is lower wins, and when the host deadline fires the request fails and the worker is recycled. Set it above your PHP limit if you want PHP's own timeout semantics to surface; when the host deadline fires the client sees `504`. Admission queueing is bounded (default 64 per pool); requests beyond the queue are refused with `503` rather than held.
 
-`ripht-php-worker` owns the concrete `PhpRequestFrame` projection and response-sink bridge. `ripht-php-sapi` owns the embedded PHP execution boundary. The host only coordinates those PHP-specific pieces with HTTP routing and worker lifecycle policy.
+`ripht-php-worker` owns the concrete `PhpRequestFrame` projection and response-sink bridge. `ripht-php-sapi` owns the embedded PHP execution boundary. The host only coordinates those PHP-specific pieces with HTTP routing and worker lifecycle policy. Host callers use host-owned request and protocol error types; they do not import the private worker crate.
 
 Callers must await `HostRuntime::shutdown` before dropping the runtime. Rust has no asynchronous `Drop`; dropping a shutdown future does not guarantee that child processes have been reaped.
 

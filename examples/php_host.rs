@@ -42,9 +42,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
-    RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver,
+    ShutdownRequest, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::RiphtSapi;
 use ripht_php_worker::{
@@ -64,11 +64,11 @@ struct PhpAdapter {
 }
 
 impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
-    type Payload = PhpRequestFrame;
+    type Payload = PhpRequestPayload;
     type Response = ();
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from(request).map_err(Into::into)
+        project_request(request).map_err(Into::into)
     }
 
     fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
@@ -314,7 +314,6 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
-    use ripht_php_worker::WorkerExecutionReport;
 
     #[test]
     fn report_file_contains_only_request_done_frames() -> Result<(), Box<dyn std::error::Error>> {
@@ -326,7 +325,18 @@ mod tests {
         adapter.emit(&PhpResponseEvent::Body {
             bytes: b"before".to_vec(),
         })?;
-        let report: PhpExecutionReport = (&WorkerExecutionReport::success(204)).into();
+        let report = PhpExecutionReport {
+            status_code: 204,
+            exit_status: 0,
+            php_success: true,
+            finalized_early: false,
+            aborted: false,
+            client_closed: false,
+            timed_out: false,
+            post_finish_duration_ns: None,
+            abort_reason: None,
+            messages: Vec::new(),
+        };
         adapter.emit(&PhpResponseEvent::RequestDone {
             report,
             shutdown: None,

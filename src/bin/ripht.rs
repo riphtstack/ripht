@@ -14,12 +14,11 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use command_group::{CommandGroup, GroupChild};
 use http_body_util::BodyExt;
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpResponseEvent,
-    PoolConfig, ResolvedExtensions, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeBundle,
-    RuntimeError, RuntimeProfileMetadata, ServePlan, ServeResolver, WorkerCommand, WorkerCount,
-    host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
+    PhpResponseEvent, PoolConfig, ResolvedExtensions, ResolverConfig, RestartPolicy,
+    RuntimeAdapter, RuntimeBundle, RuntimeError, RuntimeProfileMetadata, ServePlan, ServeResolver,
+    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
-use ripht_php_worker::PhpRequestFrame;
 use semver::Version as SemverVersion;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -428,11 +427,11 @@ impl ProbeAdapter {
 }
 
 impl RuntimeAdapter<DynamicRequest> for ProbeAdapter {
-    type Payload = PhpRequestFrame;
+    type Payload = PhpRequestPayload;
     type Response = ();
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from(request).map_err(Into::into)
+        project_request(request).map_err(Into::into)
     }
 
     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
@@ -523,11 +522,11 @@ impl Drop for ProviderProbeChild {
 struct PhpAdapter;
 
 impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
-    type Payload = PhpRequestFrame;
+    type Payload = PhpRequestPayload;
     type Response = ();
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from(request).map_err(Into::into)
+        project_request(request).map_err(Into::into)
     }
 
     fn emit(&mut self, _frame: &PhpResponseEvent) -> Result<(), RuntimeError> {

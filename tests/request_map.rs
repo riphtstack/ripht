@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
-    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
-    WorkerCount, host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
+    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader, ResponseSink,
@@ -44,11 +44,11 @@ struct PhpAdapter {
 }
 
 impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
-    type Payload = PhpRequestFrame;
+    type Payload = PhpRequestPayload;
     type Response = (http::StatusCode, Vec<u8>);
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from(request).map_err(Into::into)
+        project_request(request).map_err(Into::into)
     }
 
     fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {

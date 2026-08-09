@@ -11,9 +11,9 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig,
-    RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
-    WorkerCount, host_router, serve_router,
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
+    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
 use ripht_php_worker::PhpRequestFrame;
 use serde::Serialize;
@@ -146,11 +146,11 @@ struct TextAdapter {
 struct RequestFrameAdapter(Vec<u8>);
 
 impl RuntimeAdapter<DynamicRequest> for RequestFrameAdapter {
-    type Payload = PhpRequestFrame;
+    type Payload = PhpRequestPayload;
     type Response = String;
 
     fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        PhpRequestFrame::try_from(request).map_err(Into::into)
+        project_request(request).map_err(Into::into)
     }
 
     fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
@@ -1341,7 +1341,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
 }
 
 async fn request_frame_server(
-    runtime: Arc<HostRuntime<TestInit, PhpRequestFrame>>,
+    runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
 ) -> (
     std::net::SocketAddr,
     oneshot::Sender<()>,

@@ -31,8 +31,8 @@ use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WireWorkerControlAction, WorkerControlAction,
-    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame,
-    WorkerRuntimeIdentity,
+    WorkerIdentity, WorkerIdentityFacts, WorkerInit, WorkerInputFrame, WorkerProtocolError,
+    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
 };
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
@@ -387,7 +387,9 @@ impl WorkerInputWriter {
         action: WireWorkerControlAction,
     ) -> Result<(), RuntimeError> {
         let bytes = encode_frame(&WorkerInputFrame::<()>::control(
-            request_id, identity, action,
+            request_id,
+            identity.into_wire(),
+            action,
         ))?;
         let (result, response) = oneshot::channel();
 
@@ -683,7 +685,10 @@ impl ChildWorker {
 
             write_frame_async(&mut stdin, &WorkerInit::new(slot_id, generation, payload)).await?;
             let ready: WorkerReady = read_required(&mut stdout).await?;
-            let identity = ready.validate(slot_id, generation, identity.pid())?;
+            let identity = ready
+                .validate(slot_id, generation, identity.pid())
+                .map(WorkerIdentityFacts::from_wire)
+                .map_err(RuntimeError::from_wire_protocol)?;
             let actual_runtime = WorkerRuntimeIdentity::from_wire(ready.runtime);
             if let Some(expected) = command.runtime.as_ref()
                 && actual_runtime != *expected
@@ -749,8 +754,12 @@ impl ChildWorker {
         control: Option<oneshot::Sender<WorkerRequestControl>>,
     ) -> Result<(), RuntimeError> {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let request =
-            WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
+        let request = WorkerInputFrame::request(
+            request_id,
+            self.identity.into_wire(),
+            Some(remaining),
+            payload,
+        );
         let exchange = async {
             self.input
                 .start_request(request_id, self.identity, &request)
@@ -764,10 +773,12 @@ impl ChildWorker {
                     })
                     .map_err(|_| RuntimeError::ControlReceiverClosed)?;
             }
-            let mut sequence = ResponseSequence::new(request_id, self.identity);
+            let mut sequence = ResponseSequence::new(request_id, self.identity.into_wire());
             while !sequence.is_reusable() {
                 let frame = read_required(&mut self.stdout).await?;
-                sequence.accept(&frame)?;
+                sequence
+                    .accept(&frame)
+                    .map_err(RuntimeError::from_wire_protocol)?;
                 frames
                     .send(frame)
                     .await
@@ -922,9 +933,9 @@ pub enum RuntimeError {
     /// Process or transport I/O failed.
     Io(std::io::Error),
     /// Framed protocol validation failed.
-    Protocol(ProtocolError),
+    Protocol(WorkerProtocolError),
     /// PHP request-frame projection failed.
-    RequestFrame(crate::PhpRequestFrameError),
+    RequestFrame(crate::RequestProjectionError),
     /// A host response adapter could not project a worker response.
     ResponseProjection(&'static str),
     /// The router's aggregate ordinary-response buffer budget is exhausted.
@@ -1214,14 +1225,14 @@ impl From<std::io::Error> for RuntimeError {
     }
 }
 
-impl From<ProtocolError> for RuntimeError {
-    fn from(error: ProtocolError) -> Self {
-        Self::Protocol(error)
+impl RuntimeError {
+    pub(crate) fn from_wire_protocol(error: ProtocolError) -> Self {
+        Self::Protocol(WorkerProtocolError::from_wire(error))
     }
 }
 
-impl From<crate::PhpRequestFrameError> for RuntimeError {
-    fn from(error: crate::PhpRequestFrameError) -> Self {
+impl From<crate::RequestProjectionError> for RuntimeError {
+    fn from(error: crate::RequestProjectionError) -> Self {
         Self::RequestFrame(error)
     }
 }
@@ -1260,14 +1271,17 @@ async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
-    let bytes = serde_json::to_vec(value).map_err(ProtocolError::from)?;
+    let bytes = serde_json::to_vec(value)
+        .map_err(ProtocolError::from)
+        .map_err(RuntimeError::from_wire_protocol)?;
 
     if bytes.len() > DEFAULT_FRAME_LIMIT {
-        return Err(ProtocolError::FrameTooLarge {
-            length: bytes.len(),
-            limit: DEFAULT_FRAME_LIMIT,
-        }
-        .into());
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length: bytes.len(),
+                limit: DEFAULT_FRAME_LIMIT,
+            },
+        ));
     }
 
     Ok(bytes)
@@ -1300,11 +1314,12 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
     let length = u32::from_be_bytes(length) as usize;
 
     if length > DEFAULT_FRAME_LIMIT {
-        return Err(ProtocolError::FrameTooLarge {
-            length,
-            limit: DEFAULT_FRAME_LIMIT,
-        }
-        .into());
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length,
+                limit: DEFAULT_FRAME_LIMIT,
+            },
+        ));
     }
 
     let mut bytes = vec![0_u8; length];
@@ -1312,7 +1327,7 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
 
     serde_json::from_slice(&bytes)
         .map_err(ProtocolError::from)
-        .map_err(RuntimeError::from)
+        .map_err(RuntimeError::from_wire_protocol)
 }
 
 #[cfg(all(test, unix))]
@@ -1424,7 +1439,7 @@ mod tests {
     async fn queued_control_after_deactivation_emits_no_frame() {
         let (mut child, mut stdout, input, owner) = input_process(false);
         let identity = input_identity();
-        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+        let request = WorkerInputFrame::request(7, identity.into_wire(), None, vec![1_u8]);
         input
             .start_request(7, identity, &request)
             .await
@@ -1466,7 +1481,7 @@ mod tests {
             "inactive control emitted bytes"
         );
 
-        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+        let next = WorkerInputFrame::request(8, identity.into_wire(), None, vec![2_u8]);
         input
             .start_request(8, identity, &next)
             .await
@@ -1488,7 +1503,8 @@ mod tests {
     async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
         let (mut child, mut stdout, input, owner) = input_process(true);
         let identity = input_identity();
-        let request = WorkerInputFrame::request(7, identity, None, vec![u8::MAX; 1024 * 1024]);
+        let request =
+            WorkerInputFrame::request(7, identity.into_wire(), None, vec![u8::MAX; 1024 * 1024]);
         let request_input = input.clone();
         let send =
             tokio::spawn(async move { request_input.start_request(7, identity, &request).await });
@@ -1505,7 +1521,7 @@ mod tests {
             .await
             .expect("deactivate cancelled caller request");
 
-        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+        let next = WorkerInputFrame::request(8, identity.into_wire(), None, vec![2_u8]);
         input
             .start_request(8, identity, &next)
             .await
@@ -1527,7 +1543,7 @@ mod tests {
     async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
         let (mut child, mut stdout, input, owner) = input_process(false);
         let identity = input_identity();
-        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+        let request = WorkerInputFrame::request(7, identity.into_wire(), None, vec![1_u8]);
         input
             .start_request(7, identity, &request)
             .await
@@ -1567,7 +1583,7 @@ mod tests {
             .await
             .expect("deactivate request");
 
-        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
+        let next = WorkerInputFrame::request(8, identity.into_wire(), None, vec![2_u8]);
         input
             .start_request(8, identity, &next)
             .await

@@ -290,7 +290,7 @@ impl AccessObserver {
                 } else if report.aborted {
                     self.record_failure(Failure::Cancelled);
                 }
-                *lock(&self.0.php) = Some(report.into());
+                *lock(&self.0.php) = Some(PhpFields::from(report));
             }
             PhpResponseEvent::Body { .. }
             | PhpResponseEvent::Flush

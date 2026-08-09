@@ -97,7 +97,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     let capacity = AdmissionCapacity::new(1);
     let frame_limit = serde_json::to_vec(&WorkerInputFrame::request(
         u64::MAX,
-        WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, std::num::NonZeroU32::MAX),
+        WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, std::num::NonZeroU32::MAX).into_wire(),
         Some(Duration::from_nanos(u64::MAX)),
         &Vec::<u8>::new(),
     ))

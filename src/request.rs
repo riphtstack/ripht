@@ -1,60 +1,201 @@
 //! Private host view of the worker-owned PHP request frame.
 
+use std::fmt;
+use std::net::SocketAddr;
+
 use crate::DynamicRequest;
 
-pub use ripht_php_worker::request::{ConnectionMetadata, PhpRequestFrameError};
-pub use ripht_php_worker::request::{PhpRequestFrame, PhpRequestParts};
+pub(crate) use ripht_php_worker::request::{PhpRequestFrame, PhpRequestParts};
 
-impl TryFrom<DynamicRequest> for PhpRequestFrame {
-    type Error = PhpRequestFrameError;
+/// Host-owned, wire-compatible PHP request payload.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(transparent)]
+pub struct PhpRequestPayload(ripht_php_worker::request::PhpRequestFrame);
 
-    fn try_from(request: DynamicRequest) -> Result<Self, Self::Error> {
-        let DynamicRequest {
-            plan,
-            method,
-            version,
-            authority,
-            target_scheme,
-            connection,
-            headers,
-            body,
-            ..
-        } = request;
-        let crate::PhpPlan {
-            script_filename,
-            script_name,
-            path_info,
-            document_root,
-            request_uri,
-            query_string,
-        } = plan;
-        let script_filename = script_filename
-            .unstrict()
-            .into_os_string()
-            .into_string()
-            .map_err(|_| PhpRequestFrameError::NonUtf8ScriptFilename)?;
-        let document_root = document_root
-            .into_strictpath()
-            .map_err(|_| PhpRequestFrameError::InvalidDocumentRootBoundary)?
-            .unstrict()
-            .into_os_string()
-            .into_string()
-            .map_err(|_| PhpRequestFrameError::NonUtf8DocumentRoot)?;
+/// Network facts observed by the host HTTP listener.
+#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
+pub struct ConnectionMetadata {
+    remote_addr: SocketAddr,
+    local_addr: SocketAddr,
+    tls: bool,
+}
 
-        PhpRequestFrame::from_http_parts(PhpRequestParts {
-            method,
-            version,
-            request_uri,
-            query_string,
-            headers: &headers,
-            body: &body,
-            script_filename,
-            script_name,
-            path_info,
-            document_root,
-            authority: authority.map(|value| value.to_string()),
-            target_scheme: target_scheme.map(|value| value.to_string()),
-            connection,
-        })
+impl ConnectionMetadata {
+    /// Creates connection metadata from listener-observed addresses.
+    pub fn new(remote_addr: SocketAddr, local_addr: SocketAddr, tls: bool) -> Self {
+        Self {
+            remote_addr,
+            local_addr,
+            tls,
+        }
     }
+
+    /// Returns the connected peer address.
+    pub fn remote_addr(self) -> SocketAddr {
+        self.remote_addr
+    }
+
+    /// Returns the local listener address for this connection.
+    pub fn local_addr(self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns whether the listener terminated TLS.
+    pub fn tls(self) -> bool {
+        self.tls
+    }
+}
+
+/// Failure to project a resolved request into the PHP worker payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RequestProjectionError {
+    /// The payload schema is unsupported.
+    Version {
+        /// Locally supported schema version.
+        expected: u32,
+        /// Schema version carried by the payload.
+        actual: u32,
+    },
+    /// The HTTP version has no CGI protocol representation.
+    UnsupportedHttpVersion,
+    /// The HTTP method token is invalid.
+    InvalidMethod,
+    /// The request target is not a consistent origin-form URI.
+    InvalidRequestUri,
+    /// The CGI HTTP protocol token is invalid.
+    InvalidProtocol,
+    /// The absolute-form request target uses an unsupported scheme.
+    InvalidTargetScheme,
+    /// The resolver-provided script name is not an absolute URI path.
+    InvalidScriptName,
+    /// The resolver-provided path info is not an absolute URI path.
+    InvalidPathInfo,
+    /// A validated script path cannot be represented on the wire.
+    NonUtf8ScriptFilename,
+    /// A validated document root cannot be represented on the wire.
+    NonUtf8DocumentRoot,
+    /// A validated document-root boundary could not be projected.
+    InvalidDocumentRootBoundary,
+    /// The private worker reported a newer request-validation failure.
+    Unclassified,
+}
+
+impl fmt::Display for RequestProjectionError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Version { expected, actual } => write!(
+                formatter,
+                "unsupported PHP request frame version {actual}; expected {expected}"
+            ),
+            Self::UnsupportedHttpVersion => formatter.write_str("unsupported HTTP version"),
+            Self::InvalidMethod => formatter.write_str("invalid HTTP method token"),
+            Self::InvalidRequestUri => {
+                formatter.write_str("invalid or inconsistent origin-form request URI")
+            }
+            Self::InvalidProtocol => formatter.write_str("invalid HTTP protocol token"),
+            Self::InvalidTargetScheme => {
+                formatter.write_str("invalid absolute-form request target scheme")
+            }
+            Self::InvalidScriptName => formatter.write_str("invalid PHP script name"),
+            Self::InvalidPathInfo => formatter.write_str("invalid PHP path info"),
+            Self::NonUtf8ScriptFilename => {
+                formatter.write_str("script filename is not valid UTF-8")
+            }
+            Self::NonUtf8DocumentRoot => formatter.write_str("document root is not valid UTF-8"),
+            Self::InvalidDocumentRootBoundary => {
+                formatter.write_str("document-root boundary could not be projected")
+            }
+            Self::Unclassified => {
+                formatter.write_str("unclassified PHP request projection failure")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RequestProjectionError {}
+
+impl RequestProjectionError {
+    pub(crate) fn from_wire(error: ripht_php_worker::request::PhpRequestFrameError) -> Self {
+        use ripht_php_worker::request::PhpRequestFrameError as WireError;
+
+        match error {
+            WireError::Version { expected, actual } => Self::Version { expected, actual },
+            WireError::UnsupportedHttpVersion => Self::UnsupportedHttpVersion,
+            WireError::InvalidMethod => Self::InvalidMethod,
+            WireError::InvalidRequestUri => Self::InvalidRequestUri,
+            WireError::InvalidProtocol => Self::InvalidProtocol,
+            WireError::InvalidTargetScheme => Self::InvalidTargetScheme,
+            WireError::InvalidScriptName => Self::InvalidScriptName,
+            WireError::InvalidPathInfo => Self::InvalidPathInfo,
+            WireError::NonUtf8ScriptFilename => Self::NonUtf8ScriptFilename,
+            WireError::NonUtf8DocumentRoot => Self::NonUtf8DocumentRoot,
+            WireError::InvalidDocumentRootBoundary => Self::InvalidDocumentRootBoundary,
+            _ => Self::Unclassified,
+        }
+    }
+}
+
+/// Projects a resolved host request into the PHP worker payload.
+pub fn project_request(
+    request: DynamicRequest,
+) -> Result<PhpRequestPayload, RequestProjectionError> {
+    let DynamicRequest {
+        plan,
+        method,
+        version,
+        authority,
+        target_scheme,
+        connection,
+        headers,
+        body,
+        ..
+    } = request;
+    let crate::PhpPlan {
+        script_filename,
+        script_name,
+        path_info,
+        document_root,
+        request_uri,
+        query_string,
+    } = plan;
+    let script_filename = script_filename
+        .unstrict()
+        .into_os_string()
+        .into_string()
+        .map_err(|_| RequestProjectionError::NonUtf8ScriptFilename)?;
+    let document_root = document_root
+        .into_strictpath()
+        .map_err(|_| RequestProjectionError::InvalidDocumentRootBoundary)?
+        .unstrict()
+        .into_os_string()
+        .into_string()
+        .map_err(|_| RequestProjectionError::NonUtf8DocumentRoot)?;
+
+    let connection = connection.map(|metadata| {
+        ripht_php_worker::request::ConnectionMetadata::new(
+            metadata.remote_addr(),
+            metadata.local_addr(),
+            metadata.tls(),
+        )
+    });
+
+    PhpRequestFrame::from_http_parts(PhpRequestParts {
+        method,
+        version,
+        request_uri,
+        query_string,
+        headers: &headers,
+        body: &body,
+        script_filename,
+        script_name,
+        path_info,
+        document_root,
+        authority: authority.map(|value| value.to_string()),
+        target_scheme: target_scheme.map(|value| value.to_string()),
+        connection,
+    })
+    .map(PhpRequestPayload)
+    .map_err(RequestProjectionError::from_wire)
 }

@@ -8,8 +8,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use ripht_php_worker::protocol::WorkerIdentity as WireWorkerIdentity;
 pub(crate) use ripht_php_worker::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerInit, WorkerInputFrame, WorkerReady,
     WorkerResponseFrame, validate_worker_request_size_with_limit,
 };
 #[cfg(test)]
@@ -18,6 +19,159 @@ pub(crate) use ripht_php_worker::protocol::{
     WorkerControlAction as WireWorkerControlAction,
     WorkerRuntimeIdentity as WireWorkerRuntimeIdentity,
 };
+
+/// Stable worker identity facts exposed by host diagnostics.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct WorkerIdentityFacts {
+    slot_id: u32,
+    generation: std::num::NonZeroU64,
+    pid: std::num::NonZeroU32,
+}
+
+impl WorkerIdentityFacts {
+    /// Creates identity facts for one worker generation.
+    pub fn new(slot_id: u32, generation: std::num::NonZeroU64, pid: std::num::NonZeroU32) -> Self {
+        Self {
+            slot_id,
+            generation,
+            pid,
+        }
+    }
+
+    pub(crate) fn from_wire(identity: WireWorkerIdentity) -> Self {
+        Self {
+            slot_id: identity.slot_id(),
+            generation: identity.generation(),
+            pid: identity.pid(),
+        }
+    }
+
+    pub(crate) fn into_wire(self) -> WireWorkerIdentity {
+        WireWorkerIdentity::new(self.slot_id, self.generation, self.pid)
+    }
+
+    /// Returns the stable worker slot identifier.
+    pub fn slot_id(self) -> u32 {
+        self.slot_id
+    }
+
+    /// Returns the process generation within the slot.
+    pub fn generation(self) -> std::num::NonZeroU64 {
+        self.generation
+    }
+
+    /// Returns the operating-system process identifier.
+    pub fn pid(self) -> std::num::NonZeroU32 {
+        self.pid
+    }
+}
+
+/// Host-owned classification of a framed worker transport failure.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum WorkerProtocolError {
+    /// The underlying byte stream failed.
+    Io(std::io::Error),
+    /// A frame did not contain valid protocol JSON.
+    Json(serde_json::Error),
+    /// A frame exceeded the configured transport bound.
+    FrameTooLarge {
+        /// Encoded frame length.
+        length: usize,
+        /// Maximum accepted frame length.
+        limit: usize,
+    },
+    /// The peer reported an unsupported protocol version.
+    Version {
+        /// Locally supported version.
+        expected: u32,
+        /// Version reported by the peer.
+        actual: u32,
+    },
+    /// A frame came from a different worker generation.
+    WorkerIdentity {
+        /// Worker generation holding the lease.
+        expected: WorkerIdentityFacts,
+        /// Worker generation carried by the frame.
+        actual: WorkerIdentityFacts,
+    },
+    /// A frame belongs to a different request.
+    RequestIdentity {
+        /// Request holding the lease.
+        expected: u64,
+        /// Request carried by the frame.
+        actual: u64,
+    },
+    /// A response frame violated lifecycle ordering.
+    FrameOrder {
+        /// Frame kind valid at the current phase.
+        expected: &'static str,
+        /// Received frame kind.
+        actual: &'static str,
+    },
+}
+
+impl fmt::Display for WorkerProtocolError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "worker protocol I/O failed: {error}"),
+            Self::Json(error) => write!(formatter, "worker protocol JSON is invalid: {error}"),
+            Self::FrameTooLarge { length, limit } => {
+                write!(
+                    formatter,
+                    "worker frame length {length} exceeds limit {limit}"
+                )
+            }
+            Self::Version { expected, actual } => write!(
+                formatter,
+                "worker protocol version {actual} does not match {expected}"
+            ),
+            Self::WorkerIdentity { expected, actual } => write!(
+                formatter,
+                "worker identity {actual:?} does not match leased identity {expected:?}"
+            ),
+            Self::RequestIdentity { expected, actual } => write!(
+                formatter,
+                "response request {actual} does not match active request {expected}"
+            ),
+            Self::FrameOrder { expected, actual } => write!(
+                formatter,
+                "response frame {actual} arrived while expecting {expected}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for WorkerProtocolError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl WorkerProtocolError {
+    pub(crate) fn from_wire(error: ProtocolError) -> Self {
+        match error {
+            ProtocolError::Io(error) => Self::Io(error),
+            ProtocolError::Json(error) => Self::Json(error),
+            ProtocolError::FrameTooLarge { length, limit } => Self::FrameTooLarge { length, limit },
+            ProtocolError::Version { expected, actual } => Self::Version { expected, actual },
+            ProtocolError::WorkerIdentity { expected, actual } => Self::WorkerIdentity {
+                expected: WorkerIdentityFacts::from_wire(expected),
+                actual: WorkerIdentityFacts::from_wire(actual),
+            },
+            ProtocolError::RequestIdentity { expected, actual } => {
+                Self::RequestIdentity { expected, actual }
+            }
+            ProtocolError::FrameOrder { expected, actual } => Self::FrameOrder { expected, actual },
+        }
+    }
+}
+
+pub(crate) type WorkerIdentity = WorkerIdentityFacts;
 
 /// Immutable identity of the PHP runtime linked into a worker.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
