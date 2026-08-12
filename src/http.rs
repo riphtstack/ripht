@@ -718,6 +718,10 @@ where
             return Err(BufferedResponseError::Projection(error));
         }
         match frame {
+            // Not response data. It reached the observer through `dispatch.emit`
+            // above, which is where it belongs — the body budget and the
+            // response-sequence checks below must not see it.
+            WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } => {
                 let next = body.len().checked_add(bytes.len());
                 if next.is_none_or(|next| next > response_buffer_limit) {
@@ -842,6 +846,9 @@ async fn pump_streaming_response<A>(
             return;
         }
         match frame {
+            // As in the buffered path: already observed, and not part of the
+            // byte stream the client is reading.
+            WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } if !client_closed => {
                 if body_tx.send(Ok(Bytes::from(bytes))).await.is_err() {
                     client_closed = true;

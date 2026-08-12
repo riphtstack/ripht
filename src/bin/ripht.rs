@@ -448,7 +448,10 @@ impl RuntimeAdapter<DynamicRequest> for ProbeAdapter {
                     let _ = sender.send(completion);
                 }
             }
-            PhpResponseEvent::Body { .. }
+            // The doctor probe checks that a request completes, not what it
+            // spent its time on.
+            PhpResponseEvent::Trace { .. }
+            | PhpResponseEvent::Body { .. }
             | PhpResponseEvent::Flush
             | PhpResponseEvent::ResponseEnd { .. }
             | PhpResponseEvent::ResponseAbort { .. } => {}

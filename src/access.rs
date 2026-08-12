@@ -202,6 +202,10 @@ struct AccessState {
     response_finalized: AtomicBool,
     abandoned: AtomicBool,
     php: Mutex<Option<PhpFields>>,
+    /// The request's call tree, when the worker recorded one. Held beside the
+    /// PHP fields so it is emitted with the same correlation id as the access
+    /// event rather than through a channel of its own.
+    trace: Mutex<Option<crate::host::PhpTrace>>,
     failure: Mutex<Option<Failure>>,
     emitted: AtomicBool,
 }
@@ -227,6 +231,7 @@ impl AccessObserver {
             response_finalized: AtomicBool::new(false),
             abandoned: AtomicBool::new(false),
             php: Mutex::new(None),
+            trace: Mutex::new(None),
             failure: Mutex::new(None),
             emitted: AtomicBool::new(false),
         }))
@@ -272,6 +277,9 @@ impl AccessObserver {
     pub(crate) fn observe_php_event(&self, event: &PhpResponseEvent) {
         match event {
             PhpResponseEvent::Head { status, .. } => self.set_status(*status),
+            PhpResponseEvent::Trace { trace } => {
+                *lock(&self.0.trace) = Some(trace.clone());
+            }
             PhpResponseEvent::ResponseAbort { reason } => {
                 self.record_failure(match reason {
                     PhpAbortReason::ClientClosed => Failure::ClientClosed,
@@ -390,6 +398,27 @@ impl AccessObserver {
         let response_bytes = self.0.response_bytes.load(Ordering::Relaxed);
         let client_closed = self.0.client_closed.load(Ordering::Acquire);
         let php = lock(&self.0.php).clone();
+
+        // Emitted before the access event so a reader sees the tree and then the
+        // line that summarises the request it belongs to. Same subscriber, same
+        // `--log-format` profiles, same correlation id — a trace is not a
+        // separate output channel.
+        if let Some(trace) = lock(&self.0.trace).take() {
+            let rendered = render_trace(&trace);
+            tracing::event!(
+                target: "ripht::trace",
+                Level::INFO,
+                schema = "ripht.trace",
+                schema_version = 1_u32,
+                event = "request.trace",
+                request_id = self.0.request_id,
+                nodes = trace.nodes.len(),
+                distinct = trace.names.len(),
+                dropped = trace.dropped,
+                truncated = trace.dropped > 0,
+                tree = %rendered,
+            );
+        }
 
         match php {
             Some(php) => tracing::event!(
@@ -565,6 +594,44 @@ fn safe_path(path: &str) -> String {
         safe.push(character);
     }
     safe
+}
+
+/// Renders a call tree as indented lines.
+///
+/// One field rather than one event per node: a request can record tens of
+/// thousands of calls, and a subscriber that has to correlate that many events
+/// to rebuild a tree is doing work the emitter already did.
+///
+/// Depth-limited and node-limited on purpose. A tree that does not fit a
+/// terminal is not a diagnostic, and the elided count is reported rather than
+/// silently omitted.
+fn render_trace(trace: &crate::host::PhpTrace) -> String {
+    const MAX_LINES: usize = 200;
+    const MAX_DEPTH: u32 = 8;
+
+    let mut rendered = String::new();
+    let mut shown = 0_usize;
+
+    for node in &trace.nodes {
+        if node.depth > MAX_DEPTH {
+            continue;
+        }
+        if shown >= MAX_LINES {
+            rendered.push_str(&format!("\n… {} more nodes", trace.nodes.len() - shown));
+            break;
+        }
+        if shown > 0 {
+            rendered.push('\n');
+        }
+        rendered.push_str(&format!(
+            "{:>10.3}ms {}{}",
+            node.elapsed_ns as f64 / 1_000_000.0,
+            "  ".repeat(node.depth as usize),
+            trace.name_of(node)
+        ));
+        shown += 1;
+    }
+    rendered
 }
 
 #[cfg(test)]

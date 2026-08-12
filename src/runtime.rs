@@ -1489,7 +1489,7 @@ mod tests {
         let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
             .await
             .expect("next request frame");
-        assert_eq!(decoded.request_id(), 8);
+        assert_eq!(decoded.request_id(), Some(8));
         input
             .deactivate(8, identity)
             .await
@@ -1515,7 +1515,7 @@ mod tests {
         let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
             .await
             .expect("complete request frame");
-        assert_eq!(decoded.request_id(), 7);
+        assert_eq!(decoded.request_id(), Some(7));
         input
             .deactivate(7, identity)
             .await
@@ -1529,7 +1529,7 @@ mod tests {
         let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
             .await
             .expect("next request frame");
-        assert_eq!(decoded.request_id(), 8);
+        assert_eq!(decoded.request_id(), Some(8));
         input
             .deactivate(8, identity)
             .await
@@ -1591,7 +1591,7 @@ mod tests {
         let decoded: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout)
             .await
             .expect("next request frame");
-        assert_eq!(decoded.request_id(), 8);
+        assert_eq!(decoded.request_id(), Some(8));
         input
             .deactivate(8, identity)
             .await

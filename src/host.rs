@@ -85,6 +85,44 @@ pub struct PhpExecutionMessage {
     pub message: String,
 }
 
+/// One observed call in a request's function-call tree.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpTraceNode {
+    /// Index of the nearest recorded ancestor, or `None` at a root.
+    pub parent: Option<u32>,
+    /// Index into [`PhpTrace::names`].
+    pub name: u32,
+    /// Inclusive wall time.
+    pub elapsed_ns: u64,
+    /// Distance from a root, counting only recorded frames.
+    pub depth: u32,
+}
+
+/// A request's function-call tree, as the worker recorded it.
+///
+/// Names are held once and indexed, matching how the engine interns them: a
+/// request can produce tens of thousands of calls across a few hundred distinct
+/// functions.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpTrace {
+    /// Distinct function names.
+    pub names: Vec<String>,
+    /// Recorded calls in call order; a node's parent always precedes it.
+    pub nodes: Vec<PhpTraceNode>,
+    /// Calls the worker could not record or had to trim. Zero means complete.
+    pub dropped: u64,
+}
+
+impl PhpTrace {
+    /// The name of a node, or `"<unknown>"` if its index is out of range.
+    #[must_use]
+    pub fn name_of(&self, node: &PhpTraceNode) -> &str {
+        self.names
+            .get(node.name as usize)
+            .map_or("<unknown>", String::as_str)
+    }
+}
+
 /// PHP execution outcome available after response delivery and cleanup.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct PhpExecutionReport {
@@ -139,6 +177,14 @@ pub enum PhpResponseEvent {
         /// Reason response delivery stopped.
         reason: PhpAbortReason,
     },
+    /// The request's function-call tree, when tracing recorded one.
+    ///
+    /// Arrives after the response frames and before `RequestDone`, so a
+    /// consumer has already finished with the response body.
+    Trace {
+        /// The recorded tree.
+        trace: PhpTrace,
+    },
     /// Marks completion of post-response PHP cleanup.
     RequestDone {
         /// Serializable PHP execution outcome.
@@ -170,6 +216,26 @@ impl PhpResponseEvent {
             },
             WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
                 reason: PhpAbortReason::from_wire(*reason),
+            },
+            WorkerResponseFrame::Trace {
+                names,
+                nodes,
+                dropped,
+                ..
+            } => Self::Trace {
+                trace: PhpTrace {
+                    names: names.clone(),
+                    nodes: nodes
+                        .iter()
+                        .map(|node| PhpTraceNode {
+                            parent: node.parent,
+                            name: node.name,
+                            elapsed_ns: node.elapsed_ns,
+                            depth: node.depth,
+                        })
+                        .collect(),
+                    dropped: *dropped,
+                },
             },
             WorkerResponseFrame::RequestDone {
                 report, shutdown, ..

@@ -14,6 +14,12 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   `WorkerResponseFrame`, handshake, versioned `PhpRequestFrame`).
 - Worker-pool supervision primitives: bounded admission, exact process
   generations, restart and recycle policies, deadline-driven shutdown.
+- Function-call traces from PHP workers. A traced request emits a
+  `ripht::trace` event carrying the call tree, correlated to its access event by
+  request id and rendered through the same `--log-format` profiles. The tree
+  arrives on its own protocol frame, ordered before completion, with names held
+  once and indexed rather than repeated per call; an over-budget trace is
+  trimmed and reports the count rather than failing the frame.
 - `host_router` / `HostRuntime` HTTP dispatch with the `RuntimeAdapter`
   seam for projecting requests into application worker payloads.
 - Direct-worker RSS supervision: the supervisor observes each worker process's

@@ -374,8 +374,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn protocol_v3_requires_canonical_runtime_identity() {
-        assert_eq!(ripht_php_worker::PROTOCOL_VERSION, 3);
+    fn protocol_v4_requires_canonical_runtime_identity() {
+        // Pinned deliberately: host and worker ship together, and a version
+        // bump that nobody notices is how a wire mismatch becomes a runtime
+        // mystery instead of a handshake failure.
+        assert_eq!(ripht_php_worker::PROTOCOL_VERSION, 4);
         assert!(WorkerRuntimeIdentity::try_new("", "8.5.0", Vec::new()).is_err());
         assert!(
             WorkerRuntimeIdentity::try_new(
