@@ -19,6 +19,7 @@ edition = "2024"
 rust-version = "1.95"
 description = "Worker-side Ripht request and response bridge for ripht-php-sapi"
 license = "MIT"
+readme = "README.md"
 publish = false
 
 [dependencies]
