@@ -59,6 +59,26 @@ force-load form: macOS `-Wl,-force_load,<archive>` or GNU
 complete form to one propagating static-link directive. Other archive-bearing
 linker argument forms are rejected rather than passed through unvalidated.
 
+## Function tracing
+
+`SapiConfig::function_tracing(true)` registers Ripht's per-function tracer when
+the engine starts. **Off by default, and boot-time only** — the registration
+window is a module MINIT inside `php_module_startup`, so this cannot be turned
+on in a running process, and declining to register is the only zero-cost
+option. What gets traced within a registered engine stays changeable at
+runtime; whether the engine can trace at all does not.
+
+```rust,no_run
+use ripht_php_sapi::{RiphtSapi, SapiConfig};
+
+RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
+let php = RiphtSapi::try_instance()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Registering also means `extension_loaded('ripht')` is true from PHP — the
+module entry is present on every build, whether or not tracing is requested.
+
 ## Feature flags
 
 | Feature | Default | Effect |

@@ -1,5 +1,49 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+- Ripht now registers a PHP module of its own. `extension_loaded('ripht')` is
+  true, and `ripht` appears in `phpinfo()` and `get_loaded_extensions()` with
+  the crate version. The module exists to open a MINIT window —
+  `zend_observer_fcall_register` is legal nowhere else — and is registered on
+  every build whether or not anything uses it, so the seam is exercised by the
+  whole test battery rather than only by opt-in configurations.
+- `SapiConfig::function_tracing` requests registration of the per-function
+  tracer at engine startup. **Default `false`.** It is a boot-time decision:
+  MINIT runs inside `php_module_startup`, so a process that starts without the
+  capability cannot gain it later, and declining to register is the only true
+  zero cost. Startup now fails with `InitializationFailed` when the capability
+  is requested but nothing registered — previously the only symptom of that
+  would have been an engine that traced nothing, silently, forever.
+
+### Changed
+- **Breaking.** `ArgInfo::return_type` and `ArgInfo::return_type_nullable` now
+  take a `required_num_args` count. PHP overlays arginfo row 0 with
+  `zend_internal_function_info`, whose first field shares bytes with the row's
+  `name` pointer and is read as an integer. That slot previously held
+  `ptr::dangling()` — the address `1` for an align-1 type — so every native
+  built through these constructors reported exactly one required argument
+  regardless of what it declared, including zero-parameter functions, which
+  reported requiring more arguments than they accept. The count is now stated
+  explicitly. Callers add one argument per call site; see
+  `examples/native_bridge.rs`.
+- The C shim moved out of a `build.rs` string literal into tracked sources
+  under `csrc/`. No behaviour change — the extraction was verified
+  byte-identical with an unchanged exported-symbol set. A raw string delimited
+  by `r#"` ends at the byte sequence `"#`, which C code containing it would
+  have closed silently.
+
+### Fixed
+- Engine startup paths that fail *after* `php_module_startup` succeeds now run
+  `php_module_shutdown` before `sapi_shutdown`. They previously tore down as if
+  module startup had failed, stranding live module state and skipping
+  MSHUTDOWN.
+- The build contract requires `Zend/zend_observer.h`. A prefix missing it
+  passed prefix validation and then failed as a raw C compile error naming
+  nothing actionable. The test fixture now sources its header list from the
+  contract instead of restating it, which is how the two drifted apart.
+
 ## [0.2.0-beta.1] - 2026-08-01
 
 ### Added

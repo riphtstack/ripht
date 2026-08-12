@@ -53,6 +53,27 @@
 //! `execute` buffers the entire body in memory with no size cap — switch to
 //! a sink or streaming for large or unbounded output.
 //!
+//! # Function tracing
+//!
+//! [`SapiConfig::function_tracing`] asks the engine to register Ripht's
+//! per-function tracer at startup. It is **off by default and boot-time only**:
+//! the registration window is a module MINIT inside `php_module_startup`, so a
+//! process that starts without the capability cannot gain it later, and
+//! declining to register is the only genuinely free option. Configure it before
+//! the first [`RiphtSapi::instance`] call:
+//!
+//! ```no_run
+//! use ripht_php_sapi::{RiphtSapi, SapiConfig};
+//!
+//! RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
+//! let php = RiphtSapi::try_instance()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Startup fails with `InitializationFailed` if the capability is requested and
+//! nothing registers, rather than leaving an engine that silently traces
+//! nothing.
+//!
 //! # Feature flags
 //!
 //! | Feature | Default | Adds |
