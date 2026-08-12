@@ -1,0 +1,134 @@
+//! The required-argument count Rust declares is the one PHP reports.
+//!
+//! Its own test binary: registering host natives requires `SapiConfig` before
+//! the first `instance()`, and PHP boots once per process.
+//!
+//! That count is not carried on the function entry. PHP overlays arginfo row 0
+//! with `zend_internal_function_info`, whose first field — occupying the same
+//! bytes as the row's `name` pointer — is `required_num_args`, read as an
+//! integer and never dereferenced. Getting the encoding wrong is silent:
+//! nothing crashes, PHP simply reports an arity nobody declared.
+//!
+//! **Reflection is the observable surface, not the call path.** Internal
+//! functions get their `ArgumentCountError` from `zend_parse_parameters` inside
+//! the handler, and Ripht's natives read arguments directly instead — so the
+//! VM never enforces this count for them. An earlier draft of this test
+//! asserted enforcement and failed, which is how the distinction was found.
+
+use std::os::raw::c_void;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+
+use ripht_php_sapi::native::{ArgInfo, Function, NativeType, ReturnValue};
+use ripht_php_sapi::{native, CliRequest, RiphtSapi, SapiConfig};
+
+unsafe extern "C" fn zif_ripht_arity_none(
+    _execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: PHP supplied `return_value` for this active native call.
+        unsafe { native::set_string(return_value, b"none") };
+    }));
+}
+
+unsafe extern "C" fn zif_ripht_arity_two(
+    _execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: PHP supplied `return_value` for this active native call.
+        unsafe { native::set_string(return_value, b"two") };
+    }));
+}
+
+/// Takes nothing and requires nothing.
+static ARGINFO_NONE: [ArgInfo; 1] =
+    [ArgInfo::return_type(NativeType::String, 0)];
+
+/// Takes two, both required.
+static ARGINFO_TWO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::String, 2),
+    ArgInfo::required(c"first".as_ptr(), NativeType::String),
+    ArgInfo::required(c"second".as_ptr(), NativeType::String),
+];
+
+fn native_functions() -> &'static [Function] {
+    static FUNCTIONS: [Function; 2] = [
+        // SAFETY: names and arginfo point to immutable static data with
+        // process lifetime, and the handlers use PHP's calling convention.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_arity_none".as_ptr(),
+                zif_ripht_arity_none,
+                ARGINFO_NONE.as_ptr() as *const c_void,
+                0,
+            )
+        },
+        // SAFETY: as above.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_arity_two".as_ptr(),
+                zif_ripht_arity_two,
+                ARGINFO_TWO.as_ptr() as *const c_void,
+                2,
+            )
+        },
+    ];
+
+    &FUNCTIONS
+}
+
+#[test]
+fn php_reports_the_declared_required_argument_count() {
+    RiphtSapi::configure(
+        SapiConfig::new().native_functions(native_functions()),
+    )
+    .expect("configure must precede the first instance() in this binary");
+
+    let php = RiphtSapi::try_instance().expect("engine failed to start");
+
+    let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/php_scripts/native_arity.php");
+    let exec = CliRequest::new()
+        .build(&script_path)
+        .expect("failed to build CLI request");
+
+    let result = php
+        .execute(exec)
+        .expect("native_arity.php execution failed");
+    assert_eq!(result.status_code(), 200);
+
+    let body = result.body_string();
+    let parsed: serde_json::Value = serde_json::from_str(body.trim())
+        .unwrap_or_else(|error| {
+            panic!("native_arity.php did not emit JSON ({error}): {body}")
+        });
+
+    // The count Rust declared is the count PHP reports. Under the previous
+    // encoding row 0 held `ptr::dangling()`, which for an align-1 type is the
+    // address 1 — so every native built through `return_type` reported one
+    // required argument regardless of what it took, including the ones taking
+    // none.
+    assert_eq!(
+        parsed["none_required"], 0,
+        "a zero-argument native reports the wrong required count: {body}"
+    );
+    assert_eq!(
+        parsed["none_total"], 0,
+        "unexpected parameter count: {body}"
+    );
+
+    // The other direction, so the assertion above cannot pass against a build
+    // that simply reports zero for everything.
+    assert_eq!(
+        parsed["two_required"], 2,
+        "a two-argument native reports the wrong required count: {body}"
+    );
+    assert_eq!(parsed["two_total"], 2, "unexpected parameter count: {body}");
+
+    // And the call path still works — the metadata fix must not have been
+    // bought by breaking dispatch.
+    assert_eq!(parsed["none_returns"], "none", "{body}");
+    assert_eq!(parsed["two_returns"], "two", "{body}");
+}

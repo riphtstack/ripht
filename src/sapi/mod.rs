@@ -401,6 +401,13 @@ impl RiphtSapi {
                     // symptom is simply that nothing registered from MINIT ever
                     // works, forever, silently. One comparison at boot turns that
                     // into a typed error.
+                    //
+                    // Unlike the branch above, module startup *succeeded* here:
+                    // MINIT has run and module globals, opcache and the interned
+                    // string table are live. Tearing down with `sapi_shutdown`
+                    // alone would strand all of it and skip MSHUTDOWN, which is
+                    // where module-owned allocations are released.
+                    ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 
                     Err(SapiError::InitializationFailed(format!(
@@ -413,6 +420,7 @@ impl RiphtSapi {
                     // Requested but not registered. Without this the engine
                     // would run happily and trace nothing, forever, with no
                     // symptom to notice.
+                    ffi::php_module_shutdown();
                     ffi::sapi_shutdown();
 
                     Err(SapiError::InitializationFailed(

@@ -121,22 +121,25 @@ fn deep_value() -> PhpValue {
 }
 
 static ARGINFO_MIXED: [ArgInfo; 2] = [
-    ArgInfo::return_type(NativeType::Mixed),
+    ArgInfo::return_type(NativeType::Mixed, 1),
     ArgInfo::required(c"value".as_ptr(), NativeType::Mixed),
 ];
 
 static ARGINFO_STRING: [ArgInfo; 2] = [
-    ArgInfo::return_type(NativeType::Array),
+    ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"value".as_ptr(), NativeType::String),
 ];
 
 static ARGINFO_INT: [ArgInfo; 2] = [
-    ArgInfo::return_type(NativeType::Array),
+    ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"value".as_ptr(), NativeType::Mixed),
 ];
 
+// Takes nothing, so it requires nothing. Before the row-0 count was explicit
+// this declared one required argument, and PHP would have refused the very
+// call the example demonstrates.
 static ARGINFO_ARRAY_RETURN: [ArgInfo; 1] =
-    [ArgInfo::return_type(NativeType::Array)];
+    [ArgInfo::return_type(NativeType::Array, 0)];
 
 macro_rules! entry {
     ($name:expr, $handler:expr, $arginfo:expr) => {

@@ -8,12 +8,16 @@ use sha2::{Digest, Sha256};
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
 pub const LINK_PLAN: &str = "consumer-link-plan.json";
 const LINK_PLAN_SCHEMA: u32 = 4;
-const REQUIRED_PHP_HEADERS: [&str; 5] = [
+pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     "main/SAPI.h",
     "main/php.h",
     "main/php_streams.h",
     "main/php_variables.h",
     "Zend/zend_call_stack.h",
+    // The SAPI shim's module entry and observer registration include this
+    // directly. Without it the prefix still validates, is selected, and then
+    // fails as a raw C compile error that names nothing actionable.
+    "Zend/zend_observer.h",
 ];
 
 #[derive(Deserialize)]

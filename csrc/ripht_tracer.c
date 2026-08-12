@@ -23,7 +23,14 @@
 /* Written before `php_module_startup`; read by MINIT from inside it. */
 static int rt_capability = 0;
 
-/* Written by MINIT; read by Rust after `php_module_startup` returns. */
+/* Written by MINIT; read by Rust after `php_module_startup` returns.
+ *
+ * Narrower than it looks, and worth stating: `zend_observer_fcall_register`
+ * returns void, so this is set unconditionally after calling it. The flag
+ * distinguishes "MINIT never ran" and "the capability never reached C" — both
+ * genuinely catchable, and both proven catchable by severing the path — from a
+ * successful registration. It cannot detect an engine-side refusal, because
+ * the engine does not report one. */
 static int rt_registered = 0;
 
 /* The init handler.

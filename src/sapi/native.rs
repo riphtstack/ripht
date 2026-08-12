@@ -391,18 +391,43 @@ pub struct ArgInfo {
 unsafe impl Sync for ArgInfo {}
 
 impl ArgInfo {
-    /// Generates the return-type row of an arginfo table (row 0), with `null` not allowed.
-    pub const fn return_type(native_type: NativeType) -> Self {
-        Self::return_type_nullable(native_type, false)
+    /// Generates the return-type row of an arginfo table (row 0), with `null`
+    /// not allowed.
+    ///
+    /// `required_num_args` is how many leading parameters PHP will *insist* on;
+    /// calling with fewer raises `ArgumentCountError` before the handler runs.
+    /// It is not the total parameter count — that is the row count, recorded
+    /// separately as `num_args` on the function entry.
+    ///
+    /// # Why row 0 carries an argument count
+    ///
+    /// PHP overlays this row with `zend_internal_function_info`, whose first
+    /// field is `required_num_args` and occupies the same bytes as [`Self`]'s
+    /// `name`. Row 0 therefore has no name, and the slot is read as an integer
+    /// rather than dereferenced. `ZEND_BEGIN_ARG_INFO_EX` does the same thing
+    /// in C, casting the count straight into the pointer field.
+    pub const fn return_type(
+        native_type: NativeType,
+        required_num_args: u32,
+    ) -> Self {
+        Self::return_type_nullable(native_type, false, required_num_args)
     }
 
-    /// Generates the return-type row of an arginfo table, optionally allowing `null`.
+    /// Generates the return-type row of an arginfo table, optionally allowing
+    /// `null`. See [`Self::return_type`] for what `required_num_args` means.
     pub const fn return_type_nullable(
         native_type: NativeType,
         allow_null: bool,
+        required_num_args: u32,
     ) -> Self {
         Self {
-            name: ptr::dangling::<c_char>(),
+            // Not a pointer to anything — an integer PHP reads out of the
+            // pointer-shaped slot. `without_provenance` says exactly that;
+            // this field previously held `ptr::dangling()`, which for an
+            // align-1 type is the address `1`, so every function built through
+            // this constructor silently claimed one required argument no matter
+            // what it declared.
+            name: ptr::without_provenance(required_num_args as usize),
             type_info: type_info(native_type, allow_null),
             default_value: ptr::null(),
         }

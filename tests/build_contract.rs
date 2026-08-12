@@ -10,6 +10,7 @@ use build_contract::{
     cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
     missing_prefix_message, propagating_directive, select_php_prefix,
     validate_php_prefix, PrefixSelectionError, LINK_PLAN, PHP_PREFIX_ENV,
+    REQUIRED_PHP_HEADERS,
 };
 
 #[test]
@@ -257,10 +258,22 @@ fn prefix_validation_requires_schema_four_plan_and_usable_headers() {
     .expect("write old plan");
     assert!(!validate_php_prefix(&prefix));
 
-    write_plan(&prefix, "macos", "aarch64", None);
-    fs::remove_file(prefix.join("include/php/main/SAPI.h"))
-        .expect("remove header");
-    assert!(!validate_php_prefix(&prefix));
+    // Every required header, one at a time — so a header added to the contract
+    // is automatically covered here, and one the shim needs but the contract
+    // omits cannot pass by being untested.
+    for header in REQUIRED_PHP_HEADERS {
+        write_plan(&prefix, "macos", "aarch64", None);
+        let path = prefix
+            .join("include/php")
+            .join(header);
+        fs::remove_file(&path).expect("remove header");
+        assert!(
+            !validate_php_prefix(&prefix),
+            "a prefix missing {header} must be refused by the contract, \
+             not by the C compiler halfway through the build"
+        );
+        fs::write(&path, b"header").expect("restore header");
+    }
 
     let _ = fs::remove_dir_all(prefix);
 }
@@ -351,13 +364,10 @@ fn prefix(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&prefix);
     fs::create_dir_all(prefix.join("lib")).expect("lib");
     fs::write(prefix.join("lib/libphp.a"), b"php").expect("archive");
-    for header in [
-        "main/SAPI.h",
-        "main/php.h",
-        "main/php_streams.h",
-        "main/php_variables.h",
-        "Zend/zend_call_stack.h",
-    ] {
+    // Sourced from the contract, never restated. A hardcoded copy here is how
+    // `Zend/zend_observer.h` came to be included by the shim while the contract
+    // did not require it: every fixture kept passing.
+    for header in REQUIRED_PHP_HEADERS {
         let path = prefix
             .join("include/php")
             .join(header);

@@ -41,7 +41,7 @@ unsafe extern "C" fn zif_ripht_content_hash(
 }
 
 static ARGINFO: [ArgInfo; 2] = [
-    ArgInfo::return_type(NativeType::String),
+    ArgInfo::return_type(NativeType::String, 1),
     ArgInfo::required(c"value".as_ptr(), NativeType::String),
 ];
 
