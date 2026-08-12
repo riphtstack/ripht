@@ -199,6 +199,22 @@ impl FunctionTrace {
         }
     }
 
+    /// Lowers the ceiling on interned names, so a test can reach the path
+    /// where a frame goes unrecorded because the table is full.
+    ///
+    /// Filling the table honestly needs a fixture declaring thousands of
+    /// functions. The path this reaches decides whether a call nested beneath
+    /// an unrecorded one still joins the tree — leaving it unreachable would
+    /// leave that unchecked, and it was wrong once.
+    ///
+    /// Not part of the supported surface. Pass `0` to restore the default.
+    #[doc(hidden)]
+    pub fn __set_name_limit_for_test(limit: u32) {
+        // SAFETY: sets a C static read only by the interning path, on the
+        // engine thread between requests.
+        unsafe { ffi::ripht_tracer_set_name_limit(limit) };
+    }
+
     /// Groups the node names, so a wire projection can send a table plus
     /// indices instead of repeating every name.
     ///

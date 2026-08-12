@@ -623,6 +623,10 @@ extern "C" {
     /// Discards the current tree. O(1) — a generation bump, not a memset.
     pub fn ripht_tracer_reset();
 
+    /// Lowers the ceiling on interned names so the exhaustion path is
+    /// reachable from a test. Test seam only.
+    pub fn ripht_tracer_set_name_limit(limit: u32);
+
     /// Layout self-checks, so the Rust mirrors can be asserted without PHP.
     /// Test-only by design; nothing in the hot path consults them.
     #[allow(dead_code)]

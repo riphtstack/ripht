@@ -416,3 +416,73 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
         }
     }
 }
+
+/// A recorded call beneath an unrecorded one still joins the tree.
+///
+/// Reached here through name-table pressure rather than by shrinking the table:
+/// the fixture cycles `A -> B -> C -> A`, so whichever function loses the
+/// interning race has an already-interned one beneath it. Under the previous
+/// derivation that node became a root at non-zero depth — a fragment floating
+/// in the middle of the tree, which every structural check below rejects.
+#[test]
+fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+        .expect("patterns");
+    // Two slots: the cycle's third class loses the interning race, and the
+    // already-interned function beneath it records. Restored below so no other
+    // test inherits the constraint.
+    FunctionTrace::__set_name_limit_for_test(2);
+
+    let exec: ExecutionContext = CliRequest::new()
+        .build(php_script_path("trace_gap.php"))
+        .expect("failed to build CLI request");
+    let mut result = php
+        .execute(exec)
+        .expect("trace_gap.php execution failed");
+    assert_eq!(result.status_code(), 200);
+    let trace = result
+        .take_trace()
+        .expect("a registered tracer must attach a trace");
+
+    FunctionTrace::__set_name_limit_for_test(0);
+
+    assert!(
+        trace.is_truncated(),
+        "the name table was meant to be exhausted; nothing was dropped"
+    );
+    assert_eq!(trace.unbalanced(), 0, "frame accounting did not balance");
+
+    for (index, node) in trace
+        .nodes()
+        .iter()
+        .enumerate()
+    {
+        match node.parent {
+            // Only the first node may be a root. Anything else claiming no
+            // parent is a fragment, which is what the old derivation produced.
+            None => assert_eq!(
+                node.depth, 0,
+                "node {index} ({}) is a root at depth {}",
+                node.name, node.depth
+            ),
+            Some(parent) => {
+                assert!(parent < index, "node {index} claims a later parent");
+                assert_eq!(
+                    node.depth,
+                    trace.nodes()[parent].depth + 1,
+                    "node {index} ({}) is not one level below its parent",
+                    node.name
+                );
+            }
+        }
+    }
+
+    assert_eq!(
+        trace.roots().len(),
+        1,
+        "a single call chain must produce exactly one root, got {:?}",
+        trace.roots()
+    );
+}

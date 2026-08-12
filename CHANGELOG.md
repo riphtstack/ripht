@@ -57,6 +57,12 @@
   It also meant every observed return paid a hash lookup it did not need. The
   new `FunctionTrace::unbalanced` reports ends with no matching beginning, and
   is zero in a correct engine.
+- A traced call nested beneath one the tracer could not record now joins the
+  tree instead of becoming a root partway down it. The parent was read from the
+  frame stack, which holds no node for an unrecorded frame, and the depth
+  counted frames rather than recorded calls — so a tree could contain a fragment
+  with no path to any root. An unrecorded frame now carries its own ancestor
+  forward, and depth is derived from the parent.
 - A traced call left open when a request ends — a fatal, or an engine path that
   skips the return hook — no longer reports its raw start timestamp as a
   duration.

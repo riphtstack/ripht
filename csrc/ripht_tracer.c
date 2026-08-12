@@ -233,6 +233,14 @@ static char *rt_name_arena = NULL;
 static uint32_t rt_name_count = 0;
 static uint32_t rt_arena_used = 0;
 
+/* Effective ceiling on interned names, defaulting to the table's capacity.
+ *
+ * Lowerable so the exhaustion path is reachable from a test. Filling 8,192
+ * slots for real needs a fixture declaring 8,192 functions, and a capacity path
+ * that cannot be exercised is a capacity path nobody has checked — this one
+ * carries the tree's shape when a frame goes unrecorded. */
+static uint32_t rt_name_limit = RT_NAME_SLOTS;
+
 static ripht_trace_node *rt_nodes = NULL;
 static int32_t rt_node_count = 0;
 /* One entry per *entered* frame, holding the node index or -1 when the frame
@@ -241,6 +249,16 @@ static int32_t rt_node_count = 0;
  * frame it belongs to. */
 static int32_t *rt_stack = NULL;
 static int32_t rt_stack_top = -1;
+
+/* Nearest *recorded* ancestor at each stack level.
+ *
+ * `rt_stack` holds a frame's own node index, or -1 when it could not be
+ * recorded — so it cannot answer "who is this node's parent". Reading the
+ * parent straight off the stack top made a node beneath an unrecorded frame a
+ * root at non-zero depth, which is not a tree. An unrecorded frame instead
+ * passes its own ancestor down, so the recorded shape stays contiguous however
+ * many frames between two nodes went unrecorded. */
+static int32_t *rt_ancestor = NULL;
 
 /* Frames entered past the depth cap, which have no stack slot at all. Counted
  * so their ends can be absorbed rather than popping somebody else's frame. */
@@ -275,7 +293,7 @@ static int32_t rt_intern(const zend_function *func) {
             size_t need = ZSTR_LEN(method) + (scope != NULL ? ZSTR_LEN(scope) + 2 : 0);
             char *out;
 
-            if (rt_name_count >= RT_NAME_SLOTS
+            if (rt_name_count >= rt_name_limit
                 || rt_arena_used + need > RT_NAME_ARENA) {
                 return -1;
             }
@@ -304,6 +322,7 @@ static int32_t rt_intern(const zend_function *func) {
 static void rt_begin(zend_execute_data *execute_data) {
     int32_t name;
     int32_t index = -1;
+    int32_t parent;
     ripht_trace_node *node;
 
     rt_calls++;
@@ -316,13 +335,21 @@ static void rt_begin(zend_execute_data *execute_data) {
         return;
     }
 
+    /* The nearest recorded ancestor, which is not necessarily the frame
+     * directly above: any number of frames between them may have gone
+     * unrecorded. */
+    parent = rt_stack_top >= 0 ? rt_ancestor[rt_stack_top] : -1;
+
     if (rt_node_count < RT_MAX_NODES) {
         name = rt_intern(execute_data->func);
         if (name >= 0) {
             node = &rt_nodes[rt_node_count];
-            node->parent = rt_stack_top >= 0 ? rt_stack[rt_stack_top] : -1;
+            node->parent = parent;
             node->name = name;
-            node->depth = (uint32_t) (rt_stack_top + 1);
+            /* Depth counts recorded frames, so it stays exactly one below the
+             * parent's. Using the stack level would count unrecorded frames
+             * too and break `depth == parent.depth + 1`. */
+            node->depth = parent >= 0 ? rt_nodes[parent].depth + 1 : 0;
             node->elapsed_ns = rt_now_ns(); /* start; a span after rt_end */
             index = rt_node_count++;
         }
@@ -331,8 +358,11 @@ static void rt_begin(zend_execute_data *execute_data) {
         rt_dropped++;
     }
     /* Pushed either way. A frame that could not be recorded still occupies a
-     * level, and its end still fires. */
-    rt_stack[++rt_stack_top] = index;
+     * level, and its end still fires. It carries its own ancestor forward so
+     * anything nested below still attaches to the recorded tree. */
+    rt_stack_top++;
+    rt_stack[rt_stack_top] = index;
+    rt_ancestor[rt_stack_top] = index >= 0 ? index : parent;
 }
 
 /* Pops exactly the frame this end belongs to.
@@ -400,9 +430,10 @@ static int rt_arenas_alloc(void) {
     rt_name_arena = calloc(RT_NAME_ARENA, 1);
     rt_nodes = calloc(RT_MAX_NODES, sizeof(*rt_nodes));
     rt_stack = calloc(RT_MAX_DEPTH, sizeof(*rt_stack));
+    rt_ancestor = calloc(RT_MAX_DEPTH, sizeof(*rt_ancestor));
 
     if (rt_names == NULL || rt_name_table == NULL || rt_name_arena == NULL
-        || rt_nodes == NULL || rt_stack == NULL) {
+        || rt_nodes == NULL || rt_stack == NULL || rt_ancestor == NULL) {
         return 0;
     }
     return 1;
@@ -430,11 +461,13 @@ void ripht_tracer_mshutdown(void) {
     free(rt_name_arena);
     free(rt_nodes);
     free(rt_stack);
+    free(rt_ancestor);
     rt_names = NULL;
     rt_name_table = NULL;
     rt_name_arena = NULL;
     rt_nodes = NULL;
     rt_stack = NULL;
+    rt_ancestor = NULL;
     rt_registered = 0;
 }
 
@@ -492,6 +525,10 @@ uint64_t ripht_tracer_calls(void) {
 
 uint64_t ripht_tracer_unbalanced(void) {
     return rt_unbalanced;
+}
+
+void ripht_tracer_set_name_limit(uint32_t limit) {
+    rt_name_limit = limit > 0 && limit < RT_NAME_SLOTS ? limit : RT_NAME_SLOTS;
 }
 
 size_t ripht_tracer_node_size(void) {

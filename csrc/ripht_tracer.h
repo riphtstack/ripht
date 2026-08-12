@@ -127,6 +127,12 @@ void ripht_tracer_finalize(void);
  * because `php_request_shutdown` can bail out past the drain. */
 void ripht_tracer_reset(void);
 
+/* Lowers the ceiling on interned names, so the exhaustion path is reachable
+ * without a fixture declaring thousands of functions. Values outside
+ * `1..capacity` restore the default. Test seam: nothing in normal operation
+ * calls this. */
+void ripht_tracer_set_name_limit(uint32_t limit);
+
 /* Layout self-check, so a Rust unit test can assert its mirror of
  * `ripht_trace_node` agrees without booting PHP. */
 size_t ripht_tracer_node_size(void);
