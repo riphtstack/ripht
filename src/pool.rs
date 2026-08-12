@@ -12,6 +12,8 @@ use crate::config::{PoolConfig, RestartPolicy, WorkerCount};
 use crate::control::{ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest};
 use crate::protocol::WorkerIdentity;
 
+const MAX_MEMORY_RECYCLES: u8 = 3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Observable state of one fixed worker slot.
 pub enum WorkerState {
@@ -52,6 +54,22 @@ struct WorkerSlot {
     status: WorkerStatus,
     requests_in_generation: u32,
     active_request: Option<u64>,
+    memory_recycle_pending: Option<PendingMemoryAction>,
+    memory_recycle_streak: u8,
+    memory_recycle_triggered: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingMemoryAction {
+    Recycle,
+    Retire,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryAction {
+    Recycle,
+    Retire,
+    Deferred,
 }
 
 pub(crate) enum FailedSpawnOwnership {
@@ -150,11 +168,15 @@ impl std::error::Error for PoolError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Process action required after a request completes.
+#[non_exhaustive]
 pub enum CompletionAction {
     /// Lease another request using the same worker generation.
     Reuse,
     /// Stop and replace the worker because a recycle policy fired.
     Recycle,
+    /// Stop and retire the worker because the memory circuit breaker fired;
+    /// no replacement is started.
+    Retire,
     /// Stop the worker without replacement.
     Stop,
 }
@@ -173,6 +195,7 @@ pub enum ExitAction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Reason a worker process exited.
+#[non_exhaustive]
 pub enum WorkerExit {
     /// The worker exited normally without a recycle request.
     Clean,
@@ -180,6 +203,8 @@ pub enum WorkerExit {
     Crash,
     /// The host intentionally stopped the worker for recycling.
     Recycle,
+    /// The host intentionally stopped the worker without replacement.
+    Retired,
 }
 
 /// Fixed worker-pool state machine with bounded FIFO admission.
@@ -190,8 +215,8 @@ pub enum WorkerExit {
 /// 2. [`Self::mark_ready`] — record a slot handshake; the slot becomes idle.
 /// 3. [`Self::lease_next`] — assign the oldest queued job to an idle slot.
 /// 4. [`Self::complete`] — finish the lease; the returned
-///    [`CompletionAction`] says whether to reuse, recycle, or stop the
-///    worker.
+///    [`CompletionAction`] says whether to reuse, recycle, retire, or stop
+///    the worker.
 /// 5. [`Self::worker_exited`] — record process exit; the returned
 ///    [`ExitAction`] says whether to spawn the next generation.
 ///
@@ -249,6 +274,9 @@ impl<T> WorkerPool<T> {
                 },
                 requests_in_generation: 0,
                 active_request: None,
+                memory_recycle_pending: None,
+                memory_recycle_streak: 0,
+                memory_recycle_triggered: false,
             })
             .collect();
 
@@ -332,6 +360,8 @@ impl<T> WorkerPool<T> {
 
         slot.status.pid = Some(identity.pid().get());
         slot.status.state = WorkerState::Idle;
+        slot.memory_recycle_pending = None;
+        slot.memory_recycle_triggered = false;
 
         Ok(())
     }
@@ -396,7 +426,13 @@ impl<T> WorkerPool<T> {
         slot.status.request_count = slot.status.request_count.saturating_add(1);
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
 
-        let action = if draining && queue_empty {
+        let action = if let Some(action) = slot.memory_recycle_pending.take() {
+            slot.status.state = WorkerState::Stopping;
+            match action {
+                PendingMemoryAction::Recycle => CompletionAction::Recycle,
+                PendingMemoryAction::Retire => CompletionAction::Retire,
+            }
+        } else if draining && queue_empty {
             slot.status.state = WorkerState::Draining;
             CompletionAction::Stop
         } else if draining {
@@ -556,10 +592,18 @@ impl<T> WorkerPool<T> {
         slot.status.pid = None;
         slot.active_request = None;
         slot.requests_in_generation = 0;
+        slot.memory_recycle_pending = None;
+        let preserve_memory_streak = slot.memory_recycle_triggered
+            && matches!(exit, WorkerExit::Recycle | WorkerExit::Retired);
+        slot.memory_recycle_triggered = false;
+        if !preserve_memory_streak {
+            slot.memory_recycle_streak = 0;
+        }
 
         let should_restart = allow_restart
             && may_restart
             && match (exit, restart) {
+                (WorkerExit::Retired, _) => false,
                 (WorkerExit::Recycle, _) | (_, RestartPolicy::Always) => true,
                 (WorkerExit::Crash, RestartPolicy::OnCrash) => true,
                 (WorkerExit::Clean | WorkerExit::Crash, RestartPolicy::Never)
@@ -646,6 +690,80 @@ impl<T> WorkerPool<T> {
         slot.status.state = WorkerState::Stopping;
 
         Ok(true)
+    }
+
+    pub(crate) fn live_memory_workers(&self) -> impl Iterator<Item = WorkerIdentity> + '_ {
+        self.slots.iter().filter_map(|slot| {
+            if !matches!(slot.status.state, WorkerState::Idle | WorkerState::Leased) {
+                return None;
+            }
+
+            slot.status
+                .pid
+                .and_then(NonZeroU32::new)
+                .map(|pid| WorkerIdentity::new(slot.status.slot_id, slot.status.generation, pid))
+        })
+    }
+
+    pub(crate) fn worker_memory_exceeded(
+        &mut self,
+        worker: WorkerIdentity,
+    ) -> Result<MemoryAction, PoolError> {
+        let slot = self.slot_mut(worker.slot_id())?;
+
+        if slot.status.generation != worker.generation()
+            || slot.status.pid != Some(worker.pid().get())
+        {
+            return Err(PoolError::InvalidWorkerIdentity);
+        }
+
+        let action = if slot.memory_recycle_pending.is_some()
+            || slot.status.state == WorkerState::Stopping
+        {
+            return Ok(MemoryAction::Deferred);
+        } else {
+            slot.memory_recycle_triggered = true;
+            slot.memory_recycle_streak = slot.memory_recycle_streak.saturating_add(1);
+            if slot.memory_recycle_streak >= MAX_MEMORY_RECYCLES {
+                PendingMemoryAction::Retire
+            } else {
+                PendingMemoryAction::Recycle
+            }
+        };
+
+        match slot.status.state {
+            WorkerState::Idle => {
+                slot.status.state = WorkerState::Stopping;
+                Ok(match action {
+                    PendingMemoryAction::Retire => MemoryAction::Retire,
+                    PendingMemoryAction::Recycle => MemoryAction::Recycle,
+                })
+            }
+            WorkerState::Leased => {
+                slot.memory_recycle_pending = Some(action);
+                Ok(MemoryAction::Deferred)
+            }
+            _ => Err(PoolError::InvalidState),
+        }
+    }
+
+    pub(crate) fn worker_memory_healthy(
+        &mut self,
+        worker: WorkerIdentity,
+    ) -> Result<(), PoolError> {
+        let slot = self.slot_mut(worker.slot_id())?;
+
+        if slot.status.generation != worker.generation()
+            || slot.status.pid != Some(worker.pid().get())
+        {
+            return Err(PoolError::InvalidWorkerIdentity);
+        }
+
+        if slot.memory_recycle_pending.is_none() {
+            slot.memory_recycle_streak = 0;
+        }
+
+        Ok(())
     }
 
     /// Advances soft and hard shutdown deadlines.
@@ -955,6 +1073,234 @@ mod tests {
             Ok(ExitAction::Restart {
                 generation: NonZeroU64::new(2).expect("generation")
             })
+        );
+    }
+
+    #[test]
+    fn memory_breach_defers_until_request_completion() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.admit(Job {
+            request_id: 7,
+            payload: "job",
+        })
+        .expect("job");
+        pool.lease_next(0).expect("lease").expect("job");
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Deferred)
+        );
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+    }
+
+    #[test]
+    fn pending_memory_action_precedes_drain_reuse() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        pool.admit(Job {
+            request_id: 7,
+            payload: "active",
+        })
+        .expect("active job");
+        pool.lease_next(0).expect("lease").expect("active job");
+        pool.admit(Job {
+            request_id: 8,
+            payload: "queued",
+        })
+        .expect("queued job");
+        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+            .expect("shutdown");
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Deferred)
+        );
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Stopping
+        );
+        assert_eq!(pool.queued(), 1);
+    }
+
+    #[test]
+    fn pending_memory_retirement_precedes_drain_reuse() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let mut identity = ready(&mut pool);
+
+        for generation in 1..=2 {
+            assert_eq!(
+                pool.worker_memory_exceeded(identity),
+                Ok(MemoryAction::Recycle)
+            );
+            let next = match pool
+                .worker_exited(identity, WorkerExit::Recycle)
+                .expect("recycle exit")
+            {
+                ExitAction::Restart { generation } => generation,
+                ExitAction::Stop => panic!("recycle should restart"),
+            };
+            identity = WorkerIdentity::new(0, next, NonZeroU32::new(42 + generation).expect("pid"));
+            pool.mark_ready(identity).expect("replacement ready");
+        }
+
+        pool.admit(Job {
+            request_id: 7,
+            payload: "active",
+        })
+        .expect("active job");
+        pool.lease_next(0).expect("lease").expect("active job");
+        pool.admit(Job {
+            request_id: 8,
+            payload: "queued",
+        })
+        .expect("queued job");
+        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+            .expect("shutdown");
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Deferred)
+        );
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Retire));
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Stopping
+        );
+        assert_eq!(pool.queued(), 1);
+    }
+
+    #[test]
+    fn repeated_memory_breaches_retire_without_restarting() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let mut identity = ready(&mut pool);
+
+        for generation in 1..=2 {
+            assert_eq!(
+                pool.worker_memory_exceeded(identity),
+                Ok(MemoryAction::Recycle),
+                "generation {generation} should recycle"
+            );
+            let action = pool
+                .worker_exited(identity, WorkerExit::Recycle)
+                .expect("recycle exit");
+            let next = match action {
+                ExitAction::Restart { generation } => generation,
+                ExitAction::Stop => panic!("recycle should restart"),
+            };
+            identity = WorkerIdentity::new(0, next, NonZeroU32::new(42 + generation).expect("pid"));
+            pool.mark_ready(identity).expect("replacement ready");
+        }
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Retire)
+        );
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Retired),
+            Ok(ExitAction::Stop)
+        );
+        assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
+    }
+
+    #[test]
+    fn stale_memory_observation_cannot_mutate_the_slot() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        let stale = WorkerIdentity::new(
+            identity.slot_id(),
+            identity.generation(),
+            NonZeroU32::new(43).expect("pid"),
+        );
+
+        assert_eq!(
+            pool.worker_memory_exceeded(stale),
+            Err(PoolError::InvalidWorkerIdentity)
+        );
+        assert_eq!(pool.status().next().expect("slot").state, WorkerState::Idle);
+    }
+
+    #[test]
+    fn failed_memory_stop_keeps_worker_owned_without_stranding_it() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Recycle)
+        );
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Stopping
+        );
+
+        pool.stop_failed(identity).expect("record stop failure");
+
+        let status = pool.status().next().expect("slot");
+        assert_eq!(status.state, WorkerState::Unavailable);
+        assert_eq!(status.pid, Some(identity.pid().get()));
+        assert!(pool.has_owned_workers());
+    }
+
+    #[test]
+    fn healthy_memory_sample_resets_recycle_streak_after_replacement() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let mut identity = ready(&mut pool);
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Recycle)
+        );
+        let generation = match pool
+            .worker_exited(identity, WorkerExit::Recycle)
+            .expect("recycle exit")
+        {
+            ExitAction::Restart { generation } => generation,
+            ExitAction::Stop => panic!("recycle should restart"),
+        };
+        identity = WorkerIdentity::new(0, generation, NonZeroU32::new(43).expect("pid"));
+        pool.mark_ready(identity).expect("replacement ready");
+        pool.worker_memory_healthy(identity)
+            .expect("healthy sample");
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Recycle)
+        );
+    }
+
+    #[test]
+    fn non_memory_exit_resets_the_memory_recycle_streak() {
+        let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .queue(NonZeroU32::MIN)
+            .max_requests(NonZeroU32::new(10).expect("max requests"))
+            .request_timeout(Duration::from_secs(1))
+            .startup_timeout(Duration::from_secs(2))
+            .shutdown_grace(Duration::from_secs(1))
+            .restart(RestartPolicy::Always)
+            .build()
+            .expect("pool config");
+        let mut pool = WorkerPool::from_fixed(config).expect("fixed pool");
+        let identity = ready(&mut pool);
+
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Recycle)
+        );
+        let generation = match pool
+            .worker_exited(identity, WorkerExit::Clean)
+            .expect("clean exit")
+        {
+            ExitAction::Restart { generation } => generation,
+            ExitAction::Stop => panic!("always restart should replace the worker"),
+        };
+        let replacement = WorkerIdentity::new(0, generation, NonZeroU32::new(43).expect("pid"));
+        pool.mark_ready(replacement).expect("replacement ready");
+
+        assert_eq!(
+            pool.worker_memory_exceeded(replacement),
+            Ok(MemoryAction::Recycle)
         );
     }
 

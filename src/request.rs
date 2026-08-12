@@ -199,3 +199,118 @@ pub fn project_request(
     .map(PhpRequestPayload)
     .map_err(RequestProjectionError::from_wire)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::body::Bytes;
+    use axum::http::{HeaderMap, Method, Version};
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::{DynamicRequest, ResolverConfig, ServePlan, ServeRequest, ServeResolver};
+    use ripht_php_worker::request::PhpRequestFrameError;
+
+    #[test]
+    fn wire_projection_errors_keep_the_host_classification() {
+        let cases = [
+            (
+                PhpRequestFrameError::Version {
+                    expected: 2,
+                    actual: 1,
+                },
+                RequestProjectionError::Version {
+                    expected: 2,
+                    actual: 1,
+                },
+            ),
+            (
+                PhpRequestFrameError::UnsupportedHttpVersion,
+                RequestProjectionError::UnsupportedHttpVersion,
+            ),
+            (
+                PhpRequestFrameError::InvalidMethod,
+                RequestProjectionError::InvalidMethod,
+            ),
+            (
+                PhpRequestFrameError::InvalidRequestUri,
+                RequestProjectionError::InvalidRequestUri,
+            ),
+            (
+                PhpRequestFrameError::InvalidProtocol,
+                RequestProjectionError::InvalidProtocol,
+            ),
+            (
+                PhpRequestFrameError::InvalidTargetScheme,
+                RequestProjectionError::InvalidTargetScheme,
+            ),
+            (
+                PhpRequestFrameError::InvalidScriptName,
+                RequestProjectionError::InvalidScriptName,
+            ),
+            (
+                PhpRequestFrameError::InvalidPathInfo,
+                RequestProjectionError::InvalidPathInfo,
+            ),
+            (
+                PhpRequestFrameError::NonUtf8ScriptFilename,
+                RequestProjectionError::NonUtf8ScriptFilename,
+            ),
+            (
+                PhpRequestFrameError::NonUtf8DocumentRoot,
+                RequestProjectionError::NonUtf8DocumentRoot,
+            ),
+            (
+                PhpRequestFrameError::InvalidDocumentRootBoundary,
+                RequestProjectionError::InvalidDocumentRootBoundary,
+            ),
+        ];
+
+        for (wire_error, host_error) in cases {
+            assert_eq!(RequestProjectionError::from_wire(wire_error), host_error);
+        }
+    }
+
+    #[test]
+    fn project_request_serializes_the_host_plan_into_the_php_payload() {
+        let directory = tempdir().unwrap();
+        std::fs::create_dir(directory.path().join("public")).unwrap();
+        std::fs::write(
+            directory.path().join("public/index.php"),
+            "<?php echo 'fixture';",
+        )
+        .unwrap();
+        let resolver = ServeResolver::new(directory.path(), &ResolverConfig::default()).unwrap();
+        let plan = match resolver.resolve(&ServeRequest::get("/missing?name=ripht")) {
+            ServePlan::PhpFrontController(plan) => plan,
+            other => panic!("expected PHP front-controller plan, got {other:?}"),
+        };
+        let request = DynamicRequest {
+            plan,
+            method: Method::GET,
+            version: Version::HTTP_11,
+            authority: Some("example.test:443".parse().unwrap()),
+            target_scheme: Some("https".parse().unwrap()),
+            connection: Some(ConnectionMetadata::new(
+                "127.0.0.1:43210".parse::<SocketAddr>().unwrap(),
+                "127.0.0.1:443".parse::<SocketAddr>().unwrap(),
+                true,
+            )),
+            uri: "/missing?name=ripht".to_string(),
+            path: "/missing".to_string(),
+            headers: HeaderMap::new(),
+            body: Bytes::new(),
+        };
+
+        let payload = project_request(request).unwrap();
+        let encoded = serde_json::to_value(payload).unwrap();
+
+        assert_eq!(encoded["method"], "GET");
+        assert_eq!(encoded["request_uri"], "/missing?name=ripht");
+        assert_eq!(encoded["query_string"], "name=ripht");
+        assert_eq!(encoded["script_name"], "/index.php");
+        assert_eq!(encoded["target_scheme"], "https");
+        assert_eq!(encoded["connection"]["tls"], true);
+    }
+}

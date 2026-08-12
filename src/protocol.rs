@@ -407,4 +407,56 @@ mod tests {
 
         assert!(serde_json::from_str::<WorkerRuntimeIdentity>(invalid).is_err());
     }
+
+    #[test]
+    fn worker_identity_facts_round_trip_the_private_wire_identity() {
+        let identity = WorkerIdentityFacts::new(
+            7,
+            std::num::NonZeroU64::new(3).unwrap(),
+            std::num::NonZeroU32::new(42).unwrap(),
+        );
+
+        let wire = identity.into_wire();
+        let round_trip = WorkerIdentityFacts::from_wire(wire);
+
+        assert_eq!(round_trip, identity);
+    }
+
+    #[test]
+    fn protocol_error_mapping_preserves_identity_and_sequence_facts() {
+        let expected = WorkerIdentityFacts::new(
+            1,
+            std::num::NonZeroU64::new(2).unwrap(),
+            std::num::NonZeroU32::new(3).unwrap(),
+        );
+        let actual = WorkerIdentityFacts::new(
+            4,
+            std::num::NonZeroU64::new(5).unwrap(),
+            std::num::NonZeroU32::new(6).unwrap(),
+        );
+
+        let identity_error = WorkerProtocolError::from_wire(ProtocolError::WorkerIdentity {
+            expected: expected.into_wire(),
+            actual: actual.into_wire(),
+        });
+        assert!(matches!(
+            identity_error,
+            WorkerProtocolError::WorkerIdentity {
+                expected: mapped_expected,
+                actual: mapped_actual,
+            } if mapped_expected == expected && mapped_actual == actual
+        ));
+
+        let order_error = WorkerProtocolError::from_wire(ProtocolError::FrameOrder {
+            expected: "response_end",
+            actual: "request_done",
+        });
+        assert!(matches!(
+            order_error,
+            WorkerProtocolError::FrameOrder {
+                expected: "response_end",
+                actual: "request_done",
+            }
+        ));
+    }
 }

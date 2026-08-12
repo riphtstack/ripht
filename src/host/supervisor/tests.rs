@@ -23,8 +23,16 @@ use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::{
     ExitAction, Job, Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount,
-    WorkerExit, WorkerPool, WorkerState,
+    WorkerExit, WorkerMemoryPolicy, WorkerPool, WorkerState,
 };
+
+struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
+
+impl super::WorkerMemoryProbe for FakeMemoryProbe {
+    fn observe(&mut self, _workers: &[WorkerIdentity]) -> Vec<super::WorkerMemoryObservation> {
+        std::mem::take(&mut self.0)
+    }
+}
 
 #[test]
 fn operation_allocator_never_reuses_terminal_identifier() {
@@ -51,6 +59,14 @@ fn test_config() -> PoolConfig {
         .expect("pool config")
 }
 
+fn memory_policy() -> WorkerMemoryPolicy {
+    WorkerMemoryPolicy::new(
+        std::num::NonZeroU64::new(1024).expect("rss limit"),
+        Duration::from_secs(1),
+    )
+    .expect("memory policy")
+}
+
 fn deadline_runtime(
     config: PoolConfig,
     pool: WorkerPool<Work<()>>,
@@ -68,6 +84,10 @@ fn deadline_runtime(
         maintenance_rx,
         control_rx,
         event_rx,
+        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
+        memory_sampler: None,
+        memory_unavailable: BTreeMap::new(),
+        next_memory_sample: None,
         status_tx,
         capacity: AdmissionCapacity::new(1),
         slots: BTreeMap::new(),
@@ -384,6 +404,10 @@ fn runtime_with_real_children(
         maintenance_rx,
         control_rx,
         event_rx,
+        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
+        memory_sampler: None,
+        memory_unavailable: BTreeMap::new(),
+        next_memory_sample: None,
         status_tx,
         capacity: AdmissionCapacity::new(count.get() as usize + 1),
         slots,
@@ -721,6 +745,101 @@ async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn enabled_memory_sampling_adds_a_running_deadline() {
+    let started = tokio::time::Instant::now();
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .worker_memory(memory_policy())
+        .build()
+        .expect("pool config");
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let sample = started + Duration::from_secs(4);
+    runtime.next_memory_sample = Some(sample);
+
+    assert_eq!(runtime.next_deadline(), Some(sample));
+
+    runtime
+        .transition_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .expect("shutdown transition");
+    assert_eq!(runtime.next_deadline(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn memory_sample_recycles_exact_idle_worker() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .worker_memory(memory_policy())
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let (slot_tx, mut slot_rx) = mpsc::channel(1);
+    runtime.slots.insert(0, slot_tx);
+    runtime.next_memory_sample = Some(tokio::time::Instant::now());
+    runtime.memory_probe = Some(Box::new(FakeMemoryProbe(vec![
+        super::WorkerMemoryObservation::Measured {
+            identity,
+            rss_bytes: 2048,
+        },
+    ])));
+
+    runtime.observe_worker_memory().await;
+
+    assert_eq!(
+        runtime.pool.status().next().expect("status").state,
+        WorkerState::Stopping
+    );
+    match slot_rx.recv().await.expect("stop command") {
+        SlotCommand::Stop { expected, exit, .. } => {
+            assert_eq!(expected, identity);
+            assert_eq!(exit, WorkerExit::Recycle);
+        }
+        _ => panic!("unexpected command"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_memory_sample_is_fail_open() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .worker_memory(memory_policy())
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    runtime.next_memory_sample = Some(tokio::time::Instant::now());
+    runtime.memory_probe = Some(Box::new(FakeMemoryProbe(vec![
+        super::WorkerMemoryObservation::Unavailable {
+            identity,
+            reason: super::WorkerMemoryUnavailableReason::MemoryReadFailed(
+                "test observation failure".to_string(),
+            ),
+        },
+    ])));
+
+    runtime.observe_worker_memory().await;
+
+    assert_eq!(
+        runtime.pool.status().next().expect("status").state,
+        WorkerState::Idle
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn retained_retry_deadline_does_not_wake_early() {
     let config = test_config();
     let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
@@ -952,6 +1071,7 @@ async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            accepted_spawn: None,
         },
     )
     .await;
@@ -1031,6 +1151,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            accepted_spawn: None,
         },
     )
     .await;
@@ -1098,6 +1219,7 @@ async fn stale_spawn_rejection_never_mutates_replacement() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            accepted_spawn: None,
         },
     )
     .await;
@@ -1164,6 +1286,7 @@ async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            accepted_spawn: None,
         },
     )
     .await;
@@ -1231,6 +1354,10 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         maintenance_rx,
         control_rx,
         event_rx,
+        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
+        memory_sampler: None,
+        memory_unavailable: BTreeMap::new(),
+        next_memory_sample: None,
         status_tx,
         capacity: AdmissionCapacity::new(1),
         slots,
@@ -1344,6 +1471,7 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            accepted_spawn: None,
         },
     )
     .await;
@@ -1409,6 +1537,7 @@ async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
             pending_spawns: &mut pending_spawns,
             stop_failures: &mut failures,
             operations: &mut operations,
+            accepted_spawn: None,
         },
     )
     .await;

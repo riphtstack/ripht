@@ -140,6 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
 
+        if mode == "hold-request" && path == "/hold" {
+            wait_for_signal(marker.as_ref(), "release")?;
+        }
+
         let received_control = if path == "/await-control" {
             let control = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
                 .ok_or("missing worker control")?;

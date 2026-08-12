@@ -1562,13 +1562,17 @@ where
                     "runtime doctor probe watchdog".to_string(),
                 )))
                 .await;
-            match host.wait_stopped().await {
-                Ok(_) => Err(format!(
+            match tokio::time::timeout(PROBE_CLEANUP_WATCHDOG, host.wait_stopped()).await {
+                Ok(Ok(_)) => Err(format!(
                     "exact PHP worker cleanup exceeded the {}s watchdog",
                     PROBE_CLEANUP_WATCHDOG.as_secs()
                 )),
-                Err(error) => Err(format!(
+                Ok(Err(error)) => Err(format!(
                     "exact PHP worker cleanup exceeded the {}s watchdog and failed: {error}",
+                    PROBE_CLEANUP_WATCHDOG.as_secs()
+                )),
+                Err(_) => Err(format!(
+                    "exact PHP worker cleanup exceeded the {}s watchdog and did not finish",
                     PROBE_CLEANUP_WATCHDOG.as_secs()
                 )),
             }

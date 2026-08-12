@@ -5,4 +5,5 @@ log/
 
 !.gitignore
 !.cargo/
+!.github/
 .cargo/*

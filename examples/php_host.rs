@@ -46,13 +46,79 @@ use ripht_host::{
     ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver,
     ShutdownRequest, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
-use ripht_php_sapi::RiphtSapi;
-use ripht_php_worker::{
-    PROTOCOL_VERSION, PhpRequestFrame, WorkerIdentity, WorkerInit, WorkerReady,
-    WorkerRuntimeIdentity, read_frame, write_frame,
-};
-use ripht_php_worker::{WorkerInput, WorkerResponseSession, execution_context};
 use serde::{Deserialize, Serialize};
+
+mod private_php_worker {
+    use std::io::Write;
+    use std::num::NonZeroU32;
+    use std::sync::{Arc, Mutex};
+
+    use super::DemoInit;
+    use ripht_php_sapi::RiphtSapi;
+    use ripht_php_worker::{
+        PROTOCOL_VERSION, PhpRequestFrame, WorkerIdentity, WorkerInit, WorkerInput, WorkerReady,
+        WorkerResponseSession, WorkerRuntimeIdentity, execution_context, read_frame, write_frame,
+    };
+
+    pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
+        let mut input = std::io::stdin();
+        let init: WorkerInit<DemoInit> = read_frame(&mut input)?.ok_or("missing worker init")?;
+        let pid = NonZeroU32::new(std::process::id()).ok_or("zero PID")?;
+        let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
+        let output = SharedOutput::default();
+        write_frame(
+            &mut output.clone(),
+            &WorkerReady {
+                protocol: PROTOCOL_VERSION,
+                identity,
+                runtime: WorkerRuntimeIdentity::try_new("fixture:php-host", "fixture", Vec::new())?,
+            },
+        )?;
+        let input = WorkerInput::<PhpRequestFrame>::spawn(input, identity)?;
+        let php = RiphtSapi::instance();
+
+        while let Some(request) = input.next_request()? {
+            let request_id = request.request_id();
+            let request_identity = request.identity();
+            let (payload, options) = request.into_payload_and_options();
+            let context = execution_context(&payload)?;
+            let mut session =
+                WorkerResponseSession::new(output.clone(), request_id, request_identity);
+            let sink = session.take_sink()?;
+            let report = php.execute_with_sink_and_options(context, sink, options)?;
+            let completed = input.complete(request_id, request_identity)?;
+            session.complete(report, completed)?;
+        }
+        input.join()?;
+
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct SharedOutput(Arc<Mutex<std::io::Stdout>>);
+
+    impl Default for SharedOutput {
+        fn default() -> Self {
+            Self(Arc::new(Mutex::new(std::io::stdout())))
+        }
+    }
+
+    impl Write for SharedOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
+                .write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.0
+                .lock()
+                .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
+                .flush()
+        }
+    }
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 struct DemoInit {
@@ -88,7 +154,7 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
-        return worker();
+        return private_php_worker::run();
     }
 
     let mut address = "127.0.0.1:9088".to_string();
@@ -225,39 +291,6 @@ async fn serve(
     Ok(())
 }
 
-fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = std::io::stdin();
-    let init: WorkerInit<DemoInit> = read_frame(&mut input)?.ok_or("missing worker init")?;
-    let pid = NonZeroU32::new(std::process::id()).ok_or("zero PID")?;
-    let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
-    let output = SharedOutput::default();
-    write_frame(
-        &mut output.clone(),
-        &WorkerReady {
-            protocol: PROTOCOL_VERSION,
-            identity,
-            runtime: WorkerRuntimeIdentity::try_new("fixture:php-host", "fixture", Vec::new())?,
-        },
-    )?;
-    let input = WorkerInput::<PhpRequestFrame>::spawn(input, identity)?;
-    let php = RiphtSapi::instance();
-
-    while let Some(request) = input.next_request()? {
-        let request_id = request.request_id();
-        let request_identity = request.identity();
-        let (payload, options) = request.into_payload_and_options();
-        let context = execution_context(&payload)?;
-        let mut session = WorkerResponseSession::new(output.clone(), request_id, request_identity);
-        let sink = session.take_sink()?;
-        let report = php.execute_with_sink_and_options(context, sink, options)?;
-        let completed = input.complete(request_id, request_identity)?;
-        session.complete(report, completed)?;
-    }
-    input.join()?;
-
-    Ok(())
-}
-
 #[derive(Clone)]
 struct ReportFile(Arc<Mutex<File>>);
 
@@ -280,31 +313,6 @@ impl ReportFile {
         file.flush()?;
 
         Ok(())
-    }
-}
-
-#[derive(Clone)]
-struct SharedOutput(Arc<Mutex<std::io::Stdout>>);
-
-impl Default for SharedOutput {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(std::io::stdout())))
-    }
-}
-
-impl Write for SharedOutput {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
-            .write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
-            .flush()
     }
 }
 

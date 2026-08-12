@@ -436,7 +436,8 @@ fn doctor_json_executes_the_application_probe() {
 
     assert!(
         output.status.success(),
-        "stderr: {}",
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
     let report = json_report(&output, "doctor", true);

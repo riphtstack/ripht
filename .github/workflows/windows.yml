@@ -1,0 +1,58 @@
+name: Windows host runtime
+
+on:
+  push:
+    paths:
+      - ".github/workflows/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "examples/**"
+      - "src/**"
+      - "tests/**"
+      - "xtask/**"
+  pull_request:
+    paths:
+      - ".github/workflows/**"
+      - "Cargo.lock"
+      - "Cargo.toml"
+      - "examples/**"
+      - "src/**"
+      - "tests/**"
+      - "xtask/**"
+
+jobs:
+  host-runtime:
+    runs-on: windows-latest
+    env:
+      DOCS_RS: "1"
+    steps:
+      - name: Check out ripht-host
+        uses: actions/checkout@v4
+        with:
+          path: ripht-host
+      - name: Check out ripht-php-sapi
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/ripht-php-sapi
+          path: ripht-php-sapi
+      - name: Check out ripht-php-worker
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/ripht-php-worker
+          path: ripht-php-worker
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - name: Check formatting
+        working-directory: ripht-host
+        run: cargo fmt --all --check
+      - name: Run Clippy
+        working-directory: ripht-host
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Run library tests
+        working-directory: ripht-host
+        run: cargo test --locked --lib --all-features -- --test-threads=1
+      - name: Run host runtime lifecycle fixture
+        working-directory: ripht-host
+        run: cargo test --locked --test host_runtime -- --test-threads=1
+      - name: Run documentation tests
+        working-directory: ripht-host
+        run: cargo test --locked --doc

@@ -43,6 +43,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Task {
+    /// Prove the three-repository Ripht source tuple through a temporary consumer.
+    SourceTuple,
     /// Prove early HTTP completion while PHP retains its worker lease.
     FinishHttp(FinishHttp),
     /// Prove Ripht lifecycle behavior through an isolated nginx reverse proxy.
@@ -187,10 +189,109 @@ fn main() {
 
 fn run(cli: Cli) -> DynResult<()> {
     match cli.command {
+        Task::SourceTuple => run_source_tuple(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
+}
+
+fn run_source_tuple() -> DynResult<()> {
+    let host = workspace_root()?;
+    let source_root = host
+        .parent()
+        .ok_or_else(|| io::Error::other("ripht-host has no source-tuple parent"))?;
+    let siblings = ["ripht-php-sapi", "ripht-host", "ripht-php-worker"];
+
+    for sibling in siblings {
+        let manifest = source_root.join(sibling).join("Cargo.toml");
+        if !manifest.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("source tuple is missing {sibling}/Cargo.toml"),
+            )
+            .into());
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let consumer = temp.path();
+    fs::create_dir(consumer.join("src"))?;
+    let host_path = host.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        consumer.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"ripht-source-tuple-consumer\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[dependencies]\nripht-host = {{ path = \"{host_path}\" }}\n"
+        ),
+    )?;
+    fs::write(
+        consumer.join("src/main.rs"),
+        "fn main() {\n    let _: Option<ripht_host::WorkerIdentityFacts> = None;\n}\n",
+    )?;
+
+    run_cargo(consumer, ["generate-lockfile", "--offline"])?;
+    let metadata = cargo_metadata_json(consumer)?;
+    let packages = metadata["packages"]
+        .as_array()
+        .ok_or_else(|| io::Error::other("source-tuple metadata has no packages"))?;
+    for sibling in siblings {
+        let expected_manifest = source_root.join(sibling).join("Cargo.toml");
+        if !packages.iter().any(|package| {
+            package["name"] == sibling
+                && package["manifest_path"]
+                    .as_str()
+                    .is_some_and(|path| manifest_path_matches(path, &expected_manifest))
+        }) {
+            return Err(io::Error::other(format!(
+                "source-tuple metadata did not resolve {sibling} from the sibling repository"
+            ))
+            .into());
+        }
+    }
+
+    run_cargo(consumer, ["check", "--locked", "--offline"])?;
+    eprintln!("source tuple ok: host, SAPI, and private worker resolved and checked");
+    Ok(())
+}
+
+fn run_cargo<const N: usize>(directory: &Path, args: [&str; N]) -> DynResult<()> {
+    let status = Command::new("cargo")
+        .current_dir(directory)
+        .args(args)
+        .env("DOCS_RS", "1")
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("cargo {:?} failed with {status}", args)).into())
+    }
+}
+
+fn cargo_metadata_json(directory: &Path) -> DynResult<serde_json::Value> {
+    let output = Command::new("cargo")
+        .current_dir(directory)
+        .args(["metadata", "--format-version", "1", "--locked", "--offline"])
+        .env("DOCS_RS", "1")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "cargo metadata failed with {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        ))
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn manifest_path_matches(actual: &str, expected: &Path) -> bool {
+    let actual = normalize_manifest_path(actual);
+    let expected = normalize_manifest_path(&expected.to_string_lossy());
+    actual == expected || actual.canonicalize().ok() == expected.canonicalize().ok()
+}
+
+fn normalize_manifest_path(path: &str) -> PathBuf {
+    PathBuf::from(path.replace('\\', "/"))
 }
 
 fn run_finish_http(args: FinishHttp) -> DynResult<()> {
@@ -1082,6 +1183,30 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(arguments).is_err());
         }
+    }
+
+    #[test]
+    fn source_tuple_manifest_paths_normalize_windows_separators() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = temp.path().join("ripht-php-worker").join("Cargo.toml");
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, b"[package]\n").unwrap();
+
+        let windows_path = manifest.to_string_lossy().replace('/', "\\");
+        assert!(manifest_path_matches(&windows_path, &manifest));
+    }
+
+    #[test]
+    fn source_tuple_manifest_paths_reject_other_manifests() {
+        let temp = tempfile::tempdir().unwrap();
+        let expected = temp.path().join("ripht-php-worker").join("Cargo.toml");
+        let other = temp.path().join("ripht-php-sapi").join("Cargo.toml");
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&expected, b"[package]\n").unwrap();
+        fs::write(&other, b"[package]\n").unwrap();
+
+        assert!(!manifest_path_matches(other.to_str().unwrap(), &expected));
     }
 
     #[test]

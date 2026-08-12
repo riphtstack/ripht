@@ -73,10 +73,12 @@ mod runtime;
 mod runtime_bundle;
 mod runtime_profile;
 mod worker;
+mod worker_memory;
 
 pub use config::{
     HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
-    ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount,
+    ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount, WorkerMemoryPolicy,
+    WorkerMemoryPolicyError,
 };
 pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,

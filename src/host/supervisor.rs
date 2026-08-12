@@ -37,6 +37,13 @@ use crate::access::AccessObserver;
 use crate::pool::FailedSpawnOwnership;
 use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
+#[cfg(test)]
+use crate::worker_memory::WorkerMemoryProbe;
+use crate::worker_memory::{
+    MemorySampler, MemorySamplerFailure, MemorySamplerPoll, MemorySamplerRequestStatus,
+    MemorySamplerShutdown, SystemWorkerMemoryProbe, WorkerMemoryObservation,
+    WorkerMemoryUnavailableReason,
+};
 use crate::{
     CompletionAction, ControlSnapshot, ExitAction, Job, Lease, PoolConfig, ShutdownPhase,
     ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
@@ -49,6 +56,7 @@ const RETAINED_RETRY_DELAY: Duration = Duration::from_millis(100);
 // so a crash-looping worker command cannot spin the supervisor.
 const BOOTSTRAP_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(100);
 const BOOTSTRAP_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+const MEMORY_SAMPLER_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
 enum StopSendError {
@@ -261,6 +269,11 @@ struct SupervisorRuntime<I, P> {
     maintenance_rx: mpsc::UnboundedReceiver<()>,
     control_rx: mpsc::Receiver<ControlCommand>,
     event_rx: mpsc::Receiver<SlotEvent<P>>,
+    #[cfg(test)]
+    memory_probe: Option<Box<dyn WorkerMemoryProbe + Send>>,
+    memory_sampler: Option<MemorySampler>,
+    memory_unavailable: BTreeMap<u32, (NonZeroU64, NonZeroU32, WorkerMemoryUnavailableReason)>,
+    next_memory_sample: Option<tokio::time::Instant>,
     status_tx: watch::Sender<HostStatus>,
     capacity: Arc<AdmissionCapacity>,
     slots: BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
@@ -358,6 +371,34 @@ where
 
     async fn launch_slot_runtime(self, children: BTreeMap<u32, ChildWorker>) {
         let event_capacity = self.commands.len().saturating_mul(4).max(1);
+        let next_memory_sample = self
+            .config
+            .worker_memory()
+            .and_then(|policy| tokio::time::Instant::now().checked_add(policy.sample_interval()));
+        if self.config.worker_memory().is_some() && next_memory_sample.is_none() {
+            tracing::warn!(
+                target: "ripht::worker",
+                event = "worker.memory_sampler_disabled",
+                reason = "sample deadline overflow",
+            );
+        }
+        let mut memory_sampler = next_memory_sample
+            .is_some()
+            .then(|| MemorySampler::spawn(Box::new(SystemWorkerMemoryProbe::default())));
+        if let Some(sampler) = memory_sampler.as_mut() {
+            let identities = children
+                .values()
+                .map(ChildWorker::identity)
+                .collect::<Vec<_>>();
+            if sampler.register(&identities) == MemorySamplerRequestStatus::Closed {
+                tracing::warn!(
+                    target: "ripht::worker",
+                    event = "worker.memory_sampler_disabled",
+                    reason = "sampler registration channel closed",
+                );
+                memory_sampler = None;
+            }
+        }
         let (event_tx, event_rx) = mpsc::channel(event_capacity);
         let mut slots = BTreeMap::new();
         let mut slot_tasks = JoinSet::new();
@@ -402,6 +443,11 @@ where
             maintenance_rx: self.maintenance_rx,
             control_rx: self.control_rx,
             event_rx,
+            #[cfg(test)]
+            memory_probe: None,
+            memory_sampler,
+            memory_unavailable: BTreeMap::new(),
+            next_memory_sample,
             status_tx: self.status_tx,
             capacity: self.capacity,
             slots,
@@ -449,10 +495,20 @@ where
             }
             self.receive_once().await;
         }
+        if let Some(sampler) = self.memory_sampler.take()
+            && sampler.shutdown().await == MemorySamplerShutdown::TimedOut
+        {
+            tracing::warn!(
+                target: "ripht::worker",
+                event = "worker.memory_sampler_shutdown_timeout",
+                timeout_seconds = 1,
+            );
+        }
     }
 
     async fn receive_once(&mut self) {
         let deadline = self.next_deadline();
+        let memory_wake = self.memory_sampler.as_ref().map(MemorySampler::wake);
         let deadline = async move {
             match deadline {
                 Some(deadline) => tokio::time::sleep_until(deadline).await,
@@ -475,6 +531,13 @@ where
                 }
             }
             _ = &mut deadline => {}
+            _ = async move {
+                if let Some(wake) = memory_wake {
+                    wake.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
         }
     }
 
@@ -495,8 +558,11 @@ where
             None
         };
         let shutdown = self.next_shutdown_deadline();
+        let memory = (self.pool.control_snapshot().phase == ShutdownPhase::Running)
+            .then_some(self.next_memory_sample)
+            .flatten();
 
-        [queued, idle, shutdown, self.retained_retry_at]
+        [queued, idle, shutdown, memory, self.retained_retry_at]
             .into_iter()
             .flatten()
             .min()
@@ -593,6 +659,7 @@ where
             &self.stopping,
             &mut self.pending_spawns,
         );
+        self.observe_worker_memory().await;
         schedule(
             &mut self.pool,
             &self.slots,
@@ -633,9 +700,236 @@ where
             .map_err(RuntimeError::from)?;
         if snapshot.phase != ShutdownPhase::Running {
             self.idle_since.clear();
+            self.next_memory_sample = None;
         }
 
         Ok(snapshot)
+    }
+
+    async fn observe_worker_memory(&mut self) {
+        let Some(policy) = self.config.worker_memory() else {
+            return;
+        };
+
+        #[cfg(test)]
+        if let Some(mut probe) = self.memory_probe.take() {
+            self.observe_worker_memory_with_probe(&mut probe, policy)
+                .await;
+            self.memory_probe = Some(probe);
+            return;
+        }
+
+        let Some(mut sampler) = self.memory_sampler.take() else {
+            return;
+        };
+        match sampler.poll() {
+            MemorySamplerPoll::Pending => {}
+            MemorySamplerPoll::Observations(observations) => {
+                self.next_memory_sample =
+                    tokio::time::Instant::now().checked_add(policy.sample_interval());
+                if self.next_memory_sample.is_some() {
+                    self.apply_worker_memory_observations(policy, observations)
+                        .await;
+                } else {
+                    tracing::warn!(
+                        target: "ripht::worker",
+                        event = "worker.memory_sampler_disabled",
+                        reason = "sample deadline overflow",
+                    );
+                    let _ = sampler.shutdown().await;
+                    return;
+                }
+            }
+            MemorySamplerPoll::Failed(failure) => {
+                self.next_memory_sample = None;
+                tracing::warn!(
+                    target: "ripht::worker",
+                    event = "worker.memory_sampler_failed",
+                    failure = ?failure,
+                );
+                let _ = sampler.shutdown().await;
+                return;
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        let Some(deadline) = self.next_memory_sample else {
+            self.memory_sampler = Some(sampler);
+            return;
+        };
+        if now < deadline {
+            self.memory_sampler = Some(sampler);
+            return;
+        }
+
+        let workers = self.pool.live_memory_workers().collect::<Vec<_>>();
+        match sampler.request_sample(&workers) {
+            MemorySamplerRequestStatus::Queued => self.next_memory_sample = None,
+            MemorySamplerRequestStatus::Deferred => {
+                self.next_memory_sample = now.checked_add(MEMORY_SAMPLER_RETRY_DELAY);
+            }
+            MemorySamplerRequestStatus::Closed => {
+                self.next_memory_sample = None;
+                tracing::warn!(
+                    target: "ripht::worker",
+                    event = "worker.memory_sampler_failed",
+                    failure = ?MemorySamplerFailure::ResultChannelClosed,
+                );
+                let _ = sampler.shutdown().await;
+                return;
+            }
+        }
+        self.memory_sampler = Some(sampler);
+    }
+
+    #[cfg(test)]
+    async fn observe_worker_memory_with_probe(
+        &mut self,
+        probe: &mut Box<dyn WorkerMemoryProbe + Send>,
+        policy: crate::WorkerMemoryPolicy,
+    ) {
+        let now = tokio::time::Instant::now();
+        let Some(deadline) = self.next_memory_sample else {
+            return;
+        };
+        if now < deadline {
+            return;
+        }
+        self.next_memory_sample = now.checked_add(policy.sample_interval());
+
+        let workers = self.pool.live_memory_workers().collect::<Vec<_>>();
+        let observations = probe.observe(&workers);
+        self.apply_worker_memory_observations(policy, observations)
+            .await;
+    }
+
+    async fn apply_worker_memory_observations(
+        &mut self,
+        policy: crate::WorkerMemoryPolicy,
+        observations: Vec<WorkerMemoryObservation>,
+    ) {
+        for observation in observations {
+            match observation {
+                WorkerMemoryObservation::Measured {
+                    identity,
+                    rss_bytes,
+                } if rss_bytes >= policy.rss_limit_bytes().get() => {
+                    self.memory_unavailable.remove(&identity.slot_id());
+                    match self.pool.worker_memory_exceeded(identity) {
+                        Ok(crate::pool::MemoryAction::Recycle) => {
+                            self.stop_for_memory(identity, WorkerExit::Recycle, rss_bytes)
+                                .await;
+                        }
+                        Ok(crate::pool::MemoryAction::Retire) => {
+                            self.stop_for_memory(identity, WorkerExit::Retired, rss_bytes)
+                                .await;
+                        }
+                        Ok(crate::pool::MemoryAction::Deferred) => {}
+                        Err(error) => tracing::debug!(
+                            target: "ripht::worker",
+                            event = "worker.memory_observation_stale",
+                            slot_id = identity.slot_id(),
+                            generation = identity.generation().get(),
+                            pid = identity.pid().get(),
+                            error = %error,
+                        ),
+                    }
+                }
+                WorkerMemoryObservation::Measured {
+                    identity,
+                    rss_bytes: _,
+                } => {
+                    self.memory_unavailable.remove(&identity.slot_id());
+                    if let Err(error) = self.pool.worker_memory_healthy(identity) {
+                        tracing::debug!(
+                            target: "ripht::worker",
+                            event = "worker.memory_observation_stale",
+                            slot_id = identity.slot_id(),
+                            generation = identity.generation().get(),
+                            pid = identity.pid().get(),
+                            error = %error,
+                        );
+                    }
+                }
+                WorkerMemoryObservation::Unavailable { identity, reason } => {
+                    let entry = self.memory_unavailable.entry(identity.slot_id());
+                    let should_warn = match entry {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert((identity.generation(), identity.pid(), reason.clone()));
+                            true
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            let current = entry.get_mut();
+                            let changed = current.0 != identity.generation()
+                                || current.1 != identity.pid()
+                                || current.2 != reason;
+                            if changed {
+                                *current = (identity.generation(), identity.pid(), reason.clone());
+                            }
+                            changed
+                        }
+                    };
+                    if should_warn {
+                        tracing::warn!(
+                            target: "ripht::worker",
+                            event = "worker.memory_observation_unavailable",
+                            slot_id = identity.slot_id(),
+                            generation = identity.generation().get(),
+                            pid = identity.pid().get(),
+                            reason = %reason,
+                        );
+                    } else {
+                        tracing::debug!(
+                            target: "ripht::worker",
+                            event = "worker.memory_observation_unavailable",
+                            slot_id = identity.slot_id(),
+                            generation = identity.generation().get(),
+                            pid = identity.pid().get(),
+                            reason = %reason,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    async fn stop_for_memory(
+        &mut self,
+        identity: WorkerIdentity,
+        exit: WorkerExit,
+        rss_bytes: u64,
+    ) {
+        let Some(policy) = self.config.worker_memory() else {
+            return;
+        };
+        let Some(operation) = self.operations.next() else {
+            let _ = self.pool.stop_failed(identity);
+            self.enforce_operation_capacity();
+            return;
+        };
+        self.idle_since.remove(&identity.slot_id());
+        tracing::warn!(
+            target: "ripht::worker",
+            event = "worker.memory_recycle",
+            slot_id = identity.slot_id(),
+            generation = identity.generation().get(),
+            pid = identity.pid().get(),
+            rss_bytes,
+            rss_limit_bytes = policy.rss_limit_bytes().get(),
+            action = ?exit,
+        );
+        let intent = StopIntent {
+            operation,
+            expected: identity,
+            grace: Duration::ZERO,
+            exit,
+        };
+        if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
+            if self.pool.control_snapshot().phase == ShutdownPhase::Running {
+                let _ = self.pool.stop_failed(identity);
+            }
+            error.record(intent, &mut self.stop_failures);
+        }
     }
 
     fn enforce_operation_capacity(&mut self) {
@@ -732,6 +1026,11 @@ where
     }
 
     async fn handle_slot_event(&mut self, event: SlotEvent<P>) {
+        let spawned = match &event {
+            SlotEvent::Spawned { identity, .. } => Some(*identity),
+            _ => None,
+        };
+        let mut accepted_spawn = None;
         let mut directive = SupervisorDirective::None;
         apply_slot_event(
             event,
@@ -744,10 +1043,17 @@ where
                 pending_spawns: &mut self.pending_spawns,
                 stop_failures: &mut self.stop_failures,
                 operations: &mut self.operations,
+                accepted_spawn: Some(&mut accepted_spawn),
             },
             &mut directive,
         )
         .await;
+        if spawned == accepted_spawn
+            && let Some(identity) = accepted_spawn
+            && let Some(sampler) = self.memory_sampler.as_mut()
+        {
+            let _ = sampler.register(&[identity]);
+        }
         if let SupervisorDirective::ForceShutdown(reason) = directive {
             let _ = self.transition_shutdown(ShutdownRequest::forced(Some(reason.to_string())));
         }
@@ -950,6 +1256,7 @@ struct SlotEventContext<'a, P> {
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
+    accepted_spawn: Option<&'a mut Option<WorkerIdentity>>,
 }
 
 async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
@@ -966,6 +1273,7 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         pending_spawns,
         stop_failures,
         operations,
+        accepted_spawn,
     } = context;
     match event {
         SlotEvent::RequestFinished {
@@ -1017,14 +1325,19 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         SlotEvent::Spawned {
             operation,
             identity,
-        } => handle_spawned(
-            operation,
-            identity,
-            pool,
-            idle_since,
-            pending_spawns,
-            stop_failures,
-        ),
+        } => {
+            if handle_spawned(
+                operation,
+                identity,
+                pool,
+                idle_since,
+                pending_spawns,
+                stop_failures,
+            ) && let Some(accepted_spawn) = accepted_spawn
+            {
+                *accepted_spawn = Some(identity);
+            }
+        }
         SlotEvent::SpawnFailed {
             operation,
             slot_id,
@@ -1172,7 +1485,7 @@ fn handle_spawned<P>(
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
     pending_spawns: &mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &mut FailureLedger,
-) {
+) -> bool {
     let matches = pending_spawns
         .get(&identity.slot_id())
         .is_some_and(|intent| {
@@ -1182,7 +1495,9 @@ fn handle_spawned<P>(
         pending_spawns.remove(&identity.slot_id());
         stop_failures.resolve_failed_spawn(identity.slot_id());
         idle_since.insert(identity.slot_id(), tokio::time::Instant::now());
+        return true;
     }
+    false
 }
 
 struct SpawnFailedEvent {
@@ -1336,15 +1651,24 @@ async fn handle_request_finished<P>(
                 observer.mark_dispatch_terminal(None);
             }
             let _ = completion.send(Ok(()));
-            if matches!(action, CompletionAction::Recycle | CompletionAction::Stop) {
+            if matches!(
+                action,
+                CompletionAction::Recycle | CompletionAction::Retire | CompletionAction::Stop
+            ) {
                 let Some(operation) = operations.next() else {
+                    let _ = pool.stop_failed(identity);
                     return;
+                };
+                let exit = match action {
+                    CompletionAction::Retire => WorkerExit::Retired,
+                    CompletionAction::Recycle | CompletionAction::Stop => WorkerExit::Recycle,
+                    CompletionAction::Reuse => unreachable!("reuse action handled above"),
                 };
                 let intent = StopIntent {
                     operation,
                     expected: identity,
                     grace: Duration::ZERO,
-                    exit: WorkerExit::Recycle,
+                    exit,
                 };
                 if let Err(error) = send_stop(intent, slots, stopping).await {
                     if pool.control_snapshot().phase == ShutdownPhase::Running {
@@ -1369,6 +1693,7 @@ async fn handle_request_finished<P>(
             }
             let _ = completion.send(Err(error));
             let Some(operation) = operations.next() else {
+                let _ = pool.stop_failed(identity);
                 return;
             };
             let intent = StopIntent {

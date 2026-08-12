@@ -19,10 +19,6 @@ use ripht_host::{
     RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest, WorkerCommand,
     WorkerCount, host_router, serve_router,
 };
-use ripht_php_worker::{
-    PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame,
-    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
-};
 use serde::{Deserialize, Serialize};
 
 /// Init payload every worker receives once at spawn.
@@ -71,7 +67,7 @@ impl RuntimeAdapter<DynamicRequest> for EchoAdapter {
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
-        return worker();
+        return private_echo_worker::run();
     }
 
     tokio::runtime::Builder::new_multi_thread()
@@ -143,80 +139,93 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// The worker half: handshake, then echo every request as JSON.
-fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    let mut stdin = std::io::stdin().lock();
-    let mut stdout = std::io::stdout().lock();
+mod private_echo_worker {
+    use std::num::NonZeroU32;
 
-    // Handshake: read WorkerInit, answer WorkerReady with our identity.
-    let init: WorkerInit<EchoInit> = read_frame(&mut stdin)?.ok_or("host closed before init")?;
-    let identity = WorkerIdentity::new(
-        init.slot_id,
-        init.generation,
-        NonZeroU32::new(std::process::id()).ok_or("pid")?,
-    );
-    write_frame(
-        &mut stdout,
-        &WorkerReady {
-            protocol: PROTOCOL_VERSION,
-            identity,
-            runtime: WorkerRuntimeIdentity::try_new("fixture:echo-host", "fixture", Vec::new())?,
-        },
-    )?;
+    use super::{EchoInit, EchoPayload};
+    use ripht_php_worker::{
+        PROTOCOL_VERSION, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame,
+        WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
+    };
 
-    // Request loop: Head -> Body* -> ResponseEnd -> RequestDone per request.
-    while let Some(frame) = read_frame::<WorkerInputFrame<EchoPayload>>(&mut stdin)? {
-        let WorkerInputFrame::Request {
-            request_id,
-            identity,
-            payload,
-            ..
-        } = frame
-        else {
-            continue; // Control frames: nothing to cancel in an echo worker.
-        };
+    pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
+        let mut stdin = std::io::stdin().lock();
+        let mut stdout = std::io::stdout().lock();
 
-        let body = serde_json::json!({
-            "banner": init.payload.banner,
-            "echo": { "method": payload.method, "path": payload.path, "query": payload.query },
-        })
-        .to_string();
-
+        let init: WorkerInit<EchoInit> =
+            read_frame(&mut stdin)?.ok_or("host closed before init")?;
+        let identity = WorkerIdentity::new(
+            init.slot_id,
+            init.generation,
+            NonZeroU32::new(std::process::id()).ok_or("pid")?,
+        );
         write_frame(
             &mut stdout,
-            &WorkerResponseFrame::Head {
-                request_id,
+            &WorkerReady {
+                protocol: PROTOCOL_VERSION,
                 identity,
-                status: 200,
-                headers: vec![("content-type".to_string(), "application/json".to_string())],
-                shutdown: None,
+                runtime: WorkerRuntimeIdentity::try_new(
+                    "fixture:echo-host",
+                    "fixture",
+                    Vec::new(),
+                )?,
             },
         )?;
-        write_frame(
-            &mut stdout,
-            &WorkerResponseFrame::Body {
+
+        while let Some(frame) = read_frame::<WorkerInputFrame<EchoPayload>>(&mut stdin)? {
+            let WorkerInputFrame::Request {
                 request_id,
                 identity,
-                bytes: body.into_bytes(),
-            },
-        )?;
-        write_frame(
-            &mut stdout,
-            &WorkerResponseFrame::ResponseEnd {
-                request_id,
-                identity,
-                shutdown: None,
-            },
-        )?;
-        write_frame(
-            &mut stdout,
-            &WorkerResponseFrame::RequestDone {
-                request_id,
-                identity,
-                report: WorkerExecutionReport::success(200),
-                shutdown: None,
-            },
-        )?;
+                payload,
+                ..
+            } = frame
+            else {
+                continue;
+            };
+
+            let body = serde_json::json!({
+                "banner": init.payload.banner,
+                "echo": { "method": payload.method, "path": payload.path, "query": payload.query },
+            })
+            .to_string();
+
+            write_frame(
+                &mut stdout,
+                &WorkerResponseFrame::Head {
+                    request_id,
+                    identity,
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut stdout,
+                &WorkerResponseFrame::Body {
+                    request_id,
+                    identity,
+                    bytes: body.into_bytes(),
+                },
+            )?;
+            write_frame(
+                &mut stdout,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut stdout,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report: WorkerExecutionReport::success(200),
+                    shutdown: None,
+                },
+            )?;
+        }
+
+        Ok(())
     }
-
-    Ok(())
 }

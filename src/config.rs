@@ -4,7 +4,7 @@
 //! by `ServeResolver`. [`PoolConfig`], built through [`PoolConfigBuilder`],
 //! is the validated fixed-worker-pool policy consumed by `WorkerPool`.
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -120,6 +120,7 @@ pub struct PoolConfig {
     queue: NonZeroU32,
     max_requests: NonZeroU32,
     idle_timeout: Option<Duration>,
+    worker_memory: Option<WorkerMemoryPolicy>,
     request_timeout: Duration,
     startup_timeout: Duration,
     shutdown_grace: Duration,
@@ -184,6 +185,11 @@ impl PoolConfig {
         self.idle_timeout
     }
 
+    /// Returns the optional direct-worker RSS supervision policy.
+    pub fn worker_memory(&self) -> Option<WorkerMemoryPolicy> {
+        self.worker_memory
+    }
+
     /// Returns the end-to-end request timeout.
     pub fn request_timeout(&self) -> Duration {
         self.request_timeout
@@ -210,14 +216,15 @@ impl PoolConfig {
 ///
 /// The worker-count policy is the only required input. Every other field
 /// starts from an explicit default: queue capacity 64, 500 requests per
-/// worker generation, no idle recycling, a 30-second request timeout, a
-/// 10-second startup timeout, a 10-second shutdown grace period, and
-/// [`RestartPolicy::OnCrash`].
+/// worker generation, no idle recycling, no worker-memory supervision, a
+/// 30-second request timeout, a 10-second startup timeout, a 10-second
+/// shutdown grace period, and [`RestartPolicy::OnCrash`].
 pub struct PoolConfigBuilder {
     workers: WorkerCount,
     queue: NonZeroU32,
     max_requests: NonZeroU32,
     idle_timeout: Option<Duration>,
+    worker_memory: Option<WorkerMemoryPolicy>,
     request_timeout: Duration,
     startup_timeout: Duration,
     shutdown_grace: Duration,
@@ -231,6 +238,7 @@ impl PoolConfigBuilder {
             queue: NonZeroU32::new(64).expect("default queue capacity"),
             max_requests: NonZeroU32::new(500).expect("default request budget"),
             idle_timeout: None,
+            worker_memory: None,
             request_timeout: Duration::from_secs(30),
             startup_timeout: Duration::from_secs(10),
             shutdown_grace: Duration::from_secs(10),
@@ -253,6 +261,12 @@ impl PoolConfigBuilder {
     /// Enables worker recycling after a nonzero idle interval.
     pub fn idle_timeout(mut self, idle_timeout: Duration) -> Self {
         self.idle_timeout = Some(idle_timeout);
+        self
+    }
+
+    /// Enables direct-worker RSS supervision with the supplied policy.
+    pub fn worker_memory(mut self, worker_memory: WorkerMemoryPolicy) -> Self {
+        self.worker_memory = Some(worker_memory);
         self
     }
 
@@ -305,6 +319,7 @@ impl PoolConfigBuilder {
             queue: self.queue,
             max_requests: self.max_requests,
             idle_timeout: self.idle_timeout,
+            worker_memory: self.worker_memory,
             request_timeout: self.request_timeout,
             startup_timeout: self.startup_timeout,
             shutdown_grace: self.shutdown_grace,
@@ -323,6 +338,63 @@ pub enum PoolConfigError {
     /// The worker startup timeout is zero.
     StartupTimeoutRequired,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Validated direct-worker RSS supervision policy.
+pub struct WorkerMemoryPolicy {
+    rss_limit_bytes: NonZeroU64,
+    sample_interval: Duration,
+}
+
+impl WorkerMemoryPolicy {
+    /// Creates a policy that samples the direct worker process RSS.
+    ///
+    /// The policy is soft: a worker at or above the limit while serving a
+    /// request is recycled only after the request reaches `RequestDone`.
+    ///
+    /// # Errors
+    ///
+    /// - [`WorkerMemoryPolicyError::SampleIntervalRequired`] — the interval
+    ///   is zero.
+    pub fn new(
+        rss_limit_bytes: NonZeroU64,
+        sample_interval: Duration,
+    ) -> Result<Self, WorkerMemoryPolicyError> {
+        if sample_interval.is_zero() {
+            return Err(WorkerMemoryPolicyError::SampleIntervalRequired);
+        }
+
+        Ok(Self {
+            rss_limit_bytes,
+            sample_interval,
+        })
+    }
+
+    /// Returns the direct-worker RSS limit in bytes.
+    pub fn rss_limit_bytes(self) -> NonZeroU64 {
+        self.rss_limit_bytes
+    }
+
+    /// Returns the sampling interval.
+    pub fn sample_interval(self) -> Duration {
+        self.sample_interval
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Refusal returned while constructing a worker-memory policy.
+pub enum WorkerMemoryPolicyError {
+    /// The sampling interval is zero.
+    SampleIntervalRequired,
+}
+
+impl std::fmt::Display for WorkerMemoryPolicyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("worker memory sample interval must be greater than zero")
+    }
+}
+
+impl std::error::Error for WorkerMemoryPolicyError {}
 
 impl std::fmt::Display for PoolConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -372,6 +444,7 @@ mod tests {
         assert_eq!(config.queue(), NonZeroU32::new(64).expect("queue"));
         assert_eq!(config.max_requests(), NonZeroU32::new(500).expect("budget"));
         assert_eq!(config.idle_timeout(), None);
+        assert_eq!(config.worker_memory(), None);
         assert_eq!(config.request_timeout(), Duration::from_secs(30));
         assert_eq!(config.startup_timeout(), Duration::from_secs(10));
         assert_eq!(config.shutdown_grace(), Duration::from_secs(10));
@@ -384,6 +457,13 @@ mod tests {
             .queue(NonZeroU32::MIN)
             .max_requests(NonZeroU32::MIN)
             .idle_timeout(Duration::from_secs(5))
+            .worker_memory(
+                WorkerMemoryPolicy::new(
+                    NonZeroU64::new(4096).expect("rss limit"),
+                    Duration::from_secs(1),
+                )
+                .expect("memory policy"),
+            )
             .request_timeout(Duration::from_secs(1))
             .startup_timeout(Duration::from_secs(2))
             .shutdown_grace(Duration::from_secs(3))
@@ -395,6 +475,16 @@ mod tests {
         assert_eq!(config.queue(), NonZeroU32::MIN);
         assert_eq!(config.max_requests(), NonZeroU32::MIN);
         assert_eq!(config.idle_timeout(), Some(Duration::from_secs(5)));
+        assert_eq!(
+            config.worker_memory(),
+            Some(
+                WorkerMemoryPolicy::new(
+                    NonZeroU64::new(4096).expect("rss limit"),
+                    Duration::from_secs(1),
+                )
+                .expect("memory policy")
+            )
+        );
         assert_eq!(config.request_timeout(), Duration::from_secs(1));
         assert_eq!(config.startup_timeout(), Duration::from_secs(2));
         assert_eq!(config.shutdown_grace(), Duration::from_secs(3));
@@ -420,6 +510,10 @@ mod tests {
                 .idle_timeout(Duration::ZERO)
                 .build(),
             Err(PoolConfigError::InvalidIdleTimeout)
+        );
+        assert_eq!(
+            WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::ZERO),
+            Err(WorkerMemoryPolicyError::SampleIntervalRequired)
         );
     }
 

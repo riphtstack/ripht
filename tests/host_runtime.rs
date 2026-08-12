@@ -1,6 +1,4 @@
-#![cfg(unix)]
-
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -8,10 +6,11 @@ use std::time::Duration;
 use ripht_host::{
     AdmissionError, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy,
     RuntimeAdapter, RuntimeError, ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest,
-    WorkerCommand, WorkerControlAction, WorkerCount, WorkerRequestControl, WorkerRuntimeIdentity,
-    WorkerState,
+    WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
+    WorkerRuntimeIdentity, WorkerState,
 };
 use serde::Serialize;
+use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
 
 #[derive(Clone, Serialize)]
@@ -619,6 +618,79 @@ async fn configured_idle_timeout_recycles_without_polling() {
 }
 
 #[tokio::test]
+async fn repeated_worker_rss_breaches_retire_the_slot() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let memory =
+        WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10)).expect("memory policy");
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(10).expect("request budget"))
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_millis(50))
+        .restart(RestartPolicy::Always)
+        .worker_memory(memory)
+        .build()
+        .expect("pool config");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config,
+        vec![command("normal", &marker)],
+        init("memory retirement"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    wait_for_state(&runtime, WorkerState::Dead).await;
+    assert!(runtime.status().workers[0].generation.get() >= 3);
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn active_worker_rss_breach_waits_for_request_done() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let memory =
+        WorkerMemoryPolicy::new(NonZeroU64::MIN, Duration::from_millis(10)).expect("memory policy");
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(10).expect("request budget"))
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_millis(50))
+        .restart(RestartPolicy::Always)
+        .worker_memory(memory)
+        .build()
+        .expect("pool config");
+    let runtime = Arc::new(
+        HostRuntime::<TestInit, TestRequest>::start(
+            config,
+            vec![command("hold-request", &marker)],
+            init("active memory breach"),
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let request = spawn_dispatch(&runtime, "/hold");
+
+    wait_for_state(&runtime, WorkerState::Leased).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(runtime.status().workers[0].state, WorkerState::Leased);
+    assert_eq!(runtime.status().workers[0].generation.get(), 1);
+
+    std::fs::write(format!("{}.release", marker.display()), "release").expect("release signal");
+    assert!(request.await.expect("request task").is_ok());
+    wait_for_generation_or_dead(&runtime, 2).await;
+    assert_eq!(runtime.status().workers[0].generation.get(), 2);
+
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
 async fn queued_cancellation_is_pruned_without_touching_worker() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
@@ -843,10 +915,8 @@ fn marker_pids(marker: &Path) -> Vec<u32> {
 }
 
 fn process_exists(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+    let pid = SystemPid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    system.process(pid).is_some()
 }

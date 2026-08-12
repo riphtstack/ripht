@@ -173,16 +173,37 @@ Use `PoolConfig::builder` to make queueing and timeout policy explicit:
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use ripht_host::{PoolConfig, RestartPolicy, WorkerCount};
+use ripht_host::{PoolConfig, RestartPolicy, WorkerCount, WorkerMemoryPolicy};
 
+let memory = WorkerMemoryPolicy::new(
+    std::num::NonZeroU64::new(256 * 1024 * 1024).expect("RSS limit"),
+    Duration::from_secs(1),
+)?;
 let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(8).expect("workers")))
     .queue(NonZeroU32::new(32).expect("queue"))
     .request_timeout(Duration::from_secs(30))
     .max_requests(NonZeroU32::new(1_000).expect("max requests"))
     .restart(RestartPolicy::OnCrash)
+    .worker_memory(memory)
     .build()?;
-# Ok::<(), ripht_host::PoolConfigError>(())
+# Ok::<(), Box<dyn std::error::Error>>(())
 ```
+
+Worker-memory supervision is disabled unless `.worker_memory(...)` is set. It
+samples each direct worker process's RSS as a soft policy. An idle worker at or
+above the limit is replaced immediately; an active worker at or above the
+limit finishes its request and is replaced after `RequestDone`. Three
+consecutive at-limit-or-above generations retire the slot instead of respawning
+it. One bounded sampler owns the process-inspection state and never blocks the
+supervisor's request or shutdown loop; overlapping samples are coalesced. Each
+ready generation is registered with its parent PID and a platform process-
+instance token. The token is checked before and after each memory read. A
+missing registration or unavailable identity evidence is retried or fails open;
+an identity mismatch is never rebound automatically. Repeated identical
+unavailable observations are diagnosed at debug level after their first
+warning. On Windows the metric is working-set memory; on Unix-like systems it
+is the platform's resident-memory value. RSS is not PHP's `memory_limit` and
+does not impose a hard operating-system memory ceiling.
 
 Run the policy example:
 
@@ -205,6 +226,13 @@ Worker processes inherit the host's stderr: worker diagnostics interleave the ho
 `PoolConfig::builder` defaults a 30-second per-request timeout. This is a host-level deadline that fires regardless of PHP's `max_execution_time` — whichever limit is lower wins, and when the host deadline fires the request fails and the worker is recycled. Set it above your PHP limit if you want PHP's own timeout semantics to surface; when the host deadline fires the client sees `504`. Admission queueing is bounded (default 64 per pool); requests beyond the queue are refused with `503` rather than held.
 
 `ripht-php-worker` owns the concrete `PhpRequestFrame` projection and response-sink bridge. `ripht-php-sapi` owns the embedded PHP execution boundary. The host only coordinates those PHP-specific pieces with HTTP routing and worker lifecycle policy. Host callers use host-owned request and protocol error types; they do not import the private worker crate.
+
+The Rust development source unit is the sibling tuple `ripht-php-sapi`,
+`ripht-host`, and private `ripht-php-worker`. From the host checkout, run
+`cargo xtask source-tuple` to create a temporary downstream consumer and prove
+that Cargo resolves and checks all three sources. The bundled `php_host` and
+`echo_host` binaries keep their worker bootstrap in private fixture modules;
+application code uses the host-owned API surface.
 
 Callers must await `HostRuntime::shutdown` before dropping the runtime. Rust has no asynchronous `Drop`; dropping a shutdown future does not guarantee that child processes have been reaped.
 
@@ -238,7 +266,7 @@ if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
 | [`static_serve.rs`](examples/static_serve.rs) | Static assets, precompressed variants, and front-controller fallthrough | `cargo run --locked --example static_serve` |
 | [`echo_host.rs`](examples/echo_host.rs) | A worker-backed host, status endpoint, and graceful Ctrl-C shutdown | `cargo run --locked --example echo_host` |
 | [`php_host.rs`](examples/php_host.rs) | A whole PHP application from disk: static files, CodeIgniter-style auto-routing over plain controller classes kept outside the public root, and a single-file endpoint. Serves `examples/fixtures` unless given `--root`; add `--mode script-file` for the other serving shape | `RIPHT_PHP_SAPI_PREFIX=... cargo run --locked --example php_host` |
-| [`pool_tuning.rs`](examples/pool_tuning.rs) | Queue, timeout, recycling, and validation policy | `cargo run --locked --example pool_tuning` |
+| [`pool_tuning.rs`](examples/pool_tuning.rs) | Queue, timeout, recycling, RSS supervision, and validation policy | `cargo run --locked --example pool_tuning` |
 
 ## Development
 
