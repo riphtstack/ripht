@@ -75,16 +75,14 @@ fn write_bundle_with_worker_marker(root: &Path, worker_marker: Option<&Path>) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
-    for file in [
-        "prefix/include/php/main/SAPI.h",
-        "prefix/include/php/main/php.h",
-        "prefix/include/php/main/php_streams.h",
-        "prefix/include/php/main/php_variables.h",
-        "prefix/include/php/Zend/zend_call_stack.h",
-        "prefix/lib/libphp.a",
-    ] {
-        fs::write(root.join(file), b"fixture").unwrap();
+    // Header list comes from the contract, never restated — a local copy here
+    // is what broke when the contract gained `Zend/zend_observer.h`.
+    for header in ripht_php_sapi::REQUIRED_PHP_HEADERS {
+        let path = root.join("prefix/include/php").join(header);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"fixture").unwrap();
     }
+    fs::write(root.join("prefix/lib/libphp.a"), b"fixture").unwrap();
     fs::write(
         root.join("prefix/lib/consumer-link-plan.json"),
         serde_json::json!({

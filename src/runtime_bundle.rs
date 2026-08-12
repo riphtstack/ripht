@@ -16,13 +16,14 @@ const RUNTIME_METADATA_FILE: &str = "ripht-runtime.json";
 const LINK_PLAN_FILE: &str = "lib/consumer-link-plan.json";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
-const REQUIRED_PREFIX_FILES: &[&str] = &[
-    "main/SAPI.h",
-    "main/php.h",
-    "main/php_streams.h",
-    "main/php_variables.h",
-    "Zend/zend_call_stack.h",
-];
+/// The headers a prefix must ship, taken from the SAPI crate rather than
+/// restated here.
+///
+/// A local copy drifts. When the SAPI shim began including
+/// `Zend/zend_observer.h` the contract grew a sixth entry, and a host holding
+/// its own list of five would have accepted a generation that the very crate
+/// it hands that generation to refuses to build against.
+use ripht_php_sapi::REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES;
 
 /// A validated, immutable PHP runtime generation.
 #[derive(Clone, Debug)]
