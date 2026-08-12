@@ -365,9 +365,16 @@ impl RiphtSapi {
                 #[cfg(feature = "tracing")]
                 trace!("Initializing SAPI module");
 
+                // Ripht registers its own module. MINIT runs inside this call,
+                // and it is the only window in which `zend_observer_fcall_register`
+                // is legal — php-src opens observers at `main/main.c:2230` and
+                // freezes handle offsets at `:2380`, with module MINITs at `:2354`
+                // in between. Registered unconditionally so the seam is exercised
+                // by every build and every test run, not only when a caller opts
+                // into something that uses it.
                 let result = ffi::php_module_startup(
                     &mut ffi::sapi_module,
-                    std::ptr::null_mut(),
+                    ffi::ripht_sapi_module_entry(),
                 );
 
                 if result == ffi::FAILURE {
@@ -379,6 +386,18 @@ impl RiphtSapi {
                     Err(SapiError::InitializationFailed(
                         "SAPI module initialization failed".to_string(),
                     ))
+                } else if ffi::ripht_sapi_minit_calls() != 1 {
+                    // A module can be rejected without `php_module_startup`
+                    // failing — a duplicate name is the documented case — and the
+                    // symptom is simply that nothing registered from MINIT ever
+                    // works, forever, silently. One comparison at boot turns that
+                    // into a typed error.
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::InitializationFailed(format!(
+                        "module MINIT ran {} times, expected exactly 1",
+                        ffi::ripht_sapi_minit_calls()
+                    )))
                 } else {
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");

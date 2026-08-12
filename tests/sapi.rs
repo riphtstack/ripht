@@ -3503,3 +3503,41 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
         report.callback_panics
     );
 }
+
+/// The module seam that `zend_observer_fcall_register` depends on.
+///
+/// A host-side MINIT counter proves the function ran; it cannot prove PHP
+/// accepted the entry into its module registry. `zend_register_module_ex`
+/// validates only dependencies and duplicate names, so a rejected or misshapen
+/// module can leave startup reporting success while everything registered from
+/// MINIT silently never works. Ask PHP directly instead.
+#[test]
+fn module_entry_is_registered_with_the_engine() {
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("module_registered.php");
+
+    let exec = CliRequest::new()
+        .build(&script_path)
+        .expect("failed to build CLI request");
+
+    let result = php
+        .execute(exec)
+        .expect("module_registered.php execution failed");
+
+    assert_eq!(result.status_code(), 200);
+
+    let body = result.body_string();
+    assert!(
+        body.contains("loaded=yes"),
+        "extension_loaded('ripht') was false; the module never reached the registry: {body}"
+    );
+    assert!(
+        body.contains("listed=yes"),
+        "'ripht' is absent from get_loaded_extensions(): {body}"
+    );
+    assert!(
+        body.contains(&format!("version={}", env!("CARGO_PKG_VERSION"))),
+        "module version does not match the crate version {}: {body}",
+        env!("CARGO_PKG_VERSION")
+    );
+}

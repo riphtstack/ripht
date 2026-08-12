@@ -235,6 +235,13 @@ impl zend_function_entry {
     }
 }
 
+/// PHP's module entry, kept deliberately opaque.
+///
+/// Rust never models this layout and never dereferences it. `STANDARD_MODULE_HEADER`
+/// expands to compile-time macros, and a shifted field would not fail safely —
+/// `zend_register_module_ex` validates only dependencies and duplicate names, so a
+/// wrong layout is accepted and then called through. The entry is built in
+/// `csrc/ripht_module.c` and reaches this crate only as a pointer.
 #[repr(C)]
 pub struct zend_module_entry {
     _private: [u8; 0],
@@ -526,6 +533,17 @@ pub type zend_string_init_interned_func_t = Option<
 >;
 
 extern "C" {
+    /// Ripht's module entry, for `php_module_startup`'s `additional_module`.
+    ///
+    /// Points at a file-scope `static` in `csrc/ripht_module.c` with process
+    /// lifetime. PHP stores this pointer in the module registry and writes
+    /// `module_started`, `module_number` and `type` back through it, so it must
+    /// be neither const nor a temporary.
+    pub fn ripht_sapi_module_entry() -> *mut zend_module_entry;
+
+    /// How many times the module's MINIT has run. Zero before boot, one after.
+    pub fn ripht_sapi_minit_calls() -> c_int;
+
     pub fn sapi_startup(sapi_module: *mut sapi_module_struct);
     pub fn sapi_shutdown();
     pub fn php_module_startup(
