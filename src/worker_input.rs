@@ -20,6 +20,22 @@ struct ActiveRequest {
 struct RequestRegistry {
     active: Option<ActiveRequest>,
     completed: Option<u64>,
+    /// The newest trace selection received, and the generation it arrived with.
+    ///
+    /// Held rather than applied here: patterns are engine state and the engine
+    /// is pinned to one thread, which is not this reader. The execution side
+    /// takes it before running a request, which is also exactly the documented
+    /// semantics — a selection change takes effect on the next request.
+    pending_trace: Option<(u64, TraceSelection)>,
+}
+
+/// A trace selection handed from the input reader to the engine thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceSelection {
+    /// Patterns selecting functions to observe.
+    pub include: Vec<String>,
+    /// Patterns overriding `include`.
+    pub exclude: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -115,6 +131,22 @@ where
     }
 
     /// Releases the active control only after request cleanup is complete.
+    /// Takes the trace selection received since the last call, if any.
+    ///
+    /// Call on the engine thread before running a request: patterns are engine
+    /// state, the engine is pinned to one thread, and the reader is not it.
+    /// Returning `None` means nothing changed, so the caller leaves the current
+    /// selection alone rather than reapplying it every request.
+    pub fn take_trace_selection(&self) -> Result<Option<TraceSelection>, WorkerInputError> {
+        let mut registry = lock_registry(&self.registry)?;
+
+        Ok(registry
+            .pending_trace
+            .take()
+            .map(|(_, selection)| selection))
+    }
+
+    /// Records that a request finished, releasing the worker for the next one.
     pub fn complete(
         &self,
         request_id: u64,
@@ -229,6 +261,25 @@ fn apply_frame<T>(
                     control,
                 }))
                 .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
+        }
+        WorkerInputFrame::Configure {
+            generation,
+            include,
+            exclude,
+            ..
+        } => {
+            let mut registry = lock_registry(registry)?;
+
+            // Older or repeated generations are ignored, so a resend cannot
+            // roll the selection backwards.
+            if registry
+                .pending_trace
+                .as_ref()
+                .is_none_or(|(seen, _)| generation > *seen)
+            {
+                registry.pending_trace = Some((generation, TraceSelection { include, exclude }));
+            }
+            Ok(())
         }
         WorkerInputFrame::Control {
             request_id, action, ..

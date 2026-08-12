@@ -57,7 +57,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -482,6 +482,22 @@ pub enum WorkerInputFrame<T> {
         /// Host-defined execution payload.
         payload: T,
     },
+    /// Replaces the worker's trace selection.
+    ///
+    /// Worker-scoped, not request-scoped, which is why this is a frame rather
+    /// than a [`WorkerControlAction`] — those are addressed to one in-flight
+    /// `request_id`. `generation` lets a worker ignore an update it has already
+    /// applied, so a resend is harmless.
+    Configure {
+        /// Monotonic counter; a worker ignores anything not newer.
+        generation: u64,
+        /// Worker generation the frame is addressed to.
+        identity: WorkerIdentity,
+        /// Patterns selecting functions to observe.
+        include: Vec<String>,
+        /// Patterns overriding `include`.
+        exclude: Vec<String>,
+    },
     /// Applies an out-of-band action to the active request.
     Control {
         /// Request receiving the action.
@@ -521,17 +537,27 @@ impl<T> WorkerInputFrame<T> {
         }
     }
 
-    /// Returns the request identifier carried by the frame.
-    pub fn request_id(&self) -> u64 {
+    /// Returns the request identifier carried by the frame, when it addresses
+    /// one.
+    ///
+    /// `Configure` is worker-scoped and has no request, which is why this is an
+    /// `Option` rather than a sentinel: a frame that does not belong to a
+    /// request should not be able to claim request zero.
+    pub fn request_id(&self) -> Option<u64> {
         match self {
-            Self::Request { request_id, .. } | Self::Control { request_id, .. } => *request_id,
+            Self::Request { request_id, .. } | Self::Control { request_id, .. } => {
+                Some(*request_id)
+            }
+            Self::Configure { .. } => None,
         }
     }
 
     /// Returns the exact worker identity carried by the frame.
     pub fn identity(&self) -> WorkerIdentity {
         match self {
-            Self::Request { identity, .. } | Self::Control { identity, .. } => *identity,
+            Self::Request { identity, .. }
+            | Self::Control { identity, .. }
+            | Self::Configure { identity, .. } => *identity,
         }
     }
 }
@@ -656,10 +682,54 @@ impl WorkerExecutionReport {
     }
 }
 
+/// Nodes past this count are dropped rather than sent.
+///
+/// A traced Laravel request is roughly 3,600 nodes and the widest selection
+/// measured was 25,500, so this is generous for real use and still bounds a
+/// runaway. Truncation is reported, never silent — the alternative is what
+/// `WorkerExecutionMessage` does today, where an oversized vector fails the
+/// whole frame instead of trimming.
+pub const MAX_TRACE_NODES: usize = 32_768;
+
+/// One observed call on the wire.
+///
+/// `name` indexes the frame's name table rather than repeating the text.
+/// Deduplicating matters here: 3,600 nodes averaging a 40-byte name is ~145 KB
+/// inlined against ~16 KB as a table, and bodies already serialise as JSON
+/// integer arrays, so frames are not cheap.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WireTraceNode {
+    /// Index of the nearest recorded ancestor, or `None` at a root.
+    pub parent: Option<u32>,
+    /// Index into the frame's `names`.
+    pub name: u32,
+    /// Inclusive wall time.
+    pub elapsed_ns: u64,
+    /// Distance from a root, counting only recorded frames.
+    pub depth: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Worker-to-parent response frame.
 pub enum WorkerResponseFrame {
+    /// Carries the request's function-call tree.
+    ///
+    /// Ordered after the response frames and before `RequestDone`, so a host
+    /// that renders it has already finished with the response.
+    Trace {
+        /// Request owning the trace.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Distinct function names, indexed by each node's `name`.
+        names: Vec<String>,
+        /// Recorded calls, in call order. A node's parent precedes it.
+        nodes: Vec<WireTraceNode>,
+        /// Calls the tracer could not record, plus any trimmed to fit
+        /// [`MAX_TRACE_NODES`]. Zero means the tree is complete.
+        dropped: u64,
+    },
     /// Starts an HTTP response.
     Head {
         /// Request owning the response.
@@ -729,6 +799,7 @@ impl WorkerResponseFrame {
             | Self::Flush { request_id, .. }
             | Self::ResponseEnd { request_id, .. }
             | Self::ResponseAbort { request_id, .. }
+            | Self::Trace { request_id, .. }
             | Self::RequestDone { request_id, .. } => *request_id,
         }
     }
@@ -741,6 +812,7 @@ impl WorkerResponseFrame {
             | Self::Flush { identity, .. }
             | Self::ResponseEnd { identity, .. }
             | Self::ResponseAbort { identity, .. }
+            | Self::Trace { identity, .. }
             | Self::RequestDone { identity, .. } => *identity,
         }
     }
@@ -753,6 +825,7 @@ impl WorkerResponseFrame {
             Self::Flush { .. } => "flush",
             Self::ResponseEnd { .. } => "response_end",
             Self::ResponseAbort { .. } => "response_abort",
+            Self::Trace { .. } => "trace",
             Self::RequestDone { .. } => "request_done",
         }
     }
@@ -918,6 +991,189 @@ pub fn read_frame<T: DeserializeOwned>(reader: &mut impl Read) -> Result<Option<
     reader.read_exact(&mut bytes)?;
 
     Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+#[cfg(test)]
+mod trace_frame_tests {
+    use super::*;
+
+    fn identity() -> WorkerIdentity {
+        WorkerIdentity::new(
+            1,
+            NonZeroU64::new(1).expect("generation"),
+            NonZeroU32::new(77).expect("pid"),
+        )
+    }
+
+    fn frame(nodes: Vec<WireTraceNode>, names: Vec<String>, dropped: u64) -> WorkerResponseFrame {
+        WorkerResponseFrame::Trace {
+            request_id: 9,
+            identity: identity(),
+            names,
+            nodes,
+            dropped,
+        }
+    }
+
+    /// The frame survives the wire with its structure intact.
+    #[test]
+    fn a_trace_frame_round_trips() {
+        let original = frame(
+            vec![
+                WireTraceNode {
+                    parent: None,
+                    name: 0,
+                    elapsed_ns: 900,
+                    depth: 0,
+                },
+                WireTraceNode {
+                    parent: Some(0),
+                    name: 1,
+                    elapsed_ns: 400,
+                    depth: 1,
+                },
+                WireTraceNode {
+                    parent: Some(0),
+                    name: 1,
+                    elapsed_ns: 100,
+                    depth: 1,
+                },
+            ],
+            vec![
+                "App\\Outer::handle".to_string(),
+                "App\\Inner::leaf".to_string(),
+            ],
+            0,
+        );
+
+        let encoded = serde_json::to_vec(&original).expect("encode");
+        let decoded: WorkerResponseFrame = serde_json::from_slice(&encoded).expect("decode");
+
+        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.identity(), identity());
+        assert_eq!(decoded.kind(), "trace");
+
+        let WorkerResponseFrame::Trace {
+            names,
+            nodes,
+            dropped,
+            ..
+        } = decoded
+        else {
+            panic!("decoded to the wrong variant");
+        };
+        assert_eq!(dropped, 0);
+        assert_eq!(
+            names.len(),
+            2,
+            "the name table must not be expanded per node"
+        );
+        assert_eq!(nodes.len(), 3);
+        assert_eq!(
+            nodes[1].name, nodes[2].name,
+            "siblings share one name entry"
+        );
+        assert_eq!(nodes[1].parent, Some(0));
+    }
+
+    /// Deduplication is the point: a repeated name costs one table entry, not
+    /// one copy per node.
+    #[test]
+    fn the_name_table_is_shared_across_nodes() {
+        const NAME: &str = "Illuminate\\Database\\Query\\Builder::where";
+
+        let shared = frame(
+            (0..1_000)
+                .map(|_| WireTraceNode {
+                    parent: Some(0),
+                    name: 0,
+                    elapsed_ns: 1,
+                    depth: 1,
+                })
+                .collect(),
+            vec![NAME.to_string()],
+            0,
+        );
+        let encoded =
+            String::from_utf8(serde_json::to_vec(&shared).expect("encode")).expect("utf8");
+
+        // The direct property, independent of how much the node encoding
+        // happens to cost: the text appears once however many nodes use it.
+        assert_eq!(
+            encoded.matches("Builder::where").count(),
+            1,
+            "the name was repeated per node instead of shared"
+        );
+
+        // And it is worth doing. Measured at 1,000 nodes the saving is about
+        // half the frame — node JSON dominates the rest, so this is nearer 2x
+        // than the order of magnitude a names-only comparison would suggest.
+        let inlined = serde_json::to_vec(&frame(
+            (0..1_000)
+                .map(|index| WireTraceNode {
+                    parent: Some(0),
+                    name: index,
+                    elapsed_ns: 1,
+                    depth: 1,
+                })
+                .collect(),
+            (0..1_000).map(|_| NAME.to_string()).collect(),
+            0,
+        ))
+        .expect("encode");
+
+        assert!(
+            encoded.len() < inlined.len() * 2 / 3,
+            "sharing saved too little to justify the indirection: {} vs {}",
+            encoded.len(),
+            inlined.len()
+        );
+    }
+
+    /// A trace at the cap still fits a frame, so truncation is a real bound
+    /// rather than a number chosen by feel.
+    #[test]
+    fn a_capped_trace_fits_the_frame_limit() {
+        let nodes: Vec<WireTraceNode> = (0..MAX_TRACE_NODES)
+            .map(|index| WireTraceNode {
+                parent: index.checked_sub(1).and_then(|p| u32::try_from(p).ok()),
+                name: 0,
+                elapsed_ns: u64::MAX,
+                depth: 1,
+            })
+            .collect();
+        let encoded = serde_json::to_vec(&frame(
+            nodes,
+            vec!["Illuminate\\Database\\Query\\Builder::where".to_string()],
+            u64::MAX,
+        ))
+        .expect("encode");
+
+        assert!(
+            encoded.len() < DEFAULT_FRAME_LIMIT,
+            "a capped trace is {} bytes against a {} limit",
+            encoded.len(),
+            DEFAULT_FRAME_LIMIT
+        );
+    }
+
+    /// `Configure` is worker-scoped, so it has no request to name.
+    #[test]
+    fn configure_carries_no_request_id() {
+        let configure = WorkerInputFrame::<String>::Configure {
+            generation: 3,
+            identity: identity(),
+            include: vec!["App\\*".to_string()],
+            exclude: Vec::new(),
+        };
+
+        assert_eq!(configure.request_id(), None);
+        assert_eq!(configure.identity(), identity());
+
+        let encoded = serde_json::to_vec(&configure).expect("encode");
+        let decoded: WorkerInputFrame<String> = serde_json::from_slice(&encoded).expect("decode");
+        assert_eq!(decoded.request_id(), None);
+    }
 }
 
 #[cfg(test)]

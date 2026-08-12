@@ -27,7 +27,9 @@ pub use request::{
     ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
     PhpRequestParts,
 };
-pub use worker_input::{CompletedRequest, WorkerExecution, WorkerInput, WorkerInputError};
+pub use worker_input::{
+    CompletedRequest, TraceSelection, WorkerExecution, WorkerInput, WorkerInputError,
+};
 pub use worker_response::{WorkerResponseError, WorkerResponseSession, WorkerResponseSink};
 
 /// Converts a validated worker frame into a PHP execution context.

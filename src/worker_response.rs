@@ -2,10 +2,10 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, WorkerAbortReason, WorkerExecutionMessage,
-    WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame,
-    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
-    write_frame,
+    DEFAULT_FRAME_LIMIT, MAX_TRACE_NODES, ProtocolError, ShutdownRelay, WireTraceNode,
+    WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
+    WorkerMessageLevel, WorkerResponseFrame, validate_worker_body_frame_size_with_limit,
+    worker_body_frame_chunk_capacity_with_limit, write_frame,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
@@ -135,7 +135,12 @@ where
         report: ExecutionReport,
         completed: CompletedRequest,
     ) -> Result<WorkerExecutionReport, WorkerResponseError> {
-        self.complete_report(completed, || worker_report(report))
+        // The trace leaves on its own frame, so it is taken here rather than
+        // projected into the report — a tree of tens of thousands of nodes has
+        // no business inside a completion summary.
+        let trace = report.trace.clone();
+
+        self.complete_report(completed, trace, || worker_report(report))
     }
 
     /// Emits `RequestDone` for a response completed before PHP execution began.
@@ -147,12 +152,13 @@ where
         report: WorkerExecutionReport,
         completed: CompletedRequest,
     ) -> Result<WorkerExecutionReport, WorkerResponseError> {
-        self.complete_report(completed, || Ok(report))
+        self.complete_report(completed, None, || Ok(report))
     }
 
     fn complete_report<F>(
         self,
         completed: CompletedRequest,
+        trace: Option<ripht_php_sapi::FunctionTrace>,
         report: F,
     ) -> Result<WorkerExecutionReport, WorkerResponseError>
     where
@@ -173,6 +179,21 @@ where
             return Err(WorkerResponseError::ResponseOpen);
         }
         drop(state);
+
+        // Ordered before `RequestDone`, so a host that renders the tree has
+        // already finished with the response itself.
+        if let Some((names, nodes, dropped)) = trace.as_ref().and_then(worker_trace) {
+            emit(
+                &self.shared,
+                &WorkerResponseFrame::Trace {
+                    request_id: self.shared.request_id,
+                    identity: self.shared.identity,
+                    names,
+                    nodes,
+                    dropped,
+                },
+            )?;
+        }
 
         emit(
             &self.shared,
@@ -561,6 +582,49 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
         abort_reason: report.abort_reason.map(worker_abort_reason).transpose()?,
         messages: report.messages.into_iter().map(worker_message).collect(),
     })
+}
+
+/// Projects a call tree onto the wire, deduplicating names and bounding size.
+///
+/// Returns `None` when there is nothing to send, so a request that traced
+/// nothing costs no frame at all.
+///
+/// Over `MAX_TRACE_NODES` the tail is trimmed and counted rather than the frame
+/// being refused. A partial tree with an honest count is more useful than none,
+/// and the prefix is usually where the interesting part is.
+pub(crate) fn worker_trace(
+    trace: &ripht_php_sapi::FunctionTrace,
+) -> Option<(Vec<String>, Vec<WireTraceNode>, u64)> {
+    if trace.nodes().is_empty() {
+        return None;
+    }
+
+    let (names, indices) = trace.interned();
+    let keep = trace.nodes().len().min(MAX_TRACE_NODES);
+    let trimmed = (trace.nodes().len() - keep) as u64;
+
+    let nodes = trace.nodes()[..keep]
+        .iter()
+        .zip(&indices[..keep])
+        .map(|(node, name)| WireTraceNode {
+            // A parent outside the kept prefix would dangle, so such a node
+            // becomes a root rather than pointing at nothing. Parents always
+            // precede their children, so this only affects the trimmed tail.
+            parent: node
+                .parent
+                .filter(|parent| *parent < keep)
+                .and_then(|parent| u32::try_from(parent).ok()),
+            name: *name,
+            elapsed_ns: node.elapsed_ns,
+            depth: node.depth,
+        })
+        .collect();
+
+    Some((
+        names.into_iter().map(|name| name.to_string()).collect(),
+        nodes,
+        trace.dropped() + trimmed,
+    ))
 }
 
 fn duration_ns(duration: std::time::Duration) -> u64 {
