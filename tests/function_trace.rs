@@ -8,12 +8,26 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{
+    CliRequest, ExecutionContext, FunctionTrace, RiphtSapi, SapiConfig,
+    TraceError, TracePatterns,
+};
 
 fn php_script_path(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join(name)
+}
+
+/// The engine, configured once for this binary.
+///
+/// `configure` is refused after the first `instance()` and refused twice, but
+/// every test here needs the same engine — PHP boots once per process and
+/// cannot restart. So the first caller configures and the rest join.
+fn engine() -> RiphtSapi {
+    let _ = RiphtSapi::configure(SapiConfig::new().function_tracing(true));
+    RiphtSapi::try_instance()
+        .expect("engine failed to start with function tracing requested")
 }
 
 /// Booting with tracing requested succeeds, which is itself the proof.
@@ -26,11 +40,7 @@ fn php_script_path(name: &str) -> PathBuf {
 /// inside MINIT. There is no weaker reading of this passing.
 #[test]
 fn engine_boots_with_function_tracing_requested() {
-    RiphtSapi::configure(SapiConfig::new().function_tracing(true))
-        .expect("configure must precede the first instance() in this binary");
-
-    let php = RiphtSapi::try_instance()
-        .expect("engine failed to start with function tracing requested");
+    let php = engine();
 
     // The registered-but-selecting-nothing path has to be indistinguishable
     // from an ordinary run. Nothing is selected yet, so every call declines in
@@ -51,4 +61,335 @@ fn engine_boots_with_function_tracing_requested() {
             .is_empty(),
         "a registered observer must not change what the script produces"
     );
+}
+
+/// Runs the tracer fixture and returns the tree.
+fn trace_fixture(php: &RiphtSapi) -> FunctionTrace {
+    let exec: ExecutionContext = CliRequest::new()
+        .build(php_script_path("trace_target.php"))
+        .expect("failed to build CLI request");
+
+    let mut result = php
+        .execute(exec)
+        .expect("trace_target.php execution failed");
+    assert_eq!(result.status_code(), 200);
+    result
+        .take_trace()
+        .expect("a registered tracer must attach a trace to every result")
+}
+
+/// Patterns select a subset, and the tree they produce is well-formed.
+///
+/// The structural assertions matter more than the counts. A shadow stack that
+/// pops the wrong frame still yields plausible-looking names in a plausible
+/// order — only the parent/depth and containment invariants catch it.
+#[test]
+fn patterns_select_and_the_tree_is_well_formed() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+        .expect("patterns");
+    let trace = trace_fixture(&php);
+
+    assert!(!trace.nodes().is_empty(), "nothing was recorded");
+    assert!(!trace.is_truncated(), "{} calls dropped", trace.dropped());
+
+    // Only the selected namespace appears. `untraced_helper` runs in the same
+    // request and must not.
+    for node in trace.nodes() {
+        assert!(
+            node.name
+                .starts_with("Traced\\"),
+            "unselected function in the tree: {}",
+            node.name
+        );
+    }
+
+    for (index, node) in trace
+        .nodes()
+        .iter()
+        .enumerate()
+    {
+        match node.parent {
+            None => assert_eq!(node.depth, 0, "a root at depth {}", node.depth),
+            Some(parent) => {
+                assert!(
+                    parent < index,
+                    "node {index} claims parent {parent}, which does not precede it"
+                );
+                assert_eq!(
+                    node.depth,
+                    trace.nodes()[parent].depth + 1,
+                    "node {index} is not exactly one level below its parent"
+                );
+                // Containment. Written as a plain comparison on purpose: an
+                // earlier draft of this check elsewhere read
+                // `child <= max(parent, child)`, a tautology that asserted
+                // nothing and passed for weeks.
+                assert!(
+                    node.elapsed_ns <= trace.nodes()[parent].elapsed_ns,
+                    "node {index} ({}) outlives its parent ({})",
+                    node.name,
+                    trace.nodes()[parent].name
+                );
+            }
+        }
+    }
+
+    // Every node was actually closed. An unclosed node retains its raw
+    // CLOCK_MONOTONIC_RAW start value — nanoseconds since boot, so ~10^14 —
+    // rather than a duration. A minute is far above any plausible span for
+    // this fixture and far below a raw timestamp.
+    for node in trace.nodes() {
+        assert!(
+            node.elapsed_ns < 60_000_000_000,
+            "{} holds {}ns, which is a start timestamp, not a span",
+            node.name,
+            node.elapsed_ns
+        );
+    }
+
+    // The fixture nests Outer -> Middle -> Inner, so the tree must too.
+    assert!(
+        trace
+            .nodes()
+            .iter()
+            .any(|node| node.depth >= 2),
+        "the tree is flat; nesting was not recorded"
+    );
+}
+
+/// Selection changes between requests, in one process, with no restart.
+#[test]
+fn patterns_change_on_a_live_process() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+        .expect("patterns");
+    let wide = trace_fixture(&php)
+        .nodes()
+        .len();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\Inner::*"))
+        .expect("patterns");
+    let narrow = trace_fixture(&php);
+
+    assert!(
+        narrow.nodes().len() < wide,
+        "narrowing had no effect: {} then {}",
+        wide,
+        narrow.nodes().len()
+    );
+    assert!(
+        narrow
+            .nodes()
+            .iter()
+            .all(|node| node
+                .name
+                .starts_with("Traced\\Inner")),
+        "the narrowed set leaked other functions"
+    );
+
+    // Exclude wins over include.
+    php.set_trace_patterns(
+        &TracePatterns::new()
+            .include("Traced\\*")
+            .exclude("Traced\\Inner::*"),
+    )
+    .expect("patterns");
+    assert!(
+        trace_fixture(&php)
+            .nodes()
+            .iter()
+            .all(|node| !node
+                .name
+                .starts_with("Traced\\Inner")),
+        "exclude did not win"
+    );
+}
+
+/// Disarming records nothing, and re-arming records again.
+///
+/// This is what proves the gate is in the init handler: a `begin`-side flag
+/// would still install handlers and pay full dispatch to do nothing.
+#[test]
+fn disarming_records_nothing() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+        .expect("patterns");
+    php.set_trace_enabled(false)
+        .expect("disarm");
+    assert!(
+        trace_fixture(&php)
+            .nodes()
+            .is_empty(),
+        "a disarmed tracer recorded calls"
+    );
+
+    php.set_trace_enabled(true)
+        .expect("arm");
+    assert!(
+        !trace_fixture(&php)
+            .nodes()
+            .is_empty(),
+        "re-arming did not resume recording"
+    );
+}
+
+/// One request's tree never bleeds into the next.
+#[test]
+fn requests_do_not_contaminate_each_other() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+        .expect("patterns");
+    let first = trace_fixture(&php)
+        .nodes()
+        .len();
+    let second = trace_fixture(&php)
+        .nodes()
+        .len();
+
+    assert_eq!(
+        first, second,
+        "the second request's tree differs; state carried over"
+    );
+}
+
+/// A malformed pattern is refused, and refusal leaves nothing half-applied.
+#[test]
+fn a_refused_pattern_clears_the_whole_set() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+        .expect("patterns");
+
+    let bad = TracePatterns::new()
+        .include("Traced\\*")
+        .include("A".repeat(400));
+    assert!(matches!(
+        php.set_trace_patterns(&bad),
+        Err(TraceError::InvalidPattern(_))
+    ));
+
+    // Half a filter is worse than none, because it looks like it worked.
+    assert!(
+        trace_fixture(&php)
+            .nodes()
+            .is_empty(),
+        "a refused set left patterns applied"
+    );
+}
+
+/// Overflowing the depth cap truncates loudly and leaves the tree well-formed.
+///
+/// This is the only path on which a `begin` is dropped while its matching `end`
+/// still fires. Without the identity check in the end handler, that `end` pops
+/// whatever is on top of the shadow stack and closes another frame's node — and
+/// the result still looks plausible, which is why it needs a test and not a
+/// careful reading.
+#[test]
+fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Deep\\*"))
+        .expect("patterns");
+
+    let exec: ExecutionContext = CliRequest::new()
+        .build(php_script_path("trace_deep.php"))
+        .expect("failed to build CLI request");
+    let mut result = php
+        .execute(exec)
+        .expect("trace_deep.php execution failed");
+    assert_eq!(result.status_code(), 200);
+    let trace = result
+        .take_trace()
+        .expect("a registered tracer must attach a trace");
+
+    assert!(
+        trace.is_truncated(),
+        "600 frames should exceed the depth cap; dropped={} calls={}",
+        trace.dropped(),
+        trace.calls()
+    );
+    assert!(
+        trace.calls() > trace.nodes().len() as u64,
+        "truncation must be visible as calls exceeding recorded nodes"
+    );
+
+    // The surviving tree must still be sound. A mispaired pop shows up here.
+    for (index, node) in trace
+        .nodes()
+        .iter()
+        .enumerate()
+    {
+        if let Some(parent) = node.parent {
+            assert!(parent < index, "node {index} claims a later parent");
+            assert_eq!(
+                node.depth,
+                trace.nodes()[parent].depth + 1,
+                "node {index} is not one level below its parent"
+            );
+            assert!(
+                node.elapsed_ns <= trace.nodes()[parent].elapsed_ns,
+                "node {index} outlives its parent after truncation"
+            );
+        }
+    }
+}
+
+/// Filling the node arena mid-request truncates without corrupting the tree.
+///
+/// The depth cap cannot reach this case: there, drops happen at the innermost
+/// frames and the unwind stays monotonic, so a mispaired pop still yields a
+/// tree that satisfies every invariant. Here the arena fills while an outer
+/// frame is open, so an end that pops without checking identity closes that
+/// outer node while its children are still running — leaving a parent that
+/// finished before its own child.
+#[test]
+fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("Flood\\*"))
+        .expect("patterns");
+
+    let exec: ExecutionContext = CliRequest::new()
+        .build(php_script_path("trace_flood.php"))
+        .expect("failed to build CLI request");
+    let mut result = php
+        .execute(exec)
+        .expect("trace_flood.php execution failed");
+    assert_eq!(result.status_code(), 200);
+    let trace = result
+        .take_trace()
+        .expect("a registered tracer must attach a trace");
+
+    assert!(
+        trace.is_truncated(),
+        "70,000 calls should overflow the node arena; dropped={}",
+        trace.dropped()
+    );
+
+    for (index, node) in trace
+        .nodes()
+        .iter()
+        .enumerate()
+    {
+        if let Some(parent) = node.parent {
+            assert!(parent < index, "node {index} claims a later parent");
+            assert_eq!(
+                node.depth,
+                trace.nodes()[parent].depth + 1,
+                "node {index} is not one level below its parent"
+            );
+            assert!(
+                node.elapsed_ns <= trace.nodes()[parent].elapsed_ns,
+                "node {index} ({}) outlives its parent ({}) — a pop closed the \
+                 wrong frame",
+                node.name,
+                trace.nodes()[parent].name
+            );
+        }
+    }
 }

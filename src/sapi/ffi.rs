@@ -242,6 +242,28 @@ impl zend_function_entry {
 /// `zend_register_module_ex` validates only dependencies and duplicate names, so a
 /// wrong layout is accepted and then called through. The entry is built in
 /// `csrc/ripht_module.c` and reaches this crate only as a pointer.
+/// One observed call, mirroring `ripht_trace_node` in `csrc/ripht_tracer.h`.
+///
+/// Unlike `zend_module_entry`, this layout is ours — declared in our own header
+/// with no upstream drift — so mirroring it in Rust is safe. `ripht_tracer_node_size`
+/// exists so a unit test can prove the two agree without booting PHP.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ripht_trace_node {
+    pub parent: i32,
+    pub name: i32,
+    pub elapsed_ns: u64,
+    pub depth: u32,
+}
+
+/// A name's extent within the contiguous byte arena.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ripht_trace_name {
+    pub offset: u32,
+    pub len: u32,
+}
+
 #[repr(C)]
 pub struct zend_module_entry {
     _private: [u8; 0],
@@ -550,6 +572,55 @@ extern "C" {
     /// and `zend_observer_fcall_register` is legal nowhere else. A process that
     /// starts without the capability cannot gain it later.
     pub fn ripht_tracer_set_capability(enabled: c_int);
+
+    /// Replaces nothing; parses and stores one pattern. Returns 0 if refused.
+    pub fn ripht_tracer_add_pattern(kind: c_int, text: *const c_char) -> c_int;
+
+    /// Empties both pattern lists.
+    pub fn ripht_tracer_clear_patterns();
+
+    /// Arms or disarms recording. Read in the init handler, never in `begin`.
+    pub fn ripht_tracer_set_enabled(enabled: c_int);
+
+    /// The matcher, with `zend_string` deliberately absent so the selection
+    /// contract is testable without booting PHP. `scope` may be null.
+    ///
+    /// Reached only from unit tests: the engine calls the C-side matcher
+    /// directly from its init handler, which is the whole point of splitting it
+    /// out. Exposed here so the contract can be asserted without an engine.
+    #[allow(dead_code)]
+    pub fn ripht_tracer_selects(
+        scope: *const c_char,
+        scope_len: usize,
+        method: *const c_char,
+        method_len: usize,
+    ) -> c_int;
+
+    /// Borrows the node array; valid until the next reset.
+    pub fn ripht_tracer_nodes(out: *mut *const ripht_trace_node) -> i32;
+
+    /// Borrows the name arena and its offset table; same lifetime as the nodes.
+    pub fn ripht_tracer_names(
+        arena: *mut *const c_char,
+        table: *mut *const ripht_trace_name,
+    ) -> i32;
+
+    /// Selected calls the tracer could not record.
+    pub fn ripht_tracer_dropped() -> u64;
+
+    /// Selected calls this request made.
+    pub fn ripht_tracer_calls() -> u64;
+
+    /// Discards the current tree. O(1) — a generation bump, not a memset.
+    pub fn ripht_tracer_reset();
+
+    /// Layout self-checks, so the Rust mirrors can be asserted without PHP.
+    /// Test-only by design; nothing in the hot path consults them.
+    #[allow(dead_code)]
+    pub fn ripht_tracer_node_size() -> usize;
+    /// See [`ripht_tracer_node_size`].
+    #[allow(dead_code)]
+    pub fn ripht_tracer_name_size() -> usize;
 
     /// Non-zero once the tracer's observer is registered.
     ///

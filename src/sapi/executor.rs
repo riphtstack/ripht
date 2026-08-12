@@ -409,9 +409,12 @@ impl<'sapi> Executor<'sapi> {
             );
 
             // The hooks path builds its result directly instead of through
-            // `into_result`, so callback-panic recordings are carried over
-            // here explicitly.
+            // `into_result`, so per-request recordings are carried over here
+            // explicitly. Both are setter-populated rather than constructor
+            // arguments, which means the compiler cannot flag a missed one —
+            // add to this block whenever `into_result` gains something.
             let callback_panics = server_ctx.take_callback_panics();
+            let trace = server_ctx.trace.take();
 
             let mut result = ExecutionResult::new(
                 status,
@@ -421,6 +424,7 @@ impl<'sapi> Executor<'sapi> {
                 server_ctx.messages,
             );
             result.set_callback_panics(callback_panics);
+            result.set_trace(trace);
 
             hooks
                 .borrow_mut()
@@ -611,7 +615,21 @@ impl RequestGuard {
         let exit_status = ffi::ripht_php_sapi_exit_status();
         ffi::sapi_globals.server_context = std::ptr::null_mut();
 
-        let server_ctx = Box::from_raw(ctx_ptr);
+        // Drained *after* `php_request_shutdown`, deliberately. Destructors and
+        // `register_shutdown_function` callbacks are observed calls and a lot of
+        // framework time hides there; draining earlier truncates the trace at
+        // exactly the wrong boundary. The names were interned into the tracer's
+        // own arena during the request, so they outlive PHP's own frees.
+        let trace = ffi::ripht_tracer_registered()
+            .ne(&0)
+            .then(crate::execution::FunctionTrace::drain);
+        // Reset here rather than only before the next request: a bailout inside
+        // request shutdown can skip everything after it, and the generation
+        // counter makes a missed reset harmless rather than merely unlikely.
+        ffi::ripht_tracer_reset();
+
+        let mut server_ctx = Box::from_raw(ctx_ptr);
+        server_ctx.trace = trace;
         Executor::cleanup_globals();
 
         (server_ctx, exit_status)

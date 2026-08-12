@@ -115,8 +115,9 @@ pub use sapi::{
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
-    NoOpHooks, OutputAction, ResponseHeader, ResponseSink, SinkResult,
-    StreamingCallback, SyslogLevel,
+    FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
+    SinkResult, StreamingCallback, SyslogLevel, TraceError, TraceNode,
+    TracePatterns,
 };
 
 /// The types most programs touch, importable in one line.

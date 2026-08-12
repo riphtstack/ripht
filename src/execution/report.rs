@@ -54,6 +54,12 @@ pub struct ExecutionReport {
     /// Engine and script diagnostics (warnings, notices, `error_log()`
     /// output) collected during the request.
     pub messages: Vec<ExecutionMessage>,
+    /// The request's call tree, when the tracer was registered and armed.
+    ///
+    /// A public field is safe here: the struct is `#[non_exhaustive]` and its
+    /// constructor is crate-private, so neither matching nor construction
+    /// breaks.
+    pub trace: Option<super::FunctionTrace>,
 
     /// SAPI callback sites whose bodies panicked during this request.
     /// Empty for a clean request; non-empty means the response may be
@@ -74,12 +80,14 @@ impl ExecutionReport {
             post_finish_duration: parts.post_finish_duration,
             abort_reason: parts.abort_reason,
             messages: parts.messages,
+            trace: parts.trace,
             callback_panics: parts.callback_panics,
         }
     }
 }
 
 pub(crate) struct ExecutionReportParts {
+    pub(crate) trace: Option<super::FunctionTrace>,
     pub(crate) status_code: u16,
     pub(crate) exit_status: i32,
     pub(crate) php_success: bool,

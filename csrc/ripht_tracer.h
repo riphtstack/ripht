@@ -8,6 +8,7 @@
 #define RIPHT_TRACER_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* ---- boot ---------------------------------------------------------------
  *
@@ -19,15 +20,107 @@
 /* Set before `php_module_startup`. Non-zero asks MINIT to register. */
 void ripht_tracer_set_capability(int enabled);
 
-/* Called from the module's MINIT. Never fails loudly: returning FAILURE from a
- * MINIT is answered with `zend_error_noreturn(E_CORE_ERROR, ...)`, a bailout
- * that longjmps past every Rust frame in the boot path. A refusal is recorded
- * here and read by Rust after `php_module_startup` returns. */
+/* Called from the module's MINIT. Allocates the arenas and registers the
+ * observer, but only when the capability was requested — a library whose
+ * consumers mostly run with tracing off should not carry the arenas.
+ *
+ * Never fails loudly: returning FAILURE from a MINIT is answered with
+ * `zend_error_noreturn(E_CORE_ERROR, ...)`, a bailout that longjmps past every
+ * Rust frame in the boot path. A refusal — including an allocation failure —
+ * is recorded here and read by Rust after `php_module_startup` returns. */
 void ripht_tracer_minit(void);
 
-/* Non-zero once the observer is registered. Rust compares this against the
- * requested capability after startup, which turns a silent non-registration —
- * a tracer that records nothing forever, with no symptom — into a typed error. */
+/* Called from the module's MSHUTDOWN. Releases the arenas. */
+void ripht_tracer_mshutdown(void);
+
+/* Non-zero once the observer is registered.
+ *
+ * Narrower than it looks, and worth stating: `zend_observer_fcall_register`
+ * returns void, so this is set unconditionally after calling it. The flag
+ * distinguishes "MINIT never ran", "the capability never reached C" and "the
+ * arenas could not be allocated" — all genuinely catchable — from a successful
+ * registration. It cannot detect an engine-side refusal, because the engine
+ * does not report one. */
 int ripht_tracer_registered(void);
+
+/* ---- selection ----------------------------------------------------------
+ *
+ * A pattern is `Scope::method`, either half optional, either half allowed a
+ * single trailing `*`. Written without `::` it matches the scope when the
+ * function has one and the bare function name when it does not — so `App\*`
+ * catches every method of every App class *and* a plain `app_helper()`.
+ *
+ * Matching is case-sensitive. PHP class names are not, but every pattern comes
+ * from source the author is reading, and folding case would cost a per-character
+ * branch inside the engine's per-function budget. Recorded as a limit, not
+ * hidden.
+ */
+
+#define RIPHT_TRACE_INCLUDE 0
+#define RIPHT_TRACE_EXCLUDE 1
+
+/* Returns 0 if the pattern is malformed, over-long, or the table is full.
+ * Refused, never silently truncated into something matching more than intended. */
+int ripht_tracer_add_pattern(int kind, const char *text);
+
+void ripht_tracer_clear_patterns(void);
+
+/* Arms or disarms recording. Read in the init handler, never in `begin`:
+ * declining there costs nothing, whereas installing handlers and testing a flag
+ * inside them pays full dispatch to do nothing. */
+void ripht_tracer_set_enabled(int enabled);
+
+/* The matcher, with `zend_string` deliberately absent so the entire selection
+ * contract is testable without booting PHP. `scope` may be NULL for a plain
+ * function. */
+int ripht_tracer_selects(const char *scope, size_t scope_len, const char *method,
+                         size_t method_len);
+
+/* ---- the tree -----------------------------------------------------------
+ *
+ * Nodes are appended in call order and carry a parent index, so the tree is an
+ * array with no allocation on the hot path. The parent is the nearest
+ * *selected* ancestor rather than the true caller — unselected frames install
+ * no handlers, so the engine never mentions them. That is the correct shape for
+ * a filtered tracer and it is why the tree stays readable.
+ */
+typedef struct {
+    int32_t parent;      /* index of the nearest selected ancestor, or -1 */
+    int32_t name;        /* index into the name table below */
+    uint64_t elapsed_ns; /* inclusive wall time */
+    uint32_t depth;      /* 0 at a root */
+} ripht_trace_node;
+
+/* A name's extent within the contiguous byte arena. Names are interned once per
+ * distinct function per request, so this table stays small even when the node
+ * count does not. */
+typedef struct {
+    uint32_t offset;
+    uint32_t len;
+} ripht_trace_name;
+
+/* Borrow the node array. Valid until the next `ripht_tracer_reset`. */
+int32_t ripht_tracer_nodes(const ripht_trace_node **out);
+
+/* Borrow the name arena and its offset table. Same lifetime as the nodes. */
+int32_t ripht_tracer_names(const char **arena, const ripht_trace_name **table);
+
+/* Calls the tracer could not record — node arena full, depth cap exceeded, or
+ * the name table full. Reported rather than silently dropped. */
+uint64_t ripht_tracer_dropped(void);
+
+/* Calls recorded this request. */
+uint64_t ripht_tracer_calls(void);
+
+/* Discards the current request's tree. O(1): a generation counter, not a
+ * `memset` of the arenas. That also makes a *missed* reset harmless — stale
+ * `zend_function*` keys cannot match in a later generation — which matters
+ * because `php_request_shutdown` can bail out past the drain. */
+void ripht_tracer_reset(void);
+
+/* Layout self-check, so a Rust unit test can assert its mirror of
+ * `ripht_trace_node` agrees without booting PHP. */
+size_t ripht_tracer_node_size(void);
+size_t ripht_tracer_name_size(void);
 
 #endif /* RIPHT_TRACER_H */

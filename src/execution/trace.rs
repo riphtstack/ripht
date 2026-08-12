@@ -1,0 +1,419 @@
+//! Per-function tracing: patterns, and the call tree a request produces.
+//!
+//! The engine asks Ripht once per distinct function per request whether to
+//! observe it, and caches the answer for the rest of that request. That makes
+//! selection cheap and — because the answer is re-made every request — lets a
+//! host change what it traces on a live process without a restart.
+//!
+//! What cannot change at runtime is whether the engine can trace at all:
+//! registration happens in a module MINIT inside `php_module_startup`. See
+//! [`SapiConfig::function_tracing`].
+//!
+//! [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
+
+use thiserror::Error;
+
+use crate::sapi::ffi;
+
+/// One observed call.
+///
+/// `parent` is the nearest *selected* ancestor, not the true caller —
+/// unselected frames install no handlers, so the engine never mentions them.
+/// That is the correct shape for a filtered tracer, and it is why a tree stays
+/// readable instead of reproducing every frame in the request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TraceNode {
+    /// Index of the nearest selected ancestor, or `None` at a root.
+    pub parent: Option<usize>,
+    /// `Class::method`, or the bare name for a plain function.
+    pub name: String,
+    /// Inclusive wall time.
+    pub elapsed_ns: u64,
+    /// Distance from a root, counting only selected frames.
+    pub depth: u32,
+}
+
+/// A request's call tree.
+#[derive(Clone, Debug, Default)]
+pub struct FunctionTrace {
+    nodes: Vec<TraceNode>,
+    calls: u64,
+    dropped: u64,
+}
+
+impl FunctionTrace {
+    /// The recorded calls, in call order. A node's parent always precedes it.
+    #[must_use]
+    pub fn nodes(&self) -> &[TraceNode] {
+        &self.nodes
+    }
+
+    /// Selected calls the request made, including any the tracer could not
+    /// record.
+    #[must_use]
+    pub fn calls(&self) -> u64 {
+        self.calls
+    }
+
+    /// Selected calls that were **not** recorded — the node arena filled, the
+    /// depth cap was exceeded, or the name table filled.
+    ///
+    /// Reported rather than dropped in silence: a truncated tree that looks
+    /// complete is worse than one that says it is truncated.
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Whether anything was lost.
+    #[must_use]
+    pub fn is_truncated(&self) -> bool {
+        self.dropped > 0
+    }
+
+    /// Indices of the nodes with no selected ancestor.
+    #[must_use]
+    pub fn roots(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                node.parent
+                    .is_none()
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    /// Indices of a node's direct children, in call order.
+    #[must_use]
+    pub fn children(&self, index: usize) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(candidate, node)| {
+                (node.parent == Some(index)).then_some(candidate)
+            })
+            .collect()
+    }
+
+    /// Reads whatever the engine recorded for the request that just ended.
+    ///
+    /// Two bulk copies, not one call per node: a real request produces tens of
+    /// thousands, and per-node FFI plus per-node formatting was the spike's
+    /// largest avoidable cost.
+    pub(crate) fn drain() -> Self {
+        // SAFETY: every call below reads process-global tracer state on the
+        // engine thread between requests. The borrowed slices are valid until
+        // the next `ripht_tracer_reset`, and both are copied before returning.
+        unsafe {
+            let mut node_ptr = std::ptr::null();
+            let count = ffi::ripht_tracer_nodes(&mut node_ptr);
+            if count <= 0 || node_ptr.is_null() {
+                return Self {
+                    nodes: Vec::new(),
+                    calls: ffi::ripht_tracer_calls(),
+                    dropped: ffi::ripht_tracer_dropped(),
+                };
+            }
+
+            let mut arena_ptr = std::ptr::null();
+            let mut table_ptr = std::ptr::null();
+            let names = ffi::ripht_tracer_names(&mut arena_ptr, &mut table_ptr);
+            let (arena, table) =
+                if names > 0 && !arena_ptr.is_null() && !table_ptr.is_null() {
+                    (
+                        std::slice::from_raw_parts(
+                            arena_ptr.cast::<u8>(),
+                            arena_len(table_ptr, names),
+                        ),
+                        std::slice::from_raw_parts(table_ptr, names as usize),
+                    )
+                } else {
+                    (&[][..], &[][..])
+                };
+
+            let raw = std::slice::from_raw_parts(node_ptr, count as usize);
+            let nodes = raw
+                .iter()
+                .map(|node| TraceNode {
+                    parent: usize::try_from(node.parent).ok(),
+                    name: table
+                        .get(node.name as usize)
+                        .and_then(|entry| {
+                            let start = entry.offset as usize;
+                            arena.get(start..start + entry.len as usize)
+                        })
+                        .map(|bytes| {
+                            String::from_utf8_lossy(bytes).into_owned()
+                        })
+                        .unwrap_or_default(),
+                    elapsed_ns: node.elapsed_ns,
+                    depth: node.depth,
+                })
+                .collect();
+
+            Self {
+                nodes,
+                calls: ffi::ripht_tracer_calls(),
+                dropped: ffi::ripht_tracer_dropped(),
+            }
+        }
+    }
+}
+
+/// Total bytes the name table spans, so the arena is borrowed at exactly the
+/// length that is populated rather than at its capacity.
+///
+/// # Safety
+///
+/// `table` must point to `count` initialised entries.
+unsafe fn arena_len(table: *const ffi::ripht_trace_name, count: i32) -> usize {
+    if count <= 0 {
+        return 0;
+    }
+    // SAFETY: delegated to the caller; the last entry bounds the used region
+    // because names are appended in order.
+    let last = unsafe { &*table.add(count as usize - 1) };
+    last.offset as usize + last.len as usize
+}
+
+/// Which functions to observe.
+///
+/// A pattern is `Scope::method`, either half optional, either half allowed one
+/// trailing `*`. Written without `::` it addresses whatever names the function —
+/// the class for a method, the function itself otherwise — so `App\*` catches
+/// every method of every `App` class *and* a plain `app_helper()`.
+///
+/// **Exclude wins, and an empty include list selects nothing.** Selecting
+/// everything by default would make the first run against a real application
+/// produce a tree with one node per call, which is not usable.
+///
+/// **Matching is case-sensitive.** PHP class names are not, but every pattern
+/// comes from source its author is reading, and folding case would cost a
+/// per-character branch inside the engine's per-function budget.
+///
+/// Internal functions are selectable too — `PDO::query` and `curl_exec` are
+/// what make this a tracer rather than a profiler.
+#[derive(Clone, Debug, Default)]
+pub struct TracePatterns {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl TracePatterns {
+    /// An empty set, which selects nothing.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Observes functions matching `pattern`.
+    #[must_use]
+    pub fn include(mut self, pattern: impl Into<String>) -> Self {
+        self.include
+            .push(pattern.into());
+        self
+    }
+
+    /// Never observes functions matching `pattern`, whatever the include list
+    /// says.
+    #[must_use]
+    pub fn exclude(mut self, pattern: impl Into<String>) -> Self {
+        self.exclude
+            .push(pattern.into());
+        self
+    }
+
+    /// The include patterns, in the order they were added.
+    #[must_use]
+    pub fn includes(&self) -> &[String] {
+        &self.include
+    }
+
+    /// The exclude patterns, in the order they were added.
+    #[must_use]
+    pub fn excludes(&self) -> &[String] {
+        &self.exclude
+    }
+}
+
+/// Why a tracing call was refused.
+#[derive(Clone, Debug, Error)]
+#[non_exhaustive]
+pub enum TraceError {
+    /// The engine started without the tracing capability.
+    ///
+    /// Registration happens in a module MINIT, so this cannot be repaired in a
+    /// running process — see [`SapiConfig::function_tracing`].
+    ///
+    /// [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
+    #[error(
+        "function tracing was not registered at engine startup; \
+         set SapiConfig::function_tracing before the first instance()"
+    )]
+    NotRegistered,
+
+    /// A pattern was malformed, over-long, or contained an interior NUL.
+    #[error("pattern rejected: {0:?}")]
+    InvalidPattern(String),
+
+    /// More patterns than the engine's table holds.
+    #[error("too many patterns; the engine accepts at most {max} per list")]
+    TooManyPatterns {
+        /// Capacity of one pattern list.
+        max: usize,
+    },
+
+    /// The engine refused the call — wrong thread, or not yet started.
+    #[error(transparent)]
+    Engine(#[from] crate::SapiError),
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CString;
+
+    use super::*;
+
+    #[test]
+    fn patterns_accumulate_in_order() {
+        let patterns = TracePatterns::new()
+            .include("App\\*")
+            .include("Illuminate\\Database\\*")
+            .exclude("Illuminate\\Support\\Str::*");
+
+        assert_eq!(patterns.includes(), ["App\\*", "Illuminate\\Database\\*"]);
+        assert_eq!(patterns.excludes(), ["Illuminate\\Support\\Str::*"]);
+    }
+
+    #[test]
+    fn an_empty_trace_reports_nothing_lost() {
+        let trace = FunctionTrace::default();
+
+        assert!(trace.nodes().is_empty());
+        assert_eq!(trace.calls(), 0);
+        assert!(!trace.is_truncated());
+        assert!(trace.roots().is_empty());
+    }
+
+    /// The Rust mirror of the C node must agree byte for byte.
+    ///
+    /// Unlike `zend_module_entry`, this layout is ours — declared in our own
+    /// header with no upstream drift — so mirroring it is safe *provided* the
+    /// two stay the same size. A padding difference would silently misread
+    /// every node after the first.
+    #[test]
+    fn the_node_layout_matches_c() {
+        // SAFETY: both read a compile-time `sizeof`.
+        unsafe {
+            assert_eq!(
+                ffi::ripht_tracer_node_size(),
+                std::mem::size_of::<ffi::ripht_trace_node>(),
+                "TraceNode's C mirror disagrees with the C definition"
+            );
+            assert_eq!(
+                ffi::ripht_tracer_name_size(),
+                std::mem::size_of::<ffi::ripht_trace_name>(),
+                "the name table's C mirror disagrees with the C definition"
+            );
+        }
+    }
+
+    /// The whole selection contract, with no PHP boot.
+    ///
+    /// This is the part of the tracer most likely to be subtly wrong and the
+    /// only part that can be tested fast, which is why the matcher was split
+    /// out with `zend_string` deliberately absent from its signature.
+    #[test]
+    fn selection_contract() {
+        fn selects(scope: Option<&str>, method: &str) -> bool {
+            let scope_ptr =
+                scope.map_or(std::ptr::null(), |s| s.as_ptr().cast());
+            let scope_len = scope.map_or(0, str::len);
+            // SAFETY: both pointers are borrowed for the duration of the call
+            // and the lengths match them; the matcher copies nothing.
+            unsafe {
+                ffi::ripht_tracer_selects(
+                    scope_ptr,
+                    scope_len,
+                    method.as_ptr().cast(),
+                    method.len(),
+                ) != 0
+            }
+        }
+        fn set(include: &[&str], exclude: &[&str]) {
+            // SAFETY: process-global tracer state, single-threaded in tests.
+            unsafe {
+                ffi::ripht_tracer_clear_patterns();
+                for pattern in include {
+                    let text = CString::new(*pattern).expect("pattern");
+                    assert_eq!(
+                        ffi::ripht_tracer_add_pattern(0, text.as_ptr()),
+                        1,
+                        "include {pattern} refused"
+                    );
+                }
+                for pattern in exclude {
+                    let text = CString::new(*pattern).expect("pattern");
+                    assert_eq!(
+                        ffi::ripht_tracer_add_pattern(1, text.as_ptr()),
+                        1,
+                        "exclude {pattern} refused"
+                    );
+                }
+            }
+        }
+
+        // An empty include list selects nothing, whatever it is asked about.
+        set(&[], &[]);
+        assert!(!selects(Some("App\\Foo"), "bar"));
+        assert!(!selects(None, "strlen"));
+
+        // A bare pattern addresses the class for a method and the function
+        // itself otherwise.
+        set(&["App\\*"], &[]);
+        assert!(selects(Some("App\\Http\\Controllers\\Home"), "index"));
+        assert!(!selects(Some("Illuminate\\Foo"), "index"));
+        set(&["app_helper"], &[]);
+        assert!(selects(None, "app_helper"));
+        assert!(!selects(None, "app_helper_extra"), "exact means exact");
+
+        // `Scope::method`, both halves, with and without wildcards.
+        set(&["Illuminate\\Support\\Str::snake"], &[]);
+        assert!(selects(Some("Illuminate\\Support\\Str"), "snake"));
+        assert!(!selects(Some("Illuminate\\Support\\Str"), "camel"));
+        set(&["Illuminate\\*::get*"], &[]);
+        assert!(selects(
+            Some("Illuminate\\Container\\Container"),
+            "getInstance"
+        ));
+        assert!(!selects(Some("Illuminate\\Container\\Container"), "make"));
+
+        // `::method` addresses a plain function, not any method of any class.
+        set(&["::array_map"], &[]);
+        assert!(selects(None, "array_map"));
+        assert!(!selects(Some("Some\\Klass"), "array_map"));
+
+        // Exclude wins over include.
+        set(&["Illuminate\\*"], &["Illuminate\\Support\\Str::*"]);
+        assert!(selects(Some("Illuminate\\Database\\Connection"), "select"));
+        assert!(!selects(Some("Illuminate\\Support\\Str"), "snake"));
+
+        // Case-sensitive, as documented.
+        set(&["App\\*"], &[]);
+        assert!(!selects(Some("app\\Foo"), "bar"));
+
+        // Malformed and over-long patterns are refused, never truncated into
+        // something that would match more than intended.
+        // SAFETY: process-global tracer state, single-threaded in tests.
+        unsafe {
+            ffi::ripht_tracer_clear_patterns();
+            let empty = CString::new("").expect("pattern");
+            assert_eq!(ffi::ripht_tracer_add_pattern(0, empty.as_ptr()), 0);
+            let long = CString::new("A".repeat(400)).expect("pattern");
+            assert_eq!(ffi::ripht_tracer_add_pattern(0, long.as_ptr()), 0);
+            ffi::ripht_tracer_clear_patterns();
+        }
+    }
+}

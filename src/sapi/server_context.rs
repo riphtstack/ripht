@@ -163,6 +163,10 @@ pub struct ServerContext {
     pub post_data: Vec<u8>,
     post_position: Cell<usize>,
     pub messages: Vec<ExecutionMessage>,
+    /// The request's call tree, drained at teardown when the tracer is
+    /// registered. Held here so all three result-construction sites read one
+    /// field rather than each reaching for the engine.
+    pub trace: Option<crate::execution::FunctionTrace>,
     pub vars: Option<ServerVarsCString>,
     pub env_vars: Vec<(CString, CString)>,
     pub ini_overrides: Vec<(CString, CString)>,
@@ -213,6 +217,7 @@ impl ServerContext {
             control,
             post_finish_started_at: None,
             messages: Vec::with_capacity(8),
+            trace: None,
             vars: None,
             env_vars: Vec::new(),
             ini_overrides: Vec::new(),
@@ -615,6 +620,7 @@ impl ServerContext {
         body: Vec<u8>,
     ) -> ExecutionResult {
         let callback_panics = self.take_callback_panics();
+        let trace = self.trace.take();
 
         let mut result = ExecutionResult::new(
             self.status_code.get(),
@@ -624,15 +630,17 @@ impl ServerContext {
             self.messages,
         );
         result.set_callback_panics(callback_panics);
+        result.set_trace(trace);
         result
     }
 
     pub fn into_report(
-        self,
+        mut self,
         exit_status: i32,
         php_success: bool,
     ) -> ExecutionReport {
         ExecutionReport::new(ExecutionReportParts {
+            trace: self.trace.take(),
             status_code: self.status_code.get(),
             exit_status,
             php_success,

@@ -1,54 +1,380 @@
 /* Ripht's per-function tracer.
  *
  * The mechanism was proved in `ripht-spikes/tracer-rig` and measured across
- * `observer-findings-2026-08-07` Q1-Q14. Two of those findings shape every line
- * below and are worth restating where they bite:
+ * `observer-findings-2026-08-07` Q1-Q14. Findings that shape lines here rather
+ * than merely informing them:
  *
  *   A function is *declined* by returning `{NULL, NULL}` from the init handler,
- *   which the engine then caches for the rest of the request. Installing real
- *   handlers and testing a flag inside them instead costs roughly 25 times as
- *   much for the same nothing, because the engine has already paid full
- *   dispatch by the time the handler runs.
+ *   which the engine caches for the rest of the request. Installing real
+ *   handlers and testing a flag inside them costs roughly 25 times as much for
+ *   the same nothing, because the engine has already paid full dispatch by the
+ *   time the handler runs. Every gate in this file is therefore in `rt_init`.
  *
  *   The init handler runs once per distinct function *per request*, and
- *   allocating in it was the single largest cost increment measured. So nothing
- *   here allocates on that path.
+ *   allocating in it was the single largest cost increment measured. Nothing on
+ *   that path allocates: patterns are parsed at set time into fixed segments and
+ *   compared against the engine's own `zend_string` bytes in place.
+ *
+ *   Functions are keyed by `zend_function*`, never by name. A first pass keyed
+ *   on names reported one "get" for a whole framework -- 1,015 calls across
+ *   every container, collection and repository in the request.
+ *
+ *   Names are copied inside the request. `php_request_shutdown` frees the
+ *   op_arrays of non-cached functions, so reading `common.scope` at report time
+ *   dereferences freed memory.
  */
 
 #include <main/php.h>
 #include <Zend/zend_observer.h>
 
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
 #include "ripht_tracer.h"
+
+#define RT_MAX_PATTERNS 32
+#define RT_SEGMENT_CAP 160
+#define RT_NAME_SLOTS 8192
+#define RT_NAME_ARENA (RT_NAME_SLOTS * 24)
+#define RT_MAX_NODES 65536
+#define RT_MAX_DEPTH 512
+
+/* ---- capability ---------------------------------------------------------- */
 
 /* Written before `php_module_startup`; read by MINIT from inside it. */
 static int rt_capability = 0;
 
-/* Written by MINIT; read by Rust after `php_module_startup` returns.
- *
- * Narrower than it looks, and worth stating: `zend_observer_fcall_register`
- * returns void, so this is set unconditionally after calling it. The flag
- * distinguishes "MINIT never ran" and "the capability never reached C" — both
- * genuinely catchable, and both proven catchable by severing the path — from a
- * successful registration. It cannot detect an engine-side refusal, because
- * the engine does not report one. */
+/* Written by MINIT; read by Rust after `php_module_startup` returns. */
 static int rt_registered = 0;
 
-/* The init handler.
+/* ---- clock ---------------------------------------------------------------
  *
- * The engine asks about every function it is about to run for the first time
- * this request, and caches the answer in that function's observer slot. That
- * answer is re-made every request — the slot lives in the op_array run-time
- * cache, which `zend_activate` zeroes — which is what lets selection change on
- * a live process with no invalidation logic.
- *
- * Selects nothing yet. Pattern matching lands with the tree; until then this is
- * the registered-but-declining path, whose whole job is to cost the floor.
+ * CLOCK_MONOTONIC_RAW, not CLOCK_MONOTONIC: the latter is NTP-slewed, and a
+ * slew mid-request shows up as a per-call timing that never happened.
  */
+static uint64_t rt_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
+}
+
+/* ---- patterns ------------------------------------------------------------ */
+
+typedef struct {
+    char scope[RT_SEGMENT_CAP];
+    char method[RT_SEGMENT_CAP];
+    uint8_t has_scope;
+    uint8_t has_method;
+    uint8_t scope_wild;
+    uint8_t method_wild;
+    uint8_t bare; /* no "::" -- match scope-or-function, not both */
+} rt_pattern;
+
+static rt_pattern rt_include[RT_MAX_PATTERNS];
+static rt_pattern rt_exclude[RT_MAX_PATTERNS];
+static int rt_include_count = 0;
+static int rt_exclude_count = 0;
+static int rt_enabled = 0;
+
+/* Consumes a single trailing `*`. Returns 0 if the segment does not fit, so an
+ * over-long pattern is refused rather than truncated into something broader. */
+static int rt_parse_segment(const char *text, size_t len, char *out, uint8_t *wild) {
+    *wild = 0;
+    if (len > 0 && text[len - 1] == '*') {
+        *wild = 1;
+        len--;
+    }
+    if (len >= RT_SEGMENT_CAP) {
+        return 0;
+    }
+    memcpy(out, text, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int rt_parse_pattern(const char *text, rt_pattern *out) {
+    const char *sep = strstr(text, "::");
+
+    memset(out, 0, sizeof(*out));
+    if (sep == NULL) {
+        out->bare = 1;
+        out->has_scope = 1;
+        return rt_parse_segment(text, strlen(text), out->scope, &out->scope_wild);
+    }
+    out->has_scope = (sep != text);
+    out->has_method = (sep[2] != '\0');
+    if (out->has_scope
+        && !rt_parse_segment(text, (size_t) (sep - text), out->scope, &out->scope_wild)) {
+        return 0;
+    }
+    if (out->has_method
+        && !rt_parse_segment(sep + 2, strlen(sep + 2), out->method, &out->method_wild)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int rt_segment_match(const char *pattern, uint8_t wild, const char *value,
+                            size_t value_len) {
+    size_t pattern_len = strlen(pattern);
+
+    if (wild) {
+        return value_len >= pattern_len && memcmp(value, pattern, pattern_len) == 0;
+    }
+    return value_len == pattern_len && memcmp(value, pattern, pattern_len) == 0;
+}
+
+static int rt_pattern_match(const rt_pattern *pattern, const char *scope, size_t scope_len,
+                            const char *method, size_t method_len) {
+    if (pattern->bare) {
+        /* Written without `::`, so it addresses whatever names the function:
+         * the class for a method, the function itself otherwise. */
+        if (scope != NULL) {
+            return rt_segment_match(pattern->scope, pattern->scope_wild, scope, scope_len);
+        }
+        return rt_segment_match(pattern->scope, pattern->scope_wild, method, method_len);
+    }
+    if (pattern->has_scope) {
+        if (scope == NULL
+            || !rt_segment_match(pattern->scope, pattern->scope_wild, scope, scope_len)) {
+            return 0;
+        }
+    } else if (scope != NULL) {
+        /* "::method" addresses a plain function, not any method of any class. */
+        return 0;
+    }
+    if (pattern->has_method) {
+        if (!rt_segment_match(pattern->method, pattern->method_wild, method, method_len)) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Exclude wins, and an empty include list selects nothing. Selecting everything
+ * by default would make the first run against a real application produce a
+ * 46,000-node tree, which is not a usable default. */
+int ripht_tracer_selects(const char *scope, size_t scope_len, const char *method,
+                         size_t method_len) {
+    int i;
+
+    if (method == NULL) {
+        return 0;
+    }
+    for (i = 0; i < rt_exclude_count; i++) {
+        if (rt_pattern_match(&rt_exclude[i], scope, scope_len, method, method_len)) {
+            return 0;
+        }
+    }
+    for (i = 0; i < rt_include_count; i++) {
+        if (rt_pattern_match(&rt_include[i], scope, scope_len, method, method_len)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int ripht_tracer_add_pattern(int kind, const char *text) {
+    rt_pattern parsed;
+
+    if (text == NULL || *text == '\0' || !rt_parse_pattern(text, &parsed)) {
+        return 0;
+    }
+    if (kind == RIPHT_TRACE_INCLUDE) {
+        if (rt_include_count >= RT_MAX_PATTERNS) {
+            return 0;
+        }
+        rt_include[rt_include_count++] = parsed;
+    } else {
+        if (rt_exclude_count >= RT_MAX_PATTERNS) {
+            return 0;
+        }
+        rt_exclude[rt_exclude_count++] = parsed;
+    }
+    return 1;
+}
+
+void ripht_tracer_clear_patterns(void) {
+    rt_include_count = 0;
+    rt_exclude_count = 0;
+}
+
+void ripht_tracer_set_enabled(int enabled) {
+    rt_enabled = (enabled != 0);
+}
+
+/* ---- interned names ------------------------------------------------------
+ *
+ * Only *selected* functions reach this table, so it stays small even though the
+ * engine consults the init handler about every function in the request. Open
+ * addressing on the function pointer.
+ *
+ * Slots carry a generation rather than being cleared per request. A `memset` of
+ * the table would be ~1.6 MB of writes per request on a path where two
+ * nanoseconds per call was worth arguing about. It also makes a *missed* reset
+ * harmless: a stale `zend_function*` from generation N cannot match in N+1, and
+ * `php_request_shutdown` can bail out past the drain.
+ */
+typedef struct {
+    const void *key;
+    uint32_t generation;
+    uint32_t name; /* index into rt_name_table */
+} rt_name_slot;
+
+static rt_name_slot *rt_names = NULL;
+static ripht_trace_name *rt_name_table = NULL;
+static char *rt_name_arena = NULL;
+static uint32_t rt_name_count = 0;
+static uint32_t rt_arena_used = 0;
+
+static ripht_trace_node *rt_nodes = NULL;
+static int32_t rt_node_count = 0;
+static int32_t *rt_stack = NULL;
+static int32_t rt_stack_top = -1;
+
+static uint32_t rt_generation = 1;
+static uint64_t rt_calls = 0;
+static uint64_t rt_dropped = 0;
+
+/* Copies the name into the arena and returns its table index, or -1 when either
+ * is full. `Class::method`, because a bare method name is not an identity. */
+static int32_t rt_intern(const zend_function *func) {
+    size_t index = ((uintptr_t) func >> 4) % RT_NAME_SLOTS;
+    size_t probe;
+
+    for (probe = 0; probe < RT_NAME_SLOTS; probe++) {
+        size_t at = (index + probe) % RT_NAME_SLOTS;
+        rt_name_slot *slot = &rt_names[at];
+
+        if (slot->generation == rt_generation && slot->key == func) {
+            return (int32_t) slot->name;
+        }
+        if (slot->generation != rt_generation) {
+            const zend_string *scope = func->common.scope != NULL
+                                           ? func->common.scope->name
+                                           : NULL;
+            const zend_string *method = func->common.function_name;
+            size_t need = ZSTR_LEN(method) + (scope != NULL ? ZSTR_LEN(scope) + 2 : 0);
+            char *out;
+
+            if (rt_name_count >= RT_NAME_SLOTS
+                || rt_arena_used + need > RT_NAME_ARENA) {
+                return -1;
+            }
+            out = rt_name_arena + rt_arena_used;
+            if (scope != NULL) {
+                memcpy(out, ZSTR_VAL(scope), ZSTR_LEN(scope));
+                memcpy(out + ZSTR_LEN(scope), "::", 2);
+                memcpy(out + ZSTR_LEN(scope) + 2, ZSTR_VAL(method), ZSTR_LEN(method));
+            } else {
+                memcpy(out, ZSTR_VAL(method), ZSTR_LEN(method));
+            }
+
+            rt_name_table[rt_name_count].offset = rt_arena_used;
+            rt_name_table[rt_name_count].len = (uint32_t) need;
+            rt_arena_used += (uint32_t) need;
+
+            slot->key = func;
+            slot->generation = rt_generation;
+            slot->name = rt_name_count;
+            return (int32_t) rt_name_count++;
+        }
+    }
+    return -1;
+}
+
+static void rt_begin(zend_execute_data *execute_data) {
+    int32_t name;
+    ripht_trace_node *node;
+
+    rt_calls++;
+
+    if (rt_stack_top + 1 >= RT_MAX_DEPTH || rt_node_count >= RT_MAX_NODES) {
+        rt_dropped++;
+        return;
+    }
+    name = rt_intern(execute_data->func);
+    if (name < 0) {
+        rt_dropped++;
+        return;
+    }
+
+    node = &rt_nodes[rt_node_count];
+    node->parent = rt_stack_top >= 0 ? rt_stack[rt_stack_top] : -1;
+    node->name = name;
+    node->depth = (uint32_t) (rt_stack_top + 1);
+    node->elapsed_ns = rt_now_ns(); /* start; converted to a span in rt_end */
+
+    rt_stack[++rt_stack_top] = rt_node_count;
+    rt_node_count++;
+}
+
+/* The engine pairs begin and end for observed frames, but a frame whose begin
+ * was dropped -- arena full, depth exceeded -- has nothing on the stack, and
+ * popping anyway would close somebody else's node. The node's own interned
+ * identity is the check. */
+static void rt_end(zend_execute_data *execute_data, zval *retval) {
+    int32_t index;
+    ripht_trace_node *node;
+    int32_t name;
+
+    (void) retval;
+    if (rt_stack_top < 0) {
+        return;
+    }
+    index = rt_stack[rt_stack_top];
+    node = &rt_nodes[index];
+    name = rt_intern(execute_data->func);
+    if (name < 0 || node->name != name) {
+        return;
+    }
+    node->elapsed_ns = rt_now_ns() - node->elapsed_ns;
+    rt_stack_top--;
+}
+
+/* Runs once per distinct function per request, which is why the match happens
+ * here: a selected function pays the pattern scan once, and an unselected one
+ * pays it once and is then free for the rest of the request. */
 static zend_observer_fcall_handlers rt_init(zend_execute_data *execute_data) {
     zend_observer_fcall_handlers declined = {NULL, NULL};
+    zend_observer_fcall_handlers observed = {rt_begin, rt_end};
+    const zend_function *func;
+    const zend_string *scope;
+    const zend_string *method;
 
-    (void) execute_data;
-    return declined;
+    if (!rt_enabled) {
+        return declined;
+    }
+    func = execute_data->func;
+    method = func->common.function_name;
+    if (method == NULL) {
+        return declined; /* file-scope pseudo-main */
+    }
+    scope = func->common.scope != NULL ? func->common.scope->name : NULL;
+
+    if (!ripht_tracer_selects(scope != NULL ? ZSTR_VAL(scope) : NULL,
+                              scope != NULL ? ZSTR_LEN(scope) : 0, ZSTR_VAL(method),
+                              ZSTR_LEN(method))) {
+        return declined;
+    }
+    return observed;
+}
+
+/* ---- lifecycle ----------------------------------------------------------- */
+
+static int rt_arenas_alloc(void) {
+    rt_names = calloc(RT_NAME_SLOTS, sizeof(*rt_names));
+    rt_name_table = calloc(RT_NAME_SLOTS, sizeof(*rt_name_table));
+    rt_name_arena = calloc(RT_NAME_ARENA, 1);
+    rt_nodes = calloc(RT_MAX_NODES, sizeof(*rt_nodes));
+    rt_stack = calloc(RT_MAX_DEPTH, sizeof(*rt_stack));
+
+    if (rt_names == NULL || rt_name_table == NULL || rt_name_arena == NULL
+        || rt_nodes == NULL || rt_stack == NULL) {
+        return 0;
+    }
+    return 1;
 }
 
 void ripht_tracer_set_capability(int enabled) {
@@ -59,10 +385,65 @@ void ripht_tracer_minit(void) {
     if (!rt_capability) {
         return;
     }
+    if (!rt_arenas_alloc()) {
+        ripht_tracer_mshutdown();
+        return; /* rt_registered stays 0; Rust turns that into a typed error */
+    }
     zend_observer_fcall_register(rt_init);
     rt_registered = 1;
 }
 
+void ripht_tracer_mshutdown(void) {
+    free(rt_names);
+    free(rt_name_table);
+    free(rt_name_arena);
+    free(rt_nodes);
+    free(rt_stack);
+    rt_names = NULL;
+    rt_name_table = NULL;
+    rt_name_arena = NULL;
+    rt_nodes = NULL;
+    rt_stack = NULL;
+    rt_registered = 0;
+}
+
 int ripht_tracer_registered(void) {
     return rt_registered;
+}
+
+void ripht_tracer_reset(void) {
+    rt_generation++;
+    rt_node_count = 0;
+    rt_stack_top = -1;
+    rt_name_count = 0;
+    rt_arena_used = 0;
+    rt_calls = 0;
+    rt_dropped = 0;
+}
+
+int32_t ripht_tracer_nodes(const ripht_trace_node **out) {
+    *out = rt_nodes;
+    return rt_node_count;
+}
+
+int32_t ripht_tracer_names(const char **arena, const ripht_trace_name **table) {
+    *arena = rt_name_arena;
+    *table = rt_name_table;
+    return (int32_t) rt_name_count;
+}
+
+uint64_t ripht_tracer_dropped(void) {
+    return rt_dropped;
+}
+
+uint64_t ripht_tracer_calls(void) {
+    return rt_calls;
+}
+
+size_t ripht_tracer_node_size(void) {
+    return sizeof(ripht_trace_node);
+}
+
+size_t ripht_tracer_name_size(void) {
+    return sizeof(ripht_trace_name);
 }

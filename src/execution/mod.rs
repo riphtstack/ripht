@@ -18,6 +18,7 @@ mod message;
 mod report;
 mod result;
 mod sink;
+mod trace;
 
 pub use context::ExecutionContext;
 pub use control::{ExecutionControl, ExecutionOptions};
@@ -28,3 +29,4 @@ pub use report::ExecutionReport;
 pub(crate) use report::ExecutionReportParts;
 pub use result::ExecutionResult;
 pub use sink::{AbortReason, ResponseSink, SinkResult};
+pub use trace::{FunctionTrace, TraceError, TraceNode, TracePatterns};

@@ -9,6 +9,17 @@
   `zend_observer_fcall_register` is legal nowhere else — and is registered on
   every build whether or not anything uses it, so the seam is exercised by the
   whole test battery rather than only by opt-in configurations.
+- Per-function tracing. With the capability registered, `RiphtSapi::set_trace_patterns`
+  selects functions by `Scope::method` pattern — either half optional, either half
+  allowing one trailing `*` — and the resulting call tree arrives on
+  `ExecutionResult::trace` and `ExecutionReport::trace`. Selection changes take
+  effect on the next request with no restart, because the engine re-decides it
+  once per distinct function per request. Exclude wins over include, an empty
+  include list selects nothing, matching is case-sensitive, and internal
+  functions are selectable — `PDO::query` is what separates a tracer from a
+  profiler. Truncation is reported through `FunctionTrace::dropped`, never
+  silent. Also `clear_trace_patterns`, `set_trace_enabled`, and
+  `trace_capability`.
 - `SapiConfig::function_tracing` requests registration of the per-function
   tracer at engine startup. **Default `false`.** It is a boot-time decision:
   MINIT runs inside `php_module_startup`, so a process that starts without the

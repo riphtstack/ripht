@@ -53,6 +53,11 @@ static PHP_MINIT_FUNCTION(ripht) {
 static PHP_MSHUTDOWN_FUNCTION(ripht) {
     (void) type;
     (void) module_number;
+    /* Where the tracer's arenas are released. Reachable on the engine's error
+     * paths only because startup failures after `php_module_startup` succeeds
+     * now run `php_module_shutdown` rather than tearing down as if it had
+     * failed. */
+    ripht_tracer_mshutdown();
     return SUCCESS;
 }
 

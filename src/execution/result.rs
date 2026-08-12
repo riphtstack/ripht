@@ -29,6 +29,12 @@ pub struct ExecutionResult {
     headers: Vec<ResponseHeader>,
     messages: Vec<ExecutionMessage>,
     callback_panics: Vec<&'static str>,
+    /// The request's call tree, when the tracer was registered and armed.
+    ///
+    /// Private with accessors rather than a public field: `new` takes five
+    /// positional arguments and is not `#[non_exhaustive]`, so a public field
+    /// would break every caller. Same shape as `callback_panics`.
+    trace: Option<super::FunctionTrace>,
 }
 
 impl ExecutionResult {
@@ -47,6 +53,7 @@ impl ExecutionResult {
             headers,
             messages,
             callback_panics: Vec::new(),
+            trace: None,
         }
     }
 
@@ -120,6 +127,24 @@ impl ExecutionResult {
         &self.callback_panics
     }
 
+    /// The request's call tree, if tracing recorded one.
+    #[must_use]
+    pub fn trace(&self) -> Option<&super::FunctionTrace> {
+        self.trace.as_ref()
+    }
+
+    /// Takes the call tree, leaving none behind.
+    ///
+    /// A tree can hold tens of thousands of nodes; a host that forwards it
+    /// should move rather than clone.
+    pub fn take_trace(&mut self) -> Option<super::FunctionTrace> {
+        self.trace.take()
+    }
+
+    pub(crate) fn set_trace(&mut self, trace: Option<super::FunctionTrace>) {
+        self.trace = trace;
+    }
+
     pub(crate) fn set_callback_panics(
         &mut self,
         callback_panics: Vec<&'static str>,
@@ -185,6 +210,7 @@ impl Default for ExecutionResult {
             headers: Vec::new(),
             messages: Vec::new(),
             callback_panics: Vec::new(),
+            trace: None,
         }
     }
 }

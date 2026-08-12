@@ -15,6 +15,7 @@
 //! - Section 4.1.4: `GATEWAY_INTERFACE` set to `CGI/1.1`
 
 use std::ffi::CString;
+use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::ThreadId;
@@ -367,7 +368,7 @@ impl RiphtSapi {
                 // be revisited after it. Declining to register is the only true
                 // zero; what is traced within a registered engine stays
                 // changeable at runtime.
-                ffi::ripht_tracer_set_capability(std::os::raw::c_int::from(
+                ffi::ripht_tracer_set_capability(c_int::from(
                     resolved.function_tracing,
                 ));
 
@@ -677,6 +678,94 @@ impl RiphtSapi {
     }
 
     /// Distinguishes why the engine cannot execute, for typed error paths.
+    /// Whether the engine registered the per-function tracer at startup.
+    ///
+    /// Boot-time and final: registration happens in a module MINIT, so a
+    /// process that started without it cannot gain it. See
+    /// [`SapiConfig::function_tracing`].
+    #[must_use]
+    pub fn trace_capability(&self) -> bool {
+        // SAFETY: reads a C static int; valid before and after boot.
+        unsafe { ffi::ripht_tracer_registered() != 0 }
+    }
+
+    /// Replaces which functions are observed, taking effect on the next
+    /// request.
+    ///
+    /// No restart is needed: the engine re-consults the selection once per
+    /// distinct function per request, so a changed pattern set simply applies.
+    ///
+    /// A refused pattern clears the whole set and returns `Err`, so a partial
+    /// selection can never take effect — half a trace filter is worse than
+    /// none, because it looks like it worked.
+    pub fn set_trace_patterns(
+        &self,
+        patterns: &crate::TracePatterns,
+    ) -> Result<(), crate::TraceError> {
+        self.engine_ready()?;
+        if !self.trace_capability() {
+            return Err(crate::TraceError::NotRegistered);
+        }
+
+        // SAFETY: engine-thread-only process-global state, checked above. Each
+        // `CString` outlives its call; the shim parses into its own storage and
+        // retains no pointer.
+        unsafe {
+            ffi::ripht_tracer_clear_patterns();
+            for (kind, list) in
+                [(0, patterns.includes()), (1, patterns.excludes())]
+            {
+                for pattern in list {
+                    let Ok(text) = CString::new(pattern.as_str()) else {
+                        ffi::ripht_tracer_clear_patterns();
+                        return Err(crate::TraceError::InvalidPattern(
+                            pattern.clone(),
+                        ));
+                    };
+                    if ffi::ripht_tracer_add_pattern(kind, text.as_ptr()) == 0 {
+                        ffi::ripht_tracer_clear_patterns();
+                        return Err(crate::TraceError::InvalidPattern(
+                            pattern.clone(),
+                        ));
+                    }
+                }
+            }
+            ffi::ripht_tracer_set_enabled(1);
+        }
+        Ok(())
+    }
+
+    /// Stops observing anything, and disarms recording.
+    pub fn clear_trace_patterns(&self) -> Result<(), crate::TraceError> {
+        self.engine_ready()?;
+        if !self.trace_capability() {
+            return Err(crate::TraceError::NotRegistered);
+        }
+        // SAFETY: as above.
+        unsafe {
+            ffi::ripht_tracer_clear_patterns();
+            ffi::ripht_tracer_set_enabled(0);
+        }
+        Ok(())
+    }
+
+    /// Arms or disarms recording without discarding the pattern set.
+    ///
+    /// Read in the engine's init handler, so a disarmed tracer installs no
+    /// handlers at all rather than installing them and returning early.
+    pub fn set_trace_enabled(
+        &self,
+        enabled: bool,
+    ) -> Result<(), crate::TraceError> {
+        self.engine_ready()?;
+        if !self.trace_capability() {
+            return Err(crate::TraceError::NotRegistered);
+        }
+        // SAFETY: as above.
+        unsafe { ffi::ripht_tracer_set_enabled(c_int::from(enabled)) };
+        Ok(())
+    }
+
     pub(crate) fn engine_ready(&self) -> Result<(), SapiError> {
         if PHP_INIT_RESULT
             .get()
