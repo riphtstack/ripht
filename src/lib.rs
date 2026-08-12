@@ -74,6 +74,28 @@
 //! nothing registers, rather than leaving an engine that silently traces
 //! nothing.
 //!
+//! With the capability registered, *what* is traced is chosen at runtime and
+//! changes take effect on the next request — the engine re-decides selection
+//! once per distinct function per request, so nothing needs invalidating:
+//!
+//! ```no_run
+//! use ripht_php_sapi::{RiphtSapi, TracePatterns};
+//!
+//! let php = RiphtSapi::try_instance()?;
+//! php.set_trace_patterns(
+//!     &TracePatterns::new()
+//!         .include("App\\*")
+//!         .include("Illuminate\\Database\\*")
+//!         .exclude("Illuminate\\Support\\Str::*"),
+//! )?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The tree then arrives on [`ExecutionResult::trace`] and
+//! [`ExecutionReport::trace`]. [`RiphtSapi::set_trace_enabled`] pauses without
+//! discarding the selection, [`RiphtSapi::clear_trace_patterns`] stops, and
+//! [`RiphtSapi::trace_capability`] reports whether the engine can trace at all.
+//!
 //! # Feature flags
 //!
 //! | Feature | Default | Adds |

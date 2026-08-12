@@ -611,6 +611,15 @@ extern "C" {
     /// Selected calls this request made.
     pub fn ripht_tracer_calls() -> u64;
 
+    /// Ends that arrived with no matching begin. Exact accounting leaves this
+    /// at zero; non-zero means a pop closed a frame it did not own, which no
+    /// structural property of the tree would reveal.
+    pub fn ripht_tracer_unbalanced() -> u64;
+
+    /// Closes any frame still open, so no node reports a raw start timestamp
+    /// as a duration. Called once at the request boundary, before draining.
+    pub fn ripht_tracer_finalize();
+
     /// Discards the current tree. O(1) — a generation bump, not a memset.
     pub fn ripht_tracer_reset();
 

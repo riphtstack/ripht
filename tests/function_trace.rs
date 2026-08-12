@@ -73,9 +73,16 @@ fn trace_fixture(php: &RiphtSapi) -> FunctionTrace {
         .execute(exec)
         .expect("trace_target.php execution failed");
     assert_eq!(result.status_code(), 200);
-    result
+    let trace = result
         .take_trace()
-        .expect("a registered tracer must attach a trace to every result")
+        .expect("a registered tracer must attach a trace to every result");
+    assert_eq!(
+        trace.unbalanced(),
+        0,
+        "{} ends arrived with no matching begin",
+        trace.unbalanced()
+    );
+    trace
 }
 
 /// Patterns select a subset, and the tree they produce is well-formed.
@@ -313,6 +320,16 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
         trace.dropped(),
         trace.calls()
     );
+    // The load-bearing one. Frames past the depth cap have no stack slot, so
+    // their ends must be absorbed by the overflow counter rather than popping
+    // a frame they do not own. Under the previous name-comparison guard this
+    // was non-zero — and nothing about the tree's shape revealed it.
+    assert_eq!(
+        trace.unbalanced(),
+        0,
+        "{} ends popped a frame they did not own",
+        trace.unbalanced()
+    );
     assert!(
         trace.calls() > trace.nodes().len() as u64,
         "truncation must be visible as calls exceeding recorded nodes"
@@ -369,6 +386,12 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
         trace.is_truncated(),
         "70,000 calls should overflow the node arena; dropped={}",
         trace.dropped()
+    );
+    assert_eq!(
+        trace.unbalanced(),
+        0,
+        "{} ends popped a frame they did not own",
+        trace.unbalanced()
     );
 
     for (index, node) in trace

@@ -698,6 +698,11 @@ impl RiphtSapi {
     /// A refused pattern clears the whole set and returns `Err`, so a partial
     /// selection can never take effect — half a trace filter is worse than
     /// none, because it looks like it worked.
+    ///
+    /// **This arms recording.** Setting patterns is the ordinary way to start
+    /// tracing, so it would be surprising for the call to succeed and record
+    /// nothing. Use [`Self::set_trace_enabled`] to pause without discarding the
+    /// selection, and [`Self::clear_trace_patterns`] to stop entirely.
     pub fn set_trace_patterns(
         &self,
         patterns: &crate::TracePatterns,

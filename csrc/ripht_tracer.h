@@ -112,6 +112,15 @@ uint64_t ripht_tracer_dropped(void);
 /* Calls recorded this request. */
 uint64_t ripht_tracer_calls(void);
 
+/* Ends that arrived with no matching begin. Exact frame accounting leaves this
+ * at zero; a non-zero value means a pop closed a frame it did not own, which no
+ * structural property of the tree would reveal. */
+uint64_t ripht_tracer_unbalanced(void);
+
+/* Closes any frame still open, so no node reports its raw start timestamp as a
+ * duration. Call once at the request boundary, before draining. */
+void ripht_tracer_finalize(void);
+
 /* Discards the current request's tree. O(1): a generation counter, not a
  * `memset` of the arenas. That also makes a *missed* reset harmless — stale
  * `zend_function*` keys cannot match in a later generation — which matters

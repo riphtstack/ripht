@@ -29,6 +29,10 @@
   would have been an engine that traced nothing, silently, forever.
 
 ### Changed
+- **Breaking.** `TraceNode::name` is `Arc<str>` rather than `String`. A request
+  can produce tens of thousands of nodes across a few hundred distinct
+  functions; one allocation per node reintroduced at the boundary exactly the
+  cost the engine-side interning exists to avoid.
 - **Breaking.** `ArgInfo::return_type` and `ArgInfo::return_type_nullable` now
   take a `required_num_args` count. PHP overlays arginfo row 0 with
   `zend_internal_function_info`, whose first field shares bytes with the row's
@@ -46,6 +50,16 @@
   have closed silently.
 
 ### Fixed
+- The tracer accounts for every frame it enters rather than matching function
+  names when a call ends. The name comparison was a weaker approximation and it
+  was wrong under recursion: a recursive frame whose start was not recorded has
+  the same name as the frame above it, so the end closed the outer frame early.
+  It also meant every observed return paid a hash lookup it did not need. The
+  new `FunctionTrace::unbalanced` reports ends with no matching beginning, and
+  is zero in a correct engine.
+- A traced call left open when a request ends — a fatal, or an engine path that
+  skips the return hook — no longer reports its raw start timestamp as a
+  duration.
 - Engine startup paths that fail *after* `php_module_startup` succeeds now run
   `php_module_shutdown` before `sapi_shutdown`. They previously tore down as if
   module startup had failed, stranding live module state and skipping

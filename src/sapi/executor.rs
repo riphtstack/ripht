@@ -591,6 +591,11 @@ impl RequestGuard {
     /// `ctx_ptr` must come from `Box::into_raw` and be the pointer currently
     /// stored in `sapi_globals.server_context`.
     unsafe fn new(ctx_ptr: *mut ServerContext) -> Self {
+        // Belt-and-braces against a bailout inside a previous request's
+        // shutdown, which longjmps past the teardown reset. The generation
+        // counter makes a missed reset harmless rather than corrupting, and
+        // makes this second call free.
+        ffi::ripht_tracer_reset();
         Self { ctx_ptr }
     }
 
@@ -620,9 +625,15 @@ impl RequestGuard {
         // framework time hides there; draining earlier truncates the trace at
         // exactly the wrong boundary. The names were interned into the tracer's
         // own arena during the request, so they outlive PHP's own frees.
-        let trace = ffi::ripht_tracer_registered()
-            .ne(&0)
-            .then(crate::execution::FunctionTrace::drain);
+        let trace = if ffi::ripht_tracer_registered() != 0 {
+            // Close anything still open before reading. A node whose end never
+            // fired still holds its start timestamp, and shipping that as a
+            // duration is worse than reporting a truncated span.
+            ffi::ripht_tracer_finalize();
+            Some(crate::execution::FunctionTrace::drain())
+        } else {
+            None
+        };
         // Reset here rather than only before the next request: a bailout inside
         // request shutdown can skip everything after it, and the generation
         // counter makes a missed reset harmless rather than merely unlikely.

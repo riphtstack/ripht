@@ -11,6 +11,9 @@
 //!
 //! [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use thiserror::Error;
 
 use crate::sapi::ffi;
@@ -26,7 +29,12 @@ pub struct TraceNode {
     /// Index of the nearest selected ancestor, or `None` at a root.
     pub parent: Option<usize>,
     /// `Class::method`, or the bare name for a plain function.
-    pub name: String,
+    ///
+    /// Shared rather than owned. A request can produce tens of thousands of
+    /// nodes across a few hundred distinct functions, and the engine already
+    /// deduplicates them — allocating a `String` per node would reintroduce at
+    /// the boundary exactly the cost the C side is built to avoid.
+    pub name: Arc<str>,
     /// Inclusive wall time.
     pub elapsed_ns: u64,
     /// Distance from a root, counting only selected frames.
@@ -39,6 +47,7 @@ pub struct FunctionTrace {
     nodes: Vec<TraceNode>,
     calls: u64,
     dropped: u64,
+    unbalanced: u64,
 }
 
 impl FunctionTrace {
@@ -69,6 +78,17 @@ impl FunctionTrace {
     #[must_use]
     pub fn is_truncated(&self) -> bool {
         self.dropped > 0
+    }
+
+    /// Calls that ended without a recorded beginning.
+    ///
+    /// Always zero in a correct engine — the tracer accounts for every frame it
+    /// enters, including ones it could not record. A non-zero value means a
+    /// frame was closed by something that did not own it, which the tree's
+    /// shape would not reveal.
+    #[must_use]
+    pub fn unbalanced(&self) -> u64 {
+        self.unbalanced
     }
 
     /// Indices of the nodes with no selected ancestor.
@@ -105,49 +125,66 @@ impl FunctionTrace {
     pub(crate) fn drain() -> Self {
         // SAFETY: every call below reads process-global tracer state on the
         // engine thread between requests. The borrowed slices are valid until
-        // the next `ripht_tracer_reset`, and both are copied before returning.
+        // the next `ripht_tracer_reset`, and everything is copied before
+        // returning.
         unsafe {
+            let calls = ffi::ripht_tracer_calls();
+            let dropped = ffi::ripht_tracer_dropped();
+            let unbalanced = ffi::ripht_tracer_unbalanced();
+
             let mut node_ptr = std::ptr::null();
             let count = ffi::ripht_tracer_nodes(&mut node_ptr);
             if count <= 0 || node_ptr.is_null() {
                 return Self {
                     nodes: Vec::new(),
-                    calls: ffi::ripht_tracer_calls(),
-                    dropped: ffi::ripht_tracer_dropped(),
+                    calls,
+                    dropped,
+                    unbalanced,
                 };
             }
 
             let mut arena_ptr = std::ptr::null();
             let mut table_ptr = std::ptr::null();
-            let names = ffi::ripht_tracer_names(&mut arena_ptr, &mut table_ptr);
-            let (arena, table) =
-                if names > 0 && !arena_ptr.is_null() && !table_ptr.is_null() {
-                    (
-                        std::slice::from_raw_parts(
-                            arena_ptr.cast::<u8>(),
-                            arena_len(table_ptr, names),
-                        ),
-                        std::slice::from_raw_parts(table_ptr, names as usize),
-                    )
-                } else {
-                    (&[][..], &[][..])
-                };
+            let name_count =
+                ffi::ripht_tracer_names(&mut arena_ptr, &mut table_ptr);
+
+            // One `Arc<str>` per *distinct* function, built once here; every
+            // node then costs a refcount bump rather than an allocation.
+            let mut names: Vec<Arc<str>> = Vec::new();
+            if name_count > 0 && !arena_ptr.is_null() && !table_ptr.is_null() {
+                let table =
+                    std::slice::from_raw_parts(table_ptr, name_count as usize);
+                let arena = std::slice::from_raw_parts(
+                    arena_ptr.cast::<u8>(),
+                    arena_len(table_ptr, name_count),
+                );
+                names = table
+                    .iter()
+                    .map(|entry| {
+                        let start = entry.offset as usize;
+                        arena
+                            .get(start..start + entry.len as usize)
+                            .map_or_else(
+                                || Arc::from(""),
+                                |bytes| {
+                                    Arc::from(
+                                        String::from_utf8_lossy(bytes).as_ref(),
+                                    )
+                                },
+                            )
+                    })
+                    .collect();
+            }
+            let unknown: Arc<str> = Arc::from("<unknown>");
 
             let raw = std::slice::from_raw_parts(node_ptr, count as usize);
             let nodes = raw
                 .iter()
                 .map(|node| TraceNode {
                     parent: usize::try_from(node.parent).ok(),
-                    name: table
+                    name: names
                         .get(node.name as usize)
-                        .and_then(|entry| {
-                            let start = entry.offset as usize;
-                            arena.get(start..start + entry.len as usize)
-                        })
-                        .map(|bytes| {
-                            String::from_utf8_lossy(bytes).into_owned()
-                        })
-                        .unwrap_or_default(),
+                        .map_or_else(|| Arc::clone(&unknown), Arc::clone),
                     elapsed_ns: node.elapsed_ns,
                     depth: node.depth,
                 })
@@ -155,10 +192,38 @@ impl FunctionTrace {
 
             Self {
                 nodes,
-                calls: ffi::ripht_tracer_calls(),
-                dropped: ffi::ripht_tracer_dropped(),
+                calls,
+                dropped,
+                unbalanced,
             }
         }
+    }
+
+    /// Groups the node names, so a wire projection can send a table plus
+    /// indices instead of repeating every name.
+    ///
+    /// Returns the distinct names in first-appearance order, and one index per
+    /// node into that table.
+    #[must_use]
+    pub fn interned(&self) -> (Vec<Arc<str>>, Vec<u32>) {
+        let mut names: Vec<Arc<str>> = Vec::new();
+        let mut seen: HashMap<*const u8, u32> = HashMap::new();
+        let mut indices = Vec::with_capacity(self.nodes.len());
+
+        for node in &self.nodes {
+            // Keyed on the allocation, not the text: `drain` already made one
+            // `Arc` per distinct function, so pointer identity is exact here
+            // and avoids hashing a string per node.
+            let key = Arc::as_ptr(&node.name).cast::<u8>();
+            let index = *seen
+                .entry(key)
+                .or_insert_with(|| {
+                    names.push(Arc::clone(&node.name));
+                    (names.len() - 1) as u32
+                });
+            indices.push(index);
+        }
+        (names, indices)
     }
 }
 

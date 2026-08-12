@@ -36,7 +36,12 @@
 #define RT_MAX_PATTERNS 32
 #define RT_SEGMENT_CAP 160
 #define RT_NAME_SLOTS 8192
-#define RT_NAME_ARENA (RT_NAME_SLOTS * 24)
+/* Bytes reserved per interned name. A realistic one --
+ * `Illuminate\Database\Query\Builder::where` -- is around 40, so a smaller
+ * budget would make the arena fill before the slot table and cap names at a
+ * number nobody declared. Sized so slots are the binding constraint. */
+#define RT_NAME_BYTES 64
+#define RT_NAME_ARENA (RT_NAME_SLOTS * RT_NAME_BYTES)
 #define RT_MAX_NODES 65536
 #define RT_MAX_DEPTH 512
 
@@ -230,8 +235,20 @@ static uint32_t rt_arena_used = 0;
 
 static ripht_trace_node *rt_nodes = NULL;
 static int32_t rt_node_count = 0;
+/* One entry per *entered* frame, holding the node index or -1 when the frame
+ * could not be recorded. Pushing a sentinel rather than skipping is what makes
+ * the accounting exact: `end` pops unconditionally and never has to guess which
+ * frame it belongs to. */
 static int32_t *rt_stack = NULL;
 static int32_t rt_stack_top = -1;
+
+/* Frames entered past the depth cap, which have no stack slot at all. Counted
+ * so their ends can be absorbed rather than popping somebody else's frame. */
+static uint32_t rt_overflow = 0;
+
+/* Ends with no matching begin. Correct accounting leaves this at zero; it is
+ * the observable that makes a mispaired pop testable at all. */
+static uint64_t rt_unbalanced = 0;
 
 static uint32_t rt_generation = 1;
 static uint64_t rt_calls = 0;
@@ -286,51 +303,65 @@ static int32_t rt_intern(const zend_function *func) {
 
 static void rt_begin(zend_execute_data *execute_data) {
     int32_t name;
+    int32_t index = -1;
     ripht_trace_node *node;
 
     rt_calls++;
 
-    if (rt_stack_top + 1 >= RT_MAX_DEPTH || rt_node_count >= RT_MAX_NODES) {
-        rt_dropped++;
-        return;
-    }
-    name = rt_intern(execute_data->func);
-    if (name < 0) {
+    /* Past the depth cap there is no stack slot to push, so the frame is
+     * tracked in a counter instead and its end is absorbed there. */
+    if (rt_stack_top + 1 >= RT_MAX_DEPTH) {
+        rt_overflow++;
         rt_dropped++;
         return;
     }
 
-    node = &rt_nodes[rt_node_count];
-    node->parent = rt_stack_top >= 0 ? rt_stack[rt_stack_top] : -1;
-    node->name = name;
-    node->depth = (uint32_t) (rt_stack_top + 1);
-    node->elapsed_ns = rt_now_ns(); /* start; converted to a span in rt_end */
-
-    rt_stack[++rt_stack_top] = rt_node_count;
-    rt_node_count++;
+    if (rt_node_count < RT_MAX_NODES) {
+        name = rt_intern(execute_data->func);
+        if (name >= 0) {
+            node = &rt_nodes[rt_node_count];
+            node->parent = rt_stack_top >= 0 ? rt_stack[rt_stack_top] : -1;
+            node->name = name;
+            node->depth = (uint32_t) (rt_stack_top + 1);
+            node->elapsed_ns = rt_now_ns(); /* start; a span after rt_end */
+            index = rt_node_count++;
+        }
+    }
+    if (index < 0) {
+        rt_dropped++;
+    }
+    /* Pushed either way. A frame that could not be recorded still occupies a
+     * level, and its end still fires. */
+    rt_stack[++rt_stack_top] = index;
 }
 
-/* The engine pairs begin and end for observed frames, but a frame whose begin
- * was dropped -- arena full, depth exceeded -- has nothing on the stack, and
- * popping anyway would close somebody else's node. The node's own interned
- * identity is the check. */
+/* Pops exactly the frame this end belongs to.
+ *
+ * An earlier version compared the top node's interned name against the ending
+ * function's. That is a weaker approximation and it is wrong for recursion: a
+ * recursive frame whose begin was dropped has the *same* name as the node on
+ * top, so the guard matched and closed the outer frame early. It also meant
+ * every end paid a hash probe -- tens of thousands per request -- on the one
+ * path the whole design exists to keep cheap. Exact accounting needs neither.
+ */
 static void rt_end(zend_execute_data *execute_data, zval *retval) {
     int32_t index;
-    ripht_trace_node *node;
-    int32_t name;
 
+    (void) execute_data;
     (void) retval;
+
+    if (rt_overflow > 0) {
+        rt_overflow--;
+        return;
+    }
     if (rt_stack_top < 0) {
+        rt_unbalanced++;
         return;
     }
-    index = rt_stack[rt_stack_top];
-    node = &rt_nodes[index];
-    name = rt_intern(execute_data->func);
-    if (name < 0 || node->name != name) {
-        return;
+    index = rt_stack[rt_stack_top--];
+    if (index >= 0) {
+        rt_nodes[index].elapsed_ns = rt_now_ns() - rt_nodes[index].elapsed_ns;
     }
-    node->elapsed_ns = rt_now_ns() - node->elapsed_ns;
-    rt_stack_top--;
 }
 
 /* Runs once per distinct function per request, which is why the match happens
@@ -411,6 +442,23 @@ int ripht_tracer_registered(void) {
     return rt_registered;
 }
 
+void ripht_tracer_finalize(void) {
+    uint64_t now = rt_now_ns();
+
+    /* Anything still open when the request ended -- a bailout, or an engine
+     * path that skipped an end -- would otherwise report its raw start
+     * timestamp as a duration. Close them at the boundary so a duration is
+     * always a duration. */
+    while (rt_stack_top >= 0) {
+        int32_t index = rt_stack[rt_stack_top--];
+
+        if (index >= 0) {
+            rt_nodes[index].elapsed_ns = now - rt_nodes[index].elapsed_ns;
+        }
+    }
+    rt_overflow = 0;
+}
+
 void ripht_tracer_reset(void) {
     rt_generation++;
     rt_node_count = 0;
@@ -419,6 +467,8 @@ void ripht_tracer_reset(void) {
     rt_arena_used = 0;
     rt_calls = 0;
     rt_dropped = 0;
+    rt_overflow = 0;
+    rt_unbalanced = 0;
 }
 
 int32_t ripht_tracer_nodes(const ripht_trace_node **out) {
@@ -438,6 +488,10 @@ uint64_t ripht_tracer_dropped(void) {
 
 uint64_t ripht_tracer_calls(void) {
     return rt_calls;
+}
+
+uint64_t ripht_tracer_unbalanced(void) {
+    return rt_unbalanced;
 }
 
 size_t ripht_tracer_node_size(void) {

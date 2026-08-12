@@ -79,6 +79,27 @@ let php = RiphtSapi::try_instance()?;
 Registering also means `extension_loaded('ripht')` is true from PHP — the
 module entry is present on every build, whether or not tracing is requested.
 
+*What* gets traced is chosen at runtime, and a change takes effect on the next
+request without a restart:
+
+```rust,no_run
+use ripht_php_sapi::{RiphtSapi, TracePatterns};
+
+let php = RiphtSapi::try_instance()?;
+php.set_trace_patterns(
+    &TracePatterns::new()
+        .include("App\\*")
+        .exclude("Illuminate\\Support\\Str::*"),
+)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A pattern is `Scope::method`, either half optional, either half allowing one
+trailing `*`. Exclude wins over include, an empty include list selects nothing,
+and matching is case-sensitive. The resulting tree arrives on
+`ExecutionResult::trace` / `ExecutionReport::trace`, and reports its own
+truncation through `FunctionTrace::dropped`.
+
 ## Feature flags
 
 | Feature | Default | Effect |
