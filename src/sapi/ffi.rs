@@ -544,6 +544,20 @@ extern "C" {
     /// How many times the module's MINIT has run. Zero before boot, one after.
     pub fn ripht_sapi_minit_calls() -> c_int;
 
+    /// Asks MINIT to register the function tracer.
+    ///
+    /// Must be called before `php_module_startup`, because MINIT runs inside it
+    /// and `zend_observer_fcall_register` is legal nowhere else. A process that
+    /// starts without the capability cannot gain it later.
+    pub fn ripht_tracer_set_capability(enabled: c_int);
+
+    /// Non-zero once the tracer's observer is registered.
+    ///
+    /// Compared against the requested capability after startup: a module can be
+    /// refused without `php_module_startup` failing, and the only symptom would
+    /// otherwise be a tracer that silently never records.
+    pub fn ripht_tracer_registered() -> c_int;
+
     pub fn sapi_startup(sapi_module: *mut sapi_module_struct);
     pub fn sapi_shutdown();
     pub fn php_module_startup(

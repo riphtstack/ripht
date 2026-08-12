@@ -362,6 +362,15 @@ impl RiphtSapi {
                 ffi::sapi_module.ini_entries =
                     resolved.ini_entries.as_ptr() as *const _;
 
+                // MINIT runs inside `php_module_startup` below, so the tracer's
+                // capability has to be visible to C before that line and cannot
+                // be revisited after it. Declining to register is the only true
+                // zero; what is traced within a registered engine stays
+                // changeable at runtime.
+                ffi::ripht_tracer_set_capability(std::os::raw::c_int::from(
+                    resolved.function_tracing,
+                ));
+
                 #[cfg(feature = "tracing")]
                 trace!("Initializing SAPI module");
 
@@ -398,6 +407,18 @@ impl RiphtSapi {
                         "module MINIT ran {} times, expected exactly 1",
                         ffi::ripht_sapi_minit_calls()
                     )))
+                } else if resolved.function_tracing
+                    && ffi::ripht_tracer_registered() == 0
+                {
+                    // Requested but not registered. Without this the engine
+                    // would run happily and trace nothing, forever, with no
+                    // symptom to notice.
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::InitializationFailed(
+                        "function tracing was requested but the observer did not register"
+                            .to_string(),
+                    ))
                 } else {
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");

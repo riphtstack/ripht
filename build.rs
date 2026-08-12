@@ -48,8 +48,11 @@ use build_contract::{
 /// surface as a Rust syntax error a hundred lines later. Tracked files also give
 /// per-file rebuild granularity — touching one shim function no longer reruns
 /// the link plan's archive hashing — and let clang tooling see the sources.
-const SHIM_SOURCES: [&str; 2] =
-    ["csrc/ripht_sapi_shim.c", "csrc/ripht_module.c"];
+const SHIM_SOURCES: [&str; 3] = [
+    "csrc/ripht_sapi_shim.c",
+    "csrc/ripht_module.c",
+    "csrc/ripht_tracer.c",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
@@ -147,11 +150,13 @@ fn compile_sapi_shim(php_prefix: &Path) {
     for source in SHIM_SOURCES {
         println!("cargo:rerun-if-changed={source}");
     }
+    println!("cargo:rerun-if-changed=csrc/ripht_tracer.h");
 
     let mut build = cc::Build::new();
     for source in SHIM_SOURCES {
         build.file(source);
     }
+    build.include("csrc");
     // The module entry reports this through `phpinfo()`, so it is sourced from
     // the crate version rather than restated in C where the two could drift.
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");

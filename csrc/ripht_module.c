@@ -26,6 +26,8 @@
 
 #include <main/php.h>
 
+#include "ripht_tracer.h"
+
 /* Proof that MINIT ran. Rust asserts on this after `php_module_startup`
  * returns, which converts "the module was silently never registered" -- the
  * failure mode with no symptom -- into a loud one. */
@@ -35,6 +37,11 @@ static PHP_MINIT_FUNCTION(ripht) {
     (void) type;
     (void) module_number;
     ripht_minit_calls += 1;
+    /* The only window in which `zend_observer_fcall_register` is legal. Whether
+     * it actually registers depends on a capability the host set before
+     * `php_module_startup`; declining is silent here and reported to Rust
+     * afterwards. */
+    ripht_tracer_minit();
     /* Returning FAILURE here is not an option: `zend_startup_module_ex`
      * answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`, a zend_bailout
      * that longjmps straight past every Rust frame in the boot path. Anything

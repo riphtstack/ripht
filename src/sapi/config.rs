@@ -88,6 +88,15 @@ pub struct SapiConfig {
     pub ini_path: Option<String>,
     /// Path PHP reports as the executable location (`PHP_BINARY`).
     pub executable_location: Option<String>,
+    /// Register the per-function tracer at engine startup. Default: `false`.
+    ///
+    /// `zend_observer_fcall_register` is legal only from a module MINIT, which
+    /// runs inside `php_module_startup`. So this is a boot-time decision and
+    /// cannot be reversed without a new process — declining to register is the
+    /// only true zero. What is traced *within* a registered engine stays
+    /// changeable at runtime, because the engine re-consults the selection on
+    /// every request.
+    pub function_tracing: bool,
     native_functions: Vec<zend_function_entry>,
 }
 
@@ -106,6 +115,7 @@ impl Default for SapiConfig {
             phpinfo_as_text: false,
             ini_path: None,
             executable_location: None,
+            function_tracing: false,
             native_functions: Vec::new(),
         }
     }
@@ -176,6 +186,19 @@ impl SapiConfig {
     #[must_use]
     pub fn phpinfo_as_text(mut self, enabled: bool) -> Self {
         self.phpinfo_as_text = enabled;
+        self
+    }
+
+    /// Registers the per-function tracer when the engine starts.
+    ///
+    /// Must be set before the first [`RiphtSapi::instance`] call, because the
+    /// registration window is a module MINIT inside `php_module_startup`. A
+    /// process that starts without it cannot gain it later.
+    ///
+    /// [`RiphtSapi::instance`]: crate::RiphtSapi::instance
+    #[must_use]
+    pub fn function_tracing(mut self, enabled: bool) -> Self {
+        self.function_tracing = enabled;
         self
     }
 
@@ -302,6 +325,7 @@ impl SapiConfig {
             phpinfo_as_text: self.phpinfo_as_text,
             ini_path,
             executable_location,
+            function_tracing: self.function_tracing,
             native_functions,
         })
     }
@@ -319,6 +343,7 @@ pub(crate) struct ResolvedConfig {
     pub phpinfo_as_text: bool,
     pub ini_path: Option<&'static CStr>,
     pub executable_location: Option<&'static CStr>,
+    pub function_tracing: bool,
     pub native_functions: &'static [zend_function_entry],
 }
 
@@ -377,6 +402,11 @@ mod tests {
         assert!(!config.ignore_php_ini);
         assert!(config.ignore_cwd_ini);
         assert!(!config.phpinfo_as_text);
+        assert!(
+            !config.function_tracing,
+            "function tracing must default off: registering costs an unresolved \
+             amount per request, and a boot-time decision cannot be walked back"
+        );
     }
 
     #[test]
@@ -388,6 +418,7 @@ mod tests {
             .ignore_php_ini(true)
             .ignore_cwd_ini(false)
             .phpinfo_as_text(true)
+            .function_tracing(true)
             .ini_path("/etc/php.ini")
             .executable_location("/usr/bin/php");
 
@@ -397,6 +428,7 @@ mod tests {
         assert!(config.ignore_php_ini);
         assert!(!config.ignore_cwd_ini);
         assert!(config.phpinfo_as_text);
+        assert!(config.function_tracing);
         assert_eq!(config.ini_path.as_deref(), Some("/etc/php.ini"));
         assert_eq!(
             config
