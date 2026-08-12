@@ -93,7 +93,9 @@
 #[allow(dead_code)]
 mod build_contract;
 
-pub use build_contract::{cargo_plan, validate_runtime_prefix, LinkPlanOutput};
+pub use build_contract::{
+    cargo_plan, validate_runtime_prefix, LinkPlanOutput, REQUIRED_PHP_HEADERS,
+};
 
 pub mod adapters;
 pub mod execution;

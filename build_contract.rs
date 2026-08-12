@@ -8,6 +8,13 @@ use sha2::{Digest, Sha256};
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
 pub const LINK_PLAN: &str = "consumer-link-plan.json";
 const LINK_PLAN_SCHEMA: u32 = 4;
+/// Headers a prefix must ship for this crate to build against it.
+///
+/// Exported because consumers validate prefixes too — `ripht-host` checks a
+/// runtime generation before spawning workers against it. A second copy of
+/// this list is how the shim came to include `Zend/zend_observer.h` while the
+/// contract did not require it, and how a host could accept a prefix its own
+/// SAPI dependency rejects. There is one list.
 pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     "main/SAPI.h",
     "main/php.h",
