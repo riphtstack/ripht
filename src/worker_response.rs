@@ -599,24 +599,31 @@ pub(crate) fn worker_trace(
         return None;
     }
 
-    let (names, indices) = trace.interned();
     let keep = trace.nodes().len().min(MAX_TRACE_NODES);
     let trimmed = (trace.nodes().len() - keep) as u64;
+    // Bounded to the kept prefix, so the table holds no name the sent nodes do
+    // not reference.
+    let (names, indices) = trace.interned(keep);
 
     let nodes = trace.nodes()[..keep]
         .iter()
-        .zip(&indices[..keep])
-        .map(|(node, name)| WireTraceNode {
-            // A parent outside the kept prefix would dangle, so such a node
-            // becomes a root rather than pointing at nothing. Parents always
-            // precede their children, so this only affects the trimmed tail.
-            parent: node
-                .parent
-                .filter(|parent| *parent < keep)
-                .and_then(|parent| u32::try_from(parent).ok()),
-            name: *name,
-            elapsed_ns: node.elapsed_ns,
-            depth: node.depth,
+        .zip(&indices)
+        .map(|(node, name)| {
+            // A parent always precedes its child and `keep` is a prefix, so a
+            // kept node's parent is kept too and fits in `u32`. Asserted rather
+            // than filtered: a filter here would silently turn a node into a
+            // root, which is precisely the malformed tree the engine was fixed
+            // to stop producing.
+            debug_assert!(
+                node.parent.is_none_or(|parent| parent < keep),
+                "a kept node's parent fell outside the kept prefix"
+            );
+            WireTraceNode {
+                parent: node.parent.and_then(|parent| u32::try_from(parent).ok()),
+                name: *name,
+                elapsed_ns: node.elapsed_ns,
+                depth: node.depth,
+            }
         })
         .collect();
 

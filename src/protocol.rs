@@ -682,14 +682,18 @@ impl WorkerExecutionReport {
     }
 }
 
-/// Nodes past this count are dropped rather than sent.
+/// Nodes past this count are trimmed rather than sent.
 ///
-/// A traced Laravel request is roughly 3,600 nodes and the widest selection
-/// measured was 25,500, so this is generous for real use and still bounds a
-/// runaway. Truncation is reported, never silent — the alternative is what
-/// `WorkerExecutionMessage` does today, where an oversized vector fails the
-/// whole frame instead of trimming.
-pub const MAX_TRACE_NODES: usize = 32_768;
+/// Taken from the engine rather than chosen here. A separate number would be a
+/// second policy: one request could be complete in-process and truncated on the
+/// wire, and the two would drift the first time either moved.
+///
+/// For scale, a traced Laravel request is roughly 3,600 nodes and the widest
+/// selection measured was 25,500, so the bound is not reached in ordinary use.
+/// When it is, the trace is trimmed and the count reported — never silently,
+/// which is what `WorkerExecutionMessage` does today, where an oversized vector
+/// fails the whole frame instead.
+pub const MAX_TRACE_NODES: usize = ripht_php_sapi::MAX_TRACE_NODES as usize;
 
 /// One observed call on the wire.
 ///
