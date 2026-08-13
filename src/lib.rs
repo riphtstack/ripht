@@ -115,9 +115,15 @@
 #[allow(dead_code)]
 mod build_contract;
 
+#[path = "../link_plan_gen.rs"]
+#[allow(dead_code)]
+mod link_plan_gen;
+
 pub use build_contract::{
-    cargo_plan, validate_runtime_prefix, LinkPlanOutput, REQUIRED_PHP_HEADERS,
+    cargo_plan, cargo_plan_from_bytes, validate_runtime_prefix, LinkPlanOutput,
+    REQUIRED_PHP_HEADERS,
 };
+pub use link_plan_gen::{generate as generate_link_plan, GenerateError};
 
 pub mod adapters;
 pub mod execution;

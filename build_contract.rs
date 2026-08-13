@@ -164,7 +164,7 @@ pub fn invalid_prefix_message(prefix: &Path) -> String {
     )
 }
 
-/// Validates and resolves a schema-4 Consumer link plan for a Cargo target.
+/// Validates and resolves a schema-4 link plan read from disk.
 pub fn cargo_plan(
     target_os: &str,
     target_arch: &str,
@@ -173,8 +173,35 @@ pub fn cargo_plan(
 ) -> Result<LinkPlanOutput, String> {
     let bytes = fs::read(plan_path)
         .map_err(|error| format!("read {}: {error}", plan_path.display()))?;
-    let plan: LinkPlan = serde_json::from_slice(&bytes)
-        .map_err(|error| format!("parse {}: {error}", plan_path.display()))?;
+
+    cargo_plan_from_bytes(
+        target_os,
+        target_arch,
+        prefix,
+        &bytes,
+        &plan_path
+            .display()
+            .to_string(),
+    )
+}
+
+/// Validates and resolves a schema-4 link plan already in memory.
+///
+/// The same validation whatever produced the plan — a file staged by a build
+/// tool, or one Ripht derived from the prefix itself. A generated plan that
+/// skipped any of this would be a second, weaker contract wearing the first
+/// one's name.
+///
+/// `label` names the source in error messages.
+pub fn cargo_plan_from_bytes(
+    target_os: &str,
+    target_arch: &str,
+    prefix: &Path,
+    bytes: &[u8],
+    label: &str,
+) -> Result<LinkPlanOutput, String> {
+    let plan: LinkPlan = serde_json::from_slice(bytes)
+        .map_err(|error| format!("parse {label}: {error}"))?;
     if plan.schema_version != LINK_PLAN_SCHEMA {
         return Err(format!(
             "link plan schema {} is unsupported",

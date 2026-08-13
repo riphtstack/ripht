@@ -33,11 +33,14 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 mod build_contract;
+#[path = "link_plan_gen.rs"]
+mod link_plan_gen;
 
 use build_contract::{
-    cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
-    missing_prefix_message, php_include_dir, select_php_prefix,
-    PrefixSelectionError, LINK_PLAN, PHP_PREFIX_ENV,
+    cargo_plan, cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
+    invalid_prefix_message, missing_prefix_message, php_include_dir,
+    select_php_prefix, LinkPlanOutput, PrefixSelectionError, LINK_PLAN,
+    PHP_PREFIX_ENV,
 };
 
 /// C sources compiled into the SAPI shim archive.
@@ -110,12 +113,6 @@ fn main() {
 
     println!("Linking against: {}", libphp_path.display());
 
-    if !link_plan.is_file() {
-        panic!(
-            "RIPHT_LINK_PLAN_REQUIRED: schema-4 Consumer link plan not found at {}; provide a complete Consumer-generated static PHP runtime prefix.",
-            link_plan.display()
-        );
-    }
     emit_link_plan(&prefix, &link_plan);
 
     compile_sapi_shim(&prefix);
@@ -138,16 +135,92 @@ fn find_php_prefix() -> PathBuf {
     }
 }
 
+/// Resolves the link plan and emits it to Cargo.
+///
+/// The plan is **always derived from the prefix**, whether or not one is staged
+/// there. A staged plan wins — it is what the prefix's builder intended — but
+/// deriving anyway means the derivation is exercised on every build against a
+/// real prefix rather than only on machines that happen to lack a file. A
+/// generator that runs for the first time when it is needed is a generator
+/// nobody has checked.
+///
+/// Divergence is a warning, not a failure: the staged plan is authoritative and
+/// building must not stop because Ripht would have written something slightly
+/// different. It is loud enough to investigate.
 fn emit_link_plan(prefix: &Path, path: &Path) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    let plan = cargo_plan(&target_os, &target_arch, prefix, path)
-        .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
+
+    let derived = link_plan_gen::generate(&target_os, &target_arch, prefix);
+    let staged = path.is_file();
+
+    let plan = if staged {
+        let plan = cargo_plan(&target_os, &target_arch, prefix, path)
+            .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
+
+        match &derived {
+            Ok(bytes) => compare_derived(&target_os, &target_arch, prefix, bytes, &plan),
+            // Not fatal: the staged plan is what is being used. Reported so a
+            // prefix the derivation cannot handle is visible before it becomes
+            // the only path.
+            Err(error) => println!(
+                "cargo:warning=link plan staged at {} is in use; deriving one from the \
+                 prefix would have failed: {error}",
+                path.display()
+            ),
+        }
+        plan
+    } else {
+        let bytes = derived.unwrap_or_else(|error| {
+            panic!(
+                "RIPHT_LINK_PLAN_REQUIRED: no schema-4 link plan at {}, and one could \
+                 not be derived from the prefix: {error}",
+                path.display()
+            )
+        });
+        cargo_plan_from_bytes(
+            &target_os,
+            &target_arch,
+            prefix,
+            &bytes,
+            "derived plan",
+        )
+        .unwrap_or_else(|error| {
+            panic!("RIPHT_LINK_PLAN_INVALID: derived plan {error}")
+        })
+    };
+
     for archive in plan.archives {
         println!("cargo:rerun-if-changed={}", prefix.join(archive).display());
     }
     for directive in plan.directives {
         println!("cargo:{directive}");
+    }
+}
+
+/// Warns when the derived plan would not have matched the staged one.
+///
+/// Compared after both have been through the contract, so this reports a real
+/// difference in linker inputs rather than a formatting one.
+fn compare_derived(
+    target_os: &str,
+    target_arch: &str,
+    prefix: &Path,
+    derived: &[u8],
+    staged: &LinkPlanOutput,
+) {
+    match cargo_plan_from_bytes(target_os, target_arch, prefix, derived, "derived plan") {
+        Ok(mine) if mine.directives == staged.directives => {}
+        Ok(mine) => println!(
+            "cargo:warning=the derived link plan differs from the staged one \
+             ({} directives against {}); the staged plan is in use",
+            mine.directives.len(),
+            staged.directives.len()
+        ),
+        Err(error) => println!(
+            "cargo:warning=the derived link plan does not satisfy the contract: {error}; \
+             the staged plan is in use"
+        ),
     }
 }
 

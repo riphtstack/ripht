@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Added
+- Ripht derives its own static-link plan from a PHP prefix. `bin/php-config`
+  and `lib/` carry everything the plan describes, so a prefix no longer has to
+  ship one — and where a plan is staged, Ripht derives one anyway and warns if
+  the two disagree, so the derivation is exercised on every build rather than
+  only where a file is missing. macOS only: the rules were verified there and
+  nowhere else, and an unverified target is refused rather than guessed at.
+  `cargo_plan_from_bytes` validates an in-memory plan through the same contract
+  a staged one goes through.
 - Ripht now registers a PHP module of its own. `extension_loaded('ripht')` is
   true, and `ripht` appears in `phpinfo()` and `get_loaded_extensions()` with
   the crate version. The module exists to open a MINIT window —
