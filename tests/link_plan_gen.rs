@@ -5,72 +5,33 @@
 //! any rule is wrong, the two diverge and this fails. No PHP boot is involved —
 //! it reads `bin/php-config` and `lib/`, which is all the generator does.
 //!
-//! Only the comparison needs a staged plan; the other two need a prefix. All
-//! three skip when no prefix is configured, and the comparison additionally
-//! skips against a hand-built prefix that stages no plan — the case a staged
-//! plan became optional to support.
-//!
-//! A plan present under an *unrecognized* name is the one thing that fails
-//! loudly: that is a rename, and a rename would leave this file testing nothing
-//! while still reporting success.
+//! Two of the three need a configured prefix and skip without one. The
+//! comparison additionally skips against a prefix that stages no plan — a
+//! hand-built one, legitimate since a staged plan became optional. The target
+//! refusal needs neither, because it answers before reading anything.
 
 use std::path::{Path, PathBuf};
 
-use ripht_php_sapi::{cargo_plan_from_bytes, generate_link_plan};
+use ripht_php_sapi::{
+    cargo_plan_from_bytes, generate_link_plan, LEGACY_LINK_PLAN, LINK_PLAN,
+};
 
 /// The prefix the crate was built against.
 fn prefix() -> Option<PathBuf> {
     std::env::var_os("RIPHT_PHP_SAPI_PREFIX").map(PathBuf::from)
 }
 
-/// The plan staged in `prefix`, if it stages one under a name we accept.
+/// The plan staged in `prefix`, under either name the build resolves.
 ///
-/// Two different situations look alike here and must not be conflated:
-///
-/// - **Nothing plan-shaped in `lib/`** — a hand-built prefix. Legitimate since
-///   a staged plan became optional, so the comparison has nothing to do and
-///   says so.
-/// - **Something plan-shaped under a name we do not accept** — a rename, and
-///   the exact accident that would silently disable the only check that the
-///   derivation is correct. That panics.
-///
-/// An earlier version panicked on both, which made a plan-less prefix fail the
-/// suite; the version before that skipped on both, which is the hazard.
+/// Returns `None` for a prefix that stages nothing — legitimate since a staged
+/// plan became optional, and the comparison simply has nothing to do. The names
+/// come from the contract rather than being restated here, so renaming one
+/// moves this with it.
 fn staged_plan(prefix: &Path) -> Option<PathBuf> {
-    let lib = prefix.join("lib");
-    let accepted = ["ripht-link-plan.json", "consumer-link-plan.json"];
-
-    if let Some(plan) = accepted
+    [LINK_PLAN, LEGACY_LINK_PLAN]
         .into_iter()
-        .map(|name| lib.join(name))
+        .map(|name| prefix.join("lib").join(name))
         .find(|path| path.is_file())
-    {
-        return Some(plan);
-    }
-
-    let unrecognized: Vec<String> = std::fs::read_dir(&lib)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            entry
-                .file_name()
-                .into_string()
-                .ok()
-        })
-        .filter(|name| name.contains("link-plan") && name.ends_with(".json"))
-        .collect();
-
-    assert!(
-        unrecognized.is_empty(),
-        "{} stages {} but not under a name Ripht reads ({}). A renamed plan \
-         would leave this proof testing nothing.",
-        prefix.display(),
-        unrecognized.join(", "),
-        accepted.join(" or ")
-    );
-
-    None
 }
 
 fn directives_of(plan: &Path) -> Vec<String> {
@@ -188,15 +149,14 @@ fn the_generated_plan_passes_the_contract() {
 }
 
 /// A target whose rules were never verified is refused, not guessed at.
+///
+/// Runs everywhere: the target is checked before the prefix is read, so this
+/// needs no PHP build to answer.
 #[test]
 fn an_unverified_target_is_refused() {
-    let Some(prefix) = prefix() else {
-        eprintln!("SKIP: RIPHT_PHP_SAPI_PREFIX is unset");
-        return;
-    };
-
-    let error = generate_link_plan("linux", "x86_64", &prefix)
-        .expect_err("a non-macOS target must be refused");
+    let error =
+        generate_link_plan("linux", "x86_64", Path::new("/nonexistent"))
+            .expect_err("a non-macOS target must be refused");
     let message = error.to_string();
 
     assert!(
