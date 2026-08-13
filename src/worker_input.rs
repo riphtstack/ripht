@@ -20,13 +20,22 @@ struct ActiveRequest {
 struct RequestRegistry {
     active: Option<ActiveRequest>,
     completed: Option<u64>,
-    /// The newest trace selection received, and the generation it arrived with.
+    /// The newest trace selection received, waiting to be applied.
     ///
     /// Held rather than applied here: patterns are engine state and the engine
     /// is pinned to one thread, which is not this reader. The execution side
     /// takes it before running a request, which is also exactly the documented
     /// semantics — a selection change takes effect on the next request.
-    pending_trace: Option<(u64, TraceSelection)>,
+    pending_trace: Option<TraceSelection>,
+    /// The newest generation seen, whether or not it is still pending.
+    ///
+    /// Separate from `pending_trace` because taking the selection must not
+    /// forget which one it was. Same split as `active`/`completed` above: the
+    /// work is taken, the watermark stays. Holding the generation inside
+    /// `pending_trace` meant a take reset the comparison to "nothing seen", so
+    /// a resend of an older generation was accepted and rolled the selection
+    /// backwards — the exact thing the generation exists to prevent.
+    trace_generation: Option<u64>,
 }
 
 /// A trace selection handed from the input reader to the engine thread.
@@ -140,10 +149,7 @@ where
     pub fn take_trace_selection(&self) -> Result<Option<TraceSelection>, WorkerInputError> {
         let mut registry = lock_registry(&self.registry)?;
 
-        Ok(registry
-            .pending_trace
-            .take()
-            .map(|(_, selection)| selection))
+        Ok(registry.pending_trace.take())
     }
 
     /// Records that a request finished, releasing the worker for the next one.
@@ -271,13 +277,15 @@ fn apply_frame<T>(
             let mut registry = lock_registry(registry)?;
 
             // Older or repeated generations are ignored, so a resend cannot
-            // roll the selection backwards.
+            // roll the selection backwards. Compared against the watermark, not
+            // against what is still pending: an applied selection is no longer
+            // pending, and forgetting it would make every generation look new.
             if registry
-                .pending_trace
-                .as_ref()
-                .is_none_or(|(seen, _)| generation > *seen)
+                .trace_generation
+                .is_none_or(|seen| generation > seen)
             {
-                registry.pending_trace = Some((generation, TraceSelection { include, exclude }));
+                registry.trace_generation = Some(generation);
+                registry.pending_trace = Some(TraceSelection { include, exclude });
             }
             Ok(())
         }
@@ -680,6 +688,85 @@ mod tests {
         drop(writer);
         assert!(input.next_request().expect("clean eof").is_none());
         input.join().expect("join reader");
+    }
+
+    /// A resent older generation cannot roll an applied selection backwards.
+    ///
+    /// The generation is a watermark, so taking a selection must not forget
+    /// which one it was. While the generation lived inside `pending_trace`, a
+    /// take reset the comparison to "nothing seen" and the next frame — however
+    /// old — won.
+    ///
+    /// Ordering matters and is why this drives real frames rather than the
+    /// registry: applying is the reader thread's job and taking is the engine
+    /// thread's, so the interleaving under test is the one that actually
+    /// happens.
+    #[test]
+    fn an_older_configure_generation_is_refused_after_the_newer_one_is_taken() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        let configure = |generation: u64, include: &str| WorkerInputFrame::<String>::Configure {
+            generation,
+            identity: worker,
+            include: vec![include.to_string()],
+            exclude: Vec::new(),
+        };
+
+        // Generation 5 arrives and is taken, so nothing is pending any more.
+        write_frame(&mut writer, &configure(5, "App\\*")).expect("generation 5");
+        let applied = await_trace_selection(&input);
+        assert_eq!(applied.include, vec!["App\\*".to_string()]);
+        assert!(
+            input.take_trace_selection().expect("second take").is_none(),
+            "a taken selection is not still pending"
+        );
+
+        // Generation 3 is a resend of something older. It must not win.
+        write_frame(&mut writer, &configure(3, "Stale\\*")).expect("generation 3");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "sync".to_string()),
+        )
+        .expect("ordering barrier");
+        let request = input.next_request().expect("read").expect("request");
+
+        assert!(
+            input
+                .take_trace_selection()
+                .expect("take after the stale resend")
+                .is_none(),
+            "an older generation rolled the selection backwards"
+        );
+
+        // A newer one still applies.
+        write_frame(&mut writer, &configure(6, "Fresh\\*")).expect("generation 6");
+        input
+            .complete(request.request_id(), request.identity())
+            .expect("complete");
+        let fresh = await_trace_selection(&input);
+
+        assert_eq!(fresh.include, vec!["Fresh\\*".to_string()]);
+
+        drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
+        input.join().expect("join reader");
+    }
+
+    /// Polls until the reader thread has parked a selection.
+    ///
+    /// `Configure` frames never reach the request channel, so there is no
+    /// blocking handoff to wait on.
+    fn await_trace_selection(input: &WorkerInput<String>) -> TraceSelection {
+        for _ in 0..10_000 {
+            if let Some(selection) = input.take_trace_selection().expect("take") {
+                return selection;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        panic!("the reader never parked a trace selection");
     }
 
     #[test]
