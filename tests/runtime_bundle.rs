@@ -151,6 +151,34 @@ fn invalid_link_plan_is_rejected_after_artifact_shape_validation() {
     ));
 }
 
+/// A generation that stages no link plan loads.
+///
+/// `ripht-php-sapi` derives the linker directives from the prefix, so a plan
+/// file is optional there. A host that still demanded one would reject a
+/// generation the very crate it hands that generation to builds against without
+/// complaint — which is exactly what it did until this was relaxed.
+#[test]
+fn a_generation_without_a_link_plan_is_accepted() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+
+    // Remove the plan and the digest that attests to it. Neither is a claim
+    // anyone is making any more.
+    fs::remove_file(temp.path().join("prefix/lib/consumer-link-plan.json")).unwrap();
+    let metadata_path = temp.path().join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    RuntimeBundle::load(temp.path()).expect("a generation with no staged link plan must load");
+}
+
+/// A staged plan with no digest behind it is still refused.
+///
+/// The requirement narrowed rather than vanished: an attestation offered is an
+/// attestation honoured, and a file present with nothing vouching for it is a
+/// half-made claim.
 #[test]
 fn missing_link_plan_digest_is_rejected() {
     let temp = tempdir().unwrap();

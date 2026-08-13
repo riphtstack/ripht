@@ -13,7 +13,6 @@ use ripht_php_sapi::validate_runtime_prefix;
 use sha2::{Digest, Sha256};
 
 const RUNTIME_METADATA_FILE: &str = "ripht-runtime.json";
-const LINK_PLAN_FILE: &str = "lib/consumer-link-plan.json";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 /// The headers a prefix must ship, taken from the SAPI crate rather than
@@ -24,6 +23,14 @@ const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 /// its own list of five would have accepted a generation that the very crate
 /// it hands that generation to refuses to build against.
 use ripht_php_sapi::REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES;
+
+/// The link plan a generation may stage, resolved by the SAPI crate rather than
+/// named here.
+///
+/// The same reasoning as the headers above, and the same mistake avoided: the
+/// filename used to be restated ten lines up, so a rename would have left the
+/// host demanding one name while the validator it calls read another.
+use ripht_php_sapi::staged_link_plan;
 
 /// A validated, immutable PHP runtime generation.
 #[derive(Clone, Debug)]
@@ -186,19 +193,32 @@ impl RuntimeBundle {
         for relative in REQUIRED_PREFIX_FILES {
             require_file(&self.root, &include_dir.join(relative), relative)?;
         }
-        for relative in [LINK_PLAN_FILE, STATIC_PHP_LIBRARY] {
-            require_file(&self.root, &prefix.join(relative), relative)?;
+        require_file(
+            &self.root,
+            &prefix.join(STATIC_PHP_LIBRARY),
+            STATIC_PHP_LIBRARY,
+        )?;
+
+        // A staged link plan is optional. `ripht-php-sapi` derives the linker
+        // directives from the prefix, so a generation without one is complete —
+        // requiring the file would reject a prefix the very crate this host
+        // hands it to builds against without complaint.
+        //
+        // Where a plan *is* staged, its digest must be recorded and must match.
+        // An attestation offered is an attestation honoured; a staged file with
+        // no digest behind it is a half-made claim, and that still fails.
+        if let Some(link_plan_path) = staged_link_plan(&prefix) {
+            let expected_link_plan = self
+                .metadata
+                .provenance()
+                .link_plan_digest()
+                .ok_or(RuntimeBundleError::MissingLinkPlanDigest)?;
+            validate_digest("link plan", &link_plan_path, expected_link_plan)?;
         }
-        let link_plan_path = prefix.join(LINK_PLAN_FILE);
-        let expected_link_plan = self
-            .metadata
-            .provenance()
-            .link_plan_digest()
-            .ok_or(RuntimeBundleError::MissingLinkPlanDigest)?;
-        validate_digest("link plan", &link_plan_path, expected_link_plan)?;
+
         validate_runtime_prefix(&prefix, std::env::consts::OS, std::env::consts::ARCH).map_err(
             |detail| RuntimeBundleError::InvalidLinkPlan {
-                path: prefix.join(LINK_PLAN_FILE),
+                path: prefix.clone(),
                 detail,
             },
         )?;
