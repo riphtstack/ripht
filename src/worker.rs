@@ -39,7 +39,6 @@ impl ResponseSequence {
         }
     }
 
-    /// Returns the last accepted sequence phase.
     /// Validates and applies the next response frame.
     ///
     /// # Errors
@@ -85,12 +84,20 @@ impl ResponseSequence {
                 ResponsePhase::AwaitingHead | ResponsePhase::Streaming,
                 WorkerResponseFrame::ResponseAbort { .. },
             ) => ResponsePhase::ResponseAborted,
-            (ResponsePhase::ResponseEnded, WorkerResponseFrame::RequestDone { .. }) => {
-                ResponsePhase::Complete
-            }
-            (ResponsePhase::ResponseAborted, WorkerResponseFrame::RequestDone { .. }) => {
-                ResponsePhase::Complete
-            }
+            // A trace arrives after the response is terminal and before cleanup
+            // is reported, so it neither advances nor rewinds the sequence. Both
+            // terminal phases accept one: the worker emits the tree whenever the
+            // response is `finished` *or* `aborted`, so gating this on
+            // `ResponseEnded` alone would kill workers on aborted traced
+            // requests.
+            (
+                phase @ (ResponsePhase::ResponseEnded | ResponsePhase::ResponseAborted),
+                WorkerResponseFrame::Trace { .. },
+            ) => phase,
+            (
+                ResponsePhase::ResponseEnded | ResponsePhase::ResponseAborted,
+                WorkerResponseFrame::RequestDone { .. },
+            ) => ResponsePhase::Complete,
             (phase, frame) => {
                 return Err(ProtocolError::FrameOrder {
                     expected: expected_frame(phase),
@@ -112,8 +119,8 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
     match phase {
         ResponsePhase::AwaitingHead => "head",
         ResponsePhase::Streaming => "body_flush_response_end_or_abort",
-        ResponsePhase::ResponseEnded => "request_done",
-        ResponsePhase::ResponseAborted => "request_done",
+        ResponsePhase::ResponseEnded => "trace_or_request_done",
+        ResponsePhase::ResponseAborted => "trace_or_request_done",
         ResponsePhase::Complete => "no_more_frames",
     }
 }
@@ -121,7 +128,9 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{WireWorkerIdentity as WorkerIdentity, WorkerExecutionReport};
+    use crate::protocol::{
+        WireTraceNode, WireWorkerIdentity as WorkerIdentity, WorkerExecutionReport,
+    };
     use std::num::{NonZeroU32, NonZeroU64};
 
     fn identity() -> WorkerIdentity {
@@ -261,6 +270,67 @@ mod tests {
                     shutdown: None,
                 })
                 .expect("request done");
+            assert!(sequence.is_reusable());
+        }
+    }
+
+    /// A trace is legal after either terminal response frame, and leaves the
+    /// sequence where it found it.
+    ///
+    /// The worker emits the tree whenever the response is `finished` or
+    /// `aborted`, so both phases are reachable with a trace pending. Until this
+    /// was accepted, every traced request failed frame-order validation, and the
+    /// host answered that by killing and respawning the worker — so the tracer
+    /// destroyed a worker per request in exactly the configuration it was built
+    /// for.
+    #[test]
+    fn a_trace_is_accepted_after_either_terminal_frame() {
+        for aborted in [false, true] {
+            let mut sequence = ResponseSequence::new(7, identity());
+
+            sequence.accept(&head(7)).expect("head");
+            let terminal = if aborted {
+                WorkerResponseFrame::ResponseAbort {
+                    request_id: 7,
+                    identity: identity(),
+                    reason: crate::protocol::WorkerAbortReason::SinkFailure,
+                }
+            } else {
+                WorkerResponseFrame::ResponseEnd {
+                    request_id: 7,
+                    identity: identity(),
+                    shutdown: None,
+                }
+            };
+            let expected = sequence.accept(&terminal).expect("terminal frame");
+
+            let after_trace = sequence
+                .accept(&WorkerResponseFrame::Trace {
+                    request_id: 7,
+                    identity: identity(),
+                    names: vec!["App\\Http\\Kernel::handle".to_string()],
+                    nodes: vec![WireTraceNode {
+                        parent: None,
+                        name: 0,
+                        elapsed_ns: 1_000,
+                        depth: 0,
+                    }],
+                    dropped: 0,
+                })
+                .expect("a trace after the response is terminal");
+
+            assert_eq!(after_trace, expected, "a trace must not move the phase");
+            assert!(!sequence.is_reusable(), "cleanup is still unreported");
+
+            sequence
+                .accept(&WorkerResponseFrame::RequestDone {
+                    request_id: 7,
+                    identity: identity(),
+                    report: WorkerExecutionReport::success(200),
+                    shutdown: None,
+                })
+                .expect("request done still follows");
+
             assert!(sequence.is_reusable());
         }
     }

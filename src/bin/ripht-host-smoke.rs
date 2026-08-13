@@ -2,7 +2,7 @@ use std::io::Write;
 use std::num::NonZeroU32;
 
 use ripht_php_worker::{
-    PROTOCOL_VERSION, PhpRequestFrame, WorkerAbortReason, WorkerControlAction,
+    PROTOCOL_VERSION, PhpRequestFrame, WireTraceNode, WorkerAbortReason, WorkerControlAction,
     WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
     WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
 };
@@ -204,6 +204,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     shutdown: None,
                 },
             )?;
+            continue;
+        }
+
+        // A traced request: the tree ships on its own frame between the terminal
+        // response frame and the completion report. Both terminal frames are
+        // covered, because the worker emits a trace whenever the response is
+        // finished *or* aborted.
+        if path == "/trace" || path == "/trace-abort" {
+            let aborted = path == "/trace-abort";
+            let mut report = WorkerExecutionReport::success(if aborted { 500 } else { 200 });
+
+            if aborted {
+                report.aborted = true;
+                report.abort_reason = Some(WorkerAbortReason::SinkFailure);
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::ResponseAbort {
+                        request_id,
+                        identity,
+                        reason: WorkerAbortReason::SinkFailure,
+                    },
+                )?;
+            } else {
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Head {
+                        request_id,
+                        identity,
+                        status: 200,
+                        headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                        shutdown: None,
+                    },
+                )?;
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::Body {
+                        request_id,
+                        identity,
+                        bytes: b"traced".to_vec(),
+                    },
+                )?;
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::ResponseEnd {
+                        request_id,
+                        identity,
+                        shutdown: None,
+                    },
+                )?;
+            }
+
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Trace {
+                    request_id,
+                    identity,
+                    names: vec!["App\\Http\\Kernel::handle".to_string()],
+                    nodes: vec![WireTraceNode {
+                        parent: None,
+                        name: 0,
+                        elapsed_ns: 4_200,
+                        depth: 0,
+                    }],
+                    dropped: 0,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report,
+                    shutdown: None,
+                },
+            )?;
+
             continue;
         }
 

@@ -971,6 +971,84 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
         .expect("runtime shutdown");
 }
 
+/// A traced request completes, and the exact same worker serves the next one.
+///
+/// The tree ships on its own frame between the terminal response frame and the
+/// completion report. Until that frame was accepted, it failed frame-order
+/// validation and the host answered by killing and respawning the worker — so
+/// turning tracing on destroyed a worker per request. Asserting the pid and
+/// generation are unchanged is what distinguishes "served correctly" from
+/// "served, then silently respawned".
+///
+/// Both terminal frames are covered: the worker emits a trace whenever the
+/// response is finished *or* aborted.
+#[tokio::test]
+async fn a_traced_request_completes_without_replacing_the_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command(&marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    let traced = request(address, "/trace").await;
+    assert!(
+        traced.starts_with("HTTP/1.1 200"),
+        "a traced request must serve its response: {traced}"
+    );
+    assert!(
+        traced.ends_with("traced"),
+        "body must survive the trace frame"
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let after_trace = runtime.status().workers[0].clone();
+    assert_eq!(after_trace.pid, original.pid, "worker was replaced");
+    assert_eq!(after_trace.generation, original.generation);
+
+    // The fixture aborts before headers, so the host has nothing to relay and
+    // synthesizes 502 — the same contract `/response-abort` already pins. What
+    // matters here is that the trailing trace frame does not turn that into a
+    // worker kill.
+    let aborted = request(address, "/trace-abort").await;
+    assert!(
+        aborted.starts_with("HTTP/1.1 502"),
+        "an aborted traced request still completes: {aborted}"
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let after_abort = runtime.status().workers[0].clone();
+    assert_eq!(
+        after_abort.pid, original.pid,
+        "worker was replaced on abort"
+    );
+    assert_eq!(after_abort.generation, original.generation);
+
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200"),
+        "the same worker serves the next request"
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
 #[tokio::test]
 async fn detached_projection_failures_are_observable_and_recoverable() {
     let temp = TempDir::new().expect("tempdir");

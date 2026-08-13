@@ -14,7 +14,9 @@ pub(crate) use ripht_php_worker::protocol::{
     WorkerResponseFrame, validate_worker_request_size_with_limit,
 };
 #[cfg(test)]
-pub(crate) use ripht_php_worker::protocol::{WorkerAbortReason, WorkerExecutionReport};
+pub(crate) use ripht_php_worker::protocol::{
+    WireTraceNode, WorkerAbortReason, WorkerExecutionReport,
+};
 pub(crate) use ripht_php_worker::protocol::{
     WorkerControlAction as WireWorkerControlAction,
     WorkerRuntimeIdentity as WireWorkerRuntimeIdentity,
