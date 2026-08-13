@@ -5,21 +5,42 @@
 //! any rule is wrong, the two diverge and this fails. No PHP boot is involved —
 //! it reads `bin/php-config` and `lib/`, which is all the generator does.
 //!
-//! Skipped, loudly, when no prefix with a plan file is configured. A test that
-//! silently passes because its input was missing is worse than one that says so.
+//! Skipped only when no prefix is configured at all. A prefix that *is*
+//! configured but stages no plan is a failure, not a skip: the derivation would
+//! have nothing to be checked against, and a proof that quietly tests nothing is
+//! worse than no proof.
 
 use std::path::{Path, PathBuf};
 
 use ripht_php_sapi::{cargo_plan_from_bytes, generate_link_plan};
 
-/// The prefix the crate was built against, if it ships a plan to compare with.
-fn prefix_with_plan() -> Option<PathBuf> {
+/// The prefix the crate was built against, and the plan staged in it.
+///
+/// **Panics rather than skipping when a prefix is configured but stages no
+/// plan.** An earlier version returned `Option` and let both proof tests
+/// degrade to no-ops that printed a skip and passed — which is how a rename of
+/// the plan file would have silently disabled the only check that the
+/// derivation is correct. A configured prefix with nothing to compare against
+/// is a broken test environment, and it should say so.
+fn prefix_and_plan() -> Option<(PathBuf, PathBuf)> {
     let prefix = PathBuf::from(std::env::var_os("RIPHT_PHP_SAPI_PREFIX")?);
 
-    prefix
-        .join("lib/consumer-link-plan.json")
-        .is_file()
-        .then_some(prefix)
+    // Both accepted names, resolved the same way the build resolves them.
+    let staged = ["ripht-link-plan.json", "consumer-link-plan.json"]
+        .into_iter()
+        .map(|name| prefix.join("lib").join(name))
+        .find(|path| path.is_file());
+
+    match staged {
+        Some(plan) => Some((prefix, plan)),
+        None => panic!(
+            "RIPHT_PHP_SAPI_PREFIX is set to {} but stages no link plan under either \
+             accepted name, so the derivation has nothing to be checked against. \
+             Unset the variable to skip these proofs deliberately, rather than \
+             having them pass while testing nothing.",
+            prefix.display()
+        ),
+    }
 }
 
 fn directives_of(plan: &Path) -> Vec<String> {
@@ -47,11 +68,8 @@ fn directives_of(plan: &Path) -> Vec<String> {
 /// to link while looking correct in a diff.
 #[test]
 fn the_generated_plan_matches_the_shipped_one() {
-    let Some(prefix) = prefix_with_plan() else {
-        eprintln!(
-            "SKIP: no RIPHT_PHP_SAPI_PREFIX with lib/consumer-link-plan.json; \
-             the generator has nothing to be compared against"
-        );
+    let Some((prefix, plan)) = prefix_and_plan() else {
+        eprintln!("SKIP: RIPHT_PHP_SAPI_PREFIX is unset");
         return;
     };
 
@@ -76,7 +94,7 @@ fn the_generated_plan_matches_the_shipped_one() {
         })
         .collect();
 
-    let theirs = directives_of(&prefix.join("lib/consumer-link-plan.json"));
+    let theirs = directives_of(&plan);
 
     assert_eq!(
         mine.len(),
@@ -101,8 +119,8 @@ fn the_generated_plan_matches_the_shipped_one() {
 /// checks, which is what the build script puts them through.
 #[test]
 fn the_generated_plan_passes_the_contract() {
-    let Some(prefix) = prefix_with_plan() else {
-        eprintln!("SKIP: no configured prefix");
+    let Some((prefix, _plan)) = prefix_and_plan() else {
+        eprintln!("SKIP: RIPHT_PHP_SAPI_PREFIX is unset");
         return;
     };
 
@@ -138,8 +156,8 @@ fn the_generated_plan_passes_the_contract() {
 /// A target whose rules were never verified is refused, not guessed at.
 #[test]
 fn an_unverified_target_is_refused() {
-    let Some(prefix) = prefix_with_plan() else {
-        eprintln!("SKIP: no configured prefix");
+    let Some((prefix, _plan)) = prefix_and_plan() else {
+        eprintln!("SKIP: RIPHT_PHP_SAPI_PREFIX is unset");
         return;
     };
 

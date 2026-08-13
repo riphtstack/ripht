@@ -22,7 +22,7 @@
 //! println!("{}: {}", result.status_code(), result.body_string());
 //! ```
 //!
-//! Building the crate needs a Consumer-generated static PHP prefix
+//! Building the crate needs a static PHP prefix
 //! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
 //! docs.rs builds work without one; compiling your project does not.
 //!
@@ -120,7 +120,8 @@ mod build_contract;
 mod link_plan_gen;
 
 pub use build_contract::{
-    cargo_plan, cargo_plan_from_bytes, validate_runtime_prefix, LinkPlanOutput,
+    cargo_plan, cargo_plan_from_bytes, staged_link_plan,
+    validate_runtime_prefix, LinkPlanOutput, LEGACY_LINK_PLAN, LINK_PLAN,
     REQUIRED_PHP_HEADERS,
 };
 pub use link_plan_gen::{generate as generate_link_plan, GenerateError};

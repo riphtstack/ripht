@@ -8,8 +8,9 @@
 //! - `lib/libphp.a` (PHP embed SAPI built as static library)
 //! - `include/php/` (PHP headers for FFI validation)
 //!
-//! The prefix must contain Consumer's schema-4 `lib/consumer-link-plan.json`. Both Consumer and
-//! ripht consume that exact final-prefix plan; neither guesses linker inputs.
+//! Linker inputs are derived from the prefix's own `bin/php-config`, so a
+//! separate link plan is optional. Where one is staged it is used and
+//! cross-checked against the derivation.
 //!
 //! Configure which PHP build to use via environment variables:
 //! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root
@@ -19,11 +20,12 @@
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
 //!
-//! # Runtime provider
+//! # Where a prefix comes from
 //!
-//! The PHP prefix and its schema-4 link plan are produced by Consumer. This build
-//! script consumes that complete final-prefix artifact; it does not infer
-//! linker inputs from a PHP source or installation tree.
+//! Anything that produces an ordinary PHP install layout: `static-php-cli`, a
+//! build tool wrapping it, or `./configure --enable-embed=static` by hand. This
+//! script asks only for `lib/libphp.a`, the archives beside it, `include/php/`
+//! and `bin/php-config`.
 //!
 //! # Documentation Builds
 //!
@@ -39,8 +41,8 @@ mod link_plan_gen;
 use build_contract::{
     cargo_plan, cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
     invalid_prefix_message, missing_prefix_message, php_include_dir,
-    select_php_prefix, LinkPlanOutput, PrefixSelectionError, LINK_PLAN,
-    PHP_PREFIX_ENV,
+    select_php_prefix, staged_link_plan, LinkPlanOutput, PrefixSelectionError,
+    LEGACY_LINK_PLAN, LINK_PLAN, PHP_PREFIX_ENV,
 };
 
 /// C sources compiled into the SAPI shim archive.
@@ -99,8 +101,13 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
 
-    let link_plan = lib_dir.join(LINK_PLAN);
-    println!("cargo:rerun-if-changed={}", link_plan.display());
+    // Both names are watched: a plan appearing under either changes the build,
+    // and watching only the one that happens to exist today would miss a prefix
+    // regenerated under the other.
+    for name in [LINK_PLAN, LEGACY_LINK_PLAN] {
+        println!("cargo:rerun-if-changed={}", lib_dir.join(name).display());
+    }
+    let link_plan = staged_link_plan(&prefix);
 
     let libphp_path = lib_dir.join("libphp.a");
     if !libphp_path.exists() {
@@ -113,7 +120,7 @@ fn main() {
 
     println!("Linking against: {}", libphp_path.display());
 
-    emit_link_plan(&prefix, &link_plan);
+    emit_link_plan(&prefix, link_plan);
 
     compile_sapi_shim(&prefix);
     generate_bindgen_validation(&prefix);
@@ -147,14 +154,29 @@ fn find_php_prefix() -> PathBuf {
 /// Divergence is a warning, not a failure: the staged plan is authoritative and
 /// building must not stop because Ripht would have written something slightly
 /// different. It is loud enough to investigate.
-fn emit_link_plan(prefix: &Path, path: &Path) {
+fn emit_link_plan(prefix: &Path, staged: Option<PathBuf>) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
     let derived = link_plan_gen::generate(&target_os, &target_arch, prefix);
-    let staged = path.is_file();
 
-    let plan = if staged {
+    // A prefix still carrying the older name is used as-is. Said once, naming
+    // both, so the nudge is visible without turning every build into noise.
+    if let Some(path) = &staged {
+        if path
+            .file_name()
+            .is_some_and(|name| name == LEGACY_LINK_PLAN)
+        {
+            println!(
+                "cargo:warning=the prefix stages lib/{LEGACY_LINK_PLAN}; Ripht writes \
+                 lib/{LINK_PLAN}. The older name is still read and nothing needs \
+                 changing — the plan itself is optional, since the directives are \
+                 derived from bin/php-config."
+            );
+        }
+    }
+
+    let plan = if let Some(path) = staged.as_deref() {
         let plan = cargo_plan(&target_os, &target_arch, prefix, path)
             .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
 
@@ -173,9 +195,8 @@ fn emit_link_plan(prefix: &Path, path: &Path) {
     } else {
         let bytes = derived.unwrap_or_else(|error| {
             panic!(
-                "RIPHT_LINK_PLAN_REQUIRED: no schema-4 link plan at {}, and one could \
-                 not be derived from the prefix: {error}",
-                path.display()
+                "RIPHT_LINK_PLAN_REQUIRED: the prefix stages no link plan, and one \
+                 could not be derived from it: {error}"
             )
         });
         cargo_plan_from_bytes(

@@ -37,6 +37,14 @@
   would have been an engine that traced nothing, silently, forever.
 
 ### Changed
+- **A staged link plan is now optional.** A prefix needs only ordinary PHP
+  install layout — `lib/libphp.a`, the archives beside it, `include/php/` and
+  `bin/php-config` — because the linker directives are derived from
+  `php-config`. Where a plan is staged it is used and cross-checked against the
+  derivation. Ripht writes `lib/ripht-link-plan.json`; the older
+  `lib/consumer-link-plan.json` is still read, with a one-line build warning naming
+  both. A `./configure --enable-embed=static` build now satisfies the contract,
+  which the documentation previously said it could not.
 - **Breaking.** `TraceNode::name` is `Arc<str>` rather than `String`. A request
   can produce tens of thousands of nodes across a few hundred distinct
   functions; one allocation per node reintroduced at the boundary exactly the
