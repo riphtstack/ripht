@@ -718,9 +718,10 @@ where
             return Err(BufferedResponseError::Projection(error));
         }
         match frame {
-            // Not response data. It reached the observer through `dispatch.emit`
-            // above, which is where it belongs — the body budget and the
-            // response-sequence checks below must not see it.
+            // Unreachable, and present for exhaustiveness. `ResponseSequence`
+            // admits a trace only once the response is terminal, and this loop
+            // has already returned by then. The frame still reaches the observer
+            // through `dispatch.emit` above, on the drain that follows.
             WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } => {
                 let next = body.len().checked_add(bytes.len());
@@ -846,8 +847,8 @@ async fn pump_streaming_response<A>(
             return;
         }
         match frame {
-            // As in the buffered path: already observed, and not part of the
-            // byte stream the client is reading.
+            // As in the buffered path: unreachable here, kept for
+            // exhaustiveness, observed on the drain that follows.
             WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } if !client_closed => {
                 if body_tx.send(Ok(Bytes::from(bytes))).await.is_err() {

@@ -49,7 +49,7 @@ where
     S: Subscriber + for<'lookup> LookupSpan<'lookup>,
 {
     fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
-        if event.metadata().target() != "ripht::access" {
+        if !matches!(event.metadata().target(), "ripht::access" | "ripht::trace") {
             return;
         }
         let mut fields = BTreeMap::new();
@@ -102,6 +102,21 @@ fn unique_access_prefix(label: &str) -> String {
         std::process::id(),
         NEXT_ACCESS_PREFIX.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// Captured `ripht::trace` events, which carry no `path` to filter on.
+fn trace_events() -> Vec<BTreeMap<String, String>> {
+    access_events()
+        .lock()
+        .expect("access capture lock")
+        .iter()
+        .filter(|event| {
+            event
+                .get("event")
+                .is_some_and(|name| name == "request.trace")
+        })
+        .cloned()
+        .collect()
 }
 
 fn access_events_for(prefix: &str) -> Vec<BTreeMap<String, String>> {
@@ -971,19 +986,17 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
         .expect("runtime shutdown");
 }
 
-/// A traced request completes, and the exact same worker serves the next one.
+/// A traced request completes, is observed, and does not cost the worker.
 ///
-/// The tree ships on its own frame between the terminal response frame and the
-/// completion report. Until that frame was accepted, it failed frame-order
-/// validation and the host answered by killing and respawning the worker — so
-/// turning tracing on destroyed a worker per request. Asserting the pid and
-/// generation are unchanged is what distinguishes "served correctly" from
-/// "served, then silently respawned".
-///
-/// Both terminal frames are covered: the worker emits a trace whenever the
-/// response is finished *or* aborted.
+/// The pid and generation assertions are the load-bearing ones: without them a
+/// killed-and-respawned worker still returns a correct response, because the
+/// body is complete before the trace frame is even read.
 #[tokio::test]
-async fn a_traced_request_completes_without_replacing_the_worker() {
+async fn a_traced_request_is_observed_without_replacing_the_worker() {
+    // Installs the capture subscriber before any request runs; the trace event
+    // is only observable if the layer is live when it is emitted.
+    access_events();
+
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
@@ -1017,9 +1030,8 @@ async fn a_traced_request_completes_without_replacing_the_worker() {
     assert_eq!(after_trace.generation, original.generation);
 
     // The fixture aborts before headers, so the host has nothing to relay and
-    // synthesizes 502 — the same contract `/response-abort` already pins. What
-    // matters here is that the trailing trace frame does not turn that into a
-    // worker kill.
+    // synthesizes 502 — the contract `/response-abort` already pins. What
+    // matters is that the trailing trace does not turn that into a worker kill.
     let aborted = request(address, "/trace-abort").await;
     assert!(
         aborted.starts_with("HTTP/1.1 502"),
@@ -1033,6 +1045,26 @@ async fn a_traced_request_completes_without_replacing_the_worker() {
         "worker was replaced on abort"
     );
     assert_eq!(after_abort.generation, original.generation);
+
+    // Surviving is not the same as delivering: a host that validated the frame
+    // and dropped it would pass every assertion above.
+    // Filtered by the fixture's own function name rather than counted globally:
+    // the capture is process-wide and shared with every other test in the
+    // binary.
+    let traces: Vec<_> = trace_events()
+        .into_iter()
+        .filter(|event| {
+            event
+                .get("tree")
+                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle"))
+        })
+        .collect();
+
+    assert_eq!(traces.len(), 2, "both requests must render a call tree");
+    for event in &traces {
+        assert_eq!(event.get("nodes").map(String::as_str), Some("1"));
+        assert_eq!(event.get("dropped").map(String::as_str), Some("0"));
+    }
 
     assert!(
         request(address, "/follow-up")

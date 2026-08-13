@@ -216,14 +216,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut report = WorkerExecutionReport::success(if aborted { 500 } else { 200 });
 
             if aborted {
+                // ClientClosed, not SinkFailure: on a real sink failure the
+                // worker bails before emitting either the trace or the
+                // completion report, so that pairing never reaches a host.
                 report.aborted = true;
-                report.abort_reason = Some(WorkerAbortReason::SinkFailure);
+                report.abort_reason = Some(WorkerAbortReason::ClientClosed);
                 write_frame(
                     &mut output,
                     &WorkerResponseFrame::ResponseAbort {
                         request_id,
                         identity,
-                        reason: WorkerAbortReason::SinkFailure,
+                        reason: WorkerAbortReason::ClientClosed,
                     },
                 )?;
             } else {
