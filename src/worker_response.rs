@@ -2,9 +2,9 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, MAX_TRACE_NODES, ProtocolError, ShutdownRelay, WireTraceNode,
-    WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity,
-    WorkerMessageLevel, WorkerResponseFrame, validate_worker_body_frame_size_with_limit,
+    DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, WireTraceNode, WorkerAbortReason,
+    WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel,
+    WorkerResponseFrame, validate_worker_body_frame_size_with_limit,
     worker_body_frame_chunk_capacity_with_limit, write_frame,
 };
 use ripht_php_sapi::{
@@ -132,13 +132,13 @@ where
     /// Emits `RequestDone` from the public SAPI report after PHP cleanup completes.
     pub fn complete(
         self,
-        report: ExecutionReport,
+        mut report: ExecutionReport,
         completed: CompletedRequest,
     ) -> Result<WorkerExecutionReport, WorkerResponseError> {
         // The trace leaves on its own frame, so it is taken here rather than
         // projected into the report — a tree of tens of thousands of nodes has
         // no business inside a completion summary.
-        let trace = report.trace.clone();
+        let trace = report.trace.take();
 
         self.complete_report(completed, trace, || worker_report(report))
     }
@@ -589,9 +589,10 @@ fn worker_report(report: ExecutionReport) -> Result<WorkerExecutionReport, Worke
 /// Returns `None` when there is nothing to send, so a request that traced
 /// nothing costs no frame at all.
 ///
-/// Over `MAX_TRACE_NODES` the tail is trimmed and counted rather than the frame
-/// being refused. A partial tree with an honest count is more useful than none,
-/// and the prefix is usually where the interesting part is.
+/// Carries whatever the engine produced. The engine caps the tree as it is
+/// built, so there is nothing left to trim here — a second bound on this side
+/// would be a second policy, and the first time either moved a request would be
+/// complete in-process and truncated on the wire.
 pub(crate) fn worker_trace(
     trace: &ripht_php_sapi::FunctionTrace,
 ) -> Option<(Vec<String>, Vec<WireTraceNode>, u64)> {
@@ -599,24 +600,22 @@ pub(crate) fn worker_trace(
         return None;
     }
 
-    let keep = trace.nodes().len().min(MAX_TRACE_NODES);
-    let trimmed = (trace.nodes().len() - keep) as u64;
-    // Bounded to the kept prefix, so the table holds no name the sent nodes do
-    // not reference.
-    let (names, indices) = trace.interned(keep);
+    let (names, indices) = trace.interned(trace.nodes().len());
 
-    let nodes = trace.nodes()[..keep]
+    let nodes = trace
+        .nodes()
         .iter()
         .zip(&indices)
         .map(|(node, name)| {
-            // A parent always precedes its child and `keep` is a prefix, so a
-            // kept node's parent is kept too and fits in `u32`. Asserted rather
-            // than filtered: a filter here would silently turn a node into a
-            // root, which is precisely the malformed tree the engine was fixed
-            // to stop producing.
+            // A parent always precedes its child, so every parent index fits
+            // in `u32` given the engine's own node cap. Asserted rather than
+            // filtered: a filter here would silently turn a node into a root,
+            // which is precisely the malformed tree the engine was fixed to
+            // stop producing.
             debug_assert!(
-                node.parent.is_none_or(|parent| parent < keep),
-                "a kept node's parent fell outside the kept prefix"
+                node.parent
+                    .is_none_or(|parent| u32::try_from(parent).is_ok()),
+                "a node's parent index does not fit the wire"
             );
             WireTraceNode {
                 parent: node.parent.and_then(|parent| u32::try_from(parent).ok()),
@@ -630,7 +629,7 @@ pub(crate) fn worker_trace(
     Some((
         names.into_iter().map(|name| name.to_string()).collect(),
         nodes,
-        trace.dropped() + trimmed,
+        trace.dropped(),
     ))
 }
 

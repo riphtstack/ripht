@@ -682,19 +682,6 @@ impl WorkerExecutionReport {
     }
 }
 
-/// Nodes past this count are trimmed rather than sent.
-///
-/// Taken from the engine rather than chosen here. A separate number would be a
-/// second policy: one request could be complete in-process and truncated on the
-/// wire, and the two would drift the first time either moved.
-///
-/// For scale, a traced Laravel request is roughly 3,600 nodes and the widest
-/// selection measured was 25,500, so the bound is not reached in ordinary use.
-/// When it is, the trace is trimmed and the count reported — never silently,
-/// which is what `WorkerExecutionMessage` does today, where an oversized vector
-/// fails the whole frame instead.
-pub const MAX_TRACE_NODES: usize = ripht_php_sapi::MAX_TRACE_NODES as usize;
-
 /// One observed call on the wire.
 ///
 /// `name` indexes the frame's name table rather than repeating the text.
@@ -1134,11 +1121,15 @@ mod trace_frame_tests {
         );
     }
 
-    /// A trace at the cap still fits a frame, so truncation is a real bound
-    /// rather than a number chosen by feel.
+    /// A trace at the engine's node cap still fits a frame.
+    ///
+    /// The wire sets no bound of its own — the engine caps the tree as it is
+    /// built — so what has to hold is that the engine's ceiling and the frame
+    /// limit are compatible. Sourced from the engine for that reason.
     #[test]
-    fn a_capped_trace_fits_the_frame_limit() {
-        let nodes: Vec<WireTraceNode> = (0..MAX_TRACE_NODES)
+    fn a_trace_at_the_engine_cap_fits_the_frame_limit() {
+        let cap = ripht_php_sapi::MAX_TRACE_NODES as usize;
+        let nodes: Vec<WireTraceNode> = (0..cap)
             .map(|index| WireTraceNode {
                 parent: index.checked_sub(1).and_then(|p| u32::try_from(p).ok()),
                 name: 0,
