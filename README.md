@@ -69,7 +69,7 @@ cargo run --locked --bin ripht -- doctor --runtime-store .ripht/runtime/default
 cargo run --locked --bin ripht -- serve . --runtime-store .ripht/runtime/default
 ```
 
-The runtime store must contain an immutable `current` generation with `ripht-runtime.json`, a worker, a PHP executable, and a validated embedded-PHP prefix containing `include/php/` (or the compatible `php/` layout), `lib/libphp.a`, and `lib/consumer-link-plan.json`.
+The runtime store must contain an immutable `current` generation with `ripht-runtime.json`, a worker, a PHP executable, and a validated embedded-PHP prefix containing `include/php/` (or the compatible `php/` layout), `lib/libphp.a`, and either `bin/php-config` or a staged link plan. Linker directives are derived from `php-config` when no plan is staged. A staged plan is read as `lib/ripht-link-plan.json`, falling back to `lib/consumer-link-plan.json`; when one is present, `ripht-runtime.json` must record its digest and the digest must match.
 
 `doctor` checks the locked Composer platform through the bundle's PHP executable and executes a structural application probe through the same resolver and worker bridge used by `serve`. The default probe is `GET /`; use `--probe-path /health` to probe another origin-form path. Any completed PHP response is reported with its HTTP status, while execution, transport, timeout, abort, or cleanup failures fail the check. `serve` performs the same production Composer check before binding its listener.
 

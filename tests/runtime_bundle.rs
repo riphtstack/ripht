@@ -153,10 +153,12 @@ fn invalid_link_plan_is_rejected_after_artifact_shape_validation() {
 
 /// A generation that stages no link plan loads.
 ///
-/// `ripht-php-sapi` derives the linker directives from the prefix, so a plan
-/// file is optional there. A host that still demanded one would reject a
-/// generation the very crate it hands that generation to builds against without
-/// complaint — which is exactly what it did until this was relaxed.
+/// `ripht-php-sapi` derives the linker directives from `bin/php-config`, so a
+/// staged plan is optional. A host that demanded one would reject a generation
+/// the very crate it hands that generation to builds against without complaint.
+///
+/// Optional is not absent: the prefix still has to carry one of the two, which
+/// is why the fixture supplies `php-config` when it drops the plan.
 #[test]
 fn a_generation_without_a_link_plan_is_accepted() {
     let temp = tempdir().unwrap();
@@ -165,6 +167,13 @@ fn a_generation_without_a_link_plan_is_accepted() {
     // Remove the plan and the digest that attests to it. Neither is a claim
     // anyone is making any more.
     fs::remove_file(temp.path().join("prefix/lib/consumer-link-plan.json")).unwrap();
+
+    // A prefix with neither carries no directives and no way to derive them,
+    // which is a different generation entirely. `php-config` is what makes the
+    // plan optional rather than absent.
+    let php_config = temp.path().join("prefix/bin/php-config");
+    fs::create_dir_all(php_config.parent().unwrap()).unwrap();
+    fs::write(&php_config, "#!/bin/sh\nexit 0\n").unwrap();
     let metadata_path = temp.path().join("ripht-runtime.json");
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
