@@ -29,4 +29,6 @@ pub use report::ExecutionReport;
 pub(crate) use report::ExecutionReportParts;
 pub use result::ExecutionResult;
 pub use sink::{AbortReason, ResponseSink, SinkResult};
-pub use trace::{FunctionTrace, TraceError, TraceNode, TracePatterns};
+pub use trace::{
+    FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
+};

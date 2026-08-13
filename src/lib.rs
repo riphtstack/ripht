@@ -139,7 +139,7 @@ pub use execution::{
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
     FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
     SinkResult, StreamingCallback, SyslogLevel, TraceError, TraceNode,
-    TracePatterns,
+    TracePatterns, MAX_TRACE_NODES,
 };
 
 /// The types most programs touch, importable in one line.

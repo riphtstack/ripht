@@ -48,6 +48,13 @@ use build_contract::{
 /// surface as a Rust syntax error a hundred lines later. Tracked files also give
 /// per-file rebuild granularity — touching one shim function no longer reruns
 /// the link plan's archive hashing — and let clang tooling see the sources.
+/// The most nodes one request's trace can hold.
+///
+/// Defined here so the C tracer and the Rust surface cannot disagree: C
+/// receives it as a `-D`, Rust as a generated constant. A second copy anywhere
+/// is a second policy waiting to drift from this one.
+const MAX_TRACE_NODES: u32 = 65_536;
+
 const SHIM_SOURCES: [&str; 3] = [
     "csrc/ripht_sapi_shim.c",
     "csrc/ripht_module.c",
@@ -55,6 +62,15 @@ const SHIM_SOURCES: [&str; 3] = [
 ];
 
 fn main() {
+    // Written before the docs.rs early return: the crate must compile without
+    // a PHP prefix, and this constant is part of its source.
+    std::fs::write(
+        PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"))
+            .join("trace_limits.rs"),
+        format!("pub(crate) const MAX_TRACE_NODES: u32 = {MAX_TRACE_NODES};\n"),
+    )
+    .expect("write trace limits");
+
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_contract.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
@@ -162,6 +178,12 @@ fn compile_sapi_shim(php_prefix: &Path) {
     let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     build
         .define("RIPHT_VERSION", format!("\"{version}\"").as_str())
+        .define(
+            "RT_MAX_NODES",
+            MAX_TRACE_NODES
+                .to_string()
+                .as_str(),
+        )
         .include(&include_dir)
         .include(include_dir.join("main"))
         .include(include_dir.join("Zend"))

@@ -42,7 +42,12 @@
  * number nobody declared. Sized so slots are the binding constraint. */
 #define RT_NAME_BYTES 64
 #define RT_NAME_ARENA (RT_NAME_SLOTS * RT_NAME_BYTES)
-#define RT_MAX_NODES 65536
+/* RT_MAX_NODES arrives as a -D from build.rs, which is also where the Rust
+ * surface gets it. One definition, so the two cannot disagree about whether a
+ * given trace is complete. */
+#ifndef RT_MAX_NODES
+#error "RT_MAX_NODES must be defined by the build script"
+#endif
 #define RT_MAX_DEPTH 512
 
 /* ---- capability ---------------------------------------------------------- */

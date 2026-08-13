@@ -18,6 +18,21 @@ use thiserror::Error;
 
 use crate::sapi::ffi;
 
+#[allow(clippy::items_after_statements)]
+mod limits {
+    include!(concat!(env!("OUT_DIR"), "/trace_limits.rs"));
+}
+use limits::MAX_TRACE_NODES as MAX_TRACE_NODES_INNER;
+
+/// The most nodes one request's trace can hold.
+///
+/// The same value the engine is compiled with — both come from the build
+/// script, so there is no second number to drift. Anything downstream that also
+/// bounds a trace should read this rather than choose its own: a smaller bound
+/// elsewhere means one request reporting two different truths about whether its
+/// tree is complete.
+pub const MAX_TRACE_NODES: u32 = MAX_TRACE_NODES_INNER;
+
 /// One observed call.
 ///
 /// `parent` is the nearest *selected* ancestor, not the true caller —
@@ -215,18 +230,21 @@ impl FunctionTrace {
         unsafe { ffi::ripht_tracer_set_name_limit(limit) };
     }
 
-    /// Groups the node names, so a wire projection can send a table plus
-    /// indices instead of repeating every name.
+    /// Groups the names of the first `count` nodes, so a projection can send a
+    /// table plus indices instead of repeating every name.
     ///
-    /// Returns the distinct names in first-appearance order, and one index per
+    /// Bounded rather than whole-tree because a consumer that only sends a
+    /// prefix should not ship names nothing in that prefix references. Returns
+    /// the distinct names in first-appearance order, and one index per included
     /// node into that table.
     #[must_use]
-    pub fn interned(&self) -> (Vec<Arc<str>>, Vec<u32>) {
+    pub fn interned(&self, count: usize) -> (Vec<Arc<str>>, Vec<u32>) {
+        let count = count.min(self.nodes.len());
         let mut names: Vec<Arc<str>> = Vec::new();
         let mut seen: HashMap<*const u8, u32> = HashMap::new();
-        let mut indices = Vec::with_capacity(self.nodes.len());
+        let mut indices = Vec::with_capacity(count);
 
-        for node in &self.nodes {
+        for node in &self.nodes[..count] {
             // Keyed on the allocation, not the text: `drain` already made one
             // `Arc` per distinct function, so pointer identity is exact here
             // and avoids hashing a string per node.
