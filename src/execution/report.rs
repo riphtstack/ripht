@@ -54,7 +54,13 @@ pub struct ExecutionReport {
     /// Engine and script diagnostics (warnings, notices, `error_log()`
     /// output) collected during the request.
     pub messages: Vec<ExecutionMessage>,
-    /// The request's call tree, when the tracer was registered and armed.
+    /// The request's call tree, drained at teardown when the tracer is
+    /// registered.
+    ///
+    /// `Some` says the engine can trace, not that anything was traced: a
+    /// registered tracer attaches a tree to every request, empty when the
+    /// selection matched nothing. Read
+    /// [`nodes`](crate::FunctionTrace::nodes) for that question.
     ///
     /// A public field is safe here: the struct is `#[non_exhaustive]` and its
     /// constructor is crate-private, so neither matching nor construction

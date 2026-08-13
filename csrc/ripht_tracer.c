@@ -33,7 +33,7 @@
 
 #include "ripht_tracer.h"
 
-#define RT_MAX_PATTERNS 32
+#define RT_MAX_PATTERNS RIPHT_TRACE_MAX_PATTERNS
 #define RT_SEGMENT_CAP 160
 #define RT_NAME_SLOTS 8192
 /* Bytes reserved per interned name. A realistic one --
@@ -64,8 +64,15 @@ static int rt_registered = 0;
  * slew mid-request shows up as a per-call timing that never happened.
  */
 static uint64_t rt_now_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    /* Zero-initialised because the fields are read unconditionally below. The
+     * call cannot fail here — the only documented errors are an invalid clock
+     * id and an unwritable buffer, and both are fixed at compile time — but a
+     * failure that left `ts` indeterminate would be undefined behaviour rather
+     * than a wrong duration, so the initialiser is not optional. */
+    struct timespec ts = {0};
+
+    (void) clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+
     return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
 
@@ -189,20 +196,20 @@ int ripht_tracer_add_pattern(int kind, const char *text) {
     rt_pattern parsed;
 
     if (text == NULL || *text == '\0' || !rt_parse_pattern(text, &parsed)) {
-        return 0;
+        return RIPHT_TRACE_PATTERN_MALFORMED;
     }
     if (kind == RIPHT_TRACE_INCLUDE) {
         if (rt_include_count >= RT_MAX_PATTERNS) {
-            return 0;
+            return RIPHT_TRACE_PATTERN_FULL;
         }
         rt_include[rt_include_count++] = parsed;
     } else {
         if (rt_exclude_count >= RT_MAX_PATTERNS) {
-            return 0;
+            return RIPHT_TRACE_PATTERN_FULL;
         }
         rt_exclude[rt_exclude_count++] = parsed;
     }
-    return 1;
+    return RIPHT_TRACE_PATTERN_ADDED;
 }
 
 void ripht_tracer_clear_patterns(void) {
@@ -221,8 +228,9 @@ void ripht_tracer_set_enabled(int enabled) {
  * addressing on the function pointer.
  *
  * Slots carry a generation rather than being cleared per request. A `memset` of
- * the table would be ~1.6 MB of writes per request on a path where two
- * nanoseconds per call was worth arguing about. It also makes a *missed* reset
+ * the table would be 8,192 slots of 16 bytes — 128 KB of writes per request on
+ * a path where two nanoseconds per call was worth arguing about, and every byte
+ * of it spent on slots the request never touched. It also makes a *missed* reset
  * harmless: a stale `zend_function*` from generation N cannot match in N+1, and
  * `php_request_shutdown` can bail out past the drain.
  */
@@ -498,7 +506,18 @@ void ripht_tracer_finalize(void) {
 }
 
 void ripht_tracer_reset(void) {
-    rt_generation++;
+    /* Wrapping to 0 would collide with the value `calloc` left in every
+     * never-used slot, so those slots would read as current-generation with a
+     * NULL key: `rt_intern` would neither match them nor claim them, and would
+     * walk the whole table on every call. Clearing restores the invariant that
+     * an unused slot is claimable. This costs one memset per 2^32 resets. */
+    if (++rt_generation == 0) {
+        if (rt_names != NULL) {
+            memset(rt_names, 0, RT_NAME_SLOTS * sizeof(rt_name_slot));
+        }
+        rt_generation = 1;
+    }
+
     rt_node_count = 0;
     rt_stack_top = -1;
     rt_name_count = 0;
@@ -534,6 +553,10 @@ uint64_t ripht_tracer_unbalanced(void) {
 
 void ripht_tracer_set_name_limit(uint32_t limit) {
     rt_name_limit = limit > 0 && limit < RT_NAME_SLOTS ? limit : RT_NAME_SLOTS;
+}
+
+uint32_t ripht_tracer_max_patterns(void) {
+    return RIPHT_TRACE_MAX_PATTERNS;
 }
 
 size_t ripht_tracer_node_size(void) {

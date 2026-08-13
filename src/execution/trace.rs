@@ -22,7 +22,6 @@ use crate::sapi::ffi;
 mod limits {
     include!(concat!(env!("OUT_DIR"), "/trace_limits.rs"));
 }
-use limits::MAX_TRACE_NODES as MAX_TRACE_NODES_INNER;
 
 /// The most nodes one request's trace can hold.
 ///
@@ -31,17 +30,44 @@ use limits::MAX_TRACE_NODES as MAX_TRACE_NODES_INNER;
 /// bounds a trace should read this rather than choose its own: a smaller bound
 /// elsewhere means one request reporting two different truths about whether its
 /// tree is complete.
-pub const MAX_TRACE_NODES: u32 = MAX_TRACE_NODES_INNER;
+pub const MAX_TRACE_NODES: u32 = limits::MAX_TRACE_NODES;
+
+/// The most include or exclude patterns a selection can carry, each.
+///
+/// Mirrors the ceiling the matcher enforces; `patterns_ceiling_matches_the_engine`
+/// asserts the two agree. Exceeding it is [`TraceError::TooManyPatterns`], which
+/// is a different problem from a pattern the engine could not parse.
+pub const MAX_TRACE_PATTERNS: usize = 32;
+
+/// Restores the default name-table ceiling when dropped.
+///
+/// The engine is one process-global, shared by every test in a binary and
+/// pinned to one thread, so a lowered ceiling that outlives its test silently
+/// truncates every later trace. Restoring on drop rather than at the end of the
+/// test means a failing assertion cannot leak it.
+#[doc(hidden)]
+#[must_use = "the ceiling is restored when this is dropped"]
+pub struct NameLimit;
+
+impl Drop for NameLimit {
+    fn drop(&mut self) {
+        // SAFETY: same static, same reasoning as `set_name_limit`.
+        unsafe { ffi::ripht_tracer_set_name_limit(0) };
+    }
+}
 
 /// One observed call.
 ///
-/// `parent` is the nearest *selected* ancestor, not the true caller —
-/// unselected frames install no handlers, so the engine never mentions them.
-/// That is the correct shape for a filtered tracer, and it is why a tree stays
-/// readable instead of reproducing every frame in the request.
+/// `parent` is the nearest *recorded* ancestor, not the true caller —
+/// unselected frames install no handlers, so the engine never mentions them,
+/// and a selected frame still goes unrecorded once the name table or the node
+/// arena fills. Recorded rather than selected is what keeps a tree contiguous
+/// across that second case: an unrecorded frame passes its own ancestor down,
+/// so a call beneath it joins the tree instead of becoming a root at non-zero
+/// depth.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceNode {
-    /// Index of the nearest selected ancestor, or `None` at a root.
+    /// Index of the nearest recorded ancestor, or `None` at a root.
     pub parent: Option<usize>,
     /// `Class::method`, or the bare name for a plain function.
     ///
@@ -52,7 +78,8 @@ pub struct TraceNode {
     pub name: Arc<str>,
     /// Inclusive wall time.
     pub elapsed_ns: u64,
-    /// Distance from a root, counting only selected frames.
+    /// Distance from a root, counting only recorded frames, so it is always
+    /// exactly one past the parent's.
     pub depth: u32,
 }
 
@@ -106,7 +133,7 @@ impl FunctionTrace {
         self.unbalanced
     }
 
-    /// Indices of the nodes with no selected ancestor.
+    /// Indices of the nodes with no recorded ancestor.
     #[must_use]
     pub fn roots(&self) -> Vec<usize> {
         self.nodes
@@ -116,18 +143,6 @@ impl FunctionTrace {
                 node.parent
                     .is_none()
                     .then_some(index)
-            })
-            .collect()
-    }
-
-    /// Indices of a node's direct children, in call order.
-    #[must_use]
-    pub fn children(&self, index: usize) -> Vec<usize> {
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(candidate, node)| {
-                (node.parent == Some(index)).then_some(candidate)
             })
             .collect()
     }
@@ -224,10 +239,12 @@ impl FunctionTrace {
     ///
     /// Not part of the supported surface. Pass `0` to restore the default.
     #[doc(hidden)]
-    pub fn __set_name_limit_for_test(limit: u32) {
-        // SAFETY: sets a C static read only by the interning path, on the
-        // engine thread between requests.
+    pub fn set_name_limit(limit: u32) -> NameLimit {
+        // SAFETY: sets a C static the interning path reads; no PHP state is
+        // touched, so this is safe before boot and between requests alike.
         unsafe { ffi::ripht_tracer_set_name_limit(limit) };
+
+        NameLimit
     }
 
     /// Groups the names of the first `count` nodes, so a projection can send a
@@ -235,8 +252,14 @@ impl FunctionTrace {
     ///
     /// Bounded rather than whole-tree because a consumer that only sends a
     /// prefix should not ship names nothing in that prefix references. Returns
-    /// the distinct names in first-appearance order, and one index per included
-    /// node into that table.
+    /// one entry per distinct *function* in first-appearance order, and one
+    /// index per included node into that table.
+    ///
+    /// Distinct functions, not distinct text: the engine interns on
+    /// `zend_function*`, so two closures — or one method inherited into two
+    /// classes — can occupy two entries carrying identical bytes. Keying on
+    /// the text instead would cost a string hash per node, which is the cost
+    /// the pointer key exists to avoid.
     #[must_use]
     pub fn interned(&self, count: usize) -> (Vec<Arc<str>>, Vec<u32>) {
         let count = count.min(self.nodes.len());
@@ -515,4 +538,18 @@ mod tests {
             ffi::ripht_tracer_clear_patterns();
         }
     }
+}
+
+/// Rust's mirror of the pattern ceiling matches what the matcher enforces.
+///
+/// The constant exists so a host can report the limit it hit; a mirror that
+/// drifts would report a number the engine does not use. Same reasoning as
+/// the layout self-checks above, and no PHP boot needed for either.
+#[test]
+fn the_pattern_ceiling_matches_the_engine() {
+    // SAFETY: reads a compile-time constant from the shim, touching no
+    // engine state and no request-scoped memory.
+    let engine = unsafe { ffi::ripht_tracer_max_patterns() };
+
+    assert_eq!(engine as usize, MAX_TRACE_PATTERNS);
 }

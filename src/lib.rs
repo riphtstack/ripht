@@ -146,7 +146,7 @@ pub use execution::{
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
     FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
     SinkResult, StreamingCallback, SyslogLevel, TraceError, TraceNode,
-    TracePatterns, MAX_TRACE_NODES,
+    TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
 };
 
 /// The types most programs touch, importable in one line.
@@ -163,6 +163,10 @@ pub mod prelude {
         OutputAction, PhpSapiAdapter, ResponseHeader, ResponseSink, RiphtSapi,
         SapiConfig, SapiError, SinkResult, StreamingCallback,
         StreamingResponseSink, SyslogLevel, WebRequest, WebRequestError,
+    };
+    pub use crate::{
+        FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
+        MAX_TRACE_PATTERNS,
     };
 
     #[cfg(feature = "http")]

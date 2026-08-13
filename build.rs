@@ -120,7 +120,7 @@ fn main() {
 
     println!("Linking against: {}", libphp_path.display());
 
-    emit_link_plan(&prefix, link_plan);
+    emit_link_plan(&prefix, link_plan.as_deref());
 
     compile_sapi_shim(&prefix);
     generate_bindgen_validation(&prefix);
@@ -154,7 +154,7 @@ fn find_php_prefix() -> PathBuf {
 /// Divergence is a warning, not a failure: the staged plan is authoritative and
 /// building must not stop because Ripht would have written something slightly
 /// different. It is loud enough to investigate.
-fn emit_link_plan(prefix: &Path, staged: Option<PathBuf>) {
+fn emit_link_plan(prefix: &Path, staged: Option<&Path>) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
 
@@ -162,7 +162,7 @@ fn emit_link_plan(prefix: &Path, staged: Option<PathBuf>) {
 
     // A prefix still carrying the older name is used as-is. Said once, naming
     // both, so the nudge is visible without turning every build into noise.
-    if let Some(path) = &staged {
+    if let Some(path) = staged {
         if path
             .file_name()
             .is_some_and(|name| name == LEGACY_LINK_PLAN)
@@ -176,7 +176,7 @@ fn emit_link_plan(prefix: &Path, staged: Option<PathBuf>) {
         }
     }
 
-    let plan = if let Some(path) = staged.as_deref() {
+    let plan = if let Some(path) = staged {
         let plan = cargo_plan(&target_os, &target_arch, prefix, path)
             .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
 

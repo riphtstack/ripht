@@ -130,9 +130,26 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
 /// linker directives from the prefix itself, so demanding a file produced by
 /// one particular build tool would reject prefixes that link perfectly well —
 /// including one built by hand with `./configure --enable-embed=static`.
+///
+/// What is required is that the directives be obtainable *somehow*: either
+/// staged, or derivable from `bin/php-config`. A prefix carrying neither is
+/// selected here and then refused by the build, which is the same rejection
+/// arriving too late to try the next fallback.
 pub fn validate_php_prefix(prefix: &Path) -> bool {
     regular_file(&prefix.join("lib/libphp.a"))
         && php_include_dir(prefix).is_some()
+        && link_directives_obtainable(prefix)
+}
+
+/// Whether linker directives can be had for a prefix at all.
+///
+/// Follows symlinks for `php-config`, matching the generator's own test: a
+/// prefix whose `bin/` is a link farm still runs the program it names.
+fn link_directives_obtainable(prefix: &Path) -> bool {
+    staged_link_plan(prefix).is_some()
+        || prefix
+            .join("bin/php-config")
+            .is_file()
 }
 
 pub fn select_php_prefix(
@@ -228,23 +245,27 @@ pub fn cargo_plan_from_bytes(
 ) -> Result<LinkPlanOutput, String> {
     let plan: LinkPlan = serde_json::from_slice(bytes)
         .map_err(|error| format!("parse {label}: {error}"))?;
+
     if plan.schema_version != LINK_PLAN_SCHEMA {
         return Err(format!(
             "link plan schema {} is unsupported",
             plan.schema_version
         ));
     }
+
     if plan.target.os != target_os || plan.target.arch != target_arch {
         return Err(format!(
             "link plan targets {}/{} but Cargo targets {target_os}/{target_arch}",
             plan.target.os, plan.target.arch
         ));
     }
+
     if plan.archives.is_empty() || plan.directives.is_empty() {
         return Err(
             "link plan must declare archives and directives".to_string()
         );
     }
+
     if !is_sha256(&plan.directives_sha256)
         || !optional_sha256(
             &plan
@@ -262,6 +283,7 @@ pub fn cargo_plan_from_bytes(
             "link plan has invalid directive or platform identity".to_string()
         );
     }
+
     if let Some(source) = &plan.source_inputs {
         if source
             .php_version
@@ -282,6 +304,7 @@ pub fn cargo_plan_from_bytes(
             );
         }
     }
+
     let mut paths = BTreeSet::new();
     for archive in &plan.archives {
         let path = Path::new(&archive.path);
@@ -307,14 +330,19 @@ pub fn cargo_plan_from_bytes(
             ));
         }
     }
+
+    // Expanded once rather than per directive: a real prefix carries upwards of
+    // a hundred, and every one of them substitutes the same string.
+    let expanded = prefix.display().to_string();
     let directives = plan
         .directives
         .iter()
         .map(|directive| {
-            resolve_directive(directive, prefix, &paths)
+            resolve_directive(directive, &expanded, &paths)
                 .and_then(propagating_directive)
         })
         .collect::<Result<Vec<_>, _>>()?;
+
     Ok(LinkPlanOutput {
         directives,
         archives: paths
@@ -331,9 +359,11 @@ pub fn cargo_plan_from_bytes(
 /// "will this prefix work".
 ///
 /// A staged link plan is validated when present and **not required** when
-/// absent: the directives are derivable from the prefix, so a missing file is
-/// not a missing capability. Requiring one would mean rejecting a generation
-/// this crate builds against without complaint.
+/// absent: the directives are derivable from `bin/php-config`, so a missing
+/// file is not a missing capability. Requiring one would mean rejecting a
+/// generation this crate builds against without complaint. A prefix with
+/// neither is refused, since accepting it would hand a host a generation its
+/// own SAPI dependency cannot build against.
 #[allow(dead_code)]
 pub fn validate_runtime_prefix(
     prefix: &Path,
@@ -343,20 +373,27 @@ pub fn validate_runtime_prefix(
     if !regular_file(&prefix.join("lib/libphp.a")) {
         return Err("lib/libphp.a is not a regular file".to_string());
     }
+
     if php_include_dir(prefix).is_none() {
         return Err("required PHP headers are missing".to_string());
     }
+
     match staged_link_plan(prefix) {
         Some(plan) => {
             cargo_plan(target_os, target_arch, prefix, &plan).map(|_| ())
         }
-        None => Ok(()),
+        None if link_directives_obtainable(prefix) => Ok(()),
+        None => Err(
+            "bin/php-config is missing and no link plan is staged, so the \
+             linker directives cannot be obtained"
+                .to_string(),
+        ),
     }
 }
 
 fn resolve_directive(
     directive: &str,
-    prefix: &Path,
+    prefix: &str,
     archives: &BTreeSet<&String>,
 ) -> Result<String, String> {
     if !directive.starts_with("rustc-link-") || directive.contains(['\n', '\r'])
@@ -400,7 +437,7 @@ fn resolve_directive(
             );
         }
     }
-    let resolved = directive.replace("{prefix}", &prefix.display().to_string());
+    let resolved = directive.replace("{prefix}", prefix);
     if resolved.contains("{prefix}") {
         return Err(
             "link plan contains an unresolved or machine-specific path"

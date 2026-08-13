@@ -29,7 +29,8 @@ pub struct ExecutionResult {
     headers: Vec<ResponseHeader>,
     messages: Vec<ExecutionMessage>,
     callback_panics: Vec<&'static str>,
-    /// The request's call tree, when the tracer was registered and armed.
+    /// The request's call tree, drained at teardown when the tracer is
+    /// registered.
     ///
     /// Private with accessors rather than a public field: `new` takes five
     /// positional arguments and is not `#[non_exhaustive]`, so a public field
@@ -127,7 +128,12 @@ impl ExecutionResult {
         &self.callback_panics
     }
 
-    /// The request's call tree, if tracing recorded one.
+    /// The request's call tree, present whenever the tracer is registered.
+    ///
+    /// `Some` says the engine can trace, not that anything was traced: a
+    /// registered tracer attaches a tree to every request, empty when the
+    /// selection matched nothing. Read
+    /// [`nodes`](crate::FunctionTrace::nodes) for that question.
     #[must_use]
     pub fn trace(&self) -> Option<&super::FunctionTrace> {
         self.trace.as_ref()

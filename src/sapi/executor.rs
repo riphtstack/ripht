@@ -650,9 +650,39 @@ impl RequestGuard {
 impl Drop for RequestGuard {
     fn drop(&mut self) {
         // Unwind or early-return path: same teardown, context dropped here.
-        unsafe {
-            let _ = Self::teardown(self.ctx_ptr);
+        //
+        // Caught because this runs during an unwind on the panic path, and
+        // teardown is not panic-free: it allocates while draining the call
+        // tree, and dropping the context drops a host-supplied
+        // `Box<dyn ResponseSink>` whose `Drop` is arbitrary. A panic there
+        // during an unwind is a double panic, which aborts the process — on
+        // precisely the path whose purpose is to let the first panic reach the
+        // caller. Swallowing the second one keeps that promise; the engine
+        // state it protects is already restored by the time any of the
+        // fallible work runs.
+        let ctx_ptr = self.ctx_ptr;
+        let caught =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: `ctx_ptr` came from `Box::into_raw` in `new` and is the
+                // pointer PHP still holds; `drop` runs at most once per guard, and
+                // `finish` forgets the guard rather than dropping it, so teardown
+                // cannot run twice.
+                unsafe {
+                    let _ = Self::teardown(ctx_ptr);
+                }
+            }));
+
+        #[cfg(feature = "tracing")]
+        if caught.is_err() {
+            error!(
+                "request teardown panicked during unwind; the engine is \
+                 between requests, but the response sink may not have been \
+                 dropped cleanly"
+            );
         }
+
+        #[cfg(not(feature = "tracing"))]
+        let _ = caught;
     }
 }
 

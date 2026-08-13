@@ -677,7 +677,6 @@ impl RiphtSapi {
             .execute_with_sink_and_options(ctx, sink, options)
     }
 
-    /// Distinguishes why the engine cannot execute, for typed error paths.
     /// Whether the engine registered the per-function tracer at startup.
     ///
     /// Boot-time and final: registration happens in a module MINIT, so a
@@ -727,11 +726,22 @@ impl RiphtSapi {
                             pattern.clone(),
                         ));
                     };
-                    if ffi::ripht_tracer_add_pattern(kind, text.as_ptr()) == 0 {
-                        ffi::ripht_tracer_clear_patterns();
-                        return Err(crate::TraceError::InvalidPattern(
-                            pattern.clone(),
-                        ));
+                    match ffi::ripht_tracer_add_pattern(kind, text.as_ptr()) {
+                        ffi::RIPHT_TRACE_PATTERN_ADDED => {}
+                        ffi::RIPHT_TRACE_PATTERN_FULL => {
+                            ffi::ripht_tracer_clear_patterns();
+                            return Err(crate::TraceError::TooManyPatterns {
+                                max: crate::MAX_TRACE_PATTERNS,
+                            });
+                        }
+                        // Malformed, or an outcome the two sides disagree
+                        // about — the same failure to the caller either way.
+                        _ => {
+                            ffi::ripht_tracer_clear_patterns();
+                            return Err(crate::TraceError::InvalidPattern(
+                                pattern.clone(),
+                            ));
+                        }
                     }
                 }
             }
@@ -771,6 +781,7 @@ impl RiphtSapi {
         Ok(())
     }
 
+    /// Distinguishes why the engine cannot execute, for typed error paths.
     pub(crate) fn engine_ready(&self) -> Result<(), SapiError> {
         if PHP_INIT_RESULT
             .get()

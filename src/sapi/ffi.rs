@@ -554,6 +554,18 @@ pub type zend_string_init_interned_func_t = Option<
     ) -> *mut zend_string,
 >;
 
+/// Pattern registration outcomes, mirroring `csrc/ripht_tracer.h`.
+///
+/// Malformed and full are distinct because they are different problems with
+/// different fixes: one names a pattern the author must correct, the other
+/// names a ceiling the author must work within.
+#[allow(dead_code)]
+pub const RIPHT_TRACE_PATTERN_MALFORMED: c_int = 0;
+/// The pattern was accepted.
+pub const RIPHT_TRACE_PATTERN_ADDED: c_int = 1;
+/// The list already holds [`crate::MAX_TRACE_PATTERNS`].
+pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
+
 extern "C" {
     /// Ripht's module entry, for `php_module_startup`'s `additional_module`.
     ///
@@ -574,6 +586,7 @@ extern "C" {
     pub fn ripht_tracer_set_capability(enabled: c_int);
 
     /// Replaces nothing; parses and stores one pattern. Returns 0 if refused.
+    /// Returns one of the `RIPHT_TRACE_PATTERN_*` outcomes below.
     pub fn ripht_tracer_add_pattern(kind: c_int, text: *const c_char) -> c_int;
 
     /// Empties both pattern lists.
@@ -626,6 +639,11 @@ extern "C" {
     /// Lowers the ceiling on interned names so the exhaustion path is
     /// reachable from a test. Test seam only.
     pub fn ripht_tracer_set_name_limit(limit: u32);
+
+    /// The pattern ceiling the matcher enforces, for the Rust mirror to
+    /// assert against.
+    #[allow(dead_code)]
+    pub fn ripht_tracer_max_patterns() -> u32;
 
     /// Layout self-checks, so the Rust mirrors can be asserted without PHP.
     /// Test-only by design; nothing in the hot path consults them.

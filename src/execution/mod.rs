@@ -31,4 +31,5 @@ pub use result::ExecutionResult;
 pub use sink::{AbortReason, ResponseSink, SinkResult};
 pub use trace::{
     FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
+    MAX_TRACE_PATTERNS,
 };

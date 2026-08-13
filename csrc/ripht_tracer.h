@@ -25,9 +25,11 @@ void ripht_tracer_set_capability(int enabled);
  * consumers mostly run with tracing off should not carry the arenas.
  *
  * Never fails loudly: returning FAILURE from a MINIT is answered with
- * `zend_error_noreturn(E_CORE_ERROR, ...)`, a bailout that longjmps past every
- * Rust frame in the boot path. A refusal — including an allocation failure —
- * is recorded here and read by Rust after `php_module_startup` returns. */
+ * `zend_error_noreturn(E_CORE_ERROR, ...)`, and with no `zend_try` between
+ * `php_module_startup` and its Rust caller the bailout has nowhere to jump, so
+ * `_zend_bailout` calls `exit(-1)` and the process dies. A refusal — including
+ * an allocation failure — is recorded here and read by Rust after
+ * `php_module_startup` returns. */
 void ripht_tracer_minit(void);
 
 /* Called from the module's MSHUTDOWN. Releases the arenas. */
@@ -59,8 +61,18 @@ int ripht_tracer_registered(void);
 #define RIPHT_TRACE_INCLUDE 0
 #define RIPHT_TRACE_EXCLUDE 1
 
-/* Returns 0 if the pattern is malformed, over-long, or the table is full.
- * Refused, never silently truncated into something matching more than intended. */
+/* How many patterns each list holds. Exported because a host that hits the
+ * ceiling needs to say so, and the number is the only useful thing to say. */
+#define RIPHT_TRACE_MAX_PATTERNS 32
+
+/* Outcomes of `ripht_tracer_add_pattern`. Malformed and full are distinct
+ * because they are different problems with different fixes, and reporting a
+ * full table as a malformed pattern blames a pattern that is fine. */
+#define RIPHT_TRACE_PATTERN_MALFORMED 0
+#define RIPHT_TRACE_PATTERN_ADDED 1
+#define RIPHT_TRACE_PATTERN_FULL 2
+
+/* Refused, never silently truncated into something matching more than intended. */
 int ripht_tracer_add_pattern(int kind, const char *text);
 
 void ripht_tracer_clear_patterns(void);
@@ -80,12 +92,14 @@ int ripht_tracer_selects(const char *scope, size_t scope_len, const char *method
  *
  * Nodes are appended in call order and carry a parent index, so the tree is an
  * array with no allocation on the hot path. The parent is the nearest
- * *selected* ancestor rather than the true caller — unselected frames install
- * no handlers, so the engine never mentions them. That is the correct shape for
- * a filtered tracer and it is why the tree stays readable.
+ * *recorded* ancestor rather than the true caller — unselected frames install
+ * no handlers, so the engine never mentions them, and a selected frame still
+ * goes unrecorded when the name table or the node arena is full. Recorded
+ * rather than selected is what keeps the tree contiguous across that second
+ * case; an unrecorded frame passes its own ancestor down.
  */
 typedef struct {
-    int32_t parent;      /* index of the nearest selected ancestor, or -1 */
+    int32_t parent;      /* index of the nearest recorded ancestor, or -1 */
     int32_t name;        /* index into the name table below */
     uint64_t elapsed_ns; /* inclusive wall time */
     uint32_t depth;      /* 0 at a root */
@@ -132,6 +146,10 @@ void ripht_tracer_reset(void);
  * `1..capacity` restore the default. Test seam: nothing in normal operation
  * calls this. */
 void ripht_tracer_set_name_limit(uint32_t limit);
+
+/* Capacity self-check, so Rust's mirror of the pattern ceiling cannot drift
+ * from the one the matcher actually enforces. */
+uint32_t ripht_tracer_max_patterns(void);
 
 /* Layout self-check, so a Rust unit test can assert its mirror of
  * `ripht_trace_node` agrees without booting PHP. */

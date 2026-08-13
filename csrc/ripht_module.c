@@ -42,11 +42,14 @@ static PHP_MINIT_FUNCTION(ripht) {
      * `php_module_startup`; declining is silent here and reported to Rust
      * afterwards. */
     ripht_tracer_minit();
-    /* Returning FAILURE here is not an option: `zend_startup_module_ex`
-     * answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`, a zend_bailout
-     * that longjmps straight past every Rust frame in the boot path. Anything
-     * that can refuse records its refusal in a static and reports SUCCESS; Rust
-     * reads that static after `php_module_startup` returns. */
+    /* Returning FAILURE here kills the process. `zend_startup_module_ex`
+     * (Zend/zend_API.c) answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`,
+     * and `zend_startup_modules` runs from `php_module_startup` under no
+     * `zend_try` — Rust calls `php_module_startup` with no bailout target
+     * installed either — so `_zend_bailout` (Zend/zend.c) takes its
+     * `!EG(bailout)` branch and calls `exit(-1)`. Anything that can refuse
+     * records its refusal in a static and reports SUCCESS; Rust reads that
+     * static after `php_module_startup` returns. */
     return SUCCESS;
 }
 

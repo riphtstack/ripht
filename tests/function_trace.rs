@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use ripht_php_sapi::{
     CliRequest, ExecutionContext, FunctionTrace, RiphtSapi, SapiConfig,
-    TraceError, TracePatterns,
+    TraceError, TracePatterns, MAX_TRACE_PATTERNS,
 };
 
 fn php_script_path(name: &str) -> PathBuf {
@@ -433,7 +433,7 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     // Two slots: the cycle's third class loses the interning race, and the
     // already-interned function beneath it records. Restored below so no other
     // test inherits the constraint.
-    FunctionTrace::__set_name_limit_for_test(2);
+    let _name_limit = FunctionTrace::set_name_limit(2);
 
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_gap.php"))
@@ -445,8 +445,6 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     let trace = result
         .take_trace()
         .expect("a registered tracer must attach a trace");
-
-    FunctionTrace::__set_name_limit_for_test(0);
 
     assert!(
         trace.is_truncated(),
@@ -484,5 +482,47 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
         1,
         "a single call chain must produce exactly one root, got {:?}",
         trace.roots()
+    );
+}
+
+/// One pattern past the ceiling is a full table, not a malformed pattern.
+///
+/// Both refusals used to return the same value, so a host adding a routine
+/// framework selection was told one of its perfectly good patterns was
+/// unparseable — and the whole selection was cleared on the way out.
+#[test]
+fn a_selection_past_the_ceiling_reports_the_ceiling() {
+    let php = engine();
+
+    let mut patterns = TracePatterns::new();
+    for index in 0..=MAX_TRACE_PATTERNS {
+        patterns = patterns.include(format!("App\\Batch{index}\\*"));
+    }
+
+    let error = php
+        .set_trace_patterns(&patterns)
+        .expect_err("one past the ceiling must be refused");
+
+    assert!(
+        matches!(error, TraceError::TooManyPatterns { max } if max == MAX_TRACE_PATTERNS),
+        "a full table must name the ceiling, not blame a pattern: {error:?}"
+    );
+
+    php.clear_trace_patterns()
+        .expect("clear after the refusal");
+}
+
+/// And a genuinely malformed pattern still names itself.
+#[test]
+fn a_malformed_pattern_still_names_itself() {
+    let php = engine();
+
+    let error = php
+        .set_trace_patterns(&TracePatterns::new().include(""))
+        .expect_err("an empty pattern must be refused");
+
+    assert!(
+        matches!(&error, TraceError::InvalidPattern(text) if text.is_empty()),
+        "a malformed pattern must name itself: {error:?}"
     );
 }

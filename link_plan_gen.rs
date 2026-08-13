@@ -47,7 +47,8 @@
 //! target this refuses and says a plan file is required, because a wrong plan
 //! that happens to link is far worse than an honest refusal.
 
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::json;
@@ -65,8 +66,15 @@ pub enum GenerateError {
     NoPhpConfig,
     /// `php-config` could not be run, or failed.
     PhpConfigFailed(String),
+    /// `php-config --libs` named nothing to link against.
+    NoLibs(PathBuf),
     /// A token in `php-config --libs` has no mapping.
     UnknownToken(String),
+    /// The prefix's `lib/` holds other than exactly one `libclang_rt*.a`.
+    CompilerRt {
+        /// How many matched.
+        found: usize,
+    },
     /// The prefix's `lib/` could not be read.
     Archives(String),
 }
@@ -84,11 +92,27 @@ impl std::fmt::Display for GenerateError {
                 "the prefix has no bin/php-config, so a plan cannot be derived from it"
             ),
             Self::PhpConfigFailed(why) => write!(f, "php-config failed: {why}"),
+            Self::NoLibs(prefix) => write!(
+                f,
+                "php-config --libs named no libraries for the prefix at {}, and \
+                 a static PHP links against several. A plan built from nothing \
+                 satisfies the contract and then fails the link with undefined \
+                 symbols",
+                prefix.display()
+            ),
             Self::UnknownToken(token) => write!(
                 f,
                 "php-config emitted {token:?}, which has no mapping. Refusing rather \
                  than dropping it: a silently missing linker input surfaces as an \
                  undefined symbol with no trail back to here"
+            ),
+            Self::CompilerRt { found } => write!(
+                f,
+                "the prefix's lib/ holds {found} libclang_rt*.a archives and \
+                 exactly one is required: libphp.a resolves __chkstk_darwin, \
+                 __clear_cache and __isPlatformVersionAtLeast from it, and \
+                 neither a missing archive nor an ambiguous choice can be \
+                 guessed at"
             ),
             Self::Archives(why) => write!(f, "reading the prefix's lib/: {why}"),
         }
@@ -154,7 +178,9 @@ fn run(php_config: &Path, arg: &str) -> Result<String, GenerateError> {
 ///
 /// An unrecognised token is refused rather than skipped. Dropping one would
 /// remove a linker input and surface later as an undefined symbol with nothing
-/// pointing back here.
+/// pointing back here. Empty output is refused for the same reason: the two
+/// directives above it are structural, so a plan derived from no libraries at
+/// all still passes the contract.
 fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
     let mut out = vec![
         "rustc-link-search=native={prefix}/lib".to_string(),
@@ -164,6 +190,10 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
     let tokens: Vec<&str> = libs
         .split_whitespace()
         .collect();
+    if tokens.is_empty() {
+        return Err(GenerateError::NoLibs(prefix.to_path_buf()));
+    }
+
     let mut index = 0;
     while index < tokens.len() {
         let token = tokens[index];
@@ -194,20 +224,28 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
     // Rust drives the final link, so clang's resource directory is not on the
     // command line and its builtins have to be named. Emitted last, matching
     // where a dependency of everything above belongs.
-    for entry in compiler_rt(prefix)? {
-        out.push(format!("rustc-link-arg={{prefix}}/lib/{entry}"));
-    }
+    let builtins = compiler_rt(prefix)?;
+    out.push(format!("rustc-link-arg={{prefix}}/lib/{builtins}"));
 
     Ok(out)
 }
 
-fn compiler_rt(prefix: &Path) -> Result<Vec<String>, GenerateError> {
+/// The one compiler-rt archive in the prefix, by name.
+///
+/// Neither zero nor several is answerable. Zero leaves the builtins unresolved,
+/// several leaves no basis for choosing, and both are the kind of guess that
+/// surfaces at link time in another crate.
+fn compiler_rt(prefix: &Path) -> Result<String, GenerateError> {
     let mut found: Vec<String> = read_lib(prefix)?
         .into_iter()
-        .filter(|name| name.starts_with("libclang_rt") && name.ends_with(".a"))
+        .filter(|name| name.starts_with("libclang_rt"))
         .collect();
-    found.sort();
-    Ok(found)
+
+    if found.len() == 1 {
+        return Ok(found.remove(0));
+    }
+
+    Err(GenerateError::CompilerRt { found: found.len() })
 }
 
 fn read_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
@@ -218,14 +256,38 @@ fn read_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
     for entry in entries {
         let entry = entry
             .map_err(|error| GenerateError::Archives(error.to_string()))?;
-        if let Some(name) = entry.file_name().to_str() {
-            if name.ends_with(".a") {
-                names.push(name.to_string());
-            }
+        if let Some(name) = archive_name(&entry.file_name())? {
+            names.push(name);
         }
     }
     names.sort();
     Ok(names)
+}
+
+/// The archive an entry names, or `None` when the entry is not one.
+///
+/// The suffix is matched on the raw bytes so that an unrelated file with an
+/// undecodable name stays none of this module's business. An *archive* whose
+/// name will not decode is refused: it belongs in the plan, the plan is JSON,
+/// and skipping it would drop a linker input silently.
+pub fn archive_name(entry: &OsStr) -> Result<Option<String>, GenerateError> {
+    if !entry
+        .as_encoded_bytes()
+        .ends_with(b".a")
+    {
+        return Ok(None);
+    }
+
+    entry
+        .to_str()
+        .map(|name| Some(name.to_string()))
+        .ok_or_else(|| {
+            GenerateError::Archives(format!(
+                "{} is not valid UTF-8, and an archive that cannot be named \
+                 cannot be declared in a plan",
+                entry.to_string_lossy()
+            ))
+        })
 }
 
 /// Every `lib/*.a`, with its digest.
@@ -241,7 +303,7 @@ fn archives(prefix: &Path) -> Result<Vec<serde_json::Value>, GenerateError> {
                 .map_err(|error| GenerateError::Archives(error.to_string()))?;
             Ok(json!({
                 "path": format!("lib/{name}"),
-                "sha256": hex(&Sha256::digest(&bytes)),
+                "sha256": format!("{:x}", Sha256::digest(&bytes)),
             }))
         })
         .collect()
@@ -256,12 +318,5 @@ fn directives_digest(directives: &[String]) -> String {
         hasher.update(directive.as_bytes());
         hasher.update(b"\n");
     }
-    hex(&hasher.finalize())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    format!("{:x}", hasher.finalize())
 }

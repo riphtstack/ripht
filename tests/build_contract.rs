@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,12 +7,16 @@ use sha2::{Digest, Sha256};
 #[path = "../build_contract.rs"]
 mod build_contract;
 
+#[path = "../link_plan_gen.rs"]
+mod link_plan_gen;
+
 use build_contract::{
     cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
     missing_prefix_message, propagating_directive, select_php_prefix,
-    validate_php_prefix, PrefixSelectionError, LEGACY_LINK_PLAN, LINK_PLAN,
-    PHP_PREFIX_ENV, REQUIRED_PHP_HEADERS,
+    validate_php_prefix, validate_runtime_prefix, PrefixSelectionError,
+    LEGACY_LINK_PLAN, LINK_PLAN, PHP_PREFIX_ENV, REQUIRED_PHP_HEADERS,
 };
+use link_plan_gen::{archive_name, generate, GenerateError};
 
 #[test]
 fn schema_four_plan_resolves_only_the_declared_final_prefix() {
@@ -214,6 +219,7 @@ fn prefix_validation_requires_complete_static_php_prefix() {
 
     // A prefix without any staged plan is complete. The directives come from
     // bin/php-config, so requiring the file would reject prefixes that link.
+    write_php_config(&prefix, "-lz");
     fs::remove_file(
         prefix
             .join("lib")
@@ -306,6 +312,120 @@ fn prefix_validation_requires_usable_headers() {
     }
 
     let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_without_a_plan_or_php_config_is_refused() {
+    let prefix = prefix("no-directive-source");
+    fs::remove_file(
+        prefix
+            .join("lib")
+            .join(LINK_PLAN),
+    )
+    .expect("remove plan");
+
+    // Accepting this prefix defers the same rejection to the build, past the
+    // point where another fallback could have been tried — and past the point
+    // where a host has already handed it to a worker.
+    assert!(
+        !validate_php_prefix(&prefix),
+        "a prefix with neither a staged plan nor bin/php-config carries no \
+         linker directives and no way to derive them"
+    );
+    let error = validate_runtime_prefix(&prefix, "macos", "aarch64")
+        .expect_err("runtime validation must refuse it too");
+    assert!(
+        error.contains("bin/php-config"),
+        "the refusal must name what is missing: {error}"
+    );
+
+    write_php_config(&prefix, "-lz");
+
+    assert!(validate_php_prefix(&prefix));
+    validate_runtime_prefix(&prefix, "macos", "aarch64")
+        .expect("bin/php-config is enough to derive directives from");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generation_refuses_a_php_config_naming_no_libraries() {
+    let prefix = prefix("empty-libs");
+    write_php_config(&prefix, "");
+    // The empty library list is the only thing wrong with this prefix, so a
+    // plan comes back rather than a different refusal.
+    fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins")
+        .expect("compiler-rt archive");
+
+    // The search path and the force-load of libphp.a are structural, so a plan
+    // derived from nothing still carries two directives and passes the
+    // contract, failing instead at link time on undefined symbols.
+    let error = generate("macos", "aarch64", &prefix)
+        .expect_err("empty --libs must be refused");
+
+    assert!(
+        matches!(&error, GenerateError::NoLibs(_)),
+        "expected a refusal naming the prefix: {error}"
+    );
+    assert!(error
+        .to_string()
+        .contains(&prefix.display().to_string()));
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generation_refuses_absent_or_ambiguous_compiler_rt() {
+    let prefix = prefix("compiler-rt");
+    write_php_config(&prefix, "-lz");
+
+    let error = generate("macos", "aarch64", &prefix)
+        .expect_err("a prefix with no compiler-rt must be refused");
+    assert!(
+        matches!(&error, GenerateError::CompilerRt { found: 0 }),
+        "expected a refusal naming the count: {error}"
+    );
+
+    for name in ["libclang_rt.osx.a", "libclang_rt.profile_osx.a"] {
+        fs::write(prefix.join("lib").join(name), b"builtins")
+            .expect("compiler-rt archive");
+    }
+
+    let error = generate("macos", "aarch64", &prefix)
+        .expect_err("two compiler-rt archives leave nothing to choose on");
+    assert!(
+        matches!(&error, GenerateError::CompilerRt { found: 2 }),
+        "expected a refusal naming the count: {error}"
+    );
+
+    fs::remove_file(prefix.join("lib/libclang_rt.profile_osx.a"))
+        .expect("remove the second archive");
+    generate("macos", "aarch64", &prefix)
+        .expect("exactly one compiler-rt archive is the answerable case");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn an_archive_whose_name_will_not_decode_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let error = archive_name(OsStr::from_bytes(b"libz\xff.a"))
+        .expect_err("an undecodable archive name must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("libz"),
+        "the refusal must name the entry: {error}"
+    );
+
+    assert_eq!(
+        archive_name(OsStr::new("libphp.a")).expect("plain archive"),
+        Some("libphp.a".to_string())
+    );
+    // Not this module's business, so its name never has to decode.
+    assert_eq!(
+        archive_name(OsStr::from_bytes(b"libz\xff.dylib"))
+            .expect("not an archive"),
+        None
+    );
 }
 
 #[test]
@@ -410,6 +530,20 @@ fn prefix(name: &str) -> PathBuf {
     }
     write_plan(&prefix, "macos", "aarch64", None);
     prefix
+}
+
+/// A `bin/php-config` whose `--libs` prints `libs`.
+fn write_php_config(prefix: &Path, libs: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = prefix.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+
+    let path = bin.join("php-config");
+    fs::write(&path, format!("#!/bin/sh\necho '{libs}'\n"))
+        .expect("php-config");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+        .expect("php-config mode");
 }
 
 fn write_plan(
