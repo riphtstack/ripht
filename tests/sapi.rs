@@ -2062,6 +2062,31 @@ fn test_post_data_bounds_with_real_script() {
     }
 }
 
+/// PHP does not name its build on the way out.
+///
+/// `expose_php` is on in a stock PHP, and the engine passes every header PHP
+/// emits through untouched — so without a default this leaks the exact patch
+/// version on every response. Asserted against a real response rather than the
+/// config, because the config only records the intent.
+#[test]
+fn responses_do_not_announce_the_php_version() {
+    let php = RiphtSapi::instance();
+    let script_path = php_script_path("headers.php");
+
+    let exec = WebRequest::get()
+        .build(&script_path)
+        .expect("failed to build WebRequest");
+    let result = php
+        .execute(exec)
+        .expect("headers.php request execution failed");
+
+    assert_eq!(
+        result.header_val("X-Powered-By"),
+        None,
+        "the engine must not announce the PHP build"
+    );
+}
+
 #[test]
 fn test_header_parsing_with_real_php_headers() {
     let php = RiphtSapi::instance();

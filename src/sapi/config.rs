@@ -20,6 +20,12 @@ const DEFAULT_SERVER_SOFTWARE: &str =
     concat!("Ripht/", env!("CARGO_PKG_VERSION"));
 
 const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
+    // PHP would otherwise announce its exact patch version on every response
+    // through `X-Powered-By`, which the engine passes through untouched. Off by
+    // default rather than filtered later: not generating the header costs
+    // nothing, and stripping it would mean inspecting every header of every
+    // response to undo one the engine asked for.
+    ("expose_php", "0"),
     ("variables_order", "EGPCS"),
     ("request_order", "GP"),
     ("output_buffering", "0"),
@@ -69,6 +75,18 @@ const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
 #[non_exhaustive]
 pub struct SapiConfig {
     /// Value PHP reports from `php_sapi_name()`. Default: `"ripht"`.
+    ///
+    /// A compatibility contract, not a branding surface. Extensions branch on
+    /// it — Swoole compares against `cli`, `phpdbg`, `embed` and `micro`, and
+    /// disables its whole runtime for anything else — so a novel name silently
+    /// removes capabilities from the PHP that runs on top. Ripht is the embed
+    /// SAPI. Branding belongs in [`pretty_name`](Self::pretty_name) and
+    /// [`server_software`](Self::server_software), not here.
+    ///
+    /// The default is `"ripht"`, which is outside that set, so Swoole's runtime
+    /// is unavailable to hosts that take it. `"embed"` is the correct value and
+    /// is blocked only on measuring what Swoole's per-request lifecycle costs
+    /// once it starts running — see `RW-ENGINE.17`.
     pub sapi_name: String,
     /// Human-readable engine name (shows in `phpinfo()`).
     pub pretty_name: String,
@@ -363,7 +381,12 @@ mod tests {
 
     #[test]
     fn default_sapi_name() {
-        assert_eq!(SapiConfig::default().sapi_name, "ripht");
+        assert_eq!(
+            SapiConfig::default().sapi_name,
+            "ripht",
+            "extensions branch on this name; Swoole disables its runtime for \
+             anything outside cli/phpdbg/embed/micro"
+        );
     }
 
     #[test]
@@ -384,8 +407,23 @@ mod tests {
             SapiConfig::default()
                 .ini_entries
                 .len(),
-            7
+            8
         );
+    }
+
+    /// PHP does not announce its patch version on every response.
+    ///
+    /// A count alone would not say which entry moved, and this one is the
+    /// difference between a response that names the PHP build and one that
+    /// does not.
+    #[test]
+    fn php_version_is_not_exposed_by_default() {
+        let exposed = SapiConfig::default()
+            .ini_entries
+            .into_iter()
+            .find(|(key, _)| key == "expose_php");
+
+        assert_eq!(exposed, Some(("expose_php".to_string(), "0".to_string())));
     }
 
     #[test]
@@ -441,7 +479,7 @@ mod tests {
     #[test]
     fn ini_entry_appends() {
         let config = SapiConfig::new().ini_entry("custom_key", "custom_value");
-        assert_eq!(config.ini_entries.len(), 8);
+        assert_eq!(config.ini_entries.len(), 9);
         assert_eq!(
             config
                 .ini_entries
