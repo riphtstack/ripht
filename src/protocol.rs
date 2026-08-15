@@ -680,6 +680,27 @@ impl WorkerExecutionReport {
             messages: Vec::new(),
         }
     }
+
+    /// Creates the report for a request answered without running PHP.
+    ///
+    /// `aborted` stays false: the response was delivered in full, PHP simply
+    /// never produced it. Marking it aborted would tell a host the client got
+    /// a partial response.
+    #[must_use]
+    pub fn failure(status_code: u16) -> Self {
+        Self {
+            status_code,
+            exit_status: 1,
+            php_success: false,
+            finalized_early: false,
+            aborted: false,
+            client_closed: false,
+            timed_out: false,
+            post_finish_duration_ns: None,
+            abort_reason: None,
+            messages: Vec::new(),
+        }
+    }
 }
 
 /// One observed call on the wire.

@@ -9,6 +9,7 @@
 
 pub mod protocol;
 pub mod request;
+mod worker;
 mod worker_input;
 mod worker_response;
 
@@ -27,10 +28,15 @@ pub use request::{
     ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
     PhpRequestParts,
 };
+pub use worker::{
+    PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError, is_worker_process,
+};
 pub use worker_input::{
     CompletedRequest, TraceSelection, WorkerExecution, WorkerInput, WorkerInputError,
 };
-pub use worker_response::{WorkerResponseError, WorkerResponseSession, WorkerResponseSink};
+pub use worker_response::{
+    DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerResponseError, WorkerResponseSession, WorkerResponseSink,
+};
 
 /// Converts a validated worker frame into a PHP execution context.
 ///
