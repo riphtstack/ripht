@@ -4,8 +4,8 @@
 //!
 //! The crate validates request frames, projects public SAPI request types, and
 //! maps public response, control, and completion-report events into worker
-//! protocol frames. It owns no socket, host policy, Consumer behavior, or native
-//! Swoole serving tree.
+//! protocol frames. It owns no socket, no host policy, and no consumer
+//! behaviour.
 
 pub mod protocol;
 pub mod request;
@@ -916,17 +916,18 @@ mod tests {
             )
         );
         assert_eq!(context.input, b"{}");
-        assert!(
-            context
-                .env_vars
-                .iter()
-                .all(|(name, _)| !name.starts_with("CONSUMER_"))
-        );
+        // Mapping projects the request and nothing else. It contributes no
+        // environment at all, and the ini it carries is the web-request defaults
+        // the SAPI supplies — never a vendor namespace, which is what a consumer
+        // leaking its own configuration through the mapping would look like.
+        assert!(context.env_vars.is_empty());
         assert!(
             context
                 .ini_overrides
                 .iter()
-                .all(|(name, _)| !name.starts_with("consumer."))
+                .all(|(name, _)| !name.contains('.')),
+            "request mapping introduced a namespaced ini key: {:?}",
+            context.ini_overrides
         );
     }
 
