@@ -19,13 +19,12 @@ use ripht_php_sapi::{
     RiphtSapi, SinkResult,
 };
 use ripht_php_worker::{
-    PROTOCOL_VERSION, PhpRequestFrame, ShutdownRelay, WorkerAbortReason, WorkerControlAction,
-    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
+    PhpRequestFrame, PhpWorker, ShutdownRelay, WorkerAbortReason, WorkerControlAction,
+    WorkerEngine, WorkerExecutionReport, WorkerIdentity, WorkerInputFrame, WorkerResponseFrame,
+    WorkerRuntimeIdentity, WorkerRuntimeIdentityError, read_frame, write_frame,
 };
 use ripht_php_worker::{
-    RequestMapErrorClass, WorkerInput, WorkerResponseError, WorkerResponseSession,
-    execution_context,
+    WorkerInput, WorkerResponseError, WorkerResponseSession, execution_context,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -726,105 +725,17 @@ where
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
-    let mut input = std::io::stdin();
-    let init: WorkerInit<TestInit> = read_frame(&mut input)?.ok_or("missing init")?;
-    let pid = NonZeroU32::new(std::process::id()).ok_or("zero PID")?;
-    let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
-    let output = SharedOutput::default();
-    let php = RiphtSapi::instance();
-
-    write_frame(
-        &mut output.clone(),
-        &WorkerReady {
-            protocol: PROTOCOL_VERSION,
-            identity,
-            runtime: WorkerRuntimeIdentity::try_new("fixture:request-map", "fixture", Vec::new())
-                .expect("valid test runtime identity"),
-        },
-    )?;
-    let input = WorkerInput::<PhpRequestFrame>::spawn(input, identity)?;
-
-    while let Some(request) = input.next_request()? {
-        let request_id = request.request_id();
-        let request_identity = request.identity();
-        let (payload, options) = request.into_payload_and_options();
-
-        match execution_context(&payload) {
-            Ok(context) => {
-                let mut session =
-                    WorkerResponseSession::new(output.clone(), request_id, request_identity);
-                let sink = session.take_sink()?;
-                let report = php.execute_with_sink_and_options(context, sink, options)?;
-                let completed = input.complete(request_id, request_identity)?;
-                session.complete(report, completed)?;
-            }
-            Err(error) => {
-                let status = match error.classification() {
-                    RequestMapErrorClass::BadRequest => 400,
-                    RequestMapErrorClass::Server => 500,
-                    _ => 500,
-                };
-                let response = error_response(status);
-                let mut session =
-                    WorkerResponseSession::new(output.clone(), request_id, request_identity);
-                let mut sink = session.take_sink()?;
-                let headers = response
-                    .1
-                    .iter()
-                    .map(|(name, value)| ResponseHeader::new(name, value))
-                    .collect::<Vec<_>>();
-                if sink.send_headers(response.0, &headers) != SinkResult::Continue
-                    || sink.write(&response.2) != SinkResult::Continue
-                    || sink.finish() != SinkResult::Continue
-                {
-                    return Err("pre-execution response sink failed".into());
-                }
-                let completed = input.complete(request_id, request_identity)?;
-                session.complete_without_execution(error_report(status), completed)?;
-            }
-        }
-    }
-
-    input.join()?;
+    // The same loop the engine ships, so this exercises what production runs
+    // rather than a second implementation that happens to agree with it.
+    PhpWorker::new(|_init: TestInit| {
+        Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine {
+            sapi: RiphtSapi::instance(),
+            runtime: WorkerRuntimeIdentity::try_new("fixture:request-map", "fixture", Vec::new())?,
+        })
+    })
+    .serve()?;
 
     Ok(())
-}
-
-#[derive(Clone)]
-struct SharedOutput(Arc<Mutex<std::io::Stdout>>);
-
-impl Default for SharedOutput {
-    fn default() -> Self {
-        Self(Arc::new(Mutex::new(std::io::stdout())))
-    }
-}
-
-impl Write for SharedOutput {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
-            .write(bytes)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| std::io::Error::other("worker output lock poisoned"))?
-            .flush()
-    }
-}
-
-fn error_response(status: u16) -> (u16, Vec<(String, String)>, Vec<u8>) {
-    (
-        status,
-        vec![("content-type".to_string(), "text/plain".to_string())],
-        if status == 400 {
-            b"bad request\n".to_vec()
-        } else {
-            b"server error\n".to_vec()
-        },
-    )
 }
 
 async fn real_php_request_mapping() -> Result<(), Box<dyn std::error::Error>> {
