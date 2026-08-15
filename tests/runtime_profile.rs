@@ -126,7 +126,7 @@ fn metadata_json_round_trips_without_absolute_paths() {
     .resolve()
     .unwrap();
     let artifacts = RuntimeArtifacts::new("prefix", "bin/ripht-worker", "bin/php").unwrap();
-    let provenance = RuntimeProvenance::new("consumer-spc")
+    let provenance = RuntimeProvenance::new("test")
         .unwrap()
         .with_provider_version("1")
         .unwrap()

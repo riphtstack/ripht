@@ -408,7 +408,11 @@ pub enum RuntimeBundleError {
     MissingLinkPlanDigest,
     /// The static PHP prefix does not contain a complete supported header layout.
     IncompletePrefix(PathBuf),
-    /// The static PHP prefix contains an invalid schema-4 Consumer link plan.
+    /// The static PHP prefix could not be validated for building against.
+    ///
+    /// Named for the staged link plan because that was once the only thing
+    /// checked here; it now also covers a missing archive, absent headers, and
+    /// a prefix carrying no way to derive linker directives.
     InvalidLinkPlan {
         /// Link-plan path.
         path: PathBuf,

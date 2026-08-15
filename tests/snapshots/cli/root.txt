@@ -4,7 +4,7 @@ Usage: ripht <COMMAND>
 
 Commands:
   serve    Serve a PHP application
-  runtime  Inspect or build a PHP runtime bundle
+  runtime  Inspect the selected PHP runtime bundle
   ext      Inspect the extensions selected by a runtime bundle
   doctor   Validate the runtime bundle and application Composer platform
   help     Print this message or the help of the given subcommand(s)

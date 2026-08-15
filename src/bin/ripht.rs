@@ -1,17 +1,14 @@
-use std::collections::BTreeSet;
 use std::error::Error;
-use std::io::{IsTerminal, Read};
+use std::io::IsTerminal;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus, Stdio};
+use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{Method, Request};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use command_group::{CommandGroup, GroupChild};
 use http_body_util::BodyExt;
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
@@ -19,7 +16,6 @@ use ripht_host::{
     RuntimeAdapter, RuntimeBundle, RuntimeError, RuntimeProfileMetadata, ServePlan, ServeResolver,
     WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
-use semver::Version as SemverVersion;
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
@@ -32,12 +28,6 @@ const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
 const DEFAULT_DOCUMENT_ROOT: &str = "public";
 const DEFAULT_ENTRY_SCRIPT: &str = "index.php";
 const DEFAULT_PROBE_PATH: &str = "/";
-const CONSUMER_SPC_PROVIDER: &str = "consumer-spc";
-const CONSUMER_BUILD_CAPABILITIES_SCHEMA: &str = "consumer.build_capabilities";
-const CONSUMER_BUILD_CAPABILITIES_VERSION: u64 = 2;
-const CONSUMER_BUILD_CAPABILITY_VERSION: u64 = 2;
-const PROVIDER_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const PROVIDER_PROBE_OUTPUT_LIMIT: usize = 64 * 1024;
 const APPLICATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
 
@@ -52,7 +42,7 @@ struct Cli {
 enum CommandKind {
     /// Serve a PHP application.
     Serve(ServeArgs),
-    /// Inspect or build a PHP runtime bundle.
+    /// Inspect the selected PHP runtime bundle.
     Runtime(Box<RuntimeArgs>),
     /// Inspect the extensions selected by a runtime bundle.
     Ext(ExtArgs),
@@ -102,88 +92,13 @@ enum LogFormat {
 }
 
 #[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
 struct RuntimeArgs {
-    #[command(subcommand)]
-    command: Option<RuntimeCommand>,
     /// Runtime store containing `current`.
     #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
     runtime_store: PathBuf,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
-}
-
-#[derive(Debug, Subcommand)]
-enum RuntimeCommand {
-    /// Delegate immutable runtime composition to the Consumer/SPC provider.
-    Build(BuildArgs),
-}
-
-#[derive(Debug, Args)]
-struct BuildArgs {
-    /// Consumer executable that provides the `build` capability.
-    #[arg(long = "consumer-bin", default_value = "consumer", value_name = "PATH")]
-    consumer_bin: PathBuf,
-    /// Consumer source checkout used to compose the PHP worker.
-    #[arg(long, value_name = "DIR")]
-    source: PathBuf,
-    /// Ripht source checkout staged into the provider build.
-    #[arg(long, value_name = "DIR")]
-    ripht_source: PathBuf,
-    /// Output directory receiving `<name>/current`.
-    #[arg(long, default_value = ".ripht/runtime")]
-    output: PathBuf,
-    /// Runtime artifact name.
-    #[arg(long, default_value = "default")]
-    name: String,
-    /// Build profile.
-    #[arg(long, value_enum, default_value_t = BuildProfile::Release)]
-    profile: BuildProfile,
-    /// Additional static PHP extension.
-    #[arg(long = "extension")]
-    extensions: Vec<String>,
-    /// Print the provider plan without building.
-    #[arg(long)]
-    plan: bool,
-    /// Replace the selected current generation.
-    #[arg(long)]
-    force: bool,
-    /// PHP executable override forwarded to Consumer.
-    #[arg(long = "php-bin", value_name = "PATH")]
-    php_bin: Option<PathBuf>,
-    /// Composer executable override forwarded to Consumer.
-    #[arg(long = "composer-bin", value_name = "PATH")]
-    composer_bin: Option<PathBuf>,
-    /// Cargo executable override forwarded to Consumer.
-    #[arg(long = "cargo-bin", value_name = "PATH")]
-    cargo_bin: Option<PathBuf>,
-    /// Rust compiler executable override forwarded to Consumer.
-    #[arg(long = "rustc-bin", value_name = "PATH")]
-    rustc_bin: Option<PathBuf>,
-    /// Static PHP CLI executable override forwarded to Consumer.
-    #[arg(long = "spc-bin", value_name = "PATH")]
-    spc_bin: Option<PathBuf>,
-    /// Build target supported by the Consumer provider.
-    #[arg(long, value_enum, default_value_t = BuildTarget::Host)]
-    target: BuildTarget,
-    /// Force a clean SPC source and buildroot.
-    #[arg(long)]
-    no_cache: bool,
-    /// Permit dirty Consumer and Ripht source checkouts.
-    #[arg(long = "allow-dirty")]
-    allow_dirty: bool,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BuildProfile {
-    Release,
-    Debug,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum BuildTarget {
-    Host,
 }
 
 #[derive(Debug, Args)]
@@ -364,7 +279,6 @@ struct ServeIdentity {
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProbePhase {
-    Provider,
     Resolver,
     WorkerCommand,
     WorkerStartup,
@@ -464,64 +378,6 @@ impl RuntimeAdapter<DynamicRequest> for ProbeAdapter {
         Ok(())
     }
 }
-
-#[derive(Debug, Deserialize)]
-struct ConsumerBuildCapabilities {
-    schema: String,
-    schema_version: u64,
-    provider: String,
-    capability: String,
-    capability_version: u64,
-    binary: ConsumerBinaryIdentity,
-    options: Vec<ConsumerBuildOption>,
-}
-
-#[derive(Debug, Deserialize)]
-struct ConsumerBinaryIdentity {
-    version: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct ConsumerBuildOption {
-    name: String,
-    kind: String,
-    arity: String,
-    repeatable: bool,
-    #[serde(default)]
-    values: Vec<String>,
-}
-
-struct ProviderProbeOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    stderr_truncated: bool,
-}
-
-struct ProviderProbeChild {
-    child: GroupChild,
-    armed: bool,
-}
-
-impl ProviderProbeChild {
-    fn new(child: GroupChild) -> Self {
-        Self { child, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ProviderProbeChild {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-}
-
 struct PhpAdapter;
 
 impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
@@ -645,12 +501,6 @@ fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat 
 }
 
 fn run_runtime(args: RuntimeArgs) -> Result<(), Box<dyn Error>> {
-    if let Some(command) = args.command {
-        return match command {
-            RuntimeCommand::Build(build) => run_runtime_build(build),
-        };
-    }
-
     let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
         command_error(
             args.json,
@@ -674,356 +524,6 @@ fn run_runtime(args: RuntimeArgs) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
-
-fn run_runtime_build(args: BuildArgs) -> Result<(), Box<dyn Error>> {
-    let cwd = std::env::current_dir()?;
-    let source = args
-        .source
-        .canonicalize()
-        .map_err(|error| format!("Consumer source checkout is unavailable: {error}"))?;
-    let ripht_source = args
-        .ripht_source
-        .canonicalize()
-        .map_err(|error| format!("Ripht source checkout is unavailable: {error}"))?;
-    let output = absolute_path(&cwd, &args.output);
-    check_consumer_provider(&args.consumer_bin)?;
-
-    let mut command = Command::new(&args.consumer_bin);
-    command
-        .args(["build", "--source"])
-        .arg(source)
-        .args(["--ripht-source"])
-        .arg(ripht_source)
-        .args(["--output"])
-        .arg(&output)
-        .args(["--name"])
-        .arg(&args.name)
-        .args(["--profile"])
-        .arg(match args.profile {
-            BuildProfile::Release => "release",
-            BuildProfile::Debug => "debug",
-        });
-    command.args([
-        "--target",
-        match args.target {
-            BuildTarget::Host => "host",
-        },
-    ]);
-    for extension in args.extensions {
-        command.arg("--extension").arg(extension);
-    }
-    for (flag, value) in [
-        ("--php-bin", args.php_bin),
-        ("--composer-bin", args.composer_bin),
-        ("--cargo-bin", args.cargo_bin),
-        ("--rustc-bin", args.rustc_bin),
-        ("--spc-bin", args.spc_bin),
-    ] {
-        if let Some(value) = value {
-            command.arg(flag).arg(value);
-        }
-    }
-    if args.plan {
-        command.arg("--plan");
-    }
-    if args.force {
-        command.arg("--force");
-    }
-    if args.no_cache {
-        command.arg("--no-cache");
-    }
-    if args.allow_dirty {
-        command.arg("--allow-dirty");
-    }
-    let status = command.status()?;
-    if !status.success() {
-        return Err(format!("Consumer runtime build failed with {status}").into());
-    }
-    if !args.plan {
-        let store = output.join(args.name);
-        RuntimeBundle::load_current(&store).map_err(|error| {
-            format!(
-                "Consumer reported success but emitted an invalid runtime bundle at {}: {error}",
-                store.display()
-            )
-        })?;
-        println!("runtime bundle ready: {}", store.display());
-    }
-    Ok(())
-}
-
-fn absolute_path(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        cwd.join(path)
-    }
-}
-
-fn check_consumer_provider(path: &Path) -> Result<(), Box<dyn Error>> {
-    let capabilities = run_provider_probe(path, &["build", "--capabilities"])?;
-    if !capabilities.status.success() {
-        let detail = diagnostic(&capabilities.stderr, capabilities.stderr_truncated);
-        return Err(format!(
-            "Consumer provider `{}` does not advertise the runtime-build capability; install a compatible Consumer binary{}",
-            path.display(),
-            if detail.is_empty() {
-                String::new()
-            } else {
-                format!(" ({detail})")
-            }
-        )
-        .into());
-    }
-
-    let capabilities: ConsumerBuildCapabilities =
-        serde_json::from_slice(&capabilities.stdout).map_err(|error| {
-            format!(
-                "Consumer provider `{}` returned invalid build capabilities: {error}",
-                path.display()
-            )
-        })?;
-    if capabilities.schema != CONSUMER_BUILD_CAPABILITIES_SCHEMA
-        || capabilities.schema_version != CONSUMER_BUILD_CAPABILITIES_VERSION
-        || capabilities.provider != "consumer"
-        || capabilities.capability != "runtime-build"
-        || capabilities.capability_version != CONSUMER_BUILD_CAPABILITY_VERSION
-        || SemverVersion::parse(capabilities.binary.version.trim()).is_err()
-    {
-        return Err(format!(
-            "Consumer provider `{}` advertises an unsupported runtime-build capability",
-            path.display()
-        )
-        .into());
-    }
-    validate_provider_options(path, &capabilities.options)?;
-    Ok(())
-}
-
-fn validate_provider_options(
-    path: &Path,
-    options: &[ConsumerBuildOption],
-) -> Result<(), Box<dyn Error>> {
-    let mut names = BTreeSet::new();
-    for option in options {
-        if !names.insert(&option.name) {
-            return Err(format!(
-                "Consumer provider `{}` advertises duplicate build option `{}`",
-                path.display(),
-                option.name
-            )
-            .into());
-        }
-    }
-
-    for (name, kind, arity, repeatable, values) in [
-        ("--source", "path", "value", false, &[][..]),
-        ("--ripht-source", "path", "value", false, &[][..]),
-        ("--php-bin", "path", "value", false, &[][..]),
-        ("--composer-bin", "path", "value", false, &[][..]),
-        ("--cargo-bin", "path", "value", false, &[][..]),
-        ("--rustc-bin", "path", "value", false, &[][..]),
-        ("--spc-bin", "path", "value", false, &[][..]),
-        ("--target", "enum", "value", false, &["host"][..]),
-        (
-            "--profile",
-            "enum",
-            "value",
-            false,
-            &["debug", "release"][..],
-        ),
-        ("--output", "path", "value", false, &[][..]),
-        ("--name", "string", "value", false, &[][..]),
-        ("--extension", "string", "value", true, &[][..]),
-        ("--plan", "flag", "flag", false, &[][..]),
-        ("--no-cache", "flag", "flag", false, &[][..]),
-        ("--force", "flag", "flag", false, &[][..]),
-        ("--allow-dirty", "flag", "flag", false, &[][..]),
-    ] {
-        let Some(option) = options.iter().find(|option| option.name == name) else {
-            return Err(format!(
-                "Consumer provider `{}` is missing required build option `{name}`",
-                path.display()
-            )
-            .into());
-        };
-        if option.kind != kind
-            || option.arity != arity
-            || option.repeatable != repeatable
-            || option.values != values
-        {
-            return Err(format!(
-                "Consumer provider `{}` advertises incompatible semantics for `{name}`",
-                path.display()
-            )
-            .into());
-        }
-    }
-    Ok(())
-}
-
-fn run_provider_probe(path: &Path, args: &[&str]) -> Result<ProviderProbeOutput, Box<dyn Error>> {
-    let mut command = Command::new(path);
-    let child = command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .group_spawn()
-        .map_err(|error| {
-            format!(
-                "unable to inspect Consumer provider `{}`: {error}",
-                path.display()
-            )
-        })?;
-    let mut child = ProviderProbeChild::new(child);
-    let stdout = child
-        .child
-        .inner()
-        .stdout
-        .take()
-        .ok_or("provider probe stdout was not captured")?;
-    let stderr = child
-        .child
-        .inner()
-        .stderr
-        .take()
-        .ok_or("provider probe stderr was not captured")?;
-    let stdout_reader = thread::spawn(move || read_bounded(stdout));
-    let stderr_reader = thread::spawn(move || read_bounded(stderr));
-    let deadline = Instant::now() + PROVIDER_PROBE_TIMEOUT;
-    let status = wait_for_provider(&mut child.child, deadline, path);
-    let stdout = stdout_reader.join();
-    let stderr = stderr_reader.join();
-    let status = match status {
-        Ok(status) => {
-            child.disarm();
-            status
-        }
-        Err(error) => return Err(error),
-    };
-    let (stdout, _) = stdout.map_err(|_| "provider stdout reader panicked")?;
-    let (stderr, stderr_truncated) = stderr.map_err(|_| "provider stderr reader panicked")?;
-
-    Ok(ProviderProbeOutput {
-        status,
-        stdout,
-        stderr,
-        stderr_truncated,
-    })
-}
-
-fn wait_for_provider(
-    child: &mut GroupChild,
-    deadline: Instant,
-    path: &Path,
-) -> Result<ExitStatus, Box<dyn Error>> {
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Ok(status),
-            Ok(None) => {}
-            Err(error) => {
-                let cleanup_error = cleanup_provider(child);
-                return Err(match cleanup_error {
-                    Some(cleanup_error) => format!(
-                        "Consumer provider `{}` capability probe failed: {error}; cleanup failed: {cleanup_error}",
-                        path.display()
-                    ),
-                    None => format!(
-                        "Consumer provider `{}` capability probe failed: {error}",
-                        path.display()
-                    ),
-                }
-                .into());
-            }
-        }
-        if Instant::now() >= deadline {
-            if let Some(error) = cleanup_provider(child) {
-                return Err(format!(
-                    "Consumer provider `{}` capability probe cleanup failed: {error}",
-                    path.display()
-                )
-                .into());
-            }
-            return Err(format!(
-                "Consumer provider `{}` capability probe timed out after {} seconds",
-                path.display(),
-                PROVIDER_PROBE_TIMEOUT.as_secs()
-            )
-            .into());
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-}
-
-fn cleanup_provider(child: &mut GroupChild) -> Option<std::io::Error> {
-    let kill_error = child.kill().err();
-    let wait_error = child.wait().err();
-    wait_error.or(kill_error)
-}
-
-fn read_bounded(mut reader: impl Read) -> (Vec<u8>, bool) {
-    let mut output = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    let mut truncated = false;
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(length) => {
-                let remaining = PROVIDER_PROBE_OUTPUT_LIMIT.saturating_sub(output.len());
-                if remaining == 0 {
-                    truncated = true;
-                } else {
-                    output.extend_from_slice(&buffer[..length.min(remaining)]);
-                    truncated |= length > remaining;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    (output, truncated)
-}
-
-fn diagnostic(bytes: &[u8], truncated: bool) -> String {
-    let value = String::from_utf8_lossy(bytes);
-    let value = value
-        .lines()
-        .map(redact_diagnostic_line)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let suffix = if truncated { " [truncated]" } else { "" };
-    value
-        .trim()
-        .chars()
-        .take(512usize.saturating_sub(suffix.len()))
-        .chain(suffix.chars())
-        .collect()
-}
-
-fn redact_diagnostic_line(line: &str) -> String {
-    const SECRET_KEYS: &[&str] = &[
-        "token",
-        "access_token",
-        "refresh_token",
-        "password",
-        "secret",
-        "api_key",
-        "authorization",
-        "cookie",
-    ];
-    let mut output = line.to_string();
-    for key in SECRET_KEYS {
-        for separator in ["=", ":"] {
-            let needle = format!("{key}{separator}");
-            let lower = output.to_ascii_lowercase();
-            if let Some(index) = lower.find(&needle) {
-                let value_start = index + needle.len();
-                output.replace_range(value_start.., "<redacted>");
-            }
-        }
-    }
-    output
-}
-
 fn run_ext(args: ExtArgs) -> Result<(), Box<dyn Error>> {
     match args.command {
         ExtCommand::List(args) => {
@@ -1143,12 +643,8 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
         .map_err(|error| doctor_preflight_error(args.json, "probe_path", error))?;
     let resolver_config = application_resolver_config(&args.document_root, &args.entry_script)
         .map_err(|error| doctor_preflight_error(args.json, "resolver", error))?;
-    let probe = ensure_consumer_provider(&bundle)
-        .map_err(|error| ProbeFailure::new(ProbePhase::Provider, error.to_string()))
-        .and_then(|()| {
-            ServeResolver::new(&app, &resolver_config)
-                .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))
-        })
+    let probe = ServeResolver::new(&app, &resolver_config)
+        .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))
         .and_then(|resolver| probe_application(&app, &bundle, resolver, args.probe_path.as_str()));
     let worker_error = probe
         .as_ref()
@@ -1267,7 +763,6 @@ fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         }));
     }
 
-    ensure_consumer_provider(&bundle)?;
     let resolver_config = application_resolver_config(&args.document_root, &args.entry_script)?;
     let resolver = ServeResolver::new(&app, &resolver_config)?;
     let command = bundle.worker_command(&app)?;
@@ -1276,18 +771,6 @@ fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
     let commands = vec![command; workers.get() as usize];
     run_async_serve(args.addr, app, resolver, commands, config)
 }
-
-fn ensure_consumer_provider(bundle: &RuntimeBundle) -> Result<(), Box<dyn Error>> {
-    let provider = bundle.metadata().provenance().provider();
-    if provider != CONSUMER_SPC_PROVIDER {
-        return Err(format!(
-            "this CLI serve path requires provider `{CONSUMER_SPC_PROVIDER}`, found `{provider}`"
-        )
-        .into());
-    }
-    Ok(())
-}
-
 fn run_async_serve(
     address: String,
     app: PathBuf,
@@ -1728,25 +1211,6 @@ fn composer_serve_failure_message(report: &composer::ComposerReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
-
-    #[test]
-    fn bounded_probe_output_keeps_the_limit_and_marks_truncation() {
-        let input = vec![b'x'; PROVIDER_PROBE_OUTPUT_LIMIT + 1];
-
-        let (output, truncated) = read_bounded(Cursor::new(input));
-
-        assert_eq!(output.len(), PROVIDER_PROBE_OUTPUT_LIMIT);
-        assert!(truncated);
-    }
-
-    #[test]
-    fn provider_diagnostics_redact_secret_assignments() {
-        let diagnostic = diagnostic(b"access_token=secret-value detail", false);
-
-        assert!(!diagnostic.contains("secret-value"));
-        assert!(diagnostic.contains("<redacted>"));
-    }
 
     #[test]
     fn json_flags_are_local_to_their_leaf_commands() {
@@ -1803,30 +1267,5 @@ mod tests {
     fn log_level_rejects_invalid_filter_directives() {
         assert!(parse_log_filter("ripht::access=info").is_ok());
         assert!(parse_log_filter("ripht::access=not-a-level").is_err());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn provider_timeout_reaps_the_owned_child() {
-        let mut child = Command::new("sh")
-            .args(["-c", "sleep 60"])
-            .group_spawn()
-            .unwrap();
-
-        let result = wait_for_provider(&mut child, Instant::now(), Path::new("provider"));
-
-        assert!(result.is_err());
-        assert!(child.try_wait().unwrap().is_some());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn provider_timeout_reaps_descendants_and_joins_readers() {
-        let started = Instant::now();
-
-        let result = run_provider_probe(Path::new("sh"), &["-c", "sleep 60 & wait"]);
-
-        assert!(result.is_err());
-        assert!(started.elapsed() < PROVIDER_PROBE_TIMEOUT + Duration::from_secs(5));
     }
 }

@@ -42,7 +42,7 @@ fn write_bundle(root: &Path) {
     }
     fs::write(root.join("prefix/lib/libphp.a"), b"fixture").unwrap();
     fs::write(
-        root.join("prefix/lib/consumer-link-plan.json"),
+        root.join("prefix/lib/ripht-link-plan.json"),
         serde_json::json!({
             "schema_version": 4,
             "target": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH},
@@ -62,7 +62,7 @@ fn write_bundle(root: &Path) {
     .unwrap();
     let link_plan_digest = format!(
         "{:x}",
-        Sha256::digest(fs::read(root.join("prefix/lib/consumer-link-plan.json")).unwrap())
+        Sha256::digest(fs::read(root.join("prefix/lib/ripht-link-plan.json")).unwrap())
     );
     fs::write(root.join("worker"), b"#!/bin/sh\nexit 0\n").unwrap();
     fs::write(root.join("php"), b"#!/bin/sh\nexit 0\n").unwrap();
@@ -137,7 +137,7 @@ fn invalid_link_plan_is_rejected_after_artifact_shape_validation() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     fs::write(
-        temp.path().join("prefix/lib/consumer-link-plan.json"),
+        temp.path().join("prefix/lib/ripht-link-plan.json"),
         r#"{"schema_version":3}"#,
     )
     .unwrap();
@@ -166,7 +166,7 @@ fn a_generation_without_a_link_plan_is_accepted() {
 
     // Remove the plan and the digest that attests to it. Neither is a claim
     // anyone is making any more.
-    fs::remove_file(temp.path().join("prefix/lib/consumer-link-plan.json")).unwrap();
+    fs::remove_file(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
 
     // A prefix with neither carries no directives and no way to derive them,
     // which is a different generation entirely. `php-config` is what makes the

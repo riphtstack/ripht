@@ -59,7 +59,7 @@ fn metadata(link_plan_digest: &str, worker_digest: &str) -> RuntimeProfileMetada
             "6d0e055a2039a08c4f88966ba92b1002ae4639a2b2892b8b4e44531f365e29eb",
         )
         .unwrap(),
-        RuntimeProvenance::new("consumer-spc")
+        RuntimeProvenance::new("test")
             .unwrap()
             .with_link_plan_digest(link_plan_digest)
             .unwrap(),
@@ -84,7 +84,7 @@ fn write_bundle_with_worker_marker(root: &Path, worker_marker: Option<&Path>) {
     }
     fs::write(root.join("prefix/lib/libphp.a"), b"fixture").unwrap();
     fs::write(
-        root.join("prefix/lib/consumer-link-plan.json"),
+        root.join("prefix/lib/ripht-link-plan.json"),
         serde_json::json!({
             "schema_version": 4,
             "target": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH},
@@ -104,7 +104,7 @@ fn write_bundle_with_worker_marker(root: &Path, worker_marker: Option<&Path>) {
     .unwrap();
     let link_plan_digest = format!(
         "{:x}",
-        Sha256::digest(fs::read(root.join("prefix/lib/consumer-link-plan.json")).unwrap())
+        Sha256::digest(fs::read(root.join("prefix/lib/ripht-link-plan.json")).unwrap())
     );
     let smoke_binary = env!("CARGO_BIN_EXE_ripht-host-smoke").replace('\'', "'\\''");
     let marker_line = worker_marker.map_or_else(String::new, |marker| {
@@ -147,92 +147,6 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
             .unwrap(),
     )
     .unwrap();
-}
-
-#[cfg(unix)]
-fn write_provider_fixture(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-
-    let provider = root.join("fake-consumer.sh");
-    let capabilities = root.join("capabilities.json");
-    fs::write(
-        &capabilities,
-        serde_json::json!({
-            "schema": "consumer.build_capabilities",
-            "schema_version": 2,
-            "provider": "consumer",
-            "capability": "runtime-build",
-            "capability_version": 2,
-            "binary": { "version": "0.3.0-alpha.1" },
-            "options": [
-                {"name":"--source","kind":"path","arity":"value","repeatable":false},
-                {"name":"--ripht-source","kind":"path","arity":"value","repeatable":false},
-                {"name":"--php-bin","kind":"path","arity":"value","repeatable":false},
-                {"name":"--composer-bin","kind":"path","arity":"value","repeatable":false},
-                {"name":"--cargo-bin","kind":"path","arity":"value","repeatable":false},
-                {"name":"--rustc-bin","kind":"path","arity":"value","repeatable":false},
-                {"name":"--spc-bin","kind":"path","arity":"value","repeatable":false},
-                {"name":"--target","kind":"enum","arity":"value","repeatable":false,"values":["host"]},
-                {"name":"--profile","kind":"enum","arity":"value","repeatable":false,"values":["debug","release"]},
-                {"name":"--output","kind":"path","arity":"value","repeatable":false},
-                {"name":"--name","kind":"string","arity":"value","repeatable":false},
-                {"name":"--extension","kind":"string","arity":"value","repeatable":true},
-                {"name":"--plan","kind":"flag","arity":"flag","repeatable":false},
-                {"name":"--no-cache","kind":"flag","arity":"flag","repeatable":false},
-                {"name":"--force","kind":"flag","arity":"flag","repeatable":false},
-                {"name":"--allow-dirty","kind":"flag","arity":"flag","repeatable":false}
-            ]
-        })
-        .to_string(),
-    )
-    .unwrap();
-    fs::write(
-        &provider,
-        r#"#!/bin/sh
-set -eu
-printf 'BEGIN\n' >> "$RIPHT_TEST_INVOCATIONS"
-printf '%s\n' "$@" >> "$RIPHT_TEST_INVOCATIONS"
-
-if [ "${1:-}" != "build" ]; then
-    echo "unexpected provider command" >&2
-    exit 2
-fi
-shift
-
-if [ "${1:-}" = "--capabilities" ]; then
-    if [ "${RIPHT_TEST_STALE:-0}" = "1" ]; then
-        echo "unknown Consumer command 'build'" >&2
-        exit 2
-    fi
-    cat "$RIPHT_TEST_CAPABILITIES"
-    exit 0
-fi
-
-output=
-name=default
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        --output) output="$2"; shift 2 ;;
-        --name) name="$2"; shift 2 ;;
-        *) shift ;;
-    esac
-done
-
-touch "$RIPHT_TEST_BUILD_MARKER"
-if [ "${RIPHT_TEST_EMIT_BUNDLE:-0}" = "1" ]; then
-    generation="$output/$name/generations/fixture"
-    mkdir -p "$generation"
-    cp -R "$RIPHT_TEST_FIXTURE"/. "$generation"
-    ln -s generations/fixture "$output/$name/current"
-fi
-"#,
-    )
-    .unwrap();
-    let mut permissions = fs::metadata(&provider).unwrap().permissions();
-    permissions.set_mode(0o755);
-    fs::set_permissions(&provider, permissions).unwrap();
-
-    (provider, capabilities)
 }
 
 #[cfg(unix)]
@@ -960,178 +874,4 @@ fn serve_starts_shutdown_before_an_active_request_finishes() {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "serve exited with {status}");
-}
-
-#[cfg(unix)]
-#[test]
-fn runtime_build_forwards_the_complete_provider_contract_and_loads_the_bundle() {
-    let temp = tempdir().unwrap();
-    let source = temp.path().join("consumer-source");
-    let ripht_source = temp.path().join("ripht-source");
-    let fixture = temp.path().join("fixture");
-    fs::create_dir_all(&source).unwrap();
-    fs::create_dir_all(&ripht_source).unwrap();
-    fs::create_dir_all(&fixture).unwrap();
-    write_bundle(&fixture);
-
-    let (provider, capabilities) = write_provider_fixture(temp.path());
-    let invocations = temp.path().join("invocations.log");
-    let build_marker = temp.path().join("build.marker");
-    let output = temp.path().join("runtime-output");
-    let tool = temp.path().join("tool");
-    fs::write(&tool, "fixture").unwrap();
-
-    let result = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .current_dir(temp.path())
-        .args([
-            "runtime",
-            "build",
-            "--consumer-bin",
-            provider.to_str().unwrap(),
-            "--source",
-            source.to_str().unwrap(),
-            "--ripht-source",
-            ripht_source.to_str().unwrap(),
-            "--output",
-            "runtime-output",
-            "--name",
-            "custom",
-            "--profile",
-            "debug",
-            "--extension",
-            "redis",
-            "--extension",
-            "swoole",
-            "--php-bin",
-            tool.to_str().unwrap(),
-            "--composer-bin",
-            tool.to_str().unwrap(),
-            "--cargo-bin",
-            tool.to_str().unwrap(),
-            "--rustc-bin",
-            tool.to_str().unwrap(),
-            "--spc-bin",
-            tool.to_str().unwrap(),
-            "--target",
-            "host",
-            "--force",
-            "--no-cache",
-            "--allow-dirty",
-        ])
-        .env("RIPHT_TEST_CAPABILITIES", &capabilities)
-        .env("RIPHT_TEST_INVOCATIONS", &invocations)
-        .env("RIPHT_TEST_BUILD_MARKER", &build_marker)
-        .env("RIPHT_TEST_FIXTURE", &fixture)
-        .env("RIPHT_TEST_EMIT_BUNDLE", "1")
-        .output()
-        .unwrap();
-
-    assert!(
-        result.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    assert!(String::from_utf8_lossy(&result.stdout).contains("runtime bundle ready"));
-    assert!(output.join("custom/current").exists());
-    let invocations = fs::read_to_string(invocations).unwrap();
-    assert!(invocations.contains("--capabilities"));
-    assert_eq!(invocations.matches("--capabilities").count(), 1);
-    assert!(invocations.contains("--output\n"));
-    assert!(invocations.contains(&format!("{}\n", output.display())));
-    for flag in [
-        "--source",
-        "--ripht-source",
-        "--profile",
-        "debug",
-        "--target",
-        "host",
-        "--extension",
-        "redis",
-        "swoole",
-        "--php-bin",
-        "--composer-bin",
-        "--cargo-bin",
-        "--rustc-bin",
-        "--spc-bin",
-        "--force",
-        "--no-cache",
-        "--allow-dirty",
-    ] {
-        assert!(
-            invocations.contains(flag),
-            "missing forwarded argument: {flag}"
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn stale_provider_capability_failure_happens_before_build() {
-    let temp = tempdir().unwrap();
-    let source = temp.path().join("consumer-source");
-    let ripht_source = temp.path().join("ripht-source");
-    fs::create_dir_all(&source).unwrap();
-    fs::create_dir_all(&ripht_source).unwrap();
-    let (provider, capabilities) = write_provider_fixture(temp.path());
-    let invocations = temp.path().join("invocations.log");
-    let build_marker = temp.path().join("build.marker");
-
-    let result = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .current_dir(temp.path())
-        .args([
-            "runtime",
-            "build",
-            "--consumer-bin",
-            provider.to_str().unwrap(),
-            "--source",
-            source.to_str().unwrap(),
-            "--ripht-source",
-            ripht_source.to_str().unwrap(),
-        ])
-        .env("RIPHT_TEST_CAPABILITIES", &capabilities)
-        .env("RIPHT_TEST_INVOCATIONS", &invocations)
-        .env("RIPHT_TEST_BUILD_MARKER", &build_marker)
-        .env("RIPHT_TEST_STALE", "1")
-        .output()
-        .unwrap();
-
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("runtime-build capability"));
-    assert!(!build_marker.exists());
-    assert!(!temp.path().join(".ripht/runtime").exists());
-}
-
-#[cfg(unix)]
-#[test]
-fn provider_success_without_a_valid_bundle_is_rejected() {
-    let temp = tempdir().unwrap();
-    let source = temp.path().join("consumer-source");
-    let ripht_source = temp.path().join("ripht-source");
-    fs::create_dir_all(&source).unwrap();
-    fs::create_dir_all(&ripht_source).unwrap();
-    let (provider, capabilities) = write_provider_fixture(temp.path());
-    let invocations = temp.path().join("invocations.log");
-    let build_marker = temp.path().join("build.marker");
-
-    let result = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .current_dir(temp.path())
-        .args([
-            "runtime",
-            "build",
-            "--consumer-bin",
-            provider.to_str().unwrap(),
-            "--source",
-            source.to_str().unwrap(),
-            "--ripht-source",
-            ripht_source.to_str().unwrap(),
-        ])
-        .env("RIPHT_TEST_CAPABILITIES", &capabilities)
-        .env("RIPHT_TEST_INVOCATIONS", &invocations)
-        .env("RIPHT_TEST_BUILD_MARKER", &build_marker)
-        .output()
-        .unwrap();
-
-    assert!(!result.status.success());
-    assert!(build_marker.exists());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid runtime bundle"));
 }

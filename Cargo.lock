@@ -997,7 +997,6 @@ dependencies = [
  "processkit",
  "ripht-php-sapi",
  "ripht-php-worker",
- "semver",
  "serde",
  "serde_json",
  "sha2",
