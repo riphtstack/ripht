@@ -294,3 +294,26 @@ fn symlinked_runtime_metadata_is_rejected() {
         Err(RuntimeBundleError::SymlinkArtifact { .. })
     ));
 }
+
+/// Every worker is told it is a worker, whoever built the generation.
+///
+/// Workers spawn with a cleared environment, so this variable is the only
+/// signal a re-executed binary has that it was started to serve rather than to
+/// run a command line. Gating it on which provider built the generation made
+/// that signal a property of the builder, which it is not.
+#[test]
+fn a_spawned_worker_is_told_it_is_a_worker() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+
+    let bundle = RuntimeBundle::load(temp.path()).expect("bundle loads");
+    let command = bundle.worker_command(temp.path()).expect("worker command");
+
+    assert_eq!(
+        command
+            .environment()
+            .get(ripht_php_worker::WORKER_ENV)
+            .map(String::as_str),
+        Some(ripht_php_worker::WORKER_TOKEN)
+    );
+}

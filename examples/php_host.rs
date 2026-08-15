@@ -104,7 +104,7 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() == Some("--worker") {
+    if ripht_php_worker::is_worker_process() {
         return private_php_worker::run();
     }
 
@@ -175,7 +175,8 @@ async fn serve(
             ..ResolverConfig::default()
         },
     )?;
-    let command = WorkerCommand::new(std::env::current_exe()?)?.arg("--worker");
+    let command = WorkerCommand::new(std::env::current_exe()?)?
+        .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN);
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .queue(NonZeroU32::new(128).ok_or("queue capacity")?)
         .max_requests(NonZeroU32::new(1_000_000).ok_or("request limit")?)

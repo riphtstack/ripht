@@ -284,6 +284,15 @@ impl WorkerCommand {
         self
     }
 
+    /// The environment this command will spawn with.
+    ///
+    /// Workers spawn with a cleared environment, so this map is the whole of
+    /// what a worker process will see.
+    #[must_use]
+    pub fn environment(&self) -> &BTreeMap<String, String> {
+        &self.env
+    }
+
     /// Adds one explicit worker environment value.
     pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.env.insert(name.into(), value.into());

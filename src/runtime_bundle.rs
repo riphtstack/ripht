@@ -10,6 +10,7 @@ use crate::{
     WorkerCommand,
 };
 use ripht_php_sapi::validate_runtime_prefix;
+use ripht_php_worker::{WORKER_ENV, WORKER_TOKEN};
 use sha2::{Digest, Sha256};
 
 const RUNTIME_METADATA_FILE: &str = "ripht-runtime.json";
@@ -130,12 +131,15 @@ impl RuntimeBundle {
         &self,
         application_root: impl Into<PathBuf>,
     ) -> Result<WorkerCommand, RuntimeBundleError> {
-        let mut command = WorkerCommand::from_runtime_bundle(self)
+        // Set unconditionally. Workers spawn with a cleared environment, so
+        // this is the only signal a re-executed binary gets that it was started
+        // to serve rather than to run a command line — and which provider built
+        // the generation says nothing about that.
+        let command = WorkerCommand::from_runtime_bundle(self)
             .map(|command| command.current_dir(application_root.into()))
-            .map_err(RuntimeBundleError::Runtime)?;
-        if self.metadata.provenance().provider() == "consumer-spc" {
-            command = command.env("CONSUMER_INTERNAL_SERVE_WORKER", "serve-worker-v1");
-        }
+            .map_err(RuntimeBundleError::Runtime)?
+            .env(WORKER_ENV, WORKER_TOKEN);
+
         Ok(command)
     }
 

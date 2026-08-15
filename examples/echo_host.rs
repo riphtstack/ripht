@@ -1,7 +1,7 @@
 //! A complete HTTP host with a real worker pool — no PHP required.
 //!
 //! One binary, two roles: run normally it starts `HostRuntime` +
-//! `host_router` and serves HTTP; spawned with `--worker` it becomes the
+//! `host_router` and serves HTTP; re-executed as a worker it becomes the
 //! pool's worker process, speaking the framed protocol over stdin/stdout
 //! and echoing each request back as JSON. This is the full production
 //! wiring; a PHP worker differs only in what runs between `Request` and
@@ -66,7 +66,7 @@ impl RuntimeAdapter<DynamicRequest> for EchoAdapter {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() == Some("--worker") {
+    if ripht_php_worker::is_worker_process() {
         return private_echo_worker::run();
     }
 
@@ -86,8 +86,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let resolver = ServeResolver::new(root.path(), &ResolverConfig::default())?;
 
-    // The pool re-executes THIS binary with --worker for each slot.
-    let command = WorkerCommand::new(std::env::current_exe()?)?.arg("--worker");
+    // The pool re-executes THIS binary for each slot; the engine's own token
+    // is what tells the child which of the two it is.
+    let command = WorkerCommand::new(std::env::current_exe()?)?
+        .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN);
     let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
         .queue(NonZeroU32::new(64).expect("queue"))
         .request_timeout(Duration::from_secs(10))
