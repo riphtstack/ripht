@@ -33,7 +33,7 @@
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ripht_php_sapi::{ResponseHeader, ResponseSink, RiphtSapi, SinkResult, TracePatterns};
 use serde::de::DeserializeOwned;
@@ -62,7 +62,7 @@ pub const WORKER_ENV: &str = "RIPHT_WORKER";
 ///
 /// Versioned so a host and a worker from different builds refuse each other at
 /// the environment rather than midway through a handshake.
-pub const WORKER_TOKEN: &str = "worker-v4";
+pub const WORKER_TOKEN: &str = concat!("worker-v", 4);
 
 /// Whether this process was spawned to serve requests.
 ///
@@ -88,9 +88,12 @@ pub struct WorkerEngine {
 #[non_exhaustive]
 #[derive(Debug, Error)]
 pub enum WorkerError {
-    /// The parent-to-worker stream failed, or carried something unreadable.
-    #[error(transparent)]
-    Protocol(#[from] crate::protocol::ProtocolError),
+    /// Reading the init frame failed, or it carried something unreadable.
+    #[error("reading the worker init frame")]
+    Init(#[source] crate::protocol::ProtocolError),
+    /// Announcing readiness failed.
+    #[error("announcing worker readiness")]
+    Ready(#[source] crate::protocol::ProtocolError),
     /// The stream ended before the init frame.
     #[error("worker input ended before the init frame")]
     MissingInit,
@@ -111,18 +114,32 @@ pub enum WorkerError {
     /// The consumer's bootstrap failed.
     #[error("worker bootstrap failed: {0}")]
     Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// Reading or completing a request failed.
-    #[error(transparent)]
-    Input(#[from] crate::worker_input::WorkerInputError),
+    /// Reading a request, or releasing it after execution, failed.
+    #[error("reading or completing a request")]
+    Input(#[source] crate::worker_input::WorkerInputError),
+    /// The input reader did not shut down cleanly.
+    #[error("shutting down the request reader")]
+    ReaderShutdown(#[source] crate::worker_input::WorkerInputError),
     /// Emitting or completing a response failed.
-    #[error(transparent)]
+    #[error("emitting or completing a response")]
     Response(#[from] crate::worker_response::WorkerResponseError),
     /// PHP execution failed outright, as distinct from returning an error page.
-    #[error("PHP execution failed: {0}")]
-    Execution(#[source] Box<dyn std::error::Error + Send + Sync>),
-    /// A trace selection arrived that the engine refused.
-    #[error("applying the host's trace selection: {0}")]
-    TraceSelection(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("PHP execution failed")]
+    Execution(#[source] ripht_php_sapi::ExecutionError),
+    /// The response to an unmappable request could not be sent.
+    ///
+    /// Names the limit because that is almost always the cause: a response
+    /// buffer smaller than a short plain-text body.
+    #[error(
+        "could not send the {status} response for an unmappable request; the \
+         response buffer limit is {limit} bytes"
+    )]
+    MappingResponse {
+        /// The status the response would have carried.
+        status: u16,
+        /// The configured limit.
+        limit: usize,
+    },
 }
 
 /// Drives one worker process from handshake to clean end of stream.
@@ -185,7 +202,9 @@ where
     /// worker stays available.
     pub fn serve(self) -> Result<(), WorkerError> {
         let mut stdin = io::stdin();
-        let init: WorkerInit<I> = read_frame(&mut stdin)?.ok_or(WorkerError::MissingInit)?;
+        let init: WorkerInit<I> = read_frame(&mut stdin)
+            .map_err(WorkerError::Init)?
+            .ok_or(WorkerError::MissingInit)?;
 
         if init.protocol != PROTOCOL_VERSION {
             return Err(WorkerError::ProtocolVersion {
@@ -198,10 +217,13 @@ where
         let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
         let mut output = SharedOutput::new(protocol_stream().map_err(WorkerError::ProtocolStream)?);
 
-        // Before the ready frame: a worker that announces readiness and then
-        // fails to start has already told the pool it can serve.
+        // Everything that can fail happens before the ready frame. A worker
+        // that announces readiness and then fails to start has already told the
+        // pool it can serve, and the pool has already counted the slot.
         let engine = (self.bootstrap)(init.payload)
             .map_err(|error| WorkerError::Bootstrap(Box::new(error)))?;
+        let input =
+            WorkerInput::<PhpRequestFrame>::spawn(stdin, identity).map_err(WorkerError::Input)?;
 
         write_frame(
             &mut output,
@@ -210,15 +232,28 @@ where
                 identity,
                 runtime: engine.runtime,
             },
-        )?;
+        )
+        .map_err(WorkerError::Ready)?;
 
-        let input = WorkerInput::<PhpRequestFrame>::spawn(stdin, identity)?;
-
-        while let Some(request) = input.next_request()? {
+        while let Some(request) = input.next_request().map_err(WorkerError::Input)? {
             // Before the request, because the engine re-reads its selection at
             // every request boundary and not within one.
-            if let Some(selection) = input.take_trace_selection()? {
-                apply_trace_selection(&engine.sapi, &selection)?;
+            //
+            // A refusal is host input, not worker corruption: a malformed
+            // pattern, one pattern too many, or a worker whose bootstrap never
+            // registered the tracer — the last of which cannot be repaired in
+            // this process and would therefore refuse every selection forever.
+            // Ending the worker over any of them answers its whole queue
+            // `WorkerUnavailable`, and the host resends the same selection to
+            // the replacement, so the second worker dies the same way. The
+            // previous selection stays in force instead.
+            //
+            // Discarded rather than reported because there is nowhere to report
+            // it: the protocol carries no channel for a worker to tell a host a
+            // selection was refused. That gap is real and tracked; answering it
+            // by ending the process is not the fix.
+            if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)? {
+                let _refused = apply_trace_selection(&engine.sapi, selection);
             }
 
             let request_id = request.request_id();
@@ -250,17 +285,28 @@ where
                     let report = engine
                         .sapi
                         .execute_with_sink_and_options(context, sink, options)
-                        .map_err(|error| WorkerError::Execution(Box::new(error)))?;
-                    let completed = input.complete(request_id, request_identity)?;
+                        .map_err(WorkerError::Execution)?;
+                    let completed = input
+                        .complete(request_id, request_identity)
+                        .map_err(WorkerError::Input)?;
 
                     session.complete(report, completed)?;
                 }
                 Err(error) => {
                     let status = mapping_status(error.classification());
 
-                    emit_mapping_response(sink, status);
+                    let mut sink = sink;
 
-                    let completed = input.complete(request_id, request_identity)?;
+                    if !emit_mapping_response(&mut sink, status) {
+                        return Err(WorkerError::MappingResponse {
+                            status,
+                            limit: self.buffer_limit,
+                        });
+                    }
+
+                    let completed = input
+                        .complete(request_id, request_identity)
+                        .map_err(WorkerError::Input)?;
 
                     session.complete_without_execution(
                         WorkerExecutionReport::failure(status),
@@ -270,7 +316,7 @@ where
             }
         }
 
-        input.join()?;
+        input.join().map_err(WorkerError::ReaderShutdown)?;
 
         Ok(())
     }
@@ -281,22 +327,23 @@ where
 /// Empty is not the same as absent: handing an empty include list to the engine
 /// arms recording that then matches nothing, which costs the per-request
 /// selection work and reports an empty tree rather than no tree.
-fn apply_trace_selection(sapi: &RiphtSapi, selection: &TraceSelection) -> Result<(), WorkerError> {
-    let boxed = |error: ripht_php_sapi::TraceError| WorkerError::TraceSelection(Box::new(error));
-
+fn apply_trace_selection(
+    sapi: &RiphtSapi,
+    selection: TraceSelection,
+) -> Result<(), ripht_php_sapi::TraceError> {
     if selection.include.is_empty() && selection.exclude.is_empty() {
-        return sapi.clear_trace_patterns().map_err(boxed);
+        return sapi.clear_trace_patterns();
     }
 
     let mut patterns = TracePatterns::new();
-    for pattern in &selection.include {
-        patterns = patterns.include(pattern.clone());
+    for pattern in selection.include {
+        patterns = patterns.include(pattern);
     }
-    for pattern in &selection.exclude {
-        patterns = patterns.exclude(pattern.clone());
+    for pattern in selection.exclude {
+        patterns = patterns.exclude(pattern);
     }
 
-    sapi.set_trace_patterns(&patterns).map_err(boxed)
+    sapi.set_trace_patterns(&patterns)
 }
 
 /// A request the worker could not turn into an execution is answered, not fatal.
@@ -304,21 +351,22 @@ fn apply_trace_selection(sapi: &RiphtSapi, selection: &TraceSelection) -> Result
 /// The alternative — propagating — kills the process over one bad request and
 /// takes every subsequent request in that worker's queue with it.
 fn mapping_status(class: RequestMapErrorClass) -> u16 {
+    // Exhaustive on purpose. `RequestMapErrorClass` is `#[non_exhaustive]`, but
+    // that binds other crates rather than this one, so a variant added later is
+    // a compile error here — which is where the choice of status belongs.
     match class {
         RequestMapErrorClass::BadRequest => 400,
-        // A class added later is a server-side surprise until it is classified
-        // deliberately, so it reports as one.
-        _ => 500,
+        RequestMapErrorClass::Server => 500,
     }
 }
 
 /// Answers a request that could not be mapped, without running PHP.
 ///
-/// Sink failures are deliberately not surfaced here. The sink records the first
-/// one and completion re-raises it ahead of every other check, so returning it
-/// twice would report the same fault from two places — and the second report
-/// would arrive from a function whose job was the body, not the transport.
-fn emit_mapping_response<W>(mut sink: WorkerResponseSink<W>, status: u16)
+/// Reports whether the response reached the sink. The likely refusal is a
+/// buffer limit smaller than the body, which the sink does not record as a
+/// failure — so without this the response stays open and completion reports a
+/// protocol fault naming neither the limit nor the body.
+fn emit_mapping_response<W>(sink: &mut WorkerResponseSink<W>, status: u16) -> bool
 where
     W: Write + 'static,
 {
@@ -332,11 +380,9 @@ where
         "text/plain; charset=utf-8",
     )];
 
-    if sink.send_headers(status, &headers) == SinkResult::Continue
+    sink.send_headers(status, &headers) == SinkResult::Continue
         && sink.write(body) == SinkResult::Continue
-    {
-        let _ = sink.finish();
-    }
+        && sink.finish() == SinkResult::Continue
 }
 
 /// Reserves stdout for protocol frames and points fd 1 at stderr.
@@ -346,6 +392,15 @@ where
 /// desynchronises it permanently with no way to resynchronise. Duplicating the
 /// descriptor first means frames keep a private channel while everything that
 /// still writes to fd 1 lands on stderr, where a host reads it as diagnostics.
+#[cfg(not(unix))]
+fn protocol_stream() -> io::Result<std::fs::File> {
+    Err(io::Error::other(
+        "reserving a private frame channel needs descriptor duplication, which \
+         this platform does not provide; without it a worker cannot keep PHP \
+         output out of the protocol stream",
+    ))
+}
+
 #[cfg(unix)]
 fn protocol_stream() -> io::Result<std::fs::File> {
     use std::os::fd::FromRawFd;
@@ -374,29 +429,99 @@ fn protocol_stream() -> io::Result<std::fs::File> {
 
 /// One writer, shared between the handshake and every response session.
 ///
-/// Frames are written from the engine thread and from sinks that outlive a
-/// single call, so the descriptor is shared rather than handed over.
+/// Shared rather than handed over because each session needs it and `File` is
+/// not `Clone`. No lock of its own: [`ResponseSink`] carries no `Send` bound,
+/// so a sink cannot leave the thread that made it, and each session already
+/// holds its writer behind a mutex. A second lock here would guard a thread
+/// that cannot exist — and would not guard what matters anyway, since one
+/// frame is three writes and this would release between them.
 #[derive(Clone)]
-struct SharedOutput(Arc<Mutex<std::fs::File>>);
+struct SharedOutput(Arc<std::fs::File>);
 
 impl SharedOutput {
     fn new(output: std::fs::File) -> Self {
-        Self(Arc::new(Mutex::new(output)))
+        Self(Arc::new(output))
     }
 }
 
 impl Write for SharedOutput {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("worker output lock poisoned"))?
-            .write(bytes)
+        (&*self.0).write(bytes)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.0
-            .lock()
-            .map_err(|_| io::Error::other("worker output lock poisoned"))?
-            .flush()
+        (&*self.0).flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The re-exec token names the protocol it belongs to.
+    ///
+    /// Two constants that must agree, in two files: a host and a worker from
+    /// different builds should refuse each other at the environment rather than
+    /// midway through a handshake, which only works if the token moves when the
+    /// protocol does.
+    #[test]
+    fn the_worker_token_names_the_protocol_version() {
+        assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
+    }
+
+    /// Absence of the variable is not a worker, and neither is a wrong value.
+    #[test]
+    fn only_the_exact_token_marks_a_worker_process() {
+        // SAFETY: single-threaded test, and the variable is read by nothing
+        // else in this process.
+        unsafe {
+            std::env::remove_var(WORKER_ENV);
+        }
+        assert!(!is_worker_process());
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(WORKER_ENV, "worker-v3");
+        }
+        assert!(
+            !is_worker_process(),
+            "a token from another protocol is not this worker"
+        );
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(WORKER_ENV, WORKER_TOKEN);
+        }
+        assert!(is_worker_process());
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var(WORKER_ENV);
+        }
+    }
+
+    /// Each class maps to the status a host would send for it.
+    ///
+    /// The match is exhaustive rather than defaulted, so a class added later
+    /// stops the build here instead of silently reporting 500.
+    #[test]
+    fn each_mapping_failure_reports_its_own_status() {
+        assert_eq!(mapping_status(RequestMapErrorClass::BadRequest), 400);
+        assert_eq!(mapping_status(RequestMapErrorClass::Server), 500);
+    }
+
+    /// A response answered without PHP says so, without claiming an abort.
+    ///
+    /// `aborted` would tell a host the client received a partial response. The
+    /// client received all of it; PHP simply never produced it.
+    #[test]
+    fn a_report_for_an_unmappable_request_is_not_an_abort() {
+        let report = WorkerExecutionReport::failure(400);
+
+        assert_eq!(report.status_code, 400);
+        assert_eq!(report.exit_status, 1);
+        assert!(!report.php_success);
+        assert!(!report.aborted, "the response was delivered in full");
+        assert!(report.abort_reason.is_none());
     }
 }

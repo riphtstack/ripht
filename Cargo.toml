@@ -25,12 +25,14 @@ publish = false
 [dependencies]
 axum.workspace = true
 http.workspace = true
-libc = "0.2"
 mime.workspace = true
 ripht-php-sapi.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true
