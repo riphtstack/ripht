@@ -62,6 +62,7 @@
 mod access;
 mod config;
 mod control;
+mod forwarded;
 mod host;
 mod http;
 mod lifecycle;
@@ -84,6 +85,7 @@ pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
     ShutdownRequestError,
 };
+pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
 pub use host::{
     HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
     PhpMessageLevel, PhpResponseEvent, PhpShutdownState, RuntimeAdapter, SharedHostRuntime,
