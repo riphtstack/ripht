@@ -1836,6 +1836,82 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
     }));
 }
 
+/// A host's own status document is still served by the engine's route.
+///
+/// The point of the seam: a host whose status shape is a product contract
+/// keeps that shape, and gives up nothing for it. The request still gets an id
+/// and still lands in the access log as `status`, which is exactly what routing
+/// the path itself would have cost.
+#[tokio::test]
+async fn a_custom_status_body_is_served_and_still_observed() {
+    let prefix = unique_access_prefix("status-body");
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 2, Duration::from_secs(1)),
+            vec![command(&marker)],
+            TestInit {
+                application: "status-body",
+            },
+            resolver_with_access_prefix(&temp, &prefix),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let router_config = HostRouterConfig::new(NonZeroUsize::new(1024 * 1024).expect("body limit"))
+        .with_status_path(format!("{prefix}/_host/status"))
+        .expect("status path")
+        .with_status_body(|status| {
+            serde_json::json!({
+                "contract": 2,
+                "worker_slots": status.workers.len(),
+            })
+        });
+    let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
+
+    let response = request(address, &format!("{prefix}/_host/status")).await;
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let body = response.rsplit("\r\n\r\n").next().expect("body");
+    let body = serde_json::from_str::<serde_json::Value>(body).expect("json body");
+
+    assert_eq!(
+        body["contract"], 2,
+        "the host's document is served, not the engine's"
+    );
+    assert!(
+        body.get("phase").is_none(),
+        "the engine's own fields are replaced, not merged: {body}"
+    );
+
+    let events = access_events_for(&prefix);
+
+    assert_eq!(
+        events.len(),
+        1,
+        "one completion event for the status request"
+    );
+    assert_eq!(
+        events[0].get("route_kind"),
+        Some(&"status".to_string()),
+        "a host-rendered body is still observed as a status route"
+    );
+    assert!(
+        events[0].contains_key("request_id"),
+        "the engine still allocates the request id"
+    );
+}
+
 #[tokio::test]
 async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let temp = TempDir::new().expect("tempdir");

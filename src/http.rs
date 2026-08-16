@@ -44,19 +44,40 @@ use crate::host::OwnedDispatch;
 use crate::protocol::{WorkerControlAction, WorkerResponseFrame};
 use crate::runtime::NoDelayTcpListener;
 use crate::{
-    AdmissionError, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
+    AdmissionError, HostStatus, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
     SharedHostRuntime, StaticPlan, SymlinkPolicy,
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
+/// Renders the status document a host serves at its status path.
+///
+/// The engine owns the route and the engine's own default document. A host
+/// whose status shape is a product contract — one other implementations of the
+/// same product must match — supplies its own renderer instead.
+pub type StatusBody = Arc<dyn Fn(&HostStatus) -> serde_json::Value + Send + Sync>;
+
 /// Validated production router policy.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct HostRouterConfig {
     body_limit: NonZeroUsize,
     response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Option<NonZeroUsize>,
     status_path: Option<String>,
+    status_body: Option<StatusBody>,
+}
+
+impl std::fmt::Debug for HostRouterConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostRouterConfig")
+            .field("body_limit", &self.body_limit)
+            .field("response_buffer_limit", &self.response_buffer_limit)
+            .field("response_buffer_budget", &self.response_buffer_budget)
+            .field("status_path", &self.status_path)
+            .field("status_body", &self.status_body.as_ref().map(|_| "custom"))
+            .finish()
+    }
 }
 
 impl HostRouterConfig {
@@ -69,6 +90,7 @@ impl HostRouterConfig {
                 .expect("default response buffer limit"),
             response_buffer_budget: None,
             status_path: None,
+            status_body: None,
         }
     }
 
@@ -122,6 +144,29 @@ impl HostRouterConfig {
 
         Ok(self)
     }
+
+    /// Replaces the status document with one the host renders itself.
+    ///
+    /// The route stays the engine's: it allocates the request id, observes the
+    /// request as [`RouteKind::Status`], and answers without taking an
+    /// admission permit or dispatching to a worker, so status still reports
+    /// while the pool is saturated. Only the body is the host's.
+    ///
+    /// Without this the engine serves its own document, which describes engine
+    /// state — phase, queue depth, worker slots. A host whose status shape is
+    /// part of its product contract sets its own renderer here rather than
+    /// routing the path itself, which would leave the request unobserved.
+    ///
+    /// Has no effect unless [`Self::with_status_path`] enabled the route.
+    #[must_use]
+    pub fn with_status_body(
+        mut self,
+        body: impl Fn(&HostStatus) -> serde_json::Value + Send + Sync + 'static,
+    ) -> Self {
+        self.status_body = Some(Arc::new(body));
+
+        self
+    }
 }
 
 /// Invalid production router policy.
@@ -171,6 +216,7 @@ struct HostRouterState<I, P, F> {
     body_limit: NonZeroUsize,
     response_buffer_limit: NonZeroUsize,
     response_buffer_budget: Arc<ResponseBufferBudget>,
+    status_body: Option<StatusBody>,
 }
 
 impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
@@ -181,6 +227,7 @@ impl<I, P, F: Clone> Clone for HostRouterState<I, P, F> {
             body_limit: self.body_limit,
             response_buffer_limit: self.response_buffer_limit,
             response_buffer_budget: self.response_buffer_budget.clone(),
+            status_body: self.status_body.clone(),
         }
     }
 }
@@ -292,6 +339,7 @@ where
         body_limit: config.body_limit,
         response_buffer_limit,
         response_buffer_budget: Arc::new(ResponseBufferBudget::new(response_buffer_budget.get())),
+        status_body: config.status_body.clone(),
     };
     let mut router =
         Router::<HostRouterState<I, P, F>>::new().fallback(route_host_request::<I, P, F, A>);
@@ -319,19 +367,22 @@ where
     let observer = AccessObserver::new(request_id, request.method().as_str(), request.uri().path());
     observer.set_route(RouteKind::Status);
     let status = state.runtime.status();
-    let body = serde_json::json!({
-        "phase": format!("{:?}", status.control.phase).to_ascii_lowercase(),
-        "queued": status.queued,
-        "background_failures": status.background_failures,
-        "workers": status.workers.iter().map(|worker| serde_json::json!({
-            "slot_id": worker.slot_id,
-            "generation": worker.generation.get(),
-            "pid": worker.pid,
-            "state": format!("{:?}", worker.state).to_ascii_lowercase(),
-            "request_count": worker.request_count,
-            "last_request_id": worker.last_request_id,
-        })).collect::<Vec<_>>(),
-    })
+    let body = match state.status_body.as_ref() {
+        Some(render) => render(&status),
+        None => serde_json::json!({
+            "phase": format!("{:?}", status.control.phase).to_ascii_lowercase(),
+            "queued": status.queued,
+            "background_failures": status.background_failures,
+            "workers": status.workers.iter().map(|worker| serde_json::json!({
+                "slot_id": worker.slot_id,
+                "generation": worker.generation.get(),
+                "pid": worker.pid,
+                "state": format!("{:?}", worker.state).to_ascii_lowercase(),
+                "request_count": worker.request_count,
+                "last_request_id": worker.last_request_id,
+            })).collect::<Vec<_>>(),
+        }),
+    }
     .to_string();
     observer.mark_dispatch_terminal(None);
     let length = body.len();
@@ -1810,8 +1861,9 @@ mod tests {
             "/status\n",
         ] {
             assert_eq!(
-                config.clone().with_status_path(path),
-                Err(HostRouterConfigError::InvalidStatusPath)
+                config.clone().with_status_path(path).err(),
+                Some(HostRouterConfigError::InvalidStatusPath),
+                "{path} is not one absolute origin path"
             );
         }
 

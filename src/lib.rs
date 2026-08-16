@@ -92,8 +92,8 @@ pub use host::{
     ShutdownOutcome,
 };
 pub use http::{
-    DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, host_router,
-    static_response,
+    DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
+    host_router, static_response,
 };
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
 pub use pool::{
