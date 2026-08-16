@@ -28,6 +28,12 @@ const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
 const DEFAULT_DOCUMENT_ROOT: &str = "public";
 const DEFAULT_ENTRY_SCRIPT: &str = "index.php";
 const DEFAULT_PROBE_PATH: &str = "/";
+/// Largest request body this binary accepts.
+///
+/// Distinct from the response ceiling despite sharing a value: this bounds
+/// what a client may upload, and the response limit bounds what PHP may
+/// return. Naming it keeps a change to one from silently tracking the other.
+const REQUEST_BODY_LIMIT: usize = 128 * 1024 * 1024;
 const APPLICATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
 
@@ -790,7 +796,7 @@ fn run_async_serve(
             Arc::clone(&host),
             || PhpAdapter,
             HostRouterConfig::new(
-                NonZeroUsize::new(128 * 1024 * 1024).expect("nonzero body limit"),
+                NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
             ),
         );
         tracing::info!(
@@ -920,7 +926,7 @@ fn probe_application(
                 move || ProbeAdapter::new(Arc::clone(&completion))
             },
             HostRouterConfig::new(
-                NonZeroUsize::new(128 * 1024 * 1024).expect("nonzero body limit"),
+                NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
             ),
         );
         let operation = execute_probe_request(router, probe_path, completion_rx).await;

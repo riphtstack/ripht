@@ -1,6 +1,6 @@
 # ripht-host
 
-`ripht-host` is the PHP-first host library and `ripht` developer CLI. Use the CLI to build or inspect an immutable Consumer/SPC runtime bundle, validate an application's locked Composer platform through the selected runtime, and serve the application; use the library when embedding the host into another Rust binary.
+`ripht-host` is the PHP-first host library and `ripht` developer CLI. Use the CLI to inspect an immutable runtime bundle, validate an application's locked Composer platform through the selected runtime, and serve the application; use the library when embedding the host into another Rust binary.
 
 The private `ripht-php-worker` bridge owns the framed worker protocol and request/response projection. Applications depend on the host surface; they do not need to implement the worker wire protocol.
 
@@ -15,7 +15,7 @@ Ripht/
 └─ ripht-php-worker/ # private framed worker bridge
 ```
 
-`RIPHT_SOURCE` points at this parent directory. Consumer stages all three packages independently; the worker is not a third published product.
+`RIPHT_SOURCE` points at this parent directory. A consumer stages all three packages together; the worker is not a third published product.
 
 ## API stability
 
@@ -43,23 +43,16 @@ HTTP request
 
 ## Use the CLI
 
-`ripht runtime build` delegates to a compatible Consumer binary that exposes the `build` command. Consumer composes its own server/runtime sources with the explicit Ripht source root; the output path is made absolute before delegation, so Consumer and Ripht select the same runtime store.
-
-```bash
-export CONSUMER_SOURCE=/path/to/Consumer/libs/consumer
-export RIPHT_SOURCE=/path/to/Ripht
-cargo run --bin ripht -- runtime build --consumer-bin consumer --source "$CONSUMER_SOURCE" --ripht-source "$RIPHT_SOURCE" --output .ripht/runtime --name default --allow-dirty
-```
-
-`--allow-dirty` is for local development only. It permits unreproducible source checkouts; omit it when the runtime must be reproducible from clean inputs.
-
-The resulting store is `.ripht/runtime/default/current`. On `runtime build`, `--php-bin`, `--composer-bin`, `--cargo-bin`, `--rustc-bin`, and `--spc-bin` override provider tools; `--no-cache` forces a clean SPC source/buildroot. Ripht requires Consumer's machine-readable runtime-build capability contract, so an older Consumer binary fails before any build work starts.
+The CLI inspects and serves a runtime bundle; it does not produce one. Building
+a bundle is the job of whatever tool composes the PHP prefix, and `ripht`
+accepts any bundle that satisfies the contract below rather than recognising a
+particular producer.
 
 ```bash
 cargo run --bin ripht -- runtime --json --runtime-store .ripht/runtime/default
 ```
 
-`--json` and `--runtime-store` apply to runtime inspection only. `runtime build` accepts its own build options and rejects inspection flags.
+`--json` and `--runtime-store` apply to runtime inspection.
 
 ```bash
 cargo run --locked --bin ripht -- doctor --runtime-store .ripht/runtime/default

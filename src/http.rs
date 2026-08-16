@@ -49,7 +49,13 @@ use crate::{
 };
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
-const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = 128 * 1024 * 1024;
+/// The router's default retained-response ceiling.
+///
+/// Taken from the worker crate rather than restated. The two must agree — a
+/// router that buffers more than a worker will send, or less, turns one side's
+/// limit into the other's truncation — and a shared constant is the only way
+/// that agreement survives someone changing one of them.
+const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = ripht_php_worker::DEFAULT_RESPONSE_BUFFER_LIMIT;
 /// Renders the status document a host serves at its status path.
 ///
 /// The engine owns the route and the engine's own default document. A host

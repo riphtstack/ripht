@@ -29,6 +29,27 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   own direct children and fails open — missing or ambiguous process evidence
   leaves a worker bound rather than rebinding it to the wrong PID.
 
+- Trusted-proxy projection: `TrustedProxies` rewrites a request to reflect what
+  a trusted peer reports, gated on both the peer's address and an explicit
+  allowlist of which forwarded headers that deployment's proxy actually owns.
+  `x-forwarded-for` is read from the right, discarding hops that are themselves
+  trusted, because the common proxy configurations append rather than replace
+  and the leftmost entry is therefore whatever the client chose to send. A
+  forwarded authority carrying userinfo is refused, as are repeated field lines
+  and lists in the three single-value headers. Without this a host behind nginx
+  attributed every request to the proxy.
+- `HostRouterConfig::with_status_body`: a host whose status shape is part of
+  its own product contract renders the document while the engine keeps the
+  route — the request id, the access observation, and answering without an
+  admission permit so status still reports while the pool is saturated.
+- The host no longer recognizes any particular runtime producer. `serve` and
+  `doctor` accept any structurally valid generation, and the `runtime build`
+  subcommand and its provider probe are gone; a generation is validated by its
+  contents rather than by who wrote it. Workers are spawned with a single
+  `RIPHT_WORKER` token rather than a producer-specific one.
+- `expose_php` is off by default, so `X-Powered-By` is not generated rather
+  than stripped afterwards. A host that wants it back sets its own ini entry.
+
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha
 and may change before a stable release.

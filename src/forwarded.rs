@@ -143,7 +143,12 @@ impl ProxyNetwork {
         }
     }
 
-    /// The network in CIDR notation.
+    /// The network in CIDR notation, as it was configured.
+    ///
+    /// Echoes the address it was built from rather than the network base, so
+    /// `10.1.2.3/8` renders as written. That makes it a faithful diagnostic —
+    /// an operator sees the entry they typed — but it is not a normal form,
+    /// and two networks that match identically can render differently.
     #[must_use]
     pub fn as_cidr(&self) -> String {
         format!("{}/{}", self.addr, self.prefix)
@@ -332,6 +337,16 @@ impl TrustedProxies {
             set_authority(headers, authority, projected)?;
         }
 
+        // Gated on the authority, and that pairing is load-bearing rather than
+        // incidental. For HTTP/1.x the worker's scheme check refuses a request
+        // carrying an authority with no scheme, so writing one here without the
+        // other would turn a proxied request into a mapping failure. Both are
+        // absent together on an origin-form request, which is the common case
+        // behind a proxy, and present together on an absolute-form one.
+        //
+        // PHP's own view of TLS does not come through here at all — it follows
+        // the connection metadata set above, so `x-forwarded-proto` still
+        // reaches the application as `HTTPS` on every request shape.
         if authority.is_some()
             && let Some(scheme) = forwarded_proto
         {
@@ -917,6 +932,46 @@ mod tests {
             !loopback().contains("::1".parse().expect("addr")),
             "a native v6 loopback is a different address"
         );
+    }
+
+    /// Scheme and authority are written together or not at all.
+    ///
+    /// The worker refuses an HTTP/1.x request that carries an authority with
+    /// no scheme, so projecting one without the other would turn a proxied
+    /// request into a mapping failure. TLS still reaches PHP either way — it
+    /// travels on the connection, not the authority.
+    #[test]
+    fn a_projected_scheme_never_outlives_its_authority() {
+        for authority in [
+            None,
+            Some("origin.test".parse::<Authority>().expect("authority")),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert("host", HeaderValue::from_static("direct.test"));
+            headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            let mut connection = Some(peer());
+            let mut authority = authority;
+            let mut target_scheme = None;
+
+            standard()
+                .project(
+                    &mut headers,
+                    &mut connection,
+                    &mut authority,
+                    &mut target_scheme,
+                )
+                .expect("projection");
+
+            assert_eq!(
+                authority.is_some(),
+                target_scheme.is_some(),
+                "an authority without a scheme is refused downstream"
+            );
+            assert!(
+                connection.expect("connection").tls(),
+                "the forwarded scheme reaches PHP on the connection regardless"
+            );
+        }
     }
 
     /// A prefix wider than its address family is refused rather than masked.
