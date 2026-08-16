@@ -18,8 +18,10 @@ Ripht/
 └── ripht-php-worker/
 ```
 
-The worker is intentionally a private path dependency. Consumer stages all three
-repositories independently when composing a runtime source tree.
+The worker is intentionally a private path dependency: the wire protocol is an
+implementation detail shared between a host and the workers it spawns, not a
+surface anything else builds against. A consumer stages all three crates
+together when composing a runtime source tree.
 
 ## Verify
 

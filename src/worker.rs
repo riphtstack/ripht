@@ -248,12 +248,19 @@ where
             // the replacement, so the second worker dies the same way. The
             // previous selection stays in force instead.
             //
-            // Discarded rather than reported because there is nowhere to report
-            // it: the protocol carries no channel for a worker to tell a host a
-            // selection was refused. That gap is real and tracked; answering it
-            // by ending the process is not the fix.
+            // The protocol carries no frame for a worker to tell a host that a
+            // selection was refused, and that gap is real. It is not a reason
+            // to stay silent: this worker put its diagnostic stream on fd 1
+            // precisely so anything it says reaches the host, so a refusal is
+            // written there. An operator watching traces that never appear can
+            // then find out why instead of inferring it.
             if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)? {
-                let _refused = apply_trace_selection(&engine.sapi, selection);
+                if let Err(refused) = apply_trace_selection(&engine.sapi, selection) {
+                    eprintln!(
+                        "[ripht-worker] trace selection refused, previous selection still in \
+                         force: {refused}"
+                    );
+                }
             }
 
             let request_id = request.request_id();

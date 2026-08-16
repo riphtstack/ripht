@@ -1,11 +1,18 @@
 #![warn(missing_docs)]
 
-//! Worker-side bridge between Ripht's protocol and public SAPI execution.
+//! The worker side of Ripht: the protocol, and the process that speaks it.
 //!
 //! The crate validates request frames, projects public SAPI request types, and
-//! maps public response, control, and completion-report events into worker
-//! protocol frames. It owns no socket, no host policy, and no consumer
-//! behaviour.
+//! maps response, control, and completion-report events into protocol frames.
+//! It also runs the worker itself — [`PhpWorker`] owns the handshake, the
+//! frame loop, the descriptor arrangement that keeps PHP output out of the
+//! protocol stream, and the request lifecycle around each execution.
+//!
+//! It owns no socket and no host policy: a worker is spawned by a host, reads
+//! frames on the descriptors it inherits, and never decides routing, admission,
+//! or what a response means. What it does decide is everything a correct worker
+//! must do identically no matter who wrote it — which is why the loop lives
+//! here rather than being rewritten by each consumer.
 
 pub mod protocol;
 pub mod request;
