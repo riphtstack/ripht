@@ -37,6 +37,20 @@
   would have been an engine that traced nothing, silently, forever.
 
 ### Changed
+- **`X-Powered-By` is no longer generated.** `expose_php` is `0` among the
+  default ini entries, so PHP does not emit the header rather than something
+  removing it afterwards. A host that wants it back passes its own
+  `ini_entry("expose_php", "1")`; note that the replacing form,
+  `ini_entries`, drops the whole default set including this one.
+- **`sapi_name` is a compatibility contract, not a branding surface.** The
+  value extensions branch on must stay one of `embed`, `cli`, `phpdbg`, or
+  `micro` — Swoole gates every runtime capability on exactly that comparison
+  and silently disables `Swoole\Server`, `Process`, `Event` and the curl hook
+  for anything else, turning `Swoole\Runtime::enableCoroutine()` into a fatal.
+  Branding belongs in `pretty_name` and `server_software`. The default is
+  unchanged pending the engine-thread work that a rename depends on; the
+  constraint is recorded so a future change does not reintroduce the hazard.
+
 - **A staged link plan is now optional.** A prefix needs only ordinary PHP
   install layout — `lib/libphp.a`, the archives beside it, `include/php/` and
   `bin/php-config` — because the linker directives are derived from
