@@ -583,6 +583,8 @@ impl<'sapi> Executor<'sapi> {
 /// `server_context` and a leaked box.
 struct RequestGuard {
     ctx_ptr: *mut ServerContext,
+    trace_session: Option<u64>,
+    reset_trace_state: bool,
 }
 
 impl RequestGuard {
@@ -591,22 +593,41 @@ impl RequestGuard {
     /// `ctx_ptr` must come from `Box::into_raw` and be the pointer currently
     /// stored in `sapi_globals.server_context`.
     unsafe fn new(ctx_ptr: *mut ServerContext) -> Self {
-        // Belt-and-braces against a bailout inside a previous request's
-        // shutdown, which longjmps past the teardown reset. The generation
-        // counter makes a missed reset harmless rather than corrupting, and
-        // makes this second call free.
-        ffi::ripht_tracer_reset();
-        Self { ctx_ptr }
+        let automatic_trace_sessions = super::RESOLVED_CONFIG
+            .get()
+            .is_none_or(|config| config.automatic_trace_sessions);
+        if automatic_trace_sessions {
+            // Belt-and-braces against a bailout inside a previous request's
+            // shutdown, which can skip ordinary trace release. Reset detaches
+            // every surviving Fiber before freeing any session it inherited.
+            ffi::ripht_tracer_reset();
+        }
+        let trace_session = if ffi::ripht_tracer_registered() != 0
+            && automatic_trace_sessions
+        {
+            Some(ffi::ripht_tracer_session_begin())
+                .filter(|session| *session != 0)
+        } else {
+            None
+        };
+
+        Self {
+            ctx_ptr,
+            trace_session,
+            reset_trace_state: automatic_trace_sessions,
+        }
     }
 
     /// Ends the PHP request and reclaims the context on the normal path.
     fn finish(self) -> (Box<ServerContext>, std::ffi::c_int) {
         let ctx_ptr = self.ctx_ptr;
+        let trace_session = self.trace_session;
+        let reset_trace_state = self.reset_trace_state;
         std::mem::forget(self);
 
         // SAFETY: Pointer validity guaranteed by `new`'s contract; `forget`
         // above ensures teardown runs exactly once.
-        unsafe { Self::teardown(ctx_ptr) }
+        unsafe { Self::teardown(ctx_ptr, trace_session, reset_trace_state) }
     }
 
     /// Ends the request, restores between-requests state, and reclaims the
@@ -614,6 +635,8 @@ impl RequestGuard {
     /// status read, context reclaim, global cleanup.
     unsafe fn teardown(
         ctx_ptr: *mut ServerContext,
+        trace_session: Option<u64>,
+        reset_trace_state: bool,
     ) -> (Box<ServerContext>, std::ffi::c_int) {
         ffi::sapi_globals.post_read = 1;
         ffi::php_request_shutdown(std::ptr::null_mut());
@@ -621,23 +644,16 @@ impl RequestGuard {
         ffi::sapi_globals.server_context = std::ptr::null_mut();
 
         // Drained *after* `php_request_shutdown`, deliberately. Destructors and
-        // `register_shutdown_function` callbacks are observed calls and a lot of
-        // framework time hides there; draining earlier truncates the trace at
-        // exactly the wrong boundary. The names were interned into the tracer's
-        // own arena during the request, so they outlive PHP's own frees.
-        let trace = if ffi::ripht_tracer_registered() != 0 {
-            // Close anything still open before reading. A node whose end never
-            // fired still holds its start timestamp, and shipping that as a
-            // duration is worse than reporting a truncated span.
-            ffi::ripht_tracer_finalize();
-            Some(crate::execution::FunctionTrace::drain())
-        } else {
-            None
-        };
-        // Reset here rather than only before the next request: a bailout inside
-        // request shutdown can skip everything after it, and the generation
-        // counter makes a missed reset harmless rather than merely unlikely.
-        ffi::ripht_tracer_reset();
+        // `register_shutdown_function` callbacks remain inside the session, and
+        // finishing detaches every Fiber before the copied storage is released.
+        let trace = trace_session
+            .and_then(crate::execution::FunctionTrace::finish_session);
+        if reset_trace_state {
+            // Reset here rather than only before the next request: a bailout
+            // inside request shutdown can skip ordinary cleanup, and reset
+            // makes the next execution start with no attached Fiber.
+            ffi::ripht_tracer_reset();
+        }
 
         let mut server_ctx = Box::from_raw(ctx_ptr);
         server_ctx.trace = trace;
@@ -661,6 +677,8 @@ impl Drop for RequestGuard {
         // state it protects is already restored by the time any of the
         // fallible work runs.
         let ctx_ptr = self.ctx_ptr;
+        let trace_session = self.trace_session;
+        let reset_trace_state = self.reset_trace_state;
         let caught =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: `ctx_ptr` came from `Box::into_raw` in `new` and is the
@@ -668,7 +686,11 @@ impl Drop for RequestGuard {
                 // `finish` forgets the guard rather than dropping it, so teardown
                 // cannot run twice.
                 unsafe {
-                    let _ = Self::teardown(ctx_ptr);
+                    let _ = Self::teardown(
+                        ctx_ptr,
+                        trace_session,
+                        reset_trace_state,
+                    );
                 }
             }));
 

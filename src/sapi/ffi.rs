@@ -609,31 +609,35 @@ extern "C" {
         method_len: usize,
     ) -> c_int;
 
-    /// Borrows the node array; valid until the next reset.
-    pub fn ripht_tracer_nodes(out: *mut *const ripht_trace_node) -> i32;
+    /// Starts a trace session on the active Zend Fiber. Zero means that Fiber
+    /// is already bound or tracing storage was unavailable.
+    pub fn ripht_tracer_session_begin() -> u64;
 
-    /// Borrows the name arena and its offset table; same lifetime as the nodes.
-    pub fn ripht_tracer_names(
+    /// Closes and detaches one session. Non-zero only on the first finish.
+    pub fn ripht_tracer_session_finish(id: u64) -> c_int;
+
+    /// Releases one session after its data has been copied.
+    pub fn ripht_tracer_session_release(id: u64);
+
+    /// Borrows a completed session's nodes until release.
+    pub fn ripht_tracer_session_nodes(
+        id: u64,
+        out: *mut *const ripht_trace_node,
+    ) -> i32;
+
+    /// Borrows a completed session's name storage until release.
+    pub fn ripht_tracer_session_names(
+        id: u64,
         arena: *mut *const c_char,
         table: *mut *const ripht_trace_name,
     ) -> i32;
 
-    /// Selected calls the tracer could not record.
-    pub fn ripht_tracer_dropped() -> u64;
+    pub fn ripht_tracer_session_dropped(id: u64) -> u64;
+    pub fn ripht_tracer_session_calls(id: u64) -> u64;
+    pub fn ripht_tracer_session_unbalanced(id: u64) -> u64;
 
-    /// Selected calls this request made.
-    pub fn ripht_tracer_calls() -> u64;
-
-    /// Ends that arrived with no matching begin. Exact accounting leaves this
-    /// at zero; non-zero means a pop closed a frame it did not own, which no
-    /// structural property of the tree would reveal.
-    pub fn ripht_tracer_unbalanced() -> u64;
-
-    /// Closes any frame still open, so no node reports a raw start timestamp
-    /// as a duration. Called once at the request boundary, before draining.
-    pub fn ripht_tracer_finalize();
-
-    /// Discards the current tree. O(1) — a generation bump, not a memset.
+    /// Releases every live trace session. Recovery-only: normal execution
+    /// releases one completed session at its request boundary.
     pub fn ripht_tracer_reset();
 
     /// Lowers the ceiling on interned names so the exhaustion path is

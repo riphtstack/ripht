@@ -783,6 +783,16 @@ impl RiphtSapi {
 
     /// Distinguishes why the engine cannot execute, for typed error paths.
     pub(crate) fn engine_ready(&self) -> Result<(), SapiError> {
+        Self::currently_ready()
+    }
+
+    /// Checks a live engine without invoking lazy initialization.
+    ///
+    /// Native callbacks use this for request-local operations such as manual
+    /// trace sessions. Calling `try_instance` there would be wrong before boot:
+    /// it initializes PHP as a side effect instead of reporting that no engine
+    /// exists yet.
+    pub(crate) fn currently_ready() -> Result<(), SapiError> {
         if PHP_INIT_RESULT
             .get()
             .map(Result::is_ok)

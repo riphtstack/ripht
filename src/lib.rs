@@ -96,6 +96,31 @@
 //! discarding the selection, [`RiphtSapi::clear_trace_patterns`] stops, and
 //! [`RiphtSapi::trace_capability`] reports whether the engine can trace at all.
 //!
+//! A persistent interpreter host owns request boundaries itself. Configure
+//! [`SapiConfig::automatic_trace_sessions`] as `false`, then start and finish
+//! an opaque session token inside that host's request callback. Child Fibers
+//! inherit the active token; sibling root Fibers start unbound:
+//!
+//! ```no_run
+//! use ripht_php_sapi::{
+//!     begin_trace_session, finish_trace_session, RiphtSapi, SapiConfig,
+//! };
+//!
+//! RiphtSapi::configure(
+//!     SapiConfig::new()
+//!         .function_tracing(true)
+//!         .automatic_trace_sessions(false),
+//! )?;
+//! let _php = RiphtSapi::try_instance()?;
+//!
+//! // Called from the host's PHP request callback.
+//! let session = begin_trace_session()?;
+//! // ... execute the request's PHP work ...
+//! let trace = finish_trace_session(session)?;
+//! # let _ = trace;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
 //! # Feature flags
 //!
 //! | Feature | Default | Adds |
@@ -142,6 +167,7 @@ pub use sapi::{
 };
 
 pub use execution::{
+    begin_trace_session, discard_trace_session, finish_trace_session,
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
     FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
@@ -156,6 +182,11 @@ pub use execution::{
 /// ```
 pub mod prelude {
     pub use crate::{
+        begin_trace_session, discard_trace_session, finish_trace_session,
+        FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
+        MAX_TRACE_PATTERNS,
+    };
+    pub use crate::{
         finish_current_request, AbortReason, AdapterError,
         BufferedResponseSink, CliRequest, CliRequestError, ExecutionContext,
         ExecutionControl, ExecutionHooks, ExecutionMessage, ExecutionOptions,
@@ -163,10 +194,6 @@ pub mod prelude {
         OutputAction, PhpSapiAdapter, ResponseHeader, ResponseSink, RiphtSapi,
         SapiConfig, SapiError, SinkResult, StreamingCallback,
         StreamingResponseSink, SyslogLevel, WebRequest, WebRequestError,
-    };
-    pub use crate::{
-        FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
-        MAX_TRACE_PATTERNS,
     };
 
     #[cfg(feature = "http")]

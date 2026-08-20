@@ -113,32 +113,36 @@ typedef struct {
     uint32_t len;
 } ripht_trace_name;
 
-/* Borrow the node array. Valid until the next `ripht_tracer_reset`. */
-int32_t ripht_tracer_nodes(const ripht_trace_node **out);
+/* Starts a trace session on the active Fiber and returns its opaque token.
+ *
+ * A child Fiber created while this session is active inherits it. A sibling
+ * root Fiber must start its own session. Zero means the current Fiber was
+ * already bound, observer storage was unavailable, or observer registration
+ * was not completed. */
+uint64_t ripht_tracer_session_begin(void);
 
-/* Borrow the name arena and its offset table. Same lifetime as the nodes. */
-int32_t ripht_tracer_names(const char **arena, const ripht_trace_name **table);
+/* Closes all frames bound to this session, detaches every participating Fiber,
+ * and makes its data available to the reads below. Returns zero for an unknown
+ * or already-finished token. */
+int ripht_tracer_session_finish(uint64_t id);
 
-/* Calls the tracer could not record — node arena full, depth cap exceeded, or
- * the name table full. Reported rather than silently dropped. */
-uint64_t ripht_tracer_dropped(void);
+/* Frees a session after its data has been copied. Releasing an unfinished
+ * session closes and detaches it first, so a host's error path cannot leave a
+ * Fiber pointing into freed storage. */
+void ripht_tracer_session_release(uint64_t id);
 
-/* Calls recorded this request. */
-uint64_t ripht_tracer_calls(void);
+/* Borrow completed-session data. Every pointer remains valid until release;
+ * calls before finish or after release report zero and null output pointers. */
+int32_t ripht_tracer_session_nodes(uint64_t id, const ripht_trace_node **out);
+int32_t ripht_tracer_session_names(uint64_t id, const char **arena,
+                                   const ripht_trace_name **table);
+uint64_t ripht_tracer_session_dropped(uint64_t id);
+uint64_t ripht_tracer_session_calls(uint64_t id);
+uint64_t ripht_tracer_session_unbalanced(uint64_t id);
 
-/* Ends that arrived with no matching begin. Exact frame accounting leaves this
- * at zero; a non-zero value means a pop closed a frame it did not own, which no
- * structural property of the tree would reveal. */
-uint64_t ripht_tracer_unbalanced(void);
-
-/* Closes any frame still open, so no node reports its raw start timestamp as a
- * duration. Call once at the request boundary, before draining. */
-void ripht_tracer_finalize(void);
-
-/* Discards the current request's tree. O(1): a generation counter, not a
- * `memset` of the arenas. That also makes a *missed* reset harmless — stale
- * `zend_function*` keys cannot match in a later generation — which matters
- * because `php_request_shutdown` can bail out past the drain. */
+/* Releases every live session and detaches every Fiber. The normal boundary
+ * releases one completed session; this is the recovery path after a request
+ * shutdown bailout skipped ordinary cleanup. */
 void ripht_tracer_reset(void);
 
 /* Lowers the ceiling on interned names, so the exhaustion path is reachable

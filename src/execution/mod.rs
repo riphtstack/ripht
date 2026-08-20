@@ -30,6 +30,7 @@ pub(crate) use report::ExecutionReportParts;
 pub use result::ExecutionResult;
 pub use sink::{AbortReason, ResponseSink, SinkResult};
 pub use trace::{
+    begin_trace_session, discard_trace_session, finish_trace_session,
     FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
     MAX_TRACE_PATTERNS,
 };

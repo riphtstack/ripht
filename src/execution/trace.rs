@@ -147,23 +147,22 @@ impl FunctionTrace {
             .collect()
     }
 
-    /// Reads whatever the engine recorded for the request that just ended.
+    /// Copies one completed trace session before the C side releases it.
     ///
     /// Two bulk copies, not one call per node: a real request produces tens of
     /// thousands, and per-node FFI plus per-node formatting was the spike's
     /// largest avoidable cost.
-    pub(crate) fn drain() -> Self {
-        // SAFETY: every call below reads process-global tracer state on the
-        // engine thread between requests. The borrowed slices are valid until
-        // the next `ripht_tracer_reset`, and everything is copied before
-        // returning.
+    pub(crate) fn drain_session(session: u64) -> Self {
+        // SAFETY: every call below reads one completed session on the engine
+        // thread. The borrowed slices are valid until that session is released,
+        // and everything is copied before returning.
         unsafe {
-            let calls = ffi::ripht_tracer_calls();
-            let dropped = ffi::ripht_tracer_dropped();
-            let unbalanced = ffi::ripht_tracer_unbalanced();
+            let calls = ffi::ripht_tracer_session_calls(session);
+            let dropped = ffi::ripht_tracer_session_dropped(session);
+            let unbalanced = ffi::ripht_tracer_session_unbalanced(session);
 
             let mut node_ptr = std::ptr::null();
-            let count = ffi::ripht_tracer_nodes(&mut node_ptr);
+            let count = ffi::ripht_tracer_session_nodes(session, &mut node_ptr);
             if count <= 0 || node_ptr.is_null() {
                 return Self {
                     nodes: Vec::new(),
@@ -175,8 +174,11 @@ impl FunctionTrace {
 
             let mut arena_ptr = std::ptr::null();
             let mut table_ptr = std::ptr::null();
-            let name_count =
-                ffi::ripht_tracer_names(&mut arena_ptr, &mut table_ptr);
+            let name_count = ffi::ripht_tracer_session_names(
+                session,
+                &mut arena_ptr,
+                &mut table_ptr,
+            );
 
             // One `Arc<str>` per *distinct* function, built once here; every
             // node then costs a refcount bump rather than an allocation.
@@ -227,6 +229,21 @@ impl FunctionTrace {
                 unbalanced,
             }
         }
+    }
+
+    /// Finalizes, copies, and releases one C-owned session without checking
+    /// engine state. The caller has already established that it is on the
+    /// engine thread.
+    pub(crate) fn finish_session(session: u64) -> Option<Self> {
+        // SAFETY: the caller holds the engine-thread precondition. C refuses
+        // unknown or completed tokens before exposing any borrowed storage.
+        if unsafe { ffi::ripht_tracer_session_finish(session) } == 0 {
+            return None;
+        }
+        let release = TraceSessionRelease(session);
+        let trace = Self::drain_session(session);
+        drop(release);
+        Some(trace)
     }
 
     /// Lowers the ceiling on interned names, so a test can reach the path
@@ -298,6 +315,84 @@ unsafe fn arena_len(table: *const ffi::ripht_trace_name, count: i32) -> usize {
     // because names are appended in order.
     let last = unsafe { &*table.add(count as usize - 1) };
     last.offset as usize + last.len as usize
+}
+
+struct TraceSessionRelease(u64);
+
+impl Drop for TraceSessionRelease {
+    fn drop(&mut self) {
+        // SAFETY: release accepts an opaque C-owned token and is idempotent for
+        // an already-released value. Keeping it in Drop means a Rust allocation
+        // panic while copying cannot retain a session.
+        unsafe { ffi::ripht_tracer_session_release(self.0) };
+    }
+}
+
+/// Starts an interpreter-generic trace session on the active Fiber.
+///
+/// The returned token is opaque. Finish it on the same engine thread with
+/// [`finish_trace_session`], or abandon it with [`discard_trace_session`] from
+/// an error path. A child Fiber created while this session is active inherits
+/// it; a sibling root Fiber starts unbound and needs its own token.
+///
+/// # Errors
+///
+/// [`TraceError::NotRegistered`] when the process booted without tracing;
+/// [`TraceError::SessionUnavailable`] when the Fiber already owns a session or
+/// the bounded session storage could not be acquired.
+pub fn begin_trace_session() -> Result<u64, TraceError> {
+    crate::RiphtSapi::currently_ready()?;
+    // SAFETY: reads a C static after the engine-ready check above.
+    if unsafe { ffi::ripht_tracer_registered() } == 0 {
+        return Err(TraceError::NotRegistered);
+    }
+
+    // SAFETY: `engine_ready` above pins this call to the initialized engine
+    // thread. C records no Rust pointer and returns an opaque integer only.
+    let session = unsafe { ffi::ripht_tracer_session_begin() };
+    if session == 0 {
+        return Err(TraceError::SessionUnavailable);
+    }
+    Ok(session)
+}
+
+/// Copies and releases a trace session that has reached its host boundary.
+///
+/// Finishing detaches every Fiber that inherited the token before the C-owned
+/// storage is released, so a late coroutine cannot append to a freed or a
+/// different request's trace.
+///
+/// # Errors
+///
+/// [`TraceError::UnknownSession`] when the token was already finished,
+/// released, or never belonged to this process.
+pub fn finish_trace_session(session: u64) -> Result<FunctionTrace, TraceError> {
+    crate::RiphtSapi::currently_ready()?;
+    // SAFETY: reads a C static after the engine-ready check above.
+    if unsafe { ffi::ripht_tracer_registered() } == 0 {
+        return Err(TraceError::NotRegistered);
+    }
+
+    FunctionTrace::finish_session(session)
+        .ok_or(TraceError::UnknownSession(session))
+}
+
+/// Closes and discards a trace session without producing a report.
+///
+/// Use this only on a host error path. Ordinary request completion should use
+/// [`finish_trace_session`] so the captured tree remains observable.
+pub fn discard_trace_session(session: u64) -> Result<(), TraceError> {
+    crate::RiphtSapi::currently_ready()?;
+    // SAFETY: reads a C static after the engine-ready check above.
+    if unsafe { ffi::ripht_tracer_registered() } == 0 {
+        return Err(TraceError::NotRegistered);
+    }
+    if session == 0 {
+        return Err(TraceError::UnknownSession(session));
+    }
+    // SAFETY: as above. Release closes an unfinished session before freeing it.
+    unsafe { ffi::ripht_tracer_session_release(session) };
+    Ok(())
 }
 
 /// Which functions to observe.
@@ -386,6 +481,15 @@ pub enum TraceError {
         /// Capacity of one pattern list.
         max: usize,
     },
+
+    /// The active Fiber already belongs to a session, or the tracer could not
+    /// allocate bounded storage for a new one.
+    #[error("trace session unavailable on the active Fiber")]
+    SessionUnavailable,
+
+    /// The host tried to finish a token that is absent or already finished.
+    #[error("trace session {0} is not active")]
+    UnknownSession(u64),
 
     /// The engine refused the call — wrong thread, or not yet started.
     #[error(transparent)]

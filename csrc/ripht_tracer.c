@@ -221,30 +221,24 @@ void ripht_tracer_set_enabled(int enabled) {
     rt_enabled = (enabled != 0);
 }
 
-/* ---- interned names ------------------------------------------------------
+/* ---- trace sessions ------------------------------------------------------
  *
- * Only *selected* functions reach this table, so it stays small even though the
- * engine consults the init handler about every function in the request. Open
- * addressing on the function pointer.
+ * A normal Ripht execution maps PHP's one request onto one trace session. A
+ * persistent Swoole runtime does not: several request coroutines can be alive
+ * inside its one PHP request. The observer therefore never owns a process-wide
+ * tree. A host starts a session on a root Fiber, and a newly-created child Fiber
+ * inherits that session from the Fiber that created it.
  *
- * Slots carry a generation rather than being cleared per request. A `memset` of
- * the table would be 8,192 slots of 16 bytes — 128 KB of writes per request on
- * a path where two nanoseconds per call was worth arguing about, and every byte
- * of it spent on slots the request never touched. It also makes a *missed* reset
- * harmless: a stale `zend_function*` from generation N cannot match in N+1, and
- * `php_request_shutdown` can bail out past the drain.
+ * Session storage is deliberately allocated at session start, never from an
+ * observer callback. The callback path sees only its already-bound Fiber and
+ * that Fiber's already-owned arrays. `calloc` keeps the physical cost
+ * proportional to the trace actually written while retaining fixed upper bounds
+ * and no reallocation in `rt_begin`.
  */
 typedef struct {
     const void *key;
-    uint32_t generation;
     uint32_t name; /* index into rt_name_table */
 } rt_name_slot;
-
-static rt_name_slot *rt_names = NULL;
-static ripht_trace_name *rt_name_table = NULL;
-static char *rt_name_arena = NULL;
-static uint32_t rt_name_count = 0;
-static uint32_t rt_arena_used = 0;
 
 /* Effective ceiling on interned names, defaulting to the table's capacity.
  *
@@ -254,14 +248,13 @@ static uint32_t rt_arena_used = 0;
  * carries the tree's shape when a frame goes unrecorded. */
 static uint32_t rt_name_limit = RT_NAME_SLOTS;
 
-static ripht_trace_node *rt_nodes = NULL;
-static int32_t rt_node_count = 0;
+typedef struct rt_trace_session rt_trace_session;
 
 /* A Fiber owns the frames it entered. A Swoole coroutine can suspend while
  * another coroutine runs, so one process-global stack would make the second
- * coroutine a child of the first one's suspended call. Nodes, names, and
- * limits remain request-wide; only the transient frame bookkeeping is local to
- * the active Fiber. */
+ * coroutine a child of the first one's suspended call. A Fiber belongs to at
+ * most one live trace session; sibling request Fibers stay unbound until their
+ * own host callback starts one. */
 typedef struct rt_fiber_state {
     zend_fiber_context *context; /* NULL only for PHP's main Fiber. */
     /* One entry per entered frame, holding its node index or -1 when it could
@@ -274,8 +267,25 @@ typedef struct rt_fiber_state {
     /* Frames past the depth cap have no stack slot; their ends are absorbed
      * here rather than popping a frame that belongs to this Fiber. */
     uint32_t overflow;
+    rt_trace_session *session;
     struct rt_fiber_state *next;
 } rt_fiber_state;
+
+struct rt_trace_session {
+    uint64_t id;
+    int finished;
+    rt_name_slot *names;
+    ripht_trace_name *name_table;
+    char *name_arena;
+    ripht_trace_node *nodes;
+    uint32_t name_count;
+    uint32_t arena_used;
+    int32_t node_count;
+    uint64_t calls;
+    uint64_t dropped;
+    uint64_t unbalanced;
+    struct rt_trace_session *next;
+};
 
 static rt_fiber_state rt_main_fiber;
 static rt_fiber_state *rt_fibers = NULL;
@@ -283,26 +293,21 @@ static rt_fiber_state *rt_fibers = NULL;
  * that Fiber as the main one would fabricate parentage, so calls are dropped
  * until the next known switch instead. */
 static rt_fiber_state *rt_active_fiber = &rt_main_fiber;
-
-/* Ends with no matching begin. Correct accounting leaves this at zero; it is
- * the observable that makes a mispaired pop testable at all. */
-static uint64_t rt_unbalanced = 0;
-
-static uint32_t rt_generation = 1;
-static uint64_t rt_calls = 0;
-static uint64_t rt_dropped = 0;
+static rt_trace_session *rt_sessions = NULL;
+static uint64_t rt_next_session = 1;
 
 static void rt_fiber_reset(rt_fiber_state *state) {
     state->top = -1;
     state->overflow = 0;
 }
 
-static void rt_fiber_finalize(rt_fiber_state *state, uint64_t now) {
+static void rt_fiber_finalize(rt_fiber_state *state, rt_trace_session *session,
+                              uint64_t now) {
     while (state->top >= 0) {
         int32_t index = state->stack[state->top--];
 
         if (index >= 0) {
-            rt_nodes[index].elapsed_ns = now - rt_nodes[index].elapsed_ns;
+            session->nodes[index].elapsed_ns = now - session->nodes[index].elapsed_ns;
         }
     }
     state->overflow = 0;
@@ -361,7 +366,15 @@ static rt_fiber_state *rt_fiber_for(zend_fiber_context *context) {
 }
 
 static void rt_fiber_init(zend_fiber_context *initializing) {
-    (void) rt_fiber_add(initializing);
+    rt_fiber_state *state = rt_fiber_add(initializing);
+
+    /* Zend notifies while the creating Fiber is still active, making this the
+     * only point at which a child can inherit the request session without any
+     * Swoole-specific knowledge. A sibling created from the unbound main Fiber
+     * deliberately receives NULL. */
+    if (state != NULL && rt_active_fiber != NULL) {
+        state->session = rt_active_fiber->session;
+    }
 }
 
 static void rt_fiber_switch(zend_fiber_context *from, zend_fiber_context *to) {
@@ -380,7 +393,9 @@ static void rt_fiber_destroy(zend_fiber_context *destroying) {
             if (rt_active_fiber == state) {
                 rt_active_fiber = &rt_main_fiber;
             }
-            rt_fiber_finalize(state, rt_now_ns());
+            if (state->session != NULL) {
+                rt_fiber_finalize(state, state->session, rt_now_ns());
+            }
             rt_fiber_release(state);
             free(state);
             return;
@@ -389,20 +404,40 @@ static void rt_fiber_destroy(zend_fiber_context *destroying) {
     }
 }
 
-/* Copies the name into the arena and returns its table index, or -1 when either
- * is full. `Class::method`, because a bare method name is not an identity. */
-static int32_t rt_intern(const zend_function *func) {
+static rt_trace_session *rt_session_find(uint64_t id) {
+    rt_trace_session *session;
+
+    for (session = rt_sessions; session != NULL; session = session->next) {
+        if (session->id == id) {
+            return session;
+        }
+    }
+    return NULL;
+}
+
+static void rt_session_free(rt_trace_session *session) {
+    free(session->names);
+    free(session->name_table);
+    free(session->name_arena);
+    free(session->nodes);
+    free(session);
+}
+
+/* Copies the name into this session's arena and returns its table index, or -1
+ * when either is full. `Class::method`, because a bare method name is not an
+ * identity. */
+static int32_t rt_intern(rt_trace_session *session, const zend_function *func) {
     size_t index = ((uintptr_t) func >> 4) % RT_NAME_SLOTS;
     size_t probe;
 
     for (probe = 0; probe < RT_NAME_SLOTS; probe++) {
         size_t at = (index + probe) % RT_NAME_SLOTS;
-        rt_name_slot *slot = &rt_names[at];
+        rt_name_slot *slot = &session->names[at];
 
-        if (slot->generation == rt_generation && slot->key == func) {
+        if (slot->key == func) {
             return (int32_t) slot->name;
         }
-        if (slot->generation != rt_generation) {
+        if (slot->key == NULL) {
             const zend_string *scope = func->common.scope != NULL
                                            ? func->common.scope->name
                                            : NULL;
@@ -410,11 +445,11 @@ static int32_t rt_intern(const zend_function *func) {
             size_t need = ZSTR_LEN(method) + (scope != NULL ? ZSTR_LEN(scope) + 2 : 0);
             char *out;
 
-            if (rt_name_count >= rt_name_limit
-                || rt_arena_used + need > RT_NAME_ARENA) {
+            if (session->name_count >= rt_name_limit
+                || session->arena_used + need > RT_NAME_ARENA) {
                 return -1;
             }
-            out = rt_name_arena + rt_arena_used;
+            out = session->name_arena + session->arena_used;
             if (scope != NULL) {
                 memcpy(out, ZSTR_VAL(scope), ZSTR_LEN(scope));
                 memcpy(out + ZSTR_LEN(scope), "::", 2);
@@ -423,14 +458,13 @@ static int32_t rt_intern(const zend_function *func) {
                 memcpy(out, ZSTR_VAL(method), ZSTR_LEN(method));
             }
 
-            rt_name_table[rt_name_count].offset = rt_arena_used;
-            rt_name_table[rt_name_count].len = (uint32_t) need;
-            rt_arena_used += (uint32_t) need;
+            session->name_table[session->name_count].offset = session->arena_used;
+            session->name_table[session->name_count].len = (uint32_t) need;
+            session->arena_used += (uint32_t) need;
 
             slot->key = func;
-            slot->generation = rt_generation;
-            slot->name = rt_name_count;
-            return (int32_t) rt_name_count++;
+            slot->name = session->name_count;
+            return (int32_t) session->name_count++;
         }
     }
     return -1;
@@ -438,26 +472,26 @@ static int32_t rt_intern(const zend_function *func) {
 
 static void rt_begin(zend_execute_data *execute_data) {
     rt_fiber_state *fiber = rt_active_fiber;
+    rt_trace_session *session;
     int32_t name;
     int32_t index = -1;
     int32_t parent;
     ripht_trace_node *node;
 
-    rt_calls++;
-
-    /* An observer init can fail to allocate a Fiber state. Keep the failure
-     * visible as truncation, but never borrow another Fiber's stack just to
-     * keep recording. */
-    if (fiber == NULL) {
-        rt_dropped++;
+    /* An observer init can fail to allocate a Fiber state, and boot code may
+     * run outside a host-started trace session. Neither may borrow another
+     * Fiber's session just to keep recording. */
+    if (fiber == NULL || fiber->session == NULL) {
         return;
     }
+    session = fiber->session;
+    session->calls++;
 
     /* Past the depth cap there is no stack slot to push, so the frame is
      * tracked in a counter instead and its end is absorbed there. */
     if (fiber->top + 1 >= RT_MAX_DEPTH) {
         fiber->overflow++;
-        rt_dropped++;
+        session->dropped++;
         return;
     }
 
@@ -466,22 +500,22 @@ static void rt_begin(zend_execute_data *execute_data) {
      * unrecorded. */
     parent = fiber->top >= 0 ? fiber->ancestor[fiber->top] : -1;
 
-    if (rt_node_count < RT_MAX_NODES) {
-        name = rt_intern(execute_data->func);
+    if (session->node_count < RT_MAX_NODES) {
+        name = rt_intern(session, execute_data->func);
         if (name >= 0) {
-            node = &rt_nodes[rt_node_count];
+            node = &session->nodes[session->node_count];
             node->parent = parent;
             node->name = name;
             /* Depth counts recorded frames, so it stays exactly one below the
              * parent's. Using the stack level would count unrecorded frames
              * too and break `depth == parent.depth + 1`. */
-            node->depth = parent >= 0 ? rt_nodes[parent].depth + 1 : 0;
+            node->depth = parent >= 0 ? session->nodes[parent].depth + 1 : 0;
             node->elapsed_ns = rt_now_ns(); /* start; a span after rt_end */
-            index = rt_node_count++;
+            index = session->node_count++;
         }
     }
     if (index < 0) {
-        rt_dropped++;
+        session->dropped++;
     }
     /* Pushed either way. A frame that could not be recorded still occupies a
      * level, and its end still fires. It carries its own ancestor forward so
@@ -502,25 +536,27 @@ static void rt_begin(zend_execute_data *execute_data) {
  */
 static void rt_end(zend_execute_data *execute_data, zval *retval) {
     rt_fiber_state *fiber = rt_active_fiber;
+    rt_trace_session *session;
     int32_t index;
 
     (void) execute_data;
     (void) retval;
 
-    if (fiber == NULL) {
+    if (fiber == NULL || fiber->session == NULL) {
         return;
     }
+    session = fiber->session;
     if (fiber->overflow > 0) {
         fiber->overflow--;
         return;
     }
     if (fiber->top < 0) {
-        rt_unbalanced++;
+        session->unbalanced++;
         return;
     }
     index = fiber->stack[fiber->top--];
     if (index >= 0) {
-        rt_nodes[index].elapsed_ns = rt_now_ns() - rt_nodes[index].elapsed_ns;
+        session->nodes[index].elapsed_ns = rt_now_ns() - session->nodes[index].elapsed_ns;
     }
 }
 
@@ -554,16 +590,11 @@ static zend_observer_fcall_handlers rt_init(zend_execute_data *execute_data) {
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
-static int rt_arenas_alloc(void) {
-    rt_names = calloc(RT_NAME_SLOTS, sizeof(*rt_names));
-    rt_name_table = calloc(RT_NAME_SLOTS, sizeof(*rt_name_table));
-    rt_name_arena = calloc(RT_NAME_ARENA, 1);
-    rt_nodes = calloc(RT_MAX_NODES, sizeof(*rt_nodes));
+static int rt_main_fiber_alloc(void) {
     rt_main_fiber.stack = calloc(RT_MAX_DEPTH, sizeof(*rt_main_fiber.stack));
     rt_main_fiber.ancestor = calloc(RT_MAX_DEPTH, sizeof(*rt_main_fiber.ancestor));
 
-    if (rt_names == NULL || rt_name_table == NULL || rt_name_arena == NULL
-        || rt_nodes == NULL || rt_main_fiber.stack == NULL || rt_main_fiber.ancestor == NULL) {
+    if (rt_main_fiber.stack == NULL || rt_main_fiber.ancestor == NULL) {
         return 0;
     }
     rt_fiber_reset(&rt_main_fiber);
@@ -579,7 +610,7 @@ void ripht_tracer_minit(void) {
     if (!rt_capability) {
         return;
     }
-    if (!rt_arenas_alloc()) {
+    if (!rt_main_fiber_alloc()) {
         ripht_tracer_mshutdown();
         return; /* rt_registered stays 0; Rust turns that into a typed error */
     }
@@ -591,6 +622,7 @@ void ripht_tracer_minit(void) {
 }
 
 void ripht_tracer_mshutdown(void) {
+    ripht_tracer_reset();
     while (rt_fibers != NULL) {
         rt_fiber_state *state = rt_fibers;
 
@@ -598,15 +630,7 @@ void ripht_tracer_mshutdown(void) {
         rt_fiber_release(state);
         free(state);
     }
-    free(rt_names);
-    free(rt_name_table);
-    free(rt_name_arena);
-    free(rt_nodes);
     rt_fiber_release(&rt_main_fiber);
-    rt_names = NULL;
-    rt_name_table = NULL;
-    rt_name_arena = NULL;
-    rt_nodes = NULL;
     rt_main_fiber.context = NULL;
     rt_main_fiber.next = NULL;
     rt_active_fiber = &rt_main_fiber;
@@ -617,69 +641,141 @@ int ripht_tracer_registered(void) {
     return rt_registered;
 }
 
-void ripht_tracer_finalize(void) {
-    uint64_t now = rt_now_ns();
-    rt_fiber_state *state;
+uint64_t ripht_tracer_session_begin(void) {
+    /* A host starts a session from inside its native callback, after Zend has
+     * switched into that callback's Fiber. Observer switch notifications happen
+     * before Zend updates EG(current_fiber_context), so they remain the hot-path
+     * source of truth; at this explicit boundary the current context is settled
+     * and lets us recover if an extension omitted a prior notification. */
+    rt_fiber_state *fiber = rt_fiber_for(EG(current_fiber_context));
+    rt_trace_session *session;
 
-    /* Anything still open when the request ended -- a bailout, or an engine
-     * path that skipped an end -- would otherwise report its raw start
-     * timestamp as a duration. Close them at the boundary so a duration is
-     * always a duration. */
-    rt_fiber_finalize(&rt_main_fiber, now);
-    for (state = rt_fibers; state != NULL; state = state->next) {
-        rt_fiber_finalize(state, now);
+    rt_active_fiber = fiber;
+    if (fiber == NULL || fiber->session != NULL) {
+        return 0;
     }
+    session = calloc(1, sizeof(*session));
+    if (session == NULL) {
+        return 0;
+    }
+    session->names = calloc(RT_NAME_SLOTS, sizeof(*session->names));
+    session->name_table = calloc(RT_NAME_SLOTS, sizeof(*session->name_table));
+    session->name_arena = calloc(RT_NAME_ARENA, 1);
+    session->nodes = calloc(RT_MAX_NODES, sizeof(*session->nodes));
+    if (session->names == NULL || session->name_table == NULL
+        || session->name_arena == NULL || session->nodes == NULL) {
+        rt_session_free(session);
+        return 0;
+    }
+
+    session->id = rt_next_session++;
+    if (session->id == 0) {
+        session->id = rt_next_session++;
+    }
+    session->next = rt_sessions;
+    rt_sessions = session;
+    fiber->session = session;
+    rt_fiber_reset(fiber);
+    return session->id;
+}
+
+int ripht_tracer_session_finish(uint64_t id) {
+    rt_trace_session *session = rt_session_find(id);
+    rt_fiber_state *state;
+    uint64_t now;
+
+    if (session == NULL || session->finished) {
+        return 0;
+    }
+    now = rt_now_ns();
+    if (rt_main_fiber.session == session) {
+        rt_fiber_finalize(&rt_main_fiber, session, now);
+        rt_main_fiber.session = NULL;
+    }
+    for (state = rt_fibers; state != NULL; state = state->next) {
+        if (state->session == session) {
+            rt_fiber_finalize(state, session, now);
+            state->session = NULL;
+        }
+    }
+    session->finished = 1;
+    return 1;
+}
+
+void ripht_tracer_session_release(uint64_t id) {
+    rt_trace_session **link = &rt_sessions;
+
+    while (*link != NULL) {
+        rt_trace_session *session = *link;
+
+        if (session->id == id) {
+            if (!session->finished) {
+                (void) ripht_tracer_session_finish(id);
+            }
+            *link = session->next;
+            rt_session_free(session);
+            return;
+        }
+        link = &session->next;
+    }
+}
+
+int32_t ripht_tracer_session_nodes(uint64_t id, const ripht_trace_node **out) {
+    rt_trace_session *session = rt_session_find(id);
+
+    *out = NULL;
+    if (session == NULL || !session->finished) {
+        return 0;
+    }
+    *out = session->nodes;
+    return session->node_count;
+}
+
+int32_t ripht_tracer_session_names(uint64_t id, const char **arena,
+                                   const ripht_trace_name **table) {
+    rt_trace_session *session = rt_session_find(id);
+
+    *arena = NULL;
+    *table = NULL;
+    if (session == NULL || !session->finished) {
+        return 0;
+    }
+    *arena = session->name_arena;
+    *table = session->name_table;
+    return (int32_t) session->name_count;
+}
+
+uint64_t ripht_tracer_session_dropped(uint64_t id) {
+    rt_trace_session *session = rt_session_find(id);
+    return session != NULL && session->finished ? session->dropped : 0;
+}
+
+uint64_t ripht_tracer_session_calls(uint64_t id) {
+    rt_trace_session *session = rt_session_find(id);
+    return session != NULL && session->finished ? session->calls : 0;
+}
+
+uint64_t ripht_tracer_session_unbalanced(uint64_t id) {
+    rt_trace_session *session = rt_session_find(id);
+    return session != NULL && session->finished ? session->unbalanced : 0;
 }
 
 void ripht_tracer_reset(void) {
     rt_fiber_state *state;
 
-    /* Wrapping to 0 would collide with the value `calloc` left in every
-     * never-used slot, so those slots would read as current-generation with a
-     * NULL key: `rt_intern` would neither match them nor claim them, and would
-     * walk the whole table on every call. Clearing restores the invariant that
-     * an unused slot is claimable. This costs one memset per 2^32 resets. */
-    if (++rt_generation == 0) {
-        if (rt_names != NULL) {
-            memset(rt_names, 0, RT_NAME_SLOTS * sizeof(rt_name_slot));
-        }
-        rt_generation = 1;
-    }
+    while (rt_sessions != NULL) {
+        rt_trace_session *session = rt_sessions;
 
-    rt_node_count = 0;
+        rt_sessions = session->next;
+        rt_session_free(session);
+    }
     rt_fiber_reset(&rt_main_fiber);
+    rt_main_fiber.session = NULL;
     for (state = rt_fibers; state != NULL; state = state->next) {
         rt_fiber_reset(state);
+        state->session = NULL;
     }
     rt_active_fiber = &rt_main_fiber;
-    rt_name_count = 0;
-    rt_arena_used = 0;
-    rt_calls = 0;
-    rt_dropped = 0;
-    rt_unbalanced = 0;
-}
-
-int32_t ripht_tracer_nodes(const ripht_trace_node **out) {
-    *out = rt_nodes;
-    return rt_node_count;
-}
-
-int32_t ripht_tracer_names(const char **arena, const ripht_trace_name **table) {
-    *arena = rt_name_arena;
-    *table = rt_name_table;
-    return (int32_t) rt_name_count;
-}
-
-uint64_t ripht_tracer_dropped(void) {
-    return rt_dropped;
-}
-
-uint64_t ripht_tracer_calls(void) {
-    return rt_calls;
-}
-
-uint64_t ripht_tracer_unbalanced(void) {
-    return rt_unbalanced;
 }
 
 void ripht_tracer_set_name_limit(uint32_t limit) {

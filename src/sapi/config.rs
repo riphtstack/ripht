@@ -115,6 +115,11 @@ pub struct SapiConfig {
     /// changeable at runtime, because the engine re-consults the selection on
     /// every request.
     pub function_tracing: bool,
+    /// Start one trace session around every execute call when tracing is
+    /// registered. Persistent hosts that own request boundaries can disable
+    /// this and use the generic session API from their callbacks. Default:
+    /// `true`.
+    pub automatic_trace_sessions: bool,
     native_functions: Vec<zend_function_entry>,
 }
 
@@ -134,6 +139,7 @@ impl Default for SapiConfig {
             ini_path: None,
             executable_location: None,
             function_tracing: false,
+            automatic_trace_sessions: true,
             native_functions: Vec::new(),
         }
     }
@@ -217,6 +223,17 @@ impl SapiConfig {
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;
+        self
+    }
+
+    /// Controls whether Ripht wraps each execute call in a trace session.
+    ///
+    /// Disable this only for a persistent interpreter host that starts and
+    /// finishes its own sessions. It does not alter observer registration or
+    /// function selection.
+    #[must_use]
+    pub fn automatic_trace_sessions(mut self, enabled: bool) -> Self {
+        self.automatic_trace_sessions = enabled;
         self
     }
 
@@ -344,6 +361,7 @@ impl SapiConfig {
             ini_path,
             executable_location,
             function_tracing: self.function_tracing,
+            automatic_trace_sessions: self.automatic_trace_sessions,
             native_functions,
         })
     }
@@ -362,6 +380,7 @@ pub(crate) struct ResolvedConfig {
     pub ini_path: Option<&'static CStr>,
     pub executable_location: Option<&'static CStr>,
     pub function_tracing: bool,
+    pub automatic_trace_sessions: bool,
     pub native_functions: &'static [zend_function_entry],
 }
 
@@ -445,6 +464,7 @@ mod tests {
             "function tracing must default off: registering costs an unresolved \
              amount per request, and a boot-time decision cannot be walked back"
         );
+        assert!(config.automatic_trace_sessions);
     }
 
     #[test]
@@ -457,6 +477,7 @@ mod tests {
             .ignore_cwd_ini(false)
             .phpinfo_as_text(true)
             .function_tracing(true)
+            .automatic_trace_sessions(false)
             .ini_path("/etc/php.ini")
             .executable_location("/usr/bin/php");
 
@@ -467,6 +488,7 @@ mod tests {
         assert!(!config.ignore_cwd_ini);
         assert!(config.phpinfo_as_text);
         assert!(config.function_tracing);
+        assert!(!config.automatic_trace_sessions);
         assert_eq!(config.ini_path.as_deref(), Some("/etc/php.ini"));
         assert_eq!(
             config
