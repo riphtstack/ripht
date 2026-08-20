@@ -256,26 +256,33 @@ static uint32_t rt_name_limit = RT_NAME_SLOTS;
 
 static ripht_trace_node *rt_nodes = NULL;
 static int32_t rt_node_count = 0;
-/* One entry per *entered* frame, holding the node index or -1 when the frame
- * could not be recorded. Pushing a sentinel rather than skipping is what makes
- * the accounting exact: `end` pops unconditionally and never has to guess which
- * frame it belongs to. */
-static int32_t *rt_stack = NULL;
-static int32_t rt_stack_top = -1;
 
-/* Nearest *recorded* ancestor at each stack level.
- *
- * `rt_stack` holds a frame's own node index, or -1 when it could not be
- * recorded — so it cannot answer "who is this node's parent". Reading the
- * parent straight off the stack top made a node beneath an unrecorded frame a
- * root at non-zero depth, which is not a tree. An unrecorded frame instead
- * passes its own ancestor down, so the recorded shape stays contiguous however
- * many frames between two nodes went unrecorded. */
-static int32_t *rt_ancestor = NULL;
+/* A Fiber owns the frames it entered. A Swoole coroutine can suspend while
+ * another coroutine runs, so one process-global stack would make the second
+ * coroutine a child of the first one's suspended call. Nodes, names, and
+ * limits remain request-wide; only the transient frame bookkeeping is local to
+ * the active Fiber. */
+typedef struct rt_fiber_state {
+    zend_fiber_context *context; /* NULL only for PHP's main Fiber. */
+    /* One entry per entered frame, holding its node index or -1 when it could
+     * not be recorded. The sentinel makes each end an exact pop. */
+    int32_t *stack;
+    /* Nearest recorded ancestor at each stack level. An unrecorded frame
+     * forwards its ancestor so the recorded tree remains contiguous. */
+    int32_t *ancestor;
+    int32_t top;
+    /* Frames past the depth cap have no stack slot; their ends are absorbed
+     * here rather than popping a frame that belongs to this Fiber. */
+    uint32_t overflow;
+    struct rt_fiber_state *next;
+} rt_fiber_state;
 
-/* Frames entered past the depth cap, which have no stack slot at all. Counted
- * so their ends can be absorbed rather than popping somebody else's frame. */
-static uint32_t rt_overflow = 0;
+static rt_fiber_state rt_main_fiber;
+static rt_fiber_state *rt_fibers = NULL;
+/* NULL means an observer callback named an unknown non-main Fiber. Recording
+ * that Fiber as the main one would fabricate parentage, so calls are dropped
+ * until the next known switch instead. */
+static rt_fiber_state *rt_active_fiber = &rt_main_fiber;
 
 /* Ends with no matching begin. Correct accounting leaves this at zero; it is
  * the observable that makes a mispaired pop testable at all. */
@@ -284,6 +291,103 @@ static uint64_t rt_unbalanced = 0;
 static uint32_t rt_generation = 1;
 static uint64_t rt_calls = 0;
 static uint64_t rt_dropped = 0;
+
+static void rt_fiber_reset(rt_fiber_state *state) {
+    state->top = -1;
+    state->overflow = 0;
+}
+
+static void rt_fiber_finalize(rt_fiber_state *state, uint64_t now) {
+    while (state->top >= 0) {
+        int32_t index = state->stack[state->top--];
+
+        if (index >= 0) {
+            rt_nodes[index].elapsed_ns = now - rt_nodes[index].elapsed_ns;
+        }
+    }
+    state->overflow = 0;
+}
+
+static void rt_fiber_release(rt_fiber_state *state) {
+    free(state->stack);
+    free(state->ancestor);
+    state->stack = NULL;
+    state->ancestor = NULL;
+}
+
+static rt_fiber_state *rt_fiber_find(zend_fiber_context *context) {
+    rt_fiber_state *state;
+
+    for (state = rt_fibers; state != NULL; state = state->next) {
+        if (state->context == context) {
+            return state;
+        }
+    }
+    return NULL;
+}
+
+static rt_fiber_state *rt_fiber_add(zend_fiber_context *context) {
+    rt_fiber_state *state = rt_fiber_find(context);
+
+    if (state != NULL) {
+        return state;
+    }
+    state = calloc(1, sizeof(*state));
+    if (state == NULL) {
+        return NULL;
+    }
+    state->stack = calloc(RT_MAX_DEPTH, sizeof(*state->stack));
+    state->ancestor = calloc(RT_MAX_DEPTH, sizeof(*state->ancestor));
+    if (state->stack == NULL || state->ancestor == NULL) {
+        rt_fiber_release(state);
+        free(state);
+        return NULL;
+    }
+    state->context = context;
+    rt_fiber_reset(state);
+    state->next = rt_fibers;
+    rt_fibers = state;
+    return state;
+}
+
+static rt_fiber_state *rt_fiber_for(zend_fiber_context *context) {
+    /* The request's main Fiber has no observer init callback. Every other
+     * Fiber must have registered itself first; falling back would cross-nest
+     * a failed allocation or an unknown engine context into the main tree. */
+    if (context == NULL || context == EG(main_fiber_context)) {
+        return &rt_main_fiber;
+    }
+    return rt_fiber_find(context);
+}
+
+static void rt_fiber_init(zend_fiber_context *initializing) {
+    (void) rt_fiber_add(initializing);
+}
+
+static void rt_fiber_switch(zend_fiber_context *from, zend_fiber_context *to) {
+    (void) from;
+    rt_active_fiber = rt_fiber_for(to);
+}
+
+static void rt_fiber_destroy(zend_fiber_context *destroying) {
+    rt_fiber_state **link = &rt_fibers;
+
+    while (*link != NULL) {
+        rt_fiber_state *state = *link;
+
+        if (state->context == destroying) {
+            *link = state->next;
+            if (rt_active_fiber == state) {
+                rt_active_fiber = &rt_main_fiber;
+            }
+            rt_fiber_finalize(state, rt_now_ns());
+            rt_fiber_release(state);
+            free(state);
+            return;
+        }
+        link = &state->next;
+    }
+}
 
 /* Copies the name into the arena and returns its table index, or -1 when either
  * is full. `Class::method`, because a bare method name is not an identity. */
@@ -333,6 +437,7 @@ static int32_t rt_intern(const zend_function *func) {
 }
 
 static void rt_begin(zend_execute_data *execute_data) {
+    rt_fiber_state *fiber = rt_active_fiber;
     int32_t name;
     int32_t index = -1;
     int32_t parent;
@@ -340,10 +445,18 @@ static void rt_begin(zend_execute_data *execute_data) {
 
     rt_calls++;
 
+    /* An observer init can fail to allocate a Fiber state. Keep the failure
+     * visible as truncation, but never borrow another Fiber's stack just to
+     * keep recording. */
+    if (fiber == NULL) {
+        rt_dropped++;
+        return;
+    }
+
     /* Past the depth cap there is no stack slot to push, so the frame is
      * tracked in a counter instead and its end is absorbed there. */
-    if (rt_stack_top + 1 >= RT_MAX_DEPTH) {
-        rt_overflow++;
+    if (fiber->top + 1 >= RT_MAX_DEPTH) {
+        fiber->overflow++;
         rt_dropped++;
         return;
     }
@@ -351,7 +464,7 @@ static void rt_begin(zend_execute_data *execute_data) {
     /* The nearest recorded ancestor, which is not necessarily the frame
      * directly above: any number of frames between them may have gone
      * unrecorded. */
-    parent = rt_stack_top >= 0 ? rt_ancestor[rt_stack_top] : -1;
+    parent = fiber->top >= 0 ? fiber->ancestor[fiber->top] : -1;
 
     if (rt_node_count < RT_MAX_NODES) {
         name = rt_intern(execute_data->func);
@@ -373,9 +486,9 @@ static void rt_begin(zend_execute_data *execute_data) {
     /* Pushed either way. A frame that could not be recorded still occupies a
      * level, and its end still fires. It carries its own ancestor forward so
      * anything nested below still attaches to the recorded tree. */
-    rt_stack_top++;
-    rt_stack[rt_stack_top] = index;
-    rt_ancestor[rt_stack_top] = index >= 0 ? index : parent;
+    fiber->top++;
+    fiber->stack[fiber->top] = index;
+    fiber->ancestor[fiber->top] = index >= 0 ? index : parent;
 }
 
 /* Pops exactly the frame this end belongs to.
@@ -388,20 +501,24 @@ static void rt_begin(zend_execute_data *execute_data) {
  * path the whole design exists to keep cheap. Exact accounting needs neither.
  */
 static void rt_end(zend_execute_data *execute_data, zval *retval) {
+    rt_fiber_state *fiber = rt_active_fiber;
     int32_t index;
 
     (void) execute_data;
     (void) retval;
 
-    if (rt_overflow > 0) {
-        rt_overflow--;
+    if (fiber == NULL) {
         return;
     }
-    if (rt_stack_top < 0) {
+    if (fiber->overflow > 0) {
+        fiber->overflow--;
+        return;
+    }
+    if (fiber->top < 0) {
         rt_unbalanced++;
         return;
     }
-    index = rt_stack[rt_stack_top--];
+    index = fiber->stack[fiber->top--];
     if (index >= 0) {
         rt_nodes[index].elapsed_ns = rt_now_ns() - rt_nodes[index].elapsed_ns;
     }
@@ -442,13 +559,15 @@ static int rt_arenas_alloc(void) {
     rt_name_table = calloc(RT_NAME_SLOTS, sizeof(*rt_name_table));
     rt_name_arena = calloc(RT_NAME_ARENA, 1);
     rt_nodes = calloc(RT_MAX_NODES, sizeof(*rt_nodes));
-    rt_stack = calloc(RT_MAX_DEPTH, sizeof(*rt_stack));
-    rt_ancestor = calloc(RT_MAX_DEPTH, sizeof(*rt_ancestor));
+    rt_main_fiber.stack = calloc(RT_MAX_DEPTH, sizeof(*rt_main_fiber.stack));
+    rt_main_fiber.ancestor = calloc(RT_MAX_DEPTH, sizeof(*rt_main_fiber.ancestor));
 
     if (rt_names == NULL || rt_name_table == NULL || rt_name_arena == NULL
-        || rt_nodes == NULL || rt_stack == NULL || rt_ancestor == NULL) {
+        || rt_nodes == NULL || rt_main_fiber.stack == NULL || rt_main_fiber.ancestor == NULL) {
         return 0;
     }
+    rt_fiber_reset(&rt_main_fiber);
+    rt_active_fiber = &rt_main_fiber;
     return 1;
 }
 
@@ -465,22 +584,32 @@ void ripht_tracer_minit(void) {
         return; /* rt_registered stays 0; Rust turns that into a typed error */
     }
     zend_observer_fcall_register(rt_init);
+    zend_observer_fiber_init_register(rt_fiber_init);
+    zend_observer_fiber_switch_register(rt_fiber_switch);
+    zend_observer_fiber_destroy_register(rt_fiber_destroy);
     rt_registered = 1;
 }
 
 void ripht_tracer_mshutdown(void) {
+    while (rt_fibers != NULL) {
+        rt_fiber_state *state = rt_fibers;
+
+        rt_fibers = state->next;
+        rt_fiber_release(state);
+        free(state);
+    }
     free(rt_names);
     free(rt_name_table);
     free(rt_name_arena);
     free(rt_nodes);
-    free(rt_stack);
-    free(rt_ancestor);
+    rt_fiber_release(&rt_main_fiber);
     rt_names = NULL;
     rt_name_table = NULL;
     rt_name_arena = NULL;
     rt_nodes = NULL;
-    rt_stack = NULL;
-    rt_ancestor = NULL;
+    rt_main_fiber.context = NULL;
+    rt_main_fiber.next = NULL;
+    rt_active_fiber = &rt_main_fiber;
     rt_registered = 0;
 }
 
@@ -490,22 +619,21 @@ int ripht_tracer_registered(void) {
 
 void ripht_tracer_finalize(void) {
     uint64_t now = rt_now_ns();
+    rt_fiber_state *state;
 
     /* Anything still open when the request ended -- a bailout, or an engine
      * path that skipped an end -- would otherwise report its raw start
      * timestamp as a duration. Close them at the boundary so a duration is
      * always a duration. */
-    while (rt_stack_top >= 0) {
-        int32_t index = rt_stack[rt_stack_top--];
-
-        if (index >= 0) {
-            rt_nodes[index].elapsed_ns = now - rt_nodes[index].elapsed_ns;
-        }
+    rt_fiber_finalize(&rt_main_fiber, now);
+    for (state = rt_fibers; state != NULL; state = state->next) {
+        rt_fiber_finalize(state, now);
     }
-    rt_overflow = 0;
 }
 
 void ripht_tracer_reset(void) {
+    rt_fiber_state *state;
+
     /* Wrapping to 0 would collide with the value `calloc` left in every
      * never-used slot, so those slots would read as current-generation with a
      * NULL key: `rt_intern` would neither match them nor claim them, and would
@@ -519,12 +647,15 @@ void ripht_tracer_reset(void) {
     }
 
     rt_node_count = 0;
-    rt_stack_top = -1;
+    rt_fiber_reset(&rt_main_fiber);
+    for (state = rt_fibers; state != NULL; state = state->next) {
+        rt_fiber_reset(state);
+    }
+    rt_active_fiber = &rt_main_fiber;
     rt_name_count = 0;
     rt_arena_used = 0;
     rt_calls = 0;
     rt_dropped = 0;
-    rt_overflow = 0;
     rt_unbalanced = 0;
 }
 

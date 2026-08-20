@@ -264,6 +264,59 @@ fn requests_do_not_contaminate_each_other() {
     );
 }
 
+/// A suspended Fiber keeps its own frame stack while the caller continues.
+///
+/// `lane_child` suspends while `lane_root` is still open. The main Fiber then
+/// calls `main_between`; a single global stack would attach that call beneath
+/// `lane_child`. When the child resumes, `lane_after` must still attach to
+/// `lane_root`, proving the switch restored the child stack rather than merely
+/// clearing it.
+#[test]
+fn native_fibers_keep_their_frame_ownership_across_suspension() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("FiberTrace\\*"))
+        .expect("patterns");
+    let exec: ExecutionContext = CliRequest::new()
+        .build(php_script_path("trace_fiber.php"))
+        .expect("failed to build Fiber trace fixture");
+    let mut result = php
+        .execute(exec)
+        .expect("Fiber trace fixture execution failed");
+    assert_eq!(result.status_code(), 200);
+    assert_eq!(result.body_string(), "between\nafter\n");
+    let trace = result
+        .take_trace()
+        .expect("a registered tracer must attach a trace");
+
+    let index = |name: &str| {
+        trace
+            .nodes()
+            .iter()
+            .position(|node| node.name.as_ref() == name)
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing {name}; calls={}, dropped={} in {:?}",
+                    trace.calls(),
+                    trace.dropped(),
+                    trace.nodes()
+                )
+            })
+    };
+    let root = index("FiberTrace\\root");
+    let lane_root = index("FiberTrace\\lane_root");
+    let lane_child = index("FiberTrace\\lane_child");
+    let main_between = index("FiberTrace\\main_between");
+    let lane_after = index("FiberTrace\\lane_after");
+
+    assert_eq!(trace.nodes()[root].parent, None);
+    assert_eq!(trace.nodes()[lane_root].parent, None);
+    assert_eq!(trace.nodes()[lane_child].parent, Some(lane_root));
+    assert_eq!(trace.nodes()[main_between].parent, Some(root));
+    assert_eq!(trace.nodes()[lane_after].parent, Some(lane_root));
+    assert_eq!(trace.unbalanced(), 0, "Fiber switching unbalanced frames");
+}
+
 /// A malformed pattern is refused, and refusal leaves nothing half-applied.
 #[test]
 fn a_refused_pattern_clears_the_whole_set() {
