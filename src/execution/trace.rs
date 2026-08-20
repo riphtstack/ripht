@@ -81,6 +81,21 @@ pub struct TraceNode {
     /// Distance from a root, counting only recorded frames, so it is always
     /// exactly one past the parent's.
     pub depth: u32,
+    /// Logical Zend Fiber that entered this call.
+    ///
+    /// A persistent host can correlate it with a runtime-specific coroutine
+    /// identifier at the spawn point. It is intentionally an opaque process-
+    /// local number rather than a Zend pointer.
+    pub fiber: u32,
+}
+
+/// The trace session and logical Fiber attached to the active PHP execution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TraceContext {
+    /// Opaque token for the active session.
+    pub session: u64,
+    /// Process-local logical Fiber identifier for the active call stack.
+    pub fiber: u32,
 }
 
 /// A request's call tree.
@@ -219,6 +234,7 @@ impl FunctionTrace {
                         .map_or_else(|| Arc::clone(&unknown), Arc::clone),
                     elapsed_ns: node.elapsed_ns,
                     depth: node.depth,
+                    fiber: node.fiber,
                 })
                 .collect();
 
@@ -393,6 +409,28 @@ pub fn discard_trace_session(session: u64) -> Result<(), TraceError> {
     // SAFETY: as above. Release closes an unfinished session before freeing it.
     unsafe { ffi::ripht_tracer_session_release(session) };
     Ok(())
+}
+
+/// Reports the trace context attached to the active Zend Fiber.
+///
+/// Persistent hosts use this only to bind their own coroutine identifier to a
+/// trace session. It never starts the engine or creates observer state.
+pub fn current_trace_context() -> Result<Option<TraceContext>, TraceError> {
+    crate::RiphtSapi::currently_ready()?;
+    // SAFETY: reads engine-thread-only tracer state after the ready check.
+    if unsafe { ffi::ripht_tracer_registered() } == 0 {
+        return Err(TraceError::NotRegistered);
+    }
+    // SAFETY: as above. Both fields belong to the active Fiber and are read
+    // together without retaining a C pointer.
+    let context = unsafe {
+        TraceContext {
+            session: ffi::ripht_tracer_active_session(),
+            fiber: ffi::ripht_tracer_active_fiber(),
+        }
+    };
+
+    Ok((context.session != 0 && context.fiber != 0).then_some(context))
 }
 
 /// Which functions to observe.

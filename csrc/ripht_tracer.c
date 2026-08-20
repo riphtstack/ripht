@@ -257,6 +257,7 @@ typedef struct rt_trace_session rt_trace_session;
  * own host callback starts one. */
 typedef struct rt_fiber_state {
     zend_fiber_context *context; /* NULL only for PHP's main Fiber. */
+    uint32_t id;                 /* stable while this Fiber is alive */
     /* One entry per entered frame, holding its node index or -1 when it could
      * not be recorded. The sentinel makes each end an exact pop. */
     int32_t *stack;
@@ -295,6 +296,7 @@ static rt_fiber_state *rt_fibers = NULL;
 static rt_fiber_state *rt_active_fiber = &rt_main_fiber;
 static rt_trace_session *rt_sessions = NULL;
 static uint64_t rt_next_session = 1;
+static uint32_t rt_next_fiber = 2;
 
 static void rt_fiber_reset(rt_fiber_state *state) {
     state->top = -1;
@@ -349,6 +351,10 @@ static rt_fiber_state *rt_fiber_add(zend_fiber_context *context) {
         return NULL;
     }
     state->context = context;
+    state->id = rt_next_fiber++;
+    if (state->id == 0) {
+        state->id = rt_next_fiber++;
+    }
     rt_fiber_reset(state);
     state->next = rt_fibers;
     rt_fibers = state;
@@ -510,6 +516,7 @@ static void rt_begin(zend_execute_data *execute_data) {
              * parent's. Using the stack level would count unrecorded frames
              * too and break `depth == parent.depth + 1`. */
             node->depth = parent >= 0 ? session->nodes[parent].depth + 1 : 0;
+            node->fiber = fiber->id;
             node->elapsed_ns = rt_now_ns(); /* start; a span after rt_end */
             index = session->node_count++;
         }
@@ -598,6 +605,7 @@ static int rt_main_fiber_alloc(void) {
         return 0;
     }
     rt_fiber_reset(&rt_main_fiber);
+    rt_main_fiber.id = 1;
     rt_active_fiber = &rt_main_fiber;
     return 1;
 }
@@ -758,6 +766,18 @@ uint64_t ripht_tracer_session_calls(uint64_t id) {
 uint64_t ripht_tracer_session_unbalanced(uint64_t id) {
     rt_trace_session *session = rt_session_find(id);
     return session != NULL && session->finished ? session->unbalanced : 0;
+}
+
+uint64_t ripht_tracer_active_session(void) {
+    return rt_active_fiber != NULL && rt_active_fiber->session != NULL
+        ? rt_active_fiber->session->id
+        : 0;
+}
+
+uint32_t ripht_tracer_active_fiber(void) {
+    return rt_active_fiber != NULL && rt_active_fiber->session != NULL
+        ? rt_active_fiber->id
+        : 0;
 }
 
 void ripht_tracer_reset(void) {

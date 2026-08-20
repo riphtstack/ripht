@@ -314,6 +314,21 @@ fn native_fibers_keep_their_frame_ownership_across_suspension() {
     assert_eq!(trace.nodes()[lane_child].parent, Some(lane_root));
     assert_eq!(trace.nodes()[main_between].parent, Some(root));
     assert_eq!(trace.nodes()[lane_after].parent, Some(lane_root));
+    assert_ne!(
+        trace.nodes()[lane_root].fiber,
+        trace.nodes()[root].fiber,
+        "the spawned Fiber must keep an identity distinct from its parent"
+    );
+    assert_eq!(
+        trace.nodes()[lane_child].fiber,
+        trace.nodes()[lane_root].fiber,
+        "a Fiber retains its identity across suspension"
+    );
+    assert_eq!(
+        trace.nodes()[lane_after].fiber,
+        trace.nodes()[lane_root].fiber,
+        "a resumed Fiber retains its identity"
+    );
     assert_eq!(trace.unbalanced(), 0, "Fiber switching unbalanced frames");
 }
 

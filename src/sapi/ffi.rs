@@ -254,6 +254,7 @@ pub struct ripht_trace_node {
     pub name: i32,
     pub elapsed_ns: u64,
     pub depth: u32,
+    pub fiber: u32,
 }
 
 /// A name's extent within the contiguous byte arena.
@@ -635,6 +636,9 @@ extern "C" {
     pub fn ripht_tracer_session_dropped(id: u64) -> u64;
     pub fn ripht_tracer_session_calls(id: u64) -> u64;
     pub fn ripht_tracer_session_unbalanced(id: u64) -> u64;
+
+    pub fn ripht_tracer_active_session() -> u64;
+    pub fn ripht_tracer_active_fiber() -> u32;
 
     /// Releases every live trace session. Recovery-only: normal execution
     /// releases one completed session at its request boundary.

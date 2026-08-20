@@ -103,6 +103,7 @@ typedef struct {
     int32_t name;        /* index into the name table below */
     uint64_t elapsed_ns; /* inclusive wall time */
     uint32_t depth;      /* 0 at a root */
+    uint32_t fiber;      /* logical Zend Fiber that entered the call */
 } ripht_trace_node;
 
 /* A name's extent within the contiguous byte arena. Names are interned once per
@@ -139,6 +140,12 @@ int32_t ripht_tracer_session_names(uint64_t id, const char **arena,
 uint64_t ripht_tracer_session_dropped(uint64_t id);
 uint64_t ripht_tracer_session_calls(uint64_t id);
 uint64_t ripht_tracer_session_unbalanced(uint64_t id);
+
+/* The active session and logical Fiber are host correlation points. Both are
+ * zero outside an active trace, so a persistent host can bind its runtime's
+ * coroutine identifier without owning observer state. */
+uint64_t ripht_tracer_active_session(void);
+uint32_t ripht_tracer_active_fiber(void);
 
 /* Releases every live session and detaches every Fiber. The normal boundary
  * releases one completed session; this is the recovery path after a request

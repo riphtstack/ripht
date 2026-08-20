@@ -167,12 +167,12 @@ pub use sapi::{
 };
 
 pub use execution::{
-    begin_trace_session, discard_trace_session, finish_trace_session,
-    AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
-    ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
-    FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
-    SinkResult, StreamingCallback, SyslogLevel, TraceError, TraceNode,
-    TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+    begin_trace_session, current_trace_context, discard_trace_session,
+    finish_trace_session, AbortReason, ExecutionContext, ExecutionControl,
+    ExecutionHooks, ExecutionMessage, ExecutionOptions, ExecutionReport,
+    ExecutionResult, FunctionTrace, NoOpHooks, OutputAction, ResponseHeader,
+    ResponseSink, SinkResult, StreamingCallback, SyslogLevel, TraceContext,
+    TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
 };
 
 /// The types most programs touch, importable in one line.
@@ -182,9 +182,9 @@ pub use execution::{
 /// ```
 pub mod prelude {
     pub use crate::{
-        begin_trace_session, discard_trace_session, finish_trace_session,
-        FunctionTrace, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
-        MAX_TRACE_PATTERNS,
+        begin_trace_session, current_trace_context, discard_trace_session,
+        finish_trace_session, FunctionTrace, TraceContext, TraceError,
+        TraceNode, TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
     };
     pub use crate::{
         finish_current_request, AbortReason, AdapterError,
