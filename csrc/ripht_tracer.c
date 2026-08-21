@@ -654,9 +654,15 @@ uint64_t ripht_tracer_session_begin(void) {
      * switched into that callback's Fiber. Observer switch notifications happen
      * before Zend updates EG(current_fiber_context), so they remain the hot-path
      * source of truth; at this explicit boundary the current context is settled
-     * and lets us recover if an extension omitted a prior notification. */
-    rt_fiber_state *fiber = rt_fiber_for(EG(current_fiber_context));
+     * and lets a persistent host attach the root Fiber if an extension omitted
+     * its observer init notification. */
+    zend_fiber_context *context = EG(current_fiber_context);
+    rt_fiber_state *fiber = rt_fiber_for(context);
     rt_trace_session *session;
+
+    if (fiber == NULL) {
+        fiber = rt_fiber_add(context);
+    }
 
     rt_active_fiber = fiber;
     if (fiber == NULL || fiber->session != NULL) {
