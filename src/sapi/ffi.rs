@@ -252,6 +252,7 @@ impl zend_function_entry {
 pub struct ripht_trace_node {
     pub parent: i32,
     pub name: i32,
+    pub started_ns: u64,
     pub elapsed_ns: u64,
     pub depth: u32,
     pub fiber: u32,
@@ -613,6 +614,9 @@ extern "C" {
     /// Starts a trace session on the active Zend Fiber. Zero means that Fiber
     /// is already bound or tracing storage was unavailable.
     pub fn ripht_tracer_session_begin() -> u64;
+
+    /// Starts a trace session whose storage cannot exceed `max_nodes`.
+    pub fn ripht_tracer_session_begin_limited(max_nodes: u32) -> u64;
 
     /// Closes and detaches one session. Non-zero only on the first finish.
     pub fn ripht_tracer_session_finish(id: u64) -> c_int;

@@ -12,6 +12,7 @@
 //! [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -102,6 +103,7 @@ pub struct TraceContext {
 #[derive(Clone, Debug, Default)]
 pub struct FunctionTrace {
     nodes: Vec<TraceNode>,
+    started_ns: Vec<u64>,
     calls: u64,
     dropped: u64,
     unbalanced: u64,
@@ -112,6 +114,14 @@ impl FunctionTrace {
     #[must_use]
     pub fn nodes(&self) -> &[TraceNode] {
         &self.nodes
+    }
+
+    /// Root-relative monotonic offset for one recorded node.
+    #[must_use]
+    pub fn started_ns(&self, node_index: usize) -> Option<u64> {
+        self.started_ns
+            .get(node_index)
+            .copied()
     }
 
     /// Selected calls the request made, including any the tracer could not
@@ -181,6 +191,7 @@ impl FunctionTrace {
             if count <= 0 || node_ptr.is_null() {
                 return Self {
                     nodes: Vec::new(),
+                    started_ns: Vec::new(),
                     calls,
                     dropped,
                     unbalanced,
@@ -225,21 +236,27 @@ impl FunctionTrace {
             let unknown: Arc<str> = Arc::from("<unknown>");
 
             let raw = std::slice::from_raw_parts(node_ptr, count as usize);
+            let mut started_ns = Vec::with_capacity(raw.len());
             let nodes = raw
                 .iter()
-                .map(|node| TraceNode {
-                    parent: usize::try_from(node.parent).ok(),
-                    name: names
-                        .get(node.name as usize)
-                        .map_or_else(|| Arc::clone(&unknown), Arc::clone),
-                    elapsed_ns: node.elapsed_ns,
-                    depth: node.depth,
-                    fiber: node.fiber,
+                .map(|node| {
+                    started_ns.push(node.started_ns);
+
+                    TraceNode {
+                        parent: usize::try_from(node.parent).ok(),
+                        name: names
+                            .get(node.name as usize)
+                            .map_or_else(|| Arc::clone(&unknown), Arc::clone),
+                        elapsed_ns: node.elapsed_ns,
+                        depth: node.depth,
+                        fiber: node.fiber,
+                    }
                 })
                 .collect();
 
             Self {
                 nodes,
+                started_ns,
                 calls,
                 dropped,
                 unbalanced,
@@ -357,6 +374,33 @@ impl Drop for TraceSessionRelease {
 /// [`TraceError::SessionUnavailable`] when the Fiber already owns a session or
 /// the bounded session storage could not be acquired.
 pub fn begin_trace_session() -> Result<u64, TraceError> {
+    begin_trace_session_limited(
+        NonZeroU32::new(MAX_TRACE_NODES)
+            .expect("trace node maximum is non-zero"),
+    )
+}
+
+/// Starts an interpreter-generic trace session with a host-selected node bound.
+///
+/// The native node, name, and arena allocations all derive from `max_nodes`, so
+/// a host that can only present a small record does not capture a much larger
+/// hidden tree first.
+///
+/// # Errors
+///
+/// [`TraceError::NodeLimitExceedsMaximum`] when the requested bound is larger
+/// than the engine can represent; otherwise the same errors as
+/// [`begin_trace_session`].
+pub fn begin_trace_session_limited(
+    max_nodes: NonZeroU32,
+) -> Result<u64, TraceError> {
+    if max_nodes.get() > MAX_TRACE_NODES {
+        return Err(TraceError::NodeLimitExceedsMaximum {
+            requested: max_nodes.get(),
+            maximum: MAX_TRACE_NODES,
+        });
+    }
+
     crate::RiphtSapi::currently_ready()?;
     // SAFETY: reads a C static after the engine-ready check above.
     if unsafe { ffi::ripht_tracer_registered() } == 0 {
@@ -365,7 +409,8 @@ pub fn begin_trace_session() -> Result<u64, TraceError> {
 
     // SAFETY: `engine_ready` above pins this call to the initialized engine
     // thread. C records no Rust pointer and returns an opaque integer only.
-    let session = unsafe { ffi::ripht_tracer_session_begin() };
+    let session =
+        unsafe { ffi::ripht_tracer_session_begin_limited(max_nodes.get()) };
     if session == 0 {
         return Err(TraceError::SessionUnavailable);
     }
@@ -520,6 +565,17 @@ pub enum TraceError {
         max: usize,
     },
 
+    /// A host requested a node bound larger than the compiled observer limit.
+    #[error(
+        "trace node limit {requested} exceeds the engine maximum {maximum}"
+    )]
+    NodeLimitExceedsMaximum {
+        /// Requested per-session bound.
+        requested: u32,
+        /// Compiled engine ceiling.
+        maximum: u32,
+    },
+
     /// The active Fiber already belongs to a session, or the tracer could not
     /// allocate bounded storage for a new one.
     #[error("trace session unavailable on the active Fiber")]
@@ -556,9 +612,24 @@ mod tests {
         let trace = FunctionTrace::default();
 
         assert!(trace.nodes().is_empty());
+        assert_eq!(trace.started_ns(0), None);
         assert_eq!(trace.calls(), 0);
         assert!(!trace.is_truncated());
         assert!(trace.roots().is_empty());
+    }
+
+    #[test]
+    fn host_node_limit_refuses_values_past_the_compiled_ceiling() {
+        let requested = NonZeroU32::new(MAX_TRACE_NODES + 1)
+            .expect("the compiled ceiling has headroom for this test");
+
+        assert!(matches!(
+            begin_trace_session_limited(requested),
+            Err(TraceError::NodeLimitExceedsMaximum {
+                requested: value,
+                maximum: MAX_TRACE_NODES,
+            }) if value == requested.get()
+        ));
     }
 
     /// The Rust mirror of the C node must agree byte for byte.

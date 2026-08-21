@@ -101,6 +101,7 @@ int ripht_tracer_selects(const char *scope, size_t scope_len, const char *method
 typedef struct {
     int32_t parent;      /* index of the nearest recorded ancestor, or -1 */
     int32_t name;        /* index into the name table below */
+    uint64_t started_ns; /* offset from the session's monotonic start */
     uint64_t elapsed_ns; /* inclusive wall time */
     uint32_t depth;      /* 0 at a root */
     uint32_t fiber;      /* logical Zend Fiber that entered the call */
@@ -121,6 +122,10 @@ typedef struct {
  * already bound, observer storage was unavailable, or observer registration
  * was not completed. */
 uint64_t ripht_tracer_session_begin(void);
+
+/* Starts a session whose node, name, and arena storage all share this bound.
+ * Zero is refused, as is a value above the engine maximum. */
+uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes);
 
 /* Closes all frames bound to this session, detaches every participating Fiber,
  * and makes its data available to the reads below. Returns zero for an unknown

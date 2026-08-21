@@ -274,11 +274,16 @@ typedef struct rt_fiber_state {
 
 struct rt_trace_session {
     uint64_t id;
+    uint64_t started_ns;
     int finished;
     rt_name_slot *names;
     ripht_trace_name *name_table;
     char *name_arena;
     ripht_trace_node *nodes;
+    uint32_t node_capacity;
+    uint32_t name_capacity;
+    uint32_t name_slots;
+    uint32_t arena_capacity;
     uint32_t name_count;
     uint32_t arena_used;
     int32_t node_count;
@@ -433,11 +438,11 @@ static void rt_session_free(rt_trace_session *session) {
  * when either is full. `Class::method`, because a bare method name is not an
  * identity. */
 static int32_t rt_intern(rt_trace_session *session, const zend_function *func) {
-    size_t index = ((uintptr_t) func >> 4) % RT_NAME_SLOTS;
+    size_t index = ((uintptr_t) func >> 4) % session->name_slots;
     size_t probe;
 
-    for (probe = 0; probe < RT_NAME_SLOTS; probe++) {
-        size_t at = (index + probe) % RT_NAME_SLOTS;
+    for (probe = 0; probe < session->name_slots; probe++) {
+        size_t at = (index + probe) % session->name_slots;
         rt_name_slot *slot = &session->names[at];
 
         if (slot->key == func) {
@@ -452,7 +457,8 @@ static int32_t rt_intern(rt_trace_session *session, const zend_function *func) {
             char *out;
 
             if (session->name_count >= rt_name_limit
-                || session->arena_used + need > RT_NAME_ARENA) {
+                || session->name_count >= session->name_capacity
+                || session->arena_used + need > session->arena_capacity) {
                 return -1;
             }
             out = session->name_arena + session->arena_used;
@@ -506,7 +512,7 @@ static void rt_begin(zend_execute_data *execute_data) {
      * unrecorded. */
     parent = fiber->top >= 0 ? fiber->ancestor[fiber->top] : -1;
 
-    if (session->node_count < RT_MAX_NODES) {
+    if (session->node_count < (int32_t) session->node_capacity) {
         name = rt_intern(session, execute_data->func);
         if (name >= 0) {
             node = &session->nodes[session->node_count];
@@ -518,6 +524,7 @@ static void rt_begin(zend_execute_data *execute_data) {
             node->depth = parent >= 0 ? session->nodes[parent].depth + 1 : 0;
             node->fiber = fiber->id;
             node->elapsed_ns = rt_now_ns(); /* start; a span after rt_end */
+            node->started_ns = node->elapsed_ns - session->started_ns;
             index = session->node_count++;
         }
     }
@@ -650,6 +657,10 @@ int ripht_tracer_registered(void) {
 }
 
 uint64_t ripht_tracer_session_begin(void) {
+    return ripht_tracer_session_begin_limited(RT_MAX_NODES);
+}
+
+uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes) {
     /* A host starts a session from inside its native callback, after Zend has
      * switched into that callback's Fiber. Observer switch notifications happen
      * before Zend updates EG(current_fiber_context), so they remain the hot-path
@@ -665,17 +676,23 @@ uint64_t ripht_tracer_session_begin(void) {
     }
 
     rt_active_fiber = fiber;
-    if (fiber == NULL || fiber->session != NULL) {
+    if (max_nodes == 0 || max_nodes > RT_MAX_NODES
+        || fiber == NULL || fiber->session != NULL) {
         return 0;
     }
     session = calloc(1, sizeof(*session));
     if (session == NULL) {
         return 0;
     }
-    session->names = calloc(RT_NAME_SLOTS, sizeof(*session->names));
-    session->name_table = calloc(RT_NAME_SLOTS, sizeof(*session->name_table));
-    session->name_arena = calloc(RT_NAME_ARENA, 1);
-    session->nodes = calloc(RT_MAX_NODES, sizeof(*session->nodes));
+    session->node_capacity = max_nodes;
+    session->name_capacity = max_nodes < RT_NAME_SLOTS ? max_nodes : RT_NAME_SLOTS;
+    session->name_slots = session->name_capacity;
+    session->arena_capacity = session->name_capacity * RT_NAME_BYTES;
+    session->started_ns = rt_now_ns();
+    session->names = calloc(session->name_slots, sizeof(*session->names));
+    session->name_table = calloc(session->name_capacity, sizeof(*session->name_table));
+    session->name_arena = calloc(session->arena_capacity, 1);
+    session->nodes = calloc(session->node_capacity, sizeof(*session->nodes));
     if (session->names == NULL || session->name_table == NULL
         || session->name_arena == NULL || session->nodes == NULL) {
         rt_session_free(session);
