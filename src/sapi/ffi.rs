@@ -621,8 +621,9 @@ extern "C" {
     /// Closes and detaches one session. Non-zero only on the first finish.
     pub fn ripht_tracer_session_finish(id: u64) -> c_int;
 
-    /// Releases one session after its data has been copied.
-    pub fn ripht_tracer_session_release(id: u64);
+    /// Releases one session after its data has been copied. Non-zero only
+    /// when the opaque token named a live session.
+    pub fn ripht_tracer_session_release(id: u64) -> c_int;
 
     /// Borrows a completed session's nodes until release.
     pub fn ripht_tracer_session_nodes(

@@ -134,8 +134,9 @@ int ripht_tracer_session_finish(uint64_t id);
 
 /* Frees a session after its data has been copied. Releasing an unfinished
  * session closes and detaches it first, so a host's error path cannot leave a
- * Fiber pointing into freed storage. */
-void ripht_tracer_session_release(uint64_t id);
+ * Fiber pointing into freed storage. Returns non-zero only when it released
+ * a live session. */
+int32_t ripht_tracer_session_release(uint64_t id);
 
 /* Borrow completed-session data. Every pointer remains valid until release;
  * calls before finish or after release report zero and null output pointers. */

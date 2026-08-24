@@ -17,7 +17,7 @@
 use std::ffi::CString;
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock};
 use std::thread::ThreadId;
 
 use thiserror::Error;
@@ -53,56 +53,165 @@ pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
 /// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
 static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
 
-/// Thread currently pinned to the engine, with a liveness sentinel. The
-/// non-ZTS engine stores request state in process globals, so PHP calls must
-/// stay on one thread at a time; the `!Send`/`!Sync` handle marker cannot
-/// stop a second thread from minting its own handle, which is why this is
-/// checked at runtime. The pin follows the sentinel, not process lifetime:
-/// while the pinned thread lives, other threads are refused; once it has
-/// provably exited (its thread-local sentinel dropped), the next caller
-/// re-pins between requests. A dead thread cannot hold an active request —
-/// requests run synchronously on the pinned thread and the request guard
-/// restores between-requests state even on unwind — so migration is safe.
-/// This also keeps serial test harnesses working: libtest runs each test on
-/// a fresh thread even with `--test-threads=1`.
-static THREAD_PIN: Mutex<Option<(ThreadId, Weak<()>)>> = Mutex::new(None);
-
-thread_local! {
-    /// Dropped when the thread exits, killing the `Weak` in [`THREAD_PIN`].
-    static THREAD_LIVENESS: Arc<()> = Arc::new(());
+/// Which thread, if any, is inside the engine right now.
+///
+/// The non-ZTS engine keeps request state in process globals, so two threads
+/// executing engine code at once corrupts it. What that requires is *mutual
+/// exclusion*, not thread affinity — and the difference matters, because a
+/// coroutine host hands one logical execution between OS threads as it runs.
+/// Swoole creates a thread per coroutine and serializes PHP across them, so an
+/// affinity check refuses every callback it makes while a exclusion check
+/// admits exactly the ones that are safe.
+///
+/// Ripht enforces the half it can see: no two threads inside Ripht's own code.
+/// That PHP itself is serialized is the host's contract — Ripht does not drive
+/// PHP's scheduler and cannot observe it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Occupancy {
+    /// No execution in flight. Any thread may claim it. Safe because non-ZTS
+    /// globals are process-wide rather than thread-affine.
+    Idle,
+    /// A thread is running engine code. `depth` counts same-thread re-entry;
+    /// any other thread is refused, because that is provable concurrency.
+    InRipht { carrier: ThreadId, depth: u32 },
+    /// Control has been handed to PHP and Ripht is touching nothing. A native
+    /// arriving here is, by the host contract, carrying this same execution.
+    InPhp,
 }
 
-/// True on the pinned thread, pinning the caller when the slot is free or
-/// the previously pinned thread has exited.
+static OCCUPANCY: Mutex<Occupancy> = Mutex::new(Occupancy::Idle);
+
+/// Locks [`OCCUPANCY`], ignoring poison.
 ///
-/// Both arms consult liveness, not just thread identity: a thread in TLS
-/// teardown has already dropped its sentinel, and authorizing it on identity
-/// alone would overlap with another thread re-pinning against the same dead
-/// `Weak` — two threads authorized against non-ZTS globals at once. A caller
-/// whose own sentinel is gone is refused, and re-pinning uses `try_with` so
-/// TLS destruction gets a clean refusal instead of a panic.
-pub(crate) fn on_init_thread() -> bool {
-    let current = std::thread::current().id();
-    let mut pin = THREAD_PIN
+/// A poisoned lock means some thread panicked mid-transition. The state itself
+/// is a plain enum that is always readable, and refusing every later entry
+/// would turn one panic into a dead engine. `Drop` also runs through here, and
+/// `Drop` must not panic — a panic crossing a PHP/C frame is undefined
+/// behavior.
+fn occupancy() -> std::sync::MutexGuard<'static, Occupancy> {
+    OCCUPANCY
         .lock()
-        .expect("thread pin lock");
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
-    if let Some((thread, liveness)) = pin.as_ref() {
-        if *thread == current {
-            return liveness.upgrade().is_some();
+/// Holds the engine for one thread until dropped.
+///
+/// Restores the state the entry displaced, so a native entered from
+/// [`Occupancy::InPhp`] returns the engine to `InPhp` rather than to `Idle` and
+/// leaves the surrounding execution intact.
+#[must_use = "the engine is released as soon as this guard drops"]
+pub(crate) struct EngineEntry {
+    from_php: bool,
+}
+
+impl Drop for EngineEntry {
+    fn drop(&mut self) {
+        let mut state = occupancy();
+
+        *state = match *state {
+            Occupancy::InRipht { carrier, depth } if depth > 1 => {
+                Occupancy::InRipht {
+                    carrier,
+                    depth: depth - 1,
+                }
+            }
+            _ if self.from_php => Occupancy::InPhp,
+            _ => Occupancy::Idle,
+        };
+    }
+}
+
+/// Which side of the boundary an entry arrives from.
+///
+/// The distinction is load-bearing. An execution already handed to PHP must
+/// refuse a *new* execution — two would run PHP at once — while still
+/// admitting the callbacks PHP itself makes, which are that same execution
+/// arriving on whatever thread the host is carrying it with.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum EntryKind {
+    /// Starts or ends a span: `instance`, the `execute*` family, `shutdown`.
+    Outer,
+    /// Arrives from inside PHP: native callbacks and request finalization.
+    Inner,
+}
+
+/// Claims the engine for the calling thread.
+///
+/// # Errors
+///
+/// [`SapiError::WrongThread`] when another thread is inside engine code, and
+/// for an [`EntryKind::Outer`] entry when an execution is already in flight.
+/// Overlap is the one thing this can prove, and proving it is the point: the
+/// previous thread-affinity check refused legitimate hand-offs, while this
+/// refuses only genuine overlap.
+pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
+    let current = std::thread::current().id();
+    let mut state = occupancy();
+
+    match *state {
+        Occupancy::InRipht { carrier, depth } if carrier == current => {
+            *state = Occupancy::InRipht {
+                carrier,
+                depth: depth + 1,
+            };
+            Ok(EngineEntry { from_php: false })
         }
-
-        if liveness.upgrade().is_some() {
-            return false;
+        Occupancy::InRipht { .. } => Err(SapiError::WrongThread),
+        Occupancy::InPhp if kind == EntryKind::Inner => {
+            *state = Occupancy::InRipht {
+                carrier: current,
+                depth: 1,
+            };
+            Ok(EngineEntry { from_php: true })
+        }
+        Occupancy::InPhp => Err(SapiError::WrongThread),
+        Occupancy::Idle => {
+            *state = Occupancy::InRipht {
+                carrier: current,
+                depth: 1,
+            };
+            Ok(EngineEntry { from_php: false })
         }
     }
+}
 
-    match THREAD_LIVENESS.try_with(Arc::downgrade) {
-        Ok(sentinel) => {
-            *pin = Some((current, sentinel));
-            true
-        }
-        Err(_) => false,
+/// Marks the span in which Ripht has handed control to PHP.
+///
+/// Held across `php_execute_script` only. While it lives, a native called from
+/// PHP may claim the engine from any thread; on drop the calling thread — the
+/// same one, since a C call returns where it left — takes the engine back at
+/// the depth it had.
+#[must_use = "the hand-off ends as soon as this guard drops"]
+pub(crate) struct EngineHandoff {
+    depth: u32,
+}
+
+impl EngineHandoff {
+    /// Releases the engine to PHP for the duration of the returned guard.
+    pub(crate) fn begin() -> Self {
+        let mut state = occupancy();
+        let depth = match *state {
+            Occupancy::InRipht { depth, .. } => depth,
+            // A hand-off outside an entry cannot happen through the crate's own
+            // call paths; restoring depth 1 keeps the state machine closed
+            // rather than asserting against a case that has no caller.
+            _ => 1,
+        };
+
+        *state = Occupancy::InPhp;
+
+        Self { depth }
+    }
+}
+
+impl Drop for EngineHandoff {
+    fn drop(&mut self) {
+        let mut state = occupancy();
+
+        *state = Occupancy::InRipht {
+            carrier: std::thread::current().id(),
+            depth: self.depth,
+        };
     }
 }
 
@@ -173,12 +282,15 @@ pub enum SapiError {
     )]
     ShutDown,
 
-    /// The call came from a thread other than the engine's (live) pinned
-    /// thread — see the crate docs' thread model.
+    /// Another thread is inside the engine — see the crate docs' thread model.
+    ///
+    /// The engine excludes concurrent callers, not foreign ones. A host may
+    /// hand one execution between threads, which is what a coroutine runtime
+    /// does; what it may not do is run engine code on two threads at once.
     #[error(
-        "PHP call attempted while the engine is pinned to another live thread. This non-ZTS \
-         build keeps request state in process globals, so all PHP calls must happen on one \
-         thread — dedicate a thread to PHP and route work to it"
+        "PHP call attempted while another thread is inside the engine. This non-ZTS build \
+         keeps request state in process globals, so engine calls must not overlap — a host \
+         may move one execution between threads, but only one at a time"
     )]
     WrongThread,
 }
@@ -190,9 +302,16 @@ pub enum SapiError {
 /// no-op off the initializing thread (requests only ever run there), and
 /// never unwinds across the caller's native boundary.
 pub fn finish_current_request() -> bool {
-    if !on_init_thread() || ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
+    if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
         return false;
     }
+
+    // An inner entry: PHP called this from inside a request, so the engine is
+    // handed out and this thread is carrying it. A refusal here means another
+    // thread is genuinely inside, and the honest answer is "did nothing".
+    let Ok(_entry) = enter_engine(EntryKind::Inner) else {
+        return false;
+    };
 
     callbacks::finish_current_request()
 }
@@ -262,9 +381,7 @@ impl RiphtSapi {
             return Err(SapiError::ShutDown);
         }
 
-        if !on_init_thread() {
-            return Err(SapiError::WrongThread);
-        }
+        let _entry = enter_engine(EntryKind::Outer)?;
 
         let init_result = PHP_INIT_RESULT.get_or_init(|| {
             #[cfg(feature = "tracing")]
@@ -459,9 +576,15 @@ impl RiphtSapi {
             .get()
             .map(Result::is_ok)
             != Some(true)
-            || !on_init_thread()
-            || ENGINE_SHUT_DOWN.swap(true, Ordering::AcqRel)
         {
+            return;
+        }
+
+        let Ok(_entry) = enter_engine(EntryKind::Outer) else {
+            return;
+        };
+
+        if ENGINE_SHUT_DOWN.swap(true, Ordering::AcqRel) {
             return;
         }
 
@@ -786,6 +909,34 @@ impl RiphtSapi {
         Self::currently_ready()
     }
 
+    /// Checks the engine is live, then claims it for this thread.
+    ///
+    /// The returned guard releases the engine when it drops, restoring the
+    /// hand-off state if this entry came from PHP.
+    ///
+    /// # Errors
+    ///
+    /// As [`engine_ready`](Self::engine_ready), plus
+    /// [`SapiError::WrongThread`] when another thread is already inside.
+    pub(crate) fn enter_engine_scope(&self) -> Result<EngineEntry, SapiError> {
+        Self::currently_ready()?;
+        enter_engine(EntryKind::Outer)
+    }
+
+    /// Checks a live engine and claims it, without needing a handle.
+    ///
+    /// Native callbacks use this: they run inside a request, so an engine
+    /// already exists and `try_instance` would wrongly initialize one.
+    ///
+    /// # Errors
+    ///
+    /// As [`currently_ready`](Self::currently_ready), plus
+    /// [`SapiError::WrongThread`] when another thread is already inside.
+    pub(crate) fn enter_current() -> Result<EngineEntry, SapiError> {
+        Self::currently_ready()?;
+        enter_engine(EntryKind::Inner)
+    }
+
     /// Checks a live engine without invoking lazy initialization.
     ///
     /// Native callbacks use this for request-local operations such as manual
@@ -805,21 +956,19 @@ impl RiphtSapi {
             return Err(SapiError::ShutDown);
         }
 
-        if !on_init_thread() {
-            return Err(SapiError::WrongThread);
-        }
-
         Ok(())
     }
 
-    /// True while the engine is initialized, not shut down, and the caller
-    /// is on the initializing thread.
+    /// True while the engine is initialized and not shut down.
+    ///
+    /// This asks about the engine, not about the caller. Whether *this* thread
+    /// may enter right now is a separate question with its own answer, since a
+    /// host is free to move one execution between threads.
     pub fn is_initialized(&self) -> bool {
         PHP_INIT_RESULT
             .get()
             .map(|result| result.is_ok())
             .unwrap_or(false)
             && !ENGINE_SHUT_DOWN.load(Ordering::Acquire)
-            && on_init_thread()
     }
 }

@@ -12,8 +12,8 @@ use ripht_php_sapi::native::{
     ArgInfo, Call, Function, NativeError, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    begin_trace_session, finish_trace_session, native, CliRequest, RiphtSapi,
-    SapiConfig, TracePatterns,
+    begin_trace_session, discard_trace_session, finish_trace_session, native,
+    CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns,
 };
 
 static BEGIN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Int, 0)];
@@ -76,8 +76,42 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
     }
 }
 
+unsafe extern "C" fn zif_ripht_trace_test_discard(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: as above. The token is copied out of the PHP call frame before
+    // the C-owned session is released.
+    unsafe {
+        native::respond_with_value(
+            return_value,
+            PhpValue::string(b"unexpected"),
+            || {
+                let call = Call::try_from_execute_data(execute_data)?;
+                call.expect_argc(1)?;
+                let session = call.arg_value(1)?.int()?;
+                let session = u64::try_from(session).map_err(|_| {
+                    NativeError::TypeMismatch {
+                        index: 1,
+                        expected: "a non-negative int",
+                        actual: "int",
+                    }
+                })?;
+
+                let outcome = match discard_trace_session(session) {
+                    Ok(()) => "released",
+                    Err(TraceError::UnknownSession(_)) => "unknown",
+                    Err(_) => "unexpected",
+                };
+
+                Ok(PhpValue::string(outcome.as_bytes()))
+            },
+        );
+    }
+}
+
 fn trace_native_functions() -> &'static [Function] {
-    static FUNCTIONS: [Function; 2] = [
+    static FUNCTIONS: [Function; 3] = [
         // SAFETY: static names and arginfo have process lifetime; handlers use
         // the PHP native ABI and contain their own failure paths.
         unsafe {
@@ -86,6 +120,15 @@ fn trace_native_functions() -> &'static [Function] {
                 zif_ripht_trace_test_begin,
                 BEGIN_ARGINFO.as_ptr().cast(),
                 0,
+            )
+        },
+        // SAFETY: as above.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_trace_test_discard".as_ptr(),
+                zif_ripht_trace_test_discard,
+                FINISH_ARGINFO.as_ptr().cast(),
+                1,
             )
         },
         // SAFETY: as above.
@@ -127,7 +170,7 @@ fn overlapping_root_fibers_keep_separate_manual_sessions() {
     assert_eq!(result.status_code(), 200);
     assert_eq!(
         result.body_string(),
-        "two=SessionTrace\\two\none=SessionTrace\\one_enter>SessionTrace\\one_after\n"
+        "two=SessionTrace\\two\none=SessionTrace\\one_enter>SessionTrace\\one_after\ndiscard=first,unknown\n"
     );
     assert!(
         result.take_trace().is_none(),

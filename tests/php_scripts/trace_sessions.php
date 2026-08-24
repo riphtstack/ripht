@@ -40,3 +40,8 @@ $second = new \Fiber(second_root(...));
 $second->start();
 
 $first->resume();
+
+$session = \ripht_trace_test_begin();
+$firstDiscard = \ripht_trace_test_discard($session) === 'released' ? 'first' : 'unexpected';
+$secondDiscard = \ripht_trace_test_discard($session) === 'unknown' ? 'unknown' : 'unexpected';
+echo "discard={$firstDiscard},{$secondDiscard}\n";

@@ -26,19 +26,36 @@
 //! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
 //! docs.rs builds work without one; compiling your project does not.
 //!
-//! # One engine, one thread
+//! # One engine, one caller at a time
 //!
 //! The embedded PHP is non-ZTS: request state lives in process globals, so
-//! all PHP calls happen on one thread and one request runs at a time.
+//! engine calls must never overlap and one request runs at a time.
+//!
+//! What that requires is mutual exclusion, not thread affinity. A host may
+//! carry one execution across threads — a coroutine runtime does exactly
+//! that, running each unit of work on its own thread — and the engine admits
+//! those hand-offs. What it refuses is two threads inside at once.
 //!
 //! | Rule | What enforces it |
 //! |---|---|
-//! | First caller's thread becomes the engine thread | [`RiphtSapi::instance`] / [`RiphtSapi::try_instance`] |
-//! | Other live threads are refused | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
-//! | The engine can move only after its thread exits | liveness-tracked pin, re-pins between requests |
+//! | One thread inside the engine at a time | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
+//! | A second execution cannot start while one is in flight | outer entries require an idle engine |
+//! | PHP's own callbacks may arrive on any thread | the execution hand-off around script execution |
+//! | An idle engine accepts any thread | non-ZTS globals are process-wide, not thread-affine |
 //! | Shutdown is permanent for the process | [`RiphtSapi::shutdown`], then [`SapiError::ShutDown`] |
 //!
-//! In async hosts, dedicate one thread to PHP and route requests to it.
+//! ## What the host must guarantee
+//!
+//! Ripht enforces the half it can observe: no two threads inside its own
+//! code. It does not drive PHP's scheduler and cannot see when PHP is
+//! running, so one rule is yours to keep:
+//!
+//! > **A host must never execute PHP on two threads at the same time.**
+//!
+//! A single-threaded host satisfies this trivially. A coroutine host such as
+//! Swoole satisfies it by serializing its scheduler. A host that genuinely
+//! runs PHP in parallel cannot use a non-ZTS build at all, with or without
+//! this crate.
 //!
 //! # Which execute method?
 //!

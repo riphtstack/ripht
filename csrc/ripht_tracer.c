@@ -733,7 +733,7 @@ int ripht_tracer_session_finish(uint64_t id) {
     return 1;
 }
 
-void ripht_tracer_session_release(uint64_t id) {
+int32_t ripht_tracer_session_release(uint64_t id) {
     rt_trace_session **link = &rt_sessions;
 
     while (*link != NULL) {
@@ -745,10 +745,12 @@ void ripht_tracer_session_release(uint64_t id) {
             }
             *link = session->next;
             rt_session_free(session);
-            return;
+            return 1;
         }
         link = &session->next;
     }
+
+    return 0;
 }
 
 int32_t ripht_tracer_session_nodes(uint64_t id, const ripht_trace_node **out) {

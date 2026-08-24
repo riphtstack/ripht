@@ -357,7 +357,7 @@ impl Drop for TraceSessionRelease {
         // SAFETY: release accepts an opaque C-owned token and is idempotent for
         // an already-released value. Keeping it in Drop means a Rust allocation
         // panic while copying cannot retain a session.
-        unsafe { ffi::ripht_tracer_session_release(self.0) };
+        let _ = unsafe { ffi::ripht_tracer_session_release(self.0) };
     }
 }
 
@@ -401,7 +401,9 @@ pub fn begin_trace_session_limited(
         });
     }
 
-    crate::RiphtSapi::currently_ready()?;
+    // Held for the call: the C tracer's session and Fiber lists are
+    // process-global, so this must not overlap another thread's entry.
+    let _entry = crate::RiphtSapi::enter_current()?;
     // SAFETY: reads a C static after the engine-ready check above.
     if unsafe { ffi::ripht_tracer_registered() } == 0 {
         return Err(TraceError::NotRegistered);
@@ -428,7 +430,9 @@ pub fn begin_trace_session_limited(
 /// [`TraceError::UnknownSession`] when the token was already finished,
 /// released, or never belonged to this process.
 pub fn finish_trace_session(session: u64) -> Result<FunctionTrace, TraceError> {
-    crate::RiphtSapi::currently_ready()?;
+    // Held for the call: the C tracer's session and Fiber lists are
+    // process-global, so this must not overlap another thread's entry.
+    let _entry = crate::RiphtSapi::enter_current()?;
     // SAFETY: reads a C static after the engine-ready check above.
     if unsafe { ffi::ripht_tracer_registered() } == 0 {
         return Err(TraceError::NotRegistered);
@@ -443,7 +447,9 @@ pub fn finish_trace_session(session: u64) -> Result<FunctionTrace, TraceError> {
 /// Use this only on a host error path. Ordinary request completion should use
 /// [`finish_trace_session`] so the captured tree remains observable.
 pub fn discard_trace_session(session: u64) -> Result<(), TraceError> {
-    crate::RiphtSapi::currently_ready()?;
+    // Held for the call: the C tracer's session and Fiber lists are
+    // process-global, so this must not overlap another thread's entry.
+    let _entry = crate::RiphtSapi::enter_current()?;
     // SAFETY: reads a C static after the engine-ready check above.
     if unsafe { ffi::ripht_tracer_registered() } == 0 {
         return Err(TraceError::NotRegistered);
@@ -452,7 +458,10 @@ pub fn discard_trace_session(session: u64) -> Result<(), TraceError> {
         return Err(TraceError::UnknownSession(session));
     }
     // SAFETY: as above. Release closes an unfinished session before freeing it.
-    unsafe { ffi::ripht_tracer_session_release(session) };
+    if unsafe { ffi::ripht_tracer_session_release(session) } == 0 {
+        return Err(TraceError::UnknownSession(session));
+    }
+
     Ok(())
 }
 
@@ -461,7 +470,9 @@ pub fn discard_trace_session(session: u64) -> Result<(), TraceError> {
 /// Persistent hosts use this only to bind their own coroutine identifier to a
 /// trace session. It never starts the engine or creates observer state.
 pub fn current_trace_context() -> Result<Option<TraceContext>, TraceError> {
-    crate::RiphtSapi::currently_ready()?;
+    // Held for the call: the C tracer's session and Fiber lists are
+    // process-global, so this must not overlap another thread's entry.
+    let _entry = crate::RiphtSapi::enter_current()?;
     // SAFETY: reads engine-thread-only tracer state after the ready check.
     if unsafe { ffi::ripht_tracer_registered() } == 0 {
         return Err(TraceError::NotRegistered);

@@ -120,8 +120,12 @@ impl<'sapi> Executor<'sapi> {
             "Executing PHP (streaming)"
         );
 
-        self.sapi
-            .engine_ready()
+        // Held for the whole execution: the engine is this thread's until the
+        // guard drops, and the hand-off around `php_execute_script` lets PHP
+        // call back in on whatever thread the host is using.
+        let _entry = self
+            .sapi
+            .enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -196,8 +200,12 @@ impl<'sapi> Executor<'sapi> {
             "Executing PHP with response sink"
         );
 
-        self.sapi
-            .engine_ready()
+        // Held for the whole execution: the engine is this thread's until the
+        // guard drops, and the hand-off around `php_execute_script` lets PHP
+        // call back in on whatever thread the host is using.
+        let _entry = self
+            .sapi
+            .enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -272,8 +280,12 @@ impl<'sapi> Executor<'sapi> {
             "Executing PHP"
         );
 
-        self.sapi
-            .engine_ready()
+        // Held for the whole execution: the engine is this thread's until the
+        // guard drops, and the hand-off around `php_execute_script` lets PHP
+        // call back in on whatever thread the host is using.
+        let _entry = self
+            .sapi
+            .enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -482,7 +494,9 @@ impl<'sapi> Executor<'sapi> {
         // Match PHP CLI: execute primary scripts from the caller's directory.
         ffi::ripht_sapi_disable_script_chdir();
 
+        let handoff = super::EngineHandoff::begin();
         let exec_result = ffi::php_execute_script(&mut file_handle);
+        drop(handoff);
         ffi::zend_destroy_file_handle(&mut file_handle);
         exec_result
     }
