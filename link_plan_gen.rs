@@ -13,19 +13,21 @@
 //! rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a   ← whole archive
 //! …php-config --libs, token by token:
 //!     -framework X  (two tokens) → rustc-link-lib=framework=X
-//!     -lstdc++                   → dropped
+//!     -lstdc++                   → replaced by the macOS libc++ floor
 //!     -pthread                   → rustc-link-arg=-pthread
 //!     -l<name>                   → rustc-link-lib=dylib=<name>
 //! rustc-link-arg={prefix}/lib/libclang_rt*.a             ← compiler-rt builtins
+//! missing macOS platform inputs  → libc++ + required system frameworks
 //! ```
 //!
 //! **`libphp.a` is force-loaded** because PHP's extensions register themselves
 //! from constructors and module tables the linker would otherwise discard as
 //! unreferenced.
 //!
-//! **`-lstdc++` is dropped.** It is `php-config`'s final token, modern macOS
-//! SDKs no longer ship libstdc++, and `-lc++` already appears earlier in the
-//! same list.
+//! **The macOS platform floor is explicit.** Fresh static builds can end in
+//! `-lstdc++` without naming libc++ or the frameworks their archives use.
+//! Modern macOS SDKs no longer ship libstdc++, so the legacy token is dropped
+//! and any missing verified platform directives are appended once.
 //!
 //! **compiler-rt is linked explicitly.** `libphp.a` references three builtins —
 //! `__chkstk_darwin`, `__clear_cache`, `__isPlatformVersionAtLeast` — that
@@ -53,6 +55,8 @@ use std::process::Command;
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
+
+use crate::build_contract::complete_platform_directives;
 
 /// Why a plan could not be derived from a prefix.
 #[derive(Debug)]
@@ -207,7 +211,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
                 out.push(format!("rustc-link-lib=framework={name}"));
                 index += 2;
             }
-            // Absent from modern macOS SDKs, and `-lc++` is already in the list.
+            // Absent from modern macOS SDKs; the platform floor below supplies libc++.
             "-lstdc++" => index += 1,
             "-pthread" => {
                 out.push("rustc-link-arg=-pthread".to_string());
@@ -222,10 +226,10 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
     }
 
     // Rust drives the final link, so clang's resource directory is not on the
-    // command line and its builtins have to be named. Emitted last, matching
-    // where a dependency of everything above belongs.
+    // command line and its builtins have to be named after the prefix archives.
     let builtins = compiler_rt(prefix)?;
     out.push(format!("rustc-link-arg={{prefix}}/lib/{builtins}"));
+    complete_platform_directives("macos", &mut out);
 
     Ok(out)
 }

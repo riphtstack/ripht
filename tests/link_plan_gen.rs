@@ -1,9 +1,8 @@
-//! The generated link plan must match the one an external tool produced.
+//! Generated and staged plans must resolve to the same linker inputs.
 //!
-//! This is the whole proof of the generator. Every rule in `link_plan_gen.rs`
-//! was derived by diffing against the plan shipped in the configured prefix; if
-//! any rule is wrong, the two diverge and this fails. No PHP boot is involved —
-//! it reads `bin/php-config` and `lib/`, which is all the generator does.
+//! The shared contract completes platform inputs that an external tool may omit,
+//! then this compares directive for directive. No PHP boot is involved — it reads
+//! `bin/php-config`, the staged plan, and `lib/`.
 //!
 //! Two of the three need a configured prefix and skip without one. The
 //! comparison additionally skips against a prefix that stages no plan — a
@@ -34,25 +33,19 @@ fn staged_plan(prefix: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-fn directives_of(plan: &Path) -> Vec<String> {
-    let raw = std::fs::read(plan).expect("read the shipped plan");
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&raw).expect("the shipped plan is JSON");
-
-    parsed["directives"]
-        .as_array()
-        .expect("directives is an array")
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .expect("a directive is a string")
-                .to_string()
-        })
-        .collect()
+fn directives_of(prefix: &Path, bytes: &[u8], label: &str) -> Vec<String> {
+    cargo_plan_from_bytes(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        prefix,
+        bytes,
+        label,
+    )
+    .unwrap_or_else(|error| panic!("{label} failed the contract: {error}"))
+    .directives
 }
 
-/// Directive for directive, in order.
+/// Effective directive for effective directive, in order.
 ///
 /// Order matters and is asserted, not sorted away: linkers resolve archives
 /// left to right, so a plan with the right set in the wrong sequence can fail
@@ -75,21 +68,9 @@ fn the_generated_plan_matches_the_shipped_one() {
     )
     .expect("generation failed against the configured prefix");
 
-    let parsed: serde_json::Value =
-        serde_json::from_slice(&generated).expect("generated plan is JSON");
-    let mine: Vec<String> = parsed["directives"]
-        .as_array()
-        .expect("directives is an array")
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .expect("a directive is a string")
-                .to_string()
-        })
-        .collect();
-
-    let theirs = directives_of(&plan);
+    let mine = directives_of(&prefix, &generated, "generated plan");
+    let staged = std::fs::read(&plan).expect("read the staged plan");
+    let theirs = directives_of(&prefix, &staged, "staged plan");
 
     assert_eq!(
         mine.len(),

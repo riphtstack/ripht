@@ -11,10 +11,11 @@ mod build_contract;
 mod link_plan_gen;
 
 use build_contract::{
-    cargo_plan, docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
-    missing_prefix_message, propagating_directive, select_php_prefix,
-    validate_php_prefix, validate_runtime_prefix, PrefixSelectionError,
-    LEGACY_LINK_PLAN, LINK_PLAN, PHP_PREFIX_ENV, REQUIRED_PHP_HEADERS,
+    cargo_plan, cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
+    invalid_prefix_message, missing_prefix_message, propagating_directive,
+    select_php_prefix, validate_php_prefix, validate_runtime_prefix,
+    PrefixSelectionError, LEGACY_LINK_PLAN, LINK_PLAN,
+    MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, REQUIRED_PHP_HEADERS,
 };
 use link_plan_gen::{archive_name, generate, GenerateError};
 
@@ -34,6 +35,52 @@ fn schema_four_plan_resolves_only_the_declared_final_prefix() {
         .iter()
         .any(|directive| directive.starts_with("rustc-link-arg=")
             && directive.ends_with(".a")));
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn schema_four_macos_plan_supplies_platform_link_inputs() {
+    let prefix = prefix("macos-platform-inputs");
+
+    for declared in MACOS_REQUIRED_LINK_DIRECTIVES {
+        let plan = write_directive_plan(&prefix, declared);
+        let output = match cargo_plan("macos", "aarch64", &prefix, &plan) {
+            Ok(output) => output,
+            Err(error) => panic!("platform completion failed: {error}"),
+        };
+
+        for required in MACOS_REQUIRED_LINK_DIRECTIVES {
+            assert_eq!(
+                output
+                    .directives
+                    .iter()
+                    .filter(|directive| directive.as_str() == required)
+                    .count(),
+                1,
+                "the emitted plan should contain {required} exactly once"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn platform_completion_is_macos_only() {
+    let prefix = prefix("non-macos-platform-inputs");
+    let plan = write_plan(&prefix, "linux", "x86_64", None);
+    let output = match cargo_plan("linux", "x86_64", &prefix, &plan) {
+        Ok(output) => output,
+        Err(error) => panic!("Linux plan failed: {error}"),
+    };
+
+    for macos_only in MACOS_REQUIRED_LINK_DIRECTIVES {
+        assert!(!output
+            .directives
+            .iter()
+            .any(|value| value == macos_only));
+    }
+
     let _ = fs::remove_dir_all(prefix);
 }
 
@@ -369,6 +416,50 @@ fn generation_refuses_a_php_config_naming_no_libraries() {
     assert!(error
         .to_string()
         .contains(&prefix.display().to_string()));
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generation_supplies_required_macos_link_inputs() {
+    let prefix = prefix("generated-macos-platform-inputs");
+    write_php_config(&prefix, "-lz -lstdc++");
+    fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins")
+        .expect("compiler-rt archive");
+
+    let generated = generate("macos", "aarch64", &prefix)
+        .expect("fresh-prefix plan generation");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&generated).expect("generated plan JSON");
+    let directives = parsed["directives"]
+        .as_array()
+        .expect("directives array")
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .expect("directive string")
+        })
+        .collect::<Vec<_>>();
+
+    for required in MACOS_REQUIRED_LINK_DIRECTIVES {
+        assert_eq!(
+            directives
+                .iter()
+                .filter(|directive| **directive == required)
+                .count(),
+            1,
+            "generated plan should contain {required} exactly once"
+        );
+    }
+    cargo_plan_from_bytes(
+        "macos",
+        "aarch64",
+        &prefix,
+        &generated,
+        "generated plan",
+    )
+    .expect("generated plan satisfies the macOS contract");
+
     let _ = fs::remove_dir_all(prefix);
 }
 

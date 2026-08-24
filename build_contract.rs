@@ -22,6 +22,13 @@ pub const LINK_PLAN: &str = "ripht-link-plan.json";
 /// refusing this would break every prefix in existence to no purpose.
 pub const LEGACY_LINK_PLAN: &str = "consumer-link-plan.json";
 const LINK_PLAN_SCHEMA: u32 = 4;
+/// The verified macOS floor, including the static-Swoole platform inputs.
+pub(crate) const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
+    "rustc-link-lib=dylib=c++",
+    "rustc-link-lib=framework=CoreFoundation",
+    "rustc-link-lib=framework=CoreServices",
+    "rustc-link-lib=framework=SystemConfiguration",
+];
 /// Headers a prefix must ship for this crate to build against it.
 ///
 /// Exported because consumers validate prefixes too — `ripht-host` checks a
@@ -334,7 +341,7 @@ pub fn cargo_plan_from_bytes(
     // Expanded once rather than per directive: a real prefix carries upwards of
     // a hundred, and every one of them substitutes the same string.
     let expanded = prefix.display().to_string();
-    let directives = plan
+    let mut directives = plan
         .directives
         .iter()
         .map(|directive| {
@@ -342,6 +349,7 @@ pub fn cargo_plan_from_bytes(
                 .and_then(propagating_directive)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    complete_platform_directives(target_os, &mut directives);
 
     Ok(LinkPlanOutput {
         directives,
@@ -350,6 +358,24 @@ pub fn cargo_plan_from_bytes(
             .map(PathBuf::from)
             .collect(),
     })
+}
+
+pub(crate) fn complete_platform_directives(
+    target_os: &str,
+    directives: &mut Vec<String>,
+) {
+    if target_os != "macos" {
+        return;
+    }
+
+    for required in MACOS_REQUIRED_LINK_DIRECTIVES {
+        if !directives
+            .iter()
+            .any(|directive| directive == required)
+        {
+            directives.push(required.to_string());
+        }
+    }
 }
 
 /// Validates every artifact required by the runtime static-prefix contract.
