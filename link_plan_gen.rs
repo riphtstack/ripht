@@ -16,8 +16,8 @@
 //!     -lstdc++                   → replaced by the macOS libc++ floor
 //!     -pthread                   → rustc-link-arg=-pthread
 //!     -l<name>                   → rustc-link-lib=dylib=<name>
-//! rustc-link-arg={prefix}/lib/libclang_rt*.a             ← compiler-rt builtins
 //! missing macOS platform inputs  → libc++ + required system frameworks
+//! rustc-link-arg={prefix}/lib/libclang_rt*.a             ← compiler-rt, last
 //! ```
 //!
 //! **`libphp.a` is force-loaded** because PHP's extensions register themselves
@@ -34,7 +34,7 @@
 //! clang resolves from its own resource directory. When *Rust* drives the final
 //! link that directory is not on the command line, so the archive has to be
 //! named. Linked plainly rather than force-loaded, so only the needed objects
-//! are pulled in.
+//! are pulled in, and kept last to match the canonical staged plan.
 //!
 //! **`dylib=` links static archives.** `rustc-link-lib=dylib=z` against a
 //! search path of `{prefix}/lib` finds no `libz.dylib` and falls back to
@@ -227,9 +227,9 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
 
     // Rust drives the final link, so clang's resource directory is not on the
     // command line and its builtins have to be named after the prefix archives.
+    complete_generated_platform_directives("macos", &mut out);
     let builtins = compiler_rt(prefix)?;
     out.push(format!("rustc-link-arg={{prefix}}/lib/{builtins}"));
-    complete_generated_platform_directives("macos", &mut out);
 
     Ok(out)
 }

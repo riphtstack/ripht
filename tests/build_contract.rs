@@ -414,7 +414,7 @@ fn generation_refuses_a_php_config_naming_no_libraries() {
 }
 
 #[test]
-fn generation_supplies_required_macos_link_inputs() {
+fn generation_places_required_macos_link_inputs_before_compiler_rt() {
     let prefix = prefix("generated-macos-platform-inputs");
     write_php_config(&prefix, "-lz -lstdc++");
     fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins")
@@ -434,6 +434,17 @@ fn generation_supplies_required_macos_link_inputs() {
                 .expect("directive string")
         })
         .collect::<Vec<_>>();
+    let compiler_rt = "rustc-link-arg={prefix}/lib/libclang_rt.osx.a";
+    let compiler_rt_index = directives
+        .iter()
+        .position(|directive| *directive == compiler_rt)
+        .expect("compiler-rt directive");
+
+    assert_eq!(
+        compiler_rt_index,
+        directives.len() - 1,
+        "compiler-rt should be the final generated directive"
+    );
 
     for required in MACOS_REQUIRED_LINK_DIRECTIVES {
         assert_eq!(
@@ -443,6 +454,14 @@ fn generation_supplies_required_macos_link_inputs() {
                 .count(),
             1,
             "generated plan should contain {required} exactly once"
+        );
+        let required_index = directives
+            .iter()
+            .position(|directive| *directive == required)
+            .expect("required macOS directive");
+        assert!(
+            required_index < compiler_rt_index,
+            "{required} should precede compiler-rt"
         );
     }
     cargo_plan_from_bytes(
