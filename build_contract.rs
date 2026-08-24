@@ -291,6 +291,8 @@ pub fn cargo_plan_from_bytes(
         );
     }
 
+    validate_platform_directives(target_os, &plan.directives)?;
+
     if let Some(source) = &plan.source_inputs {
         if source
             .php_version
@@ -341,7 +343,7 @@ pub fn cargo_plan_from_bytes(
     // Expanded once rather than per directive: a real prefix carries upwards of
     // a hundred, and every one of them substitutes the same string.
     let expanded = prefix.display().to_string();
-    let mut directives = plan
+    let directives = plan
         .directives
         .iter()
         .map(|directive| {
@@ -349,7 +351,6 @@ pub fn cargo_plan_from_bytes(
                 .and_then(propagating_directive)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    complete_platform_directives(target_os, &mut directives);
 
     Ok(LinkPlanOutput {
         directives,
@@ -360,7 +361,40 @@ pub fn cargo_plan_from_bytes(
     })
 }
 
-pub(crate) fn complete_platform_directives(
+fn validate_platform_directives(
+    target_os: &str,
+    directives: &[String],
+) -> Result<(), String> {
+    if target_os != "macos" {
+        return Ok(());
+    }
+
+    let missing = MACOS_REQUIRED_LINK_DIRECTIVES
+        .iter()
+        .filter(|required| {
+            !directives
+                .iter()
+                .any(|directive| directive == **required)
+        })
+        .copied()
+        .collect::<Vec<_>>();
+
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "macOS link plan is missing required directives: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
+/// Completes platform inputs while producing a canonical link plan.
+///
+/// Consumers validate the hashed plan exactly as supplied and never call this:
+/// repairing directives after identity verification would make the emitted
+/// linker inputs differ from the plan whose provenance was authenticated.
+pub(crate) fn complete_generated_platform_directives(
     target_os: &str,
     directives: &mut Vec<String>,
 ) {

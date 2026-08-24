@@ -39,34 +39,27 @@ fn schema_four_plan_resolves_only_the_declared_final_prefix() {
 }
 
 #[test]
-fn schema_four_macos_plan_supplies_platform_link_inputs() {
-    let prefix = prefix("macos-platform-inputs");
+fn schema_four_macos_plan_refuses_missing_platform_link_inputs() {
+    let prefix = prefix("missing-macos-platform-inputs");
 
-    for declared in MACOS_REQUIRED_LINK_DIRECTIVES {
-        let plan = write_directive_plan(&prefix, declared);
-        let output = match cargo_plan("macos", "aarch64", &prefix, &plan) {
-            Ok(output) => output,
-            Err(error) => panic!("platform completion failed: {error}"),
+    for missing in MACOS_REQUIRED_LINK_DIRECTIVES {
+        let plan = write_incomplete_macos_plan(&prefix, missing);
+        let error = match cargo_plan("macos", "aarch64", &prefix, &plan) {
+            Ok(_) => panic!("an incomplete macOS plan must be refused"),
+            Err(error) => error,
         };
 
-        for required in MACOS_REQUIRED_LINK_DIRECTIVES {
-            assert_eq!(
-                output
-                    .directives
-                    .iter()
-                    .filter(|directive| directive.as_str() == required)
-                    .count(),
-                1,
-                "the emitted plan should contain {required} exactly once"
-            );
-        }
+        assert!(
+            error.contains(missing),
+            "the refusal should name {missing}: {error}"
+        );
     }
 
     let _ = fs::remove_dir_all(prefix);
 }
 
 #[test]
-fn platform_completion_is_macos_only() {
+fn platform_validation_is_macos_only() {
     let prefix = prefix("non-macos-platform-inputs");
     let plan = write_plan(&prefix, "linux", "x86_64", None);
     let output = match cargo_plan("linux", "x86_64", &prefix, &plan) {
@@ -212,8 +205,9 @@ fn schema_four_plan_rejects_tampered_final_prefix_archive() {
 #[test]
 fn schema_four_plan_rejects_host_linker_paths() {
     let prefix = prefix("host-path");
-    let directives =
+    let mut directives =
         vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
+    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
     let plan = serde_json::json!({
         "schema_version": 4,
         "target": {"os": "macos", "arch": "aarch64"},
@@ -577,10 +571,11 @@ fn write_source_plan(
     prefix: &Path,
     source_inputs: serde_json::Value,
 ) -> PathBuf {
-    let directives = vec![
+    let mut directives = vec![
         "rustc-link-search=native={prefix}/lib".to_string(),
         "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
     ];
+    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
     let plan = serde_json::json!({
         "schema_version": 4,
         "target": {"os": "macos", "arch": "aarch64"},
@@ -643,10 +638,13 @@ fn write_plan(
     arch: &str,
     identity: Option<String>,
 ) -> PathBuf {
-    let directives = vec![
+    let mut directives = vec![
         "rustc-link-search=native={prefix}/lib".to_string(),
         "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
     ];
+    if os == "macos" {
+        directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    }
     let directive_hash = identity
         .unwrap_or_else(|| hash(format!("{}\n", directives.join("\n"))));
     let plan = serde_json::json!({
@@ -664,13 +662,36 @@ fn write_plan(
     path
 }
 
+fn write_incomplete_macos_plan(prefix: &Path, missing: &str) -> PathBuf {
+    let mut directives = vec![
+        "rustc-link-search=native={prefix}/lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+    ];
+    directives.extend(
+        MACOS_REQUIRED_LINK_DIRECTIVES
+            .into_iter()
+            .filter(|directive| *directive != missing)
+            .map(str::to_string),
+    );
+    write_macos_directives_plan(prefix, directives)
+}
+
 fn write_directive_plan(prefix: &Path, directive: &str) -> PathBuf {
+    let mut directives = vec![directive.to_string()];
+    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    write_macos_directives_plan(prefix, directives)
+}
+
+fn write_macos_directives_plan(
+    prefix: &Path,
+    directives: Vec<String>,
+) -> PathBuf {
     let plan = serde_json::json!({
         "schema_version": 4,
         "target": {"os": "macos", "arch": "aarch64"},
         "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
-        "directives": [directive],
-        "directives_sha256": hash(format!("{directive}\n")),
+        "directives": directives,
+        "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
         "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
     });
     let path = prefix

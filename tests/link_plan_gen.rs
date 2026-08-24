@@ -1,8 +1,8 @@
 //! Generated and staged plans must resolve to the same linker inputs.
 //!
-//! The shared contract completes platform inputs that an external tool may omit,
-//! then this compares directive for directive. No PHP boot is involved — it reads
-//! `bin/php-config`, the staged plan, and `lib/`.
+//! Each producer must supply the complete platform inputs before hashing its
+//! plan, then this compares directive for directive. No PHP boot is involved —
+//! it reads `bin/php-config`, the staged plan, and `lib/`.
 //!
 //! Two of the three need a configured prefix and skip without one. The
 //! comparison additionally skips against a prefix that stages no plan — a

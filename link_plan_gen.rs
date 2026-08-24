@@ -56,7 +56,7 @@ use std::process::Command;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::build_contract::complete_platform_directives;
+use crate::build_contract::complete_generated_platform_directives;
 
 /// Why a plan could not be derived from a prefix.
 #[derive(Debug)]
@@ -229,7 +229,7 @@ fn directives(libs: &str, prefix: &Path) -> Result<Vec<String>, GenerateError> {
     // command line and its builtins have to be named after the prefix archives.
     let builtins = compiler_rt(prefix)?;
     out.push(format!("rustc-link-arg={{prefix}}/lib/{builtins}"));
-    complete_platform_directives("macos", &mut out);
+    complete_generated_platform_directives("macos", &mut out);
 
     Ok(out)
 }
