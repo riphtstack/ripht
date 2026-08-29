@@ -8,6 +8,7 @@
 //! module startup.
 
 use std::ffi::{CStr, CString};
+use std::num::NonZeroU32;
 
 use super::ffi::zend_function_entry;
 use super::native::Function as NativeFunction;
@@ -18,6 +19,9 @@ const DEFAULT_SAPI_NAME: &str = "ripht";
 const DEFAULT_PRETTY_NAME: &str = "Ripht PHP SAPI";
 const DEFAULT_SERVER_SOFTWARE: &str =
     concat!("Ripht/", env!("CARGO_PKG_VERSION"));
+pub(super) const DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT: NonZeroU32 =
+    NonZeroU32::new(4_096)
+        .expect("the automatic trace-node default is non-zero");
 
 const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
     // PHP would otherwise announce its exact patch version on every response
@@ -120,6 +124,13 @@ pub struct SapiConfig {
     /// this and use the generic session API from their callbacks. Default:
     /// `true`.
     pub automatic_trace_sessions: bool,
+    /// Maximum nodes reserved for each automatic execute-session trace.
+    /// Default: `4_096`.
+    ///
+    /// This applies only to automatic sessions. Persistent hosts retain the
+    /// bound they pass to `begin_trace_session_limited`; the manual convenience
+    /// call retains the native engine maximum.
+    pub automatic_trace_node_limit: NonZeroU32,
     native_functions: Vec<zend_function_entry>,
 }
 
@@ -140,6 +151,7 @@ impl Default for SapiConfig {
             executable_location: None,
             function_tracing: false,
             automatic_trace_sessions: true,
+            automatic_trace_node_limit: DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
             native_functions: Vec::new(),
         }
     }
@@ -237,6 +249,16 @@ impl SapiConfig {
         self
     }
 
+    /// Sets the node bound for automatic execute-session traces.
+    ///
+    /// The value is validated against [`crate::MAX_TRACE_NODES`] before PHP
+    /// startup. Manual trace sessions use their own explicit bound.
+    #[must_use]
+    pub fn automatic_trace_node_limit(mut self, limit: NonZeroU32) -> Self {
+        self.automatic_trace_node_limit = limit;
+        self
+    }
+
     /// Points PHP at an explicit `php.ini` file or directory.
     #[must_use]
     pub fn ini_path(mut self, path: impl Into<String>) -> Self {
@@ -282,6 +304,19 @@ impl SapiConfig {
             let mut bytes = s.into_bytes();
             bytes.push(0);
             Box::leak(bytes.into_boxed_slice())
+        }
+
+        if self
+            .automatic_trace_node_limit
+            .get()
+            > crate::execution::MAX_TRACE_NODES
+        {
+            return Err(SapiError::AutomaticTraceNodeLimitExceedsMaximum {
+                requested: self
+                    .automatic_trace_node_limit
+                    .get(),
+                maximum: crate::execution::MAX_TRACE_NODES,
+            });
         }
 
         if self.sapi_name.contains('\0') {
@@ -362,6 +397,7 @@ impl SapiConfig {
             executable_location,
             function_tracing: self.function_tracing,
             automatic_trace_sessions: self.automatic_trace_sessions,
+            automatic_trace_node_limit: self.automatic_trace_node_limit,
             native_functions,
         })
     }
@@ -381,6 +417,7 @@ pub(crate) struct ResolvedConfig {
     pub executable_location: Option<&'static CStr>,
     pub function_tracing: bool,
     pub automatic_trace_sessions: bool,
+    pub automatic_trace_node_limit: NonZeroU32,
     pub native_functions: &'static [zend_function_entry],
 }
 
@@ -465,6 +502,12 @@ mod tests {
              amount per request, and a boot-time decision cannot be walked back"
         );
         assert!(config.automatic_trace_sessions);
+        assert_eq!(
+            config
+                .automatic_trace_node_limit
+                .get(),
+            4_096
+        );
     }
 
     #[test]
@@ -478,6 +521,9 @@ mod tests {
             .phpinfo_as_text(true)
             .function_tracing(true)
             .automatic_trace_sessions(false)
+            .automatic_trace_node_limit(
+                NonZeroU32::new(73).expect("test limit is non-zero"),
+            )
             .ini_path("/etc/php.ini")
             .executable_location("/usr/bin/php");
 
@@ -489,6 +535,12 @@ mod tests {
         assert!(config.phpinfo_as_text);
         assert!(config.function_tracing);
         assert!(!config.automatic_trace_sessions);
+        assert_eq!(
+            config
+                .automatic_trace_node_limit
+                .get(),
+            73
+        );
         assert_eq!(config.ini_path.as_deref(), Some("/etc/php.ini"));
         assert_eq!(
             config
@@ -651,6 +703,12 @@ mod tests {
         assert!(resolved
             .executable_location
             .is_none());
+        assert_eq!(
+            resolved
+                .automatic_trace_node_limit
+                .get(),
+            4_096
+        );
 
         let ini = std::str::from_utf8(
             &resolved.ini_entries[..resolved.ini_entries.len() - 1],
@@ -658,6 +716,23 @@ mod tests {
         .unwrap();
         assert!(ini.contains("variables_order=EGPCS"));
         assert!(ini.contains("log_errors=1"));
+    }
+
+    #[test]
+    fn resolve_rejects_automatic_trace_limit_above_native_maximum() {
+        let requested = NonZeroU32::new(crate::MAX_TRACE_NODES + 1)
+            .expect("the native ceiling has test headroom");
+        let result = SapiConfig::new()
+            .automatic_trace_node_limit(requested)
+            .resolve();
+
+        assert!(matches!(
+            result,
+            Err(SapiError::AutomaticTraceNodeLimitExceedsMaximum {
+                requested: value,
+                maximum: crate::MAX_TRACE_NODES,
+            }) if value == requested.get()
+        ));
     }
 
     #[test]

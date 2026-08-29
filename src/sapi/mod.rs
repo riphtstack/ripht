@@ -263,6 +263,18 @@ pub enum SapiError {
     #[error("executable location contains null byte")]
     InvalidExecutableLocation,
 
+    /// Automatic execute-session tracing requested more nodes than the native
+    /// tracer can represent.
+    #[error(
+        "automatic trace node limit {requested} exceeds the engine maximum {maximum}"
+    )]
+    AutomaticTraceNodeLimitExceedsMaximum {
+        /// Requested automatic per-session bound.
+        requested: u32,
+        /// Compiled native tracer ceiling.
+        maximum: u32,
+    },
+
     /// PHP refused the INI change (unknown key or not runtime-changeable).
     #[error("Failed to set INI: {0}")]
     IniSetFailed(String),

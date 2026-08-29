@@ -112,11 +112,15 @@
 //! [`ExecutionReport::trace`]. [`RiphtSapi::set_trace_enabled`] pauses without
 //! discarding the selection, [`RiphtSapi::clear_trace_patterns`] stops, and
 //! [`RiphtSapi::trace_capability`] reports whether the engine can trace at all.
+//! Automatic execute sessions reserve at most 4,096 nodes by default; hosts can
+//! change that startup bound with [`SapiConfig::automatic_trace_node_limit`].
 //!
 //! A persistent interpreter host owns request boundaries itself. Configure
 //! [`SapiConfig::automatic_trace_sessions`] as `false`, then start and finish
 //! an opaque session token inside that host's request callback. Child Fibers
-//! inherit the active token; sibling root Fibers start unbound:
+//! inherit the active token; sibling root Fibers start unbound. Manual hosts
+//! choose their own bound with [`begin_trace_session_limited`], while
+//! [`begin_trace_session`] retains the native maximum for compatibility:
 //!
 //! ```no_run
 //! use ripht_php_sapi::{

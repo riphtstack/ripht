@@ -607,9 +607,13 @@ impl RequestGuard {
     /// `ctx_ptr` must come from `Box::into_raw` and be the pointer currently
     /// stored in `sapi_globals.server_context`.
     unsafe fn new(ctx_ptr: *mut ServerContext) -> Self {
-        let automatic_trace_sessions = super::RESOLVED_CONFIG
-            .get()
-            .is_none_or(|config| config.automatic_trace_sessions);
+        let resolved = super::RESOLVED_CONFIG.get();
+        let automatic_trace_sessions =
+            resolved.is_none_or(|config| config.automatic_trace_sessions);
+        let automatic_trace_node_limit = resolved.map_or(
+            super::config::DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
+            |config| config.automatic_trace_node_limit,
+        );
         if automatic_trace_sessions {
             // Belt-and-braces against a bailout inside a previous request's
             // shutdown, which can skip ordinary trace release. Reset detaches
@@ -619,8 +623,10 @@ impl RequestGuard {
         let trace_session = if ffi::ripht_tracer_registered() != 0
             && automatic_trace_sessions
         {
-            Some(ffi::ripht_tracer_session_begin())
-                .filter(|session| *session != 0)
+            Some(ffi::ripht_tracer_session_begin_limited(
+                automatic_trace_node_limit.get(),
+            ))
+            .filter(|session| *session != 0)
         } else {
             None
         };

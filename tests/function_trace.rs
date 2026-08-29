@@ -264,6 +264,29 @@ fn requests_do_not_contaminate_each_other() {
     );
 }
 
+/// Automatic execute sessions use the documented 4,096-node default rather
+/// than reserving the native 65,536-node ceiling.
+#[test]
+fn automatic_trace_sessions_stop_at_the_configured_default() {
+    let php = engine();
+
+    php.set_trace_patterns(&TracePatterns::new().include("AutomaticLimit\\*"))
+        .expect("patterns");
+    let exec: ExecutionContext = CliRequest::new()
+        .build(php_script_path("trace_automatic_limit.php"))
+        .expect("failed to build automatic-limit fixture");
+    let mut result = php
+        .execute(exec)
+        .expect("automatic-limit fixture failed");
+    let trace = result
+        .take_trace()
+        .expect("automatic tracing must attach a trace");
+
+    assert_eq!(trace.calls(), 4_100);
+    assert_eq!(trace.nodes().len(), 4_096);
+    assert_eq!(trace.dropped(), 4);
+}
+
 /// A suspended Fiber keeps its own frame stack while the caller continues.
 ///
 /// `lane_child` suspends while `lane_root` is still open. The main Fiber then

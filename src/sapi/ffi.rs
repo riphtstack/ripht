@@ -611,10 +611,6 @@ extern "C" {
         method_len: usize,
     ) -> c_int;
 
-    /// Starts a trace session on the active Zend Fiber. Zero means that Fiber
-    /// is already bound or tracing storage was unavailable.
-    pub fn ripht_tracer_session_begin() -> u64;
-
     /// Starts a trace session whose storage cannot exceed `max_nodes`.
     pub fn ripht_tracer_session_begin_limited(max_nodes: u32) -> u64;
 
