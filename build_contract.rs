@@ -6,6 +6,15 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
+pub const CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV: &str =
+    "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP";
+
+pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
+    match target_os {
+        "linux" => &["_GNU_SOURCE"],
+        _ => &[],
+    }
+}
 /// The link plan Ripht writes and prefers to read.
 ///
 /// A staged plan is **advisory**. Ripht derives the linker directives from
@@ -21,13 +30,21 @@ pub const LINK_PLAN: &str = "ripht-link-plan.json";
 /// able to compose a generation under its own name, not on a date — until then,
 /// refusing this would break every prefix in existence to no purpose.
 pub const LEGACY_LINK_PLAN: &str = "consumer-link-plan.json";
-const LINK_PLAN_SCHEMA: u32 = 4;
+const LINK_PLAN_SCHEMA: u32 = 5;
 /// The verified macOS floor, including the static-Swoole platform inputs.
 pub(crate) const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
     "rustc-link-lib=dylib=c++",
     "rustc-link-lib=framework=CoreFoundation",
     "rustc-link-lib=framework=CoreServices",
     "rustc-link-lib=framework=SystemConfiguration",
+];
+
+pub(crate) const LINUX_REQUIRED_LINK_DIRECTIVES: [&str; 5] = [
+    "rustc-link-arg=-Wl,--whole-archive",
+    "rustc-link-arg=-Wl,--no-whole-archive",
+    "rustc-link-arg=-lstdc++",
+    "rustc-link-lib=dylib=c",
+    "rustc-link-lib=dylib=resolv",
 ];
 /// Headers a prefix must ship for this crate to build against it.
 ///
@@ -87,6 +104,7 @@ struct SourceInputs {
 struct LinkTarget {
     os: String,
     arch: String,
+    env: String,
 }
 
 #[derive(Deserialize)]
@@ -107,6 +125,36 @@ pub struct LinkPlanOutput {
     pub directives: Vec<String>,
     /// Archive paths relative to the validated prefix.
     pub archives: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StaticPhpLinkOwner {
+    Ripht,
+    Consumer,
+}
+
+impl StaticPhpLinkOwner {
+    pub const fn from_consumer_feature(enabled: bool) -> Self {
+        if enabled {
+            Self::Consumer
+        } else {
+            Self::Ripht
+        }
+    }
+
+    pub const fn metadata_value(self) -> &'static str {
+        match self {
+            Self::Ripht => "ripht",
+            Self::Consumer => "consumer",
+        }
+    }
+
+    pub fn directives(self, plan: &LinkPlanOutput) -> &[String] {
+        match self {
+            Self::Ripht => &plan.directives,
+            Self::Consumer => &[],
+        }
+    }
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -214,10 +262,11 @@ pub fn invalid_prefix_message(prefix: &Path) -> String {
     )
 }
 
-/// Validates and resolves a schema-4 link plan read from disk.
+/// Validates and resolves a schema-5 link plan read from disk.
 pub fn cargo_plan(
     target_os: &str,
     target_arch: &str,
+    target_env: &str,
     prefix: &Path,
     plan_path: &Path,
 ) -> Result<LinkPlanOutput, String> {
@@ -227,6 +276,7 @@ pub fn cargo_plan(
     cargo_plan_from_bytes(
         target_os,
         target_arch,
+        target_env,
         prefix,
         &bytes,
         &plan_path
@@ -235,7 +285,7 @@ pub fn cargo_plan(
     )
 }
 
-/// Validates and resolves a schema-4 link plan already in memory.
+/// Validates and resolves a schema-5 link plan already in memory.
 ///
 /// The same validation whatever produced the plan — a file staged by a build
 /// tool, or one Ripht derived from the prefix itself. A generated plan that
@@ -246,6 +296,7 @@ pub fn cargo_plan(
 pub fn cargo_plan_from_bytes(
     target_os: &str,
     target_arch: &str,
+    target_env: &str,
     prefix: &Path,
     bytes: &[u8],
     label: &str,
@@ -260,10 +311,13 @@ pub fn cargo_plan_from_bytes(
         ));
     }
 
-    if plan.target.os != target_os || plan.target.arch != target_arch {
+    if plan.target.os != target_os
+        || plan.target.arch != target_arch
+        || plan.target.env != target_env
+    {
         return Err(format!(
-            "link plan targets {}/{} but Cargo targets {target_os}/{target_arch}",
-            plan.target.os, plan.target.arch
+            "link plan targets {}/{}/{} but Cargo targets {target_os}/{target_arch}/{target_env}",
+            plan.target.os, plan.target.arch, plan.target.env
         ));
     }
 
@@ -291,7 +345,7 @@ pub fn cargo_plan_from_bytes(
         );
     }
 
-    validate_platform_directives(target_os, &plan.directives)?;
+    validate_platform_directives(target_os, target_arch, &plan.directives)?;
 
     if let Some(source) = &plan.source_inputs {
         if source
@@ -347,10 +401,16 @@ pub fn cargo_plan_from_bytes(
         .directives
         .iter()
         .map(|directive| {
-            resolve_directive(directive, &expanded, &paths)
-                .and_then(propagating_directive)
+            resolve_directive(
+                directive,
+                &expanded,
+                &paths,
+                target_os,
+                target_arch,
+            )
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let directives = propagating_directives(directives)?;
 
     Ok(LinkPlanOutput {
         directives,
@@ -363,28 +423,31 @@ pub fn cargo_plan_from_bytes(
 
 fn validate_platform_directives(
     target_os: &str,
+    _target_arch: &str,
     directives: &[String],
 ) -> Result<(), String> {
-    if target_os != "macos" {
-        return Ok(());
-    }
-
-    let missing = MACOS_REQUIRED_LINK_DIRECTIVES
-        .iter()
+    let required = match target_os {
+        "macos" => MACOS_REQUIRED_LINK_DIRECTIVES.to_vec(),
+        "linux" => LINUX_REQUIRED_LINK_DIRECTIVES.to_vec(),
+        _ => Vec::new(),
+    };
+    let invalid = required
+        .into_iter()
         .filter(|required| {
-            !directives
+            directives
                 .iter()
-                .any(|directive| directive == **required)
+                .filter(|directive| directive.as_str() == *required)
+                .count()
+                != 1
         })
-        .copied()
         .collect::<Vec<_>>();
 
-    if missing.is_empty() {
+    if invalid.is_empty() {
         Ok(())
     } else {
         Err(format!(
-            "macOS link plan is missing required directives: {}",
-            missing.join(", ")
+            "{target_os} link plan must declare these directives exactly once: {}",
+            invalid.join(", ")
         ))
     }
 }
@@ -429,6 +492,7 @@ pub fn validate_runtime_prefix(
     prefix: &Path,
     target_os: &str,
     target_arch: &str,
+    target_env: &str,
 ) -> Result<(), String> {
     if !regular_file(&prefix.join("lib/libphp.a")) {
         return Err("lib/libphp.a is not a regular file".to_string());
@@ -440,7 +504,8 @@ pub fn validate_runtime_prefix(
 
     match staged_link_plan(prefix) {
         Some(plan) => {
-            cargo_plan(target_os, target_arch, prefix, &plan).map(|_| ())
+            cargo_plan(target_os, target_arch, target_env, prefix, &plan)
+                .map(|_| ())
         }
         None if link_directives_obtainable(prefix) => Ok(()),
         None => Err(
@@ -455,11 +520,15 @@ fn resolve_directive(
     directive: &str,
     prefix: &str,
     archives: &BTreeSet<&String>,
+    target_os: &str,
+    _target_arch: &str,
 ) -> Result<String, String> {
     if !directive.starts_with("rustc-link-") || directive.contains(['\n', '\r'])
     {
         return Err("link plan contains an invalid Cargo directive".to_string());
     }
+    let linux_toolchain_library =
+        target_os == "linux" && directive == "rustc-link-arg=-lstdc++";
     let values = directive
         .split([',', '='])
         .collect::<Vec<_>>();
@@ -467,9 +536,10 @@ fn resolve_directive(
         && !directive.starts_with("rustc-link-lib=dylib=")
         && !directive.starts_with("rustc-link-lib=framework=")
         || directive.starts_with("rustc-link-lib=static=")
-        || values
-            .iter()
-            .any(|value| value.starts_with("-l"))
+        || !linux_toolchain_library
+            && values
+                .iter()
+                .any(|value| value.starts_with("-l"))
         || directive.contains("..")
         || values
             .iter()
@@ -523,6 +593,52 @@ fn resolve_directive(
 /// same propagating directive. Any other archive-bearing linker arg is a hard
 /// error rather than a pass-through: an untranslated raw arg would silently
 /// reinstate the disjoint-scope breakage for that plan's target.
+fn propagating_directives(
+    resolved: Vec<String>,
+) -> Result<Vec<String>, String> {
+    let mut propagated = Vec::with_capacity(resolved.len());
+    let mut index = 0;
+
+    while index < resolved.len() {
+        if resolved[index] == "rustc-link-arg=-Wl,--whole-archive" {
+            let archive = resolved
+                .get(index + 1)
+                .ok_or_else(|| {
+                    "whole-archive marker is missing its archive".to_string()
+                })?;
+            let close = resolved
+                .get(index + 2)
+                .ok_or_else(|| {
+                    "whole-archive marker is missing --no-whole-archive"
+                        .to_string()
+                })?;
+            if close != "rustc-link-arg=-Wl,--no-whole-archive" {
+                return Err(
+                    "whole-archive sequence must close immediately after its archive"
+                        .to_string(),
+                );
+            }
+            let path = archive
+                .strip_prefix("rustc-link-arg=")
+                .and_then(static_archive_name)
+                .ok_or_else(|| {
+                    "whole-archive sequence must contain one static archive"
+                        .to_string()
+                })?;
+            propagated.push(format!(
+                "rustc-link-lib=static:+whole-archive,-bundle={path}"
+            ));
+            index += 3;
+            continue;
+        }
+
+        propagated.push(propagating_directive(resolved[index].clone())?);
+        index += 1;
+    }
+
+    Ok(propagated)
+}
+
 pub fn propagating_directive(resolved: String) -> Result<String, String> {
     let Some(argument) = resolved.strip_prefix("rustc-link-arg=") else {
         return Ok(resolved);

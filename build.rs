@@ -41,8 +41,10 @@ mod link_plan_gen;
 use build_contract::{
     cargo_plan, cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
     invalid_prefix_message, missing_prefix_message, php_include_dir,
-    select_php_prefix, staged_link_plan, LinkPlanOutput, PrefixSelectionError,
-    LEGACY_LINK_PLAN, LINK_PLAN, PHP_PREFIX_ENV,
+    sapi_shim_defines, select_php_prefix, staged_link_plan, LinkPlanOutput,
+    PrefixSelectionError, StaticPhpLinkOwner,
+    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LEGACY_LINK_PLAN, LINK_PLAN,
+    PHP_PREFIX_ENV,
 };
 
 /// C sources compiled into the SAPI shim archive.
@@ -79,9 +81,17 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=build_contract.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
+    println!(
+        "cargo:rerun-if-env-changed={CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV}"
+    );
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
+
+    let link_owner = StaticPhpLinkOwner::from_consumer_feature(
+        env::var_os(CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV).is_some(),
+    );
+    println!("cargo::metadata=link_owner={}", link_owner.metadata_value());
 
     if docs_rs_enabled(
         env::var("DOCS_RS")
@@ -120,7 +130,7 @@ fn main() {
 
     println!("Linking against: {}", libphp_path.display());
 
-    emit_link_plan(&prefix, link_plan.as_deref());
+    emit_link_plan(&prefix, link_plan.as_deref(), link_owner);
 
     compile_sapi_shim(&prefix);
     generate_bindgen_validation(&prefix);
@@ -154,11 +164,17 @@ fn find_php_prefix() -> PathBuf {
 /// Divergence is a warning, not a failure: the staged plan is authoritative and
 /// building must not stop because Ripht would have written something slightly
 /// different. It is loud enough to investigate.
-fn emit_link_plan(prefix: &Path, staged: Option<&Path>) {
+fn emit_link_plan(
+    prefix: &Path,
+    staged: Option<&Path>,
+    link_owner: StaticPhpLinkOwner,
+) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
-    let derived = link_plan_gen::generate(&target_os, &target_arch, prefix);
+    let derived =
+        link_plan_gen::generate(&target_os, &target_arch, &target_env, prefix);
 
     // A prefix still carrying the older name is used as-is. Said once, naming
     // both, so the nudge is visible without turning every build into noise.
@@ -177,11 +193,21 @@ fn emit_link_plan(prefix: &Path, staged: Option<&Path>) {
     }
 
     let plan = if let Some(path) = staged {
-        let plan = cargo_plan(&target_os, &target_arch, prefix, path)
-            .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
+        let plan =
+            cargo_plan(&target_os, &target_arch, &target_env, prefix, path)
+                .unwrap_or_else(|error| {
+                    panic!("RIPHT_LINK_PLAN_INVALID: {error}")
+                });
 
         match &derived {
-            Ok(bytes) => compare_derived(&target_os, &target_arch, prefix, bytes, &plan),
+            Ok(bytes) => compare_derived(
+                &target_os,
+                &target_arch,
+                &target_env,
+                prefix,
+                bytes,
+                &plan,
+            ),
             // Not fatal: the staged plan is what is being used. Reported so a
             // prefix the derivation cannot handle is visible before it becomes
             // the only path.
@@ -202,6 +228,7 @@ fn emit_link_plan(prefix: &Path, staged: Option<&Path>) {
         cargo_plan_from_bytes(
             &target_os,
             &target_arch,
+            &target_env,
             prefix,
             &bytes,
             "derived plan",
@@ -211,10 +238,10 @@ fn emit_link_plan(prefix: &Path, staged: Option<&Path>) {
         })
     };
 
-    for archive in plan.archives {
+    for archive in &plan.archives {
         println!("cargo:rerun-if-changed={}", prefix.join(archive).display());
     }
-    for directive in plan.directives {
+    for directive in link_owner.directives(&plan) {
         println!("cargo:{directive}");
     }
 }
@@ -226,11 +253,19 @@ fn emit_link_plan(prefix: &Path, staged: Option<&Path>) {
 fn compare_derived(
     target_os: &str,
     target_arch: &str,
+    target_env: &str,
     prefix: &Path,
     derived: &[u8],
     staged: &LinkPlanOutput,
 ) {
-    match cargo_plan_from_bytes(target_os, target_arch, prefix, derived, "derived plan") {
+    match cargo_plan_from_bytes(
+        target_os,
+        target_arch,
+        target_env,
+        prefix,
+        derived,
+        "derived plan",
+    ) {
         Ok(mine) if mine.directives == staged.directives => {}
         Ok(mine) => println!(
             "cargo:warning=the derived link plan differs from the staged one \
@@ -265,6 +300,10 @@ fn compile_sapi_shim(php_prefix: &Path) {
     let mut build = cc::Build::new();
     for source in SHIM_SOURCES {
         build.file(source);
+    }
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    for define in sapi_shim_defines(&target_os) {
+        build.define(define, None);
     }
     build.include("csrc");
     // The module entry reports this through `phpinfo()`, so it is sourced from

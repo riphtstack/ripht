@@ -1,4 +1,4 @@
-//! Derives a schema-4 link plan from a PHP prefix, without a build tool.
+//! Derives a schema-5 link plan from a PHP prefix, without a build tool.
 //!
 //! A prefix carries everything the plan describes: `bin/php-config` reports the
 //! libraries PHP was linked against, `lib/` holds the archives, and the target
@@ -89,7 +89,7 @@ impl std::fmt::Display for GenerateError {
             Self::UnsupportedTarget { os } => write!(
                 f,
                 "link-plan generation is verified on macOS only; target OS is {os}. \
-                 Supply a schema-4 plan in the prefix instead"
+                 Supply a schema-5 plan in the prefix instead"
             ),
             Self::NoPhpConfig => write!(
                 f,
@@ -123,13 +123,14 @@ impl std::fmt::Display for GenerateError {
     }
 }
 
-/// Derives a plan for `prefix`, returning it as schema-4 JSON.
+/// Derives a plan for `prefix`, returning it as schema-5 JSON.
 ///
 /// The bytes are validated by the same `cargo_plan_from_bytes` a file-supplied
 /// plan goes through; nothing here is trusted on its own.
 pub fn generate(
     target_os: &str,
     target_arch: &str,
+    target_env: &str,
     prefix: &Path,
 ) -> Result<Vec<u8>, GenerateError> {
     if target_os != "macos" {
@@ -148,8 +149,8 @@ pub fn generate(
     let archives = archives(prefix)?;
 
     let plan = json!({
-        "schema_version": 4,
-        "target": { "os": target_os, "arch": target_arch },
+        "schema_version": 5,
+        "target": { "os": target_os, "arch": target_arch, "env": target_env },
         "archives": archives,
         "directives": directives,
         "directives_sha256": directives_digest(&directives),

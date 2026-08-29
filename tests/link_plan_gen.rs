@@ -37,6 +37,7 @@ fn directives_of(prefix: &Path, bytes: &[u8], label: &str) -> Vec<String> {
     cargo_plan_from_bytes(
         std::env::consts::OS,
         std::env::consts::ARCH,
+        "",
         prefix,
         bytes,
         label,
@@ -64,6 +65,7 @@ fn the_generated_plan_matches_the_shipped_one() {
     let generated = generate_link_plan(
         std::env::consts::OS,
         std::env::consts::ARCH,
+        "",
         &prefix,
     )
     .expect("generation failed against the configured prefix");
@@ -103,6 +105,7 @@ fn the_generated_plan_passes_the_contract() {
     let generated = generate_link_plan(
         std::env::consts::OS,
         std::env::consts::ARCH,
+        "",
         &prefix,
     )
     .expect("generation failed");
@@ -110,6 +113,7 @@ fn the_generated_plan_passes_the_contract() {
     let resolved = cargo_plan_from_bytes(
         std::env::consts::OS,
         std::env::consts::ARCH,
+        "",
         &prefix,
         &generated,
         "generated plan",
@@ -135,9 +139,13 @@ fn the_generated_plan_passes_the_contract() {
 /// needs no PHP build to answer.
 #[test]
 fn an_unverified_target_is_refused() {
-    let error =
-        generate_link_plan("linux", "x86_64", Path::new("/nonexistent"))
-            .expect_err("a non-macOS target must be refused");
+    let error = generate_link_plan(
+        "linux",
+        "x86_64",
+        "musl",
+        Path::new("/nonexistent"),
+    )
+    .expect_err("a non-macOS target must be refused");
     let message = error.to_string();
 
     assert!(

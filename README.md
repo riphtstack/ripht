@@ -54,14 +54,14 @@ location the build searches in order:
 3. `/usr/local`
 
 Fallback locations are considered usable only when the archive,
-schema-4 plan, and required PHP headers are all present; incomplete fallback
+schema-5 plan, and required PHP headers are all present; incomplete fallback
 locations are skipped so a later complete location can be selected. An
 explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails immediately. ZTS
 builds are unsupported.
 
 Archive-bearing linker directives in the plan use the platform's native
-force-load form: macOS `-Wl,-force_load,<archive>` or GNU
-`-Wl,--whole-archive,<archive>,--no-whole-archive`. Ripht normalizes either
+force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence
+`--whole-archive`, `<archive>`, `--no-whole-archive`. Ripht normalizes either
 complete form to one propagating static-link directive. Other archive-bearing
 linker argument forms are rejected rather than passed through unvalidated.
 
@@ -113,9 +113,15 @@ truncation through `FunctionTrace::dropped`.
 | `serde` | yes | Serde implementations on request/report types |
 | `http` | yes | `http`-crate interop (`WebRequest::from_http_parts`, `from_http_request`) |
 | `tracing` | no | Instrumentation via the `tracing` crate |
+| `consumer-links-static-php` | no | Hands final static-PHP link-plan emission to the consuming binary |
 
 `default = ["serde", "http"]`. Hosts that disable default features keep the
 full execution surface; they lose only the integrations above.
+
+Final binaries that must preserve their own platform-specific archive ordering
+enable `consumer-links-static-php`. The consumer must then emit the complete
+validated static-PHP link plan itself; Ripht still builds and links its SAPI
+shim.
 
 ## Quick start
 
@@ -263,8 +269,8 @@ arbitrary bytes, lists, and maps — without JSON tunneling.
 
 ## Development notes
 
-- The build script requires a PHP prefix with `lib/libphp.a` and the schema-4
-  a usable PHP prefix — see [Getting a PHP prefix](#getting-a-php-prefix).
+- The build script requires a usable PHP prefix with `lib/libphp.a` and the
+  schema-5 link plan — see [Getting a PHP prefix](#getting-a-php-prefix).
 - Tests run serially (`cargo test -- --test-threads=1`) because the target
   PHP build is non-ZTS.
 - Example debug/run helpers and bench configuration are in `.cargo/config.toml.example`.

@@ -12,6 +12,7 @@ keywords = ["php", "sapi", "ffi", "embed", "ripht"]
 categories = ["api-bindings", "web-programming"]
 readme = "README.md"
 documentation = "https://docs.rs/ripht-php-sapi"
+links = "php"
 
 [workspace]
 members = [".", "gauntlets"]
@@ -64,6 +65,7 @@ default = ["serde", "http"]
 serde = []
 tracing = ["dep:tracing"]
 http = ["dep:http"]
+consumer-links-static-php = []
 
 [package.metadata.docs.rs]
 features = ["serde", "tracing", "http"]
