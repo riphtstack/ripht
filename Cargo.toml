@@ -66,6 +66,7 @@ cap-fs-ext.workspace = true
 cap-std.workspace = true
 clap.workspace = true
 command-group.workspace = true
+getrandom.workspace = true
 http-body.workspace = true
 http-body-util.workspace = true
 http-range.workspace = true

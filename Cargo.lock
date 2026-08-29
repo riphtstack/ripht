@@ -987,6 +987,7 @@ dependencies = [
  "cap-std",
  "clap",
  "command-group",
+ "getrandom",
  "http",
  "http-body",
  "http-body-util",

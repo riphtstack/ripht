@@ -1,0 +1,286 @@
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::time::Duration;
+
+use ripht_host::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceOutcome};
+use ripht_host::process::ProcessLaunchSpec;
+use ripht_host::service_endpoint::{
+    Client, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, Health, Phase,
+};
+use serde_json::{Value, json};
+
+const MAGIC: &[u8; 8] = b"RIPHTMS1";
+const FRAME_LIMIT: usize = 16 * 1024;
+
+fn generation() -> NonZeroU64 {
+    NonZeroU64::new(41).expect("generation")
+}
+
+async fn fixture(endpoint: EndpointConfig) -> (ManagedService, Endpoint, Credentials) {
+    let reservation = Endpoint::reserve(generation(), endpoint)
+        .await
+        .expect("reserve endpoint");
+    let credentials = reservation.credentials();
+    let launch = credentials.apply_to_launch(
+        ProcessLaunchSpec::new("/bin/sh")
+            .arguments([
+                "-c",
+                "test -n \"$RIPHT_MANAGED_SERVICE_ADDR\" && test -n \"$RIPHT_MANAGED_SERVICE_TOKEN\" && test \"$RIPHT_MANAGED_SERVICE_GENERATION\" = 41 || exit 70; trap 'exit 0' TERM; while sleep 30; do :; done",
+            ]),
+    );
+    let service = ManagedService::launch(ManagedServiceConfig::new(launch, generation()))
+        .await
+        .expect("launch service");
+    let endpoint = reservation
+        .start(service.controller.clone())
+        .expect("start endpoint");
+
+    (service, endpoint, credentials)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    let final_snapshot = tokio::task::spawn_blocking(move || {
+        let (mut client, attached) = Client::attach(credentials, "event_worker")?;
+        assert_eq!(attached.phase, Phase::Booting);
+        assert_eq!(client.report_ready()?.phase, Phase::Ready);
+        let healthy = client.report_health(Health::Healthy)?;
+        assert_eq!(healthy.health, Health::Healthy);
+        assert_eq!(client.observe()?.revision, healthy.revision);
+        client.request_drain(Some(Duration::ZERO), Some(Duration::from_secs(1)))
+    })
+    .await
+    .expect("join endpoint client")
+    .expect("typed endpoint flow");
+    assert!(matches!(
+        final_snapshot.phase,
+        Phase::Draining | Phase::Stopping
+    ));
+
+    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+        .await
+        .expect("service completion deadline")
+        .expect("service completion");
+    assert!(matches!(
+        completion.status.outcome,
+        Some(ManagedServiceOutcome::Stopped { forced: false, .. })
+    ));
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authentication_precedes_length_and_frame_parsing() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+    let address = credentials.address();
+
+    let read = tokio::task::spawn_blocking(move || {
+        let mut stream = TcpStream::connect(address).expect("connect endpoint");
+        stream.write_all(MAGIC).expect("write magic");
+        stream.write_all(&[0_u8; 32]).expect("write wrong token");
+        stream
+            .write_all(&u32::MAX.to_be_bytes())
+            .expect("write malicious length");
+        let mut response = [0_u8; 4];
+        stream.read_exact(&mut response)
+    })
+    .await
+    .expect("join wrong-token client");
+    assert!(
+        read.is_err(),
+        "unauthenticated input received a parsed response"
+    );
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn framing_version_generation_and_message_failures_are_typed_and_bounded() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    let results = tokio::task::spawn_blocking(move || {
+        let wrong_version = raw_exchange(
+            &credentials,
+            json!({
+                "version": 2,
+                "generation": generation().get(),
+                "client": {"pid": std::process::id(), "start_token": 1},
+                "sequence": 1,
+                "command": {"kind": "attach", "role": "master"}
+            }),
+        );
+        let wrong_generation = raw_exchange(
+            &credentials,
+            json!({
+                "version": 1,
+                "generation": generation().get() + 1,
+                "client": {"pid": std::process::id(), "start_token": 2},
+                "sequence": 1,
+                "command": {"kind": "attach", "role": "master"}
+            }),
+        );
+        let unknown = raw_exchange(
+            &credentials,
+            json!({
+                "version": 1,
+                "generation": generation().get(),
+                "client": {"pid": std::process::id(), "start_token": 3},
+                "sequence": 1,
+                "command": {"kind": "execute_process", "pid": 1}
+            }),
+        );
+        let oversized = raw_length(&credentials, FRAME_LIMIT + 1);
+
+        (wrong_version, wrong_generation, unknown, oversized)
+    })
+    .await
+    .expect("join malformed clients");
+
+    assert_error(&results.0, "wrong_version");
+    assert_error(&results.1, "wrong_generation");
+    assert_error(&results.2, "invalid_message");
+    assert_error(&results.3, "invalid_message");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    let (attached, ready, duplicate, stale) = tokio::task::spawn_blocking(move || {
+        let client = json!({"pid": std::process::id(), "start_token": 91});
+        let attached = raw_exchange(
+            &credentials,
+            json!({
+                "version": 1, "generation": generation().get(), "client": client,
+                "sequence": 1, "command": {"kind": "attach", "role": "master"}
+            }),
+        );
+        let request = json!({
+            "version": 1, "generation": generation().get(),
+            "client": {"pid": std::process::id(), "start_token": 91},
+            "sequence": 2, "command": {"kind": "ready"}
+        });
+        let ready = raw_exchange(&credentials, request.clone());
+        let duplicate = raw_exchange(&credentials, request);
+        let stale = raw_exchange(
+            &credentials,
+            json!({
+                "version": 1, "generation": generation().get(),
+                "client": {"pid": std::process::id(), "start_token": 91},
+                "sequence": 1, "command": {"kind": "observe"}
+            }),
+        );
+
+        (attached, ready, duplicate, stale)
+    })
+    .await
+    .expect("join sequence client");
+
+    assert_eq!(attached["result"]["kind"], "state");
+    assert_eq!(ready, duplicate);
+    assert_error(&stale, "stale_sequence");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_bound_refuses_an_additional_exact_attachment() {
+    let config =
+        EndpointConfig::default().client_limit(NonZeroUsize::new(1).expect("client limit"));
+    let (service, endpoint, credentials) = fixture(config).await;
+
+    let refused = tokio::task::spawn_blocking(move || {
+        let _ = raw_exchange(
+            &credentials,
+            json!({
+                "version": 1, "generation": generation().get(),
+                "client": {"pid": 10, "start_token": 10},
+                "sequence": 1, "command": {"kind": "attach", "role": "master"}
+            }),
+        );
+        raw_exchange(
+            &credentials,
+            json!({
+                "version": 1, "generation": generation().get(),
+                "client": {"pid": 11, "start_token": 11},
+                "sequence": 1, "command": {"kind": "attach", "role": "manager"}
+            }),
+        )
+    })
+    .await
+    .expect("join bounded client");
+    assert_error(&refused, "client_limit");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+fn raw_exchange(credentials: &Credentials, request: Value) -> Value {
+    let bytes = serde_json::to_vec(&request).expect("encode raw request");
+    let mut stream = authenticated_stream(credentials);
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .and_then(|()| stream.write_all(&bytes))
+        .expect("write raw request");
+    read_response(&mut stream)
+}
+
+fn raw_length(credentials: &Credentials, length: usize) -> Value {
+    let mut stream = authenticated_stream(credentials);
+    stream
+        .write_all(&(length as u32).to_be_bytes())
+        .expect("write raw length");
+    read_response(&mut stream)
+}
+
+fn authenticated_stream(credentials: &Credentials) -> TcpStream {
+    let token = credentials
+        .environment()
+        .into_iter()
+        .find(|(name, _)| name == ENDPOINT_TOKEN_ENV)
+        .and_then(|(_, value)| value.into_string().ok())
+        .expect("endpoint token environment");
+    let token = (0..32)
+        .map(|index| u8::from_str_radix(&token[index * 2..index * 2 + 2], 16).expect("token byte"))
+        .collect::<Vec<_>>();
+    let mut stream = TcpStream::connect(credentials.address()).expect("connect endpoint");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .expect("set read timeout");
+    stream.write_all(MAGIC).expect("write magic");
+    stream.write_all(&token).expect("write token");
+    stream
+}
+
+fn read_response(stream: &mut TcpStream) -> Value {
+    let mut length = [0_u8; 4];
+    stream
+        .read_exact(&mut length)
+        .expect("read response length");
+    let mut bytes = vec![0_u8; u32::from_be_bytes(length) as usize];
+    stream.read_exact(&mut bytes).expect("read response");
+    serde_json::from_slice(&bytes).expect("decode response")
+}
+
+fn assert_error(response: &Value, code: &str) {
+    assert_eq!(response["result"]["kind"], "error");
+    assert_eq!(response["result"]["code"], code);
+}
+
+async fn stop(service: ManagedService) {
+    service
+        .controller
+        .request_stop(ripht_host::managed_service::ManagedServiceStop::Forced)
+        .await
+        .expect("force service stop");
+    service.completion.await.expect("service completion");
+}

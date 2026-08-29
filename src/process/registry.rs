@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
 use std::io::{self, Read};
@@ -30,6 +30,7 @@ pub struct ProcessLaunchSpec {
     program: OsString,
     arguments: Vec<OsString>,
     directory: Option<PathBuf>,
+    environment: BTreeMap<OsString, OsString>,
     capture_output: bool,
 }
 
@@ -40,6 +41,7 @@ impl ProcessLaunchSpec {
             program: program.into(),
             arguments: Vec::new(),
             directory: None,
+            environment: BTreeMap::new(),
             capture_output: false,
         }
     }
@@ -59,6 +61,13 @@ impl ProcessLaunchSpec {
     #[must_use]
     pub fn current_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.directory = Some(directory.into());
+        self
+    }
+
+    /// Sets one child-only environment value.
+    #[must_use]
+    pub fn environment(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.environment.insert(name.into(), value.into());
         self
     }
 
@@ -311,6 +320,7 @@ impl OwnedProcessRegistry {
         };
         command
             .args(&specification.arguments)
+            .envs(&specification.environment)
             .stdin(Stdio::null())
             .stdout(destination())
             .stderr(destination());

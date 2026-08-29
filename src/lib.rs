@@ -78,6 +78,8 @@ mod resolver;
 mod runtime;
 mod runtime_bundle;
 mod runtime_profile;
+#[cfg(unix)]
+pub mod service_endpoint;
 mod worker;
 mod worker_memory;
 
