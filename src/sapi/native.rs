@@ -7,6 +7,7 @@ use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 
 use super::ffi;
 use super::ffi::zend_function_entry;
@@ -15,15 +16,14 @@ use thiserror::Error;
 
 /// Raw C signature PHP calls for a native function.
 ///
-/// Write handlers with the safe helpers ([`Call`], [`respond_with_value`])
+/// Write handlers with the safe callback wrapper ([`invoke`])
 /// rather than touching the raw pointers directly.
 pub type Handler = unsafe extern "C" fn(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 );
 
-/// PHP's return-value slot (a raw `zval`). Fill it through
-/// [`respond_with_value`]/[`respond_with_string`] or the typed setters.
+/// PHP's return-value slot (a raw `zval`). Fill it through [`invoke`].
 pub type ReturnValue = ffi::zval;
 
 const ARRAY_KEY_INDEX: u8 = 0;
@@ -39,8 +39,7 @@ pub type NativeResult<T> = Result<T, NativeError>;
 /// Why a native-bridge operation failed.
 ///
 /// These surface inside native function handlers; converting one into a
-/// PHP-visible failure is the handler's choice (commonly via the fallback
-/// value in [`respond_with_value`]).
+/// PHP-visible failure is the handler's choice through [`invoke`]'s fallback.
 pub enum NativeError {
     /// PHP invoked the handler without a call frame (engine anomaly).
     #[error("PHP did not provide an execute_data call frame")]
@@ -103,6 +102,9 @@ pub enum NativeError {
     /// The handler closure panicked; the panic was contained.
     #[error("native function panicked")]
     Panic,
+    /// The PHP engine could not grant callback-scoped access.
+    #[error("PHP engine is unavailable to the active native callback")]
+    EngineUnavailable,
 }
 
 /// A PHP array key: integer index or (byte) string.
@@ -476,49 +478,63 @@ const fn type_mask(native_type: NativeType) -> u32 {
     }
 }
 
-/// The active native call: typed access to the arguments PHP passed.
+/// The active native call: callback-scoped authority over PHP request state.
 ///
 /// Arguments are **1-based** ([`arg_value(1)`](Self::arg_value) is the
 /// first). Borrowed views ([`ZvalRef`]) live only as long as the call
 /// frame — nothing PHP owns escapes the callback.
+///
+/// `Call` is intentionally neither `Send` nor `Sync`: a serialized host may
+/// move PHP execution between carrier threads, but the authority granted to
+/// one native callback cannot leave that callback or cross a thread boundary.
+///
+/// ```compile_fail
+/// use ripht_php_sapi::native::Call;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Call<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// use ripht_php_sapi::native::Call;
+///
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<Call<'static>>();
+/// ```
 pub struct Call<'frame> {
     execute_data: *mut c_void,
     num_args: u32,
-    _marker: PhantomData<&'frame ReturnValue>,
+    _entry: super::EngineEntry,
+    _frame: PhantomData<&'frame mut ReturnValue>,
+    _thread_bound: CallbackThreadBound,
+}
+
+struct CallbackThreadBound(PhantomData<Rc<()>>);
+
+const _: () = assert!(std::mem::size_of::<CallbackThreadBound>() == 0);
+
+impl CallbackThreadBound {
+    const fn new() -> Self {
+        Self(PhantomData)
+    }
 }
 
 impl<'frame> Call<'frame> {
-    /// Opens a borrowed view over PHP's current call frame.
-    ///
-    /// # Safety
-    ///
-    /// `execute_data` must be the valid call-frame pointer PHP passed to the
-    /// active native function. The returned value must not outlive that call.
-    pub unsafe fn from_execute_data(execute_data: *mut c_void) -> Self {
-        // SAFETY: guaranteed by the caller.
+    unsafe fn open(
+        execute_data: *mut c_void,
+        entry: super::EngineEntry,
+    ) -> Self {
+        // SAFETY: `invoke` receives the active PHP callback frame, validates it
+        // before this call, and keeps `Call` inside its higher-ranked closure.
         let num_args = unsafe { ffi::call_num_args(execute_data) };
 
         Self {
             execute_data,
             num_args,
-            _marker: PhantomData,
+            _entry: entry,
+            _frame: PhantomData,
+            _thread_bound: CallbackThreadBound::new(),
         }
-    }
-
-    /// Opens a checked borrowed view over PHP's current call frame.
-    ///
-    /// # Safety
-    ///
-    /// `execute_data` must be the valid call-frame pointer PHP passed to the
-    /// active native function. The returned value must not outlive that call.
-    pub unsafe fn try_from_execute_data(
-        execute_data: *mut c_void,
-    ) -> NativeResult<Self> {
-        if execute_data.is_null() {
-            return Err(NativeError::MissingCallFrame);
-        }
-
-        Ok(unsafe { Self::from_execute_data(execute_data) })
     }
 
     /// Returns the number of arguments PHP passed to this call.
@@ -526,11 +542,7 @@ impl<'frame> Call<'frame> {
         self.num_args
     }
 
-    /// Returns the raw slot for argument `n`.
-    ///
-    /// Arguments are **1-based**, matching PHP's call-frame convention:
-    /// `arg(1)` is the first argument, and `arg(0)` always returns `None`.
-    pub fn arg(&self, n: usize) -> Option<NonNull<ReturnValue>> {
+    fn arg_ptr(&self, n: usize) -> Option<NonNull<ReturnValue>> {
         if n == 0 || n as u32 > self.num_args {
             return None;
         }
@@ -539,9 +551,12 @@ impl<'frame> Call<'frame> {
         NonNull::new(unsafe { ffi::call_arg_unchecked(self.execute_data, n) })
     }
 
-    /// Returns a typed view of argument `n` (1-based; see [`Call::arg`]).
+    /// Returns a typed view of argument `n`.
+    ///
+    /// Arguments are **1-based**, matching PHP's call-frame convention:
+    /// `arg_value(1)` is the first argument, and `arg_value(0)` fails.
     pub fn arg_value(&'frame self, n: usize) -> NativeResult<ZvalRef<'frame>> {
-        self.arg(n)
+        self.arg_ptr(n)
             .map(ZvalRef::new)
             .ok_or(NativeError::MissingArgument { index: n })
     }
@@ -559,12 +574,50 @@ impl<'frame> Call<'frame> {
         }
     }
 
-    /// Returns argument `n` as raw bytes (1-based; see [`Call::arg`]).
+    /// Returns argument `n` as raw bytes (1-based; see [`Call::arg_value`]).
     pub fn arg_string(&'frame self, n: usize) -> Option<&'frame [u8]> {
         self.arg_value(n)
             .ok()?
             .bytes()
             .ok()
+    }
+
+    /// Finalizes the active request response without ending PHP execution.
+    ///
+    /// Returns `false` when no request response remains open. The callback
+    /// capability already holds the engine entry, so this operation cannot be
+    /// invoked from capability-free safe Rust.
+    pub fn finish_current_request(&self) -> bool {
+        super::callbacks::finish_current_request()
+    }
+
+    fn write_response(
+        &self,
+        return_value: *mut ReturnValue,
+        fallback: &PhpValue,
+        response: NativeResult<PhpValue>,
+    ) -> NativeResult<()> {
+        debug_assert!(super::current_thread_holds_engine());
+
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                write_fallback(return_value, fallback);
+                return Err(error);
+            }
+        };
+
+        let primary = catch_unwind(AssertUnwindSafe(|| unsafe {
+            set_value(return_value, &response)
+        }))
+        .unwrap_or(Err(NativeError::Panic));
+
+        if let Err(error) = primary {
+            write_fallback(return_value, fallback);
+            return Err(error);
+        }
+
+        Ok(())
     }
 }
 
@@ -825,36 +878,13 @@ fn kind_name(kind: u32) -> &'static str {
     }
 }
 
-/// # Safety
-///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn set_null(return_value: *mut ReturnValue) {
+unsafe fn set_null(return_value: *mut ReturnValue) {
     if !return_value.is_null() {
         unsafe { ffi::ripht_zval_set_null(return_value) };
     }
 }
 
-/// # Safety
-///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn set_string(return_value: *mut ReturnValue, value: &[u8]) {
-    if !return_value.is_null() {
-        unsafe {
-            ffi::ripht_zval_set_stringl(
-                return_value,
-                value
-                    .as_ptr()
-                    .cast::<c_char>(),
-                value.len(),
-            )
-        };
-    }
-}
-
-/// # Safety
-///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn set_value(
+unsafe fn set_value(
     return_value: *mut ReturnValue,
     value: &PhpValue,
 ) -> NativeResult<()> {
@@ -867,74 +897,93 @@ pub unsafe fn set_value(
     unsafe { write_value(return_value, value) }
 }
 
+/// Runs one PHP native callback under a callback-scoped engine capability.
+///
+/// The wrapper validates the PHP pointers, claims serialized inner engine
+/// access, contains handler and return-write panics, and holds [`Call`] until
+/// the final PHP return value is written. Handler errors and malformed call
+/// frames write `fallback` under the same engine authority and are returned to
+/// the raw handler for optional diagnostics. If engine authority itself cannot
+/// be acquired, no PHP value is mutated and [`NativeError::EngineUnavailable`]
+/// is returned.
+///
 /// # Safety
 ///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn set_bool(return_value: *mut ReturnValue, value: bool) {
-    if !return_value.is_null() {
-        unsafe { ffi::ripht_zval_set_bool(return_value, u8::from(value)) };
-    }
-}
-
-/// # Safety
+/// `execute_data` and `return_value` must be the pointers PHP supplied to the
+/// active invocation. Neither pointer may be retained by `respond`.
 ///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn set_int(return_value: *mut ReturnValue, value: i64) {
-    if !return_value.is_null() {
-        unsafe { ffi::ripht_zval_set_long(return_value, value) };
-    }
-}
-
-/// # Safety
+/// ```compile_fail
+/// use std::ffi::c_void;
+/// use ripht_php_sapi::native::{self, Call, PhpValue, ReturnValue};
 ///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn respond_with_value<F>(
+/// let mut escaped: Option<&Call<'_>> = None;
+/// let execute_data = std::ptr::null_mut::<c_void>();
+/// let return_value = std::ptr::null_mut::<ReturnValue>();
+///
+/// unsafe {
+///     let _ = native::invoke(
+///         execute_data,
+///         return_value,
+///         PhpValue::Null,
+///         |call| {
+///             escaped = Some(call);
+///             Ok(PhpValue::Null)
+///         },
+///     );
+/// }
+/// ```
+pub unsafe fn invoke<F>(
+    execute_data: *mut c_void,
     return_value: *mut ReturnValue,
     fallback: PhpValue,
     respond: F,
-) where
-    F: FnOnce() -> NativeResult<PhpValue>,
+) -> NativeResult<()>
+where
+    F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
 {
-    let value = catch_unwind(AssertUnwindSafe(respond))
-        .unwrap_or(Err(NativeError::Panic))
-        .unwrap_or_else(|_| fallback.clone());
+    catch_unwind(AssertUnwindSafe(|| {
+        if return_value.is_null() {
+            return Err(NativeError::MissingReturnValue);
+        }
 
-    let primary = catch_unwind(AssertUnwindSafe(|| unsafe {
-        set_value(return_value, &value)
+        let entry = super::enter_native_callback()
+            .map_err(|_| NativeError::EngineUnavailable)?;
+
+        if execute_data.is_null() {
+            debug_assert!(super::current_thread_holds_engine());
+            write_fallback(return_value, &fallback);
+            drop(entry);
+            return Err(NativeError::MissingCallFrame);
+        }
+
+        // SAFETY: guaranteed by this function's caller and checked for null
+        // above. The entry moves into `Call` before PHP's frame is read.
+        let call = unsafe { Call::open(execute_data, entry) };
+
+        let response = catch_unwind(AssertUnwindSafe(|| respond(&call)))
+            .unwrap_or(Err(NativeError::Panic));
+        let outcome = call.write_response(return_value, &fallback, response);
+
+        drop(call);
+
+        outcome
+    }))
+    .unwrap_or(Err(NativeError::Panic))
+}
+
+fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
+    debug_assert!(super::current_thread_holds_engine());
+
+    let written = catch_unwind(AssertUnwindSafe(|| unsafe {
+        set_value(return_value, fallback)
     }))
     .unwrap_or(Err(NativeError::Panic));
 
-    if primary.is_ok() {
-        return;
-    }
-
-    let fallback_write = catch_unwind(AssertUnwindSafe(|| unsafe {
-        set_value(return_value, &fallback)
-    }))
-    .unwrap_or(Err(NativeError::Panic));
-
-    if fallback_write.is_err() {
+    if written.is_err() {
         let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
             set_null(return_value);
         }));
     }
-}
-
-/// # Safety
-///
-/// `return_value` must be the valid pointer PHP passed to the active native function.
-pub unsafe fn respond_with_string<F>(
-    return_value: *mut ReturnValue,
-    fallback: &'static [u8],
-    respond: F,
-) where
-    F: FnOnce() -> NativeResult<Vec<u8>>,
-{
-    let value = catch_unwind(AssertUnwindSafe(respond))
-        .unwrap_or(Err(NativeError::Panic))
-        .unwrap_or_else(|_| fallback.to_vec());
-
-    unsafe { set_string(return_value, &value) };
 }
 
 unsafe fn write_value(
@@ -1088,6 +1137,9 @@ mod tests {
 
     #[test]
     fn call_bounds_arguments_against_php_frame_count() {
+        let _test = super::super::ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut frame = (0..7)
             .map(|_| ffi::zval {
                 value: ffi::zend_value { lval: 0 },
@@ -1104,21 +1156,43 @@ mod tests {
             frame[6].set_long(20);
         }
 
-        // SAFETY: `frame` is laid out to satisfy the limited call-frame offsets
-        // used by `Call` for num_args and argument lookup.
-        let call = unsafe {
-            Call::from_execute_data(
-                frame
-                    .as_mut_ptr()
-                    .cast::<c_void>(),
-            )
+        // `frame` is laid out to satisfy the limited call-frame offsets used
+        // by `Call` for num_args and argument lookup. This unit test constructs
+        // the capability directly because public construction is intentionally
+        // impossible; dropping the synthetic entry restores idle occupancy.
+        let call = Call {
+            execute_data: frame
+                .as_mut_ptr()
+                .cast::<c_void>(),
+            num_args: 2,
+            _entry: super::super::EngineEntry { from_php: false },
+            _frame: PhantomData,
+            _thread_bound: CallbackThreadBound::new(),
         };
 
         assert_eq!(call.num_args(), 2);
-        assert!(call.arg(0).is_none());
-        assert_eq!(call.arg(1).unwrap().as_ptr(), &mut frame[5] as *mut _);
-        assert_eq!(call.arg(2).unwrap().as_ptr(), &mut frame[6] as *mut _);
-        assert!(call.arg(3).is_none());
+        assert!(matches!(
+            call.arg_value(0),
+            Err(NativeError::MissingArgument { index: 0 })
+        ));
+        assert_eq!(
+            call.arg_value(1)
+                .unwrap()
+                .int()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            call.arg_value(2)
+                .unwrap()
+                .int()
+                .unwrap(),
+            20
+        );
+        assert!(matches!(
+            call.arg_value(3),
+            Err(NativeError::MissingArgument { index: 3 })
+        ));
     }
 
     #[test]

@@ -16,30 +16,35 @@
 //! asserted enforcement and failed, which is how the distinction was found.
 
 use std::os::raw::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 
-use ripht_php_sapi::native::{ArgInfo, Function, NativeType, ReturnValue};
+use ripht_php_sapi::native::{
+    ArgInfo, Function, NativeType, PhpValue, ReturnValue,
+};
 use ripht_php_sapi::{native, CliRequest, RiphtSapi, SapiConfig};
 
 unsafe extern "C" fn zif_ripht_arity_none(
-    _execute_data: *mut c_void,
+    execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: PHP supplied `return_value` for this active native call.
-        unsafe { native::set_string(return_value, b"none") };
-    }));
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+            Ok(PhpValue::string(b"none"))
+        })
+    };
 }
 
 unsafe extern "C" fn zif_ripht_arity_two(
-    _execute_data: *mut c_void,
+    execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: PHP supplied `return_value` for this active native call.
-        unsafe { native::set_string(return_value, b"two") };
-    }));
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+            Ok(PhpValue::string(b"two"))
+        })
+    };
 }
 
 /// Takes nothing and requires nothing.

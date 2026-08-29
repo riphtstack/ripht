@@ -265,7 +265,9 @@ entries rather than a replacement for the built-in table. See
 [`native_function.rs`](examples/native_function.rs) for registration and
 [`native_bridge.rs`](examples/native_bridge.rs) for passing PHP values
 directly across the boundary as typed `PhpValue`s — scalars, strings with
-arbitrary bytes, lists, and maps — without JSON tunneling.
+arbitrary bytes, lists, and maps — without JSON tunneling. Every handler enters
+through `native::invoke`; its `Call<'_>` is the only safe surface for arguments,
+manual tracing, request finish, and the PHP return value.
 
 ## Development notes
 

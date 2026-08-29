@@ -128,8 +128,8 @@ pub struct SapiConfig {
     /// Default: `4_096`.
     ///
     /// This applies only to automatic sessions. Persistent hosts retain the
-    /// bound they pass to `begin_trace_session_limited`; the manual convenience
-    /// call retains the native engine maximum.
+    /// bound they pass to `Call::begin_trace_session_limited`; the callback's
+    /// manual convenience call retains the native engine maximum.
     pub automatic_trace_node_limit: NonZeroU32,
     /// Register Ripht's `fastcgi_finish_request()` compatibility function.
     /// Default: `true`.

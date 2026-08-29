@@ -119,13 +119,11 @@
 //! [`SapiConfig::automatic_trace_sessions`] as `false`, then start and finish
 //! an opaque session token inside that host's request callback. Child Fibers
 //! inherit the active token; sibling root Fibers start unbound. Manual hosts
-//! choose their own bound with [`begin_trace_session_limited`], while
-//! [`begin_trace_session`] retains the native maximum for compatibility:
+//! choose their own bound through the callback-scoped [`native::Call`]:
 //!
 //! ```no_run
-//! use ripht_php_sapi::{
-//!     begin_trace_session, finish_trace_session, RiphtSapi, SapiConfig,
-//! };
+//! use ripht_php_sapi::native::{self, PhpValue};
+//! use ripht_php_sapi::{RiphtSapi, SapiConfig};
 //!
 //! RiphtSapi::configure(
 //!     SapiConfig::new()
@@ -134,11 +132,23 @@
 //! )?;
 //! let _php = RiphtSapi::try_instance()?;
 //!
-//! // Called from the host's PHP request callback.
-//! let session = begin_trace_session()?;
-//! // ... execute the request's PHP work ...
-//! let trace = finish_trace_session(session)?;
-//! # let _ = trace;
+//! # unsafe extern "C" fn host_request(
+//! #     execute_data: *mut std::ffi::c_void,
+//! #     return_value: *mut native::ReturnValue,
+//! # ) {
+//! # unsafe {
+//! let _ = native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+//!     let session = call
+//!         .begin_trace_session()
+//!         .map_err(|_| native::NativeError::Panic)?;
+//!     // ... execute the request's PHP work ...
+//!     let trace = call
+//!         .finish_trace_session(session)
+//!         .map_err(|_| native::NativeError::Panic)?;
+//!     Ok(PhpValue::Int(trace.calls() as i64))
+//! });
+//! # }
+//! # }
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -183,18 +193,16 @@ pub use adapters::{
 };
 
 pub use sapi::{
-    finish_current_request, native, BufferedResponseSink, ExecutionError,
-    Executor, RiphtSapi, SapiConfig, SapiError, StreamingResponseSink,
+    native, BufferedResponseSink, ExecutionError, Executor, RiphtSapi,
+    SapiConfig, SapiError, StreamingResponseSink,
 };
 
 pub use execution::{
-    begin_trace_session, begin_trace_session_limited, current_trace_context,
-    discard_trace_session, finish_trace_session, AbortReason, ExecutionContext,
-    ExecutionControl, ExecutionHooks, ExecutionMessage, ExecutionOptions,
-    ExecutionReport, ExecutionResult, FunctionTrace, NoOpHooks, OutputAction,
-    ResponseHeader, ResponseSink, SinkResult, StreamingCallback, SyslogLevel,
-    TraceContext, TraceError, TraceNode, TracePatterns, MAX_TRACE_NODES,
-    MAX_TRACE_PATTERNS,
+    AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
+    ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
+    FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
+    SinkResult, StreamingCallback, SyslogLevel, TraceContext, TraceError,
+    TraceNode, TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
 };
 
 /// The types most programs touch, importable in one line.
@@ -204,19 +212,17 @@ pub use execution::{
 /// ```
 pub mod prelude {
     pub use crate::{
-        begin_trace_session, begin_trace_session_limited,
-        current_trace_context, discard_trace_session, finish_trace_session,
-        FunctionTrace, TraceContext, TraceError, TraceNode, TracePatterns,
-        MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+        AbortReason, AdapterError, BufferedResponseSink, CliRequest,
+        CliRequestError, ExecutionContext, ExecutionControl, ExecutionHooks,
+        ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
+        Executor, Method, NoOpHooks, OutputAction, PhpSapiAdapter,
+        ResponseHeader, ResponseSink, RiphtSapi, SapiConfig, SapiError,
+        SinkResult, StreamingCallback, StreamingResponseSink, SyslogLevel,
+        WebRequest, WebRequestError,
     };
     pub use crate::{
-        finish_current_request, AbortReason, AdapterError,
-        BufferedResponseSink, CliRequest, CliRequestError, ExecutionContext,
-        ExecutionControl, ExecutionHooks, ExecutionMessage, ExecutionOptions,
-        ExecutionReport, ExecutionResult, Executor, Method, NoOpHooks,
-        OutputAction, PhpSapiAdapter, ResponseHeader, ResponseSink, RiphtSapi,
-        SapiConfig, SapiError, SinkResult, StreamingCallback,
-        StreamingResponseSink, SyslogLevel, WebRequest, WebRequestError,
+        FunctionTrace, TraceContext, TraceError, TraceNode, TracePatterns,
+        MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
     };
 
     #[cfg(feature = "http")]

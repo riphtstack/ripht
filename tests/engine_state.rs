@@ -18,8 +18,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    finish_current_request, native, ExecutionError, RiphtSapi, SapiConfig,
-    SapiError, WebRequest,
+    native, ExecutionError, RiphtSapi, SapiConfig, SapiError, WebRequest,
 };
 
 /// Set by the parking native once it holds the engine.
@@ -28,6 +27,8 @@ static PARKED: AtomicBool = AtomicBool::new(false);
 static RELEASE: AtomicBool = AtomicBool::new(false);
 
 static PARK_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Bool, 0)];
+static FALLBACK_ARGINFO: [ArgInfo; 1] =
+    [ArgInfo::return_type(NativeType::Bool, 0)];
 
 /// Holds the engine on the calling thread until the probe says otherwise.
 ///
@@ -35,30 +36,53 @@ static PARK_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Bool, 0)];
 /// exclusion rule is about: while this is parked, another thread entering is
 /// genuine concurrency and must be refused.
 unsafe extern "C" fn zif_ripht_engine_park(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` holds callback-scoped engine authority and contains all panics.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            PhpValue::Bool(false),
+            |_| {
+                PARKED.store(true, Ordering::Release);
+
+                // Bounded so a regression fails the test instead of hanging the
+                // whole suite behind a native that never returns.
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !RELEASE.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    std::hint::spin_loop();
+                }
+
+                Ok(PhpValue::Bool(true))
+            },
+        )
+    };
+}
+
+unsafe extern "C" fn zif_ripht_missing_frame_fallback(
     _execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplies `return_value` for this active native invocation;
-    // `respond_with_value` contains any Rust panic at the boundary.
-    unsafe {
-        native::respond_with_value(return_value, PhpValue::Bool(false), || {
-            PARKED.store(true, Ordering::Release);
-
-            // Bounded so a regression fails the test instead of hanging the
-            // whole suite behind a native that never returns.
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !RELEASE.load(Ordering::Acquire) && Instant::now() < deadline
-            {
-                std::hint::spin_loop();
-            }
-
-            Ok(PhpValue::Bool(true))
-        });
-    }
+    // SAFETY: PHP supplies the return slot. Passing a null call frame is the
+    // malformed-input fixture: `invoke` must write the guarded fallback before
+    // returning `MissingCallFrame`, and the handler must never run.
+    let _ = unsafe {
+        native::invoke(
+            std::ptr::null_mut(),
+            return_value,
+            PhpValue::Bool(true),
+            |_| panic!("malformed call frame must not reach the handler"),
+        )
+    };
 }
 
 fn park_native() -> &'static [Function] {
-    static FUNCTIONS: [Function; 1] = [
+    static FUNCTIONS: [Function; 2] = [
         // SAFETY: the name and arginfo are statics with process lifetime, and
         // the handler uses the PHP native ABI with its own failure path.
         unsafe {
@@ -66,6 +90,18 @@ fn park_native() -> &'static [Function] {
                 c"ripht_engine_park".as_ptr(),
                 zif_ripht_engine_park,
                 PARK_ARGINFO.as_ptr().cast(),
+                0,
+            )
+        },
+        // SAFETY: the name and arginfo are process-lifetime statics; the
+        // handler deliberately supplies a malformed frame to the safe wrapper.
+        unsafe {
+            Function::new_unchecked(
+                c"ripht_missing_frame_fallback".as_ptr(),
+                zif_ripht_missing_frame_fallback,
+                FALLBACK_ARGINFO
+                    .as_ptr()
+                    .cast(),
                 0,
             )
         },
@@ -139,10 +175,10 @@ fn engine_rejects_foreign_threads_migrates_then_latches_shut_down() {
     );
 
     // The engine excludes concurrent callers, not foreign ones. An execution
-    // is in flight on the pinned thread, so starting a second one here is
-    // refused with a typed error. A native callback would be admitted in this
-    // same window — that is the hand-off, and it is the whole point of the
-    // distinction between an outer entry and an inner one.
+    // is actively inside Ripht on the pinned thread, so starting a second one
+    // here is refused with a typed error. Serialized carrier movement is legal
+    // only while Ripht has handed occupancy back to PHP; the private state
+    // machine fixture proves that distinct InPhp case directly.
     let foreign_instance = RiphtSapi::try_instance().err();
     assert!(
         matches!(foreign_instance, Some(SapiError::WrongThread)),
@@ -156,12 +192,6 @@ fn engine_rejects_foreign_threads_migrates_then_latches_shut_down() {
     pinned
         .join()
         .expect("pinned thread should exit cleanly");
-
-    // Idle again: request finalization outside a request does nothing.
-    assert!(
-        !finish_current_request(),
-        "finish_current_request should be a no-op with no request in flight"
-    );
 
     // The engine is idle again, so this thread may claim it. Migration is
     // safe because non-ZTS globals are process-wide, not thread-affine.

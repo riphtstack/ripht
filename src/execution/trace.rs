@@ -17,6 +17,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 
+use crate::native::Call;
 use crate::sapi::ffi;
 
 #[allow(clippy::items_after_statements)]
@@ -361,39 +362,131 @@ impl Drop for TraceSessionRelease {
     }
 }
 
-/// Starts an interpreter-generic trace session on the active Fiber.
-///
-/// The returned token is opaque. Finish it on the same engine thread with
-/// [`finish_trace_session`], or abandon it with [`discard_trace_session`] from
-/// an error path. A child Fiber created while this session is active inherits
-/// it; a sibling root Fiber starts unbound and needs its own token.
-///
-/// # Errors
-///
-/// [`TraceError::NotRegistered`] when the process booted without tracing;
-/// [`TraceError::SessionUnavailable`] when the Fiber already owns a session or
-/// the bounded session storage could not be acquired.
-pub fn begin_trace_session() -> Result<u64, TraceError> {
-    begin_trace_session_limited(
-        NonZeroU32::new(MAX_TRACE_NODES)
-            .expect("trace node maximum is non-zero"),
-    )
+impl<'frame> Call<'frame> {
+    /// Starts an interpreter-generic trace session on the active Fiber.
+    ///
+    /// The returned token is opaque. Finish it on the same engine thread with
+    /// [`Self::finish_trace_session`], or abandon it with
+    /// [`Self::discard_trace_session`] from an error path. A child Fiber created
+    /// while this session is active inherits it; a sibling root Fiber starts
+    /// unbound and needs its own token.
+    ///
+    /// # Errors
+    ///
+    /// [`TraceError::NotRegistered`] when the process booted without tracing;
+    /// [`TraceError::SessionUnavailable`] when the Fiber already owns a session or
+    /// the bounded session storage could not be acquired.
+    pub fn begin_trace_session(&self) -> Result<u64, TraceError> {
+        self.begin_trace_session_limited(
+            NonZeroU32::new(MAX_TRACE_NODES)
+                .expect("trace node maximum is non-zero"),
+        )
+    }
+
+    /// Starts an interpreter-generic trace session with a host-selected node bound.
+    ///
+    /// The native node, name, and arena allocations all derive from `max_nodes`, so
+    /// a host that can only present a small record does not capture a much larger
+    /// hidden tree first.
+    ///
+    /// # Errors
+    ///
+    /// [`TraceError::NodeLimitExceedsMaximum`] when the requested bound is larger
+    /// than the engine can represent; otherwise the same errors as
+    /// [`Self::begin_trace_session`].
+    pub fn begin_trace_session_limited(
+        &self,
+        max_nodes: NonZeroU32,
+    ) -> Result<u64, TraceError> {
+        validate_trace_node_limit(max_nodes)?;
+
+        // SAFETY: this `Call` owns callback-scoped engine authority while the
+        // method reads and mutates process-global tracer state.
+        if unsafe { ffi::ripht_tracer_registered() } == 0 {
+            return Err(TraceError::NotRegistered);
+        }
+
+        // SAFETY: the owned callback entry serializes this engine access. C
+        // records no Rust pointer and returns an opaque integer only.
+        let session =
+            unsafe { ffi::ripht_tracer_session_begin_limited(max_nodes.get()) };
+        if session == 0 {
+            return Err(TraceError::SessionUnavailable);
+        }
+        Ok(session)
+    }
+
+    /// Copies and releases a trace session that has reached its host boundary.
+    ///
+    /// Finishing detaches every Fiber that inherited the token before the C-owned
+    /// storage is released, so a late coroutine cannot append to a freed or a
+    /// different request's trace.
+    ///
+    /// # Errors
+    ///
+    /// [`TraceError::UnknownSession`] when the token was already finished,
+    /// released, or never belonged to this process.
+    pub fn finish_trace_session(
+        &self,
+        session: u64,
+    ) -> Result<FunctionTrace, TraceError> {
+        // SAFETY: `Call` holds callback-scoped engine authority.
+        if unsafe { ffi::ripht_tracer_registered() } == 0 {
+            return Err(TraceError::NotRegistered);
+        }
+
+        FunctionTrace::finish_session(session)
+            .ok_or(TraceError::UnknownSession(session))
+    }
+
+    /// Closes and discards a trace session without producing a report.
+    ///
+    /// Use this only on a host error path. Ordinary request completion should use
+    /// [`Self::finish_trace_session`] so the captured tree remains observable.
+    pub fn discard_trace_session(
+        &self,
+        session: u64,
+    ) -> Result<(), TraceError> {
+        // SAFETY: `Call` holds callback-scoped engine authority.
+        if unsafe { ffi::ripht_tracer_registered() } == 0 {
+            return Err(TraceError::NotRegistered);
+        }
+        if session == 0 {
+            return Err(TraceError::UnknownSession(session));
+        }
+        // SAFETY: as above. Release closes an unfinished session before freeing it.
+        if unsafe { ffi::ripht_tracer_session_release(session) } == 0 {
+            return Err(TraceError::UnknownSession(session));
+        }
+
+        Ok(())
+    }
+
+    /// Reports the trace context attached to the active Zend Fiber.
+    ///
+    /// Persistent hosts use this only to bind their own coroutine identifier to a
+    /// trace session. It never starts the engine or creates observer state.
+    pub fn current_trace_context(
+        &self,
+    ) -> Result<Option<TraceContext>, TraceError> {
+        // SAFETY: `Call` holds callback-scoped engine authority.
+        if unsafe { ffi::ripht_tracer_registered() } == 0 {
+            return Err(TraceError::NotRegistered);
+        }
+        // SAFETY: as above. Both fields belong to the active Fiber and are read
+        // together without retaining a C pointer.
+        let context = unsafe {
+            TraceContext {
+                session: ffi::ripht_tracer_active_session(),
+                fiber: ffi::ripht_tracer_active_fiber(),
+            }
+        };
+
+        Ok((context.session != 0 && context.fiber != 0).then_some(context))
+    }
 }
 
-/// Starts an interpreter-generic trace session with a host-selected node bound.
-///
-/// The native node, name, and arena allocations all derive from `max_nodes`, so
-/// a host that can only present a small record does not capture a much larger
-/// hidden tree first.
-///
-/// # Errors
-///
-/// [`TraceError::NodeLimitExceedsMaximum`] when the requested bound is larger
-/// than the engine can represent; otherwise the same errors as
-/// [`begin_trace_session`].
-pub fn begin_trace_session_limited(
-    max_nodes: NonZeroU32,
-) -> Result<u64, TraceError> {
+fn validate_trace_node_limit(max_nodes: NonZeroU32) -> Result<(), TraceError> {
     if max_nodes.get() > MAX_TRACE_NODES {
         return Err(TraceError::NodeLimitExceedsMaximum {
             requested: max_nodes.get(),
@@ -401,92 +494,7 @@ pub fn begin_trace_session_limited(
         });
     }
 
-    // Held for the call: the C tracer's session and Fiber lists are
-    // process-global, so this must not overlap another thread's entry.
-    let _entry = crate::RiphtSapi::enter_current()?;
-    // SAFETY: reads a C static after the engine-ready check above.
-    if unsafe { ffi::ripht_tracer_registered() } == 0 {
-        return Err(TraceError::NotRegistered);
-    }
-
-    // SAFETY: `engine_ready` above pins this call to the initialized engine
-    // thread. C records no Rust pointer and returns an opaque integer only.
-    let session =
-        unsafe { ffi::ripht_tracer_session_begin_limited(max_nodes.get()) };
-    if session == 0 {
-        return Err(TraceError::SessionUnavailable);
-    }
-    Ok(session)
-}
-
-/// Copies and releases a trace session that has reached its host boundary.
-///
-/// Finishing detaches every Fiber that inherited the token before the C-owned
-/// storage is released, so a late coroutine cannot append to a freed or a
-/// different request's trace.
-///
-/// # Errors
-///
-/// [`TraceError::UnknownSession`] when the token was already finished,
-/// released, or never belonged to this process.
-pub fn finish_trace_session(session: u64) -> Result<FunctionTrace, TraceError> {
-    // Held for the call: the C tracer's session and Fiber lists are
-    // process-global, so this must not overlap another thread's entry.
-    let _entry = crate::RiphtSapi::enter_current()?;
-    // SAFETY: reads a C static after the engine-ready check above.
-    if unsafe { ffi::ripht_tracer_registered() } == 0 {
-        return Err(TraceError::NotRegistered);
-    }
-
-    FunctionTrace::finish_session(session)
-        .ok_or(TraceError::UnknownSession(session))
-}
-
-/// Closes and discards a trace session without producing a report.
-///
-/// Use this only on a host error path. Ordinary request completion should use
-/// [`finish_trace_session`] so the captured tree remains observable.
-pub fn discard_trace_session(session: u64) -> Result<(), TraceError> {
-    // Held for the call: the C tracer's session and Fiber lists are
-    // process-global, so this must not overlap another thread's entry.
-    let _entry = crate::RiphtSapi::enter_current()?;
-    // SAFETY: reads a C static after the engine-ready check above.
-    if unsafe { ffi::ripht_tracer_registered() } == 0 {
-        return Err(TraceError::NotRegistered);
-    }
-    if session == 0 {
-        return Err(TraceError::UnknownSession(session));
-    }
-    // SAFETY: as above. Release closes an unfinished session before freeing it.
-    if unsafe { ffi::ripht_tracer_session_release(session) } == 0 {
-        return Err(TraceError::UnknownSession(session));
-    }
-
     Ok(())
-}
-
-/// Reports the trace context attached to the active Zend Fiber.
-///
-/// Persistent hosts use this only to bind their own coroutine identifier to a
-/// trace session. It never starts the engine or creates observer state.
-pub fn current_trace_context() -> Result<Option<TraceContext>, TraceError> {
-    // Held for the call: the C tracer's session and Fiber lists are
-    // process-global, so this must not overlap another thread's entry.
-    let _entry = crate::RiphtSapi::enter_current()?;
-    // SAFETY: reads engine-thread-only tracer state after the ready check.
-    if unsafe { ffi::ripht_tracer_registered() } == 0 {
-        return Err(TraceError::NotRegistered);
-    }
-    // SAFETY: as above. Both fields belong to the active Fiber and are read
-    // together without retaining a C pointer.
-    let context = unsafe {
-        TraceContext {
-            session: ffi::ripht_tracer_active_session(),
-            fiber: ffi::ripht_tracer_active_fiber(),
-        }
-    };
-
-    Ok((context.session != 0 && context.fiber != 0).then_some(context))
 }
 
 /// Which functions to observe.
@@ -635,7 +643,7 @@ mod tests {
             .expect("the compiled ceiling has headroom for this test");
 
         assert!(matches!(
-            begin_trace_session_limited(requested),
+            validate_trace_node_limit(requested),
             Err(TraceError::NodeLimitExceedsMaximum {
                 requested: value,
                 maximum: MAX_TRACE_NODES,

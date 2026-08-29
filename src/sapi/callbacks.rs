@@ -74,7 +74,7 @@ unsafe fn contain_panic<T>(
     }
 }
 
-pub fn finish_current_request() -> bool {
+pub(super) fn finish_current_request() -> bool {
     unsafe {
         contain_panic("finish_current_request", false, || {
             let Some(ctx_ptr) = get_context() else {

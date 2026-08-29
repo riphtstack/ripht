@@ -5,8 +5,7 @@
 use std::os::raw::c_void;
 
 use ripht_php_sapi::native::{
-    self, ArgInfo, Call, Function, NativeResult, NativeType, PhpValue,
-    ReturnValue,
+    self, ArgInfo, Function, NativeResult, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest};
 
@@ -14,31 +13,31 @@ unsafe extern "C" fn zif_ripht_bridge_echo(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied `return_value` for this active native call.
-    unsafe {
-        native::respond_with_value(
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             error_value("echo fallback"),
-            || {
-                let call = Call::try_from_execute_data(execute_data)?;
+            |call| {
                 call.arg_value(1)?
                     .owned_value()
             },
-        );
-    }
+        )
+    };
 }
 
 unsafe extern "C" fn zif_ripht_bridge_nul(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied `return_value` for this active native call.
-    unsafe {
-        native::respond_with_value(
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             error_value("nul fallback"),
-            || {
-                let call = Call::try_from_execute_data(execute_data)?;
+            |call| {
                 let bytes = call.arg_value(1)?.bytes()?;
 
                 Ok(PhpValue::assoc([
@@ -47,21 +46,21 @@ unsafe extern "C" fn zif_ripht_bridge_nul(
                     ("contains_nul", PhpValue::Bool(bytes.contains(&0))),
                 ]))
             },
-        );
-    }
+        )
+    };
 }
 
 unsafe extern "C" fn zif_ripht_bridge_expect_int(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied `return_value` for this active native call.
-    unsafe {
-        native::respond_with_value(
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             error_value("int fallback"),
-            || {
-                let call = Call::try_from_execute_data(execute_data)?;
+            |call| {
                 let value = call.arg_value(1)?.int()?;
 
                 Ok(PhpValue::assoc([
@@ -69,38 +68,40 @@ unsafe extern "C" fn zif_ripht_bridge_expect_int(
                     ("value", PhpValue::Int(value)),
                 ]))
             },
-        );
-    }
+        )
+    };
 }
 
 unsafe extern "C" fn zif_ripht_bridge_panic(
-    _execute_data: *mut c_void,
+    execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied `return_value` for this active native call.
-    unsafe {
-        native::respond_with_value(
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             error_value("panic fallback"),
-            || -> NativeResult<PhpValue> {
+            |_| -> NativeResult<PhpValue> {
                 panic!("bridge example panic");
             },
-        );
-    }
+        )
+    };
 }
 
 unsafe extern "C" fn zif_ripht_bridge_deep(
-    _execute_data: *mut c_void,
+    execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied `return_value` for this active native call.
-    unsafe {
-        native::respond_with_value(
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             error_value("deep fallback"),
-            || Ok(deep_value()),
-        );
-    }
+            |_| Ok(deep_value()),
+        )
+    };
 }
 
 fn error_value(message: &'static str) -> PhpValue {

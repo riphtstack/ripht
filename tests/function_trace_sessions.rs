@@ -9,11 +9,10 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 
 use ripht_php_sapi::native::{
-    ArgInfo, Call, Function, NativeError, NativeType, PhpValue, ReturnValue,
+    ArgInfo, Function, NativeError, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    begin_trace_session, discard_trace_session, finish_trace_session, native,
-    CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns,
+    native, CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns,
 };
 
 unsafe extern "C" {
@@ -38,18 +37,18 @@ unsafe extern "C" fn zif_ripht_trace_test_begin(
     return_value: *mut ReturnValue,
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
-    // `respond_with_value` contains a Rust panic and writes the null fallback.
-    unsafe {
-        native::respond_with_value(return_value, PhpValue::Null, || {
-            let call = Call::try_from_execute_data(execute_data)?;
+    // `invoke` contains a Rust panic and writes the null fallback.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
             call.expect_argc(0)?;
-            let session =
-                begin_trace_session().map_err(|_| NativeError::Panic)?;
+            let session = call
+                .begin_trace_session()
+                .map_err(|_| NativeError::Panic)?;
             let session =
                 i64::try_from(session).map_err(|_| NativeError::Panic)?;
             Ok(PhpValue::Int(session))
-        });
-    }
+        })
+    };
 }
 
 unsafe extern "C" fn zif_ripht_trace_test_finish(
@@ -58,12 +57,12 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
 ) {
     // SAFETY: as above. The token is copied out of the PHP call frame before
     // C releases the session, so no PHP-owned value crosses the native boundary.
-    unsafe {
-        native::respond_with_value(
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             PhpValue::String(Vec::new()),
-            || {
-                let call = Call::try_from_execute_data(execute_data)?;
+            |call| {
                 call.expect_argc(1)?;
                 let session = call.arg_value(1)?.int()?;
                 let session = u64::try_from(session).map_err(|_| {
@@ -73,7 +72,8 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
                         actual: "int",
                     }
                 })?;
-                let trace = finish_trace_session(session)
+                let trace = call
+                    .finish_trace_session(session)
                     .map_err(|_| NativeError::Panic)?;
                 let names = trace
                     .nodes()
@@ -85,8 +85,8 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
                     format!("{names}|dropped={}", trace.dropped()).into_bytes(),
                 ))
             },
-        );
-    }
+        )
+    };
 }
 
 unsafe extern "C" fn zif_ripht_trace_test_fail_stack(
@@ -95,14 +95,13 @@ unsafe extern "C" fn zif_ripht_trace_test_fail_stack(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation;
     // the private C seam changes only the next Fiber binding allocation.
-    unsafe {
-        native::respond_with_value(return_value, PhpValue::Null, || {
-            let call = Call::try_from_execute_data(execute_data)?;
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
             call.expect_argc(0)?;
             ripht_tracer_test_fail_fiber_storage_allocation(1);
             Ok(PhpValue::Null)
-        });
-    }
+        })
+    };
 }
 
 unsafe extern "C" fn zif_ripht_trace_test_fail_ancestor(
@@ -111,14 +110,13 @@ unsafe extern "C" fn zif_ripht_trace_test_fail_ancestor(
 ) {
     // SAFETY: as above; stage two exercises cleanup after the first allocation
     // succeeds and the second one fails.
-    unsafe {
-        native::respond_with_value(return_value, PhpValue::Null, || {
-            let call = Call::try_from_execute_data(execute_data)?;
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
             call.expect_argc(0)?;
             ripht_tracer_test_fail_fiber_storage_allocation(2);
             Ok(PhpValue::Null)
-        });
-    }
+        })
+    };
 }
 
 unsafe extern "C" fn zif_ripht_trace_test_discard(
@@ -127,12 +125,12 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
 ) {
     // SAFETY: as above. The token is copied out of the PHP call frame before
     // the C-owned session is released.
-    unsafe {
-        native::respond_with_value(
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
             return_value,
             PhpValue::string(b"unexpected"),
-            || {
-                let call = Call::try_from_execute_data(execute_data)?;
+            |call| {
                 call.expect_argc(1)?;
                 let session = call.arg_value(1)?.int()?;
                 let session = u64::try_from(session).map_err(|_| {
@@ -143,7 +141,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
                     }
                 })?;
 
-                let outcome = match discard_trace_session(session) {
+                let outcome = match call.discard_trace_session(session) {
                     Ok(()) => "released",
                     Err(TraceError::UnknownSession(_)) => "unknown",
                     Err(_) => "unexpected",
@@ -151,8 +149,8 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
 
                 Ok(PhpValue::string(outcome.as_bytes()))
             },
-        );
-    }
+        )
+    };
 }
 
 fn trace_native_functions() -> &'static [Function] {

@@ -25,7 +25,7 @@ use thiserror::Error;
 #[cfg(feature = "tracing")]
 use tracing::{error, info, trace};
 
-pub(crate) mod callbacks;
+mod callbacks;
 pub mod config;
 mod executor;
 pub(crate) mod ffi;
@@ -81,6 +81,9 @@ enum Occupancy {
 
 static OCCUPANCY: Mutex<Occupancy> = Mutex::new(Occupancy::Idle);
 
+#[cfg(test)]
+pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Locks [`OCCUPANCY`], ignoring poison.
 ///
 /// A poisoned lock means some thread panicked mid-transition. The state itself
@@ -92,6 +95,15 @@ fn occupancy() -> std::sync::MutexGuard<'static, Occupancy> {
     OCCUPANCY
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn current_thread_holds_engine() -> bool {
+    let current = std::thread::current().id();
+
+    matches!(
+        *occupancy(),
+        Occupancy::InRipht { carrier, .. } if carrier == current
+    )
 }
 
 /// Holds the engine for one thread until dropped.
@@ -173,6 +185,16 @@ pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
             Ok(EngineEntry { from_php: false })
         }
     }
+}
+
+/// Claims request-local engine authority for one active PHP native callback.
+///
+/// The returned guard must be owned by [`native::Call`], which ties this inner
+/// entry to the higher-ranked callback frame and prevents safe code from
+/// acquiring request-local authority without a live PHP invocation.
+fn enter_native_callback() -> Result<EngineEntry, SapiError> {
+    RiphtSapi::currently_ready()?;
+    enter_engine(EntryKind::Inner)
 }
 
 /// Marks the span in which Ripht has handed control to PHP.
@@ -305,27 +327,6 @@ pub enum SapiError {
          may move one execution between threads, but only one at a time"
     )]
     WrongThread,
-}
-
-/// Finalizes the active PHP request response, if one is currently executing.
-///
-/// This is intended for host native functions that provide compatibility with
-/// PHP runtimes such as FastCGI. It is a no-op outside an active request or
-/// when another thread is inside Ripht, and never unwinds across the caller's
-/// native boundary.
-pub fn finish_current_request() -> bool {
-    if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
-        return false;
-    }
-
-    // An inner entry: PHP called this from inside a request, so the engine is
-    // handed out and this thread is carrying it. A refusal here means another
-    // thread is genuinely inside, and the honest answer is "did nothing".
-    let Ok(_entry) = enter_engine(EntryKind::Inner) else {
-        return false;
-    };
-
-    callbacks::finish_current_request()
 }
 
 /// Handle to the embedded PHP engine. Initialize once, execute repeatedly.
@@ -934,20 +935,6 @@ impl RiphtSapi {
         enter_engine(EntryKind::Outer)
     }
 
-    /// Checks a live engine and claims it, without needing a handle.
-    ///
-    /// Native callbacks use this: they run inside a request, so an engine
-    /// already exists and `try_instance` would wrongly initialize one.
-    ///
-    /// # Errors
-    ///
-    /// As [`currently_ready`](Self::currently_ready), plus
-    /// [`SapiError::WrongThread`] when another thread is already inside.
-    pub(crate) fn enter_current() -> Result<EngineEntry, SapiError> {
-        Self::currently_ready()?;
-        enter_engine(EntryKind::Inner)
-    }
-
     /// Checks a live engine without invoking lazy initialization.
     ///
     /// Native callbacks use this for request-local operations such as manual
@@ -981,5 +968,39 @@ impl RiphtSapi {
             .map(|result| result.is_ok())
             .unwrap_or(false)
             && !ENGINE_SHUT_DOWN.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serialized_inner_callback_can_change_carrier_threads() {
+        let _test = ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outer = enter_engine(EntryKind::Outer)
+            .expect("outer entry should claim an idle engine");
+        let handoff = EngineHandoff::begin();
+
+        std::thread::spawn(|| {
+            let inner = enter_engine(EntryKind::Inner)
+                .expect("serialized PHP callback should claim the new carrier");
+            assert!(matches!(
+                *occupancy(),
+                Occupancy::InRipht { depth: 1, .. }
+            ));
+            drop(inner);
+            assert_eq!(*occupancy(), Occupancy::InPhp);
+        })
+        .join()
+        .expect("callback carrier should exit cleanly");
+
+        assert_eq!(*occupancy(), Occupancy::InPhp);
+        drop(handoff);
+        assert!(matches!(*occupancy(), Occupancy::InRipht { depth: 1, .. }));
+        drop(outer);
+        assert_eq!(*occupancy(), Occupancy::Idle);
     }
 }

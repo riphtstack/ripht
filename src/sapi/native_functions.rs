@@ -1,23 +1,22 @@
 use std::os::raw::{c_char, c_void};
 
-use super::callbacks;
 use super::ffi::{zend_function_entry, zval};
+use super::native::{self, PhpValue};
 
 unsafe extern "C" fn zif_fastcgi_finish_request(
-    _execute_data: *mut c_void,
+    execute_data: *mut c_void,
     return_value: *mut zval,
 ) {
-    if return_value.is_null() {
-        return;
-    }
-
-    let finished =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            callbacks::finish_current_request()
-        }))
-        .unwrap_or(false);
-
-    (*return_value).set_bool(finished);
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` validates them and contains all Rust panics.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            PhpValue::Bool(false),
+            |call| Ok(PhpValue::Bool(call.finish_current_request())),
+        )
+    };
 }
 
 #[repr(C)]

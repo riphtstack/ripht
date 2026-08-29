@@ -37,6 +37,11 @@
   would have been an engine that traced nothing, silently, forever.
 
 ### Changed
+- Native PHP handlers now enter through the fallible, panic-contained
+  `native::invoke` wrapper. Its callback-scoped `Call<'_>` owns engine
+  authority through argument reads, manual trace/request-finish operations,
+  and the final PHP return write; the former free helpers and unchecked
+  constructor are removed.
 - **`X-Powered-By` is no longer generated.** `expose_php` is `0` among the
   default ini entries, so PHP does not emit the header rather than something
   removing it afterwards. A host that wants it back passes its own

@@ -3,10 +3,9 @@
 //! Run: `cargo run --example native_function`
 
 use std::os::raw::c_void;
-use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use ripht_php_sapi::native::{
-    ArgInfo, Call, Function, NativeType, ReturnValue,
+    ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{native, RiphtSapi, SapiConfig, WebRequest};
 
@@ -14,30 +13,25 @@ unsafe extern "C" fn zif_ripht_content_hash(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        // SAFETY: PHP supplied `execute_data` for this active native call.
-        let call = unsafe { Call::from_execute_data(execute_data) };
-        let Some(value) = call.arg_string(1) else {
-            // SAFETY: PHP supplied `return_value` for this active native call.
-            unsafe { native::set_null(return_value) };
-            return;
-        };
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` validates them and contains all Rust panics.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+            let Some(value) = call.arg_string(1) else {
+                return Ok(PhpValue::Null);
+            };
 
-        let hash = value
-            .iter()
-            .fold(0xcbf29ce484222325_u64, |hash, byte| {
-                (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
-            });
-        let encoded = format!("{hash:016x}");
+            let hash =
+                value
+                    .iter()
+                    .fold(0xcbf29ce484222325_u64, |hash, byte| {
+                        (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
+                    });
+            let encoded = format!("{hash:016x}");
 
-        // SAFETY: PHP supplied `return_value` for this active native call.
-        unsafe { native::set_string(return_value, encoded.as_bytes()) };
-    }));
-
-    if result.is_err() {
-        // SAFETY: PHP supplied `return_value` for this active native call.
-        unsafe { native::set_null(return_value) };
-    }
+            Ok(PhpValue::string(encoded.into_bytes()))
+        })
+    };
 }
 
 static ARGINFO: [ArgInfo; 2] = [
