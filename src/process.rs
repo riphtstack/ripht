@@ -10,6 +10,17 @@ use std::num::NonZeroU32;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+#[cfg(unix)]
+mod registry;
+mod topology;
+
+#[cfg(unix)]
+pub use registry::{
+    OwnedProcessRegistry, ProcessLaunch, ProcessLaunchSpec, ProcessOutputBatch, ProcessOutputLine,
+    ProcessOutputStream, ProcessRegistryError, ProcessSignalOutcome, ProcessWait,
+};
+pub use topology::{ProcessSignal, ProcessSignalError, ProcessTopology, ProcessTopologyError};
+
 /// One exact operating-system process instance.
 #[derive(Clone, Copy, Debug)]
 pub struct ProcessIdentity {

@@ -1,0 +1,1003 @@
+use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
+use std::fmt;
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::child_output;
+
+use super::topology::signal_exact;
+use super::{
+    ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, ProcessSignal,
+    ProcessSignalError,
+};
+
+const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPT_LINES: usize = 10_000;
+const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const CAPTURE_CANCEL_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// A typed child-process launch description.
+#[derive(Clone, Debug)]
+pub struct ProcessLaunchSpec {
+    program: OsString,
+    arguments: Vec<OsString>,
+    directory: Option<PathBuf>,
+    capture_output: bool,
+}
+
+impl ProcessLaunchSpec {
+    /// Creates a launch description for one executable.
+    pub fn new(program: impl Into<OsString>) -> Self {
+        Self {
+            program: program.into(),
+            arguments: Vec::new(),
+            directory: None,
+            capture_output: false,
+        }
+    }
+
+    /// Replaces the command arguments.
+    #[must_use]
+    pub fn arguments<I, S>(mut self, arguments: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        self.arguments = arguments.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Sets the child's working directory.
+    #[must_use]
+    pub fn current_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.directory = Some(directory.into());
+        self
+    }
+
+    /// Chooses whether Ripht captures stdout and stderr.
+    #[must_use]
+    pub fn capture_output(mut self, capture: bool) -> Self {
+        self.capture_output = capture;
+        self
+    }
+}
+
+/// The exact identity returned by a successful owned launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessLaunch {
+    identity: ProcessIdentity,
+    captured: bool,
+}
+
+impl ProcessLaunch {
+    /// Returns the exact child identity.
+    pub fn identity(self) -> ProcessIdentity {
+        self.identity
+    }
+
+    /// Reports whether stdout and stderr are captured.
+    pub fn captured(self) -> bool {
+        self.captured
+    }
+}
+
+/// Which child stream produced one output record.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessOutputStream {
+    /// Standard output.
+    Stdout,
+    /// Standard error.
+    Stderr,
+}
+
+/// One byte-preserving line from an owned child.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessOutputLine {
+    sequence: u64,
+    stream: ProcessOutputStream,
+    elapsed: Duration,
+    bytes: Vec<u8>,
+}
+
+impl ProcessOutputLine {
+    /// Returns the per-child capture sequence.
+    pub fn sequence(&self) -> u64 {
+        self.sequence
+    }
+
+    /// Returns the source stream.
+    pub fn stream(&self) -> ProcessOutputStream {
+        self.stream
+    }
+
+    /// Returns elapsed time since capture began.
+    pub fn elapsed(&self) -> Duration {
+        self.elapsed
+    }
+
+    /// Returns the exact captured bytes without a line terminator.
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// A bounded output drain from one owned child.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProcessOutputBatch {
+    known: bool,
+    captured: bool,
+    lines: Vec<ProcessOutputLine>,
+    dropped: u64,
+    more: bool,
+}
+
+impl ProcessOutputBatch {
+    /// Reports whether Ripht owns this PID.
+    pub fn known(&self) -> bool {
+        self.known
+    }
+
+    /// Reports whether the child was launched with capture enabled.
+    pub fn captured(&self) -> bool {
+        self.captured
+    }
+
+    /// Returns records removed from the transcript by this drain.
+    pub fn lines(&self) -> &[ProcessOutputLine] {
+        &self.lines
+    }
+
+    /// Returns the number of records refused after a transcript bound was met.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// Reports whether another drain can return retained records.
+    pub fn more(&self) -> bool {
+        self.more
+    }
+}
+
+/// One nonblocking wait result for an owned child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessWait {
+    /// The PID is not in this registry.
+    Unknown,
+    /// The child has not exited.
+    Running,
+    /// The child was reaped with its real status.
+    Exited {
+        /// Normal process exit code, when one exists.
+        code: Option<i32>,
+        /// Unix termination signal, when one exists.
+        signal: Option<i32>,
+    },
+}
+
+/// Result of signaling an exact owned process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessSignalOutcome {
+    /// The captured identity no longer exists.
+    Gone,
+    /// The signal was accepted by the operating system.
+    Signaled,
+}
+
+/// Why an owned-process operation failed.
+#[derive(Debug)]
+pub enum ProcessRegistryError {
+    /// Exact process identity could not be read.
+    Identity(ProcessIdentityError),
+    /// The requested identity is not the current host or one of its children.
+    NotOwned(ProcessIdentity),
+    /// The operating system refused a launch.
+    Spawn {
+        /// Executable that could not be started.
+        program: OsString,
+        /// Operating-system failure.
+        source: io::Error,
+    },
+    /// Child output capture could not be established.
+    Capture(io::Error),
+    /// A child status could not be collected.
+    Wait {
+        /// Child PID.
+        pid: u32,
+        /// Operating-system failure.
+        source: io::Error,
+    },
+    /// An exact-PID signal failed after identity validation.
+    ExactSignal(ProcessSignalError),
+    /// An owned process-group signal failed.
+    GroupSignal {
+        /// Exact session leader identity.
+        identity: ProcessIdentity,
+        /// Operating-system failure.
+        source: io::Error,
+    },
+    /// Shared registry state was poisoned by a panic.
+    Poisoned(&'static str),
+}
+
+impl fmt::Display for ProcessRegistryError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Identity(error) => error.fmt(formatter),
+            Self::NotOwned(identity) => write!(formatter, "process {identity} is not host-owned"),
+            Self::Spawn { program, source } => {
+                write!(
+                    formatter,
+                    "could not start {}: {source}",
+                    program.to_string_lossy()
+                )
+            }
+            Self::Capture(error) => write!(formatter, "could not capture child output: {error}"),
+            Self::Wait { pid, source } => {
+                write!(formatter, "could not collect process {pid}: {source}")
+            }
+            Self::ExactSignal(error) => error.fmt(formatter),
+            Self::GroupSignal { identity, source } => {
+                write!(
+                    formatter,
+                    "could not signal owned process group {identity}: {source}"
+                )
+            }
+            Self::Poisoned(name) => write!(formatter, "the {name} lock was poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessRegistryError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Identity(error) => Some(error),
+            Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
+            Self::Capture(error) => Some(error),
+            Self::ExactSignal(error) => Some(error),
+            Self::GroupSignal { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+impl From<ProcessIdentityError> for ProcessRegistryError {
+    fn from(error: ProcessIdentityError) -> Self {
+        Self::Identity(error)
+    }
+}
+
+/// Host-owned children plus their exact identity, output, status, and sampler.
+pub struct OwnedProcessRegistry {
+    children: Mutex<HashMap<u32, Launched>>,
+    sampler: Mutex<ProcessSampler>,
+}
+
+impl Default for OwnedProcessRegistry {
+    fn default() -> Self {
+        Self {
+            children: Mutex::new(HashMap::new()),
+            sampler: Mutex::new(ProcessSampler::default()),
+        }
+    }
+}
+
+impl OwnedProcessRegistry {
+    /// Launches and takes ownership of one child process.
+    ///
+    /// On Unix the child becomes a session leader with inherited terminal
+    /// signals unblocked and reset before `exec`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed spawn, capture, identity, or registry error. A partial
+    /// launch is killed and reaped before the error returns.
+    pub fn launch(
+        &self,
+        specification: ProcessLaunchSpec,
+    ) -> Result<ProcessLaunch, ProcessRegistryError> {
+        let mut command = Command::new(&specification.program);
+        let destination = if specification.capture_output {
+            Stdio::piped
+        } else {
+            Stdio::inherit
+        };
+        command
+            .args(&specification.arguments)
+            .stdin(Stdio::null())
+            .stdout(destination())
+            .stderr(destination());
+        if let Some(directory) = &specification.directory {
+            command.current_dir(directory);
+        }
+
+        // SAFETY: this runs after fork and before exec using async-signal-safe
+        // libc calls only.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut empty: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut empty);
+                libc::pthread_sigmask(libc::SIG_SETMASK, &raw const empty, std::ptr::null_mut());
+                for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = command
+            .spawn()
+            .map_err(|source| ProcessRegistryError::Spawn {
+                program: specification.program,
+                source,
+            })?;
+        let pid = child.id();
+        let identity = match ProcessIdentity::read(pid) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => {
+                retire_partial_child(&mut child);
+                return Err(ProcessRegistryError::Identity(
+                    ProcessIdentityError::IdentityUnavailable(pid),
+                ));
+            }
+            Err(error) => {
+                retire_partial_child(&mut child);
+                return Err(error.into());
+            }
+        };
+        let capture = if specification.capture_output {
+            match Capture::start(&mut child) {
+                Ok(capture) => Some(capture),
+                Err(error) => {
+                    retire_partial_child(&mut child);
+                    return Err(ProcessRegistryError::Capture(error));
+                }
+            }
+        } else {
+            None
+        };
+        let captured = capture.is_some();
+        self.children
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
+            .insert(
+                pid,
+                Launched {
+                    child,
+                    identity,
+                    capture,
+                    concluded: false,
+                },
+            );
+
+        Ok(ProcessLaunch { identity, captured })
+    }
+
+    /// Resolves a PID only when it is the current host or a registered child.
+    ///
+    /// # Errors
+    ///
+    /// Returns identity or registry failures without granting PID-only authority.
+    pub fn identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, ProcessRegistryError> {
+        let expected = if pid == std::process::id() {
+            Some(ProcessIdentity::current()?)
+        } else {
+            self.children
+                .lock()
+                .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
+                .get(&pid)
+                .map(|launched| launched.identity)
+        };
+        let Some(expected) = expected else {
+            return Ok(None);
+        };
+
+        Ok(expected.is_current()?.then_some(expected))
+    }
+
+    /// Samples an exact current-host or child identity and its descendants.
+    ///
+    /// # Errors
+    ///
+    /// Refuses identities outside this registry's authority.
+    pub fn sample(
+        &self,
+        identity: ProcessIdentity,
+    ) -> Result<Option<ProcessSample>, ProcessRegistryError> {
+        self.authorize(identity)?;
+        self.sampler
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("process sampler"))?
+            .sample_tree(identity)
+            .map_err(Into::into)
+    }
+
+    /// Signals an exact current-host or child identity.
+    ///
+    /// Registered children receive the signal as a process group; the current
+    /// host receives it as one exact PID.
+    ///
+    /// # Errors
+    ///
+    /// Refuses identities outside this registry's authority and reports signal
+    /// failures without widening the target.
+    pub fn signal(
+        &self,
+        identity: ProcessIdentity,
+        signal: ProcessSignal,
+    ) -> Result<ProcessSignalOutcome, ProcessRegistryError> {
+        let child = self.authorize(identity)?;
+        if !identity.is_current()? {
+            return Ok(ProcessSignalOutcome::Gone);
+        }
+
+        if child {
+            signal_group(identity, signal)?;
+        } else {
+            signal_exact(identity, signal).map_err(ProcessRegistryError::ExactSignal)?;
+        }
+
+        Ok(ProcessSignalOutcome::Signaled)
+    }
+
+    /// Drains at most `max` retained output records.
+    ///
+    /// # Errors
+    ///
+    /// Returns a registry error when shared capture state is unavailable.
+    pub fn read_output(
+        &self,
+        pid: u32,
+        max: usize,
+    ) -> Result<ProcessOutputBatch, ProcessRegistryError> {
+        let mut children = self
+            .children
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
+        let Some(launched) = children.get(&pid) else {
+            return Ok(ProcessOutputBatch {
+                known: false,
+                captured: false,
+                lines: Vec::new(),
+                dropped: 0,
+                more: false,
+            });
+        };
+        let Some(capture) = &launched.capture else {
+            return Ok(ProcessOutputBatch {
+                known: true,
+                captured: false,
+                lines: Vec::new(),
+                dropped: 0,
+                more: false,
+            });
+        };
+        let (lines, dropped, more) = capture.drain(max)?;
+        if launched.concluded && !more {
+            children.remove(&pid);
+        }
+
+        Ok(ProcessOutputBatch {
+            known: true,
+            captured: true,
+            lines,
+            dropped,
+            more,
+        })
+    }
+
+    /// Polls and reaps one registered child without blocking.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating-system wait failure with the child PID.
+    pub fn poll(&self, pid: u32) -> Result<ProcessWait, ProcessRegistryError> {
+        let mut children = self
+            .children
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
+        let Some(launched) = children.get_mut(&pid) else {
+            return Ok(ProcessWait::Unknown);
+        };
+
+        match launched.child.try_wait() {
+            Ok(None) => Ok(ProcessWait::Running),
+            Ok(Some(status)) => {
+                let outcome = ProcessWait::Exited {
+                    code: status.code(),
+                    signal: status.signal(),
+                };
+                if let Some(capture) = &mut launched.capture {
+                    capture.finish();
+                    launched.concluded = true;
+                } else {
+                    children.remove(&pid);
+                }
+
+                Ok(outcome)
+            }
+            Err(source) => Err(ProcessRegistryError::Wait { pid, source }),
+        }
+    }
+
+    fn authorize(&self, identity: ProcessIdentity) -> Result<bool, ProcessRegistryError> {
+        if identity.pid().get() == std::process::id() {
+            return Ok(false);
+        }
+        let children = self
+            .children
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
+        if children
+            .get(&identity.pid().get())
+            .is_some_and(|launched| launched.identity == identity)
+        {
+            Ok(true)
+        } else {
+            Err(ProcessRegistryError::NotOwned(identity))
+        }
+    }
+}
+
+struct Launched {
+    child: Child,
+    identity: ProcessIdentity,
+    capture: Option<Capture>,
+    concluded: bool,
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = signal_group(self.identity, ProcessSignal::Kill);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(capture) = &mut self.capture {
+            capture.finish();
+        }
+    }
+}
+
+struct Capture {
+    transcript: Arc<Mutex<Transcript>>,
+    readers: Vec<thread::JoinHandle<io::Result<()>>>,
+    cancel: child_output::Cancel,
+}
+
+impl Capture {
+    fn start(child: &mut Child) -> io::Result<Self> {
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("the child's stdout was not a pipe"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| io::Error::other("the child's stderr was not a pipe"))?;
+        child_output::set_nonblocking(&stdout)?;
+        child_output::set_nonblocking(&stderr)?;
+
+        let transcript = Arc::new(Mutex::new(Transcript::default()));
+        let cancel = child_output::Cancel::open()?;
+        let launched = Instant::now();
+        let readers = vec![
+            spawn_reader(
+                stdout,
+                ProcessOutputStream::Stdout,
+                &transcript,
+                launched,
+                cancel.watch()?,
+            ),
+            spawn_reader(
+                stderr,
+                ProcessOutputStream::Stderr,
+                &transcript,
+                launched,
+                cancel.watch()?,
+            ),
+        ];
+
+        Ok(Self {
+            transcript,
+            readers,
+            cancel,
+        })
+    }
+
+    fn drain(
+        &self,
+        max: usize,
+    ) -> Result<(Vec<ProcessOutputLine>, u64, bool), ProcessRegistryError> {
+        let mut transcript = self
+            .transcript
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("process transcript"))?;
+        let lines = transcript.drain(max);
+        let dropped = transcript.dropped;
+        let more = !transcript.lines.is_empty();
+
+        Ok((lines, dropped, more))
+    }
+
+    fn finish(&mut self) {
+        if self.readers.is_empty() {
+            return;
+        }
+        if child_output::wait_for_threads(&self.readers, CAPTURE_DRAIN_TIMEOUT)
+            != child_output::ThreadWait::Finished
+        {
+            let _ = self.cancel.signal();
+            child_output::wait_for_threads(&self.readers, CAPTURE_CANCEL_TIMEOUT);
+        }
+        for reader in self.readers.drain(..) {
+            let _ = reader.join();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Transcript {
+    lines: VecDeque<ProcessOutputLine>,
+    kept: u64,
+    dropped: u64,
+    bytes: usize,
+}
+
+impl Transcript {
+    fn push(&mut self, stream: ProcessOutputStream, elapsed: Duration, bytes: Vec<u8>) {
+        if self.lines.len() >= MAX_TRANSCRIPT_LINES
+            || self.bytes.saturating_add(bytes.len()) > MAX_TRANSCRIPT_BYTES
+        {
+            self.dropped = self.dropped.saturating_add(1);
+            return;
+        }
+        self.bytes += bytes.len();
+        self.kept = self.kept.saturating_add(1);
+        self.lines.push_back(ProcessOutputLine {
+            sequence: self.kept,
+            stream,
+            elapsed,
+            bytes,
+        });
+    }
+
+    fn drain(&mut self, max: usize) -> Vec<ProcessOutputLine> {
+        let taken = max.min(self.lines.len());
+        let lines: Vec<_> = self.lines.drain(..taken).collect();
+        self.bytes -= lines.iter().map(|line| line.bytes.len()).sum::<usize>();
+        lines
+    }
+}
+
+fn spawn_reader(
+    source: impl Read + AsRawFd + Send + 'static,
+    stream: ProcessOutputStream,
+    transcript: &Arc<Mutex<Transcript>>,
+    launched: Instant,
+    cancel: child_output::CancelWatch,
+) -> thread::JoinHandle<io::Result<()>> {
+    let transcript = Arc::clone(transcript);
+    thread::spawn(move || read_lines(source, stream, &transcript, launched, &cancel))
+}
+
+fn read_lines(
+    mut source: impl Read + AsRawFd,
+    stream: ProcessOutputStream,
+    transcript: &Mutex<Transcript>,
+    launched: Instant,
+    cancel: &child_output::CancelWatch,
+) -> io::Result<()> {
+    let mut buffer = [0_u8; 8 * 1024];
+    let mut partial = Vec::new();
+    let mut absorb_newline = false;
+
+    loop {
+        let read = match source.read(&mut buffer) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                match child_output::wait_for_output(&source, cancel)? {
+                    child_output::Woken::Readable => continue,
+                    child_output::Woken::Cancelled => break,
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            break;
+        }
+
+        for &byte in &buffer[..read] {
+            if absorb_newline {
+                absorb_newline = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\n' => record(transcript, stream, launched, &mut partial),
+                b'\r' => {
+                    record(transcript, stream, launched, &mut partial);
+                    absorb_newline = true;
+                }
+                _ => {
+                    partial.push(byte);
+                    if partial.len() >= MAX_LINE_BYTES {
+                        record(transcript, stream, launched, &mut partial);
+                    }
+                }
+            }
+        }
+    }
+    if !partial.is_empty() {
+        record(transcript, stream, launched, &mut partial);
+    }
+
+    Ok(())
+}
+
+fn record(
+    transcript: &Mutex<Transcript>,
+    stream: ProcessOutputStream,
+    launched: Instant,
+    partial: &mut Vec<u8>,
+) {
+    let bytes = std::mem::take(partial);
+    if let Ok(mut transcript) = transcript.lock() {
+        transcript.push(stream, launched.elapsed(), bytes);
+    }
+}
+
+fn retire_partial_child(child: &mut Child) {
+    // SAFETY: `setsid` ran before exec and this unreaped `Child` still reserves
+    // the PID, so the negative PID can name only its newly owned process group.
+    let _ = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn signal_group(
+    identity: ProcessIdentity,
+    signal: ProcessSignal,
+) -> Result<(), ProcessRegistryError> {
+    if !identity.is_current()? {
+        return Ok(());
+    }
+    let native = match signal {
+        ProcessSignal::Terminate => libc::SIGTERM,
+        ProcessSignal::Urgent => libc::SIGURG,
+        ProcessSignal::Kill => libc::SIGKILL,
+    };
+    // SAFETY: Ripht launched this exact child with `setsid`, so its negative PID
+    // addresses only the owned session/process group.
+    let result = unsafe { libc::kill(-(identity.pid().get() as libc::pid_t), native) };
+    if result == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return signal_exact(identity, signal).map_err(ProcessRegistryError::ExactSignal);
+    }
+
+    Err(ProcessRegistryError::GroupSignal {
+        identity,
+        source: error,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait_for_exit(registry: &OwnedProcessRegistry, pid: u32) -> ProcessWait {
+        for _ in 0..100 {
+            let state = registry.poll(pid).expect("poll child");
+            if !matches!(state, ProcessWait::Running) {
+                return state;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("child {pid} did not exit");
+    }
+
+    fn captured(script: &str) -> Vec<ProcessOutputLine> {
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(
+                ProcessLaunchSpec::new("/bin/sh")
+                    .arguments(["-c", script])
+                    .capture_output(true),
+            )
+            .expect("launch capture fixture");
+        let pid = launched.identity().pid().get();
+        assert!(matches!(
+            wait_for_exit(&registry, pid),
+            ProcessWait::Exited { .. }
+        ));
+
+        registry
+            .read_output(pid, usize::MAX)
+            .expect("drain capture fixture")
+            .lines
+    }
+
+    #[test]
+    fn launch_capture_wait_and_drain_are_one_owned_transaction() {
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(
+                ProcessLaunchSpec::new("/bin/sh")
+                    .arguments(["-c", "printf 'one\\ntwo\\n'; printf 'bad\\n' >&2"])
+                    .capture_output(true),
+            )
+            .expect("launch fixture");
+        let pid = launched.identity().pid().get();
+
+        assert!(matches!(
+            wait_for_exit(&registry, pid),
+            ProcessWait::Exited { .. }
+        ));
+        let output = registry.read_output(pid, 100).expect("drain output");
+
+        assert!(output.known());
+        assert!(output.captured());
+        assert_eq!(output.lines().len(), 3);
+        assert_eq!(output.dropped(), 0);
+        assert!(!output.more());
+        assert!(!registry.read_output(pid, 100).expect("final drain").known());
+    }
+
+    #[test]
+    fn mismatched_identity_cannot_sample_or_signal() {
+        let registry = OwnedProcessRegistry::default();
+        let current = ProcessIdentity::current().expect("current identity");
+        let stale = ProcessIdentity {
+            start_token: current.start_token().wrapping_add(1),
+            ..current
+        };
+
+        assert!(registry.sample(stale).expect("sample stale").is_none());
+        assert_eq!(
+            registry
+                .signal(stale, ProcessSignal::Terminate)
+                .expect("signal stale"),
+            ProcessSignalOutcome::Gone
+        );
+    }
+
+    #[test]
+    fn child_outside_the_registry_has_no_authority() {
+        let registry = OwnedProcessRegistry::default();
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn child");
+        let identity = ProcessIdentity::read(child.id())
+            .expect("read child identity")
+            .expect("live child");
+
+        assert!(matches!(
+            registry.signal(identity, ProcessSignal::Kill),
+            Err(ProcessRegistryError::NotOwned(found)) if found == identity
+        ));
+
+        child.kill().expect("clean up fixture child");
+        child.wait().expect("reap fixture child");
+    }
+
+    #[test]
+    fn framing_preserves_partial_carriage_return_and_non_utf8_lines() {
+        let lines = captured(r"printf 'unterminated\ra\r\nb\na\377b\n'");
+        let bytes: Vec<&[u8]> = lines.iter().map(ProcessOutputLine::bytes).collect();
+
+        assert_eq!(
+            bytes,
+            vec![
+                b"unterminated".as_slice(),
+                b"a".as_slice(),
+                b"b".as_slice(),
+                b"a\xffb".as_slice(),
+            ]
+        );
+    }
+
+    #[test]
+    fn uncaptured_child_is_reaped_and_removed() {
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "exit 7"]))
+            .expect("launch uncaptured fixture");
+        let pid = launched.identity().pid().get();
+
+        assert_eq!(
+            wait_for_exit(&registry, pid),
+            ProcessWait::Exited {
+                code: Some(7),
+                signal: None,
+            }
+        );
+        assert!(
+            !registry
+                .read_output(pid, 1)
+                .expect("read removed child")
+                .known()
+        );
+    }
+
+    #[test]
+    fn signaling_a_launched_child_reaches_its_descendants() {
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(
+                ProcessLaunchSpec::new("/bin/sh")
+                    .arguments([
+                        "-c",
+                        "trap 'wait; exit 0' TERM; sleep 30 & printf '%s\\n' \"$!\"; wait",
+                    ])
+                    .capture_output(true),
+            )
+            .expect("launch process-tree fixture");
+        let identity = launched.identity();
+        let pid = identity.pid().get();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let descendant = loop {
+            let output = registry.read_output(pid, 10).expect("read descendant PID");
+            if let Some(line) = output.lines().first() {
+                break std::str::from_utf8(line.bytes())
+                    .expect("descendant PID text")
+                    .parse::<u32>()
+                    .expect("descendant PID");
+            }
+            assert!(Instant::now() < deadline, "descendant PID was not captured");
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(
+            registry
+                .signal(identity, ProcessSignal::Terminate)
+                .expect("signal owned tree"),
+            ProcessSignalOutcome::Signaled
+        );
+        assert!(matches!(
+            wait_for_exit(&registry, pid),
+            ProcessWait::Exited { .. }
+        ));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while ProcessIdentity::read(descendant)
+            .expect("inspect descendant")
+            .is_some()
+        {
+            assert!(Instant::now() < deadline, "descendant survived owned stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn transcript_bounds_and_drain_accounting_are_exact() {
+        let mut transcript = Transcript::default();
+        for index in 0..MAX_TRANSCRIPT_LINES + 5 {
+            transcript.push(
+                ProcessOutputStream::Stdout,
+                Duration::from_nanos(index as u64),
+                b"0123456789".to_vec(),
+            );
+        }
+
+        assert_eq!(transcript.lines.len(), MAX_TRANSCRIPT_LINES);
+        assert_eq!(transcript.dropped, 5);
+        assert_eq!(transcript.bytes, MAX_TRANSCRIPT_LINES * 10);
+        assert_eq!(transcript.drain(4).len(), 4);
+        assert_eq!(transcript.bytes, (MAX_TRANSCRIPT_LINES - 4) * 10);
+    }
+}
