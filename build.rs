@@ -61,6 +61,7 @@ use build_contract::{
 /// receives it as a `-D`, Rust as a generated constant. A second copy anywhere
 /// is a second policy waiting to drift from this one.
 const MAX_TRACE_NODES: u32 = 65_536;
+const TRACER_TEST_HOOKS_FEATURE_ENV: &str = "CARGO_FEATURE_TRACER_TEST_HOOKS";
 
 const SHIM_SOURCES: [&str; 3] = [
     "csrc/ripht_sapi_shim.c",
@@ -86,6 +87,7 @@ fn main() {
     );
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CC");
+    println!("cargo:rerun-if-env-changed={TRACER_TEST_HOOKS_FEATURE_ENV}");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
 
     let link_owner = StaticPhpLinkOwner::from_consumer_feature(
@@ -304,6 +306,9 @@ fn compile_sapi_shim(php_prefix: &Path) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     for define in sapi_shim_defines(&target_os) {
         build.define(define, None);
+    }
+    if env::var_os(TRACER_TEST_HOOKS_FEATURE_ENV).is_some() {
+        build.define("RIPHT_TRACER_TEST_HOOKS", None);
     }
     build.include("csrc");
     // The module entry reports this through `phpinfo()`, so it is sourced from

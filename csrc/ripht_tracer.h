@@ -156,11 +156,11 @@ uint32_t ripht_tracer_active_fiber(void);
  * shutdown bailout skipped ordinary cleanup. */
 void ripht_tracer_reset(void);
 
-/* Lowers the ceiling on interned names, so the exhaustion path is reachable
- * without a fixture declaring thousands of functions. Values outside
- * `1..capacity` restore the default. Test seam: nothing in normal operation
- * calls this. */
+#ifdef RIPHT_TRACER_TEST_HOOKS
+/* Lowers the ceiling on interned names in test-hook builds. Values outside
+ * `1..capacity` restore the default. */
 void ripht_tracer_set_name_limit(uint32_t limit);
+#endif
 
 /* Capacity self-check, so Rust's mirror of the pattern ceiling cannot drift
  * from the one the matcher actually enforces. */

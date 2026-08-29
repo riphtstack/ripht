@@ -41,6 +41,15 @@ rmp-serde = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[[test]]
+name = "function_trace_sessions"
+path = "tests/function_trace_sessions.rs"
+
+[[test]]
+name = "function_trace_failures"
+path = "tests/function_trace_failures.rs"
+required-features = ["tracer-test-hooks"]
+
 [[bench]]
 name = "throughput"
 harness = false
@@ -66,6 +75,7 @@ serde = []
 tracing = ["dep:tracing"]
 http = ["dep:http"]
 consumer-links-static-php = []
+tracer-test-hooks = []
 
 [package.metadata.docs.rs]
 features = ["serde", "tracing", "http"]

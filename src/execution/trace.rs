@@ -12,7 +12,11 @@
 //! [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
 
 use std::collections::HashMap;
+#[cfg(feature = "tracer-test-hooks")]
+use std::marker::PhantomData;
 use std::num::NonZeroU32;
+#[cfg(feature = "tracer-test-hooks")]
+use std::rc::Rc;
 use std::sync::Arc;
 
 use thiserror::Error;
@@ -43,17 +47,22 @@ pub const MAX_TRACE_PATTERNS: usize = 32;
 
 /// Restores the default name-table ceiling when dropped.
 ///
-/// The engine is one process-global, shared by every test in a binary and
-/// pinned to one thread, so a lowered ceiling that outlives its test silently
-/// truncates every later trace. Restoring on drop rather than at the end of the
-/// test means a failing assertion cannot leak it.
+/// The ceiling is process-global even when serialized PHP work changes carrier
+/// threads, so a lowered value that outlives its exclusive test scope silently
+/// truncates later traces. Restoring on drop means a failing assertion cannot
+/// leak it.
 #[doc(hidden)]
 #[must_use = "the ceiling is restored when this is dropped"]
-pub struct NameLimit;
+#[cfg(feature = "tracer-test-hooks")]
+pub struct NameLimit {
+    _not_send_or_sync: PhantomData<Rc<()>>,
+}
 
+#[cfg(feature = "tracer-test-hooks")]
 impl Drop for NameLimit {
     fn drop(&mut self) {
-        // SAFETY: same static, same reasoning as `set_name_limit`.
+        // SAFETY: construction requires exclusive tracer access for this
+        // guard's lifetime, and the marker keeps destruction on its owner.
         unsafe { ffi::ripht_tracer_set_name_limit(0) };
     }
 }
@@ -288,14 +297,25 @@ impl FunctionTrace {
     /// an unrecorded one still joins the tree — leaving it unreachable would
     /// leave that unchecked, and it was wrong once.
     ///
-    /// Not part of the supported surface. Pass `0` to restore the default.
+    /// Not part of the supported surface. Dropping the returned guard restores
+    /// the default.
+    ///
+    /// # Safety
+    ///
+    /// Until the returned guard is dropped, the caller must exclude every
+    /// concurrent tracer callback and every other call to this function. The C
+    /// ceiling is process-global and non-atomic. The guard is neither `Send`
+    /// nor `Sync`, so the serialized scope must remain on the calling thread.
     #[doc(hidden)]
-    pub fn set_name_limit(limit: u32) -> NameLimit {
-        // SAFETY: sets a C static the interning path reads; no PHP state is
-        // touched, so this is safe before boot and between requests alike.
+    #[cfg(feature = "tracer-test-hooks")]
+    pub unsafe fn set_name_limit(limit: u32) -> NameLimit {
+        // SAFETY: the caller owns exclusive access to the process-global test
+        // seam for the full lifetime of the returned guard.
         unsafe { ffi::ripht_tracer_set_name_limit(limit) };
 
-        NameLimit
+        NameLimit {
+            _not_send_or_sync: PhantomData,
+        }
     }
 
     /// Groups the names of the first `count` nodes, so a projection can send a
@@ -374,8 +394,8 @@ impl<'frame> Call<'frame> {
     /// # Errors
     ///
     /// [`TraceError::NotRegistered`] when the process booted without tracing;
-    /// [`TraceError::SessionUnavailable`] when the Fiber already owns a session or
-    /// the bounded session storage could not be acquired.
+    /// [`TraceError::SessionUnavailable`] when the Fiber already owns a session
+    /// or the bounded session arena could not be acquired.
     pub fn begin_trace_session(&self) -> Result<u64, TraceError> {
         self.begin_trace_session_limited(
             NonZeroU32::new(MAX_TRACE_NODES)
@@ -596,7 +616,7 @@ pub enum TraceError {
     },
 
     /// The active Fiber already belongs to a session, or the tracer could not
-    /// allocate bounded storage for a new one.
+    /// allocate the bounded session arena.
     #[error("trace session unavailable on the active Fiber")]
     SessionUnavailable,
 

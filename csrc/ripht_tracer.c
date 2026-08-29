@@ -229,24 +229,22 @@ void ripht_tracer_set_enabled(int enabled) {
  * tree. A host starts a session on a root Fiber, and a newly-created child Fiber
  * inherits that session from the Fiber that created it.
  *
- * Session storage is allocated when a Fiber binds to a live session, never from
- * a function observer callback. An inactive Fiber therefore carries identity
- * only. The callback path sees either an unbound Fiber or a bound Fiber whose
- * two depth arrays already exist, retaining fixed upper bounds and no
- * reallocation in `rt_begin`.
+ * Fiber depth storage is allocated when a Fiber binds to a live session, never
+ * from a function observer callback. An inactive Fiber therefore carries
+ * identity only. A bound Fiber either owns both fixed-size depth arrays or
+ * records every selected callback as dropped when that allocation failed;
+ * neither path reallocates in `rt_begin`.
  */
 typedef struct {
     const void *key;
     uint32_t name; /* index into rt_name_table */
 } rt_name_slot;
 
-/* Effective ceiling on interned names, defaulting to the table's capacity.
- *
- * Lowerable so the exhaustion path is reachable from a test. Filling 8,192
- * slots for real needs a fixture declaring 8,192 functions, and a capacity path
- * that cannot be exercised is a capacity path nobody has checked — this one
- * carries the tree's shape when a frame goes unrecorded. */
+#ifdef RIPHT_TRACER_TEST_HOOKS
+/* Test builds can lower the name ceiling to reach exhaustion without declaring
+ * thousands of functions. Production always uses the full session capacity. */
 static uint32_t rt_name_limit = RT_NAME_SLOTS;
+#endif
 
 typedef struct rt_trace_session rt_trace_session;
 
@@ -254,7 +252,10 @@ typedef struct rt_trace_session rt_trace_session;
  * another coroutine runs, so one process-global stack would make the second
  * coroutine a child of the first one's suspended call. A Fiber belongs to at
  * most one live trace session; sibling request Fibers stay unbound until their
- * own host callback starts one. */
+ * own host callback starts one.
+ *
+ * State is structural: no session and no arrays is unbound; a session and both
+ * arrays is recording; a session and two NULL arrays is failed storage. */
 typedef struct rt_fiber_state {
     zend_fiber_context *context; /* NULL only for PHP's main Fiber. */
     uint32_t id;                 /* stable while this Fiber is alive */
@@ -303,13 +304,14 @@ static rt_trace_session *rt_sessions = NULL;
 static uint64_t rt_next_session = 1;
 static uint32_t rt_next_fiber = 2;
 
-/* Private instrumentation for the native allocation fixtures. These symbols
- * are intentionally absent from the public header and Rust API. */
+#ifdef RIPHT_TRACER_TEST_HOOKS
+/* Private instrumentation compiled only for native allocation fixtures. */
 static uint64_t rt_test_storage_allocations = 0;
 static uint64_t rt_test_storage_releases = 0;
 static uint64_t rt_test_storage_bind_failures = 0;
 static uint64_t rt_test_storage_live_blocks = 0;
 static uint32_t rt_test_fail_storage_stage = 0;
+#endif
 
 static void rt_fiber_reset(rt_fiber_state *state) {
     state->top = -1;
@@ -329,35 +331,49 @@ static void rt_fiber_finalize(rt_fiber_state *state, rt_trace_session *session,
 }
 
 static void rt_fiber_release(rt_fiber_state *state) {
+#ifdef RIPHT_TRACER_TEST_HOOKS
     int complete = state->stack != NULL && state->ancestor != NULL;
+#endif
 
     if (state->stack != NULL) {
         free(state->stack);
+#ifdef RIPHT_TRACER_TEST_HOOKS
         rt_test_storage_live_blocks--;
+#endif
     }
     if (state->ancestor != NULL) {
         free(state->ancestor);
+#ifdef RIPHT_TRACER_TEST_HOOKS
         rt_test_storage_live_blocks--;
+#endif
     }
     state->stack = NULL;
     state->ancestor = NULL;
+#ifdef RIPHT_TRACER_TEST_HOOKS
     if (complete) {
         rt_test_storage_releases++;
     }
+#endif
 }
 
 static void *rt_fiber_storage_allocate(size_t count, size_t size,
                                        uint32_t stage) {
     void *storage;
 
+#ifdef RIPHT_TRACER_TEST_HOOKS
     if (rt_test_fail_storage_stage == stage) {
         rt_test_fail_storage_stage = 0;
         return NULL;
     }
+#else
+    (void) stage;
+#endif
     storage = calloc(count, size);
+#ifdef RIPHT_TRACER_TEST_HOOKS
     if (storage != NULL) {
         rt_test_storage_live_blocks++;
     }
+#endif
     return storage;
 }
 
@@ -374,14 +390,20 @@ static int rt_fiber_bind(rt_fiber_state *state, rt_trace_session *session) {
     if (state->stack == NULL || state->ancestor == NULL) {
         rt_fiber_release(state);
         rt_fiber_reset(state);
-        session->dropped++;
+        /* Binding still succeeds: the session pointer keeps callback loss
+         * attributable to this session and remains valid until unbind. */
+        state->session = session;
+#ifdef RIPHT_TRACER_TEST_HOOKS
         rt_test_storage_bind_failures++;
-        return 0;
+#endif
+        return 1;
     }
 
     state->session = session;
     rt_fiber_reset(state);
+#ifdef RIPHT_TRACER_TEST_HOOKS
     rt_test_storage_allocations++;
+#endif
     return 1;
 }
 
@@ -514,8 +536,11 @@ static int32_t rt_intern(rt_trace_session *session, const zend_function *func) {
             size_t need = ZSTR_LEN(method) + (scope != NULL ? ZSTR_LEN(scope) + 2 : 0);
             char *out;
 
-            if (session->name_count >= rt_name_limit
-                || session->name_count >= session->name_capacity
+            if (
+#ifdef RIPHT_TRACER_TEST_HOOKS
+                session->name_count >= rt_name_limit ||
+#endif
+                session->name_count >= session->name_capacity
                 || session->arena_used + need > session->arena_capacity) {
                 return -1;
             }
@@ -556,6 +581,14 @@ static void rt_begin(zend_execute_data *execute_data) {
     }
     session = fiber->session;
     session->calls++;
+
+    /* A Fiber whose bounded depth storage could not be acquired remains bound
+     * to the session. Every selected callback is therefore counted, and every
+     * begin records exactly one lost call. */
+    if (fiber->stack == NULL || fiber->ancestor == NULL) {
+        session->dropped++;
+        return;
+    }
 
     /* Past the depth cap there is no stack slot to push, so the frame is
      * tracked in a counter instead and its end is absorbed there. */
@@ -618,6 +651,9 @@ static void rt_end(zend_execute_data *execute_data, zval *retval) {
         return;
     }
     session = fiber->session;
+    if (fiber->stack == NULL || fiber->ancestor == NULL) {
+        return;
+    }
     if (fiber->overflow > 0) {
         fiber->overflow--;
         return;
@@ -871,6 +907,7 @@ void ripht_tracer_reset(void) {
     rt_active_fiber = &rt_main_fiber;
 }
 
+#ifdef RIPHT_TRACER_TEST_HOOKS
 void ripht_tracer_test_reset_fiber_storage_metrics(void) {
     rt_test_storage_allocations = 0;
     rt_test_storage_releases = 0;
@@ -900,6 +937,7 @@ uint64_t ripht_tracer_test_fiber_storage_live_blocks(void) {
 void ripht_tracer_set_name_limit(uint32_t limit) {
     rt_name_limit = limit > 0 && limit < RT_NAME_SLOTS ? limit : RT_NAME_SLOTS;
 }
+#endif
 
 uint32_t ripht_tracer_max_patterns(void) {
     return RIPHT_TRACE_MAX_PATTERNS;

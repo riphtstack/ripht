@@ -7,6 +7,7 @@
 //! defaults, which is exactly the off-path this file is the counterpart to.
 
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use ripht_php_sapi::{
     CliRequest, ExecutionContext, FunctionTrace, RiphtSapi, SapiConfig,
@@ -24,10 +25,34 @@ fn php_script_path(name: &str) -> PathBuf {
 /// `configure` is refused after the first `instance()` and refused twice, but
 /// every test here needs the same engine — PHP boots once per process and
 /// cannot restart. So the first caller configures and the rest join.
-fn engine() -> RiphtSapi {
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+/// Keeps every tracer callback in this binary inside one exclusive test scope.
+struct TestEngine {
+    sapi: RiphtSapi,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl std::ops::Deref for TestEngine {
+    type Target = RiphtSapi;
+
+    fn deref(&self) -> &Self::Target {
+        &self.sapi
+    }
+}
+
+fn engine() -> TestEngine {
+    let guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = RiphtSapi::configure(SapiConfig::new().function_tracing(true));
-    RiphtSapi::try_instance()
-        .expect("engine failed to start with function tracing requested")
+    let sapi = RiphtSapi::try_instance()
+        .expect("engine failed to start with function tracing requested");
+
+    TestEngine {
+        sapi,
+        _guard: guard,
+    }
 }
 
 /// Booting with tracing requested succeeds, which is itself the proof.
@@ -516,6 +541,7 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
 /// derivation that node became a root at non-zero depth — a fragment floating
 /// in the middle of the tree, which every structural check below rejects.
 #[test]
+#[cfg(feature = "tracer-test-hooks")]
 fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     let php = engine();
 
@@ -524,7 +550,9 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     // Two slots: the cycle's third class loses the interning race, and the
     // already-interned function beneath it records. Restored below so no other
     // test inherits the constraint.
-    let _name_limit = FunctionTrace::set_name_limit(2);
+    // SAFETY: `engine()` holds this binary's test lock until `_name_limit` is
+    // dropped, excluding every other test and tracer callback in the process.
+    let _name_limit = unsafe { FunctionTrace::set_name_limit(2) };
 
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_gap.php"))

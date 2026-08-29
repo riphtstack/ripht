@@ -1,12 +1,12 @@
-//! Manual trace sessions must stay attached to their owning Fiber.
+//! Production manual-session behavior without tracer test hooks.
 //!
-//! This is a separate test binary because PHP starts once per process. The
-//! normal tracing tests intentionally use Ripht's automatic execute boundary;
-//! this binary disables it so native callbacks can model a persistent host that
-//! starts sessions inside independent root Fibers.
+//! PHP starts once per process. This binary disables automatic execute
+//! sessions so native callbacks can model a persistent host that starts
+//! sessions inside independent root Fibers.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeError, NativeType, PhpValue, ReturnValue,
@@ -17,17 +17,10 @@ use ripht_php_sapi::{
 
 unsafe extern "C" {
     fn ripht_tracer_reset();
-    fn ripht_tracer_test_reset_fiber_storage_metrics();
-    fn ripht_tracer_test_fail_fiber_storage_allocation(stage: u32);
-    fn ripht_tracer_test_fiber_storage_allocations() -> u64;
-    fn ripht_tracer_test_fiber_storage_releases() -> u64;
-    fn ripht_tracer_test_fiber_storage_bind_failures() -> u64;
-    fn ripht_tracer_test_fiber_storage_live_blocks() -> u64;
 }
 
 static BEGIN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Int, 0)];
-static FAIL_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Null, 0)];
-static FINISH_ARGINFO: [ArgInfo; 2] = [
+static SESSION_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::String, 1),
     ArgInfo::required(c"session".as_ptr(), NativeType::Int),
 ];
@@ -55,8 +48,8 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: as above. The token is copied out of the PHP call frame before
-    // C releases the session, so no PHP-owned value crosses the native boundary.
+    // SAFETY: the token is copied from the active PHP call frame before C
+    // releases the session; no PHP-owned value crosses the callback boundary.
     let _ = unsafe {
         native::invoke(
             execute_data,
@@ -81,41 +74,18 @@ unsafe extern "C" fn zif_ripht_trace_test_finish(
                     .map(|node| node.name.as_ref())
                     .collect::<Vec<_>>()
                     .join(">");
+
                 Ok(PhpValue::String(
-                    format!("{names}|dropped={}", trace.dropped()).into_bytes(),
+                    format!(
+                        "{names}|calls={}|dropped={}|unbalanced={}",
+                        trace.calls(),
+                        trace.dropped(),
+                        trace.unbalanced()
+                    )
+                    .into_bytes(),
                 ))
             },
         )
-    };
-}
-
-unsafe extern "C" fn zif_ripht_trace_test_fail_stack(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation;
-    // the private C seam changes only the next Fiber binding allocation.
-    let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
-            ripht_tracer_test_fail_fiber_storage_allocation(1);
-            Ok(PhpValue::Null)
-        })
-    };
-}
-
-unsafe extern "C" fn zif_ripht_trace_test_fail_ancestor(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: as above; stage two exercises cleanup after the first allocation
-    // succeeds and the second one fails.
-    let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
-            call.expect_argc(0)?;
-            ripht_tracer_test_fail_fiber_storage_allocation(2);
-            Ok(PhpValue::Null)
-        })
     };
 }
 
@@ -123,8 +93,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: as above. The token is copied out of the PHP call frame before
-    // the C-owned session is released.
+    // SAFETY: the token is copied before the C-owned session is released.
     let _ = unsafe {
         native::invoke(
             execute_data,
@@ -140,7 +109,6 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
                         actual: "int",
                     }
                 })?;
-
                 let outcome = match call.discard_trace_session(session) {
                     Ok(()) => "released",
                     Err(TraceError::UnknownSession(_)) => "unknown",
@@ -154,7 +122,7 @@ unsafe extern "C" fn zif_ripht_trace_test_discard(
 }
 
 fn trace_native_functions() -> &'static [Function] {
-    static FUNCTIONS: [Function; 5] = [
+    static FUNCTIONS: [Function; 3] = [
         // SAFETY: static names and arginfo have process lifetime; handlers use
         // the PHP native ABI and contain their own failure paths.
         unsafe {
@@ -170,7 +138,9 @@ fn trace_native_functions() -> &'static [Function] {
             Function::new_unchecked(
                 c"ripht_trace_test_discard".as_ptr(),
                 zif_ripht_trace_test_discard,
-                FINISH_ARGINFO.as_ptr().cast(),
+                SESSION_ARGINFO
+                    .as_ptr()
+                    .cast(),
                 1,
             )
         },
@@ -179,26 +149,10 @@ fn trace_native_functions() -> &'static [Function] {
             Function::new_unchecked(
                 c"ripht_trace_test_finish".as_ptr(),
                 zif_ripht_trace_test_finish,
-                FINISH_ARGINFO.as_ptr().cast(),
+                SESSION_ARGINFO
+                    .as_ptr()
+                    .cast(),
                 1,
-            )
-        },
-        // SAFETY: as above. Both failure seams accept no PHP arguments.
-        unsafe {
-            Function::new_unchecked(
-                c"ripht_trace_test_fail_stack".as_ptr(),
-                zif_ripht_trace_test_fail_stack,
-                FAIL_ARGINFO.as_ptr().cast(),
-                0,
-            )
-        },
-        // SAFETY: as above.
-        unsafe {
-            Function::new_unchecked(
-                c"ripht_trace_test_fail_ancestor".as_ptr(),
-                zif_ripht_trace_test_fail_ancestor,
-                FAIL_ARGINFO.as_ptr().cast(),
-                0,
             )
         },
     ];
@@ -206,124 +160,75 @@ fn trace_native_functions() -> &'static [Function] {
     &FUNCTIONS
 }
 
-#[test]
-fn manual_sessions_allocate_only_for_bound_fibers_and_release_every_block() {
-    RiphtSapi::configure(
+static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn begin_case(pattern: &str) -> (MutexGuard<'static, ()>, RiphtSapi) {
+    let guard = TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = RiphtSapi::configure(
         SapiConfig::new()
             .function_tracing(true)
             .automatic_trace_sessions(false)
             .native_functions(trace_native_functions()),
-    )
-    .expect("manual-session config must precede engine startup");
+    );
     let php = RiphtSapi::try_instance().expect("engine failed to start");
-    php.set_trace_patterns(&TracePatterns::new().include("SessionTrace\\*"))
+
+    // SAFETY: the test lock serializes every request in this binary, and no
+    // trace session is intentionally retained across `begin_case`.
+    unsafe { ripht_tracer_reset() };
+    php.set_trace_patterns(&TracePatterns::new().include(pattern))
         .expect("patterns");
 
-    // SAFETY: no trace session is live and engine startup allocates no Fiber
-    // depth storage. Resetting cumulative private metrics is therefore sound.
-    unsafe {
-        ripht_tracer_test_reset_fiber_storage_metrics();
-    }
-
-    let inactive_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/trace_inactive_fibers.php");
-    let inactive = php
-        .execute(
-            CliRequest::new()
-                .build(inactive_script)
-                .expect("inactive-Fiber fixture must build"),
-        )
-        .expect("inactive-Fiber fixture failed");
-    assert_eq!(inactive.body_string(), "inactive=2\n");
-    assert_storage_metrics(0, 0, 0, 0);
-
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/trace_sessions.php");
-    let exec = CliRequest::new()
-        .build(script)
-        .expect("manual-session fixture must build");
-    let mut result = php
-        .execute(exec)
-        .expect("manual-session fixture failed");
-
-    assert_eq!(result.status_code(), 200);
-    assert_eq!(
-        result.body_string(),
-        "two=SessionTrace\\two|dropped=0\none=SessionTrace\\one_enter>SessionTrace\\one_after|dropped=0\ndiscard=first,unknown\n"
-    );
-    assert!(
-        result.take_trace().is_none(),
-        "a manual host must not get one bootstrap-wide execute trace"
-    );
-    assert_storage_metrics(3, 3, 0, 0);
-
-    php.set_trace_patterns(&TracePatterns::new().include("LazyFiberTrace\\*"))
-        .expect("patterns");
-    let lazy_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/trace_lazy_fibers.php");
-    let lazy = php
-        .execute(
-            CliRequest::new()
-                .build(lazy_script)
-                .expect("lazy-Fiber fixture must build"),
-        )
-        .expect("lazy-Fiber fixture failed");
-
-    assert_eq!(
-        lazy.body_string(),
-        "success=LazyFiberTrace\\parent_call>LazyFiberTrace\\child_call|dropped=0\nfail-stack=LazyFiberTrace\\parent_call|dropped=1\nfail-ancestor=LazyFiberTrace\\parent_call|dropped=1\n"
-    );
-    assert_storage_metrics(7, 7, 2, 0);
-
-    let stranded_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/php_scripts/trace_stranded_session.php");
-    let stranded = php
-        .execute(
-            CliRequest::new()
-                .build(stranded_script)
-                .expect("stranded-session fixture must build"),
-        )
-        .expect("stranded-session fixture failed");
-    assert_eq!(stranded.body_string(), "stranded\n");
-    assert_storage_metrics(8, 7, 2, 2);
-
-    // SAFETY: this is the tracer's recovery boundary. The fixture deliberately
-    // leaves one manual session live so reset must detach it and release both
-    // blocks before the next request can begin.
-    unsafe {
-        ripht_tracer_reset();
-    }
-    assert_storage_metrics(8, 8, 2, 0);
+    (guard, php)
 }
 
-fn assert_storage_metrics(
-    allocations: u64,
-    releases: u64,
-    bind_failures: u64,
-    live_blocks: u64,
-) {
-    // SAFETY: these private C getters read process-local integer counters and
-    // return no pointer or request-local state.
-    unsafe {
-        assert_eq!(
-            ripht_tracer_test_fiber_storage_allocations(),
-            allocations,
-            "unexpected successful Fiber storage bindings"
-        );
-        assert_eq!(
-            ripht_tracer_test_fiber_storage_releases(),
-            releases,
-            "successful Fiber storage bindings were not balanced"
-        );
-        assert_eq!(
-            ripht_tracer_test_fiber_storage_bind_failures(),
-            bind_failures,
-            "unexpected failed Fiber storage bindings"
-        );
-        assert_eq!(
-            ripht_tracer_test_fiber_storage_live_blocks(),
-            live_blocks,
-            "Fiber storage blocks remain live"
-        );
-    }
+fn run_fixture(php: &RiphtSapi, name: &str) -> String {
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/php_scripts")
+        .join(name);
+    let mut result = php
+        .execute(
+            CliRequest::new()
+                .build(script)
+                .expect("trace fixture must build"),
+        )
+        .expect("trace fixture failed");
+
+    assert_eq!(result.status_code(), 200);
+    assert!(
+        result.take_trace().is_none(),
+        "a manual host must not receive one execute-wide trace"
+    );
+    result.body_string()
+}
+
+#[test]
+fn inactive_fibers_need_no_trace_session() {
+    let (_guard, php) = begin_case("InactiveTrace\\*");
+
+    assert_eq!(
+        run_fixture(&php, "trace_inactive_fibers.php"),
+        "inactive=2\n"
+    );
+}
+
+#[test]
+fn independent_manual_sessions_remain_fiber_scoped() {
+    let (_guard, php) = begin_case("SessionTrace\\*");
+
+    assert_eq!(
+        run_fixture(&php, "trace_sessions.php"),
+        "two=SessionTrace\\two|calls=1|dropped=0|unbalanced=0\none=SessionTrace\\one_enter>SessionTrace\\one_after|calls=2|dropped=0|unbalanced=0\ndiscard=first,unknown\n"
+    );
+}
+
+#[test]
+fn child_fiber_records_when_storage_is_available() {
+    let (_guard, php) = begin_case("LazyFiberTrace\\*");
+
+    assert_eq!(
+        run_fixture(&php, "trace_lazy_success.php"),
+        "success=LazyFiberTrace\\parent_call>LazyFiberTrace\\child_call|calls=2|dropped=0|unbalanced=0\n"
+    );
 }

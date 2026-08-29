@@ -645,8 +645,8 @@ extern "C" {
     /// releases one completed session at its request boundary.
     pub fn ripht_tracer_reset();
 
-    /// Lowers the ceiling on interned names so the exhaustion path is
-    /// reachable from a test. Test seam only.
+    /// Lowers the ceiling on interned names in test-hook builds.
+    #[cfg(feature = "tracer-test-hooks")]
     pub fn ripht_tracer_set_name_limit(limit: u32);
 
     /// The pattern ceiling the matcher enforces, for the Rust mirror to
