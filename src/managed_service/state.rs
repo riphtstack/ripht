@@ -1,0 +1,349 @@
+use tokio::time::Instant;
+
+use crate::process::{ProcessIdentity, ProcessSignal};
+
+use super::types::{
+    ManagedServiceExit, ManagedServiceHealth, ManagedServiceOutcome, ManagedServicePhase,
+    ManagedServiceReadiness, ManagedServiceRefusal, ManagedServiceStatus,
+};
+
+pub(super) enum ServiceEvent {
+    Ready,
+    Refused {
+        refusal: ManagedServiceRefusal,
+        kill_at: Option<Instant>,
+    },
+    Health(ManagedServiceHealth),
+    Drain {
+        stop_at: Option<Instant>,
+        kill_at: Option<Instant>,
+    },
+    Stop {
+        kill_at: Option<Instant>,
+        forced: bool,
+    },
+    Deadline(Instant),
+    ChildExited(ManagedServiceExit),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ServiceAction {
+    Signal(ProcessSignal),
+}
+
+pub(super) struct ServiceState {
+    status: ManagedServiceStatus,
+    drain_signal: Option<ProcessSignal>,
+    stop_signal: ProcessSignal,
+    stop_at: Option<Instant>,
+    kill_at: Option<Instant>,
+    stop_requested: bool,
+}
+
+impl ServiceState {
+    pub(super) fn new(
+        generation: std::num::NonZeroU64,
+        root: ProcessIdentity,
+        drain_signal: Option<ProcessSignal>,
+        stop_signal: ProcessSignal,
+    ) -> Self {
+        Self {
+            status: ManagedServiceStatus {
+                generation,
+                root,
+                phase: ManagedServicePhase::Booting,
+                revision: 0,
+                readiness: ManagedServiceReadiness::Pending,
+                health: ManagedServiceHealth::Unknown,
+                deadline: None,
+                forced: false,
+                outcome: None,
+            },
+            drain_signal,
+            stop_signal,
+            stop_at: None,
+            kill_at: None,
+            stop_requested: false,
+        }
+    }
+
+    pub(super) fn status(&self) -> &ManagedServiceStatus {
+        &self.status
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        [self.stop_at, self.kill_at].into_iter().flatten().min()
+    }
+
+    pub(super) fn reduce(&mut self, event: ServiceEvent) -> Vec<ServiceAction> {
+        let before = self.status.clone();
+        let mut actions = Vec::new();
+
+        match event {
+            ServiceEvent::Ready => self.ready(),
+            ServiceEvent::Refused { refusal, kill_at } => {
+                self.refused(refusal, kill_at, &mut actions);
+            }
+            ServiceEvent::Health(health) => self.health(health),
+            ServiceEvent::Drain { stop_at, kill_at } => {
+                self.drain(stop_at, kill_at, &mut actions);
+            }
+            ServiceEvent::Stop { kill_at, forced } => {
+                self.stop(kill_at, forced, &mut actions);
+            }
+            ServiceEvent::Deadline(now) => self.deadline(now, &mut actions),
+            ServiceEvent::ChildExited(exit) => self.child_exited(exit),
+        }
+
+        self.status.deadline = self.next_deadline();
+        if self.status != before {
+            self.status.revision = before.revision.saturating_add(1);
+        }
+
+        actions
+    }
+
+    pub(super) fn fail(&mut self, message: String) {
+        if self.status.phase.is_terminal() {
+            return;
+        }
+
+        let revision = self.status.revision.saturating_add(1);
+        self.stop_at = None;
+        self.kill_at = None;
+        self.status.phase = ManagedServicePhase::Failed;
+        self.status.deadline = None;
+        self.status.outcome = Some(ManagedServiceOutcome::Failed { message });
+        self.status.revision = revision;
+    }
+
+    fn ready(&mut self) {
+        if self.status.phase != ManagedServicePhase::Booting {
+            return;
+        }
+
+        self.status.phase = ManagedServicePhase::Ready;
+        self.status.readiness = ManagedServiceReadiness::Ready;
+    }
+
+    fn refused(
+        &mut self,
+        refusal: ManagedServiceRefusal,
+        kill_at: Option<Instant>,
+        actions: &mut Vec<ServiceAction>,
+    ) {
+        if self.status.phase != ManagedServicePhase::Booting {
+            return;
+        }
+
+        self.status.readiness = ManagedServiceReadiness::Refused(refusal);
+        self.stop_requested = true;
+        self.status.phase = ManagedServicePhase::Stopping;
+        self.kill_at = earlier(self.kill_at, kill_at);
+        actions.push(ServiceAction::Signal(self.stop_signal));
+    }
+
+    fn health(&mut self, health: ManagedServiceHealth) {
+        if !self.status.phase.is_terminal() {
+            self.status.health = health;
+        }
+    }
+
+    fn drain(
+        &mut self,
+        mut stop_at: Option<Instant>,
+        kill_at: Option<Instant>,
+        actions: &mut Vec<ServiceAction>,
+    ) {
+        if self.status.phase.is_terminal() || self.status.phase == ManagedServicePhase::Stopping {
+            return;
+        }
+        if let (Some(stop), Some(kill)) = (stop_at, kill_at)
+            && stop > kill
+        {
+            stop_at = Some(kill);
+        }
+
+        let entering = self.status.phase != ManagedServicePhase::Draining;
+        self.stop_requested = true;
+        self.status.phase = ManagedServicePhase::Draining;
+        self.stop_at = earlier(self.stop_at, stop_at);
+        self.kill_at = earlier(self.kill_at, kill_at);
+        if entering && let Some(signal) = self.drain_signal {
+            actions.push(ServiceAction::Signal(signal));
+        }
+    }
+
+    fn stop(&mut self, kill_at: Option<Instant>, forced: bool, actions: &mut Vec<ServiceAction>) {
+        if self.status.phase.is_terminal() {
+            return;
+        }
+        if self.status.forced && !forced {
+            return;
+        }
+
+        self.stop_requested = true;
+        self.stop_at = None;
+        self.kill_at = earlier(self.kill_at, kill_at);
+        if forced {
+            if !self.status.forced {
+                actions.push(ServiceAction::Signal(ProcessSignal::Kill));
+            }
+            self.status.forced = true;
+            self.kill_at = None;
+        } else if self.status.phase != ManagedServicePhase::Stopping {
+            actions.push(ServiceAction::Signal(self.stop_signal));
+        }
+        self.status.phase = ManagedServicePhase::Stopping;
+    }
+
+    fn deadline(&mut self, now: Instant, actions: &mut Vec<ServiceAction>) {
+        if self.status.phase.is_terminal() {
+            return;
+        }
+
+        if self.stop_at.is_some_and(|deadline| deadline <= now) {
+            self.stop_at = None;
+            self.status.phase = ManagedServicePhase::Stopping;
+            actions.push(ServiceAction::Signal(self.stop_signal));
+        }
+        if self.kill_at.is_some_and(|deadline| deadline <= now) {
+            self.kill_at = None;
+            self.status.phase = ManagedServicePhase::Stopping;
+            if !self.status.forced {
+                actions.push(ServiceAction::Signal(ProcessSignal::Kill));
+            }
+            self.status.forced = true;
+        }
+    }
+
+    fn child_exited(&mut self, exit: ManagedServiceExit) {
+        if self.status.phase.is_terminal() {
+            return;
+        }
+
+        self.stop_at = None;
+        self.kill_at = None;
+        let outcome = match &self.status.readiness {
+            ManagedServiceReadiness::Refused(refusal) => ManagedServiceOutcome::Refused {
+                refusal: refusal.clone(),
+                exit,
+            },
+            _ if self.stop_requested => ManagedServiceOutcome::Stopped {
+                exit,
+                forced: self.status.forced,
+            },
+            _ => ManagedServiceOutcome::Exited { exit },
+        };
+        self.status.phase = if matches!(&outcome, ManagedServiceOutcome::Stopped { .. }) {
+            ManagedServicePhase::Stopped
+        } else {
+            ManagedServicePhase::Failed
+        };
+        self.status.outcome = Some(outcome);
+    }
+}
+
+fn earlier(current: Option<Instant>, candidate: Option<Instant>) -> Option<Instant> {
+    match (current, candidate) {
+        (Some(current), Some(candidate)) => Some(current.min(candidate)),
+        (Some(current), None) => Some(current),
+        (None, candidate) => candidate,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::*;
+
+    fn state() -> ServiceState {
+        ServiceState::new(
+            NonZeroU64::new(7).expect("generation"),
+            ProcessIdentity::current().expect("current identity"),
+            Some(ProcessSignal::Urgent),
+            ProcessSignal::Terminate,
+        )
+    }
+
+    #[test]
+    fn repeats_do_not_advance_revision() {
+        let mut state = state();
+
+        state.reduce(ServiceEvent::Ready);
+        let revision = state.status().revision;
+        state.reduce(ServiceEvent::Ready);
+
+        assert_eq!(state.status().revision, revision);
+    }
+
+    #[test]
+    fn drain_tightens_deadlines_and_escalates_once() {
+        let mut state = state();
+        state.reduce(ServiceEvent::Ready);
+        let now = Instant::now();
+
+        assert_eq!(
+            state.reduce(ServiceEvent::Drain {
+                stop_at: Some(now + std::time::Duration::from_secs(2)),
+                kill_at: Some(now + std::time::Duration::from_secs(4)),
+            }),
+            vec![ServiceAction::Signal(ProcessSignal::Urgent)]
+        );
+        assert!(
+            state
+                .reduce(ServiceEvent::Drain {
+                    stop_at: Some(now + std::time::Duration::from_secs(3)),
+                    kill_at: Some(now + std::time::Duration::from_secs(5)),
+                })
+                .is_empty()
+        );
+        assert_eq!(
+            state.reduce(ServiceEvent::Deadline(
+                now + std::time::Duration::from_secs(2)
+            )),
+            vec![ServiceAction::Signal(ProcessSignal::Terminate)]
+        );
+        assert_eq!(
+            state.reduce(ServiceEvent::Deadline(
+                now + std::time::Duration::from_secs(4)
+            )),
+            vec![ServiceAction::Signal(ProcessSignal::Kill)]
+        );
+        let forced_revision = state.status().revision;
+        assert!(state.status().forced);
+        assert!(
+            state
+                .reduce(ServiceEvent::Deadline(
+                    now + std::time::Duration::from_secs(5)
+                ))
+                .is_empty()
+        );
+        assert_eq!(state.status().revision, forced_revision);
+    }
+
+    #[test]
+    fn refusal_survives_reap_as_terminal_truth() {
+        let mut state = state();
+        let refusal = ManagedServiceRefusal {
+            message: "address in use".to_string(),
+            exit_code: Some(78),
+        };
+
+        state.reduce(ServiceEvent::Refused {
+            refusal: refusal.clone(),
+            kill_at: None,
+        });
+        state.reduce(ServiceEvent::ChildExited(ManagedServiceExit {
+            code: Some(78),
+            signal: None,
+        }));
+
+        assert_eq!(state.status().phase, ManagedServicePhase::Failed);
+        assert!(matches!(
+            state.status().outcome.as_ref(),
+            Some(ManagedServiceOutcome::Refused { refusal: found, .. }) if found == &refusal
+        ));
+    }
+}

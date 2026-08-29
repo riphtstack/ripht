@@ -68,6 +68,8 @@ mod forwarded;
 mod host;
 mod http;
 mod lifecycle;
+#[cfg(unix)]
+pub mod managed_service;
 mod pool;
 pub mod process;
 mod protocol;
