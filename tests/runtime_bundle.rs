@@ -30,6 +30,50 @@ fn metadata(link_plan_digest: &str) -> RuntimeProfileMetadata {
     .unwrap()
 }
 
+fn target_env() -> &'static str {
+    if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        ""
+    }
+}
+
+fn link_directives() -> Vec<String> {
+    let mut directives = vec!["rustc-link-search=native={prefix}/lib".to_string()];
+
+    match std::env::consts::OS {
+        "macos" => directives.extend([
+            "rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a".to_string(),
+            "rustc-link-lib=dylib=c++".to_string(),
+            "rustc-link-lib=framework=CoreFoundation".to_string(),
+            "rustc-link-lib=framework=CoreServices".to_string(),
+            "rustc-link-lib=framework=SystemConfiguration".to_string(),
+        ]),
+        "linux" => directives.extend([
+            "rustc-link-arg=-Wl,--whole-archive".to_string(),
+            "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+            "rustc-link-arg=-Wl,--no-whole-archive".to_string(),
+            "rustc-link-arg=-lstdc++".to_string(),
+            "rustc-link-lib=dylib=c".to_string(),
+            "rustc-link-lib=dylib=resolv".to_string(),
+        ]),
+        _ => directives.push("rustc-link-arg={prefix}/lib/libphp.a".to_string()),
+    }
+
+    directives
+}
+
+fn directives_sha256(directives: &[String]) -> String {
+    let mut digest = Sha256::new();
+    for directive in directives {
+        digest.update(directive);
+        digest.update(b"\n");
+    }
+    format!("{:x}", digest.finalize())
+}
+
 fn write_bundle(root: &Path) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
@@ -41,20 +85,22 @@ fn write_bundle(root: &Path) {
         fs::write(path, b"fixture").unwrap();
     }
     fs::write(root.join("prefix/lib/libphp.a"), b"fixture").unwrap();
+    let directives = link_directives();
     fs::write(
         root.join("prefix/lib/ripht-link-plan.json"),
         serde_json::json!({
-            "schema_version": 4,
-            "target": {"os": std::env::consts::OS, "arch": std::env::consts::ARCH},
+            "schema_version": 5,
+            "target": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "env": target_env()
+            },
             "archives": [{
                 "path": "lib/libphp.a",
                 "sha256": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"
             }],
-            "directives": [
-                "rustc-link-search=native={prefix}/lib",
-                "rustc-link-arg={prefix}/lib/libphp.a"
-            ],
-            "directives_sha256": "3cfa8e1bb2fcc9e069f1764427e2329135f2d0cb9a3bbc8beccb589f0bd97f78",
+            "directives": directives,
+            "directives_sha256": directives_sha256(&directives),
             "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
         })
         .to_string(),

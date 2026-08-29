@@ -220,12 +220,23 @@ impl RuntimeBundle {
             validate_digest("link plan", &link_plan_path, expected_link_plan)?;
         }
 
-        validate_runtime_prefix(&prefix, std::env::consts::OS, std::env::consts::ARCH).map_err(
-            |detail| RuntimeBundleError::InvalidLinkPlan {
-                path: prefix.clone(),
-                detail,
-            },
-        )?;
+        let target_env = if cfg!(target_env = "musl") {
+            "musl"
+        } else if cfg!(target_env = "gnu") {
+            "gnu"
+        } else {
+            ""
+        };
+        validate_runtime_prefix(
+            &prefix,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            target_env,
+        )
+        .map_err(|detail| RuntimeBundleError::InvalidLinkPlan {
+            path: prefix.clone(),
+            detail,
+        })?;
 
         Ok(())
     }
