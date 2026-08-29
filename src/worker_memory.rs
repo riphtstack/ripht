@@ -9,6 +9,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
+use crate::process::ProcessIdentity;
 use crate::protocol::WorkerIdentity;
 
 pub(crate) enum WorkerMemoryObservation {
@@ -82,23 +83,20 @@ trait ProcessIdentityReader {
     fn read(&mut self, pid: u32) -> Result<Option<ProcessEvidence>, String>;
 }
 
-struct ProcessKitIdentityReader;
+struct ExactProcessIdentityReader;
 
-impl ProcessIdentityReader for ProcessKitIdentityReader {
+impl ProcessIdentityReader for ExactProcessIdentityReader {
     fn read(&mut self, pid: u32) -> Result<Option<ProcessEvidence>, String> {
-        let Some(info) = processkit::process_info(pid).map_err(|error| error.to_string())? else {
+        let Some(identity) = ProcessIdentity::read(pid).map_err(|error| error.to_string())? else {
             return Ok(None);
         };
-        let Some(parent) = info.ppid() else {
-            return Ok(None);
-        };
-        let Some(start_token) = info.start_time() else {
+        let Some(parent) = identity.parent() else {
             return Ok(None);
         };
 
         Ok(Some(ProcessEvidence {
-            parent,
-            start_token,
+            parent: parent.get(),
+            start_token: identity.start_token(),
         }))
     }
 }
@@ -161,7 +159,7 @@ pub(crate) struct SystemWorkerMemoryProbe {
 impl Default for SystemWorkerMemoryProbe {
     fn default() -> Self {
         Self {
-            identity_reader: Box::new(ProcessKitIdentityReader),
+            identity_reader: Box::new(ExactProcessIdentityReader),
             memory_reader: Box::new(SysinfoMemoryReader),
             host_pid: std::process::id(),
             registrations: HashMap::new(),

@@ -69,6 +69,7 @@ mod host;
 mod http;
 mod lifecycle;
 mod pool;
+pub mod process;
 mod protocol;
 mod request;
 mod resolver;
