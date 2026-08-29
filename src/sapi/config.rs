@@ -131,6 +131,14 @@ pub struct SapiConfig {
     /// bound they pass to `begin_trace_session_limited`; the manual convenience
     /// call retains the native engine maximum.
     pub automatic_trace_node_limit: NonZeroU32,
+    /// Register Ripht's `fastcgi_finish_request()` compatibility function.
+    /// Default: `true`.
+    ///
+    /// Disable this only when a persistent host supplies the same global PHP
+    /// function against its own request transport. Ripht cannot finalize a
+    /// response owned by an HTTP runtime running inside one long-lived PHP
+    /// execution.
+    pub fastcgi_finish_request_compatibility: bool,
     native_functions: Vec<zend_function_entry>,
 }
 
@@ -152,6 +160,7 @@ impl Default for SapiConfig {
             function_tracing: false,
             automatic_trace_sessions: true,
             automatic_trace_node_limit: DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
+            fastcgi_finish_request_compatibility: true,
             native_functions: Vec::new(),
         }
     }
@@ -256,6 +265,20 @@ impl SapiConfig {
     #[must_use]
     pub fn automatic_trace_node_limit(mut self, limit: NonZeroU32) -> Self {
         self.automatic_trace_node_limit = limit;
+        self
+    }
+
+    /// Controls registration of Ripht's `fastcgi_finish_request()` symbol.
+    ///
+    /// A host that disables it must provide an equivalent global PHP function
+    /// before application code runs. This is intended for persistent runtimes
+    /// whose per-request response transport lives above the embedded SAPI.
+    #[must_use]
+    pub fn fastcgi_finish_request_compatibility(
+        mut self,
+        enabled: bool,
+    ) -> Self {
+        self.fastcgi_finish_request_compatibility = enabled;
         self
     }
 
@@ -376,11 +399,15 @@ impl SapiConfig {
             None => None,
         };
 
-        let mut native_entries = native_functions::entries()
-            .iter()
-            .copied()
-            .take_while(|entry| !entry.fname.is_null())
-            .collect::<Vec<_>>();
+        let mut native_entries = if self.fastcgi_finish_request_compatibility {
+            native_functions::entries()
+                .iter()
+                .copied()
+                .take_while(|entry| !entry.fname.is_null())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         native_entries.extend(self.native_functions);
         native_entries.push(zend_function_entry::end());
         let native_functions = Box::leak(native_entries.into_boxed_slice());
@@ -771,6 +798,24 @@ mod tests {
             .native_functions
             .last()
             .unwrap()
+            .fname
+            .is_null());
+    }
+
+    #[test]
+    fn resolve_can_leave_fastcgi_finish_request_to_the_host() {
+        let resolved = SapiConfig::new()
+            .fastcgi_finish_request_compatibility(false)
+            .resolve()
+            .unwrap();
+
+        assert_eq!(
+            resolved
+                .native_functions
+                .len(),
+            1
+        );
+        assert!(resolved.native_functions[0]
             .fname
             .is_null());
     }

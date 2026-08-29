@@ -310,9 +310,9 @@ pub enum SapiError {
 /// Finalizes the active PHP request response, if one is currently executing.
 ///
 /// This is intended for host native functions that provide compatibility with
-/// PHP runtimes such as FastCGI. It is a no-op outside an active request, a
-/// no-op off the initializing thread (requests only ever run there), and
-/// never unwinds across the caller's native boundary.
+/// PHP runtimes such as FastCGI. It is a no-op outside an active request or
+/// when another thread is inside Ripht, and never unwinds across the caller's
+/// native boundary.
 pub fn finish_current_request() -> bool {
     if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
         return false;
@@ -332,8 +332,8 @@ pub fn finish_current_request() -> bool {
 ///
 /// Obtain one with [`instance`](Self::instance) (panicking) or
 /// [`try_instance`](Self::try_instance) (fallible). The handle is `!Send` —
-/// PHP runs on the thread that first initialized it, one request at a time
-/// (see the crate docs' [thread model](crate#one-engine-one-thread)).
+/// one handle stays local while the process-wide engine admits one caller at
+/// a time (see the crate docs' [thread model](crate#one-engine-one-caller-at-a-time)).
 ///
 /// Pick an execute method with the crate docs'
 /// [decision table](crate#which-execute-method).
@@ -370,8 +370,7 @@ impl RiphtSapi {
     /// # Panics
     ///
     /// Panics if initialization fails, if the engine has been shut down, or
-    /// if called from a thread other than the engine's pinned thread while
-    /// that thread is still alive. Use
+    /// if another execution currently occupies the engine. Use
     /// [`RiphtSapi::try_instance`] for the fallible form.
     #[must_use]
     pub fn instance() -> Self {
@@ -381,9 +380,9 @@ impl RiphtSapi {
     /// Fallible form of [`RiphtSapi::instance`].
     ///
     /// Returns [`SapiError::ShutDown`] after [`RiphtSapi::shutdown`] and
-    /// [`SapiError::WrongThread`] when called off the initializing thread —
-    /// the `!Send` handle marker cannot prevent a second thread from calling
-    /// this constructor, so the thread contract is enforced here.
+    /// [`SapiError::WrongThread`] when another execution currently occupies
+    /// the engine. The `!Send` handle marker cannot prevent a second thread
+    /// from minting its own handle, so occupancy is enforced here.
     pub fn try_instance() -> Result<Self, SapiError> {
         Self::init()
     }
@@ -578,7 +577,7 @@ impl RiphtSapi {
     /// Shuts down the PHP engine for the remainder of the process.
     ///
     /// Idempotent, and a no-op when the engine never initialized, failed to
-    /// initialize, or the caller is not on the initializing thread. After
+    /// initialize, or is currently occupied by another execution. After
     /// shutdown, [`RiphtSapi::is_initialized`] returns `false`, execution
     /// APIs fail with [`ExecutionError::NotInitialized`], and
     /// [`RiphtSapi::try_instance`] fails with [`SapiError::ShutDown`] — the
@@ -600,7 +599,7 @@ impl RiphtSapi {
             return;
         }
 
-        // SAFETY: Runs at most once, on the initializing thread, after a
+        // SAFETY: Runs at most once under an exclusive engine entry after a
         // successful module init; the latch above is set first, so no
         // execution path can re-enter the engine once these begin.
         unsafe {
