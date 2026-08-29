@@ -218,7 +218,7 @@
 ### Changed
 - Default sapi_name is `"ripht"` (was `"cli"` in unreleased rc.7 local build).
   Call `RiphtSapi::configure(SapiConfig::new().sapi_name("cli"))` for
-  Swoole/OpenSwoole compatibility.
+  Swoole compatibility.
 
 ## [0.1.0-rc.*] - 2025-12-21
 
