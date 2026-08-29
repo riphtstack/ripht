@@ -62,7 +62,14 @@ pub const WORKER_ENV: &str = "RIPHT_WORKER";
 ///
 /// Versioned so a host and a worker from different builds refuse each other at
 /// the environment rather than midway through a handshake.
-pub const WORKER_TOKEN: &str = concat!("worker-v", 4);
+pub const WORKER_TOKEN: &str = concat!("worker-v", 5);
+
+/// Private descriptor carrying PHP application stdout into the worker.
+///
+/// The host installs this descriptor before spawning the worker. The worker
+/// moves it onto fd 1 after preserving the original stdout as its private
+/// response-frame stream.
+pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
 
 /// Whether this process was spawned to serve requests.
 ///
@@ -250,17 +257,18 @@ where
             //
             // The protocol carries no frame for a worker to tell a host that a
             // selection was refused, and that gap is real. It is not a reason
-            // to stay silent: this worker put its diagnostic stream on fd 1
-            // precisely so anything it says reaches the host, so a refusal is
-            // written there. An operator watching traces that never appear can
-            // then find out why instead of inferring it.
-            if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)? {
-                if let Err(refused) = apply_trace_selection(&engine.sapi, selection) {
-                    eprintln!(
-                        "[ripht-worker] trace selection refused, previous selection still in \
-                         force: {refused}"
-                    );
-                }
+            // to stay silent: stderr remains a dedicated diagnostic stream, so
+            // a refusal written there reaches the host without entering the
+            // application stdout or response-frame channels. An operator
+            // watching traces that never appear can then find out why instead
+            // of inferring it.
+            if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)?
+                && let Err(refused) = apply_trace_selection(&engine.sapi, selection)
+            {
+                eprintln!(
+                    "[ripht-worker] trace selection refused, previous selection still in \
+                     force: {refused}"
+                );
             }
 
             let request_id = request.request_id();
@@ -392,46 +400,73 @@ where
         && sink.finish() == SinkResult::Continue
 }
 
-/// Reserves stdout for protocol frames and points fd 1 at stderr.
+/// Reserves stdout for protocol frames and restores application stdout.
 ///
 /// PHP writes to stdout — `echo` before headers, an extension's `printf`, a
 /// startup warning — and the frame stream is length-prefixed, so one stray byte
 /// desynchronises it permanently with no way to resynchronise. Duplicating the
-/// descriptor first means frames keep a private channel while everything that
-/// still writes to fd 1 lands on stderr, where a host reads it as diagnostics.
+/// descriptor first means frames keep a private channel. The host-provided
+/// application descriptor then becomes fd 1 and is closed before PHP boots.
 #[cfg(not(unix))]
 fn protocol_stream() -> io::Result<std::fs::File> {
     Err(io::Error::other(
-        "reserving a private frame channel needs descriptor duplication, which \
-         this platform does not provide; without it a worker cannot keep PHP \
-         output out of the protocol stream",
+        "separating response frames from application stdout needs descriptor \
+         duplication and replacement, which this platform does not provide",
     ))
 }
 
 #[cfg(unix)]
 fn protocol_stream() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+
+    let stdout = io::stdout();
+    let application_stdout = take_application_stdout_transport()?;
+
+    separate_output_streams(stdout.as_fd(), application_stdout)
+}
+
+#[cfg(unix)]
+fn take_application_stdout_transport() -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;
-    use std::os::unix::io::AsRawFd;
 
-    let stdout_fd = io::stdout().as_raw_fd();
-    // SAFETY: `dup` returns a new owned descriptor or a negative error code.
-    let frames = unsafe { libc::dup(stdout_fd) };
-    if frames < 0 {
+    // SAFETY: `fcntl` only observes whether the host installed the protocol's
+    // fixed descriptor before it is converted into an owned Rust value.
+    if unsafe { libc::fcntl(WORKER_APPLICATION_STDOUT_FD, libc::F_GETFD) } < 0 {
         return Err(io::Error::last_os_error());
     }
 
-    // SAFETY: `frames` is the descriptor `dup` just returned and is owned here.
-    let frames = unsafe { std::fs::File::from_raw_fd(frames) };
-    let stderr_fd = io::stderr().as_raw_fd();
+    // SAFETY: the successful check above proves the descriptor is open. The
+    // protocol transfers its sole ownership from the host process to this
+    // worker, and this is its only `from_raw_fd` conversion.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(WORKER_APPLICATION_STDOUT_FD) })
+}
 
-    // SAFETY: both are process-owned standard streams. The duplicate above
-    // keeps the frame channel; fd 1 becomes the diagnostic stream before PHP
-    // can write a byte to it.
-    if unsafe { libc::dup2(stderr_fd, stdout_fd) } < 0 {
+#[cfg(unix)]
+fn separate_output_streams(
+    response_transport: std::os::fd::BorrowedFd<'_>,
+    application_stdout: std::os::fd::OwnedFd,
+) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let response_transport_fd = response_transport.as_raw_fd();
+    let application_stdout_fd = application_stdout.as_raw_fd();
+    if response_transport_fd == application_stdout_fd {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "application stdout descriptor must differ from the response transport",
+        ));
+    }
+
+    let response_stream = response_transport.try_clone_to_owned()?;
+
+    // SAFETY: `dup2` borrows two integer descriptors for the duration of the
+    // call. A successful call makes `response_transport_fd` refer to the same
+    // open file description as `application_stdout_fd` without consuming it.
+    if unsafe { libc::dup2(application_stdout_fd, response_transport_fd) } < 0 {
         return Err(io::Error::last_os_error());
     }
 
-    Ok(frames)
+    Ok(response_stream.into())
 }
 
 /// One writer, shared between the handshake and every response session.
@@ -465,6 +500,11 @@ impl Write for SharedOutput {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd};
+
     /// The re-exec token names the protocol it belongs to.
     ///
     /// Two constants that must agree, in two files: a host and a worker from
@@ -488,7 +528,7 @@ mod tests {
 
         // SAFETY: as above.
         unsafe {
-            std::env::set_var(WORKER_ENV, "worker-v3");
+            std::env::set_var(WORKER_ENV, "worker-v4");
         }
         assert!(
             !is_worker_process(),
@@ -530,5 +570,79 @@ mod tests {
         assert!(!report.php_success);
         assert!(!report.aborted, "the response was delivered in full");
         assert!(report.abort_reason.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn response_frames_and_application_stdout_use_distinct_pipes() {
+        let (mut response_reader, mut response_transport) = pipe();
+        let (mut application_reader, application_transport) = pipe();
+
+        let mut response_stream =
+            separate_output_streams(response_transport.as_fd(), application_transport.into())
+                .expect("separate output streams");
+
+        response_stream
+            .write_all(b"response-frame")
+            .expect("write response frame");
+        response_transport
+            .write_all(b"application-stdout")
+            .expect("write application stdout");
+        drop(response_stream);
+        drop(response_transport);
+
+        let mut response = Vec::new();
+        response_reader
+            .read_to_end(&mut response)
+            .expect("read response pipe");
+        let mut application = Vec::new();
+        application_reader
+            .read_to_end(&mut application)
+            .expect("read application pipe");
+
+        assert_eq!(response, b"response-frame");
+        assert_eq!(application, b"application-stdout");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn application_stdout_transport_is_closed_after_installation() {
+        let (_response_reader, response_transport) = pipe();
+        let (_application_reader, application_transport) = pipe();
+        let application_transport_fd = application_transport.as_raw_fd();
+
+        let response_stream =
+            separate_output_streams(response_transport.as_fd(), application_transport.into())
+                .expect("separate output streams");
+
+        // SAFETY: `fcntl` only observes whether the descriptor remains open.
+        let result = unsafe { libc::fcntl(application_transport_fd, libc::F_GETFD) };
+
+        assert_eq!(result, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::EBADF));
+
+        drop(response_stream);
+    }
+
+    #[cfg(unix)]
+    fn pipe() -> (std::fs::File, std::fs::File) {
+        let mut descriptors = [-1; 2];
+
+        // SAFETY: `descriptors` points to writable storage for the two file
+        // descriptors returned by `pipe`.
+        let result = unsafe { libc::pipe(descriptors.as_mut_ptr()) };
+        assert_eq!(
+            result,
+            0,
+            "create test pipe: {}",
+            io::Error::last_os_error()
+        );
+
+        // SAFETY: `pipe` returned two distinct, newly owned descriptors.
+        let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+        // SAFETY: `pipe` returned two distinct, newly owned descriptors.
+        let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+
+        (reader, writer)
     }
 }

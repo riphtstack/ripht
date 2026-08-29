@@ -7,7 +7,7 @@ the PHP worker processes it spawns. The crate owns the framed wire protocol,
 request-frame validation, projection into a SAPI request, response sinks, and
 the worker loop itself.
 
-- Protocol v4: `WorkerInputFrame` and `WorkerResponseFrame`, the versioned
+- Protocol v5: `WorkerInputFrame` and `WorkerResponseFrame`, the versioned
   handshake, and `PhpRequestFrame`. The version is checked on both sides — a
   worker refuses a mismatched init frame before announcing itself ready, so a
   host and a worker from different builds fail at the handshake rather than
@@ -20,9 +20,11 @@ the worker loop itself.
   report follows its terminal frame. Consumers supply only what the engine
   cannot know: how to start PHP, what the build is, what the shutdown plane
   currently says, and the response buffer limit that must agree with the host's.
-- The stdout discipline the protocol requires is now enforced rather than
-  documented: fd 1 is duplicated for frames and stderr is put in its place, so
-  PHP writing to stdout cannot desynchronize the frame stream.
+- The stdout discipline the protocol requires is enforced at the descriptor
+  boundary: inherited fd 1 is preserved for private response frames, then the
+  host-provided fd 3 becomes application stdout and is closed before PHP boots.
+  Application stderr remains on fd 2, so hosts receive both streams without
+  exposing response framing.
 - A request that cannot be mapped is answered, not fatal. A malformed request
   frame becomes a 400 or 500 with a plain-text body and a completion report,
   and the worker stays available. Previously the loop propagated the error and

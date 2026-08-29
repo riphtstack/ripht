@@ -15,18 +15,19 @@
 //!   string (that array is why
 //!   [`worker_body_frame_chunk_capacity_with_limit`] divides by four —
 //!   `"255,"` is four characters per byte in the worst case).
-//! - The worker's **stdout carries frames exclusively** — one stray print
-//!   corrupts framing and fails the request. Log to **stderr**, which the
-//!   host leaves inherited.
+//! - The worker preserves its inherited **stdout transport exclusively for
+//!   frames**, then restores process fd 1 from the private application-stdout
+//!   descriptor. One stray byte on the preserved transport corrupts framing
+//!   and fails the request. Diagnostics stay on **stderr**.
 //!
 //! # Handshake and request flow
 //!
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
-//! worker → host   WorkerReady { protocol, identity, runtime }             (stdout)
+//! worker → host   WorkerReady { protocol, identity, runtime }             (private response fd)
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
 //!                                             deadline_remaining_ns, payload }
-//! worker → host   WorkerResponseFrame::Head { status, headers, .. }
+//! worker → host   WorkerResponseFrame::Head { status, headers, .. }        (private response fd)
 //!                 WorkerResponseFrame::Body { bytes, .. }*
 //!                 WorkerResponseFrame::ResponseEnd { .. }
 //!                 WorkerResponseFrame::RequestDone { report, .. }
@@ -57,7 +58,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -739,7 +740,7 @@ pub enum WorkerResponseFrame {
         /// Recorded calls, in call order. A node's parent precedes it.
         nodes: Vec<WireTraceNode>,
         /// Calls the tracer could not record, plus any trimmed to fit
-        /// [`MAX_TRACE_NODES`]. Zero means the tree is complete.
+        /// [`ripht_php_sapi::MAX_TRACE_NODES`]. Zero means the tree is complete.
         dropped: u64,
     },
     /// Starts an HTTP response.

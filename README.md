@@ -33,5 +33,6 @@ DOCS_RS=1 cargo clippy --locked --all-targets --all-features -- -D warnings
 DOCS_RS=1 cargo doc --locked --no-deps
 ```
 
-Worker stdout is reserved for framed protocol bytes. Diagnostics belong on
-stderr.
+The worker preserves its inherited stdout as a private response-frame stream,
+then restores PHP application stdout from fd 3. Application stderr stays on fd
+2. The host must install fd 3 before spawning a protocol v5 worker.

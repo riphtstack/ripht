@@ -36,7 +36,8 @@ pub use request::{
     PhpRequestParts,
 };
 pub use worker::{
-    PhpWorker, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError, is_worker_process,
+    PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
+    is_worker_process,
 };
 pub use worker_input::{
     CompletedRequest, TraceSelection, WorkerExecution, WorkerInput, WorkerInputError,
