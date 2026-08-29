@@ -20,16 +20,15 @@
 /* Set before `php_module_startup`. Non-zero asks MINIT to register. */
 void ripht_tracer_set_capability(int enabled);
 
-/* Called from the module's MINIT. Allocates the arenas and registers the
- * observer, but only when the capability was requested — a library whose
- * consumers mostly run with tracing off should not carry the arenas.
+/* Called from the module's MINIT. Registers the observer only when the
+ * capability was requested. Trace and per-Fiber depth storage remain absent
+ * until a host starts a session.
  *
  * Never fails loudly: returning FAILURE from a MINIT is answered with
  * `zend_error_noreturn(E_CORE_ERROR, ...)`, and with no `zend_try` between
  * `php_module_startup` and its Rust caller the bailout has nowhere to jump, so
- * `_zend_bailout` calls `exit(-1)` and the process dies. A refusal — including
- * an allocation failure — is recorded here and read by Rust after
- * `php_module_startup` returns. */
+ * `_zend_bailout` calls `exit(-1)` and the process dies. A registration refusal
+ * is recorded here and read by Rust after `php_module_startup` returns. */
 void ripht_tracer_minit(void);
 
 /* Called from the module's MSHUTDOWN. Releases the arenas. */
@@ -39,10 +38,9 @@ void ripht_tracer_mshutdown(void);
  *
  * Narrower than it looks, and worth stating: `zend_observer_fcall_register`
  * returns void, so this is set unconditionally after calling it. The flag
- * distinguishes "MINIT never ran", "the capability never reached C" and "the
- * arenas could not be allocated" — all genuinely catchable — from a successful
- * registration. It cannot detect an engine-side refusal, because the engine
- * does not report one. */
+ * distinguishes "MINIT never ran" and "the capability never reached C" from a
+ * successful registration. It cannot detect an engine-side refusal, because
+ * the engine does not report one. */
 int ripht_tracer_registered(void);
 
 /* ---- selection ----------------------------------------------------------

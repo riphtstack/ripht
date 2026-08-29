@@ -229,11 +229,11 @@ void ripht_tracer_set_enabled(int enabled) {
  * tree. A host starts a session on a root Fiber, and a newly-created child Fiber
  * inherits that session from the Fiber that created it.
  *
- * Session storage is deliberately allocated at session start, never from an
- * observer callback. The callback path sees only its already-bound Fiber and
- * that Fiber's already-owned arrays. `calloc` keeps the physical cost
- * proportional to the trace actually written while retaining fixed upper bounds
- * and no reallocation in `rt_begin`.
+ * Session storage is allocated when a Fiber binds to a live session, never from
+ * a function observer callback. An inactive Fiber therefore carries identity
+ * only. The callback path sees either an unbound Fiber or a bound Fiber whose
+ * two depth arrays already exist, retaining fixed upper bounds and no
+ * reallocation in `rt_begin`.
  */
 typedef struct {
     const void *key;
@@ -303,6 +303,14 @@ static rt_trace_session *rt_sessions = NULL;
 static uint64_t rt_next_session = 1;
 static uint32_t rt_next_fiber = 2;
 
+/* Private instrumentation for the native allocation fixtures. These symbols
+ * are intentionally absent from the public header and Rust API. */
+static uint64_t rt_test_storage_allocations = 0;
+static uint64_t rt_test_storage_releases = 0;
+static uint64_t rt_test_storage_bind_failures = 0;
+static uint64_t rt_test_storage_live_blocks = 0;
+static uint32_t rt_test_fail_storage_stage = 0;
+
 static void rt_fiber_reset(rt_fiber_state *state) {
     state->top = -1;
     state->overflow = 0;
@@ -321,10 +329,69 @@ static void rt_fiber_finalize(rt_fiber_state *state, rt_trace_session *session,
 }
 
 static void rt_fiber_release(rt_fiber_state *state) {
-    free(state->stack);
-    free(state->ancestor);
+    int complete = state->stack != NULL && state->ancestor != NULL;
+
+    if (state->stack != NULL) {
+        free(state->stack);
+        rt_test_storage_live_blocks--;
+    }
+    if (state->ancestor != NULL) {
+        free(state->ancestor);
+        rt_test_storage_live_blocks--;
+    }
     state->stack = NULL;
     state->ancestor = NULL;
+    if (complete) {
+        rt_test_storage_releases++;
+    }
+}
+
+static void *rt_fiber_storage_allocate(size_t count, size_t size,
+                                       uint32_t stage) {
+    void *storage;
+
+    if (rt_test_fail_storage_stage == stage) {
+        rt_test_fail_storage_stage = 0;
+        return NULL;
+    }
+    storage = calloc(count, size);
+    if (storage != NULL) {
+        rt_test_storage_live_blocks++;
+    }
+    return storage;
+}
+
+static int rt_fiber_bind(rt_fiber_state *state, rt_trace_session *session) {
+    if (state == NULL || session == NULL || state->session != NULL
+        || state->stack != NULL || state->ancestor != NULL) {
+        return 0;
+    }
+
+    state->stack = rt_fiber_storage_allocate(
+        RT_MAX_DEPTH, sizeof(*state->stack), 1);
+    state->ancestor = rt_fiber_storage_allocate(
+        RT_MAX_DEPTH, sizeof(*state->ancestor), 2);
+    if (state->stack == NULL || state->ancestor == NULL) {
+        rt_fiber_release(state);
+        rt_fiber_reset(state);
+        session->dropped++;
+        rt_test_storage_bind_failures++;
+        return 0;
+    }
+
+    state->session = session;
+    rt_fiber_reset(state);
+    rt_test_storage_allocations++;
+    return 1;
+}
+
+static void rt_fiber_unbind(rt_fiber_state *state, uint64_t now) {
+    if (state->session != NULL) {
+        rt_fiber_finalize(state, state->session, now);
+    }
+    state->session = NULL;
+    rt_fiber_reset(state);
+    rt_fiber_release(state);
 }
 
 static rt_fiber_state *rt_fiber_find(zend_fiber_context *context) {
@@ -346,13 +413,6 @@ static rt_fiber_state *rt_fiber_add(zend_fiber_context *context) {
     }
     state = calloc(1, sizeof(*state));
     if (state == NULL) {
-        return NULL;
-    }
-    state->stack = calloc(RT_MAX_DEPTH, sizeof(*state->stack));
-    state->ancestor = calloc(RT_MAX_DEPTH, sizeof(*state->ancestor));
-    if (state->stack == NULL || state->ancestor == NULL) {
-        rt_fiber_release(state);
-        free(state);
         return NULL;
     }
     state->context = context;
@@ -383,8 +443,9 @@ static void rt_fiber_init(zend_fiber_context *initializing) {
      * only point at which a child can inherit the request session without any
      * Swoole-specific knowledge. A sibling created from the unbound main Fiber
      * deliberately receives NULL. */
-    if (state != NULL && rt_active_fiber != NULL) {
-        state->session = rt_active_fiber->session;
+    if (state != NULL && rt_active_fiber != NULL
+        && rt_active_fiber->session != NULL) {
+        (void) rt_fiber_bind(state, rt_active_fiber->session);
     }
 }
 
@@ -404,10 +465,7 @@ static void rt_fiber_destroy(zend_fiber_context *destroying) {
             if (rt_active_fiber == state) {
                 rt_active_fiber = &rt_main_fiber;
             }
-            if (state->session != NULL) {
-                rt_fiber_finalize(state, state->session, rt_now_ns());
-            }
-            rt_fiber_release(state);
+            rt_fiber_unbind(state, rt_now_ns());
             free(state);
             return;
         }
@@ -604,17 +662,10 @@ static zend_observer_fcall_handlers rt_init(zend_execute_data *execute_data) {
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
-static int rt_main_fiber_alloc(void) {
-    rt_main_fiber.stack = calloc(RT_MAX_DEPTH, sizeof(*rt_main_fiber.stack));
-    rt_main_fiber.ancestor = calloc(RT_MAX_DEPTH, sizeof(*rt_main_fiber.ancestor));
-
-    if (rt_main_fiber.stack == NULL || rt_main_fiber.ancestor == NULL) {
-        return 0;
-    }
+static void rt_main_fiber_init(void) {
     rt_fiber_reset(&rt_main_fiber);
     rt_main_fiber.id = 1;
     rt_active_fiber = &rt_main_fiber;
-    return 1;
 }
 
 void ripht_tracer_set_capability(int enabled) {
@@ -625,10 +676,7 @@ void ripht_tracer_minit(void) {
     if (!rt_capability) {
         return;
     }
-    if (!rt_main_fiber_alloc()) {
-        ripht_tracer_mshutdown();
-        return; /* rt_registered stays 0; Rust turns that into a typed error */
-    }
+    rt_main_fiber_init();
     zend_observer_fcall_register(rt_init);
     zend_observer_fiber_init_register(rt_fiber_init);
     zend_observer_fiber_switch_register(rt_fiber_switch);
@@ -699,14 +747,17 @@ uint64_t ripht_tracer_session_begin_limited(uint32_t max_nodes) {
         return 0;
     }
 
+    if (!rt_fiber_bind(fiber, session)) {
+        rt_session_free(session);
+        return 0;
+    }
+
     session->id = rt_next_session++;
     if (session->id == 0) {
         session->id = rt_next_session++;
     }
     session->next = rt_sessions;
     rt_sessions = session;
-    fiber->session = session;
-    rt_fiber_reset(fiber);
     return session->id;
 }
 
@@ -720,13 +771,11 @@ int ripht_tracer_session_finish(uint64_t id) {
     }
     now = rt_now_ns();
     if (rt_main_fiber.session == session) {
-        rt_fiber_finalize(&rt_main_fiber, session, now);
-        rt_main_fiber.session = NULL;
+        rt_fiber_unbind(&rt_main_fiber, now);
     }
     for (state = rt_fibers; state != NULL; state = state->next) {
         if (state->session == session) {
-            rt_fiber_finalize(state, session, now);
-            state->session = NULL;
+            rt_fiber_unbind(state, now);
         }
     }
     session->finished = 1;
@@ -808,19 +857,44 @@ uint32_t ripht_tracer_active_fiber(void) {
 void ripht_tracer_reset(void) {
     rt_fiber_state *state;
 
+    rt_fiber_unbind(&rt_main_fiber, rt_now_ns());
+    for (state = rt_fibers; state != NULL; state = state->next) {
+        rt_fiber_unbind(state, rt_now_ns());
+    }
+
     while (rt_sessions != NULL) {
         rt_trace_session *session = rt_sessions;
 
         rt_sessions = session->next;
         rt_session_free(session);
     }
-    rt_fiber_reset(&rt_main_fiber);
-    rt_main_fiber.session = NULL;
-    for (state = rt_fibers; state != NULL; state = state->next) {
-        rt_fiber_reset(state);
-        state->session = NULL;
-    }
     rt_active_fiber = &rt_main_fiber;
+}
+
+void ripht_tracer_test_reset_fiber_storage_metrics(void) {
+    rt_test_storage_allocations = 0;
+    rt_test_storage_releases = 0;
+    rt_test_storage_bind_failures = 0;
+}
+
+void ripht_tracer_test_fail_fiber_storage_allocation(uint32_t stage) {
+    rt_test_fail_storage_stage = stage == 1 || stage == 2 ? stage : 0;
+}
+
+uint64_t ripht_tracer_test_fiber_storage_allocations(void) {
+    return rt_test_storage_allocations;
+}
+
+uint64_t ripht_tracer_test_fiber_storage_releases(void) {
+    return rt_test_storage_releases;
+}
+
+uint64_t ripht_tracer_test_fiber_storage_bind_failures(void) {
+    return rt_test_storage_bind_failures;
+}
+
+uint64_t ripht_tracer_test_fiber_storage_live_blocks(void) {
+    return rt_test_storage_live_blocks;
 }
 
 void ripht_tracer_set_name_limit(uint32_t limit) {
