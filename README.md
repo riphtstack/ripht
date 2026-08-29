@@ -41,6 +41,18 @@ HTTP request
                                             worker process pool
 ```
 
+Each worker keeps three OS streams distinct:
+
+```text
+host stdout ── private inherited descriptor ──► PHP application stdout
+worker piped stdout ──────────────────────────► private response frames
+host stderr ──────────────────────────────────► PHP application stderr
+```
+
+The host duplicates its current stdout for each spawn. The duplicate is
+close-on-exec in the parent, installed at the worker's fixed private descriptor
+only during `pre_exec`, and closed on every successful or failed spawn path.
+
 ## Use the CLI
 
 The CLI inspects and serves a runtime bundle; it does not produce one. Building

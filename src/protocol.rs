@@ -8,6 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub(crate) use ripht_php_worker::WORKER_APPLICATION_STDOUT_FD;
 pub(crate) use ripht_php_worker::protocol::WorkerIdentity as WireWorkerIdentity;
 pub(crate) use ripht_php_worker::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerInit, WorkerInputFrame, WorkerReady,

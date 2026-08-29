@@ -10,6 +10,9 @@ use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+#[cfg(unix)]
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
+
 #[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
@@ -30,9 +33,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
 use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WireWorkerControlAction, WorkerControlAction,
-    WorkerIdentity, WorkerIdentityFacts, WorkerInit, WorkerInputFrame, WorkerProtocolError,
-    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    DEFAULT_FRAME_LIMIT, ProtocolError, WORKER_APPLICATION_STDOUT_FD, WireWorkerControlAction,
+    WorkerControlAction, WorkerIdentity, WorkerIdentityFacts, WorkerInit, WorkerInputFrame,
+    WorkerProtocolError, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
 };
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
@@ -72,6 +75,71 @@ struct ProcessFaults {
     wait_attempts: Arc<AtomicUsize>,
     #[cfg(test)]
     kill_block: Arc<ProcessBlock>,
+}
+
+#[cfg(unix)]
+struct WorkerApplicationStdout {
+    descriptor: OwnedFd,
+}
+
+#[cfg(unix)]
+impl WorkerApplicationStdout {
+    fn current() -> Result<Self, std::io::Error> {
+        let stdout = std::io::stdout();
+
+        Self::duplicate(stdout.as_fd())
+    }
+
+    fn duplicate(stdout: BorrowedFd<'_>) -> Result<Self, std::io::Error> {
+        let descriptor = stdout.try_clone_to_owned()?;
+
+        if descriptor.as_raw_fd() != WORKER_APPLICATION_STDOUT_FD {
+            return Ok(Self { descriptor });
+        }
+
+        let replacement = descriptor.as_fd().try_clone_to_owned()?;
+
+        Ok(Self {
+            descriptor: replacement,
+        })
+    }
+
+    fn spawn(self, command: &mut Command) -> Result<Child, std::io::Error> {
+        let source = self.descriptor.as_raw_fd();
+
+        debug_assert_ne!(source, WORKER_APPLICATION_STDOUT_FD);
+
+        // SAFETY: the callback runs after fork and before exec. It captures only
+        // integer descriptors and calls the async-signal-safe dup2/close pair.
+        unsafe {
+            command.pre_exec(move || install_worker_application_stdout(source));
+        }
+
+        command.spawn()
+    }
+}
+
+#[cfg(unix)]
+fn install_worker_application_stdout(source: RawFd) -> Result<(), std::io::Error> {
+    // SAFETY: `source` is a live duplicated descriptor owned by the parent at
+    // fork, and dup2 atomically replaces the child-only fixed descriptor.
+    if unsafe { dup2(source, WORKER_APPLICATION_STDOUT_FD) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: the successful dup2 above created the child-owned destination;
+    // this closes only the now-redundant child copy of `source`.
+    if unsafe { close(source) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn dup2(old_descriptor: std::ffi::c_int, new_descriptor: std::ffi::c_int) -> std::ffi::c_int;
+    fn close(descriptor: std::ffi::c_int) -> std::ffi::c_int;
 }
 
 #[cfg(test)]
@@ -679,7 +747,23 @@ impl ChildWorker {
             process.current_dir(current_dir);
         }
 
-        let mut child = process.spawn().map_err(|error| SpawnFailure {
+        #[cfg(not(unix))]
+        return Err(SpawnFailure {
+            error: RuntimeError::WorkerApplicationStdout(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "worker application stdout handoff requires Unix descriptors",
+            )),
+            retained: None,
+        });
+
+        #[cfg(unix)]
+        let worker_stdout = WorkerApplicationStdout::current().map_err(|error| SpawnFailure {
+            error: RuntimeError::WorkerApplicationStdout(error),
+            retained: None,
+        })?;
+        #[cfg(unix)]
+        let child = worker_stdout.spawn(&mut process);
+        let mut child = child.map_err(|error| SpawnFailure {
             error: RuntimeError::from(error),
             retained: None,
         })?;
@@ -941,6 +1025,8 @@ pub enum RuntimeError {
     ProgramMustBeAbsolute,
     /// Process or transport I/O failed.
     Io(std::io::Error),
+    /// The host could not duplicate stdout for worker application output.
+    WorkerApplicationStdout(std::io::Error),
     /// Framed protocol validation failed.
     Protocol(WorkerProtocolError),
     /// PHP request-frame projection failed.
@@ -1053,6 +1139,12 @@ impl std::fmt::Display for RuntimeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "worker I/O failed: {error}"),
+            Self::WorkerApplicationStdout(error) => {
+                write!(
+                    formatter,
+                    "worker application stdout preparation failed: {error}"
+                )
+            }
             Self::MissingProgram => formatter.write_str("worker executable is required"),
             Self::ProgramMustBeAbsolute => {
                 formatter.write_str("worker executable path must be absolute")
@@ -1213,7 +1305,9 @@ fn describe_runtime_mismatch(
 impl std::error::Error for RuntimeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) | Self::Serve(error) => Some(error),
+            Self::Io(error) | Self::WorkerApplicationStdout(error) | Self::Serve(error) => {
+                Some(error)
+            }
             Self::Protocol(error) => Some(error),
             Self::RequestFrame(error) => Some(error),
             Self::InvalidRuntimeProfile(error) => Some(error),
@@ -1342,6 +1436,102 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    const FD_CLOEXEC: std::ffi::c_int = 1;
+    const F_GETFD: std::ffi::c_int = 1;
+
+    unsafe extern "C" {
+        fn fcntl(descriptor: std::ffi::c_int, command: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+
+    fn descriptor_flags(descriptor: RawFd) -> std::ffi::c_int {
+        // SAFETY: F_GETFD reads flags from `descriptor` without a variadic
+        // argument. Callers pass a live owned descriptor.
+        unsafe { fcntl(descriptor, F_GETFD) }
+    }
+
+    #[test]
+    fn worker_application_stdout_duplicate_is_close_on_exec() {
+        let output = tempfile::tempfile().expect("application stdout file");
+        let prepared =
+            WorkerApplicationStdout::duplicate(output.as_fd()).expect("stdout duplicate");
+        let descriptor = prepared.descriptor.as_raw_fd();
+
+        assert_ne!(descriptor, WORKER_APPLICATION_STDOUT_FD);
+        assert_ne!(descriptor_flags(descriptor) & FD_CLOEXEC, 0);
+    }
+
+    #[tokio::test]
+    async fn worker_application_stdout_survives_exec_without_replacing_protocol_stdout() {
+        let (mut application, application_writer) =
+            std::os::unix::net::UnixStream::pair().expect("application stdout pair");
+        let prepared = WorkerApplicationStdout::duplicate(application_writer.as_fd())
+            .expect("stdout duplicate");
+        drop(application_writer);
+
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(format!(
+                "printf application >&{WORKER_APPLICATION_STDOUT_FD}; printf frame"
+            ))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+
+        let mut child = prepared.spawn(&mut command).expect("worker process");
+        let mut protocol = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("protocol stdout")
+            .read_to_end(&mut protocol)
+            .await
+            .expect("protocol bytes");
+        assert!(child.wait().await.expect("worker exit").success());
+
+        let mut application_bytes = Vec::new();
+        std::io::Read::read_to_end(&mut application, &mut application_bytes)
+            .expect("application bytes");
+
+        assert_eq!(protocol, b"frame");
+        assert_eq!(application_bytes, b"application");
+    }
+
+    #[test]
+    fn worker_application_stdout_failed_spawn_releases_parent_owner() {
+        let (mut application, application_writer) =
+            std::os::unix::net::UnixStream::pair().expect("application stdout pair");
+        let prepared = WorkerApplicationStdout::duplicate(application_writer.as_fd())
+            .expect("stdout duplicate");
+        drop(application_writer);
+
+        let mut command = Command::new("/ripht/missing-worker");
+
+        let error = prepared.spawn(&mut command).expect_err("spawn must fail");
+        application
+            .set_nonblocking(true)
+            .expect("application stdout nonblocking mode");
+        let mut byte = [0_u8; 1];
+        let application_read = std::io::Read::read(&mut application, &mut byte);
+
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(application_read.expect("application stdout closes"), 0);
+    }
+
+    #[test]
+    fn worker_application_stdout_preparation_has_a_named_runtime_error() {
+        let error = RuntimeError::WorkerApplicationStdout(std::io::Error::other("duplicate"));
+
+        assert_eq!(
+            error.to_string(),
+            "worker application stdout preparation failed: duplicate"
+        );
+        assert_eq!(
+            std::error::Error::source(&error).unwrap().to_string(),
+            "duplicate"
+        );
+    }
 
     #[test]
     fn runtime_mismatch_names_the_field_that_diverged() {
