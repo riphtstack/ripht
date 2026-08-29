@@ -992,6 +992,7 @@ dependencies = [
  "http-body-util",
  "http-range",
  "httpdate",
+ "libc",
  "mime_guess",
  "percent-encoding",
  "processkit",

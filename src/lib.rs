@@ -60,6 +60,8 @@
 //! shutdown policy; the SAPI crate owns the embedded engine boundary.
 
 mod access;
+#[cfg(unix)]
+pub mod child_output;
 mod config;
 mod control;
 mod forwarded;
