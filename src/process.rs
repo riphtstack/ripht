@@ -72,6 +72,24 @@ impl ProcessIdentity {
         }))
     }
 
+    /// Reconstitutes an observed PID/start-token pair for an exact operation.
+    ///
+    /// This value grants no authority by itself. An owning registry still
+    /// matches the complete identity before touching process state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProcessIdentityError::InvalidPid`] for zero.
+    pub fn from_start_token(pid: u32, start_token: u64) -> Result<Self, ProcessIdentityError> {
+        let pid = NonZeroU32::new(pid).ok_or(ProcessIdentityError::InvalidPid(pid))?;
+
+        Ok(Self {
+            pid,
+            parent: None,
+            start_token,
+        })
+    }
+
     /// Reads the current process's exact identity.
     ///
     /// # Errors

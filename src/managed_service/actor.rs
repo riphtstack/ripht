@@ -8,7 +8,7 @@ use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::process::{
-    OwnedProcessRegistry, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
+    OwnedProcessRegistry, ProcessIdentity, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
 };
 
 use super::state::{ServiceAction, ServiceEvent, ServiceState};
@@ -203,7 +203,7 @@ impl ManagedService {
         let launched = registry.launch(configuration.launch)?;
         let identity = launched.identity();
         let captured = launched.captured();
-        let output = registry.subscribe_output(identity.pid().get())?;
+        let output = registry.subscribe_output(identity)?;
         let state = ServiceState::new(
             configuration.generation,
             identity,
@@ -222,7 +222,7 @@ impl ManagedService {
         let actor = ServiceActor {
             registry: Some(registry),
             state,
-            pid: identity.pid().get(),
+            identity,
             captured,
             refusal_kill_after: configuration.refusal_kill_after,
             commands: command_rx,
@@ -244,7 +244,7 @@ impl ManagedService {
 struct ServiceActor {
     registry: Option<OwnedProcessRegistry>,
     state: ServiceState,
-    pid: u32,
+    identity: ProcessIdentity,
     captured: bool,
     refusal_kill_after: Option<Duration>,
     commands: mpsc::Receiver<ServiceCommand>,
@@ -321,7 +321,7 @@ impl ServiceActor {
                     .registry
                     .as_ref()
                     .expect("live actor registry")
-                    .read_output(self.pid, max)
+                    .read_output(self.identity, max)
                     .map_err(|error| ManagedServiceControlError::Operation(error.to_string()));
                 let _ = response.send(result);
                 return;
@@ -374,7 +374,7 @@ impl ServiceActor {
             .registry
             .as_ref()
             .expect("live actor registry")
-            .poll(self.pid);
+            .poll(self.identity);
         match result {
             Ok(ProcessWait::Running) => {}
             Ok(ProcessWait::Exited { code, signal }) => {
@@ -414,7 +414,7 @@ impl ServiceActor {
         let output = if self.captured {
             match self.registry.as_ref() {
                 Some(registry) => registry
-                    .read_output(self.pid, usize::MAX)
+                    .read_output(self.identity, usize::MAX)
                     .map(Some)
                     .map_err(|error| ManagedServiceControlError::Operation(error.to_string())),
                 None => Err(ManagedServiceControlError::Operation(

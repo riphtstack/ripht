@@ -188,7 +188,7 @@ impl ProcessOutputActivity {
 }
 
 impl ProcessOutputBatch {
-    /// Reports whether Ripht owns this PID.
+    /// Reports whether Ripht owns this exact process identity.
     pub fn known(&self) -> bool {
         self.known
     }
@@ -217,7 +217,7 @@ impl ProcessOutputBatch {
 /// One nonblocking wait result for an owned child.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProcessWait {
-    /// The PID is not in this registry.
+    /// The exact process identity is not in this registry.
     Unknown,
     /// The child has not exited.
     Running,
@@ -324,7 +324,7 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 
 /// Host-owned children plus their exact identity, output, status, and sampler.
 pub struct OwnedProcessRegistry {
-    children: Mutex<HashMap<u32, Launched>>,
+    children: Mutex<HashMap<ProcessIdentity, Launched>>,
     sampler: Mutex<ProcessSampler>,
 }
 
@@ -420,7 +420,7 @@ impl OwnedProcessRegistry {
             .lock()
             .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
             .insert(
-                pid,
+                identity,
                 Launched {
                     child,
                     identity,
@@ -438,20 +438,25 @@ impl OwnedProcessRegistry {
     ///
     /// Returns identity or registry failures without granting PID-only authority.
     pub fn identity(&self, pid: u32) -> Result<Option<ProcessIdentity>, ProcessRegistryError> {
-        let expected = if pid == std::process::id() {
-            Some(ProcessIdentity::current()?)
-        } else {
-            self.children
-                .lock()
-                .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
-                .get(&pid)
-                .map(|launched| launched.identity)
-        };
-        let Some(expected) = expected else {
-            return Ok(None);
-        };
+        if pid == std::process::id() {
+            return Ok(Some(ProcessIdentity::current()?));
+        }
+        let candidates = self
+            .children
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
+            .keys()
+            .copied()
+            .filter(|identity| identity.pid().get() == pid)
+            .collect::<Vec<_>>();
 
-        Ok(expected.is_current()?.then_some(expected))
+        for identity in candidates {
+            if identity.is_current()? {
+                return Ok(Some(identity));
+            }
+        }
+
+        Ok(None)
     }
 
     /// Samples an exact current-host or child identity and its descendants.
@@ -530,14 +535,14 @@ impl OwnedProcessRegistry {
     /// Returns a registry error when shared capture state is unavailable.
     pub fn read_output(
         &self,
-        pid: u32,
+        identity: ProcessIdentity,
         max: usize,
     ) -> Result<ProcessOutputBatch, ProcessRegistryError> {
         let mut children = self
             .children
             .lock()
             .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
-        let Some(launched) = children.get(&pid) else {
+        let Some(launched) = children.get(&identity) else {
             return Ok(ProcessOutputBatch {
                 known: false,
                 captured: false,
@@ -557,7 +562,7 @@ impl OwnedProcessRegistry {
         };
         let (lines, dropped, more) = capture.drain(max)?;
         if launched.concluded && !more {
-            children.remove(&pid);
+            children.remove(&identity);
         }
 
         Ok(ProcessOutputBatch {
@@ -571,7 +576,7 @@ impl OwnedProcessRegistry {
 
     /// Subscribes to changed-only output activity for one captured child.
     ///
-    /// Returns `None` when the PID is unknown or output capture is disabled.
+    /// Returns `None` when the identity is unknown or output capture is disabled.
     /// The receiver begins at the latest revision, so output written before
     /// subscription remains visible through the normal bounded drain.
     ///
@@ -580,7 +585,7 @@ impl OwnedProcessRegistry {
     /// Returns a registry error when shared child state is unavailable.
     pub fn subscribe_output(
         &self,
-        pid: u32,
+        identity: ProcessIdentity,
     ) -> Result<Option<watch::Receiver<ProcessOutputActivity>>, ProcessRegistryError> {
         let children = self
             .children
@@ -588,7 +593,7 @@ impl OwnedProcessRegistry {
             .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
 
         Ok(children
-            .get(&pid)
+            .get(&identity)
             .and_then(|launched| launched.capture.as_ref())
             .map(Capture::subscribe))
     }
@@ -598,12 +603,12 @@ impl OwnedProcessRegistry {
     /// # Errors
     ///
     /// Returns the operating-system wait failure with the child PID.
-    pub fn poll(&self, pid: u32) -> Result<ProcessWait, ProcessRegistryError> {
+    pub fn poll(&self, identity: ProcessIdentity) -> Result<ProcessWait, ProcessRegistryError> {
         let mut children = self
             .children
             .lock()
             .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
-        let Some(launched) = children.get_mut(&pid) else {
+        let Some(launched) = children.get_mut(&identity) else {
             return Ok(ProcessWait::Unknown);
         };
 
@@ -618,12 +623,15 @@ impl OwnedProcessRegistry {
                     capture.finish();
                     launched.concluded = true;
                 } else {
-                    children.remove(&pid);
+                    children.remove(&identity);
                 }
 
                 Ok(outcome)
             }
-            Err(source) => Err(ProcessRegistryError::Wait { pid, source }),
+            Err(source) => Err(ProcessRegistryError::Wait {
+                pid: identity.pid().get(),
+                source,
+            }),
         }
     }
 
@@ -635,10 +643,7 @@ impl OwnedProcessRegistry {
             .children
             .lock()
             .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
-        if children
-            .get(&identity.pid().get())
-            .is_some_and(|launched| launched.identity == identity)
-        {
+        if children.contains_key(&identity) {
             Ok(true)
         } else {
             Err(ProcessRegistryError::NotOwned(identity))
@@ -968,15 +973,15 @@ fn signal_group(
 mod tests {
     use super::*;
 
-    fn wait_for_exit(registry: &OwnedProcessRegistry, pid: u32) -> ProcessWait {
+    fn wait_for_exit(registry: &OwnedProcessRegistry, identity: ProcessIdentity) -> ProcessWait {
         for _ in 0..100 {
-            let state = registry.poll(pid).expect("poll child");
+            let state = registry.poll(identity).expect("poll child");
             if !matches!(state, ProcessWait::Running) {
                 return state;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        panic!("child {pid} did not exit");
+        panic!("child {identity} did not exit");
     }
 
     fn captured(script: &str) -> Vec<ProcessOutputLine> {
@@ -988,14 +993,14 @@ mod tests {
                     .capture_output(true),
             )
             .expect("launch capture fixture");
-        let pid = launched.identity().pid().get();
+        let identity = launched.identity();
         assert!(matches!(
-            wait_for_exit(&registry, pid),
+            wait_for_exit(&registry, identity),
             ProcessWait::Exited { .. }
         ));
 
         registry
-            .read_output(pid, usize::MAX)
+            .read_output(identity, usize::MAX)
             .expect("drain capture fixture")
             .lines
     }
@@ -1023,20 +1028,70 @@ mod tests {
                     .capture_output(true),
             )
             .expect("launch fixture");
-        let pid = launched.identity().pid().get();
+        let identity = launched.identity();
 
         assert!(matches!(
-            wait_for_exit(&registry, pid),
+            wait_for_exit(&registry, identity),
             ProcessWait::Exited { .. }
         ));
-        let output = registry.read_output(pid, 100).expect("drain output");
+        let output = registry.read_output(identity, 100).expect("drain output");
 
         assert!(output.known());
         assert!(output.captured());
         assert_eq!(output.lines().len(), 3);
         assert_eq!(output.dropped(), 0);
         assert!(!output.more());
-        assert!(!registry.read_output(pid, 100).expect("final drain").known());
+        assert!(
+            !registry
+                .read_output(identity, 100)
+                .expect("final drain")
+                .known()
+        );
+    }
+
+    #[test]
+    fn stale_identity_cannot_read_wait_or_subscribe_to_retained_child_state() {
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(
+                ProcessLaunchSpec::new("/bin/sh")
+                    .arguments(["-c", "printf 'owned\\n'"])
+                    .capture_output(true),
+            )
+            .expect("launch exact-identity fixture");
+        let identity = launched.identity();
+        let stale = ProcessIdentity::from_start_token(
+            identity.pid().get(),
+            identity.start_token().wrapping_add(1),
+        )
+        .expect("stale identity value");
+
+        assert!(
+            registry
+                .subscribe_output(identity)
+                .expect("subscribe exact")
+                .is_some()
+        );
+        assert!(
+            registry
+                .subscribe_output(stale)
+                .expect("subscribe stale")
+                .is_none()
+        );
+        assert!(matches!(
+            wait_for_exit(&registry, identity),
+            ProcessWait::Exited { .. }
+        ));
+        assert_eq!(
+            registry.poll(stale).expect("poll stale"),
+            ProcessWait::Unknown
+        );
+        assert!(!registry.read_output(stale, 10).expect("read stale").known());
+
+        let retained = registry.read_output(identity, 10).expect("read exact");
+        assert!(retained.known());
+        assert_eq!(retained.lines().len(), 1);
+        assert_eq!(retained.lines()[0].bytes(), b"owned");
     }
 
     #[test]
@@ -1175,10 +1230,10 @@ mod tests {
         let launched = registry
             .launch(ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "exit 7"]))
             .expect("launch uncaptured fixture");
-        let pid = launched.identity().pid().get();
+        let identity = launched.identity();
 
         assert_eq!(
-            wait_for_exit(&registry, pid),
+            wait_for_exit(&registry, identity),
             ProcessWait::Exited {
                 code: Some(7),
                 signal: None,
@@ -1186,7 +1241,7 @@ mod tests {
         );
         assert!(
             !registry
-                .read_output(pid, 1)
+                .read_output(identity, 1)
                 .expect("read removed child")
                 .known()
         );
@@ -1206,10 +1261,11 @@ mod tests {
             )
             .expect("launch process-tree fixture");
         let identity = launched.identity();
-        let pid = identity.pid().get();
         let deadline = Instant::now() + Duration::from_secs(2);
         let descendant = loop {
-            let output = registry.read_output(pid, 10).expect("read descendant PID");
+            let output = registry
+                .read_output(identity, 10)
+                .expect("read descendant PID");
             if let Some(line) = output.lines().first() {
                 break std::str::from_utf8(line.bytes())
                     .expect("descendant PID text")
@@ -1227,7 +1283,7 @@ mod tests {
             ProcessSignalOutcome::Signaled
         );
         assert!(matches!(
-            wait_for_exit(&registry, pid),
+            wait_for_exit(&registry, identity),
             ProcessWait::Exited { .. }
         ));
         let deadline = Instant::now() + Duration::from_secs(2);
