@@ -28,6 +28,7 @@ pub const IS_STRING: u32 = 6;
 pub const IS_STRING_EX: u32 = 6 | (1 << 2);
 pub const IS_ARRAY: u32 = 7;
 pub const IS_OBJECT: u32 = 8;
+pub const IS_RESOURCE: u32 = 9;
 pub const IS_REFERENCE: u32 = 10;
 
 #[cfg(unix)]
@@ -139,6 +140,15 @@ pub type ripht_array_visit_func = Option<
         key: *const c_char,
         key_len: usize,
         index: u64,
+        value: *const zval,
+        ctx: *mut c_void,
+    ) -> c_int,
+>;
+
+pub type ripht_data_map_visit_func = Option<
+    unsafe extern "C" fn(
+        key: *const c_char,
+        key_len: usize,
         value: *const zval,
         ctx: *mut c_void,
     ) -> c_int,
@@ -714,7 +724,15 @@ extern "C" {
         visit: ripht_array_visit_func,
         ctx: *mut c_void,
     ) -> c_int;
+    pub fn ripht_data_map_is_exact(value: *const zval) -> c_int;
+    pub fn ripht_data_map_len(value: *const zval) -> u32;
+    pub fn ripht_data_map_visit(
+        value: *const zval,
+        visit: ripht_data_map_visit_func,
+        ctx: *mut c_void,
+    ) -> c_int;
     pub fn ripht_array_init(value: *mut zval, capacity: u32) -> c_int;
+    pub fn ripht_data_map_init(value: *mut zval, capacity: u32) -> c_int;
     pub fn ripht_zval_set_null(value: *mut zval);
     pub fn ripht_zval_set_bool(value: *mut zval, enabled: u8);
     pub fn ripht_zval_set_long(value: *mut zval, number: i64);
@@ -735,6 +753,12 @@ extern "C" {
     ) -> c_int;
     pub fn ripht_array_add_assoc_zval(
         array: *mut zval,
+        key: *const c_char,
+        key_len: usize,
+        value: *mut zval,
+    ) -> c_int;
+    pub fn ripht_data_map_add_zval(
+        map: *mut zval,
         key: *const c_char,
         key_len: usize,
         value: *mut zval,

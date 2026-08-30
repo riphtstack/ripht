@@ -132,6 +132,30 @@ typedef int (*ripht_array_visit_func)(
     void *ctx
 );
 
+typedef int (*ripht_data_map_visit_func)(
+    const char *key,
+    size_t key_len,
+    const zval *value,
+    void *ctx
+);
+
+static zend_object *ripht_exact_stdclass(const zval *value) {
+    if (value == NULL) {
+        return NULL;
+    }
+
+    ZVAL_DEREF(value);
+
+    if (
+        Z_TYPE_P(value) != IS_OBJECT
+        || Z_OBJCE_P(value) != zend_standard_class_def
+    ) {
+        return NULL;
+    }
+
+    return Z_OBJ_P(value);
+}
+
 uint32_t ripht_zval_type(const zval *value) {
     if (value == NULL) {
         return IS_UNDEF;
@@ -216,6 +240,52 @@ int ripht_array_visit(const zval *value, ripht_array_visit_func visit, void *ctx
     return 1;
 }
 
+int ripht_data_map_is_exact(const zval *value) {
+    return ripht_exact_stdclass(value) != NULL ? 1 : 0;
+}
+
+uint32_t ripht_data_map_len(const zval *value) {
+    zend_object *object = ripht_exact_stdclass(value);
+
+    if (object == NULL || object->properties == NULL) {
+        return 0;
+    }
+
+    return zend_hash_num_elements(object->properties);
+}
+
+int ripht_data_map_visit(
+    const zval *value,
+    ripht_data_map_visit_func visit,
+    void *ctx
+) {
+    zend_object *object = ripht_exact_stdclass(value);
+    zend_string *key;
+    zval *item;
+
+    if (object == NULL || visit == NULL) {
+        return 0;
+    }
+
+    if (object->properties == NULL) {
+        return 1;
+    }
+
+    ZEND_HASH_FOREACH_STR_KEY_VAL(object->properties, key, item) {
+        if (key == NULL) {
+            return 0;
+        }
+
+        ZVAL_DEREF(item);
+
+        if (!visit(ZSTR_VAL(key), ZSTR_LEN(key), item, ctx)) {
+            return 0;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return 1;
+}
+
 int ripht_array_init(zval *value, uint32_t capacity) {
     if (value == NULL) {
         return 0;
@@ -224,6 +294,17 @@ int ripht_array_init(zval *value, uint32_t capacity) {
     array_init_size(value, capacity);
 
     return 1;
+}
+
+int ripht_data_map_init(zval *value, uint32_t capacity) {
+    if (value == NULL) {
+        return 0;
+    }
+
+    (void) capacity;
+    object_init(value);
+
+    return ripht_exact_stdclass(value) != NULL ? 1 : 0;
 }
 
 void ripht_zval_set_null(zval *value) {
@@ -278,4 +359,25 @@ int ripht_array_add_assoc_zval(zval *array, const char *key, size_t key_len, zva
     }
 
     return zend_hash_str_update(Z_ARRVAL_P(array), key, key_len, value) != NULL;
+}
+
+int ripht_data_map_add_zval(
+    zval *map,
+    const char *key,
+    size_t key_len,
+    zval *value
+) {
+    zend_object *object = ripht_exact_stdclass(map);
+    HashTable *properties;
+
+    if (object == NULL || key == NULL || value == NULL) {
+        return 0;
+    }
+
+    properties = zend_std_get_properties(object);
+    if (properties == NULL) {
+        return 0;
+    }
+
+    return zend_hash_str_update(properties, key, key_len, value) != NULL;
 }

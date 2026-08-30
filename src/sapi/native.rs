@@ -82,8 +82,8 @@ pub enum NativeError {
     /// `string()` on bytes that are not UTF-8 — use `bytes()` instead.
     #[error("PHP string is not valid UTF-8")]
     InvalidUtf8,
-    /// The zval type has no [`PhpValue`] mapping (objects, resources,
-    /// references-to-unsupported).
+    /// The zval type has no [`PhpValue`] mapping (non-stdClass objects,
+    /// resources, references-to-unsupported).
     #[error("PHP value type {actual} is not supported by this native bridge")]
     UnsupportedType {
         /// The unsupported PHP type's name.
@@ -99,6 +99,12 @@ pub enum NativeError {
     /// The engine reported failure while building an array.
     #[error("PHP array write failed")]
     ArrayWriteFailed,
+    /// The engine reported failure while iterating an exact `stdClass` map.
+    #[error("PHP data-map iteration failed")]
+    MapIterationFailed,
+    /// The engine reported failure while building an exact `stdClass` map.
+    #[error("PHP data-map write failed")]
+    MapWriteFailed,
     /// The handler closure panicked; the panic was contained.
     #[error("native function panicked")]
     Panic,
@@ -145,9 +151,10 @@ impl From<u64> for PhpKey {
 /// | `String` | a PHP string (raw bytes; embedded NULs fine) |
 /// | `List` | a packed array `[0 => .., 1 => ..]` |
 /// | `Array` | an ordered key/value array |
+/// | `Map` | an exact `stdClass` with byte-string property names |
 ///
-/// Objects, resources, and closures have no mapping —
-/// [`NativeError::UnsupportedType`] by design.
+/// User-defined objects, `stdClass` subclasses, resources, and closures have
+/// no mapping — [`NativeError::UnsupportedType`] by design.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PhpValue {
     /// PHP `null`.
@@ -164,6 +171,11 @@ pub enum PhpValue {
     List(Vec<PhpValue>),
     /// Ordered key/value array; insertion order is preserved.
     Array(Vec<(PhpKey, PhpValue)>),
+    /// Ordered data map projected as exact PHP `stdClass`.
+    ///
+    /// Keys are raw string bytes. Integer keys are deliberately unavailable,
+    /// keeping this shape distinct from PHP arrays even when it is empty.
+    Map(Vec<(Vec<u8>, PhpValue)>),
 }
 
 impl PhpValue {
@@ -175,6 +187,18 @@ impl PhpValue {
             fields
                 .into_iter()
                 .map(|(key, value)| (key.into(), value))
+                .collect(),
+        )
+    }
+
+    /// Builds a [`PhpValue::Map`] from byte-string keys, preserving insertion order.
+    pub fn map(
+        fields: impl IntoIterator<Item = (impl AsRef<[u8]>, PhpValue)>,
+    ) -> Self {
+        Self::Map(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.as_ref().to_vec(), value))
                 .collect(),
         )
     }
@@ -734,8 +758,8 @@ impl<'frame> ZvalRef<'frame> {
     }
 
     /// Deep-copies the value into an owned [`PhpValue`], recursing into arrays
-    /// up to a depth limit; objects and other unsupported types are a
-    /// [`NativeError::UnsupportedType`].
+    /// and exact `stdClass` data maps up to a depth limit. User objects and
+    /// other unsupported types are a [`NativeError::UnsupportedType`].
     pub fn owned_value(&self) -> NativeResult<PhpValue> {
         self.owned_value_at(0)
     }
@@ -757,6 +781,7 @@ impl<'frame> ZvalRef<'frame> {
             })),
             ffi::IS_STRING => Ok(PhpValue::String(self.bytes()?.to_vec())),
             ffi::IS_ARRAY => self.owned_array_at(depth + 1),
+            ffi::IS_OBJECT => self.owned_map_at(depth + 1),
             actual => Err(NativeError::UnsupportedType {
                 actual: kind_name(actual),
             }),
@@ -797,6 +822,35 @@ impl<'frame> ZvalRef<'frame> {
         } else {
             Ok(PhpValue::Array(entries))
         }
+    }
+
+    fn owned_map_at(&self, depth: usize) -> NativeResult<PhpValue> {
+        if unsafe { ffi::ripht_data_map_is_exact(self.value.as_ptr()) } == 0 {
+            return Err(NativeError::UnsupportedType { actual: "object" });
+        }
+
+        let mut ctx = MapReadContext {
+            depth,
+            result: Ok(Vec::with_capacity(unsafe {
+                ffi::ripht_data_map_len(self.value.as_ptr()) as usize
+            })),
+        };
+
+        let ok = unsafe {
+            ffi::ripht_data_map_visit(
+                self.value.as_ptr(),
+                Some(visit_map_value),
+                (&mut ctx as *mut MapReadContext).cast::<c_void>(),
+            )
+        };
+
+        if ok == 0 {
+            return ctx
+                .result
+                .and(Err(NativeError::MapIterationFailed));
+        }
+
+        ctx.result.map(PhpValue::Map)
     }
 }
 
@@ -863,6 +917,55 @@ unsafe extern "C" fn visit_array_value(
     i32::from(result.unwrap_or(false))
 }
 
+struct MapReadContext {
+    depth: usize,
+    result: NativeResult<Vec<(Vec<u8>, PhpValue)>>,
+}
+
+unsafe extern "C" fn visit_map_value(
+    key: *const c_char,
+    key_len: usize,
+    value: *const ReturnValue,
+    ctx: *mut c_void,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctx) = ctx
+            .cast::<MapReadContext>()
+            .as_mut()
+        else {
+            return false;
+        };
+        if ctx.result.is_err() || value.is_null() {
+            return false;
+        }
+        if key.is_null() {
+            ctx.result = Err(NativeError::MapIterationFailed);
+            return false;
+        }
+
+        let key =
+            std::slice::from_raw_parts(key.cast::<u8>(), key_len).to_vec();
+        let Some(value) = NonNull::new(value.cast_mut()) else {
+            ctx.result = Err(NativeError::MapIterationFailed);
+            return false;
+        };
+        let value = ZvalRef::new(value).owned_value_at(ctx.depth);
+
+        match (&mut ctx.result, value) {
+            (Ok(entries), Ok(value)) => entries.push((key, value)),
+            (_, Err(error)) => {
+                ctx.result = Err(error);
+                return false;
+            }
+            (Err(_), Ok(_)) => return false,
+        }
+
+        true
+    }));
+
+    i32::from(result.unwrap_or(false))
+}
+
 fn kind_name(kind: u32) -> &'static str {
     match kind {
         ffi::IS_UNDEF => "undef",
@@ -873,6 +976,7 @@ fn kind_name(kind: u32) -> &'static str {
         ffi::IS_STRING => "string",
         ffi::IS_ARRAY => "array",
         ffi::IS_OBJECT => "object",
+        ffi::IS_RESOURCE => "resource",
         ffi::IS_REFERENCE => "reference",
         _ => "unknown",
     }
@@ -1054,6 +1158,29 @@ unsafe fn write_value(
                 }
             }
         }
+        PhpValue::Map(entries) => {
+            if unsafe { ffi::ripht_data_map_init(target, entries.len() as u32) }
+                == 0
+            {
+                return Err(NativeError::MapWriteFailed);
+            }
+
+            for (key, value) in entries {
+                let mut child = uninit_zval();
+                unsafe { write_value(&mut child, value)? };
+                if unsafe {
+                    ffi::ripht_data_map_add_zval(
+                        target,
+                        key.as_ptr().cast::<c_char>(),
+                        key.len(),
+                        &mut child,
+                    )
+                } == 0
+                {
+                    return Err(NativeError::MapWriteFailed);
+                }
+            }
+        }
     }
 
     Ok(())
@@ -1071,6 +1198,11 @@ fn validate_value_depth(value: &PhpValue, depth: usize) -> NativeResult<()> {
             }
         }
         PhpValue::Array(entries) => {
+            for (_, value) in entries {
+                validate_value_depth(value, depth + 1)?;
+            }
+        }
+        PhpValue::Map(entries) => {
             for (_, value) in entries {
                 validate_value_depth(value, depth + 1)?;
             }
@@ -1207,5 +1339,14 @@ mod tests {
             validate_value_depth(&value, 0),
             Err(NativeError::RecursionLimit)
         ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_json_objects_keep_the_existing_array_projection() {
+        let value = PhpValue::try_from(serde_json::json!({"name": "ripht"}))
+            .expect("JSON object should convert");
+
+        assert!(matches!(value, PhpValue::Array(_)));
     }
 }
