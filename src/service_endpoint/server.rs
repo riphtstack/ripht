@@ -272,6 +272,16 @@ struct ClientState {
     response: Response,
 }
 
+struct ConnectionContext {
+    token: [u8; TOKEN_BYTES],
+    generation: NonZeroU64,
+    io_timeout: Duration,
+    inbound: mpsc::Sender<Inbound>,
+    controller: Option<ManagedServiceController>,
+    shutdown: watch::Receiver<bool>,
+    _permit: OwnedSemaphorePermit,
+}
+
 async fn run_endpoint(
     listener: TcpListener,
     token: [u8; TOKEN_BYTES],
@@ -281,6 +291,7 @@ async fn run_endpoint(
     activity: watch::Sender<EndpointActivity>,
 ) {
     let generation = controller.generation();
+    let connection_controller = controller.clone();
     let (inbound_tx, inbound_rx) = mpsc::channel(config.queue_capacity.get());
     let dispatcher = tokio::spawn(dispatch(
         controller,
@@ -310,14 +321,15 @@ async fn run_endpoint(
                     continue;
                 };
                 let inbound = inbound_tx.clone();
-                connections.spawn(handle_connection(
-                    stream,
+                connections.spawn(handle_connection(stream, ConnectionContext {
                     token,
                     generation,
-                    config.io_timeout,
+                    io_timeout: config.io_timeout,
                     inbound,
-                    permit,
-                ));
+                    controller: Some(connection_controller.clone()),
+                    shutdown: shutdown.clone(),
+                    _permit: permit,
+                }));
             }
             result = connections.join_next(), if !connections.is_empty() => {
                 let _ = result;
@@ -330,14 +342,16 @@ async fn run_endpoint(
     let _ = dispatcher.await;
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    token: [u8; TOKEN_BYTES],
-    generation: NonZeroU64,
-    io_timeout: Duration,
-    inbound: mpsc::Sender<Inbound>,
-    _permit: OwnedSemaphorePermit,
-) {
+async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
+    let ConnectionContext {
+        token,
+        generation,
+        io_timeout,
+        inbound,
+        controller,
+        mut shutdown,
+        _permit,
+    } = context;
     let authenticated = tokio::time::timeout(io_timeout, authenticate(&mut stream, &token)).await;
     if !matches!(authenticated, Ok(Ok(()))) {
         return;
@@ -353,6 +367,25 @@ async fn handle_connection(
         Err(_) => return,
     };
     let sequence = request.sequence;
+    if let Command::Wait { revision } = &request.command {
+        let Some(controller) = controller else {
+            return;
+        };
+        let revision = *revision;
+        let response = wait_for_revision(controller, request, revision);
+        tokio::pin!(response);
+        let response = tokio::select! {
+            response = &mut response => response,
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+                return;
+            }
+        };
+        let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
+        return;
+    }
     let (response_tx, response_rx) = oneshot::channel();
     if inbound
         .try_send(Inbound {
@@ -374,6 +407,51 @@ async fn handle_connection(
         return;
     };
     let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
+}
+
+async fn wait_for_revision(
+    controller: ManagedServiceController,
+    request: Request,
+    revision: u64,
+) -> Response {
+    let generation = controller.generation().get();
+    if request.version != PROTOCOL_VERSION {
+        return Response::error(
+            generation,
+            request.sequence,
+            ErrorCode::WrongVersion,
+            "unsupported managed-service protocol version",
+        );
+    }
+    if request.generation != generation {
+        return Response::error(
+            generation,
+            request.sequence,
+            ErrorCode::WrongGeneration,
+            "managed-service generation does not match this endpoint",
+        );
+    }
+    if request.sequence == 0 {
+        return Response::error(
+            generation,
+            0,
+            ErrorCode::InvalidMessage,
+            "managed-service sequence must be nonzero",
+        );
+    }
+
+    let mut status = controller.subscribe();
+    if status.borrow().revision == revision && status.changed().await.is_err() {
+        return Response::error(
+            generation,
+            request.sequence,
+            ErrorCode::Lifecycle,
+            "the managed-service lifecycle source closed",
+        );
+    }
+    let snapshot = Snapshot::from_status(&status.borrow_and_update());
+
+    Response::state(generation, request.sequence, snapshot)
 }
 
 async fn authenticate(
@@ -573,6 +651,7 @@ async fn apply(
                 .await
         }
         Command::Health { health } => controller.report_health(health.clone().into()).await,
+        Command::AcceptStop => controller.accept_stop().await,
         Command::Drain {
             stop_after_ms,
             kill_after_ms,
@@ -589,6 +668,7 @@ async fn apply(
                 .request_stop(stop_from_wire(*forced, *kill_after_ms))
                 .await
         }
+        Command::Wait { .. } => unreachable!("wait commands bypass lifecycle dispatch"),
     }
 }
 
@@ -634,11 +714,15 @@ mod tests {
             let (stream, _) = listener.accept().await.expect("accept test client");
             handle_connection(
                 stream,
-                token,
-                generation,
-                Duration::from_secs(1),
-                inbound,
-                permit,
+                ConnectionContext {
+                    token,
+                    generation,
+                    io_timeout: Duration::from_secs(1),
+                    inbound,
+                    controller: None,
+                    shutdown: watch::channel(false).1,
+                    _permit: permit,
+                },
             )
             .await;
         });

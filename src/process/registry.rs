@@ -478,6 +478,30 @@ impl OwnedProcessRegistry {
         Ok(ProcessSignalOutcome::Signaled)
     }
 
+    /// Signals only the exact owned process root, never its process group.
+    ///
+    /// This is the narrow doorbell path for service-root reactors. Teardown
+    /// remains a tree operation through [`Self::signal`].
+    ///
+    /// # Errors
+    ///
+    /// Refuses identities outside this registry's authority and reports exact
+    /// identity or signal failures.
+    pub fn signal_root(
+        &self,
+        identity: ProcessIdentity,
+        signal: ProcessSignal,
+    ) -> Result<ProcessSignalOutcome, ProcessRegistryError> {
+        self.authorize(identity)?;
+        if !identity.is_current()? {
+            return Ok(ProcessSignalOutcome::Gone);
+        }
+
+        signal_exact(identity, signal).map_err(ProcessRegistryError::ExactSignal)?;
+
+        Ok(ProcessSignalOutcome::Signaled)
+    }
+
     /// Drains at most `max` retained output records.
     ///
     /// # Errors

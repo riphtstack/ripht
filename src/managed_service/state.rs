@@ -14,6 +14,7 @@ pub(super) enum ServiceEvent {
         kill_at: Option<Instant>,
     },
     Health(ManagedServiceHealth),
+    AcceptStop,
     Drain {
         stop_at: Option<Instant>,
         kill_at: Option<Instant>,
@@ -28,7 +29,8 @@ pub(super) enum ServiceEvent {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ServiceAction {
-    Signal(ProcessSignal),
+    SignalRoot(ProcessSignal),
+    SignalTree(ProcessSignal),
 }
 
 pub(super) struct ServiceState {
@@ -85,6 +87,7 @@ impl ServiceState {
                 self.refused(refusal, kill_at, &mut actions);
             }
             ServiceEvent::Health(health) => self.health(health),
+            ServiceEvent::AcceptStop => self.accept_stop(),
             ServiceEvent::Drain { stop_at, kill_at } => {
                 self.drain(stop_at, kill_at, &mut actions);
             }
@@ -140,13 +143,22 @@ impl ServiceState {
         self.stop_requested = true;
         self.status.phase = ManagedServicePhase::Stopping;
         self.kill_at = earlier(self.kill_at, kill_at);
-        actions.push(ServiceAction::Signal(self.stop_signal));
+        actions.push(ServiceAction::SignalTree(self.stop_signal));
     }
 
     fn health(&mut self, health: ManagedServiceHealth) {
         if !self.status.phase.is_terminal() {
             self.status.health = health;
         }
+    }
+
+    fn accept_stop(&mut self) {
+        if self.status.phase != ManagedServicePhase::Draining {
+            return;
+        }
+
+        self.stop_at = None;
+        self.status.phase = ManagedServicePhase::Stopping;
     }
 
     fn drain(
@@ -170,7 +182,7 @@ impl ServiceState {
         self.stop_at = earlier(self.stop_at, stop_at);
         self.kill_at = earlier(self.kill_at, kill_at);
         if entering && let Some(signal) = self.drain_signal {
-            actions.push(ServiceAction::Signal(signal));
+            actions.push(ServiceAction::SignalRoot(signal));
         }
     }
 
@@ -187,12 +199,12 @@ impl ServiceState {
         self.kill_at = earlier(self.kill_at, kill_at);
         if forced {
             if !self.status.forced {
-                actions.push(ServiceAction::Signal(ProcessSignal::Kill));
+                actions.push(ServiceAction::SignalTree(ProcessSignal::Kill));
             }
             self.status.forced = true;
             self.kill_at = None;
         } else if self.status.phase != ManagedServicePhase::Stopping {
-            actions.push(ServiceAction::Signal(self.stop_signal));
+            actions.push(ServiceAction::SignalTree(self.stop_signal));
         }
         self.status.phase = ManagedServicePhase::Stopping;
     }
@@ -205,13 +217,13 @@ impl ServiceState {
         if self.stop_at.is_some_and(|deadline| deadline <= now) {
             self.stop_at = None;
             self.status.phase = ManagedServicePhase::Stopping;
-            actions.push(ServiceAction::Signal(self.stop_signal));
+            actions.push(ServiceAction::SignalTree(self.stop_signal));
         }
         if self.kill_at.is_some_and(|deadline| deadline <= now) {
             self.kill_at = None;
             self.status.phase = ManagedServicePhase::Stopping;
             if !self.status.forced {
-                actions.push(ServiceAction::Signal(ProcessSignal::Kill));
+                actions.push(ServiceAction::SignalTree(ProcessSignal::Kill));
             }
             self.status.forced = true;
         }
@@ -289,7 +301,7 @@ mod tests {
                 stop_at: Some(now + std::time::Duration::from_secs(2)),
                 kill_at: Some(now + std::time::Duration::from_secs(4)),
             }),
-            vec![ServiceAction::Signal(ProcessSignal::Urgent)]
+            vec![ServiceAction::SignalRoot(ProcessSignal::Urgent)]
         );
         assert!(
             state
@@ -303,13 +315,13 @@ mod tests {
             state.reduce(ServiceEvent::Deadline(
                 now + std::time::Duration::from_secs(2)
             )),
-            vec![ServiceAction::Signal(ProcessSignal::Terminate)]
+            vec![ServiceAction::SignalTree(ProcessSignal::Terminate)]
         );
         assert_eq!(
             state.reduce(ServiceEvent::Deadline(
                 now + std::time::Duration::from_secs(4)
             )),
-            vec![ServiceAction::Signal(ProcessSignal::Kill)]
+            vec![ServiceAction::SignalTree(ProcessSignal::Kill)]
         );
         let forced_revision = state.status().revision;
         assert!(state.status().forced);
@@ -321,6 +333,37 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(state.status().revision, forced_revision);
+    }
+
+    #[test]
+    fn accepted_stop_suppresses_soft_signal_but_retains_forced_deadline() {
+        let mut state = state();
+        state.reduce(ServiceEvent::Ready);
+        let now = Instant::now();
+        state.reduce(ServiceEvent::Drain {
+            stop_at: Some(now + std::time::Duration::from_secs(2)),
+            kill_at: Some(now + std::time::Duration::from_secs(4)),
+        });
+
+        assert!(state.reduce(ServiceEvent::AcceptStop).is_empty());
+        assert_eq!(state.status().phase, ManagedServicePhase::Stopping);
+        assert_eq!(
+            state.next_deadline(),
+            Some(now + std::time::Duration::from_secs(4))
+        );
+        assert!(
+            state
+                .reduce(ServiceEvent::Deadline(
+                    now + std::time::Duration::from_secs(2)
+                ))
+                .is_empty()
+        );
+        assert_eq!(
+            state.reduce(ServiceEvent::Deadline(
+                now + std::time::Duration::from_secs(4)
+            )),
+            vec![ServiceAction::SignalTree(ProcessSignal::Kill)]
+        );
     }
 
     #[test]

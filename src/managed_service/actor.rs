@@ -32,6 +32,7 @@ enum ServiceCommand {
         health: ManagedServiceHealth,
         response: CommandResponse,
     },
+    AcceptStop(CommandResponse),
     Drain {
         request: ManagedServiceDrain,
         response: CommandResponse,
@@ -93,6 +94,14 @@ impl ManagedServiceController {
     ) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
         self.call(|response| ServiceCommand::Health { health, response })
             .await
+    }
+
+    /// Accepts responsibility for stopping after a requested drain.
+    ///
+    /// This cancels the supervisor's soft stop signal while retaining the
+    /// forced-stop deadline.
+    pub async fn accept_stop(&self) -> Result<ManagedServiceStatus, ManagedServiceControlError> {
+        self.call(ServiceCommand::AcceptStop).await
     }
 
     /// Starts or tightens graceful drain.
@@ -304,6 +313,7 @@ impl ServiceActor {
             ServiceCommand::Health { health, response } => {
                 (Ok(ServiceEvent::Health(health)), response)
             }
+            ServiceCommand::AcceptStop(response) => (Ok(ServiceEvent::AcceptStop), response),
             ServiceCommand::Drain { request, response } => (drain_event(request), response),
             ServiceCommand::Stop { request, response } => (stop_event(request), response),
             ServiceCommand::ReadOutput { max, response } => {
@@ -345,7 +355,11 @@ impl ServiceActor {
     fn perform(&self, action: ServiceAction) -> Result<(), crate::process::ProcessRegistryError> {
         let registry = self.registry.as_ref().expect("live actor registry");
         match action {
-            ServiceAction::Signal(signal) => {
+            ServiceAction::SignalRoot(signal) => {
+                registry.signal_root(self.state.status().root, signal)?;
+                Ok(())
+            }
+            ServiceAction::SignalTree(signal) => {
                 registry.signal(self.state.status().root, signal)?;
                 Ok(())
             }

@@ -55,6 +55,7 @@ pub(super) enum Command {
     Health {
         health: Health,
     },
+    AcceptStop,
     Drain {
         stop_after_ms: Option<u64>,
         kill_after_ms: Option<u64>,
@@ -62,6 +63,9 @@ pub(super) enum Command {
     Stop {
         forced: bool,
         kill_after_ms: Option<u64>,
+    },
+    Wait {
+        revision: u64,
     },
     Observe,
 }
@@ -76,8 +80,10 @@ impl Command {
             } => validate_detail("health", detail),
             Self::Health { .. }
             | Self::Ready
+            | Self::AcceptStop
             | Self::Drain { .. }
             | Self::Stop { .. }
+            | Self::Wait { .. }
             | Self::Observe => Ok(()),
         }
     }
@@ -219,7 +225,7 @@ pub enum Phase {
     Ready,
     /// New work is closed while accepted work drains.
     Draining,
-    /// Process termination has been requested.
+    /// Process termination is underway by supervisor signal or child acceptance.
     Stopping,
     /// Requested termination completed.
     Stopped,
@@ -433,6 +439,25 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&request).expect("serialize attach request"),
             r#"{"version":1,"generation":41,"client":{"pid":72,"start_token":93},"sequence":1,"command":{"kind":"attach","role":"event_worker"}}"#,
+        );
+    }
+
+    #[test]
+    fn accept_stop_request_has_a_stable_versioned_wire_shape() {
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            generation: 41,
+            client: ClientIdentity {
+                pid: 72,
+                start_token: 93,
+            },
+            sequence: 4,
+            command: Command::AcceptStop,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&request).expect("serialize accept-stop request"),
+            r#"{"version":1,"generation":41,"client":{"pid":72,"start_token":93},"sequence":4,"command":{"kind":"accept_stop"}}"#,
         );
     }
 }

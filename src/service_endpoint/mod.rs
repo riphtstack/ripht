@@ -10,7 +10,7 @@ mod server;
 
 pub use client::{
     Client, ClientError, Credentials, ENDPOINT_ADDRESS_ENV, ENDPOINT_GENERATION_ENV,
-    ENDPOINT_TOKEN_ENV,
+    ENDPOINT_TOKEN_ENV, Observer,
 };
 pub use protocol::{Health, Outcome, Phase, Readiness, Snapshot};
 pub use server::{Endpoint, EndpointActivity, EndpointConfig, EndpointError, EndpointReservation};

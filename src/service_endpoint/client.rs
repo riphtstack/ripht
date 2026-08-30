@@ -21,6 +21,65 @@ pub const ENDPOINT_GENERATION_ENV: &str = "RIPHT_MANAGED_SERVICE_GENERATION";
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// Read-only changed-state observer for one managed-service generation.
+///
+/// An observer owns no lifecycle transition authority and does not occupy an
+/// attached-client slot. Each wait blocks at the endpoint until the actor's
+/// durable revision changes or the endpoint closes.
+pub struct Observer {
+    credentials: Credentials,
+    identity: ClientIdentity,
+    sequence: u64,
+    timeout: Duration,
+}
+
+impl Observer {
+    /// Creates an observer for the current exact process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an exact-process identity failure.
+    pub fn new(credentials: Credentials) -> Result<Self, ClientError> {
+        Ok(Self {
+            credentials,
+            identity: ProcessIdentity::current()?.into(),
+            sequence: 0,
+            timeout: DEFAULT_TIMEOUT,
+        })
+    }
+
+    /// Blocks until the durable lifecycle revision differs from `revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns bounded connection, authentication, framing, or endpoint
+    /// failures. The lifecycle wait itself has no cadence timeout.
+    pub fn wait_for_change(&mut self, revision: u64) -> Result<Snapshot, ClientError> {
+        let sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(ClientError::SequenceExhausted)?;
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            generation: self.credentials.generation.get(),
+            client: self.identity,
+            sequence,
+            command: Command::Wait { revision },
+        };
+        let response = exchange(&self.credentials, self.timeout, &request, false).or_else(
+            |error| match error {
+                ClientError::Transport(_) => {
+                    exchange(&self.credentials, self.timeout, &request, false)
+                }
+                error => Err(error),
+            },
+        )?;
+        self.sequence = sequence;
+
+        response_state(response)
+    }
+}
+
 /// Private launch facts for one managed-service generation.
 #[derive(Clone)]
 pub struct Credentials {
@@ -195,6 +254,14 @@ impl Client {
         self.send(Command::Health { health })
     }
 
+    /// Accepts responsibility for stopping after a requested drain.
+    ///
+    /// The supervisor retains its forced-stop deadline but no longer sends the
+    /// soft stop signal.
+    pub fn accept_stop(&mut self) -> Result<Snapshot, ClientError> {
+        self.send(Command::AcceptStop)
+    }
+
     /// Requests drain with optional graceful-stop and forced-stop delays.
     pub fn request_drain(
         &mut self,
@@ -264,29 +331,48 @@ impl Client {
     }
 
     fn exchange(&self, request: &Request) -> Result<Response, ClientError> {
-        let mut stream = TcpStream::connect_timeout(&self.credentials.address, self.timeout)
-            .map_err(ClientError::Transport)?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(ClientError::Transport)?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(ClientError::Transport)?;
+        exchange(&self.credentials, self.timeout, request, true)
+    }
+}
 
-        let mut preface = [0_u8; PREFACE_BYTES];
-        preface[..MAGIC.len()].copy_from_slice(MAGIC);
-        preface[MAGIC.len()..].copy_from_slice(&self.credentials.token);
-        stream.write_all(&preface).map_err(ClientError::Transport)?;
-        write_frame(&mut stream, request)?;
-        let response: Response = read_frame(&mut stream)?;
-        if response.version != PROTOCOL_VERSION
-            || response.generation != self.credentials.generation.get()
-            || response.sequence != request.sequence
-        {
-            return Err(ClientError::InvalidResponse);
-        }
+fn exchange(
+    credentials: &Credentials,
+    timeout: Duration,
+    request: &Request,
+    bounded_read: bool,
+) -> Result<Response, ClientError> {
+    let mut stream = TcpStream::connect_timeout(&credentials.address, timeout)
+        .map_err(ClientError::Transport)?;
+    stream
+        .set_read_timeout(bounded_read.then_some(timeout))
+        .map_err(ClientError::Transport)?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(ClientError::Transport)?;
 
-        Ok(response)
+    let mut preface = [0_u8; PREFACE_BYTES];
+    preface[..MAGIC.len()].copy_from_slice(MAGIC);
+    preface[MAGIC.len()..].copy_from_slice(&credentials.token);
+    stream.write_all(&preface).map_err(ClientError::Transport)?;
+    write_frame(&mut stream, request)?;
+    let response: Response = read_frame(&mut stream)?;
+    if response.version != PROTOCOL_VERSION
+        || response.generation != credentials.generation.get()
+        || response.sequence != request.sequence
+    {
+        return Err(ClientError::InvalidResponse);
+    }
+
+    Ok(response)
+}
+
+fn response_state(response: Response) -> Result<Snapshot, ClientError> {
+    match response.result {
+        ResponseResult::State { state } => Ok(state),
+        ResponseResult::Error { code, message } => Err(ClientError::Remote {
+            code: format!("{code:?}"),
+            message,
+        }),
     }
 }
 

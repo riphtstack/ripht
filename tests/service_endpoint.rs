@@ -8,7 +8,7 @@ use std::time::Duration;
 use ripht_host::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceOutcome};
 use ripht_host::process::ProcessLaunchSpec;
 use ripht_host::service_endpoint::{
-    Client, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, Health, Phase,
+    Client, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, Health, Observer, Phase,
 };
 use serde_json::{Value, json};
 
@@ -74,6 +74,53 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accepted_stop_cancels_soft_signal_but_keeps_hard_deadline() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    let accepted = tokio::task::spawn_blocking(move || {
+        let (mut client, _) = Client::attach(credentials, "event_worker")?;
+        client.report_ready()?;
+        client.request_drain(
+            Some(Duration::from_millis(50)),
+            Some(Duration::from_millis(250)),
+        )?;
+        client.accept_stop()
+    })
+    .await
+    .expect("join endpoint client")
+    .expect("accept managed stop");
+    assert_eq!(accepted.phase, Phase::Stopping);
+    assert!(!accepted.forced);
+    assert!(
+        accepted
+            .deadline_after_ms
+            .is_some_and(|remaining| remaining > 50)
+    );
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        service
+            .controller
+            .subscribe()
+            .borrow()
+            .root
+            .is_current()
+            .expect("revalidate managed root"),
+        "soft stop signal was not suppressed"
+    );
+
+    let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
+        .await
+        .expect("forced-stop completion deadline")
+        .expect("forced-stop completion");
+    assert!(matches!(
+        completion.status.outcome,
+        Some(ManagedServiceOutcome::Stopped { forced: true, .. })
+    ));
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attachment_activity_wakes_once_per_new_exact_client() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
     let mut activity = endpoint.subscribe_activity();
@@ -123,6 +170,47 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             .is_err(),
         "a repeated client command published attachment activity"
     );
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_observer_blocks_until_actor_revision_changes() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+    let observer = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || {
+            let mut observer = Observer::new(credentials)?;
+            observer.wait_for_change(0)
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !observer.is_finished(),
+        "observer returned without a state change"
+    );
+
+    let ready = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || {
+            let (mut client, attached) = Client::attach(credentials, "master")?;
+            assert_eq!(attached.revision, 0);
+            client.report_ready()
+        }
+    })
+    .await
+    .expect("join lifecycle client")
+    .expect("publish readiness");
+    let changed = tokio::time::timeout(Duration::from_secs(1), observer)
+        .await
+        .expect("observer wake deadline")
+        .expect("join observer")
+        .expect("observe changed lifecycle");
+
+    assert_eq!(changed.revision, ready.revision);
+    assert_eq!(changed.phase, Phase::Ready);
 
     stop(service).await;
     endpoint.shutdown().await;

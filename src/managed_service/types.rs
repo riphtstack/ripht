@@ -90,7 +90,7 @@ pub enum ManagedServicePhase {
     Ready,
     /// New work is closed while existing work drains.
     Draining,
-    /// The actor has requested process termination.
+    /// Process termination is underway by actor signal or child acceptance.
     Stopping,
     /// Requested teardown completed and the child was reaped.
     Stopped,
