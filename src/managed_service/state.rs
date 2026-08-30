@@ -162,17 +162,12 @@ impl ServiceState {
 
     fn drain(
         &mut self,
-        mut stop_at: Option<Instant>,
+        stop_at: Option<Instant>,
         kill_at: Option<Instant>,
         actions: &mut Vec<ServiceAction>,
     ) {
         if self.status.phase.is_terminal() || self.status.phase == ManagedServicePhase::Stopping {
             return;
-        }
-        if let (Some(stop), Some(kill)) = (stop_at, kill_at)
-            && stop > kill
-        {
-            stop_at = Some(kill);
         }
 
         let entering = self.status.phase != ManagedServicePhase::Draining;
@@ -180,6 +175,11 @@ impl ServiceState {
         self.status.phase = ManagedServicePhase::Draining;
         self.stop_at = earlier(self.stop_at, stop_at);
         self.kill_at = earlier(self.kill_at, kill_at);
+        if let (Some(stop), Some(kill)) = (self.stop_at, self.kill_at)
+            && stop > kill
+        {
+            self.stop_at = Some(kill);
+        }
         if entering && let Some(signal) = self.drain_signal {
             actions.push(ServiceAction::SignalRoot(signal));
         }
@@ -400,6 +400,35 @@ mod tests {
                 now + std::time::Duration::from_secs(4)
             )),
             vec![ServiceAction::SignalTree(ProcessSignal::Kill)]
+        );
+    }
+
+    #[test]
+    fn repeated_drain_renormalizes_the_combined_deadlines() {
+        let mut state = state();
+        state.reduce(ServiceEvent::Ready);
+        let now = Instant::now();
+
+        state.reduce(ServiceEvent::Drain {
+            stop_at: Some(now + std::time::Duration::from_secs(10)),
+            kill_at: Some(now + std::time::Duration::from_secs(20)),
+        });
+        assert!(
+            state
+                .reduce(ServiceEvent::Drain {
+                    stop_at: None,
+                    kill_at: Some(now + std::time::Duration::from_secs(5)),
+                })
+                .is_empty()
+        );
+
+        assert_eq!(
+            state.status().stop_deadline,
+            Some(now + std::time::Duration::from_secs(5))
+        );
+        assert_eq!(
+            state.status().kill_deadline,
+            Some(now + std::time::Duration::from_secs(5))
         );
     }
 

@@ -425,7 +425,7 @@ impl OwnedProcessRegistry {
                     child,
                     identity,
                     capture,
-                    concluded: false,
+                    exit: None,
                 },
             );
 
@@ -496,10 +496,9 @@ impl OwnedProcessRegistry {
         }
 
         if child {
-            signal_group(identity, signal)?;
-        } else {
-            signal_exact(identity, signal).map_err(ProcessRegistryError::ExactSignal)?;
+            return signal_group(identity, signal);
         }
+        signal_exact(identity, signal).map_err(ProcessRegistryError::ExactSignal)?;
 
         Ok(ProcessSignalOutcome::Signaled)
     }
@@ -561,7 +560,7 @@ impl OwnedProcessRegistry {
             });
         };
         let (lines, dropped, more) = capture.drain(max)?;
-        if launched.concluded && !more {
+        if launched.exit.is_some() && !more {
             children.remove(&identity);
         }
 
@@ -602,7 +601,8 @@ impl OwnedProcessRegistry {
     ///
     /// # Errors
     ///
-    /// Returns the operating-system wait failure with the child PID.
+    /// Returns the operating-system wait or group-cleanup failure with the
+    /// owned child identity.
     pub fn poll(&self, identity: ProcessIdentity) -> Result<ProcessWait, ProcessRegistryError> {
         let mut children = self
             .children
@@ -612,27 +612,38 @@ impl OwnedProcessRegistry {
             return Ok(ProcessWait::Unknown);
         };
 
-        match launched.child.try_wait() {
-            Ok(None) => Ok(ProcessWait::Running),
-            Ok(Some(status)) => {
-                let outcome = ProcessWait::Exited {
-                    code: status.code(),
-                    signal: status.signal(),
-                };
-                if let Some(capture) = &mut launched.capture {
-                    capture.finish();
-                    launched.concluded = true;
-                } else {
-                    children.remove(&identity);
-                }
-
-                Ok(outcome)
-            }
-            Err(source) => Err(ProcessRegistryError::Wait {
+        if let Some(exit) = launched.exit {
+            return Ok(exit);
+        }
+        if !exited_without_reaping(&launched.child).map_err(|source| {
+            ProcessRegistryError::Wait {
                 pid: identity.pid().get(),
                 source,
-            }),
+            }
+        })? {
+            return Ok(ProcessWait::Running);
         }
+
+        retire_exited_group(identity)?;
+        let status = launched
+            .child
+            .wait()
+            .map_err(|source| ProcessRegistryError::Wait {
+                pid: identity.pid().get(),
+                source,
+            })?;
+        let exit = ProcessWait::Exited {
+            code: status.code(),
+            signal: status.signal(),
+        };
+        launched.exit = Some(exit);
+        if let Some(capture) = &mut launched.capture {
+            capture.finish();
+        } else {
+            children.remove(&identity);
+        }
+
+        Ok(exit)
     }
 
     fn authorize(&self, identity: ProcessIdentity) -> Result<bool, ProcessRegistryError> {
@@ -655,13 +666,13 @@ struct Launched {
     child: Child,
     identity: ProcessIdentity,
     capture: Option<Capture>,
-    concluded: bool,
+    exit: Option<ProcessWait>,
 }
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = signal_group(self.identity, ProcessSignal::Kill);
+        if self.exit.is_none() {
+            let _ = signal_owned_group(self.identity, ProcessSignal::Kill);
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -940,13 +951,46 @@ fn retire_partial_child(child: &mut Child) {
     let _ = child.wait();
 }
 
+fn exited_without_reaping(child: &Child) -> io::Result<bool> {
+    let mut information = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+    // SAFETY: `information` points to writable storage and `Child` proves that
+    // the requested PID belongs to this process. `WNOWAIT` preserves the PID
+    // and process-group identity until the caller performs the final wait.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            information.as_mut_ptr(),
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == -1 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: the storage was zero-initialized before `waitid`; a zero PID is
+    // the no-status result for `WNOHANG`, while a reported exit initializes
+    // the `SIGCHLD` PID member.
+    let observed = unsafe { information.assume_init().si_pid() };
+
+    Ok(observed == child.id() as libc::pid_t)
+}
+
 fn signal_group(
     identity: ProcessIdentity,
     signal: ProcessSignal,
-) -> Result<(), ProcessRegistryError> {
+) -> Result<ProcessSignalOutcome, ProcessRegistryError> {
     if !identity.is_current()? {
-        return Ok(());
+        return Ok(ProcessSignalOutcome::Gone);
     }
+
+    signal_owned_group(identity, signal)
+}
+
+fn signal_owned_group(
+    identity: ProcessIdentity,
+    signal: ProcessSignal,
+) -> Result<ProcessSignalOutcome, ProcessRegistryError> {
     let native = match signal {
         ProcessSignal::Terminate => libc::SIGTERM,
         ProcessSignal::Urgent => libc::SIGURG,
@@ -956,17 +1000,33 @@ fn signal_group(
     // addresses only the owned session/process group.
     let result = unsafe { libc::kill(-(identity.pid().get() as libc::pid_t), native) };
     if result == 0 {
-        return Ok(());
+        return Ok(ProcessSignalOutcome::Signaled);
     }
     let error = io::Error::last_os_error();
     if error.raw_os_error() == Some(libc::ESRCH) {
-        return signal_exact(identity, signal).map_err(ProcessRegistryError::ExactSignal);
+        return Ok(ProcessSignalOutcome::Gone);
     }
 
     Err(ProcessRegistryError::GroupSignal {
         identity,
         source: error,
     })
+}
+
+fn retire_exited_group(identity: ProcessIdentity) -> Result<(), ProcessRegistryError> {
+    match signal_owned_group(identity, ProcessSignal::Kill) {
+        Ok(_) => Ok(()),
+        Err(ProcessRegistryError::GroupSignal { source, .. })
+            if source.raw_os_error() == Some(libc::EPERM) =>
+        {
+            // macOS reports EPERM when the reserved process group contains
+            // only its unreaped zombie leader. Every live member inherited
+            // this non-privileged launch's credentials and remains signalable;
+            // the real-descendant regression covers that distinct case.
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(test)]
@@ -1292,6 +1352,68 @@ mod tests {
             .is_some()
         {
             assert!(Instant::now() < deadline, "descendant survived owned stop");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn polling_an_exited_root_kills_its_exact_surviving_descendant() {
+        let registry = OwnedProcessRegistry::default();
+        let launched = registry
+            .launch(
+                ProcessLaunchSpec::new("/bin/sh")
+                    .arguments([
+                        "-c",
+                        "sh -c 'trap \"\" TERM; printf \"ready\\n\"; exec sleep 30' & printf 'pid:%s\\n' \"$!\"; exit 23",
+                    ])
+                    .capture_output(true),
+            )
+            .expect("launch exited-root fixture");
+        let root = launched.identity();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut descendant_pid = None;
+        let mut descendant_ready = false;
+        while descendant_pid.is_none() || !descendant_ready {
+            let output = registry.read_output(root, 10).expect("read fixture state");
+            for line in output.lines() {
+                if line.bytes() == b"ready" {
+                    descendant_ready = true;
+                } else if let Some(pid) = line.bytes().strip_prefix(b"pid:") {
+                    descendant_pid = Some(
+                        std::str::from_utf8(pid)
+                            .expect("descendant PID text")
+                            .parse::<u32>()
+                            .expect("descendant PID"),
+                    );
+                }
+            }
+            assert!(Instant::now() < deadline, "fixture did not become ready");
+            thread::sleep(Duration::from_millis(10));
+        }
+        let descendant = ProcessIdentity::read(descendant_pid.expect("descendant PID captured"))
+            .expect("inspect descendant")
+            .expect("live descendant");
+
+        signal_exact(descendant, ProcessSignal::Terminate).expect("send ignored TERM");
+        thread::sleep(Duration::from_millis(50));
+        assert!(
+            descendant.is_current().expect("reinspect descendant"),
+            "fixture descendant did not resist TERM"
+        );
+        assert_eq!(
+            wait_for_exit(&registry, root),
+            ProcessWait::Exited {
+                code: Some(23),
+                signal: None,
+            }
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while descendant.is_current().expect("inspect exact descendant") {
+            assert!(
+                Instant::now() < deadline,
+                "exact descendant survived root terminalization"
+            );
             thread::sleep(Duration::from_millis(10));
         }
     }
