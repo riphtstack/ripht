@@ -73,8 +73,26 @@ impl EndpointConfig {
 /// One loopback endpoint bound to one managed-service controller.
 pub struct Endpoint {
     credentials: Credentials,
+    activity: watch::Receiver<EndpointActivity>,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+}
+
+/// Changed-only observation that a new generation-scoped client attached.
+///
+/// The notification deliberately omits client-supplied identity and role.
+/// Consumers may use it as a wake to refresh independently authorized state,
+/// but it grants no process authority.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EndpointActivity {
+    revision: u64,
+}
+
+impl EndpointActivity {
+    /// Returns the monotonic endpoint attachment revision.
+    pub fn revision(self) -> u64 {
+        self.revision
+    }
 }
 
 /// A bound listener and token reserved before the managed child is launched.
@@ -103,16 +121,19 @@ impl EndpointReservation {
             });
         }
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let (activity, activity_rx) = watch::channel(EndpointActivity::default());
         let task = tokio::spawn(run_endpoint(
             self.listener,
             self.credentials.token,
             controller,
             self.config,
             shutdown_rx,
+            activity,
         ));
 
         Ok(Endpoint {
             credentials: self.credentials,
+            activity: activity_rx,
             shutdown,
             task: Some(task),
         })
@@ -161,6 +182,11 @@ impl Endpoint {
     /// Returns redacted, cloneable child launch facts.
     pub fn credentials(&self) -> Credentials {
         self.credentials.clone()
+    }
+
+    /// Returns a changed-only subscription for successful new attachments.
+    pub fn subscribe_activity(&self) -> watch::Receiver<EndpointActivity> {
+        self.activity.clone()
     }
 
     /// Stops accepting connections and waits for bounded in-flight work.
@@ -252,10 +278,16 @@ async fn run_endpoint(
     controller: ManagedServiceController,
     config: EndpointConfig,
     mut shutdown: watch::Receiver<bool>,
+    activity: watch::Sender<EndpointActivity>,
 ) {
     let generation = controller.generation();
     let (inbound_tx, inbound_rx) = mpsc::channel(config.queue_capacity.get());
-    let dispatcher = tokio::spawn(dispatch(controller, inbound_rx, config.client_limit.get()));
+    let dispatcher = tokio::spawn(dispatch(
+        controller,
+        inbound_rx,
+        config.client_limit.get(),
+        activity,
+    ));
     let permits = Arc::new(Semaphore::new(config.connection_limit.get()));
     let mut connections = JoinSet::new();
 
@@ -399,12 +431,14 @@ async fn dispatch(
     controller: ManagedServiceController,
     mut inbound: mpsc::Receiver<Inbound>,
     client_limit: usize,
+    activity: watch::Sender<EndpointActivity>,
 ) {
     let mut clients: HashMap<ClientIdentity, ClientState> = HashMap::new();
 
     while let Some(inbound) = inbound.recv().await {
         let request = inbound.request;
-        let response = validate_and_apply(&controller, &mut clients, client_limit, request).await;
+        let response =
+            validate_and_apply(&controller, &mut clients, client_limit, request, &activity).await;
         let _ = inbound.response.send(response);
     }
 }
@@ -414,6 +448,7 @@ async fn validate_and_apply(
     clients: &mut HashMap<ClientIdentity, ClientState>,
     client_limit: usize,
     request: Request,
+    activity: &watch::Sender<EndpointActivity>,
 ) -> Response {
     let generation = controller.generation().get();
     if request.version != PROTOCOL_VERSION {
@@ -487,7 +522,10 @@ async fn validate_and_apply(
         );
     }
 
+    let new_attachment = !clients.contains_key(&request.client)
+        && matches!(&request.command, Command::Attach { .. });
     let result = apply(controller, &request.command).await;
+    let attached = new_attachment && result.is_ok();
     let response = match result {
         Ok(status) => Response::state(generation, request.sequence, Snapshot::from_status(&status)),
         Err(error) => Response::error(
@@ -513,6 +551,11 @@ async fn validate_and_apply(
             response: response.clone(),
         },
     );
+    if attached {
+        activity.send_modify(|current| {
+            current.revision = current.revision.saturating_add(1);
+        });
+    }
 
     response
 }

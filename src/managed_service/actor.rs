@@ -7,7 +7,9 @@ use std::time::Duration;
 use tokio::signal::unix::{Signal, SignalKind};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::process::{OwnedProcessRegistry, ProcessOutputBatch, ProcessWait};
+use crate::process::{
+    OwnedProcessRegistry, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
+};
 
 use super::state::{ServiceAction, ServiceEvent, ServiceState};
 use super::types::{
@@ -51,6 +53,7 @@ pub struct ManagedServiceController {
     generation: NonZeroU64,
     commands: mpsc::Sender<ServiceCommand>,
     status: watch::Receiver<ManagedServiceStatus>,
+    output: Option<watch::Receiver<ProcessOutputActivity>>,
 }
 
 impl ManagedServiceController {
@@ -62,6 +65,11 @@ impl ManagedServiceController {
     /// Returns a new changed-only status subscription.
     pub fn subscribe(&self) -> watch::Receiver<ManagedServiceStatus> {
         self.status.clone()
+    }
+
+    /// Returns a changed-only captured-output subscription when capture is enabled.
+    pub fn subscribe_output(&self) -> Option<watch::Receiver<ProcessOutputActivity>> {
+        self.output.clone()
     }
 
     /// Reports that startup accepted service work.
@@ -186,6 +194,7 @@ impl ManagedService {
         let launched = registry.launch(configuration.launch)?;
         let identity = launched.identity();
         let captured = launched.captured();
+        let output = registry.subscribe_output(identity.pid().get())?;
         let state = ServiceState::new(
             configuration.generation,
             identity,
@@ -199,6 +208,7 @@ impl ManagedService {
             generation: configuration.generation,
             commands,
             status: status.clone(),
+            output,
         };
         let actor = ServiceActor {
             registry: Some(registry),

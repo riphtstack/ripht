@@ -13,4 +13,4 @@ pub use client::{
     ENDPOINT_TOKEN_ENV,
 };
 pub use protocol::{Health, Outcome, Phase, Readiness, Snapshot};
-pub use server::{Endpoint, EndpointConfig, EndpointError, EndpointReservation};
+pub use server::{Endpoint, EndpointActivity, EndpointConfig, EndpointError, EndpointReservation};

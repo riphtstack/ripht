@@ -74,6 +74,61 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_activity_wakes_once_per_new_exact_client() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+    let mut activity = endpoint.subscribe_activity();
+    let client = json!({"pid": std::process::id(), "start_token": 991});
+
+    let attached = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        let client = client.clone();
+        move || {
+            raw_exchange(
+                &credentials,
+                json!({
+                    "version": 1, "generation": generation().get(), "client": client,
+                    "sequence": 1, "command": {"kind": "attach", "role": "event_worker"}
+                }),
+            )
+        }
+    })
+    .await
+    .expect("join attachment");
+    assert_eq!(attached["result"]["kind"], "state");
+    tokio::time::timeout(Duration::from_secs(1), activity.changed())
+        .await
+        .expect("attachment activity deadline")
+        .expect("attachment activity source");
+    assert_eq!(activity.borrow_and_update().revision(), 1);
+
+    let observed = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || {
+            raw_exchange(
+                &credentials,
+                json!({
+                    "version": 1, "generation": generation().get(),
+                    "client": {"pid": std::process::id(), "start_token": 991},
+                    "sequence": 2, "command": {"kind": "observe"}
+                }),
+            )
+        }
+    })
+    .await
+    .expect("join observation");
+    assert_eq!(observed["result"]["kind"], "state");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), activity.changed())
+            .await
+            .is_err(),
+        "a repeated client command published attachment activity"
+    );
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn authentication_precedes_length_and_frame_parsing() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
     let address = credentials.address();

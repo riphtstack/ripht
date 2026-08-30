@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
+
 use crate::child_output;
 
 use super::topology::signal_exact;
@@ -146,6 +148,22 @@ pub struct ProcessOutputBatch {
     lines: Vec<ProcessOutputLine>,
     dropped: u64,
     more: bool,
+}
+
+/// Changed-only notification that captured child output advanced.
+///
+/// The revision is observational. It grants no process authority and callers
+/// still drain bounded records through [`OwnedProcessRegistry::read_output`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ProcessOutputActivity {
+    revision: u64,
+}
+
+impl ProcessOutputActivity {
+    /// Returns the monotonic per-child output revision.
+    pub fn revision(self) -> u64 {
+        self.revision
+    }
 }
 
 impl ProcessOutputBatch {
@@ -506,6 +524,30 @@ impl OwnedProcessRegistry {
         })
     }
 
+    /// Subscribes to changed-only output activity for one captured child.
+    ///
+    /// Returns `None` when the PID is unknown or output capture is disabled.
+    /// The receiver begins at the latest revision, so output written before
+    /// subscription remains visible through the normal bounded drain.
+    ///
+    /// # Errors
+    ///
+    /// Returns a registry error when shared child state is unavailable.
+    pub fn subscribe_output(
+        &self,
+        pid: u32,
+    ) -> Result<Option<watch::Receiver<ProcessOutputActivity>>, ProcessRegistryError> {
+        let children = self
+            .children
+            .lock()
+            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?;
+
+        Ok(children
+            .get(&pid)
+            .and_then(|launched| launched.capture.as_ref())
+            .map(Capture::subscribe))
+    }
+
     /// Polls and reaps one registered child without blocking.
     ///
     /// # Errors
@@ -581,6 +623,7 @@ impl Drop for Launched {
 
 struct Capture {
     transcript: Arc<Mutex<Transcript>>,
+    activity: watch::Sender<ProcessOutputActivity>,
     readers: Vec<thread::JoinHandle<io::Result<()>>>,
     cancel: child_output::Cancel,
 }
@@ -599,6 +642,7 @@ impl Capture {
         child_output::set_nonblocking(&stderr)?;
 
         let transcript = Arc::new(Mutex::new(Transcript::default()));
+        let (activity, _) = watch::channel(ProcessOutputActivity::default());
         let cancel = child_output::Cancel::open()?;
         let launched = Instant::now();
         let readers = vec![
@@ -606,6 +650,7 @@ impl Capture {
                 stdout,
                 ProcessOutputStream::Stdout,
                 &transcript,
+                activity.clone(),
                 launched,
                 cancel.watch()?,
             ),
@@ -613,6 +658,7 @@ impl Capture {
                 stderr,
                 ProcessOutputStream::Stderr,
                 &transcript,
+                activity.clone(),
                 launched,
                 cancel.watch()?,
             ),
@@ -620,9 +666,14 @@ impl Capture {
 
         Ok(Self {
             transcript,
+            activity,
             readers,
             cancel,
         })
+    }
+
+    fn subscribe(&self) -> watch::Receiver<ProcessOutputActivity> {
+        self.activity.subscribe()
     }
 
     fn drain(
@@ -662,15 +713,24 @@ struct Transcript {
     kept: u64,
     dropped: u64,
     bytes: usize,
+    revision: u64,
 }
 
 impl Transcript {
-    fn push(&mut self, stream: ProcessOutputStream, elapsed: Duration, bytes: Vec<u8>) {
+    fn push(
+        &mut self,
+        stream: ProcessOutputStream,
+        elapsed: Duration,
+        bytes: Vec<u8>,
+    ) -> ProcessOutputActivity {
+        self.revision = self.revision.saturating_add(1);
         if self.lines.len() >= MAX_TRANSCRIPT_LINES
             || self.bytes.saturating_add(bytes.len()) > MAX_TRANSCRIPT_BYTES
         {
             self.dropped = self.dropped.saturating_add(1);
-            return;
+            return ProcessOutputActivity {
+                revision: self.revision,
+            };
         }
         self.bytes += bytes.len();
         self.kept = self.kept.saturating_add(1);
@@ -680,6 +740,10 @@ impl Transcript {
             elapsed,
             bytes,
         });
+
+        ProcessOutputActivity {
+            revision: self.revision,
+        }
     }
 
     fn drain(&mut self, max: usize) -> Vec<ProcessOutputLine> {
@@ -694,17 +758,19 @@ fn spawn_reader(
     source: impl Read + AsRawFd + Send + 'static,
     stream: ProcessOutputStream,
     transcript: &Arc<Mutex<Transcript>>,
+    activity: watch::Sender<ProcessOutputActivity>,
     launched: Instant,
     cancel: child_output::CancelWatch,
 ) -> thread::JoinHandle<io::Result<()>> {
     let transcript = Arc::clone(transcript);
-    thread::spawn(move || read_lines(source, stream, &transcript, launched, &cancel))
+    thread::spawn(move || read_lines(source, stream, &transcript, &activity, launched, &cancel))
 }
 
 fn read_lines(
     mut source: impl Read + AsRawFd,
     stream: ProcessOutputStream,
     transcript: &Mutex<Transcript>,
+    activity: &watch::Sender<ProcessOutputActivity>,
     launched: Instant,
     cancel: &child_output::CancelWatch,
 ) -> io::Result<()> {
@@ -736,22 +802,22 @@ fn read_lines(
                 }
             }
             match byte {
-                b'\n' => record(transcript, stream, launched, &mut partial),
+                b'\n' => record(transcript, activity, stream, launched, &mut partial),
                 b'\r' => {
-                    record(transcript, stream, launched, &mut partial);
+                    record(transcript, activity, stream, launched, &mut partial);
                     absorb_newline = true;
                 }
                 _ => {
                     partial.push(byte);
                     if partial.len() >= MAX_LINE_BYTES {
-                        record(transcript, stream, launched, &mut partial);
+                        record(transcript, activity, stream, launched, &mut partial);
                     }
                 }
             }
         }
     }
     if !partial.is_empty() {
-        record(transcript, stream, launched, &mut partial);
+        record(transcript, activity, stream, launched, &mut partial);
     }
 
     Ok(())
@@ -759,13 +825,16 @@ fn read_lines(
 
 fn record(
     transcript: &Mutex<Transcript>,
+    activity: &watch::Sender<ProcessOutputActivity>,
     stream: ProcessOutputStream,
     launched: Instant,
     partial: &mut Vec<u8>,
 ) {
     let bytes = std::mem::take(partial);
     if let Ok(mut transcript) = transcript.lock() {
-        transcript.push(stream, launched.elapsed(), bytes);
+        let next = transcript.push(stream, launched.elapsed(), bytes);
+        drop(transcript);
+        activity.send_replace(next);
     }
 }
 

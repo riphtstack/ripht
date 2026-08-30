@@ -16,8 +16,9 @@ mod topology;
 
 #[cfg(unix)]
 pub use registry::{
-    OwnedProcessRegistry, ProcessLaunch, ProcessLaunchSpec, ProcessOutputBatch, ProcessOutputLine,
-    ProcessOutputStream, ProcessRegistryError, ProcessSignalOutcome, ProcessWait,
+    OwnedProcessRegistry, ProcessLaunch, ProcessLaunchSpec, ProcessOutputActivity,
+    ProcessOutputBatch, ProcessOutputLine, ProcessOutputStream, ProcessRegistryError,
+    ProcessSignalOutcome, ProcessWait,
 };
 pub use topology::{ProcessSignal, ProcessSignalError, ProcessTopology, ProcessTopologyError};
 

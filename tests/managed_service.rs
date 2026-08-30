@@ -20,6 +20,41 @@ fn configuration(script: &str) -> ManagedServiceConfig {
 }
 
 #[tokio::test]
+async fn captured_output_has_a_changed_only_wake() {
+    let service = ManagedService::launch(configuration(
+        "sleep 0.05; printf 'woken\\n'; exec sleep 30",
+    ))
+    .await
+    .expect("launch managed service");
+    let mut activity = service
+        .controller
+        .subscribe_output()
+        .expect("captured output subscription");
+
+    tokio::time::timeout(Duration::from_secs(2), activity.changed())
+        .await
+        .expect("output activity deadline")
+        .expect("output activity source");
+    assert!(activity.borrow_and_update().revision() > 0);
+    let output = service
+        .controller
+        .read_output(10)
+        .await
+        .expect("read woken output");
+    assert!(output.lines().iter().any(|line| line.bytes() == b"woken"));
+
+    service
+        .controller
+        .request_stop(ManagedServiceStop::Forced)
+        .await
+        .expect("stop managed service");
+    service
+        .completion
+        .await
+        .expect("managed service completion");
+}
+
+#[tokio::test]
 async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
     let service = ManagedService::launch(
         configuration("printf 'started\\n'; exec sleep 30")
