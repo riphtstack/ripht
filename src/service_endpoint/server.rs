@@ -24,6 +24,7 @@ const DEFAULT_IO_TIMEOUT: Duration = Duration::from_millis(250);
 #[derive(Clone, Copy, Debug)]
 pub struct EndpointConfig {
     connection_limit: NonZeroUsize,
+    observer_limit: NonZeroUsize,
     queue_capacity: NonZeroUsize,
     client_limit: NonZeroUsize,
     io_timeout: Duration,
@@ -33,6 +34,7 @@ impl Default for EndpointConfig {
     fn default() -> Self {
         Self {
             connection_limit: NonZeroUsize::new(32).expect("nonzero connection limit"),
+            observer_limit: NonZeroUsize::new(16).expect("nonzero observer limit"),
             queue_capacity: NonZeroUsize::new(32).expect("nonzero queue capacity"),
             client_limit: NonZeroUsize::new(256).expect("nonzero client limit"),
             io_timeout: DEFAULT_IO_TIMEOUT,
@@ -45,6 +47,13 @@ impl EndpointConfig {
     #[must_use]
     pub fn connection_limit(mut self, limit: NonZeroUsize) -> Self {
         self.connection_limit = limit;
+        self
+    }
+
+    /// Sets the maximum concurrent changed-state observers.
+    #[must_use]
+    pub fn observer_limit(mut self, limit: NonZeroUsize) -> Self {
+        self.observer_limit = limit;
         self
     }
 
@@ -67,6 +76,17 @@ impl EndpointConfig {
     pub fn io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
         self
+    }
+
+    fn validate(self) -> Result<Self, EndpointError> {
+        if self.observer_limit >= self.connection_limit {
+            return Err(EndpointError::ObserverLimit {
+                observer: self.observer_limit,
+                connections: self.connection_limit,
+            });
+        }
+
+        Ok(self)
     }
 }
 
@@ -145,11 +165,13 @@ impl Endpoint {
     ///
     /// # Errors
     ///
-    /// Returns a loopback bind, address, or random-token failure.
+    /// Returns an invalid-capacity, loopback bind, address, or random-token
+    /// failure.
     pub async fn reserve(
         generation: NonZeroU64,
         config: EndpointConfig,
     ) -> Result<EndpointReservation, EndpointError> {
+        let config = config.validate()?;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .map_err(EndpointError::Bind)?;
@@ -168,8 +190,8 @@ impl Endpoint {
     ///
     /// # Errors
     ///
-    /// Returns a loopback bind, address, or random-token failure before any
-    /// endpoint task is published.
+    /// Returns an invalid-capacity, loopback bind, address, or random-token
+    /// failure before any endpoint task is published.
     pub async fn bind(
         controller: ManagedServiceController,
         config: EndpointConfig,
@@ -213,6 +235,13 @@ pub enum EndpointError {
     Address(std::io::Error),
     /// A cryptographically random token could not be generated.
     Random(String),
+    /// Observer capacity left no connection slot for lifecycle control.
+    ObserverLimit {
+        /// Maximum concurrent changed-state observers.
+        observer: NonZeroUsize,
+        /// Maximum concurrent endpoint connections.
+        connections: NonZeroUsize,
+    },
     /// Reservation and actor generations did not match.
     GenerationMismatch {
         /// Generation fixed when the listener and token were reserved.
@@ -241,6 +270,13 @@ impl fmt::Display for EndpointError {
                     "could not generate managed-service token: {error}"
                 )
             }
+            Self::ObserverLimit {
+                observer,
+                connections,
+            } => write!(
+                formatter,
+                "managed-service observer limit {observer} must be lower than connection limit {connections}"
+            ),
             Self::GenerationMismatch {
                 reserved,
                 controller,
@@ -256,7 +292,7 @@ impl std::error::Error for EndpointError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Bind(error) | Self::Address(error) => Some(error),
-            Self::Random(_) | Self::GenerationMismatch { .. } => None,
+            Self::Random(_) | Self::ObserverLimit { .. } | Self::GenerationMismatch { .. } => None,
         }
     }
 }
@@ -277,9 +313,10 @@ struct ConnectionContext {
     generation: NonZeroU64,
     io_timeout: Duration,
     inbound: mpsc::Sender<Inbound>,
-    controller: Option<ManagedServiceController>,
+    controller: ManagedServiceController,
+    observers: Arc<Semaphore>,
     shutdown: watch::Receiver<bool>,
-    _permit: OwnedSemaphorePermit,
+    _connection_permit: OwnedSemaphorePermit,
 }
 
 async fn run_endpoint(
@@ -299,7 +336,8 @@ async fn run_endpoint(
         config.client_limit.get(),
         activity,
     ));
-    let permits = Arc::new(Semaphore::new(config.connection_limit.get()));
+    let connection_permits = Arc::new(Semaphore::new(config.connection_limit.get()));
+    let observer_permits = Arc::new(Semaphore::new(config.observer_limit.get()));
     let mut connections = JoinSet::new();
 
     loop {
@@ -317,7 +355,7 @@ async fn run_endpoint(
                 if !peer.ip().is_loopback() {
                     continue;
                 }
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
+                let Ok(connection_permit) = connection_permits.clone().try_acquire_owned() else {
                     continue;
                 };
                 let inbound = inbound_tx.clone();
@@ -326,9 +364,10 @@ async fn run_endpoint(
                     generation,
                     io_timeout: config.io_timeout,
                     inbound,
-                    controller: Some(connection_controller.clone()),
+                    controller: connection_controller.clone(),
+                    observers: observer_permits.clone(),
                     shutdown: shutdown.clone(),
-                    _permit: permit,
+                    _connection_permit: connection_permit,
                 }));
             }
             result = connections.join_next(), if !connections.is_empty() => {
@@ -349,8 +388,9 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
         io_timeout,
         inbound,
         controller,
+        observers,
         mut shutdown,
-        _permit,
+        _connection_permit,
     } = context;
     let authenticated = tokio::time::timeout(io_timeout, authenticate(&mut stream, &token)).await;
     if !matches!(authenticated, Ok(Ok(()))) {
@@ -368,7 +408,14 @@ async fn handle_connection(mut stream: TcpStream, context: ConnectionContext) {
     };
     let sequence = request.sequence;
     if let Command::Wait { revision } = &request.command {
-        let Some(controller) = controller else {
+        let Ok(_observer_permit) = observers.try_acquire_owned() else {
+            let response = Response::error(
+                generation.get(),
+                sequence,
+                ErrorCode::Backpressure,
+                "the managed-service endpoint observer limit is full",
+            );
+            let _ = tokio::time::timeout(io_timeout, write_response(&mut stream, &response)).await;
             return;
         };
         let revision = *revision;
@@ -441,7 +488,8 @@ async fn wait_for_revision(
     }
 
     let mut status = controller.subscribe();
-    if status.borrow().revision == revision && status.changed().await.is_err() {
+    let current_revision = status.borrow_and_update().revision;
+    if current_revision == revision && status.changed().await.is_err() {
         return Response::error(
             generation,
             request.sequence,
@@ -688,6 +736,8 @@ fn constant_time_equal(found: &[u8], expected: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceStop};
+    use crate::process::ProcessLaunchSpec;
     use tokio::net::TcpStream;
 
     #[tokio::test]
@@ -698,6 +748,13 @@ mod tests {
         let address = listener.local_addr().expect("test listener address");
         let token = [7_u8; TOKEN_BYTES];
         let generation = NonZeroU64::new(41).expect("generation");
+        let service = ManagedService::launch(ManagedServiceConfig::new(
+            ProcessLaunchSpec::new("/bin/sh").arguments(["-c", "while sleep 30; do :; done"]),
+            generation,
+        ))
+        .await
+        .expect("launch test service");
+        let controller = service.controller.clone();
         let (inbound, _queued) = mpsc::channel(1);
         let (unused_response, _) = oneshot::channel();
         inbound
@@ -719,9 +776,10 @@ mod tests {
                     generation,
                     io_timeout: Duration::from_secs(1),
                     inbound,
-                    controller: None,
+                    controller,
+                    observers: Arc::new(Semaphore::new(1)),
                     shutdown: watch::channel(false).1,
-                    _permit: permit,
+                    _connection_permit: permit,
                 },
             )
             .await;
@@ -757,6 +815,12 @@ mod tests {
             }
         ));
         server.await.expect("join test server");
+        service
+            .controller
+            .request_stop(ManagedServiceStop::Forced)
+            .await
+            .expect("stop test service");
+        service.completion.await.expect("complete test service");
     }
 
     fn attach_request(generation: NonZeroU64) -> Request {

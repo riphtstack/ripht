@@ -8,7 +8,8 @@ use std::time::Duration;
 use ripht_host::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceOutcome};
 use ripht_host::process::ProcessLaunchSpec;
 use ripht_host::service_endpoint::{
-    Client, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, Health, Observer, Phase,
+    Client, ClientError, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, EndpointError,
+    Health, Observer, Phase,
 };
 use serde_json::{Value, json};
 
@@ -176,9 +177,127 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_only_observer_blocks_until_actor_revision_changes() {
+async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+    let client_identity = json!({"pid": std::process::id(), "start_token": 177});
+    let attached = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        let client_identity = client_identity.clone();
+        move || {
+            raw_exchange(
+                &credentials,
+                json!({
+                    "version": 1, "generation": generation().get(), "client": client_identity,
+                    "sequence": 1, "command": {"kind": "attach", "role": "master"}
+                }),
+            )
+        }
+    })
+    .await
+    .expect("join lifecycle attachment");
+    assert_eq!(attached["result"]["state"]["revision"], 0);
+
+    let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
     let observer = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || -> Result<(), ClientError> {
+            let mut observer = Observer::new(credentials)?;
+            let first = observer.wait_for_change(0)?;
+            let first_revision = first.revision;
+            observed.send(first).expect("receive first observation");
+
+            let second = observer.wait_for_change(first_revision)?;
+            observed.send(second).expect("receive second observation");
+
+            Ok(())
+        }
+    });
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), observations.recv())
+            .await
+            .is_err(),
+        "observer returned before the first state change"
+    );
+
+    let ready = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        let client_identity = client_identity.clone();
+        move || {
+            raw_exchange(
+                &credentials,
+                json!({
+                    "version": 1, "generation": generation().get(), "client": client_identity,
+                    "sequence": 2, "command": {"kind": "ready"}
+                }),
+            )
+        }
+    })
+    .await
+    .expect("join lifecycle readiness");
+    let first = tokio::time::timeout(Duration::from_secs(1), observations.recv())
+        .await
+        .expect("first observer wake deadline")
+        .expect("first observed state");
+
+    assert_eq!(
+        first.revision,
+        ready["result"]["state"]["revision"]
+            .as_u64()
+            .expect("ready revision")
+    );
+    assert_eq!(first.phase, Phase::Ready);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), observations.recv())
+            .await
+            .is_err(),
+        "the delivered revision was not marked seen before the next wait"
+    );
+
+    let healthy = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || {
+            raw_exchange(
+                &credentials,
+                json!({
+                    "version": 1, "generation": generation().get(), "client": client_identity,
+                    "sequence": 3, "command": {
+                        "kind": "health", "health": {"kind": "healthy"}
+                    }
+                }),
+            )
+        }
+    })
+    .await
+    .expect("join lifecycle health");
+    let second = tokio::time::timeout(Duration::from_secs(1), observations.recv())
+        .await
+        .expect("second observer wake deadline")
+        .expect("second observed state");
+
+    assert_eq!(
+        second.revision,
+        healthy["result"]["state"]["revision"]
+            .as_u64()
+            .expect("healthy revision")
+    );
+    assert_eq!(second.health, Health::Healthy);
+    observer
+        .await
+        .expect("join consecutive observer")
+        .expect("complete consecutive observer");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_capacity_leaves_lifecycle_control_available() {
+    let config = EndpointConfig::default()
+        .connection_limit(NonZeroUsize::new(2).expect("connection limit"))
+        .observer_limit(NonZeroUsize::new(1).expect("observer limit"));
+    let (service, endpoint, credentials) = fixture(config).await;
+    let pending = tokio::task::spawn_blocking({
         let credentials = credentials.clone();
         move || {
             let mut observer = Observer::new(credentials)?;
@@ -188,32 +307,93 @@ async fn read_only_observer_blocks_until_actor_revision_changes() {
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(
-        !observer.is_finished(),
-        "observer returned without a state change"
+        !pending.is_finished(),
+        "first observer did not remain pending"
     );
 
-    let ready = tokio::task::spawn_blocking({
+    let (mut client, attached) = tokio::task::spawn_blocking({
+        let credentials = credentials.clone();
+        move || Client::attach(credentials, "master")
+    })
+    .await
+    .expect("join lifecycle attachment")
+    .expect("attach lifecycle client at observer capacity");
+    assert_eq!(attached.revision, 0);
+    assert!(!pending.is_finished(), "attachment woke the observer");
+
+    let refused = tokio::task::spawn_blocking({
         let credentials = credentials.clone();
         move || {
-            let (mut client, attached) = Client::attach(credentials, "master")?;
-            assert_eq!(attached.revision, 0);
-            client.report_ready()
+            raw_exchange(
+                &credentials,
+                json!({
+                    "version": 1, "generation": generation().get(),
+                    "client": {"pid": std::process::id(), "start_token": 188},
+                    "sequence": 1, "command": {"kind": "wait", "revision": 0}
+                }),
+            )
         }
     })
     .await
-    .expect("join lifecycle client")
-    .expect("publish readiness");
-    let changed = tokio::time::timeout(Duration::from_secs(1), observer)
-        .await
-        .expect("observer wake deadline")
-        .expect("join observer")
-        .expect("observe changed lifecycle");
+    .expect("join excess observer");
+    assert_error(&refused, "backpressure");
 
-    assert_eq!(changed.revision, ready.revision);
-    assert_eq!(changed.phase, Phase::Ready);
+    let ready = tokio::task::spawn_blocking(move || client.report_ready())
+        .await
+        .expect("join lifecycle control")
+        .expect("report readiness at observer capacity");
+    assert_eq!(ready.phase, Phase::Ready);
+    let observed = tokio::time::timeout(Duration::from_secs(1), pending)
+        .await
+        .expect("pending observer wake deadline")
+        .expect("join pending observer")
+        .expect("wake pending observer");
+    assert_eq!(observed.revision, ready.revision);
 
     stop(service).await;
     endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn endpoint_shutdown_releases_a_real_pending_observer() {
+    let config = EndpointConfig::default()
+        .connection_limit(NonZeroUsize::new(2).expect("connection limit"))
+        .observer_limit(NonZeroUsize::new(1).expect("observer limit"));
+    let (service, endpoint, credentials) = fixture(config).await;
+    let observer = tokio::task::spawn_blocking(move || {
+        let mut observer = Observer::new(credentials)?;
+        observer.wait_for_change(0)
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!observer.is_finished(), "observer did not remain pending");
+    tokio::time::timeout(Duration::from_secs(1), endpoint.shutdown())
+        .await
+        .expect("endpoint shutdown deadline");
+    let result = tokio::time::timeout(Duration::from_secs(1), observer)
+        .await
+        .expect("observer shutdown deadline")
+        .expect("join shutdown observer");
+    assert!(matches!(result, Err(ClientError::Transport(_))));
+
+    stop(service).await;
+}
+
+#[tokio::test]
+async fn observer_limit_must_leave_a_connection_slot_before_binding() {
+    let config = EndpointConfig::default()
+        .connection_limit(NonZeroUsize::new(2).expect("connection limit"))
+        .observer_limit(NonZeroUsize::new(2).expect("observer limit"));
+    let error = match Endpoint::reserve(generation(), config).await {
+        Ok(_) => panic!("invalid observer limit reserved an endpoint"),
+        Err(error) => error,
+    };
+
+    assert!(matches!(&error, EndpointError::ObserverLimit { .. }));
+    assert_eq!(
+        error.to_string(),
+        "managed-service observer limit 2 must be lower than connection limit 2"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
