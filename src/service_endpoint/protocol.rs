@@ -410,3 +410,29 @@ fn validate_detail(kind: &'static str, detail: &str) -> Result<(), ProtocolError
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn attach_request_has_a_stable_versioned_wire_shape() {
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            generation: 41,
+            client: ClientIdentity {
+                pid: 72,
+                start_token: 93,
+            },
+            sequence: 1,
+            command: Command::Attach {
+                role: "event_worker".to_string(),
+            },
+        };
+
+        assert_eq!(
+            serde_json::to_string(&request).expect("serialize attach request"),
+            r#"{"version":1,"generation":41,"client":{"pid":72,"start_token":93},"sequence":1,"command":{"kind":"attach","role":"event_worker"}}"#,
+        );
+    }
+}

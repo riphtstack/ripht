@@ -561,3 +561,89 @@ fn constant_time_equal(found: &[u8], expected: &[u8]) -> bool {
         })
         == 0
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[tokio::test]
+    async fn full_ingress_queue_returns_typed_backpressure() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind test listener");
+        let address = listener.local_addr().expect("test listener address");
+        let token = [7_u8; TOKEN_BYTES];
+        let generation = NonZeroU64::new(41).expect("generation");
+        let (inbound, _queued) = mpsc::channel(1);
+        let (unused_response, _) = oneshot::channel();
+        inbound
+            .try_send(Inbound {
+                request: attach_request(generation),
+                response: unused_response,
+            })
+            .expect("fill ingress queue");
+        let permit = Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("connection permit");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept test client");
+            handle_connection(
+                stream,
+                token,
+                generation,
+                Duration::from_secs(1),
+                inbound,
+                permit,
+            )
+            .await;
+        });
+        let mut client = TcpStream::connect(address)
+            .await
+            .expect("connect test client");
+        client.write_all(MAGIC).await.expect("write magic");
+        client.write_all(&token).await.expect("write token");
+        let request = serde_json::to_vec(&attach_request(generation)).expect("encode request");
+        client
+            .write_all(&(request.len() as u32).to_be_bytes())
+            .await
+            .expect("write request length");
+        client.write_all(&request).await.expect("write request");
+
+        let mut length = [0_u8; 4];
+        client
+            .read_exact(&mut length)
+            .await
+            .expect("read response length");
+        let mut response = vec![0_u8; u32::from_be_bytes(length) as usize];
+        client
+            .read_exact(&mut response)
+            .await
+            .expect("read response");
+        let response: Response = serde_json::from_slice(&response).expect("decode response");
+        assert!(matches!(
+            response.result,
+            super::super::protocol::ResponseResult::Error {
+                code: ErrorCode::Backpressure,
+                ..
+            }
+        ));
+        server.await.expect("join test server");
+    }
+
+    fn attach_request(generation: NonZeroU64) -> Request {
+        Request {
+            version: PROTOCOL_VERSION,
+            generation: generation.get(),
+            client: ClientIdentity {
+                pid: 72,
+                start_token: 93,
+            },
+            sequence: 1,
+            command: Command::Attach {
+                role: "event_worker".to_string(),
+            },
+        }
+    }
+}
