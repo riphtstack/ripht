@@ -109,13 +109,29 @@ pub enum ProcessOutputStream {
     Stderr,
 }
 
-/// One byte-preserving line from an owned child.
+/// How one captured output record ended.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessOutputTerminator {
+    /// The stream ended without a terminator.
+    None,
+    /// Line feed (`\n`).
+    Lf,
+    /// Carriage return (`\r`).
+    Cr,
+    /// Carriage return followed by line feed (`\r\n`).
+    CrLf,
+    /// The content reached the bounded record size and continues separately.
+    Chunk,
+}
+
+/// One byte-preserving output record from an owned child.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProcessOutputLine {
     sequence: u64,
     stream: ProcessOutputStream,
     elapsed: Duration,
     bytes: Vec<u8>,
+    terminator: ProcessOutputTerminator,
 }
 
 impl ProcessOutputLine {
@@ -137,6 +153,11 @@ impl ProcessOutputLine {
     /// Returns the exact captured bytes without a line terminator.
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
+    }
+
+    /// Returns the exact terminator observed after the content bytes.
+    pub fn terminator(&self) -> ProcessOutputTerminator {
+        self.terminator
     }
 }
 
@@ -734,7 +755,6 @@ impl Capture {
 #[derive(Default)]
 struct Transcript {
     lines: VecDeque<ProcessOutputLine>,
-    kept: u64,
     dropped: u64,
     bytes: usize,
     revision: u64,
@@ -746,6 +766,7 @@ impl Transcript {
         stream: ProcessOutputStream,
         elapsed: Duration,
         bytes: Vec<u8>,
+        terminator: ProcessOutputTerminator,
     ) -> ProcessOutputActivity {
         self.revision = self.revision.saturating_add(1);
         if self.lines.len() >= MAX_TRANSCRIPT_LINES
@@ -757,12 +778,12 @@ impl Transcript {
             };
         }
         self.bytes += bytes.len();
-        self.kept = self.kept.saturating_add(1);
         self.lines.push_back(ProcessOutputLine {
-            sequence: self.kept,
+            sequence: self.revision,
             stream,
             elapsed,
             bytes,
+            terminator,
         });
 
         ProcessOutputActivity {
@@ -799,8 +820,7 @@ fn read_lines(
     cancel: &child_output::CancelWatch,
 ) -> io::Result<()> {
     let mut buffer = [0_u8; 8 * 1024];
-    let mut partial = Vec::new();
-    let mut absorb_newline = false;
+    let mut framer = OutputFramer::default();
 
     loop {
         let read = match source.read(&mut buffer) {
@@ -818,33 +838,78 @@ fn read_lines(
             break;
         }
 
-        for &byte in &buffer[..read] {
-            if absorb_newline {
-                absorb_newline = false;
+        framer.push(&buffer[..read], |bytes, terminator| {
+            record(transcript, activity, stream, launched, bytes, terminator);
+        });
+    }
+    framer.finish(|bytes, terminator| {
+        record(transcript, activity, stream, launched, bytes, terminator);
+    });
+
+    Ok(())
+}
+
+enum FramingState {
+    Content(Vec<u8>),
+    PendingCr(Vec<u8>),
+}
+
+struct OutputFramer {
+    state: FramingState,
+}
+
+impl Default for OutputFramer {
+    fn default() -> Self {
+        Self {
+            state: FramingState::Content(Vec::new()),
+        }
+    }
+}
+
+impl OutputFramer {
+    fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(Vec<u8>, ProcessOutputTerminator)) {
+        for &byte in bytes {
+            if matches!(self.state, FramingState::PendingCr(_)) {
+                let content = self.take_content();
                 if byte == b'\n' {
+                    emit(content, ProcessOutputTerminator::CrLf);
                     continue;
                 }
+                emit(content, ProcessOutputTerminator::Cr);
             }
-            match byte {
-                b'\n' => record(transcript, activity, stream, launched, &mut partial),
-                b'\r' => {
-                    record(transcript, activity, stream, launched, &mut partial);
-                    absorb_newline = true;
-                }
-                _ => {
-                    partial.push(byte);
-                    if partial.len() >= MAX_LINE_BYTES {
-                        record(transcript, activity, stream, launched, &mut partial);
+
+            match &mut self.state {
+                FramingState::Content(content) => match byte {
+                    b'\n' => emit(std::mem::take(content), ProcessOutputTerminator::Lf),
+                    b'\r' => {
+                        let content = std::mem::take(content);
+                        self.state = FramingState::PendingCr(content);
                     }
-                }
+                    _ => {
+                        content.push(byte);
+                        if content.len() == MAX_LINE_BYTES {
+                            emit(std::mem::take(content), ProcessOutputTerminator::Chunk);
+                        }
+                    }
+                },
+                FramingState::PendingCr(_) => unreachable!("pending CR was resolved above"),
             }
         }
     }
-    if !partial.is_empty() {
-        record(transcript, activity, stream, launched, &mut partial);
+
+    fn finish(&mut self, mut emit: impl FnMut(Vec<u8>, ProcessOutputTerminator)) {
+        match std::mem::replace(&mut self.state, FramingState::Content(Vec::new())) {
+            FramingState::Content(content) if content.is_empty() => {}
+            FramingState::Content(content) => emit(content, ProcessOutputTerminator::None),
+            FramingState::PendingCr(content) => emit(content, ProcessOutputTerminator::Cr),
+        }
     }
 
-    Ok(())
+    fn take_content(&mut self) -> Vec<u8> {
+        match std::mem::replace(&mut self.state, FramingState::Content(Vec::new())) {
+            FramingState::Content(content) | FramingState::PendingCr(content) => content,
+        }
+    }
 }
 
 fn record(
@@ -852,11 +917,11 @@ fn record(
     activity: &watch::Sender<ProcessOutputActivity>,
     stream: ProcessOutputStream,
     launched: Instant,
-    partial: &mut Vec<u8>,
+    bytes: Vec<u8>,
+    terminator: ProcessOutputTerminator,
 ) {
-    let bytes = std::mem::take(partial);
     if let Ok(mut transcript) = transcript.lock() {
-        let next = transcript.push(stream, launched.elapsed(), bytes);
+        let next = transcript.push(stream, launched.elapsed(), bytes, terminator);
         drop(transcript);
         activity.send_replace(next);
     }
@@ -935,6 +1000,19 @@ mod tests {
             .lines
     }
 
+    fn framed(chunks: &[&[u8]]) -> Vec<(Vec<u8>, ProcessOutputTerminator)> {
+        let mut records = Vec::new();
+        let mut framer = OutputFramer::default();
+        for chunk in chunks {
+            framer.push(chunk, |bytes, terminator| {
+                records.push((bytes, terminator));
+            });
+        }
+        framer.finish(|bytes, terminator| records.push((bytes, terminator)));
+
+        records
+    }
+
     #[test]
     fn launch_capture_wait_and_drain_are_one_owned_transaction() {
         let registry = OwnedProcessRegistry::default();
@@ -1000,17 +1078,93 @@ mod tests {
     }
 
     #[test]
-    fn framing_preserves_partial_carriage_return_and_non_utf8_lines() {
-        let lines = captured(r"printf 'unterminated\ra\r\nb\na\377b\n'");
-        let bytes: Vec<&[u8]> = lines.iter().map(ProcessOutputLine::bytes).collect();
+    fn framing_classifies_lf_cr_and_crlf() {
+        assert_eq!(
+            framed(&[b"lf\ncr\rcrlf\r\n"]),
+            vec![
+                (b"lf".to_vec(), ProcessOutputTerminator::Lf),
+                (b"cr".to_vec(), ProcessOutputTerminator::Cr),
+                (b"crlf".to_vec(), ProcessOutputTerminator::CrLf),
+            ]
+        );
+    }
+
+    #[test]
+    fn framing_classifies_crlf_split_across_reads() {
+        assert_eq!(
+            framed(&[b"split\r", b"\nnext\n"]),
+            vec![
+                (b"split".to_vec(), ProcessOutputTerminator::CrLf),
+                (b"next".to_vec(), ProcessOutputTerminator::Lf),
+            ]
+        );
+    }
+
+    #[test]
+    fn framing_preserves_empty_records() {
+        assert_eq!(
+            framed(&[b"\n\r\r\n"]),
+            vec![
+                (Vec::new(), ProcessOutputTerminator::Lf),
+                (Vec::new(), ProcessOutputTerminator::Cr),
+                (Vec::new(), ProcessOutputTerminator::CrLf),
+            ]
+        );
+    }
+
+    #[test]
+    fn framing_preserves_eof_without_terminator_and_non_utf8_bytes() {
+        assert_eq!(
+            framed(&[b"a\xffb"]),
+            vec![(b"a\xffb".to_vec(), ProcessOutputTerminator::None,)]
+        );
+    }
+
+    #[test]
+    fn framing_emits_exact_size_chunks_without_an_extra_eof_record() {
+        let content = vec![b'x'; MAX_LINE_BYTES];
+        let mut records = Vec::new();
+        let mut framer = OutputFramer::default();
+
+        framer.push(&content, |bytes, terminator| {
+            records.push((bytes, terminator));
+        });
+        assert_eq!(
+            records,
+            vec![(content.clone(), ProcessOutputTerminator::Chunk)]
+        );
+
+        framer.finish(|bytes, terminator| records.push((bytes, terminator)));
+        assert_eq!(records, vec![(content, ProcessOutputTerminator::Chunk)]);
+    }
+
+    #[test]
+    fn exact_size_chunk_keeps_a_following_terminator_separate() {
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.push(b'\n');
+        let records = framed(&[&input]);
+
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0.len(), MAX_LINE_BYTES);
+        assert_eq!(records[0].1, ProcessOutputTerminator::Chunk);
+        assert_eq!(records[1], (Vec::new(), ProcessOutputTerminator::Lf));
+    }
+
+    #[test]
+    fn captured_records_expose_raw_bytes_and_terminators_separately() {
+        let lines = captured(r"printf 'unterminated\ra\r\nb\na\377b'");
+        let records: Vec<(&[u8], ProcessOutputTerminator)> = lines
+            .iter()
+            .map(|line| (line.bytes(), line.terminator()))
+            .collect();
 
         assert_eq!(
-            bytes,
+            records,
             vec![
-                b"unterminated".as_slice(),
-                b"a".as_slice(),
-                b"b".as_slice(),
-                b"a\xffb".as_slice(),
+                (b"unterminated".as_slice(), ProcessOutputTerminator::Cr),
+                (b"a".as_slice(), ProcessOutputTerminator::CrLf),
+                (b"b".as_slice(), ProcessOutputTerminator::Lf),
+                (b"a\xffb".as_slice(), ProcessOutputTerminator::None),
             ]
         );
     }
@@ -1094,6 +1248,7 @@ mod tests {
                 ProcessOutputStream::Stdout,
                 Duration::from_nanos(index as u64),
                 b"0123456789".to_vec(),
+                ProcessOutputTerminator::Lf,
             );
         }
 
@@ -1102,5 +1257,47 @@ mod tests {
         assert_eq!(transcript.bytes, MAX_TRANSCRIPT_LINES * 10);
         assert_eq!(transcript.drain(4).len(), 4);
         assert_eq!(transcript.bytes, (MAX_TRANSCRIPT_LINES - 4) * 10);
+    }
+
+    #[test]
+    fn transcript_byte_bound_preserves_sequence_gaps_after_drops() {
+        let mut transcript = Transcript::default();
+        let chunks = MAX_TRANSCRIPT_BYTES / MAX_LINE_BYTES;
+        for _ in 0..chunks {
+            transcript.push(
+                ProcessOutputStream::Stdout,
+                Duration::ZERO,
+                vec![b'x'; MAX_LINE_BYTES],
+                ProcessOutputTerminator::Chunk,
+            );
+        }
+
+        transcript.push(
+            ProcessOutputStream::Stderr,
+            Duration::ZERO,
+            vec![b'x'],
+            ProcessOutputTerminator::None,
+        );
+
+        assert_eq!(transcript.bytes, MAX_TRANSCRIPT_BYTES);
+        assert_eq!(transcript.dropped, 1);
+        assert_eq!(transcript.drain(usize::MAX).len(), chunks);
+
+        transcript.push(
+            ProcessOutputStream::Stderr,
+            Duration::from_secs(1),
+            b"after-drop".to_vec(),
+            ProcessOutputTerminator::None,
+        );
+
+        let last = transcript
+            .lines
+            .back()
+            .expect("retained record after drops");
+        assert_eq!(last.sequence(), (chunks + 2) as u64);
+        assert_eq!(last.stream(), ProcessOutputStream::Stderr);
+        assert_eq!(last.elapsed(), Duration::from_secs(1));
+        assert_eq!(last.bytes(), b"after-drop");
+        assert_eq!(last.terminator(), ProcessOutputTerminator::None);
     }
 }
