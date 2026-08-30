@@ -57,7 +57,8 @@ impl ServiceState {
                 revision: 0,
                 readiness: ManagedServiceReadiness::Pending,
                 health: ManagedServiceHealth::Unknown,
-                deadline: None,
+                stop_deadline: None,
+                kill_deadline: None,
                 forced: false,
                 outcome: None,
             },
@@ -98,7 +99,7 @@ impl ServiceState {
             ServiceEvent::ChildExited(exit) => self.child_exited(exit),
         }
 
-        self.status.deadline = self.next_deadline();
+        self.sync_deadlines();
         if self.status != before {
             self.status.revision = before.revision.saturating_add(1);
         }
@@ -112,10 +113,8 @@ impl ServiceState {
         }
 
         let revision = self.status.revision.saturating_add(1);
-        self.stop_at = None;
-        self.kill_at = None;
+        self.clear_deadlines();
         self.status.phase = ManagedServicePhase::Failed;
-        self.status.deadline = None;
         self.status.outcome = Some(ManagedServiceOutcome::Failed { message });
         self.status.revision = revision;
     }
@@ -234,8 +233,7 @@ impl ServiceState {
             return;
         }
 
-        self.stop_at = None;
-        self.kill_at = None;
+        self.clear_deadlines();
         let outcome = match &self.status.readiness {
             ManagedServiceReadiness::Refused(refusal) => ManagedServiceOutcome::Refused {
                 refusal: refusal.clone(),
@@ -253,6 +251,17 @@ impl ServiceState {
             ManagedServicePhase::Failed
         };
         self.status.outcome = Some(outcome);
+    }
+
+    fn sync_deadlines(&mut self) {
+        self.status.stop_deadline = self.stop_at;
+        self.status.kill_deadline = self.kill_at;
+    }
+
+    fn clear_deadlines(&mut self) {
+        self.stop_at = None;
+        self.kill_at = None;
+        self.sync_deadlines();
     }
 }
 
@@ -303,6 +312,15 @@ mod tests {
             }),
             vec![ServiceAction::SignalRoot(ProcessSignal::Urgent)]
         );
+        assert_eq!(
+            state.status().stop_deadline,
+            Some(now + std::time::Duration::from_secs(2))
+        );
+        assert_eq!(
+            state.status().kill_deadline,
+            Some(now + std::time::Duration::from_secs(4))
+        );
+        let initial_revision = state.status().revision;
         assert!(
             state
                 .reduce(ServiceEvent::Drain {
@@ -310,6 +328,20 @@ mod tests {
                     kill_at: Some(now + std::time::Duration::from_secs(5)),
                 })
                 .is_empty()
+        );
+        assert_eq!(state.status().revision, initial_revision);
+        assert!(
+            state
+                .reduce(ServiceEvent::Drain {
+                    stop_at: Some(now + std::time::Duration::from_secs(3)),
+                    kill_at: Some(now + std::time::Duration::from_secs(3)),
+                })
+                .is_empty()
+        );
+        assert_eq!(state.status().revision, initial_revision + 1);
+        assert_eq!(
+            state.status().kill_deadline,
+            Some(now + std::time::Duration::from_secs(3))
         );
         assert_eq!(
             state.reduce(ServiceEvent::Deadline(
@@ -319,7 +351,7 @@ mod tests {
         );
         assert_eq!(
             state.reduce(ServiceEvent::Deadline(
-                now + std::time::Duration::from_secs(4)
+                now + std::time::Duration::from_secs(3)
             )),
             vec![ServiceAction::SignalTree(ProcessSignal::Kill)]
         );
@@ -347,6 +379,11 @@ mod tests {
 
         assert!(state.reduce(ServiceEvent::AcceptStop).is_empty());
         assert_eq!(state.status().phase, ManagedServicePhase::Stopping);
+        assert_eq!(state.status().stop_deadline, None);
+        assert_eq!(
+            state.status().kill_deadline,
+            Some(now + std::time::Duration::from_secs(4))
+        );
         assert_eq!(
             state.next_deadline(),
             Some(now + std::time::Duration::from_secs(4))
@@ -388,5 +425,24 @@ mod tests {
             state.status().outcome.as_ref(),
             Some(ManagedServiceOutcome::Refused { refusal: found, .. }) if found == &refusal
         ));
+        assert_eq!(state.status().stop_deadline, None);
+        assert_eq!(state.status().kill_deadline, None);
+    }
+
+    #[test]
+    fn lifecycle_failure_clears_both_deadlines() {
+        let mut state = state();
+        let now = Instant::now();
+        state.reduce(ServiceEvent::Ready);
+        state.reduce(ServiceEvent::Drain {
+            stop_at: Some(now + std::time::Duration::from_secs(2)),
+            kill_at: Some(now + std::time::Duration::from_secs(4)),
+        });
+
+        state.fail("observer failed".to_string());
+
+        assert_eq!(state.status().phase, ManagedServicePhase::Failed);
+        assert_eq!(state.status().stop_deadline, None);
+        assert_eq!(state.status().kill_deadline, None);
     }
 }

@@ -13,7 +13,7 @@ pub(super) const MAGIC: &[u8; 8] = b"RIPHTMS1";
 pub(super) const TOKEN_BYTES: usize = 32;
 pub(super) const PREFACE_BYTES: usize = MAGIC.len() + TOKEN_BYTES;
 pub(super) const FRAME_LIMIT: usize = 16 * 1024;
-pub(super) const PROTOCOL_VERSION: u16 = 1;
+pub(super) const PROTOCOL_VERSION: u16 = 2;
 const MAX_ROLE_BYTES: usize = 64;
 const MAX_DETAIL_BYTES: usize = 512;
 
@@ -171,7 +171,7 @@ pub(super) enum ErrorCode {
 }
 
 /// Process-authority-free lifecycle projection returned to a child.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct Snapshot {
     /// Endpoint generation.
     pub generation: u64,
@@ -183,24 +183,71 @@ pub struct Snapshot {
     pub readiness: Readiness,
     /// Latest accepted health fact.
     pub health: Health,
-    /// Remaining duration to the nearest deadline when one is armed.
-    pub deadline_after_ms: Option<u64>,
+    /// Remaining duration before drain escalates to graceful stop.
+    pub stop_after_ms: Option<u64>,
+    /// Remaining duration before the exact process tree is forced to stop.
+    pub kill_after_ms: Option<u64>,
     /// Whether teardown reached forced process termination.
     pub forced: bool,
     /// Terminal meaning when the phase is terminal.
     pub outcome: Option<Outcome>,
 }
 
+impl<'de> Deserialize<'de> for Snapshot {
+    fn deserialize<Deserializer>(deserializer: Deserializer) -> Result<Self, Deserializer::Error>
+    where
+        Deserializer: serde::Deserializer<'de>,
+    {
+        let wire = SnapshotWire::deserialize(deserializer)?;
+        let stop_after_ms = wire
+            .stop_after_ms
+            .ok_or_else(|| serde::de::Error::missing_field("stop_after_ms"))?;
+        let kill_after_ms = wire
+            .kill_after_ms
+            .ok_or_else(|| serde::de::Error::missing_field("kill_after_ms"))?;
+
+        Ok(Self {
+            generation: wire.generation,
+            phase: wire.phase,
+            revision: wire.revision,
+            readiness: wire.readiness,
+            health: wire.health,
+            stop_after_ms,
+            kill_after_ms,
+            forced: wire.forced,
+            outcome: wire.outcome,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotWire {
+    generation: u64,
+    phase: Phase,
+    revision: u64,
+    readiness: Readiness,
+    health: Health,
+    #[serde(default, deserialize_with = "deserialize_present_millis")]
+    stop_after_ms: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "deserialize_present_millis")]
+    kill_after_ms: Option<Option<u64>>,
+    forced: bool,
+    outcome: Option<Outcome>,
+}
+
+fn deserialize_present_millis<'de, Deserializer>(
+    deserializer: Deserializer,
+) -> Result<Option<Option<u64>>, Deserializer::Error>
+where
+    Deserializer: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
 impl Snapshot {
     pub(super) fn from_status(status: &ManagedServiceStatus) -> Self {
-        let deadline_after_ms = status.deadline.map(|deadline| {
-            u64::try_from(
-                deadline
-                    .saturating_duration_since(tokio::time::Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u64::MAX)
-        });
+        let now = tokio::time::Instant::now();
 
         Self {
             generation: status.generation.get(),
@@ -208,11 +255,21 @@ impl Snapshot {
             revision: status.revision,
             readiness: (&status.readiness).into(),
             health: (&status.health).into(),
-            deadline_after_ms,
+            stop_after_ms: remaining_millis(status.stop_deadline, now),
+            kill_after_ms: remaining_millis(status.kill_deadline, now),
             forced: status.forced,
             outcome: status.outcome.as_ref().map(Into::into),
         }
     }
+}
+
+fn remaining_millis(
+    deadline: Option<tokio::time::Instant>,
+    now: tokio::time::Instant,
+) -> Option<u64> {
+    deadline.map(|deadline| {
+        u64::try_from(deadline.saturating_duration_since(now).as_millis()).unwrap_or(u64::MAX)
+    })
 }
 
 /// Public lifecycle phase without supervisor or process authority.
@@ -438,7 +495,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&request).expect("serialize attach request"),
-            r#"{"version":1,"generation":41,"client":{"pid":72,"start_token":93},"sequence":1,"command":{"kind":"attach","role":"event_worker"}}"#,
+            r#"{"version":2,"generation":41,"client":{"pid":72,"start_token":93},"sequence":1,"command":{"kind":"attach","role":"event_worker"}}"#,
         );
     }
 
@@ -457,7 +514,67 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&request).expect("serialize accept-stop request"),
-            r#"{"version":1,"generation":41,"client":{"pid":72,"start_token":93},"sequence":4,"command":{"kind":"accept_stop"}}"#,
+            r#"{"version":2,"generation":41,"client":{"pid":72,"start_token":93},"sequence":4,"command":{"kind":"accept_stop"}}"#,
+        );
+    }
+
+    #[test]
+    fn state_response_has_distinct_deadline_fields() {
+        let response = Response::state(
+            41,
+            5,
+            Snapshot {
+                generation: 41,
+                phase: Phase::Draining,
+                revision: 3,
+                readiness: Readiness::Ready,
+                health: Health::Healthy,
+                stop_after_ms: Some(125),
+                kill_after_ms: Some(500),
+                forced: false,
+                outcome: None,
+            },
+        );
+
+        assert_eq!(
+            serde_json::to_string(&response).expect("serialize state response"),
+            r#"{"version":2,"generation":41,"sequence":5,"result":{"kind":"state","state":{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"forced":false,"outcome":null}}}"#,
+        );
+    }
+
+    #[test]
+    fn snapshot_requires_both_deadline_fields() {
+        let missing_stop = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"kill_after_ms":500,"forced":false,"outcome":null}"#;
+        let missing_kill = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"forced":false,"outcome":null}"#;
+
+        let stop_error = serde_json::from_str::<Snapshot>(missing_stop)
+            .expect_err("snapshot without stop deadline field");
+        let kill_error = serde_json::from_str::<Snapshot>(missing_kill)
+            .expect_err("snapshot without kill deadline field");
+
+        assert!(
+            stop_error
+                .to_string()
+                .contains("missing field `stop_after_ms`")
+        );
+        assert!(
+            kill_error
+                .to_string()
+                .contains("missing field `kill_after_ms`")
+        );
+    }
+
+    #[test]
+    fn snapshot_refuses_the_legacy_deadline_field() {
+        let legacy = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"deadline_after_ms":125,"forced":false,"outcome":null}"#;
+
+        let error = serde_json::from_str::<Snapshot>(legacy)
+            .expect_err("snapshot with legacy deadline field");
+
+        assert!(
+            error
+                .to_string()
+                .contains("unknown field `deadline_after_ms`")
         );
     }
 }

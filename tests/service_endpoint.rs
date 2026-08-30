@@ -78,23 +78,30 @@ async fn public_client_attaches_reconnects_and_drives_typed_lifecycle() {
 async fn accepted_stop_cancels_soft_signal_but_keeps_hard_deadline() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
 
-    let accepted = tokio::task::spawn_blocking(move || {
+    let (draining, accepted) = tokio::task::spawn_blocking(move || {
         let (mut client, _) = Client::attach(credentials, "event_worker")?;
         client.report_ready()?;
-        client.request_drain(
+        let draining = client.request_drain(
             Some(Duration::from_millis(50)),
             Some(Duration::from_millis(250)),
         )?;
-        client.accept_stop()
+        let accepted = client.accept_stop()?;
+
+        Ok::<_, ClientError>((draining, accepted))
     })
     .await
     .expect("join endpoint client")
     .expect("accept managed stop");
+    assert_eq!(draining.phase, Phase::Draining);
+    let stop_after_ms = draining.stop_after_ms.expect("graceful deadline");
+    let kill_after_ms = draining.kill_after_ms.expect("forced deadline");
+    assert!(kill_after_ms > stop_after_ms);
     assert_eq!(accepted.phase, Phase::Stopping);
     assert!(!accepted.forced);
+    assert_eq!(accepted.stop_after_ms, None);
     assert!(
         accepted
-            .deadline_after_ms
+            .kill_after_ms
             .is_some_and(|remaining| remaining > 50)
     );
 
@@ -134,7 +141,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 1, "generation": generation().get(), "client": client,
+                    "version": 2, "generation": generation().get(), "client": client,
                     "sequence": 1, "command": {"kind": "attach", "role": "event_worker"}
                 }),
             )
@@ -155,7 +162,7 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 1, "generation": generation().get(),
+                    "version": 2, "generation": generation().get(),
                     "client": {"pid": std::process::id(), "start_token": 991},
                     "sequence": 2, "command": {"kind": "observe"}
                 }),
@@ -187,7 +194,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 1, "generation": generation().get(), "client": client_identity,
+                    "version": 2, "generation": generation().get(), "client": client_identity,
                     "sequence": 1, "command": {"kind": "attach", "role": "master"}
                 }),
             )
@@ -227,7 +234,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 1, "generation": generation().get(), "client": client_identity,
+                    "version": 2, "generation": generation().get(), "client": client_identity,
                     "sequence": 2, "command": {"kind": "ready"}
                 }),
             )
@@ -260,7 +267,7 @@ async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 1, "generation": generation().get(), "client": client_identity,
+                    "version": 2, "generation": generation().get(), "client": client_identity,
                     "sequence": 3, "command": {
                         "kind": "health", "health": {"kind": "healthy"}
                     }
@@ -327,7 +334,7 @@ async fn observer_capacity_leaves_lifecycle_control_available() {
             raw_exchange(
                 &credentials,
                 json!({
-                    "version": 1, "generation": generation().get(),
+                    "version": 2, "generation": generation().get(),
                     "client": {"pid": std::process::id(), "start_token": 188},
                     "sequence": 1, "command": {"kind": "wait", "revision": 0}
                 }),
@@ -423,6 +430,32 @@ async fn authentication_precedes_length_and_frame_parsing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn protocol_v1_is_refused_with_a_typed_error() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    let response = tokio::task::spawn_blocking(move || {
+        raw_exchange(
+            &credentials,
+            json!({
+                "version": 1,
+                "generation": generation().get(),
+                "client": {"pid": std::process::id(), "start_token": 1},
+                "sequence": 1,
+                "command": {"kind": "attach", "role": "master"}
+            }),
+        )
+    })
+    .await
+    .expect("join version-one client");
+
+    assert_eq!(response["version"], 2);
+    assert_error(&response, "wrong_version");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn framing_version_generation_and_message_failures_are_typed_and_bounded() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
 
@@ -430,7 +463,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
         let wrong_version = raw_exchange(
             &credentials,
             json!({
-                "version": 2,
+                "version": 3,
                 "generation": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 1},
                 "sequence": 1,
@@ -440,7 +473,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
         let wrong_generation = raw_exchange(
             &credentials,
             json!({
-                "version": 1,
+                "version": 2,
                 "generation": generation().get() + 1,
                 "client": {"pid": std::process::id(), "start_token": 2},
                 "sequence": 1,
@@ -450,7 +483,7 @@ async fn framing_version_generation_and_message_failures_are_typed_and_bounded()
         let unknown = raw_exchange(
             &credentials,
             json!({
-                "version": 1,
+                "version": 2,
                 "generation": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 3},
                 "sequence": 1,
@@ -482,12 +515,12 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
         let attached = raw_exchange(
             &credentials,
             json!({
-                "version": 1, "generation": generation().get(), "client": client,
+                "version": 2, "generation": generation().get(), "client": client,
                 "sequence": 1, "command": {"kind": "attach", "role": "master"}
             }),
         );
         let request = json!({
-            "version": 1, "generation": generation().get(),
+            "version": 2, "generation": generation().get(),
             "client": {"pid": std::process::id(), "start_token": 91},
             "sequence": 2, "command": {"kind": "ready"}
         });
@@ -496,7 +529,7 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
         let stale = raw_exchange(
             &credentials,
             json!({
-                "version": 1, "generation": generation().get(),
+                "version": 2, "generation": generation().get(),
                 "client": {"pid": std::process::id(), "start_token": 91},
                 "sequence": 1, "command": {"kind": "observe"}
             }),
@@ -525,7 +558,7 @@ async fn client_bound_refuses_an_additional_exact_attachment() {
         let _ = raw_exchange(
             &credentials,
             json!({
-                "version": 1, "generation": generation().get(),
+                "version": 2, "generation": generation().get(),
                 "client": {"pid": 10, "start_token": 10},
                 "sequence": 1, "command": {"kind": "attach", "role": "master"}
             }),
@@ -533,7 +566,7 @@ async fn client_bound_refuses_an_additional_exact_attachment() {
         raw_exchange(
             &credentials,
             json!({
-                "version": 1, "generation": generation().get(),
+                "version": 2, "generation": generation().get(),
                 "client": {"pid": 11, "start_token": 11},
                 "sequence": 1, "command": {"kind": "attach", "role": "manager"}
             }),

@@ -189,8 +189,10 @@ pub struct ManagedServiceStatus {
     pub readiness: ManagedServiceReadiness,
     /// Latest accepted health report.
     pub health: ManagedServiceHealth,
-    /// Nearest armed lifecycle deadline.
-    pub deadline: Option<Instant>,
+    /// Deadline for escalating drain into graceful stop.
+    pub stop_deadline: Option<Instant>,
+    /// Deadline for forcing the exact process tree to stop.
+    pub kill_deadline: Option<Instant>,
     /// Whether teardown has escalated to forced process termination.
     pub forced: bool,
     /// Terminal outcome, present only in a terminal phase.

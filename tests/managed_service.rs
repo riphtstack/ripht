@@ -99,7 +99,8 @@ async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
         .await
         .expect("request drain");
     assert_eq!(draining.phase, ManagedServicePhase::Draining);
-    assert!(draining.deadline.is_none());
+    assert!(draining.stop_deadline.is_none());
+    assert!(draining.kill_deadline.is_none());
 
     let completion = tokio::time::timeout(Duration::from_secs(2), service.completion)
         .await
@@ -125,7 +126,7 @@ async fn ready_health_drain_and_reap_are_one_owned_lifecycle() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn nearest_deadline_forces_a_term_ignoring_child_once() {
+async fn kill_deadline_escalates_a_term_ignoring_child_once() {
     let service = ManagedService::launch(configuration(
         "trap '' TERM; printf 'started\\n'; while sleep 30; do :; done",
     ))
@@ -141,7 +142,8 @@ async fn nearest_deadline_forces_a_term_ignoring_child_once() {
         .await
         .expect("request graceful stop");
     assert_eq!(stopping.phase, ManagedServicePhase::Stopping);
-    assert!(stopping.deadline.is_some());
+    assert!(stopping.stop_deadline.is_none());
+    assert!(stopping.kill_deadline.is_some());
 
     let output_controller = controller.clone();
     let output_flood =
@@ -153,6 +155,8 @@ async fn nearest_deadline_forces_a_term_ignoring_child_once() {
         completion.status.outcome,
         Some(ManagedServiceOutcome::Stopped { forced: true, .. })
     ));
+    assert!(completion.status.stop_deadline.is_none());
+    assert!(completion.status.kill_deadline.is_none());
     assert!(
         !completion
             .status
@@ -160,6 +164,45 @@ async fn nearest_deadline_forces_a_term_ignoring_child_once() {
             .is_current()
             .expect("revalidate dropped-controller root")
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn status_preserves_both_deadlines_through_stop_acceptance() {
+    let service = ManagedService::launch(configuration(
+        "trap '' TERM; printf 'started\\n'; while sleep 30; do :; done",
+    ))
+    .await
+    .expect("launch managed service");
+    let controller = service.controller;
+
+    controller.report_ready().await.expect("report ready");
+    let now = tokio::time::Instant::now();
+    let draining = controller
+        .request_drain(ManagedServiceDrain {
+            stop_after: Some(Duration::from_secs(60)),
+            kill_after: Some(Duration::from_secs(120)),
+        })
+        .await
+        .expect("request drain");
+
+    assert_eq!(draining.stop_deadline, Some(now + Duration::from_secs(60)));
+    assert_eq!(draining.kill_deadline, Some(now + Duration::from_secs(120)));
+
+    let accepted = controller.accept_stop().await.expect("accept managed stop");
+
+    assert_eq!(accepted.phase, ManagedServicePhase::Stopping);
+    assert_eq!(accepted.stop_deadline, None);
+    assert_eq!(accepted.kill_deadline, draining.kill_deadline);
+    assert!(accepted.revision > draining.revision);
+
+    controller
+        .request_stop(ManagedServiceStop::Forced)
+        .await
+        .expect("force managed stop");
+    let completion = service.completion.await.expect("forced completion");
+
+    assert_eq!(completion.status.stop_deadline, None);
+    assert_eq!(completion.status.kill_deadline, None);
 }
 
 #[tokio::test]
