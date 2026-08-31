@@ -4,18 +4,18 @@ use std::os::raw::c_void;
 use std::path::PathBuf;
 
 use ripht_php_sapi::native::{
-    ArgInfo, Call, Function, NativeType, PhpValue, ReturnValue,
+    ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{native, CliRequest, RiphtSapi, SapiConfig};
 
 unsafe extern "C" fn zif_ripht_make_data_map(
-    _execute_data: *mut c_void,
+    execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied `return_value` for this active native call;
-    // `respond_with_value` contains Rust panics before returning to PHP.
-    unsafe {
-        native::respond_with_value(return_value, PhpValue::Null, || {
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` contains Rust panics and writes the null fallback.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
             Ok(PhpValue::Map(vec![
                 (b"first".to_vec(), PhpValue::Int(1)),
                 (b"a\0b".to_vec(), PhpValue::string(b"binary")),
@@ -29,24 +29,23 @@ unsafe extern "C" fn zif_ripht_make_data_map(
                     PhpValue::assoc([("key", PhpValue::string(b"value"))]),
                 ),
             ]))
-        });
-    }
+        })
+    };
 }
 
 unsafe extern "C" fn zif_ripht_roundtrip_data_value(
     execute_data: *mut c_void,
     return_value: *mut ReturnValue,
 ) {
-    // SAFETY: PHP supplied both pointers for this active native call;
-    // neither pointer nor any borrowed zval survives the callback.
-    unsafe {
-        native::respond_with_value(return_value, PhpValue::Null, || {
-            let call = Call::try_from_execute_data(execute_data)?;
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` keeps every borrowed zval inside the callback capability.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
             call.expect_argc(1)?;
             call.arg_value(1)?
                 .owned_value()
-        });
-    }
+        })
+    };
 }
 
 static ARGINFO_MAKE: [ArgInfo; 1] =
