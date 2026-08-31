@@ -184,6 +184,52 @@ async fn attachment_activity_wakes_once_per_new_exact_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn command_activity_wakes_for_each_applied_command_but_not_observation() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+    let mut activity = endpoint.subscribe_command_activity();
+    let (mut client, _) = tokio::task::spawn_blocking(move || {
+        Client::attach(credentials, "event_worker").expect("attach lifecycle client")
+    })
+    .await
+    .expect("join lifecycle attachment");
+
+    tokio::time::timeout(Duration::from_secs(1), activity.changed())
+        .await
+        .expect("attach command activity deadline")
+        .expect("attach command activity source");
+    assert_eq!(activity.borrow_and_update().revision(), 1);
+
+    for revision in 2..=3 {
+        client = tokio::task::spawn_blocking(move || {
+            client
+                .report_health(Health::Healthy)
+                .expect("publish repeated healthy state");
+            client
+        })
+        .await
+        .expect("join repeated health command");
+        tokio::time::timeout(Duration::from_secs(1), activity.changed())
+            .await
+            .expect("health command activity deadline")
+            .expect("health command activity source");
+        assert_eq!(activity.borrow_and_update().revision(), revision);
+    }
+
+    tokio::task::spawn_blocking(move || client.observe().expect("observe lifecycle state"))
+        .await
+        .expect("join lifecycle observation");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), activity.changed())
+            .await
+            .is_err(),
+        "a read-only observation published command activity"
+    );
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn observer_marks_each_delivered_revision_seen_before_waiting_again() {
     let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
     let client_identity = json!({"pid": std::process::id(), "start_token": 177});

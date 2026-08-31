@@ -94,6 +94,7 @@ impl EndpointConfig {
 pub struct Endpoint {
     credentials: Credentials,
     activity: watch::Receiver<EndpointActivity>,
+    commands: watch::Receiver<EndpointCommandActivity>,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -110,6 +111,23 @@ pub struct EndpointActivity {
 
 impl EndpointActivity {
     /// Returns the monotonic endpoint attachment revision.
+    pub fn revision(self) -> u64 {
+        self.revision
+    }
+}
+
+/// Changed-only observation that an authenticated command was applied.
+///
+/// Read-only observations and replayed command sequences do not publish this
+/// wake. Consumers may use it to refresh independently authorized metrics or
+/// resource state, but it grants no process authority.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EndpointCommandActivity {
+    revision: u64,
+}
+
+impl EndpointCommandActivity {
+    /// Returns the monotonic applied-command revision.
     pub fn revision(self) -> u64 {
         self.revision
     }
@@ -142,6 +160,7 @@ impl EndpointReservation {
         }
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (activity, activity_rx) = watch::channel(EndpointActivity::default());
+        let (commands, commands_rx) = watch::channel(EndpointCommandActivity::default());
         let task = tokio::spawn(run_endpoint(
             self.listener,
             self.credentials.token,
@@ -149,11 +168,13 @@ impl EndpointReservation {
             self.config,
             shutdown_rx,
             activity,
+            commands,
         ));
 
         Ok(Endpoint {
             credentials: self.credentials,
             activity: activity_rx,
+            commands: commands_rx,
             shutdown,
             task: Some(task),
         })
@@ -209,6 +230,11 @@ impl Endpoint {
     /// Returns a changed-only subscription for successful new attachments.
     pub fn subscribe_activity(&self) -> watch::Receiver<EndpointActivity> {
         self.activity.clone()
+    }
+
+    /// Returns a changed-only subscription for applied authenticated commands.
+    pub fn subscribe_command_activity(&self) -> watch::Receiver<EndpointCommandActivity> {
+        self.commands.clone()
     }
 
     /// Stops accepting connections and waits for bounded in-flight work.
@@ -326,6 +352,7 @@ async fn run_endpoint(
     config: EndpointConfig,
     mut shutdown: watch::Receiver<bool>,
     activity: watch::Sender<EndpointActivity>,
+    commands: watch::Sender<EndpointCommandActivity>,
 ) {
     let generation = controller.generation();
     let connection_controller = controller.clone();
@@ -335,6 +362,7 @@ async fn run_endpoint(
         inbound_rx,
         config.client_limit.get(),
         activity,
+        commands,
     ));
     let connection_permits = Arc::new(Semaphore::new(config.connection_limit.get()));
     let observer_permits = Arc::new(Semaphore::new(config.observer_limit.get()));
@@ -558,13 +586,21 @@ async fn dispatch(
     mut inbound: mpsc::Receiver<Inbound>,
     client_limit: usize,
     activity: watch::Sender<EndpointActivity>,
+    commands: watch::Sender<EndpointCommandActivity>,
 ) {
     let mut clients: HashMap<ClientIdentity, ClientState> = HashMap::new();
 
     while let Some(inbound) = inbound.recv().await {
         let request = inbound.request;
-        let response =
-            validate_and_apply(&controller, &mut clients, client_limit, request, &activity).await;
+        let response = validate_and_apply(
+            &controller,
+            &mut clients,
+            client_limit,
+            request,
+            &activity,
+            &commands,
+        )
+        .await;
         let _ = inbound.response.send(response);
     }
 }
@@ -575,6 +611,7 @@ async fn validate_and_apply(
     client_limit: usize,
     request: Request,
     activity: &watch::Sender<EndpointActivity>,
+    commands: &watch::Sender<EndpointCommandActivity>,
 ) -> Response {
     let generation = controller.generation().get();
     if request.version != PROTOCOL_VERSION {
@@ -651,6 +688,7 @@ async fn validate_and_apply(
     let new_attachment = !clients.contains_key(&request.client)
         && matches!(&request.command, Command::Attach { .. });
     let result = apply(controller, &request.command).await;
+    let applied = result.is_ok() && !matches!(&request.command, Command::Observe);
     let attached = new_attachment && result.is_ok();
     let response = match result {
         Ok(status) => Response::state(generation, request.sequence, Snapshot::from_status(&status)),
@@ -679,6 +717,11 @@ async fn validate_and_apply(
     );
     if attached {
         activity.send_modify(|current| {
+            current.revision = current.revision.saturating_add(1);
+        });
+    }
+    if applied {
+        commands.send_modify(|current| {
             current.revision = current.revision.saturating_add(1);
         });
     }
