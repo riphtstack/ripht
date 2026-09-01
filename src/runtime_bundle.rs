@@ -203,21 +203,23 @@ impl RuntimeBundle {
             STATIC_PHP_LIBRARY,
         )?;
 
-        // A staged link plan is optional. `ripht-php-sapi` derives the linker
-        // directives from the prefix, so a generation without one is complete —
-        // requiring the file would reject a prefix the very crate this host
-        // hands it to builds against without complaint.
-        //
-        // Where a plan *is* staged, its digest must be recorded and must match.
-        // An attestation offered is an attestation honoured; a staged file with
-        // no digest behind it is a half-made claim, and that still fails.
-        if let Some(link_plan_path) = staged_link_plan(&prefix) {
-            let expected_link_plan = self
-                .metadata
-                .provenance()
-                .link_plan_digest()
-                .ok_or(RuntimeBundleError::MissingLinkPlanDigest)?;
-            validate_digest("link plan", &link_plan_path, expected_link_plan)?;
+        // A staged plan is optional only on macOS, where the SAPI crate can
+        // derive it from php-config. Linux validation below requires one. Any
+        // staged plan is an attestation whose recorded digest must match.
+        match (
+            staged_link_plan(&prefix),
+            self.metadata.provenance().link_plan_digest(),
+        ) {
+            (Some(link_plan_path), Some(expected_link_plan)) => {
+                validate_digest("link plan", &link_plan_path, expected_link_plan)?;
+            }
+            (Some(_), None) => {
+                return Err(RuntimeBundleError::MissingLinkPlanDigest);
+            }
+            (None, Some(_)) => {
+                return Err(RuntimeBundleError::UnexpectedLinkPlanDigest);
+            }
+            (None, None) => {}
         }
 
         let target_env = if cfg!(target_env = "musl") {
@@ -417,13 +419,15 @@ pub enum RuntimeBundleError {
     },
     /// Runtime metadata does not bind the bundle to its static link plan.
     MissingLinkPlanDigest,
+    /// Runtime metadata claims a static link plan that is not staged.
+    UnexpectedLinkPlanDigest,
     /// The static PHP prefix does not contain a complete supported header layout.
     IncompletePrefix(PathBuf),
     /// The static PHP prefix could not be validated for building against.
     ///
     /// Named for the staged link plan because that was once the only thing
     /// checked here; it now also covers a missing archive, absent headers, and
-    /// a prefix carrying no way to derive linker directives.
+    /// a prefix lacking its target-required link-plan source.
     InvalidLinkPlan {
         /// Link-plan path.
         path: PathBuf,
@@ -498,6 +502,12 @@ impl fmt::Display for RuntimeBundleError {
                 write!(
                     formatter,
                     "runtime metadata is missing the link-plan digest"
+                )
+            }
+            Self::UnexpectedLinkPlanDigest => {
+                write!(
+                    formatter,
+                    "runtime metadata declares a link-plan digest but no link plan is staged"
                 )
             }
             Self::IncompletePrefix(path) => write!(

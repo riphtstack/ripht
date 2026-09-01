@@ -1450,6 +1450,38 @@ mod tests {
         unsafe { fcntl(descriptor, F_GETFD) }
     }
 
+    fn wait_for_readable(descriptor: RawFd, timeout: Duration) {
+        let deadline = std::time::Instant::now()
+            .checked_add(timeout)
+            .expect("application stdout close deadline");
+
+        loop {
+            let now = std::time::Instant::now();
+            assert!(now < deadline, "application stdout did not close");
+            let timeout = i32::try_from((deadline - now).as_millis())
+                .unwrap_or(i32::MAX)
+                .max(1);
+            let mut watched = libc::pollfd {
+                fd: descriptor,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+
+            // SAFETY: `watched` remains initialized and live for this one-entry
+            // poll, and `descriptor` is borrowed from the live application socket.
+            let ready = unsafe { libc::poll(&mut watched, 1, timeout) };
+            if ready > 0 {
+                return;
+            }
+            if ready == 0 {
+                panic!("application stdout did not close");
+            }
+
+            let error = std::io::Error::last_os_error();
+            assert_eq!(error.kind(), std::io::ErrorKind::Interrupted, "{error}");
+        }
+    }
+
     #[test]
     fn worker_application_stdout_duplicate_is_close_on_exec() {
         let output = tempfile::tempfile().expect("application stdout file");
@@ -1509,9 +1541,7 @@ mod tests {
         let mut command = Command::new("/ripht/missing-worker");
 
         let error = prepared.spawn(&mut command).expect_err("spawn must fail");
-        application
-            .set_nonblocking(true)
-            .expect("application stdout nonblocking mode");
+        wait_for_readable(application.as_raw_fd(), Duration::from_secs(2));
         let mut byte = [0_u8; 1];
         let application_read = std::io::Read::read(&mut application, &mut byte);
 

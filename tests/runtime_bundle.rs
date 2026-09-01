@@ -197,16 +197,12 @@ fn invalid_link_plan_is_rejected_after_artifact_shape_validation() {
     ));
 }
 
-/// A generation that stages no link plan loads.
-///
-/// `ripht-php-sapi` derives the linker directives from `bin/php-config`, so a
-/// staged plan is optional. A host that demanded one would reject a generation
-/// the very crate it hands that generation to builds against without complaint.
-///
-/// Optional is not absent: the prefix still has to carry one of the two, which
-/// is why the fixture supplies `php-config` when it drops the plan.
+/// macOS may derive a plan from `php-config` when none is staged.
+#[cfg(target_os = "macos")]
 #[test]
-fn a_generation_without_a_link_plan_is_accepted() {
+fn a_macos_generation_without_a_link_plan_is_accepted() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
 
@@ -219,7 +215,8 @@ fn a_generation_without_a_link_plan_is_accepted() {
     // plan optional rather than absent.
     let php_config = temp.path().join("prefix/bin/php-config");
     fs::create_dir_all(php_config.parent().unwrap()).unwrap();
-    fs::write(&php_config, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&php_config, "#!/bin/sh\necho '-lz'\n").unwrap();
+    fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).unwrap();
     let metadata_path = temp.path().join("ripht-runtime.json");
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
@@ -227,6 +224,30 @@ fn a_generation_without_a_link_plan_is_accepted() {
     fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
     RuntimeBundle::load(temp.path()).expect("a generation with no staged link plan must load");
+}
+
+/// Linux must refuse the same php-config-only bundle before a worker exists.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_linux_generation_without_a_link_plan_is_rejected() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::remove_file(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
+
+    let php_config = temp.path().join("prefix/bin/php-config");
+    fs::create_dir_all(php_config.parent().unwrap()).unwrap();
+    fs::write(&php_config, "#!/bin/sh\nexit 0\n").unwrap();
+    let metadata_path = temp.path().join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::InvalidLinkPlan { detail, .. })
+            if detail.contains("RIPHT_LINK_PLAN_REQUIRED")
+    ));
 }
 
 /// A staged plan with no digest behind it is still refused.
@@ -247,6 +268,18 @@ fn missing_link_plan_digest_is_rejected() {
     assert!(matches!(
         RuntimeBundle::load(temp.path()),
         Err(RuntimeBundleError::MissingLinkPlanDigest)
+    ));
+}
+
+#[test]
+fn link_plan_digest_without_a_staged_plan_is_rejected() {
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::remove_file(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::UnexpectedLinkPlanDigest)
     ));
 }
 
