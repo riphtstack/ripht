@@ -4,28 +4,33 @@
 //! plan, then this compares directive for directive. No PHP boot is involved —
 //! it reads `bin/php-config`, the staged plan, and `lib/`.
 //!
-//! Two of the three need a configured prefix and skip without one. The
-//! comparison additionally skips against a prefix that stages no plan — a
-//! hand-built one, legitimate since a staged plan became optional. The target
-//! refusal needs neither, because it answers before reading anything.
+//! The two real generation checks run only on macOS, the sole target allowed
+//! to derive plans from `php-config`. The target-refusal check runs everywhere
+//! because it answers before reading a prefix.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use ripht_php_sapi::{
-    cargo_plan_from_bytes, generate_link_plan, LEGACY_LINK_PLAN, LINK_PLAN,
-};
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
+
+use ripht_php_sapi::generate_link_plan;
+
+#[cfg(target_os = "macos")]
+use ripht_php_sapi::{cargo_plan_from_bytes, LEGACY_LINK_PLAN, LINK_PLAN};
 
 /// The prefix the crate was built against.
+#[cfg(target_os = "macos")]
 fn prefix() -> Option<PathBuf> {
     std::env::var_os("RIPHT_PHP_SAPI_PREFIX").map(PathBuf::from)
 }
 
 /// The plan staged in `prefix`, under either name the build resolves.
 ///
-/// Returns `None` for a prefix that stages nothing — legitimate since a staged
-/// plan became optional, and the comparison simply has nothing to do. The names
+/// Returns `None` for a prefix that stages nothing. That is valid only for the
+/// macOS derivation path; the comparison simply has nothing to do. The names
 /// come from the contract rather than being restated here, so renaming one
 /// moves this with it.
+#[cfg(target_os = "macos")]
 fn staged_plan(prefix: &Path) -> Option<PathBuf> {
     [LINK_PLAN, LEGACY_LINK_PLAN]
         .into_iter()
@@ -33,6 +38,7 @@ fn staged_plan(prefix: &Path) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
+#[cfg(target_os = "macos")]
 fn directives_of(prefix: &Path, bytes: &[u8], label: &str) -> Vec<String> {
     cargo_plan_from_bytes(
         std::env::consts::OS,
@@ -42,7 +48,12 @@ fn directives_of(prefix: &Path, bytes: &[u8], label: &str) -> Vec<String> {
         bytes,
         label,
     )
-    .unwrap_or_else(|error| panic!("{label} failed the contract: {error}"))
+    .unwrap_or_else(|error| {
+        panic!(
+            "{label} failed the contract: {error}; plan: {}",
+            String::from_utf8_lossy(bytes)
+        )
+    })
     .directives
 }
 
@@ -52,6 +63,7 @@ fn directives_of(prefix: &Path, bytes: &[u8], label: &str) -> Vec<String> {
 /// left to right, so a plan with the right set in the wrong sequence can fail
 /// to link while looking correct in a diff.
 #[test]
+#[cfg(target_os = "macos")]
 fn the_generated_plan_matches_the_shipped_one() {
     let Some(prefix) = prefix() else {
         eprintln!("SKIP: RIPHT_PHP_SAPI_PREFIX is unset");
@@ -96,6 +108,7 @@ fn the_generated_plan_matches_the_shipped_one() {
 /// bytes still have to pass schema, target, archive-digest and path-safety
 /// checks, which is what the build script puts them through.
 #[test]
+#[cfg(target_os = "macos")]
 fn the_generated_plan_passes_the_contract() {
     let Some(prefix) = prefix() else {
         eprintln!("SKIP: RIPHT_PHP_SAPI_PREFIX is unset");

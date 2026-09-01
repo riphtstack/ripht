@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -16,12 +17,6 @@ pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
     }
 }
 /// The link plan Ripht writes and prefers to read.
-///
-/// A staged plan is **advisory**. Ripht derives the linker directives from
-/// `bin/php-config` itself, so a prefix needs only PHP's own install layout —
-/// `lib/libphp.a`, the other archives, the headers, and `php-config`. Where a
-/// plan is staged it is used and cross-checked; where it is absent nothing is
-/// missing.
 pub const LINK_PLAN: &str = "ripht-link-plan.json";
 
 /// The name a prefix built by an external tool may still carry.
@@ -30,6 +25,10 @@ pub const LINK_PLAN: &str = "ripht-link-plan.json";
 /// able to compose a generation under its own name, not on a date — until then,
 /// refusing this would break every prefix in existence to no purpose.
 pub const LEGACY_LINK_PLAN: &str = "consumer-link-plan.json";
+const LEGACY_LINK_PLAN_WARNING: &str =
+    "RIPHT_LINK_PLAN_LEGACY_NAME: the prefix stages lib/consumer-link-plan.json; \
+     migrate its producer to lib/ripht-link-plan.json. The schema-5 \
+     compatibility input remains accepted";
 const LINK_PLAN_SCHEMA: u32 = 5;
 /// The verified macOS floor, including the static-Swoole platform inputs.
 pub(crate) const MACOS_REQUIRED_LINK_DIRECTIVES: [&str; 4] = [
@@ -159,8 +158,80 @@ impl StaticPhpLinkOwner {
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrefixSelectionError {
-    ExplicitInvalid(PathBuf),
+    ExplicitInvalid {
+        prefix: PathBuf,
+        cause: PrefixValidationError,
+    },
     NoUsableFallback,
+    UnsupportedTarget(String),
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum PrefixValidationError {
+    MissingStaticLibrary,
+    MissingHeaders,
+    LinkPlanSource(String),
+    InvalidLinkPlan { path: PathBuf, detail: String },
+}
+
+impl std::fmt::Display for PrefixValidationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingStaticLibrary => {
+                formatter.write_str("lib/libphp.a is not a regular file")
+            }
+            Self::MissingHeaders => {
+                formatter.write_str("required PHP headers are missing")
+            }
+            Self::LinkPlanSource(detail) => formatter.write_str(detail),
+            Self::InvalidLinkPlan { path, detail } => write!(
+                formatter,
+                "RIPHT_LINK_PLAN_INVALID: {}: {detail}",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// A warning attached to one accepted link-plan input.
+///
+/// The optional value on [`StagedLinkPlan`] makes the compatibility input's
+/// single warning an invariant rather than a convention in `build.rs`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinkPlanWarning {
+    LegacyName,
+}
+
+impl LinkPlanWarning {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::LegacyName => LEGACY_LINK_PLAN_WARNING,
+        }
+    }
+}
+
+/// One staged schema-5 plan selected from a prefix.
+#[derive(Debug, Eq, PartialEq)]
+pub struct StagedLinkPlan {
+    path: PathBuf,
+    warning: Option<LinkPlanWarning>,
+}
+
+impl StagedLinkPlan {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub const fn warning(&self) -> Option<LinkPlanWarning> {
+        self.warning
+    }
+}
+
+/// Target-qualified source of static PHP linker directives.
+#[derive(Debug, Eq, PartialEq)]
+pub enum LinkPlanInput {
+    Derived,
+    Staged(StagedLinkPlan),
 }
 
 pub fn docs_rs_enabled(value: Option<&str>) -> bool {
@@ -179,54 +250,163 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
     ]
 }
 
-/// Whether a prefix carries what this crate builds against.
-///
-/// A staged link plan is deliberately **not** required. Ripht derives the
-/// linker directives from the prefix itself, so demanding a file produced by
-/// one particular build tool would reject prefixes that link perfectly well —
-/// including one built by hand with `./configure --enable-embed=static`.
-///
-/// What is required is that the directives be obtainable *somehow*: either
-/// staged, or derivable from `bin/php-config`. A prefix carrying neither is
-/// selected here and then refused by the build, which is the same rejection
-/// arriving too late to try the next fallback.
-pub fn validate_php_prefix(prefix: &Path) -> bool {
-    regular_file(&prefix.join("lib/libphp.a"))
-        && php_include_dir(prefix).is_some()
-        && link_directives_obtainable(prefix)
+/// Whether a prefix carries what this target builds against.
+pub fn validate_php_prefix(
+    prefix: &Path,
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
+) -> bool {
+    validate_php_prefix_result(prefix, target_os, target_arch, target_env)
+        .is_ok()
 }
 
-/// Whether linker directives can be had for a prefix at all.
-///
-/// Follows symlinks for `php-config`, matching the generator's own test: a
-/// prefix whose `bin/` is a link farm still runs the program it names.
-fn link_directives_obtainable(prefix: &Path) -> bool {
-    staged_link_plan(prefix).is_some()
-        || prefix
-            .join("bin/php-config")
-            .is_file()
+fn validate_php_prefix_result(
+    prefix: &Path,
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
+) -> Result<(), PrefixValidationError> {
+    if !regular_file(&prefix.join("lib/libphp.a")) {
+        return Err(PrefixValidationError::MissingStaticLibrary);
+    }
+    if php_include_dir(prefix).is_none() {
+        return Err(PrefixValidationError::MissingHeaders);
+    }
+
+    match link_plan_input(prefix, target_os)
+        .map_err(PrefixValidationError::LinkPlanSource)?
+    {
+        LinkPlanInput::Derived => Ok(()),
+        LinkPlanInput::Staged(plan) => {
+            cargo_plan(target_os, target_arch, target_env, prefix, plan.path())
+                .map(|_| ())
+                .map_err(|detail| PrefixValidationError::InvalidLinkPlan {
+                    path: plan.path().to_path_buf(),
+                    detail,
+                })
+        }
+    }
+}
+
+/// Selects the only link-plan source supported for `target_os`.
+pub fn link_plan_input(
+    prefix: &Path,
+    target_os: &str,
+) -> Result<LinkPlanInput, String> {
+    if !matches!(target_os, "macos" | "linux") {
+        return Err(format!(
+            "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking is \
+             supported on macos and linux, not {target_os}"
+        ));
+    }
+
+    if let Some(plan) = staged_link_plan_entry(prefix) {
+        return Ok(LinkPlanInput::Staged(plan));
+    }
+
+    if target_os == "linux" {
+        return Err(format!(
+            "RIPHT_LINK_PLAN_REQUIRED: Linux requires a staged schema-5 \
+             lib/{LINK_PLAN}; bin/php-config derivation is unavailable"
+        ));
+    }
+
+    let php_config = prefix.join("bin/php-config");
+    if php_config.is_file() {
+        validate_php_config(&php_config)?;
+        return Ok(LinkPlanInput::Derived);
+    }
+
+    Err(format!(
+        "RIPHT_LINK_PLAN_REQUIRED: macOS requires bin/php-config when no \
+         schema-5 lib/{LINK_PLAN} is staged"
+    ))
+}
+
+fn validate_php_config(path: &Path) -> Result<(), String> {
+    let output = Command::new(path)
+        .arg("--libs")
+        .output()
+        .map_err(|error| {
+            format!(
+                "RIPHT_PHP_CONFIG_INVALID: execute {} --libs: {error}",
+                path.display()
+            )
+        })?;
+    if !output.status.success() {
+        return Err(format!(
+            "RIPHT_PHP_CONFIG_INVALID: {} --libs exited with {}",
+            path.display(),
+            output.status
+        ));
+    }
+
+    let stdout = std::str::from_utf8(&output.stdout).map_err(|error| {
+        format!(
+            "RIPHT_PHP_CONFIG_INVALID: {} --libs returned non-UTF-8 output: {error}",
+            path.display()
+        )
+    })?;
+    if stdout
+        .split_whitespace()
+        .next()
+        .is_none()
+    {
+        return Err(format!(
+            "RIPHT_PHP_CONFIG_INVALID: {} --libs returned no linker inputs",
+            path.display()
+        ));
+    }
+
+    Ok(())
 }
 
 pub fn select_php_prefix(
+    target_os: &str,
+    target_arch: &str,
+    target_env: &str,
     explicit: Option<&Path>,
     fallbacks: &[PathBuf],
 ) -> Result<PathBuf, PrefixSelectionError> {
+    if !matches!(target_os, "macos" | "linux") {
+        return Err(PrefixSelectionError::UnsupportedTarget(
+            target_os.to_string(),
+        ));
+    }
+
     if let Some(prefix) = explicit {
-        return validate_php_prefix(prefix)
-            .then(|| prefix.to_path_buf())
-            .ok_or_else(|| {
-                PrefixSelectionError::ExplicitInvalid(prefix.to_path_buf())
-            });
+        return validate_php_prefix_result(
+            prefix,
+            target_os,
+            target_arch,
+            target_env,
+        )
+        .map(|()| prefix.to_path_buf())
+        .map_err(|cause| PrefixSelectionError::ExplicitInvalid {
+            prefix: prefix.to_path_buf(),
+            cause,
+        });
     }
 
     fallbacks
         .iter()
-        .find(|prefix| validate_php_prefix(prefix))
+        .find(|prefix| {
+            validate_php_prefix(prefix, target_os, target_arch, target_env)
+        })
         .cloned()
         .ok_or(PrefixSelectionError::NoUsableFallback)
 }
 
-pub fn missing_prefix_message() -> String {
+pub fn missing_prefix_message(target_os: &str) -> String {
+    let directive_source = match target_os {
+        "macos" => {
+            format!("- bin/php-config, or a staged schema-5 lib/{LINK_PLAN}")
+        }
+        "linux" => format!("- staged schema-5 lib/{LINK_PLAN}"),
+        _ => "- a supported macos or linux Cargo target".to_string(),
+    };
+
     format!(
         "Could not locate a static PHP build to link against.\n\
          \n\
@@ -239,24 +419,29 @@ pub fn missing_prefix_message() -> String {
          - lib/libphp.a (embed SAPI built as a static, non-symlink archive)\n\
          - lib/*.a (the archives PHP was linked against)\n\
          - include/php/\n\
-         - bin/php-config\n\
+         {directive_source}\n\
          \n\
-         That is ordinary PHP install layout; any builder produces it. The linker\n\
-         directives are derived from bin/php-config, so no separate link plan is\n\
-         required — a staged lib/{LINK_PLAN} is used when present.\n\
+         macOS may derive linker directives from bin/php-config. Linux requires\n\
+         the staged current-name schema-5 plan.\n\
          \n\
          See README.md \"Getting a PHP prefix\"."
     )
 }
 
 /// Explains a prefix that was named explicitly but cannot be used.
-pub fn invalid_prefix_message(prefix: &Path) -> String {
+pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
+    let directive_source = match target_os {
+        "macos" => {
+            format!("bin/php-config or a valid schema-5 lib/{LINK_PLAN}")
+        }
+        "linux" => format!("a valid schema-5 lib/{LINK_PLAN}"),
+        _ => "a supported macos or linux Cargo target".to_string(),
+    };
+
     format!(
         "{PHP_PREFIX_ENV} points to an unusable PHP prefix: {}\n\
          ripht-php-sapi requires a non-symlink lib/libphp.a and PHP headers under\n\
-         include/php/. Linker directives come from bin/php-config, so a prefix built\n\
-         by hand (./configure --enable-embed=static --prefix=...) satisfies this\n\
-         contract; a staged lib/{LINK_PLAN} is optional and used when present.\n\
+         include/php/. Target {target_os} requires {directive_source}.\n\
          See README.md \"Getting a PHP prefix\".",
         prefix.display()
     )
@@ -301,6 +486,12 @@ pub fn cargo_plan_from_bytes(
     bytes: &[u8],
     label: &str,
 ) -> Result<LinkPlanOutput, String> {
+    if !matches!(target_os, "macos" | "linux") {
+        return Err(format!(
+            "static PHP link plans are unsupported for target OS {target_os}"
+        ));
+    }
+
     let plan: LinkPlan = serde_json::from_slice(bytes)
         .map_err(|error| format!("parse {label}: {error}"))?;
 
@@ -466,10 +657,19 @@ pub(crate) fn complete_generated_platform_directives(
     }
 
     for required in MACOS_REQUIRED_LINK_DIRECTIVES {
-        if !directives
-            .iter()
-            .any(|directive| directive == required)
-        {
+        let mut retained = false;
+        directives.retain(|directive| {
+            if directive != required {
+                return true;
+            }
+            if retained {
+                return false;
+            }
+
+            retained = true;
+            true
+        });
+        if !retained {
             directives.push(required.to_string());
         }
     }
@@ -481,12 +681,6 @@ pub(crate) fn complete_generated_platform_directives(
 /// before spawning workers against it — so this is the one place that answers
 /// "will this prefix work".
 ///
-/// A staged link plan is validated when present and **not required** when
-/// absent: the directives are derivable from `bin/php-config`, so a missing
-/// file is not a missing capability. Requiring one would mean rejecting a
-/// generation this crate builds against without complaint. A prefix with
-/// neither is refused, since accepting it would hand a host a generation its
-/// own SAPI dependency cannot build against.
 #[allow(dead_code)]
 pub fn validate_runtime_prefix(
     prefix: &Path,
@@ -494,26 +688,8 @@ pub fn validate_runtime_prefix(
     target_arch: &str,
     target_env: &str,
 ) -> Result<(), String> {
-    if !regular_file(&prefix.join("lib/libphp.a")) {
-        return Err("lib/libphp.a is not a regular file".to_string());
-    }
-
-    if php_include_dir(prefix).is_none() {
-        return Err("required PHP headers are missing".to_string());
-    }
-
-    match staged_link_plan(prefix) {
-        Some(plan) => {
-            cargo_plan(target_os, target_arch, target_env, prefix, &plan)
-                .map(|_| ())
-        }
-        None if link_directives_obtainable(prefix) => Ok(()),
-        None => Err(
-            "bin/php-config is missing and no link plan is staged, so the \
-             linker directives cannot be obtained"
-                .to_string(),
-        ),
-    }
+    validate_php_prefix_result(prefix, target_os, target_arch, target_env)
+        .map_err(|error| error.to_string())
 }
 
 fn resolve_directive(
@@ -719,15 +895,30 @@ pub fn php_include_dir(php_prefix: &Path) -> Option<PathBuf> {
 /// The staged plan for a prefix, under either accepted name, if one exists.
 ///
 /// Preferring the current name means a prefix carrying both is read the way its
-/// most recent writer intended. Returning `None` is not a failure: a plan is
-/// advisory, and its absence is answered by deriving one.
+/// most recent writer intended. Returning `None` describes filesystem state;
+/// [`link_plan_input`] applies the target policy to that absence.
+#[allow(dead_code)]
 pub fn staged_link_plan(prefix: &Path) -> Option<PathBuf> {
+    staged_link_plan_entry(prefix).map(|plan| plan.path)
+}
+
+/// The staged plan and its complete warning classification.
+pub fn staged_link_plan_entry(prefix: &Path) -> Option<StagedLinkPlan> {
     let lib = prefix.join("lib");
 
-    [LINK_PLAN, LEGACY_LINK_PLAN]
-        .into_iter()
-        .map(|name| lib.join(name))
-        .find(|path| regular_file(path))
+    let current = lib.join(LINK_PLAN);
+    if regular_file(&current) {
+        return Some(StagedLinkPlan {
+            path: current,
+            warning: None,
+        });
+    }
+
+    let legacy = lib.join(LEGACY_LINK_PLAN);
+    regular_file(&legacy).then_some(StagedLinkPlan {
+        path: legacy,
+        warning: Some(LinkPlanWarning::LegacyName),
+    })
 }
 
 fn regular_file(path: &Path) -> bool {

@@ -14,7 +14,11 @@ unsafe extern "C" fn zif_fastcgi_finish_request(
             execute_data,
             return_value,
             PhpValue::Bool(false),
-            |call| Ok(PhpValue::Bool(call.finish_current_request())),
+            |call| {
+                call.expect_argc(0)?;
+
+                Ok(PhpValue::Bool(call.finish_current_request()))
+            },
         )
     };
 }

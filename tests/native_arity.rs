@@ -9,19 +9,21 @@
 //! integer and never dereferenced. Getting the encoding wrong is silent:
 //! nothing crashes, PHP simply reports an arity nobody declared.
 //!
-//! **Reflection is the observable surface, not the call path.** Internal
-//! functions get their `ArgumentCountError` from `zend_parse_parameters` inside
-//! the handler, and Ripht's natives read arguments directly instead — so the
-//! VM never enforces this count for them. An earlier draft of this test
-//! asserted enforcement and failed, which is how the distinction was found.
+//! Reflection is the metadata surface. Ripht's handlers enforce the same exact
+//! count before touching arguments or invoking a side effect because they read
+//! arguments directly instead of calling `zend_parse_parameters`.
 
 use std::os::raw::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{native, CliRequest, RiphtSapi, SapiConfig};
+
+static NONE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static TWO_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 unsafe extern "C" fn zif_ripht_arity_none(
     execute_data: *mut c_void,
@@ -29,7 +31,10 @@ unsafe extern "C" fn zif_ripht_arity_none(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+            call.expect_argc(0)?;
+            NONE_CALLS.fetch_add(1, Ordering::Relaxed);
+
             Ok(PhpValue::string(b"none"))
         })
     };
@@ -41,7 +46,10 @@ unsafe extern "C" fn zif_ripht_arity_two(
 ) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
-        native::invoke(execute_data, return_value, PhpValue::Null, |_| {
+        native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+            call.expect_argc(2)?;
+            TWO_CALLS.fetch_add(1, Ordering::Relaxed);
+
             Ok(PhpValue::string(b"two"))
         })
     };
@@ -86,6 +94,9 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn php_reports_the_declared_required_argument_count() {
+    NONE_CALLS.store(0, Ordering::Relaxed);
+    TWO_CALLS.store(0, Ordering::Relaxed);
+
     RiphtSapi::configure(
         SapiConfig::new().native_functions(native_functions()),
     )
@@ -136,4 +147,17 @@ fn php_reports_the_declared_required_argument_count() {
     // bought by breaking dispatch.
     assert_eq!(parsed["none_returns"], "none", "{body}");
     assert_eq!(parsed["two_returns"], "two", "{body}");
+    assert_eq!(
+        parsed["none_extra_returns"],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    assert_eq!(
+        parsed["two_extra_returns"],
+        serde_json::Value::Null,
+        "{body}"
+    );
+    assert_eq!(parsed["finish_extra_returns"], false, "{body}");
+    assert_eq!(NONE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(TWO_CALLS.load(Ordering::Relaxed), 1);
 }
