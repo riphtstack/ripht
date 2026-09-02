@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 const RUNTIME_METADATA_FILE: &str = "ripht-runtime.json";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
+const PHP_CONFIG: &str = "bin/php-config";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 /// The headers a prefix must ship, taken from the SAPI crate rather than
 /// restated here.
@@ -206,12 +207,13 @@ impl RuntimeBundle {
         // A staged plan is optional only on macOS, where the SAPI crate can
         // derive it from php-config. Linux validation below requires one. Any
         // staged plan is an attestation whose recorded digest must match.
+        let staged_plan = staged_link_plan(&prefix);
         match (
-            staged_link_plan(&prefix),
+            staged_plan.as_deref(),
             self.metadata.provenance().link_plan_digest(),
         ) {
             (Some(link_plan_path), Some(expected_link_plan)) => {
-                validate_digest("link plan", &link_plan_path, expected_link_plan)?;
+                validate_digest("link plan", link_plan_path, expected_link_plan)?;
             }
             (Some(_), None) => {
                 return Err(RuntimeBundleError::MissingLinkPlanDigest);
@@ -220,6 +222,14 @@ impl RuntimeBundle {
                 return Err(RuntimeBundleError::UnexpectedLinkPlanDigest);
             }
             (None, None) => {}
+        }
+
+        // Planless macOS admission executes php-config through the shared SAPI
+        // validator. Constrain that executable to this immutable generation
+        // before handing it across the crate boundary. Absence still reaches
+        // the shared validator so its public diagnostic remains unchanged.
+        if staged_plan.is_none() && std::env::consts::OS == "macos" {
+            confine_file_if_present(&self.root, &prefix.join(PHP_CONFIG), "php-config")?;
         }
 
         let target_env = if cfg!(target_env = "musl") {
@@ -316,6 +326,22 @@ fn require_file(root: &Path, path: &Path, label: &'static str) -> Result<(), Run
             label,
             path: path.to_path_buf(),
         }),
+        Err(source) => Err(RuntimeBundleError::Io {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
+fn confine_file_if_present(
+    root: &Path,
+    path: &Path,
+    label: &'static str,
+) -> Result<(), RuntimeBundleError> {
+    reject_symlink_components(root, path, label)?;
+    match fs::symlink_metadata(path) {
+        Ok(_) => require_file(root, path, label),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(source) => Err(RuntimeBundleError::Io {
             path: path.to_path_buf(),
             source,

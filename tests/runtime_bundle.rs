@@ -217,6 +217,11 @@ fn a_macos_generation_without_a_link_plan_is_accepted() {
     fs::create_dir_all(php_config.parent().unwrap()).unwrap();
     fs::write(&php_config, "#!/bin/sh\necho '-lz'\n").unwrap();
     fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        temp.path().join("prefix/lib/libclang_rt.osx.a"),
+        b"builtins",
+    )
+    .unwrap();
     let metadata_path = temp.path().join("ripht-runtime.json");
     let mut metadata: serde_json::Value =
         serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
@@ -224,6 +229,69 @@ fn a_macos_generation_without_a_link_plan_is_accepted() {
     fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
 
     RuntimeBundle::load(temp.path()).expect("a generation with no staged link plan must load");
+}
+
+/// Prefix admission must run the complete macOS derivation before a worker can
+/// inherit a generation that will fail during its own SAPI build.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_generation_with_an_unusable_derived_plan_is_rejected() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempdir().unwrap();
+    write_bundle(temp.path());
+    fs::remove_file(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
+
+    let php_config = temp.path().join("prefix/bin/php-config");
+    fs::create_dir_all(php_config.parent().unwrap()).unwrap();
+    fs::write(&php_config, "#!/bin/sh\necho '-lz'\n").unwrap();
+    fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).unwrap();
+    let metadata_path = temp.path().join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::InvalidLinkPlan { detail, .. })
+            if detail.contains("RIPHT_LINK_PLAN_REQUIRED")
+                && detail.contains("exactly one is required")
+    ));
+}
+
+/// A planless generation must not execute configuration outside its immutable
+/// root while deciding whether its prefix is usable.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_macos_generation_rejects_an_escaping_php_config_symlink() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let generation = tempdir().unwrap();
+    write_bundle(generation.path());
+    fs::remove_file(generation.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
+
+    let outside = tempdir().unwrap();
+    let outside_php_config = outside.path().join("php-config");
+    fs::write(&outside_php_config, "#!/bin/sh\necho '-lz'\n").unwrap();
+    fs::set_permissions(&outside_php_config, fs::Permissions::from_mode(0o755)).unwrap();
+    let php_config = generation.path().join("prefix/bin/php-config");
+    fs::create_dir_all(php_config.parent().unwrap()).unwrap();
+    symlink(outside_php_config, &php_config).unwrap();
+
+    let metadata_path = generation.path().join("ripht-runtime.json");
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&metadata_path).unwrap()).unwrap();
+    metadata["provenance"]["link_plan_digest"] = serde_json::Value::Null;
+    fs::write(&metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
+
+    assert!(matches!(
+        RuntimeBundle::load(generation.path()),
+        Err(RuntimeBundleError::SymlinkArtifact {
+            label: "php-config",
+            path,
+        }) if path.ends_with("prefix/bin/php-config")
+    ));
 }
 
 /// Linux must refuse the same php-config-only bundle before a worker exists.
