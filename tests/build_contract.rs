@@ -14,9 +14,8 @@ use build_contract::{
     cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
     docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
     link_plan_input, missing_prefix_message, propagating_directive,
-    sapi_shim_defines, select_php_prefix, validate_php_prefix,
-    validate_runtime_prefix, LinkPlanInput, LinkPlanWarning,
-    PrefixSelectionError, StaticPhpLinkOwner,
+    sapi_shim_defines, select_php_prefix, validate_runtime_prefix,
+    LinkPlanInput, LinkPlanWarning, PrefixSelectionError, StaticPhpLinkOwner,
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LEGACY_LINK_PLAN, LINK_PLAN,
     LINUX_REQUIRED_LINK_DIRECTIVES, MACOS_REQUIRED_LINK_DIRECTIVES,
     PHP_PREFIX_ENV, REQUIRED_PHP_HEADERS,
@@ -321,7 +320,7 @@ fn schema_five_plan_rejects_undeclared_or_escaped_prefix_archives() {
 #[test]
 fn prefix_validation_requires_complete_static_php_prefix() {
     let prefix = prefix("validation");
-    assert!(validate_php_prefix(&prefix, "macos", "aarch64", ""));
+    assert!(validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_ok());
     assert!(invalid_prefix_message(&prefix, "macos").contains(PHP_PREFIX_ENV));
     assert_eq!(LINK_PLAN, "ripht-link-plan.json");
     assert_eq!(LEGACY_LINK_PLAN, "consumer-link-plan.json");
@@ -331,6 +330,7 @@ fn prefix_validation_requires_complete_static_php_prefix() {
     // A macOS prefix without a staged plan is complete when php-config can
     // supply the directives.
     write_php_config(&prefix, "-lz");
+    write_compiler_rt(&prefix);
     fs::remove_file(
         prefix
             .join("lib")
@@ -338,7 +338,7 @@ fn prefix_validation_requires_complete_static_php_prefix() {
     )
     .expect("remove plan");
     assert!(
-        validate_php_prefix(&prefix, "macos", "aarch64", ""),
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_ok(),
         "a prefix with no staged link plan must still be usable"
     );
     assert_eq!(
@@ -365,7 +365,12 @@ fn fallback_selection_skips_incomplete_prefixes() {
     )
     .expect("complete fallback");
 
-    assert_eq!(selected, complete);
+    assert_eq!(selected.path(), complete);
+    assert!(matches!(selected.input(), LinkPlanInput::Staged(_)));
+    assert!(!selected
+        .plan()
+        .directives
+        .is_empty());
     let _ = fs::remove_dir_all(incomplete);
     let _ = fs::remove_dir_all(complete);
 }
@@ -406,14 +411,18 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
     )
     .expect("remove plan");
     write_php_config(&macos_only, "-lz");
+    write_compiler_rt(&macos_only);
 
-    assert!(validate_php_prefix(&macos_only, "macos", "aarch64", ""));
+    assert!(
+        validate_runtime_prefix(&macos_only, "macos", "aarch64", "").is_ok()
+    );
     assert!(matches!(
         link_plan_input(&macos_only, "macos"),
         Ok(LinkPlanInput::Derived)
     ));
     assert!(
-        !validate_php_prefix(&macos_only, "linux", "x86_64", "musl"),
+        validate_runtime_prefix(&macos_only, "linux", "x86_64", "musl")
+            .is_err(),
         "Linux must not treat php-config as a link-plan source"
     );
 
@@ -428,7 +437,7 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
     )
     .expect("Linux staged fallback");
 
-    assert_eq!(selected, linux);
+    assert_eq!(selected.path(), linux);
     assert!(matches!(
         select_php_prefix(
             "linux",
@@ -555,7 +564,7 @@ fn prefix_validation_requires_usable_headers() {
         "a schema-3 plan must be refused when it is read"
     );
     assert!(
-        !validate_php_prefix(&prefix, "macos", "aarch64", ""),
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
         "a bad staged plan must make the prefix unusable"
     );
     let error = select_php_prefix("macos", "aarch64", "", Some(&prefix), &[])
@@ -590,7 +599,7 @@ fn prefix_validation_requires_usable_headers() {
             .join(header);
         fs::remove_file(&path).expect("remove header");
         assert!(
-            !validate_php_prefix(&prefix, "macos", "aarch64", ""),
+            validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
             "a prefix missing {header} must be refused by the contract, \
              not by the C compiler halfway through the build"
         );
@@ -614,7 +623,7 @@ fn prefix_without_a_plan_or_php_config_is_refused() {
     // point where another fallback could have been tried — and past the point
     // where a host has already handed it to a worker.
     assert!(
-        !validate_php_prefix(&prefix, "macos", "aarch64", ""),
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
         "a prefix with neither a staged plan nor bin/php-config carries no \
          linker directives and no way to derive them"
     );
@@ -626,11 +635,81 @@ fn prefix_without_a_plan_or_php_config_is_refused() {
     );
 
     write_php_config(&prefix, "-lz");
+    write_compiler_rt(&prefix);
 
-    assert!(validate_php_prefix(&prefix, "macos", "aarch64", ""));
+    assert!(validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_ok());
     validate_runtime_prefix(&prefix, "macos", "aarch64", "")
         .expect("bin/php-config is enough to derive directives from");
     let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn fallback_selection_skips_an_unusable_derived_plan() {
+    let unusable = prefix("fallback-derived-unusable");
+    fs::remove_file(
+        unusable
+            .join("lib")
+            .join(LINK_PLAN),
+    )
+    .expect("remove plan");
+    write_php_config(&unusable, "-lz");
+
+    let usable = prefix("fallback-derived-usable");
+    fs::remove_file(
+        usable
+            .join("lib")
+            .join(LINK_PLAN),
+    )
+    .expect("remove plan");
+    write_php_config(&usable, "-lz");
+    write_compiler_rt(&usable);
+
+    let selected = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        None,
+        &[unusable.clone(), usable.clone()],
+    )
+    .expect("later derivable fallback");
+
+    assert_eq!(selected.path(), usable);
+    let _ = fs::remove_dir_all(unusable);
+    let _ = fs::remove_dir_all(usable);
+}
+
+#[test]
+fn explicit_prefix_with_an_unusable_derived_plan_fails_immediately() {
+    let explicit = prefix("explicit-derived-unusable");
+    fs::remove_file(
+        explicit
+            .join("lib")
+            .join(LINK_PLAN),
+    )
+    .expect("remove plan");
+    write_php_config(&explicit, "-lz");
+
+    let fallback = prefix("explicit-derived-fallback");
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        Some(&explicit),
+        std::slice::from_ref(&fallback),
+    )
+    .expect_err("invalid explicit derivation");
+
+    assert!(matches!(
+        error,
+        PrefixSelectionError::ExplicitInvalid {
+            prefix,
+            cause: build_contract::PrefixValidationError::LinkPlanSource(detail),
+        } if prefix == explicit
+            && detail.contains("RIPHT_LINK_PLAN_REQUIRED")
+            && detail.contains("exactly one is required")
+    ));
+    let _ = fs::remove_dir_all(explicit);
+    let _ = fs::remove_dir_all(fallback);
 }
 
 #[cfg(unix)]
@@ -1009,6 +1088,11 @@ fn write_php_config(prefix: &Path, libs: &str) {
         .expect("php-config");
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
         .expect("php-config mode");
+}
+
+fn write_compiler_rt(prefix: &Path) {
+    fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins")
+        .expect("compiler-rt archive");
 }
 
 fn write_plan(

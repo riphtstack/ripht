@@ -119,6 +119,7 @@ struct PlatformInputs {
 }
 
 /// Resolved linker inputs from a validated static-prefix link plan.
+#[derive(Debug, Eq, PartialEq)]
 pub struct LinkPlanOutput {
     /// Linker directives with `{prefix}` expanded to the validated prefix.
     pub directives: Vec<String>,
@@ -171,6 +172,7 @@ pub enum PrefixValidationError {
     MissingStaticLibrary,
     MissingHeaders,
     LinkPlanSource(String),
+    InvalidDerivedLinkPlan(String),
     InvalidLinkPlan { path: PathBuf, detail: String },
 }
 
@@ -184,6 +186,12 @@ impl std::fmt::Display for PrefixValidationError {
                 formatter.write_str("required PHP headers are missing")
             }
             Self::LinkPlanSource(detail) => formatter.write_str(detail),
+            Self::InvalidDerivedLinkPlan(detail) => {
+                write!(
+                    formatter,
+                    "RIPHT_LINK_PLAN_INVALID: derived plan {detail}"
+                )
+            }
             Self::InvalidLinkPlan { path, detail } => write!(
                 formatter,
                 "RIPHT_LINK_PLAN_INVALID: {}: {detail}",
@@ -234,6 +242,31 @@ pub enum LinkPlanInput {
     Staged(StagedLinkPlan),
 }
 
+/// One prefix admitted with the exact linker inputs the build will emit.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct PhpPrefix {
+    path: PathBuf,
+    input: LinkPlanInput,
+    plan: LinkPlanOutput,
+}
+
+impl PhpPrefix {
+    /// The admitted installation prefix.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The target-qualified source of the admitted link plan.
+    pub(crate) const fn input(&self) -> &LinkPlanInput {
+        &self.input
+    }
+
+    /// The exact validated linker inputs the build may emit.
+    pub(crate) const fn plan(&self) -> &LinkPlanOutput {
+        &self.plan
+    }
+}
+
 pub fn docs_rs_enabled(value: Option<&str>) -> bool {
     value.is_some()
 }
@@ -250,23 +283,12 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
     ]
 }
 
-/// Whether a prefix carries what this target builds against.
-pub fn validate_php_prefix(
-    prefix: &Path,
-    target_os: &str,
-    target_arch: &str,
-    target_env: &str,
-) -> bool {
-    validate_php_prefix_result(prefix, target_os, target_arch, target_env)
-        .is_ok()
-}
-
 fn validate_php_prefix_result(
     prefix: &Path,
     target_os: &str,
     target_arch: &str,
     target_env: &str,
-) -> Result<(), PrefixValidationError> {
+) -> Result<PhpPrefix, PrefixValidationError> {
     if !regular_file(&prefix.join("lib/libphp.a")) {
         return Err(PrefixValidationError::MissingStaticLibrary);
     }
@@ -274,19 +296,46 @@ fn validate_php_prefix_result(
         return Err(PrefixValidationError::MissingHeaders);
     }
 
-    match link_plan_input(prefix, target_os)
-        .map_err(PrefixValidationError::LinkPlanSource)?
-    {
-        LinkPlanInput::Derived => Ok(()),
+    let input = link_plan_input(prefix, target_os)
+        .map_err(PrefixValidationError::LinkPlanSource)?;
+    let plan = match &input {
+        LinkPlanInput::Derived => {
+            let bytes = crate::link_plan_gen::generate(
+                target_os,
+                target_arch,
+                target_env,
+                prefix,
+            )
+            .map_err(|error| {
+                PrefixValidationError::LinkPlanSource(format!(
+                    "RIPHT_LINK_PLAN_REQUIRED: the prefix stages no link plan, and one could not be derived from it: {error}"
+                ))
+            })?;
+
+            cargo_plan_from_bytes(
+                target_os,
+                target_arch,
+                target_env,
+                prefix,
+                &bytes,
+                "derived plan",
+            )
+            .map_err(PrefixValidationError::InvalidDerivedLinkPlan)?
+        }
         LinkPlanInput::Staged(plan) => {
             cargo_plan(target_os, target_arch, target_env, prefix, plan.path())
-                .map(|_| ())
                 .map_err(|detail| PrefixValidationError::InvalidLinkPlan {
                     path: plan.path().to_path_buf(),
                     detail,
-                })
+                })?
         }
-    }
+    };
+
+    Ok(PhpPrefix {
+        path: prefix.to_path_buf(),
+        input,
+        plan,
+    })
 }
 
 /// Selects the only link-plan source supported for `target_os`.
@@ -362,13 +411,13 @@ fn validate_php_config(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn select_php_prefix(
+pub(crate) fn select_php_prefix(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
     explicit: Option<&Path>,
     fallbacks: &[PathBuf],
-) -> Result<PathBuf, PrefixSelectionError> {
+) -> Result<PhpPrefix, PrefixSelectionError> {
     if !matches!(target_os, "macos" | "linux") {
         return Err(PrefixSelectionError::UnsupportedTarget(
             target_os.to_string(),
@@ -382,7 +431,6 @@ pub fn select_php_prefix(
             target_arch,
             target_env,
         )
-        .map(|()| prefix.to_path_buf())
         .map_err(|cause| PrefixSelectionError::ExplicitInvalid {
             prefix: prefix.to_path_buf(),
             cause,
@@ -391,10 +439,15 @@ pub fn select_php_prefix(
 
     fallbacks
         .iter()
-        .find(|prefix| {
-            validate_php_prefix(prefix, target_os, target_arch, target_env)
+        .find_map(|prefix| {
+            validate_php_prefix_result(
+                prefix,
+                target_os,
+                target_arch,
+                target_env,
+            )
+            .ok()
         })
-        .cloned()
         .ok_or(PrefixSelectionError::NoUsableFallback)
 }
 
@@ -689,6 +742,7 @@ pub fn validate_runtime_prefix(
     target_env: &str,
 ) -> Result<(), String> {
     validate_php_prefix_result(prefix, target_os, target_arch, target_env)
+        .map(|_| ())
         .map_err(|error| error.to_string())
 }
 

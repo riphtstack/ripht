@@ -3,12 +3,10 @@
 ## [Unreleased]
 
 ### Added
-- Ripht derives its own static-link plan from a PHP prefix. `bin/php-config`
-  and `lib/` carry everything the plan describes, so a prefix no longer has to
-  ship one — and where a plan is staged, Ripht derives one anyway and warns if
-  the two disagree, so the derivation is exercised on every build rather than
-  only where a file is missing. macOS only: the rules were verified there and
-  nowhere else, and an unverified target is refused rather than guessed at.
+- On macOS, Ripht derives a static-link plan from `bin/php-config` and `lib/`
+  when no plan is staged. A staged plan remains authoritative; the build also
+  attempts a diagnostic derivation, warns when the two disagree, and warns
+  when the cross-check is unavailable. Linux requires a staged schema-5 plan.
   `cargo_plan_from_bytes` validates an in-memory plan through the same contract
   a staged one goes through.
 - Ripht now registers a PHP module of its own. `extension_loaded('ripht')` is
@@ -56,14 +54,14 @@
   unchanged pending the engine-thread work that a rename depends on; the
   constraint is recorded so a future change does not reintroduce the hazard.
 
-- **A staged link plan is now optional.** A prefix needs only ordinary PHP
-  install layout — `lib/libphp.a`, the archives beside it, `include/php/` and
-  `bin/php-config` — because the linker directives are derived from
-  `php-config`. Where a plan is staged it is used and cross-checked against the
-  derivation. Ripht writes `lib/ripht-link-plan.json`; the older
-  `lib/consumer-link-plan.json` is still read, with a one-line build warning naming
-  both. A `./configure --enable-embed=static` build now satisfies the contract,
-  which the documentation previously said it could not.
+- **Static-link plan admission is target-specific.** macOS derives linker
+  directives from `bin/php-config` when no plan is staged; a staged plan is
+  used, with a best-effort diagnostic cross-check when derivation succeeds and
+  a warning when the cross-check is unavailable. Linux requires a staged
+  schema-5 `lib/ripht-link-plan.json`. The older `lib/consumer-link-plan.json`
+  remains warning-bearing compatibility input. A manual
+  `./configure --enable-embed=static` prefix satisfies the macOS contract after
+  it is supplemented with exactly one `lib/libclang_rt*.a` archive.
 - **Breaking.** `TraceNode::name` is `Arc<str>` rather than `String`. A request
   can produce tens of thousands of nodes across a few hundred distinct
   functions; one allocation per node reintroduced at the boundary exactly the

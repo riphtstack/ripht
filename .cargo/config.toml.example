@@ -2,9 +2,10 @@
 [env]
 #### Build
 
-# Path to a static PHP prefix containing lib/libphp.a, include/php/ and bin/php-config.
+# Path to a static PHP prefix containing lib/libphp.a and include/php/.
 # Omit this when using the recommended ~/.ripht/php fallback.
-# The schema-4 link plan is required; Ripht does not discover linker inputs.
+# macOS also needs bin/php-config or a staged schema-5 lib/ripht-link-plan.json.
+# Linux requires the staged current-name schema-5 plan.
 #RIPHT_PHP_SAPI_PREFIX = "/path/to/php-prefix"
 
 #### Benchmarking 

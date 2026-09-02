@@ -33,18 +33,28 @@ The build statically links a PHP prefix, which must contain:
 - `lib/libphp.a` — the embed SAPI built as a static, non-symlink archive
 - `lib/*.a` — the archives PHP was linked against
 - `include/php/` — PHP headers
-- `bin/php-config` — how PHP was configured
 
-That is ordinary PHP install layout, so anything producing it will do:
-`static-php-cli`, a tool wrapping it, or `./configure --enable-embed=static
---prefix=…` by hand. Linker directives are **derived** from `bin/php-config`,
-so no separate link plan is required.
+The linker-input source is target-specific:
 
-Where a prefix does stage a plan — `lib/ripht-link-plan.json`, or the older
-`lib/consumer-link-plan.json`, which is still read — it is used, and the derived one
-is compared against it so a disagreement is visible rather than silent. Its
-archive hashes are checked; a hand-edited plan whose seals no longer match the
-prefix is rejected.
+| Target | Required source |
+| --- | --- |
+| macOS | `bin/php-config`, or staged schema-5 `lib/ripht-link-plan.json` |
+| Linux | staged schema-5 `lib/ripht-link-plan.json` |
+
+On macOS, the build derives a plan from `bin/php-config` when none is staged.
+A raw `make install` does not install compiler-rt, so a manual
+`./configure --enable-embed=static --prefix=…` prefix must be supplemented with
+the single archive reported by `clang -print-file-name=libclang_rt.osx.a`,
+copied into `<prefix>/lib/`. Consumer's StaticPHP prefix producer performs that
+step during construction. Linux derivation is unavailable; its prefix producer
+must stage the current-name schema-5 plan.
+
+A staged plan is validated and used. On macOS, it is also compared against a
+derived plan when derivation succeeds, so a disagreement is visible rather
+than silent. The older `lib/consumer-link-plan.json` remains warning-bearing
+compatibility input, not the current producer contract. Plan archive hashes
+are checked; a hand-edited plan whose seals no longer match the prefix is
+rejected.
 
 Point `RIPHT_PHP_SAPI_PREFIX` at a prefix, or install one at a fallback
 location the build searches in order:
@@ -53,11 +63,11 @@ location the build searches in order:
 2. `~/.local/php`
 3. `/usr/local`
 
-Fallback locations are considered usable only when the archive,
-schema-5 plan, and required PHP headers are all present; incomplete fallback
-locations are skipped so a later complete location can be selected. An
-explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails immediately. ZTS
-builds are unsupported.
+Fallback locations are considered usable only when the archive, required PHP
+headers, and target-specific linker-input source produce a valid plan.
+Incomplete fallback locations are skipped so a later complete location can be
+selected. An explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails
+immediately. ZTS builds are unsupported.
 
 Archive-bearing linker directives in the plan use the platform's native
 force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence

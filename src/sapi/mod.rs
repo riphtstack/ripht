@@ -305,8 +305,8 @@ pub enum SapiError {
     /// violation — should not occur in a correctly built binary).
     #[error(
         "PHP engine symbols unavailable. The crate statically links a PHP prefix at build \
-         time (RIPHT_PHP_SAPI_PREFIX, containing lib/libphp.a, include/php/ and \
-         bin/php-config); see README \"Getting a PHP prefix\""
+         time (RIPHT_PHP_SAPI_PREFIX, containing lib/libphp.a, include/php/, and the \
+         target-required link-plan source); see README \"Getting a PHP prefix\""
     )]
     LibraryNotFound,
 

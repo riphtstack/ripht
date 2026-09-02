@@ -38,10 +38,10 @@ mod build_contract;
 mod link_plan_gen;
 
 use build_contract::{
-    cargo_plan, cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
-    invalid_prefix_message, link_plan_input, missing_prefix_message,
-    php_include_dir, sapi_shim_defines, select_php_prefix, LinkPlanInput,
-    LinkPlanOutput, PrefixSelectionError, StaticPhpLinkOwner,
+    cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
+    invalid_prefix_message, missing_prefix_message, php_include_dir,
+    sapi_shim_defines, select_php_prefix, LinkPlanInput, LinkPlanOutput,
+    PhpPrefix, PrefixSelectionError, StaticPhpLinkOwner,
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LEGACY_LINK_PLAN, LINK_PLAN,
     PHP_PREFIX_ENV,
 };
@@ -107,12 +107,10 @@ fn main() {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let prefix = find_php_prefix(&target_os, &target_arch, &target_env);
-    let link_plan = link_plan_input(&prefix, &target_os)
-        .unwrap_or_else(|error| panic!("{error}"));
 
-    println!("Using PHP prefix: {}", prefix.display());
+    println!("Using PHP prefix: {}", prefix.path().display());
 
-    let lib_dir = prefix.join("lib");
+    let lib_dir = prefix.path().join("lib");
     if lib_dir.exists() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
@@ -123,6 +121,13 @@ fn main() {
     for name in [LINK_PLAN, LEGACY_LINK_PLAN] {
         println!("cargo:rerun-if-changed={}", lib_dir.join(name).display());
     }
+    println!(
+        "cargo:rerun-if-changed={}",
+        prefix
+            .path()
+            .join("bin/php-config")
+            .display()
+    );
     let libphp_path = lib_dir.join("libphp.a");
     if !libphp_path.exists() {
         panic!(
@@ -134,24 +139,17 @@ fn main() {
 
     println!("Linking against: {}", libphp_path.display());
 
-    emit_link_plan(
-        &prefix,
-        link_plan,
-        link_owner,
-        &target_os,
-        &target_arch,
-        &target_env,
-    );
+    emit_link_plan(&prefix, link_owner, &target_os, &target_arch, &target_env);
 
-    compile_sapi_shim(&prefix);
-    generate_bindgen_validation(&prefix);
+    compile_sapi_shim(prefix.path());
+    generate_bindgen_validation(prefix.path());
 }
 
 fn find_php_prefix(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
-) -> PathBuf {
+) -> PhpPrefix {
     let explicit = env::var_os(PHP_PREFIX_ENV).map(PathBuf::from);
     let fallbacks = env::var("HOME")
         .map(|home| fallback_prefixes(&home).to_vec())
@@ -168,7 +166,9 @@ fn find_php_prefix(
         Err(PrefixSelectionError::ExplicitInvalid { prefix, cause }) => {
             if matches!(
                 &cause,
-                build_contract::PrefixValidationError::InvalidLinkPlan { .. }
+                build_contract::PrefixValidationError::InvalidDerivedLinkPlan(
+                    _
+                ) | build_contract::PrefixValidationError::InvalidLinkPlan { .. }
             ) {
                 panic!("{cause}");
             }
@@ -194,85 +194,52 @@ fn find_php_prefix(
 /// macOS derives when no plan is staged and cross-checks a staged plan. Linux
 /// only validates its staged plan; the macOS generator is unreachable there.
 fn emit_link_plan(
-    prefix: &Path,
-    input: LinkPlanInput,
+    prefix: &PhpPrefix,
     link_owner: StaticPhpLinkOwner,
     target_os: &str,
     target_arch: &str,
     target_env: &str,
 ) {
-    let plan = match input {
-        LinkPlanInput::Derived => {
-            let bytes = link_plan_gen::generate(
-                target_os,
-                target_arch,
-                target_env,
-                prefix,
-            )
-            .unwrap_or_else(|error| {
-                panic!(
-                    "RIPHT_LINK_PLAN_REQUIRED: the prefix stages no link plan, and one \
-                     could not be derived from it: {error}"
-                )
-            });
-            cargo_plan_from_bytes(
-                target_os,
-                target_arch,
-                target_env,
-                prefix,
-                &bytes,
-                "derived plan",
-            )
-            .unwrap_or_else(|error| {
-                panic!("RIPHT_LINK_PLAN_INVALID: derived plan {error}")
-            })
+    if let LinkPlanInput::Staged(staged) = prefix.input() {
+        if let Some(warning) = staged.warning() {
+            println!("cargo:warning={}", warning.message());
         }
-        LinkPlanInput::Staged(staged) => {
-            if let Some(warning) = staged.warning() {
-                println!("cargo:warning={}", warning.message());
-            }
 
-            let plan = cargo_plan(
+        if target_os == "macos" {
+            match link_plan_gen::generate(
                 target_os,
                 target_arch,
                 target_env,
-                prefix,
-                staged.path(),
-            )
-            .unwrap_or_else(|error| panic!("RIPHT_LINK_PLAN_INVALID: {error}"));
-
-            if target_os == "macos" {
-                match link_plan_gen::generate(
+                prefix.path(),
+            ) {
+                Ok(bytes) => compare_derived(
                     target_os,
                     target_arch,
                     target_env,
-                    prefix,
-                ) {
-                    Ok(bytes) => compare_derived(
-                        target_os,
-                        target_arch,
-                        target_env,
-                        prefix,
-                        &bytes,
-                        &plan,
-                    ),
-                    Err(error) => println!(
-                        "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: \
-                         link plan staged at {} is in use; deriving one from the \
-                         prefix failed: {error}",
-                        staged.path().display()
-                    ),
-                }
+                    prefix.path(),
+                    &bytes,
+                    prefix.plan(),
+                ),
+                Err(error) => println!(
+                    "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: \
+                     link plan staged at {} is in use; deriving one from the \
+                     prefix failed: {error}",
+                    staged.path().display()
+                ),
             }
-
-            plan
         }
-    };
-
-    for archive in &plan.archives {
-        println!("cargo:rerun-if-changed={}", prefix.join(archive).display());
     }
-    for directive in link_owner.directives(&plan) {
+
+    for archive in &prefix.plan().archives {
+        println!(
+            "cargo:rerun-if-changed={}",
+            prefix
+                .path()
+                .join(archive)
+                .display()
+        );
+    }
+    for directive in link_owner.directives(prefix.plan()) {
         println!("cargo:{directive}");
     }
 }
