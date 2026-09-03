@@ -3,10 +3,12 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::process::{Child, Command};
+use std::sync::{Arc, Barrier};
 use std::time::Duration;
 
 use ripht_host::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceOutcome};
-use ripht_host::process::ProcessLaunchSpec;
+use ripht_host::process::{ProcessIdentity, ProcessLaunchSpec};
 use ripht_host::service_endpoint::{
     Client, ClientError, Credentials, ENDPOINT_TOKEN_ENV, Endpoint, EndpointConfig, EndpointError,
     Health, Observer, Phase,
@@ -595,28 +597,18 @@ async fn duplicate_sequence_replays_and_stale_sequence_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_bound_refuses_an_additional_exact_attachment() {
+async fn client_limit_refuses_an_additional_live_attachment() {
     let config =
         EndpointConfig::default().client_limit(NonZeroUsize::new(1).expect("client limit"));
     let (service, endpoint, credentials) = fixture(config).await;
 
+    let current = ProcessIdentity::current().expect("current process identity");
+    let managed_root = service.controller.subscribe().borrow().root;
     let refused = tokio::task::spawn_blocking(move || {
-        let _ = raw_exchange(
-            &credentials,
-            json!({
-                "version": 2, "generation": generation().get(),
-                "client": {"pid": 10, "start_token": 10},
-                "sequence": 1, "command": {"kind": "attach", "role": "master"}
-            }),
-        );
-        raw_exchange(
-            &credentials,
-            json!({
-                "version": 2, "generation": generation().get(),
-                "client": {"pid": 11, "start_token": 11},
-                "sequence": 1, "command": {"kind": "attach", "role": "manager"}
-            }),
-        )
+        let attached = raw_attach(&credentials, current, "master");
+        assert_eq!(attached["result"]["kind"], "state");
+
+        raw_attach(&credentials, managed_root, "manager")
     })
     .await
     .expect("join bounded client");
@@ -624,6 +616,179 @@ async fn client_bound_refuses_an_additional_exact_attachment() {
 
     stop(service).await;
     endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_limit_reclaims_only_proven_dead_clients() {
+    let config =
+        EndpointConfig::default().client_limit(NonZeroUsize::new(2).expect("client limit"));
+    let (service, endpoint, credentials) = fixture(config).await;
+    let current = ProcessIdentity::current().expect("current process identity");
+    let managed_root = service.controller.subscribe().borrow().root;
+    let departed = json!({
+        "pid": current.pid().get(),
+        "start_token": current.start_token() ^ 1,
+    });
+
+    let (admitted, retained) = tokio::task::spawn_blocking(move || {
+        let stale = raw_attach_value(&credentials, departed, "former_worker");
+        assert_eq!(stale["result"]["kind"], "state");
+
+        let attached = raw_attach(&credentials, current, "master");
+        assert_eq!(attached["result"]["kind"], "state");
+
+        let admitted = raw_attach(&credentials, managed_root, "manager");
+        let retained = raw_exchange(
+            &credentials,
+            json!({
+                "version": 2, "generation": generation().get(),
+                "client": exact_client(current),
+                "sequence": 2, "command": {"kind": "observe"}
+            }),
+        );
+
+        (admitted, retained)
+    })
+    .await
+    .expect("join reclaiming clients");
+
+    assert_eq!(admitted["result"]["kind"], "state");
+    assert_eq!(retained["result"]["kind"], "state");
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_limit_serializes_contenders_for_one_reclaimed_slot() {
+    let config =
+        EndpointConfig::default().client_limit(NonZeroUsize::new(1).expect("client limit"));
+    let (service, endpoint, credentials) = fixture(config).await;
+    let current = ProcessIdentity::current().expect("current process identity");
+    let managed_root = service.controller.subscribe().borrow().root;
+    let departed = json!({
+        "pid": current.pid().get(),
+        "start_token": current.start_token() ^ 1,
+    });
+
+    let responses = tokio::task::spawn_blocking(move || {
+        let stale = raw_attach_value(&credentials, departed, "former_worker");
+        assert_eq!(stale["result"]["kind"], "state");
+
+        let barrier = Arc::new(Barrier::new(2));
+        std::thread::scope(|scope| {
+            let first_credentials = credentials.clone();
+            let first_barrier = Arc::clone(&barrier);
+            let first = scope.spawn(move || {
+                first_barrier.wait();
+                raw_attach(&first_credentials, current, "master")
+            });
+            let second_barrier = Arc::clone(&barrier);
+            let second = scope.spawn(move || {
+                second_barrier.wait();
+                raw_attach(&credentials, managed_root, "manager")
+            });
+
+            [
+                first.join().expect("join first contender"),
+                second.join().expect("join second contender"),
+            ]
+        })
+    })
+    .await
+    .expect("join concurrent attachments");
+
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|response| response["result"]["kind"] == "state")
+            .count(),
+        1
+    );
+    assert_eq!(
+        responses
+            .iter()
+            .filter(|response| response["result"]["code"] == "client_limit")
+            .count(),
+        1
+    );
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_limit_survives_more_than_256_sequential_replacements() {
+    let (service, endpoint, credentials) = fixture(EndpointConfig::default()).await;
+
+    for replacement in 0..=256 {
+        let child = ChildGuard::spawn();
+        let identity = child.identity();
+        let response = tokio::task::spawn_blocking({
+            let credentials = credentials.clone();
+            move || raw_attach(&credentials, identity, "event_worker")
+        })
+        .await
+        .expect("join replacement attachment");
+
+        drop(child);
+        assert_eq!(
+            response["result"]["kind"], "state",
+            "replacement {replacement} was refused: {response}"
+        );
+    }
+
+    stop(service).await;
+    endpoint.shutdown().await;
+}
+
+struct ChildGuard {
+    child: Child,
+}
+
+impl ChildGuard {
+    fn spawn() -> Self {
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn exact replacement process");
+
+        Self { child }
+    }
+
+    fn identity(&self) -> ProcessIdentity {
+        ProcessIdentity::read(self.child.id())
+            .expect("inspect exact replacement process")
+            .expect("exact replacement process is alive")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn raw_attach(credentials: &Credentials, identity: ProcessIdentity, role: &str) -> Value {
+    raw_attach_value(credentials, exact_client(identity), role)
+}
+
+fn raw_attach_value(credentials: &Credentials, client: Value, role: &str) -> Value {
+    raw_exchange(
+        credentials,
+        json!({
+            "version": 2, "generation": generation().get(), "client": client,
+            "sequence": 1, "command": {"kind": "attach", "role": role}
+        }),
+    )
+}
+
+fn exact_client(identity: ProcessIdentity) -> Value {
+    json!({
+        "pid": identity.pid().get(),
+        "start_token": identity.start_token(),
+    })
 }
 
 fn raw_exchange(credentials: &Credentials, request: Value) -> Value {

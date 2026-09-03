@@ -11,6 +11,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::managed_service::{ManagedServiceControlError, ManagedServiceController};
+use crate::process::{ProcessIdentity, ProcessIdentityError};
 
 use super::client::Credentials;
 use super::protocol::{
@@ -64,7 +65,7 @@ impl EndpointConfig {
         self
     }
 
-    /// Sets the maximum distinct exact child clients per generation.
+    /// Sets the maximum retained exact child identities per generation.
     #[must_use]
     pub fn client_limit(mut self, limit: NonZeroUsize) -> Self {
         self.client_limit = limit;
@@ -677,12 +678,16 @@ async fn validate_and_apply(
             "the exact client process must attach before sending lifecycle commands",
         );
     } else if clients.len() >= client_limit {
-        return Response::error(
-            generation,
-            request.sequence,
-            ErrorCode::ClientLimit,
-            "the managed-service client limit is full",
-        );
+        reclaim_noncurrent_clients(clients);
+
+        if clients.len() >= client_limit {
+            return Response::error(
+                generation,
+                request.sequence,
+                ErrorCode::ClientLimit,
+                "the managed-service client limit is full",
+            );
+        }
     }
 
     let new_attachment = !clients.contains_key(&request.client)
@@ -727,6 +732,19 @@ async fn validate_and_apply(
     }
 
     response
+}
+
+fn reclaim_noncurrent_clients(clients: &mut HashMap<ClientIdentity, ClientState>) {
+    clients.retain(|identity, _| {
+        let current = ProcessIdentity::from_start_token(identity.pid, identity.start_token)
+            .and_then(ProcessIdentity::is_current);
+
+        client_identity_is_retained(current)
+    });
+}
+
+fn client_identity_is_retained(current: Result<bool, ProcessIdentityError>) -> bool {
+    !matches!(current, Ok(false))
 }
 
 async fn apply(
@@ -782,6 +800,21 @@ mod tests {
     use crate::managed_service::{ManagedService, ManagedServiceConfig, ManagedServiceStop};
     use crate::process::ProcessLaunchSpec;
     use tokio::net::TcpStream;
+
+    #[test]
+    fn client_reclamation_removes_only_proven_departures() {
+        assert!(!client_identity_is_retained(Ok(false)));
+        assert!(client_identity_is_retained(Ok(true)));
+
+        for error in [
+            ProcessIdentityError::InvalidPid(0),
+            ProcessIdentityError::CurrentProcessMissing,
+            ProcessIdentityError::IdentityUnavailable(72),
+            ProcessIdentityError::Inspect("unavailable".to_string()),
+        ] {
+            assert!(client_identity_is_retained(Err(error)));
+        }
+    }
 
     #[tokio::test]
     async fn full_ingress_queue_returns_typed_backpressure() {
