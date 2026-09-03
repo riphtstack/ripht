@@ -731,7 +731,7 @@ async fn client_limit_survives_more_than_256_sequential_replacements() {
         .await
         .expect("join replacement attachment");
 
-        drop(child);
+        child.stop();
         assert_eq!(
             response["result"]["kind"], "state",
             "replacement {replacement} was refused: {response}"
@@ -743,7 +743,7 @@ async fn client_limit_survives_more_than_256_sequential_replacements() {
 }
 
 struct ChildGuard {
-    child: Child,
+    child: Option<Child>,
 }
 
 impl ChildGuard {
@@ -753,20 +753,28 @@ impl ChildGuard {
             .spawn()
             .expect("spawn exact replacement process");
 
-        Self { child }
+        Self { child: Some(child) }
     }
 
     fn identity(&self) -> ProcessIdentity {
-        ProcessIdentity::read(self.child.id())
+        ProcessIdentity::read(self.child.as_ref().expect("child is present").id())
             .expect("inspect exact replacement process")
             .expect("exact replacement process is alive")
+    }
+
+    fn stop(mut self) {
+        let mut child = self.child.take().expect("child is present");
+        child.kill().expect("stop exact replacement process");
+        child.wait().expect("reap exact replacement process");
     }
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
