@@ -4,6 +4,7 @@
 //! opaque start token reported by the operating system, and every later read
 //! revalidates that pair before returning facts about the process tree.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
@@ -214,7 +215,10 @@ impl ProcessSampler {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_memory().with_cpu(),
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .without_tasks(),
         );
 
         let members = descendant_pids(&self.system, identity.pid.get());
@@ -246,25 +250,23 @@ impl ProcessSampler {
     }
 }
 
-fn descendant_pids(system: &System, root_pid: u32) -> Vec<u32> {
+fn descendant_pids(system: &System, root_pid: u32) -> BTreeSet<u32> {
     let root = Pid::from_u32(root_pid);
     if system.process(root).is_none() {
-        return Vec::new();
+        return BTreeSet::new();
     }
 
-    let mut family = vec![root_pid];
-    let mut examined = 0;
-    while examined < family.len() {
-        let generation = family[examined..].to_vec();
-        examined = family.len();
-
+    let mut family = BTreeSet::from([root_pid]);
+    let mut changed = true;
+    while changed {
+        changed = false;
         for process in system.processes().values() {
             let Some(parent) = process.parent().map(Pid::as_u32) else {
                 continue;
             };
             let pid = process.pid().as_u32();
-            if generation.contains(&parent) && !family.contains(&pid) {
-                family.push(pid);
+            if process.thread_kind().is_none() && family.contains(&parent) && family.insert(pid) {
+                changed = true;
             }
         }
     }
@@ -329,5 +331,86 @@ mod tests {
 
         assert!(sample.process_count >= 1);
         assert!(sample.rss_bytes > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sampler_counts_a_multithreaded_child_as_one_process() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let mut child = Command::new(std::env::current_exe().expect("current test executable"))
+            .args([
+                "--ignored",
+                "--exact",
+                "process::tests::linux_multithreaded_process_fixture",
+                "--nocapture",
+            ])
+            .env("RIPHT_MULTITHREADED_PROCESS_FIXTURE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn multithreaded process fixture");
+        let mut stdout = BufReader::new(child.stdout.take().expect("fixture stdout"));
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert_ne!(stdout.read_line(&mut line).expect("read fixture output"), 0);
+            if line.contains("ripht-multithreaded-process-ready") {
+                break;
+            }
+        }
+
+        let identity = ProcessIdentity::read(child.id())
+            .expect("read fixture identity")
+            .expect("live fixture identity");
+        let sample = ProcessSampler::default().sample_tree(identity);
+        child
+            .stdin
+            .take()
+            .expect("fixture stdin")
+            .write_all(b"\n")
+            .expect("release fixture");
+        let status = child.wait().expect("wait for fixture");
+
+        assert!(status.success());
+        assert_eq!(
+            sample
+                .expect("sample multithreaded fixture")
+                .expect("fixture tree exists")
+                .process_count,
+            1
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "subprocess fixture for the sampler's Linux thread census"]
+    fn linux_multithreaded_process_fixture() {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        if std::env::var_os("RIPHT_MULTITHREADED_PROCESS_FIXTURE").is_none() {
+            return;
+        }
+
+        let (ready, started) = mpsc::channel();
+        for _ in 0..8 {
+            let ready = ready.clone();
+            std::thread::spawn(move || {
+                ready.send(()).expect("publish fixture thread readiness");
+                std::thread::sleep(Duration::from_secs(30));
+            });
+        }
+        drop(ready);
+        for _ in 0..8 {
+            started.recv().expect("fixture thread readiness");
+        }
+        println!("ripht-multithreaded-process-ready");
+        std::io::stdout().flush().expect("flush fixture readiness");
+        std::io::stdin()
+            .read_exact(&mut [0])
+            .expect("wait for fixture release");
     }
 }

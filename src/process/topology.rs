@@ -2,9 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io;
 
-use sysinfo::{Pid, System};
+#[cfg(not(unix))]
+use sysinfo::Pid;
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
 
-use super::{ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler};
+use super::{
+    ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, descendant_pids,
+};
 
 /// A portable signal that Ripht may deliver to an exact owned process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -138,7 +142,7 @@ impl ProcessTopology {
         root_pid: u32,
         advertised: &BTreeSet<u32>,
     ) -> Result<Self, ProcessTopologyError> {
-        let system = System::new_all();
+        let system = process_census();
         let owned = descendant_pids(&system, root_pid);
         let root =
             ProcessIdentity::read(root_pid)?.ok_or(ProcessTopologyError::RootMissing(root_pid))?;
@@ -219,7 +223,7 @@ impl ProcessTopology {
     ///
     /// Returns an exact-identity error when a visible process cannot be identified.
     pub fn refresh_descendants(&mut self) -> Result<(), ProcessTopologyError> {
-        let system = System::new_all();
+        let system = process_census();
         self.merge_descendants(&system, self.root.pid().get())
     }
 
@@ -286,28 +290,14 @@ impl ProcessTopology {
     }
 }
 
-fn descendant_pids(system: &System, root_pid: u32) -> BTreeSet<u32> {
-    let root = Pid::from_u32(root_pid);
-    if system.process(root).is_none() {
-        return BTreeSet::new();
-    }
-
-    let mut owned = BTreeSet::from([root_pid]);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for process in system.processes().values() {
-            let Some(parent) = process.parent().map(Pid::as_u32) else {
-                continue;
-            };
-            let pid = process.pid().as_u32();
-            if owned.contains(&parent) && owned.insert(pid) {
-                changed = true;
-            }
-        }
-    }
-
-    owned
+fn process_census() -> System {
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().without_tasks(),
+    );
+    system
 }
 
 #[cfg(unix)]
@@ -433,5 +423,60 @@ mod tests {
 
         assert!(sample.process_count >= 1);
         assert!(sample.rss_bytes > 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn capture_and_refresh_keep_process_leaders_but_exclude_held_threads() {
+        use std::process::Command;
+        use std::sync::mpsc;
+
+        fn held_thread() -> (u32, mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+            let (tid_sender, tid_receiver) = mpsc::channel();
+            let (release, released) = mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                // SAFETY: gettid has no preconditions and only reads the caller's identity.
+                let tid = unsafe { libc::gettid() };
+                tid_sender
+                    .send(u32::try_from(tid).expect("positive thread id"))
+                    .expect("publish thread id");
+                released.recv().expect("wait for thread release");
+            });
+            let tid = tid_receiver.recv().expect("held thread id");
+
+            (tid, release, handle)
+        }
+
+        let mut captured_child = Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn captured child");
+        let (captured_tid, release_captured, captured_thread) = held_thread();
+        let capture = ProcessTopology::capture_descendants(std::process::id());
+        release_captured.send(()).expect("release captured thread");
+        captured_thread.join().expect("join captured thread");
+        captured_child.kill().expect("stop captured child");
+        captured_child.wait().expect("reap captured child");
+        let mut topology = capture.expect("capture process-only topology");
+
+        assert!(topology.contains_captured(captured_child.id()));
+        assert!(!topology.contains_captured(captured_tid));
+
+        let mut refreshed_child = Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn refreshed child");
+        let (refreshed_tid, release_refreshed, refreshed_thread) = held_thread();
+        let refresh = topology.refresh_descendants();
+        release_refreshed
+            .send(())
+            .expect("release refreshed thread");
+        refreshed_thread.join().expect("join refreshed thread");
+        refreshed_child.kill().expect("stop refreshed child");
+        refreshed_child.wait().expect("reap refreshed child");
+        refresh.expect("refresh process-only topology");
+
+        assert!(topology.contains_captured(refreshed_child.id()));
+        assert!(!topology.contains_captured(refreshed_tid));
     }
 }
