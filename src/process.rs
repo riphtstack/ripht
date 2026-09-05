@@ -11,6 +11,8 @@ use std::num::NonZeroU32;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub mod events;
 #[cfg(unix)]
 mod registry;
 mod topology;
