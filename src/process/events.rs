@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::net::Shutdown;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::os::fd::{AsFd, BorrowedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, ThreadId};
@@ -76,12 +77,18 @@ impl Default for ProcessEventOptions {
     }
 }
 
-/// Whether one wake notification changed the kernel-visible state.
+/// Whether one wake notification was accepted by the bounded transport.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WakeStatus {
-    /// This call made work visible to the receiver.
+    /// This call enqueued one notification byte.
+    ///
+    /// The receiver may already have been readable; this status does not represent a unique work
+    /// item or an unreadable-to-readable transition.
     Signaled,
-    /// The bounded transport was already readable, so no additional notice was needed.
+    /// The nonblocking transport was full, so an already-queued notification remains the wake hint.
+    ///
+    /// This is a successful notification outcome, not a transport failure. Durable work remains
+    /// the source of truth in both cases.
     AlreadyPending,
 }
 
@@ -156,6 +163,18 @@ impl WakeReceiver {
     pub(super) fn socket(&self) -> &Socket {
         &self.socket
     }
+
+    pub(super) fn pending_bytes(&self) -> io::Result<usize> {
+        let mut queued = 0_i32;
+        // SAFETY: The receiver owns a valid socket descriptor and `queued` points to writable
+        // storage for the integer byte count returned by FIONREAD.
+        if unsafe { libc::ioctl(self.socket.as_raw_fd(), libc::FIONREAD, &raw mut queued) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+
+        usize::try_from(queued)
+            .map_err(|_| io::Error::other("FIONREAD returned a negative byte count"))
+    }
 }
 
 /// Creates the work-notification capabilities that must exist before a process fork.
@@ -164,12 +183,27 @@ impl WakeReceiver {
 ///
 /// Returns a typed kernel error when the local socket pair cannot be created or configured.
 pub fn wake_channel() -> Result<(WakeSender, WakeReceiver), ProcessEventError> {
+    create_wake_channel(None)
+}
+
+fn create_wake_channel(
+    send_buffer_size: Option<usize>,
+) -> Result<(WakeSender, WakeReceiver), ProcessEventError> {
     let (receiver, sender) = Socket::pair(Domain::UNIX, Type::STREAM, None).map_err(|source| {
         ProcessEventError::Kernel {
             operation: ProcessEventOperation::CreateWakeChannel,
             source,
         }
     })?;
+
+    if let Some(send_buffer_size) = send_buffer_size {
+        sender
+            .set_send_buffer_size(send_buffer_size)
+            .map_err(|source| ProcessEventError::Kernel {
+                operation: ProcessEventOperation::ConfigureWakeChannel,
+                source,
+            })?;
+    }
 
     receiver
         .set_nonblocking(true)
@@ -334,8 +368,8 @@ pub enum ProcessEventError {
     StaleProcessIdentity {
         /// Exact identity requested by the caller.
         expected: ProcessIdentity,
-        /// Current identity now using the PID, when one exists.
-        actual: Option<ProcessIdentity>,
+        /// Current identity now using the PID.
+        actual: ProcessIdentity,
     },
     /// The exact process is already registered with this waiter.
     AlreadyWatched(ProcessIdentity),
@@ -382,16 +416,10 @@ impl fmt::Display for ProcessEventError {
                 formatter.write_str("this process already has a process-event signal waiter")
             }
             Self::ProcessGone(process) => write!(formatter, "process {process} is no longer live"),
-            Self::StaleProcessIdentity { expected, actual } => match actual {
-                Some(actual) => write!(
-                    formatter,
-                    "process {expected} was replaced by {actual} during registration"
-                ),
-                None => write!(
-                    formatter,
-                    "process {expected} disappeared during registration"
-                ),
-            },
+            Self::StaleProcessIdentity { expected, actual } => write!(
+                formatter,
+                "process {expected} was replaced by {actual} during registration"
+            ),
             Self::AlreadyWatched(process) => {
                 write!(formatter, "process {process} is already watched")
             }
@@ -437,7 +465,7 @@ pub struct ProcessEventWait {
     id: NonZeroU64,
     owner: ProcessIdentity,
     owner_thread: ThreadId,
-    backend: PlatformBackend,
+    backend: ManuallyDrop<PlatformBackend>,
     watches: BTreeMap<WatchToken, ProcessIdentity>,
     next_watch_generation: Option<NonZeroU64>,
     next_work_generation: Option<NonZeroU64>,
@@ -451,11 +479,12 @@ impl ProcessEventWait {
     /// The parent must be single-threaded when it forks. This must then be the newly forked
     /// child's first operation, before the child is published as signalable or creates threads.
     ///
-    /// On macOS the waiter owns the selected process-wide `SIGINT` and `SIGTERM` dispositions for
-    /// its lifetime. On Linux it blocks those signals on this thread, and every thread created
-    /// later inherits that mask. Join every such thread before dropping the waiter so no thread
-    /// retains signal state after the owner restores it. A child launched while the waiter lives
-    /// must reset the inherited dispositions and signal mask before `exec`.
+    /// The waiter owns the selected process-wide `SIGINT` and `SIGTERM` dispositions for its
+    /// lifetime: macOS temporarily ignores them for kqueue observation, while Linux temporarily
+    /// installs their default dispositions and blocks them on this thread for signalfd. Every
+    /// thread created later inherits the selected mask. Join every such thread before dropping the
+    /// waiter so no thread retains signal state after the owner restores it. A child launched while
+    /// the waiter lives must reset the inherited dispositions and signal mask before `exec`.
     ///
     /// The returned waiter must remain on this thread and may not be used after another fork.
     ///
@@ -475,7 +504,7 @@ impl ProcessEventWait {
             id,
             owner,
             owner_thread,
-            backend,
+            backend: ManuallyDrop::new(backend),
             watches: BTreeMap::new(),
             next_watch_generation: NonZeroU64::new(1),
             next_work_generation: NonZeroU64::new(1),
@@ -485,6 +514,10 @@ impl ProcessEventWait {
     }
 
     /// Registers one exact process instance for one-shot exit observation.
+    ///
+    /// On Linux, the initial PID association is distinguished at the platform start token's
+    /// clock-tick precision. A successful association then uses a pidfd to pin the exact kernel
+    /// process object for the lifetime of the watch.
     ///
     /// # Errors
     ///
@@ -601,6 +634,15 @@ impl ProcessEventWait {
             .get(&token)
             .copied()
             .ok_or(ProcessEventError::StaleWatchToken)
+    }
+}
+
+impl Drop for ProcessEventWait {
+    fn drop(&mut self) {
+        // SAFETY: The backend is initialized exactly once in `after_fork`, and this is its only
+        // explicit drop site. Its platform Drop implementation owns the distinction between
+        // ordinary teardown and safe cleanup of a stale inherited backend in a descendant.
+        unsafe { ManuallyDrop::drop(&mut self.backend) };
     }
 }
 
@@ -725,7 +767,14 @@ const fn wake_send_flags() -> libc::c_int {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use static_assertions::{assert_impl_all, assert_not_impl_any};
+
     use super::*;
+
+    assert_impl_all!(WakeSender: Send, Sync);
+    assert_not_impl_any!(ProcessEventWait: Send, Sync);
 
     #[test]
     fn default_options_observe_both_supported_signals() {
@@ -886,9 +935,57 @@ mod tests {
     }
 
     #[test]
-    fn wake_sender_is_send_and_sync() {
-        const fn assert_send_sync<T: Send + Sync>() {}
+    fn bounded_wake_transport_reports_saturation_and_recovers_after_consumption() {
+        let (sender, receiver) =
+            create_wake_channel(Some(1_024)).expect("create bounded test wake channel");
+        let send_buffer_size = sender
+            .socket
+            .send_buffer_size()
+            .expect("read effective send buffer size");
+        let mut accepted = 0_usize;
 
-        assert_send_sync::<WakeSender>();
+        for _ in 0..=send_buffer_size {
+            match sender.notify().expect("publish bounded wake") {
+                WakeStatus::Signaled => accepted += 1,
+                WakeStatus::AlreadyPending => break,
+            }
+        }
+
+        assert!(accepted > 0);
+        assert!(accepted <= send_buffer_size);
+        assert_eq!(
+            receiver
+                .pending_bytes()
+                .expect("snapshot queued wake bytes"),
+            accepted
+        );
+        assert_eq!(
+            sender.notify().expect("report saturated wake transport"),
+            WakeStatus::AlreadyPending
+        );
+
+        let mut waiter = ProcessEventWait::after_fork(
+            receiver,
+            ProcessEventOptions::default()
+                .with_interrupt(false)
+                .with_terminate(false),
+        )
+        .expect("claim bounded wake receiver");
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(1))
+            .expect("represent test deadline");
+        let batch = waiter.wait_until(Some(deadline)).expect("observe wake");
+        let token = match batch.as_slice() {
+            [ProcessEvent::WorkReady(token)] => *token,
+            events => panic!("expected one work event, got {events:?}"),
+        };
+        waiter
+            .consume_work_notification(token)
+            .expect("consume queued wake bytes");
+
+        assert_eq!(
+            sender.notify().expect("publish after consumption"),
+            WakeStatus::Signaled
+        );
     }
 }

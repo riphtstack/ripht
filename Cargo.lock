@@ -1005,6 +1005,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "socket2",
+ "static_assertions",
  "strict-path",
  "sysinfo",
  "tempfile",
@@ -1228,6 +1229,12 @@ checksum = "80111c43bbe801bcec3679d2ccba588a4618c11de4024abbd028ff50e33436dd"
 dependencies = [
  "proc-canonicalize",
 ]
+
+[[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "strict-path"
