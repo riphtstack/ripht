@@ -577,6 +577,12 @@ where
                 .flatten()
                 .min(),
             ShutdownPhase::Cancelling => snapshot.hard_deadline,
+            // `Forced` and `Stopped` need no timer. Every escalation a deadline
+            // could trigger has already happened by the time the phase is
+            // forced, so what remains is waiting on slot actors to join and on
+            // retained children to be retried — a join and a deadline the select
+            // loop already arms. A timer here would re-drive the loop to do
+            // nothing.
             ShutdownPhase::Running | ShutdownPhase::Forced | ShutdownPhase::Stopped => None,
         }?;
 
@@ -992,9 +998,30 @@ where
 
     fn finalize_if_reaped(&mut self) {
         if self.shutdown_started.is_none()
-            || self.pool.has_owned_workers()
             || !self.retained_exits.is_empty()
             || self.pool.has_active_leases()
+        {
+            return;
+        }
+        // Outside a forced shutdown the owned-worker count guards the drain: a
+        // slot that is still starting may yet serve admitted work, so its actor
+        // must not be retired underneath it.
+        //
+        // A forced shutdown has no drain left to protect, and the count is the
+        // wrong question there. The pool counts a slot as owned while it is
+        // `Starting` or `Unavailable`, but names no process until a pid lands,
+        // and `stop_live_slots` can only address a slot by pid — so a slot whose
+        // spawn has not resolved is counted yet unreachable, and the gate waits
+        // on a stop that is never sent. Dropping the command sender is the one
+        // stop that reaches such a slot: the actor breaks out at its next
+        // command receive and `finish_slot` stops and reaps whatever child it
+        // ends up holding.
+        //
+        // No process outlives this: the emptiness checks below, not the pool
+        // count, are what prove every actor has joined and surrendered its
+        // child before the lifecycle is finalized.
+        if self.pool.control_snapshot().phase != ShutdownPhase::Forced
+            && self.pool.has_owned_workers()
         {
             return;
         }
@@ -2120,8 +2147,12 @@ async fn stop_live_slots<P>(
     operations: &mut OperationAllocator,
     grace: Duration,
 ) {
+    // A slot whose command sender has already been dropped is being retired by
+    // that drop, so re-addressing it here would only record a phantom delivery
+    // failure against a stop that was never owed.
     let identities = pool
         .status()
+        .filter(|status| slots.contains_key(&status.slot_id))
         .filter(|status| status.pid.is_some() && status.state != WorkerState::Leased)
         .filter_map(|status| {
             status

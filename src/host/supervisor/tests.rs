@@ -556,16 +556,20 @@ async fn bootstrap_cleanup_retries_exact_children_with_capped_progress_backoff()
         children.insert(slot_id, OwnedChild::Ready(child));
     }
 
+    // Bootstrap cleanup stops with a zero grace, so the first pass signals both
+    // children before it waits on either. What the retry loop still owes after
+    // that is an exact reap, and the wait cadence below is what measures it —
+    // liveness is not the retry's subject.
     let task = tokio::spawn(cleanup_bootstrap_children(children));
     wait_for_process_attempts(&persistent, 1).await;
-    assert!(pids.iter().all(|pid| process_exists(*pid)));
+    wait_for_process_exit(pids[0]).await;
+    wait_for_process_exit(pids[1]).await;
 
     for delay in [100, 200, 400, 800, 1_000, 1_000].map(Duration::from_millis) {
         let attempts = persistent.wait_attempts();
         tokio::time::advance(delay - Duration::from_millis(1)).await;
         tokio::task::yield_now().await;
         assert_eq!(persistent.wait_attempts(), attempts);
-        assert!(pids.iter().all(|pid| process_exists(*pid)));
 
         tokio::time::advance(Duration::from_millis(1)).await;
         wait_for_process_attempts(&persistent, attempts + 1).await;
@@ -576,13 +580,12 @@ async fn bootstrap_cleanup_retries_exact_children_with_capped_progress_backoff()
     tokio::time::advance(Duration::from_millis(999)).await;
     tokio::task::yield_now().await;
     assert_eq!(persistent.wait_attempts(), attempts);
-    assert!(process_exists(pids[1]));
 
     tokio::time::advance(Duration::from_millis(1)).await;
     wait_for_process_attempts(&persistent, attempts + 1).await;
-    wait_for_process_exit(pids[1]).await;
-    assert!(process_exists(pids[0]));
 
+    // The reaped child leaves the set, so the backoff resets to its initial
+    // delay rather than continuing at the cap.
     let attempts = persistent.wait_attempts();
     tokio::time::advance(Duration::from_millis(99)).await;
     tokio::task::yield_now().await;
@@ -1776,4 +1779,55 @@ async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
             if snapshot.phase == ShutdownPhase::Stopped && abandoned_request_ids.is_empty()
     ));
     assert!(matches!(completion, Some(ShutdownCompletion::Success(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_shutdown_finalizes_a_worker_that_has_no_process_yet() {
+    let config = test_config();
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let status = runtime.pool.status().next().cloned().expect("slot status");
+
+    assert_eq!(status.state, WorkerState::Starting);
+    assert_eq!(status.pid, None);
+
+    runtime
+        .transition_shutdown(ShutdownRequest::forced(Some("forced".to_string())))
+        .expect("forced shutdown");
+    runtime.maintain_runtime().await;
+
+    assert!(
+        runtime.completed_shutdown.is_some(),
+        "a slot with no process identity must not hold the forced shutdown open"
+    );
+    assert!(!runtime.pool.has_owned_workers());
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
+    let config = test_config();
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    pool.admit(Job {
+        request_id: 1,
+        payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(30)),
+    })
+    .expect("admitted job");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(None, Some(Duration::from_secs(10)), None)
+                .expect("shutdown request"),
+        )
+        .expect("graceful shutdown");
+    runtime.maintain_runtime().await;
+
+    assert_eq!(
+        runtime.pool.control_snapshot().phase,
+        ShutdownPhase::Draining
+    );
+    assert!(
+        runtime.completed_shutdown.is_none(),
+        "a starting worker may still serve admitted work while draining"
+    );
 }

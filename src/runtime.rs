@@ -927,6 +927,30 @@ impl ChildWorker {
                 .map_err(RuntimeError::from);
         }
 
+        // A zero grace has nothing left to wait for, so the signal must come
+        // before every unbounded await. `close_input` parks on the writer task,
+        // which itself can be parked inside a frame write to a stdin the worker
+        // has stopped reading; running it first would give an immediate stop an
+        // unbounded prologue. Killing first is what makes the trailing
+        // `close_input` bounded: the reaped child's stdin read end is closed, so
+        // the parked write fails and the writer task returns. `kill_and_reap`
+        // already orders it this way.
+        //
+        // The `try_wait` guard is the other half of that ordering: a caller that
+        // retries after a failed reap must not signal a process that is already
+        // gone, because a second signal is refused and would mask the reap
+        // failure the retry exists to clear.
+        if grace.is_zero() {
+            if self.process_faults.try_wait(&mut self.child)?.is_none() {
+                self.process_faults.kill(&mut self.child).await?;
+            }
+            let status = self.process_faults.wait(&mut self.child).await?;
+            self.live = false;
+            self.close_input().await;
+
+            return Ok(status);
+        }
+
         self.close_input().await;
 
         match tokio::time::timeout(grace, self.process_faults.wait(&mut self.child)).await {
@@ -1895,5 +1919,96 @@ mod tests {
         assert!(retained.is_live());
         retained.stop().await.expect("retry reaps exact child");
         assert!(!retained.is_live());
+    }
+
+    /// Long enough that only a genuinely stuck stop trips it.
+    const STOP_ORDERING_TIMEOUT: Duration = Duration::from_secs(5);
+    /// Short enough to keep the negative control cheap. The graceful path can
+    /// never reach the kill while the writer is parked, so no wall-clock budget
+    /// makes this assertion flaky.
+    const STOP_ORDERING_NEGATIVE_TIMEOUT: Duration = Duration::from_millis(200);
+
+    /// Builds a live child whose input writer task is parked, so `close_input`
+    /// cannot complete until the returned sender releases it.
+    async fn parked_input_worker(
+        faults: &ProcessFaultControl,
+    ) -> (ChildWorker, oneshot::Sender<()>) {
+        let mut process = Command::new("/bin/sleep");
+        process
+            .arg("30")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = process.spawn().expect("sleep process");
+        let stdin = child.stdin.take().expect("worker stdin");
+        let stdout = child.stdout.take().expect("worker stdout");
+        let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let (entered, release) = input.pause().await.expect("park input writer");
+        entered.await.expect("input writer parked");
+        let pid = child.id().and_then(NonZeroU32::new).expect("worker pid");
+
+        (
+            ChildWorker {
+                identity: WorkerIdentity::new(0, NonZeroU64::MIN, pid),
+                child,
+                input,
+                input_owner: Some(input_owner),
+                stdout,
+                live: true,
+                process_faults: faults.0.clone(),
+            },
+            release,
+        )
+    }
+
+    #[tokio::test]
+    async fn zero_grace_stop_kills_before_awaiting_the_parked_input_writer() {
+        let faults = ProcessFaultControl::default();
+        let (mut worker, release) = parked_input_worker(&faults).await;
+        let kill_block = faults.block_next_kill();
+        let stop = tokio::spawn(async move { worker.stop(Duration::ZERO).await });
+
+        tokio::time::timeout(STOP_ORDERING_TIMEOUT, kill_block.wait_until_blocked())
+            .await
+            .expect("zero-grace stop must signal before it awaits the input writer");
+
+        kill_block.release();
+        release.send(()).expect("release input writer");
+        tokio::time::timeout(STOP_ORDERING_TIMEOUT, stop)
+            .await
+            .expect("zero-grace stop completes")
+            .expect("stop task")
+            .expect("zero-grace stop reaps the exact child");
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_closes_input_before_it_waits() {
+        let faults = ProcessFaultControl::default();
+        let (mut worker, release) = parked_input_worker(&faults).await;
+        let kill_block = faults.block_next_kill();
+        let grace = Duration::from_millis(50);
+        let stop = tokio::spawn(async move { worker.stop(grace).await });
+
+        assert!(
+            tokio::time::timeout(
+                STOP_ORDERING_NEGATIVE_TIMEOUT,
+                kill_block.wait_until_blocked()
+            )
+            .await
+            .is_err(),
+            "a graceful stop must close input before it waits or escalates"
+        );
+
+        release.send(()).expect("release input writer");
+        tokio::time::timeout(STOP_ORDERING_TIMEOUT, kill_block.wait_until_blocked())
+            .await
+            .expect("graceful stop escalates once the grace expires");
+        kill_block.release();
+        tokio::time::timeout(STOP_ORDERING_TIMEOUT, stop)
+            .await
+            .expect("graceful stop completes")
+            .expect("stop task")
+            .expect("graceful stop reaps the exact child");
     }
 }

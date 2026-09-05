@@ -35,7 +35,18 @@ const DEFAULT_PROBE_PATH: &str = "/";
 /// return. Naming it keeps a change to one from silently tracking the other.
 const REQUEST_BODY_LIMIT: usize = 128 * 1024 * 1024;
 const APPLICATION_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// One watchdog window over the probe host's own teardown.
 const PROBE_CLEANUP_WATCHDOG: Duration = Duration::from_secs(5);
+/// Windows the probe spends on teardown: the first waits on the forced
+/// shutdown already in flight, the second on an escalated re-request.
+const PROBE_CLEANUP_WINDOWS: u32 = 2;
+/// Elapsed budget the probe actually enforces. Messages must name this, not a
+/// single window, or an operator reads a five-second limit that does not exist.
+const PROBE_CLEANUP_BUDGET: Duration =
+    match PROBE_CLEANUP_WATCHDOG.checked_mul(PROBE_CLEANUP_WINDOWS) {
+        Some(budget) => budget,
+        None => PROBE_CLEANUP_WATCHDOG,
+    };
 
 #[derive(Debug, Parser)]
 #[command(name = "ripht", version, about = "PHP-first application host")]
@@ -231,6 +242,11 @@ struct ApplicationProbeData<'a> {
     observed_status: Option<u16>,
     report_status: Option<u16>,
     error: Option<&'a str>,
+    /// How the probe's own scratch host was retired. Reported beside the
+    /// verdict rather than folded into it: teardown latency is not a statement
+    /// about the application under test.
+    cleanup: Option<&'static str>,
+    cleanup_ms: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -678,6 +694,8 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
             observed_status: None,
             report_status: None,
             error: None,
+            cleanup: Some(outcome.cleanup.label()),
+            cleanup_ms: Some(elapsed_millis(outcome.cleanup.elapsed())),
         },
         Err(error) => ApplicationProbeData {
             path: args.probe_path.as_str(),
@@ -687,6 +705,8 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
             observed_status: error.observed_status,
             report_status: error.report_status,
             error: Some(error.message.as_str()),
+            cleanup: None,
+            cleanup_ms: None,
         },
     };
     let data = DoctorData {
@@ -710,6 +730,13 @@ fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
         println!(
             "ok: runtime bundle, Composer platform, worker startup, and application probe are satisfied"
         );
+        if let Ok(ProbeOutcome {
+            cleanup: cleanup @ ProbeCleanup::Delayed(_),
+            ..
+        }) = probe
+        {
+            println!("warning: {}", cleanup_delay_notice(cleanup));
+        }
         print_profile(bundle.metadata());
     } else {
         let mut details = Vec::new();
@@ -931,20 +958,34 @@ fn probe_application(
         );
         let operation = execute_probe_request(router, probe_path, completion_rx).await;
 
+        // Descendant teardown is deliberately not attempted here. `kill_on_drop`
+        // and the host's own stop path both reap the direct worker only, so a
+        // worker that forked leaves grandchildren behind — but that is true of
+        // `ripht serve` as well, and giving the doctor's scratch host a stronger
+        // teardown contract than the host it exists to validate would hide the
+        // gap behind a second, divergent forced-stop path in this binary. A
+        // correct fix also cannot live here: `ProcessTopology::capture` needs a
+        // live root, and by the time cleanup escalates the worker is already
+        // dying and any forks have been reparented, so the capture would have to
+        // happen when the worker is spawned — inside the host's worker
+        // lifecycle, not the CLI.
         let cleanup = cleanup_probe_host(&host).await;
 
         match (operation, cleanup) {
-            (Ok(outcome), Ok(_)) => Ok(outcome),
+            (Ok(http_status), Ok(cleanup)) => Ok(ProbeOutcome {
+                http_status,
+                cleanup,
+            }),
             (Err(error), Ok(_)) => Err(error),
             (Ok(_), Err(error)) => Err(ProbeFailure {
                 phase: ProbePhase::Cleanup,
-                message: format!("PHP worker cleanup failed: {error}"),
+                message: error,
                 observed_status: None,
                 report_status: None,
             }),
             (Err(operation), Err(cleanup)) => Err(ProbeFailure {
                 phase: operation.phase,
-                message: format!("{operation}; PHP worker cleanup failed: {cleanup}"),
+                message: format!("{operation}; {cleanup}"),
                 observed_status: operation.observed_status,
                 report_status: operation.report_status,
             }),
@@ -956,7 +997,7 @@ async fn execute_probe_request(
     router: axum::Router,
     probe_path: &str,
     completion_rx: oneshot::Receiver<ProbeCompletion>,
-) -> Result<ProbeOutcome, ProbeFailure> {
+) -> Result<u16, ProbeFailure> {
     let request = Request::builder()
         .method(Method::GET)
         .uri(probe_path)
@@ -1037,44 +1078,135 @@ async fn execute_probe_request(
         ));
     }
 
-    Ok(ProbeOutcome { http_status })
+    Ok(http_status)
 }
 
-async fn cleanup_probe_host<P>(host: &Arc<HostRuntime<HostInit, P>>) -> Result<(), String>
+/// What one watchdog window observed, with the host's own result types already
+/// collapsed so the verdict can be decided — and tested — on its own.
+enum CleanupWindow {
+    Retired,
+    Failed(String),
+    Expired,
+}
+
+/// How the probe's own scratch host was retired.
+///
+/// Cleanup latency and application health are separate axes. `ripht doctor`
+/// answers whether the operator's PHP application is wired correctly; a scratch
+/// host that took longer than the first window but still retired every worker
+/// leaked nothing and proves nothing about the application, so it is a reported
+/// fact rather than a verdict.
+#[derive(Clone, Copy, Debug)]
+enum ProbeCleanup {
+    /// Retired inside the first watchdog window.
+    Prompt(Duration),
+    /// Retired only after the escalated re-request, inside the full budget.
+    Delayed(Duration),
+}
+
+impl ProbeCleanup {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Prompt(_) => "prompt",
+            Self::Delayed(_) => "delayed",
+        }
+    }
+
+    fn elapsed(self) -> Duration {
+        match self {
+            Self::Prompt(elapsed) | Self::Delayed(elapsed) => elapsed,
+        }
+    }
+}
+
+async fn cleanup_probe_host<P>(host: &Arc<HostRuntime<HostInit, P>>) -> Result<ProbeCleanup, String>
 where
     P: serde::Serialize + Send + Sync + 'static,
 {
+    let started = tokio::time::Instant::now();
     let forced = ripht_host::ShutdownRequest::forced(Some("runtime doctor probe".to_string()));
-    match tokio::time::timeout(PROBE_CLEANUP_WATCHDOG, host.shutdown(forced)).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(_) => {
-            let _ = host
-                .request_shutdown(ripht_host::ShutdownRequest::forced(Some(
-                    "runtime doctor probe watchdog".to_string(),
-                )))
-                .await;
-            match tokio::time::timeout(PROBE_CLEANUP_WATCHDOG, host.wait_stopped()).await {
-                Ok(Ok(_)) => Err(format!(
-                    "exact PHP worker cleanup exceeded the {}s watchdog",
-                    PROBE_CLEANUP_WATCHDOG.as_secs()
-                )),
-                Ok(Err(error)) => Err(format!(
-                    "exact PHP worker cleanup exceeded the {}s watchdog and failed: {error}",
-                    PROBE_CLEANUP_WATCHDOG.as_secs()
-                )),
-                Err(_) => Err(format!(
-                    "exact PHP worker cleanup exceeded the {}s watchdog and did not finish",
-                    PROBE_CLEANUP_WATCHDOG.as_secs()
-                )),
-            }
-        }
+
+    match cleanup_window(PROBE_CLEANUP_WATCHDOG, host.shutdown(forced)).await {
+        CleanupWindow::Retired => return Ok(ProbeCleanup::Prompt(started.elapsed())),
+        CleanupWindow::Failed(error) => return Err(cleanup_failed(started.elapsed(), &error)),
+        CleanupWindow::Expired => {}
     }
+
+    let _ = host
+        .request_shutdown(ripht_host::ShutdownRequest::forced(Some(
+            "runtime doctor probe watchdog".to_string(),
+        )))
+        .await;
+    let escalated = cleanup_window(PROBE_CLEANUP_WATCHDOG, host.wait_stopped()).await;
+
+    escalated_cleanup_verdict(escalated, started.elapsed())
+}
+
+async fn cleanup_window(
+    window: Duration,
+    shutdown: impl Future<Output = Result<ripht_host::ShutdownOutcome, RuntimeError>>,
+) -> CleanupWindow {
+    match tokio::time::timeout(window, shutdown).await {
+        Ok(Ok(_)) => CleanupWindow::Retired,
+        Ok(Err(error)) => CleanupWindow::Failed(error.to_string()),
+        Err(_) => CleanupWindow::Expired,
+    }
+}
+
+/// Decides the verdict for the escalated second window.
+///
+/// `Retired` here means the host surrendered every worker inside the budget.
+/// That is slow, not broken, and reporting it as an application failure gives
+/// `ripht doctor` a nonzero exit for a healthy application.
+fn escalated_cleanup_verdict(
+    window: CleanupWindow,
+    elapsed: Duration,
+) -> Result<ProbeCleanup, String> {
+    match window {
+        CleanupWindow::Retired => Ok(ProbeCleanup::Delayed(elapsed)),
+        CleanupWindow::Failed(error) => Err(cleanup_failed(elapsed, &error)),
+        CleanupWindow::Expired => Err(cleanup_unfinished()),
+    }
+}
+
+fn cleanup_failed(elapsed: Duration, error: &str) -> String {
+    format!(
+        "exact PHP worker cleanup failed after {} of the {}s budget ({PROBE_CLEANUP_WINDOWS} consecutive {}s watchdog windows): {error}",
+        format_elapsed(elapsed),
+        PROBE_CLEANUP_BUDGET.as_secs(),
+        PROBE_CLEANUP_WATCHDOG.as_secs()
+    )
+}
+
+fn cleanup_unfinished() -> String {
+    format!(
+        "exact PHP worker cleanup did not finish within the {}s budget ({PROBE_CLEANUP_WINDOWS} consecutive {}s watchdog windows)",
+        PROBE_CLEANUP_BUDGET.as_secs(),
+        PROBE_CLEANUP_WATCHDOG.as_secs()
+    )
+}
+
+fn cleanup_delay_notice(cleanup: ProbeCleanup) -> String {
+    format!(
+        "probe host cleanup finished after {}, past the first {}s watchdog window but inside the {}s budget",
+        format_elapsed(cleanup.elapsed()),
+        PROBE_CLEANUP_WATCHDOG.as_secs(),
+        PROBE_CLEANUP_BUDGET.as_secs()
+    )
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+fn elapsed_millis(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 #[derive(Clone, Copy, Debug)]
 struct ProbeOutcome {
     http_status: u16,
+    cleanup: ProbeCleanup,
 }
 
 fn print_profile(profile: &RuntimeProfileMetadata) {
@@ -1267,6 +1399,42 @@ mod tests {
             resolve_log_format(LogFormat::Json, true),
             LogFormat::Json
         ));
+    }
+
+    #[test]
+    fn escalated_cleanup_completion_is_slow_rather_than_an_application_failure() {
+        let elapsed = PROBE_CLEANUP_WATCHDOG + Duration::from_millis(1_200);
+
+        assert!(matches!(
+            escalated_cleanup_verdict(CleanupWindow::Retired, elapsed),
+            Ok(ProbeCleanup::Delayed(reported)) if reported == elapsed
+        ));
+    }
+
+    #[test]
+    fn escalated_cleanup_that_never_finishes_still_fails() {
+        assert!(escalated_cleanup_verdict(CleanupWindow::Expired, PROBE_CLEANUP_BUDGET).is_err());
+        assert!(
+            escalated_cleanup_verdict(
+                CleanupWindow::Failed("worker refused".to_string()),
+                PROBE_CLEANUP_BUDGET
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn every_cleanup_message_names_the_enforced_budget() {
+        let budget = format!("{}s budget", PROBE_CLEANUP_BUDGET.as_secs());
+        let messages = [
+            cleanup_unfinished(),
+            cleanup_failed(PROBE_CLEANUP_BUDGET, "worker refused"),
+            cleanup_delay_notice(ProbeCleanup::Delayed(PROBE_CLEANUP_WATCHDOG)),
+        ];
+
+        for message in messages {
+            assert!(message.contains(&budget), "{message}");
+        }
     }
 
     #[test]
