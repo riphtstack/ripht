@@ -116,3 +116,8 @@ harness = false
 name = "process_events"
 path = "tests/process_events.rs"
 harness = false
+
+[[test]]
+name = "process_capabilities"
+path = "tests/process_capabilities.rs"
+harness = false
