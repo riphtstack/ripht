@@ -388,6 +388,19 @@ where
             })
             .await;
         drop(permit);
+
+        // A worker can only fork while it is executing application code, so a
+        // request boundary is the one moment worth spending a process census
+        // on: the tree has just had its only chance to change, and the worker
+        // is known to have survived doing it. An idle worker is skipped
+        // entirely, and a busy one pays at most once per interval. Everything
+        // after the permit, so admission and the response never wait on it.
+        if let Some(OwnedChild::Ready(current)) = child.as_mut()
+            && current.is_descendant_read_due()
+        {
+            current.read_descendants().await;
+        }
+
         flow
     }
 

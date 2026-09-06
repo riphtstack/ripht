@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
+use crate::process::{ProcessSignal, ProcessTopology};
 use crate::protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WORKER_APPLICATION_STDOUT_FD, WireWorkerControlAction,
     WorkerControlAction, WorkerIdentity, WorkerIdentityFacts, WorkerInit, WorkerInputFrame,
@@ -409,6 +410,93 @@ impl std::fmt::Debug for WorkerCommand {
     }
 }
 
+/// How long a worker may keep serving requests before its process tree is
+/// re-read.
+///
+/// The read is the expensive half of this feature and the only one that is not
+/// on a teardown path, so its cadence is the whole steady-state cost of
+/// carrying it: one process census per worker per interval, and only while
+/// that worker is actually serving. Five seconds keeps that cost small beside
+/// the request work it rides along with, while bounding the window in which a
+/// fork can appear and its parent can die before anything recorded the child.
+const DESCENDANT_READ_INTERVAL: Duration = Duration::from_secs(5);
+
+/// A worker's process tree, remembered while the worker is provably alive.
+///
+/// Nothing here is discovered during teardown, because by then there is nothing
+/// left to discover: a worker's children reparent to init the instant it dies,
+/// and the parent links that identify them as *this* worker's descendants
+/// vanish with it. So the set is read ahead of time and consulted afterwards.
+/// Every member carries the start token it was read with, which is what lets a
+/// signal name one exact process instead of whatever now answers to that PID.
+#[derive(Clone, Default)]
+struct WorkerDescendants {
+    topology: Option<ProcessTopology>,
+    read_at: Option<tokio::time::Instant>,
+}
+
+impl WorkerDescendants {
+    /// Reads the tree, adding anything forked since the previous read.
+    ///
+    /// Costs one full process census. Parent links are the only portable way to
+    /// prove descent, and they can only be walked across the whole table, so
+    /// this is deliberately kept off every hot path. A failed read leaves the
+    /// previously known members intact rather than forgetting them.
+    fn read(&mut self, root_pid: NonZeroU32) {
+        self.read_at = Some(tokio::time::Instant::now());
+
+        match self.topology.as_mut() {
+            Some(topology) => {
+                let _ = topology.refresh_descendants();
+            }
+            None => self.topology = ProcessTopology::capture_descendants(root_pid.get()).ok(),
+        }
+    }
+
+    /// Reports whether the tree has gone unread for a full interval.
+    fn is_read_due(&self, now: tokio::time::Instant) -> bool {
+        self.read_at.is_none_or(|read_at| {
+            now.saturating_duration_since(read_at) >= DESCENDANT_READ_INTERVAL
+        })
+    }
+
+    /// Kills every remembered member that still carries its recorded identity.
+    ///
+    /// A descendant is not this process's child, so there is no status to wait
+    /// for and no way to observe a polite request being ignored. The worker
+    /// that owned the tree has already had its full grace window to shut the
+    /// tree down itself; anything still answering here outlived its parent and
+    /// gets no second one. Members that exited, and PIDs that were recycled
+    /// into some unrelated process, are refused by the identity check inside
+    /// the signal rather than filtered here.
+    fn reap(&self) {
+        let Some(topology) = self.topology.as_ref() else {
+            return;
+        };
+
+        let _ = topology.signal_all(ProcessSignal::Kill);
+    }
+}
+
+/// Re-reads a worker's process tree without blocking the reactor.
+///
+/// A census is milliseconds of synchronous work; running it on a reactor thread
+/// would stall every other connection that thread is driving. The set is cloned
+/// across the boundary so a runtime that refuses the blocking task leaves the
+/// known members untouched.
+async fn read_descendants(descendants: &mut WorkerDescendants, root_pid: NonZeroU32) {
+    let mut pending = descendants.clone();
+
+    if let Ok(read) = tokio::task::spawn_blocking(move || {
+        pending.read(root_pid);
+        pending
+    })
+    .await
+    {
+        *descendants = read;
+    }
+}
+
 /// Exact supervised child process and framed transport.
 pub(crate) struct ChildWorker {
     identity: WorkerIdentity,
@@ -418,6 +506,20 @@ pub(crate) struct ChildWorker {
     stdout: ChildStdout,
     live: bool,
     process_faults: ProcessFaults,
+    descendants: WorkerDescendants,
+}
+
+/// Widens `kill_on_drop` from the direct child to the tree it started.
+///
+/// Every teardown path in this crate ends by dropping the handle — a clean
+/// stop, a forced stop, a worker that died on its own, and a slot actor that
+/// panicked all converge here — so this is the one place that cannot be
+/// forgotten. It runs before the fields drop, so the worker is still holding
+/// its children when they are signaled and cannot fork more of them.
+impl Drop for ChildWorker {
+    fn drop(&mut self) {
+        self.descendants.reap();
+    }
 }
 
 #[derive(Clone)]
@@ -674,6 +776,15 @@ pub(crate) struct FailedSpawnChild {
     child: Child,
     live: bool,
     process_faults: ProcessFaults,
+    descendants: WorkerDescendants,
+}
+
+/// A worker that never finished its handshake still ran, and anything it forked
+/// while it was running outlives it exactly the same way.
+impl Drop for FailedSpawnChild {
+    fn drop(&mut self) {
+        self.descendants.reap();
+    }
 }
 
 impl FailedSpawnChild {
@@ -686,6 +797,9 @@ impl FailedSpawnChild {
     }
 
     pub(crate) async fn stop(&mut self) -> Result<(), RuntimeError> {
+        if let Some(identity) = self.identity.filter(|_| self.live) {
+            self.descendants.read(identity.pid());
+        }
         reap_failed_spawn(&mut self.child, &self.process_faults).await?;
         self.live = false;
 
@@ -708,6 +822,8 @@ impl ChildWorker {
         let stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
         let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
         let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let mut descendants = WorkerDescendants::default();
+        descendants.read(pid);
 
         Ok(Self {
             identity: WorkerIdentity::new(slot_id, generation, pid),
@@ -717,6 +833,7 @@ impl ChildWorker {
             stdout,
             live: true,
             process_faults: command.process_faults.clone(),
+            descendants,
         })
     }
 
@@ -801,6 +918,11 @@ impl ChildWorker {
         let (identity, stdin, stdout) = match setup {
             Ok(parts) => parts,
             Err(error) => {
+                let mut descendants = WorkerDescendants::default();
+                if let Some(expected) = expected_identity {
+                    read_descendants(&mut descendants, expected.pid()).await;
+                }
+
                 return Err(SpawnFailure {
                     error,
                     retained: Some(FailedSpawnChild {
@@ -808,12 +930,20 @@ impl ChildWorker {
                         child,
                         live: true,
                         process_faults: command.process_faults.clone(),
+                        descendants,
                     }),
                 });
             }
         };
 
         let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        // Read the tree only once the handshake has landed. A worker that forks
+        // during its own startup — a PHP application that brings up its own
+        // process manager, say — has already done so by the time it reports
+        // ready, so this one read covers a case that a read taken at fork time
+        // would always be too early to see.
+        let mut descendants = WorkerDescendants::default();
+        read_descendants(&mut descendants, identity.pid()).await;
 
         Ok(Self {
             identity,
@@ -823,6 +953,7 @@ impl ChildWorker {
             stdout,
             live: true,
             process_faults: command.process_faults.clone(),
+            descendants,
         })
     }
 
@@ -834,6 +965,28 @@ impl ChildWorker {
     /// Reports whether this exact child still requires termination or reaping.
     pub(crate) fn is_live(&self) -> bool {
         self.live
+    }
+
+    /// Reports whether this worker's process tree has gone unread long enough
+    /// to be worth another census.
+    pub(crate) fn is_descendant_read_due(&self) -> bool {
+        self.live && self.descendants.is_read_due(tokio::time::Instant::now())
+    }
+
+    /// Re-reads this worker's process tree without stalling the reactor.
+    pub(crate) async fn read_descendants(&mut self) {
+        read_descendants(&mut self.descendants, self.identity.pid()).await;
+    }
+
+    /// Re-reads this worker's process tree on the calling thread.
+    ///
+    /// Teardown reads stay inline deliberately. [`Self::stop`] documents that a
+    /// zero-grace stop signals before every await it takes, and moving this
+    /// read onto the blocking pool would put a thread hand-off in front of that
+    /// signal — turning a bounded stretch of CPU into an unbounded scheduling
+    /// wait, on the one path whose whole contract is that it does not wait.
+    fn read_descendants_before_teardown(&mut self) {
+        self.descendants.read(self.identity.pid());
     }
 
     /// Executes one request and forwards each validated frame to the caller.
@@ -927,6 +1080,11 @@ impl ChildWorker {
                 .map_err(RuntimeError::from);
         }
 
+        // Last call for the process tree. The worker is still running here, and
+        // that is the only reason its children can still be named; every line
+        // below this one moves it closer to the point where they cannot.
+        self.read_descendants_before_teardown();
+
         // A zero grace has nothing left to wait for, so the signal must come
         // before every unbounded await. `close_input` parks on the writer task,
         // which itself can be parked inside a frame write to a stdin the worker
@@ -972,6 +1130,8 @@ impl ChildWorker {
 
     async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
         if self.live {
+            self.read_descendants_before_teardown();
+
             if self.process_faults.try_wait(&mut self.child)?.is_some() {
                 self.live = false;
                 self.close_input().await;
@@ -1910,6 +2070,7 @@ mod tests {
             child,
             live: true,
             process_faults: command.process_faults.clone(),
+            descendants: WorkerDescendants::default(),
         };
 
         assert!(matches!(
@@ -1957,6 +2118,7 @@ mod tests {
                 stdout,
                 live: true,
                 process_faults: faults.0.clone(),
+                descendants: WorkerDescendants::default(),
             },
             release,
         )
@@ -2010,5 +2172,187 @@ mod tests {
             .expect("graceful stop completes")
             .expect("stop task")
             .expect("graceful stop reaps the exact child");
+    }
+
+    /// How long a poll may wait on something the operating system does
+    /// asynchronously: a shell reaching its fork, or a killed process leaving
+    /// the table. Every wait here is a fixed number of short sleeps rather than
+    /// a deadline, so a hung fixture fails the test instead of the suite.
+    const PROCESS_POLL_ATTEMPTS: usize = 40;
+    const PROCESS_POLL_DELAY: Duration = Duration::from_millis(50);
+
+    /// Builds a live worker that forks a grandchild and never reaps it.
+    ///
+    /// This is the shape the direct-child teardown misses: the shell does not
+    /// `exec`, so the `sleep` is a second process that reparents to init the
+    /// moment the shell dies.
+    fn forking_worker() -> ChildWorker {
+        let mut process = Command::new("/bin/sh");
+        process
+            .arg("-c")
+            .arg("sleep 30 & wait")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = process.spawn().expect("forking shell");
+        let stdin = child.stdin.take().expect("worker stdin");
+        let stdout = child.stdout.take().expect("worker stdout");
+        let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let pid = child.id().and_then(NonZeroU32::new).expect("worker pid");
+
+        ChildWorker {
+            identity: WorkerIdentity::new(0, NonZeroU64::MIN, pid),
+            child,
+            input,
+            input_owner: Some(input_owner),
+            stdout,
+            live: true,
+            process_faults: ProcessFaults::default(),
+            descendants: WorkerDescendants::default(),
+        }
+    }
+
+    fn retained_descendant(worker: &ChildWorker) -> Option<crate::process::ProcessIdentity> {
+        worker
+            .descendants
+            .topology
+            .as_ref()?
+            .matching()
+            .expect("revalidate retained members")
+            .into_iter()
+            .find(|member| member.pid() != worker.identity.pid())
+    }
+
+    /// Reads the worker's tree until the fork it started shows up.
+    async fn awaited_descendant(worker: &mut ChildWorker) -> crate::process::ProcessIdentity {
+        for _ in 0..PROCESS_POLL_ATTEMPTS {
+            worker.read_descendants().await;
+            if let Some(descendant) = retained_descendant(worker) {
+                return descendant;
+            }
+            tokio::time::sleep(PROCESS_POLL_DELAY).await;
+        }
+
+        panic!("the forking worker never produced an observable descendant");
+    }
+
+    async fn assert_descendant_is_gone(descendant: crate::process::ProcessIdentity) {
+        for _ in 0..PROCESS_POLL_ATTEMPTS {
+            if !descendant
+                .is_current()
+                .expect("revalidate descendant identity")
+            {
+                return;
+            }
+            tokio::time::sleep(PROCESS_POLL_DELAY).await;
+        }
+
+        panic!("descendant {descendant} outlived the worker that started it");
+    }
+
+    #[tokio::test]
+    async fn a_fork_taken_after_worker_start_joins_the_retained_set() {
+        let mut worker = forking_worker();
+        let descendant = awaited_descendant(&mut worker).await;
+
+        assert_ne!(descendant.pid(), worker.identity.pid());
+        assert!(
+            worker
+                .descendants
+                .topology
+                .as_ref()
+                .expect("retained topology")
+                .contains_captured(descendant.pid().get())
+        );
+
+        // A read taken once the root is gone must not forget what was read
+        // while it was alive. That is the whole ordering contract: the set is
+        // built ahead of teardown precisely because it cannot be rebuilt after
+        // one, and a read that races the worker's death must degrade to a
+        // no-op rather than to an empty set.
+        worker
+            .stop(Duration::ZERO)
+            .await
+            .expect("forced stop reaps the worker");
+        worker.read_descendants().await;
+
+        assert!(
+            worker
+                .descendants
+                .topology
+                .as_ref()
+                .expect("retained topology")
+                .contains_captured(descendant.pid().get())
+        );
+
+        drop(worker);
+        assert_descendant_is_gone(descendant).await;
+    }
+
+    #[tokio::test]
+    async fn a_graceful_stop_reaps_the_fork_the_worker_left() {
+        let mut worker = forking_worker();
+        let descendant = awaited_descendant(&mut worker).await;
+
+        worker
+            .stop(Duration::from_millis(50))
+            .await
+            .expect("graceful stop reaps the worker");
+        drop(worker);
+
+        assert_descendant_is_gone(descendant).await;
+    }
+
+    #[tokio::test]
+    async fn a_forced_stop_reaps_the_fork_the_worker_left() {
+        let mut worker = forking_worker();
+        let descendant = awaited_descendant(&mut worker).await;
+
+        worker
+            .stop(Duration::ZERO)
+            .await
+            .expect("forced stop reaps the worker");
+        drop(worker);
+
+        assert_descendant_is_gone(descendant).await;
+    }
+
+    #[tokio::test]
+    async fn a_worker_that_dies_unasked_leaves_no_fork_behind() {
+        let mut worker = forking_worker();
+        let descendant = awaited_descendant(&mut worker).await;
+
+        // Nothing asks this worker to stop, so no teardown read runs and the
+        // reap has only what was read while the worker was serving.
+        worker.child.start_kill().expect("crash the worker");
+        worker.wait().await.expect("observe the worker exit");
+        drop(worker);
+
+        assert_descendant_is_gone(descendant).await;
+    }
+
+    #[tokio::test]
+    async fn a_live_workers_tree_is_read_at_most_once_per_interval() {
+        let mut worker = forking_worker();
+
+        assert!(
+            worker.is_descendant_read_due(),
+            "a worker whose tree was never read is due immediately"
+        );
+        worker.read_descendants().await;
+        assert!(
+            !worker.is_descendant_read_due(),
+            "a just-read tree must not cost a second census on the next request"
+        );
+
+        worker
+            .stop(Duration::ZERO)
+            .await
+            .expect("forced stop reaps the worker");
+        assert!(
+            !worker.is_descendant_read_due(),
+            "a dead worker is never worth another census"
+        );
     }
 }

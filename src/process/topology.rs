@@ -412,6 +412,37 @@ mod tests {
         ));
     }
 
+    /// A retained member is evidence about one process instance, not a claim on
+    /// its PID. Worker teardown signals members long after they were recorded,
+    /// so a PID the operating system has since handed to something else must
+    /// come back refused rather than killed.
+    #[test]
+    fn a_recycled_member_identifier_is_never_signaled() {
+        let mut sentinel = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sentinel");
+        let live = ProcessIdentity::read(sentinel.id())
+            .expect("read sentinel identity")
+            .expect("live sentinel");
+        let recycled =
+            ProcessIdentity::from_start_token(live.pid().get(), live.start_token().wrapping_add(1))
+                .expect("recycled sentinel identity");
+        let topology = ProcessTopology {
+            root: ProcessIdentity::current().expect("current identity"),
+            processes: BTreeMap::from([(recycled.pid().get(), recycled)]),
+        };
+
+        let refused = topology
+            .signal_all(ProcessSignal::Kill)
+            .expect("signal a recycled member");
+
+        assert!(refused.is_empty());
+        assert!(live.is_current().expect("revalidate sentinel"));
+        sentinel.kill().expect("stop sentinel");
+        sentinel.wait().expect("reap sentinel");
+    }
+
     #[test]
     fn topology_samples_the_current_tree() {
         let topology = ProcessTopology::capture_descendants(std::process::id())
