@@ -958,17 +958,13 @@ fn probe_application(
         );
         let operation = execute_probe_request(router, probe_path, completion_rx).await;
 
-        // Descendant teardown is deliberately not attempted here. `kill_on_drop`
-        // and the host's own stop path both reap the direct worker only, so a
-        // worker that forked leaves grandchildren behind — but that is true of
-        // `ripht serve` as well, and giving the doctor's scratch host a stronger
-        // teardown contract than the host it exists to validate would hide the
-        // gap behind a second, divergent forced-stop path in this binary. A
-        // correct fix also cannot live here: `ProcessTopology::capture` needs a
-        // live root, and by the time cleanup escalates the worker is already
-        // dying and any forks have been reparented, so the capture would have to
-        // happen when the worker is spawned — inside the host's worker
-        // lifecycle, not the CLI.
+        // Descendant teardown is deliberately not attempted here. The host's
+        // worker lifecycle reads each worker's process tree while the worker is
+        // alive and kills what survives it, so the scratch host below inherits
+        // that for free. Repeating it here would be a second, divergent
+        // forced-stop path in this binary, and it would have to be wrong: a
+        // capture needs a live root, and by the time this cleanup runs the
+        // worker is already dying.
         let cleanup = cleanup_probe_host(&host).await;
 
         match (operation, cleanup) {
