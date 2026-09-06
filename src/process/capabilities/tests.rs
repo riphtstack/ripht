@@ -3,6 +3,9 @@ use super::*;
 use static_assertions::assert_not_impl_any;
 
 assert_not_impl_any!(CapabilityScope: Send, Sync);
+assert_not_impl_any!(State: Send, Sync);
+assert_not_impl_any!(Lease: Clone);
+static_assertions::assert_impl_all!(SenderState: Send, Sync);
 
 #[test]
 fn malformed_identifiers_are_rejected() {
@@ -49,14 +52,26 @@ fn malformed_wrong_kind_and_parent_claim_preserve_receiver() {
 }
 
 #[test]
-fn foreign_callback_thread_cannot_access_or_initialize_store() {
+fn foreign_callback_carrier_uses_senders_but_cannot_claim_or_initialize() {
     let _scope = CapabilityScope::enter().unwrap();
-    let (sender, _) = create_channel().unwrap();
+    let (sender, receiver) = create_channel().unwrap();
     std::thread::spawn(move || {
-        assert_eq!(notify(&sender).unwrap_err().reason(), "wrong_thread");
+        assert!(notify(&sender).is_ok());
+        let duplicate = clone_sender(&sender).unwrap();
+        assert!(notify(&duplicate).is_ok());
+        close(&duplicate).unwrap();
+        assert_eq!(
+            after_fork(&receiver, ProcessEventOptions::default())
+                .unwrap_err()
+                .reason(),
+            "wrong_thread"
+        );
+        assert_eq!(close(&receiver).unwrap_err().reason(), "wrong_thread");
         assert_eq!(create_channel().unwrap_err().reason(), "wrong_thread");
-        let _other_scope = CapabilityScope::enter().unwrap();
-        assert_eq!(notify(&sender).unwrap_err().reason(), "wrong_thread");
+        assert_eq!(
+            CapabilityScope::enter().err().unwrap().reason(),
+            "scope_active"
+        );
     })
     .join()
     .unwrap();
@@ -125,8 +140,14 @@ fn endpoint_slots_are_bounded_by_peak_live_handles() {
         close(&duplicate).unwrap();
         close(&receiver).unwrap();
     }
+    with_senders(|state| {
+        assert_eq!(state.senders.slots.len(), 2);
+        assert!(state.senders.slots.iter().all(|slot| slot.value.is_none()));
+        Ok(())
+    })
+    .unwrap();
     with_state(|state| {
-        assert_eq!(state.endpoints.slots.len(), 3);
+        assert_eq!(state.endpoints.slots.len(), 1);
         assert!(
             state
                 .endpoints
@@ -146,8 +167,8 @@ fn exhausted_slot_generations_are_retired_instead_of_wrapped() {
     let (sender, _) = create_channel().unwrap();
     let old_slot = Id::parse(&sender).unwrap().slot;
     close(&sender).unwrap();
-    with_state(|state| {
-        state.endpoints.slots[old_slot].id.generation = u64::MAX;
+    with_senders(|state| {
+        state.senders.slots[old_slot].id.generation = u64::MAX;
         Ok(())
     })
     .unwrap();
@@ -176,25 +197,18 @@ fn relative_deadlines_are_checked_without_wall_clock_conversion() {
 fn panic_between_channel_insertions_rolls_back_the_first_endpoint() {
     let _scope = CapabilityScope::enter().unwrap();
     let result = std::panic::catch_unwind(|| {
-        with_state(|state| {
-            let (sender, receiver) = wake_channel().unwrap();
-            let (claim, writer) = UnixStream::pair().unwrap();
-            drop(writer);
-            state.endpoints.insert_pair(
-                state.mint(Kind::Sender, 0),
-                Endpoint::Sender(sender),
-                state.mint(Kind::Receiver, 0),
-                Endpoint::Receiver {
-                    wake: receiver,
-                    claim,
-                },
-                || panic!("fixture failure between registrations"),
-            );
-            Ok(())
-        })
+        create_with_claim(
+            || Lease::create().map(Claim::Recoverable),
+            || panic!("fixture failure between registrations"),
+        )
         .unwrap();
     });
     assert!(result.is_err());
+    with_senders(|state| {
+        assert!(state.senders.slots.iter().all(|slot| slot.value.is_none()));
+        Ok(())
+    })
+    .unwrap();
     with_state(|state| {
         assert!(
             state
@@ -206,6 +220,8 @@ fn panic_between_channel_insertions_rolls_back_the_first_endpoint() {
         Ok(())
     })
     .unwrap();
+    // Containment may poison the sender mutex, but rollback preserves its invariants.
+    assert!(create_recoverable_channel().is_ok());
 }
 
 #[test]
@@ -245,4 +261,50 @@ fn representational_deadline_overflow_has_a_typed_error() {
         deadline(Some(i64::MAX), last).unwrap_err().reason(),
         "timeout_out_of_range"
     );
+}
+
+#[test]
+fn carrier_abandonment_and_panic_are_cleaned_by_execution_scope() {
+    let escaped;
+    {
+        let _scope = CapabilityScope::enter().unwrap();
+        let (sender, _) = create_recoverable_channel().unwrap();
+        escaped = std::thread::spawn(move || {
+            let duplicate = clone_sender(&sender).unwrap();
+            let result = std::panic::catch_unwind(|| {
+                let mut delivery = DeliveryGuard::new();
+                delivery.protect(&duplicate);
+                panic!("carrier delivery fixture");
+            });
+            assert!(result.is_err());
+            assert_eq!(notify(&duplicate).unwrap_err().reason(), "closed");
+            clone_sender(&sender).unwrap()
+        })
+        .join()
+        .unwrap();
+    }
+    let _scope = CapabilityScope::enter().unwrap();
+    assert_eq!(notify(&escaped).unwrap_err().reason(), "stale_handle");
+    with_senders(|state| {
+        assert!(state.senders.slots.is_empty());
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn receiver_kind_forgery_cannot_close_another_claim_kind() {
+    let _scope = CapabilityScope::enter().unwrap();
+    type ChannelFactory = fn() -> Result<(String, String), CapabilityError>;
+    let factories: [(ChannelFactory, Kind); 2] = [
+        (create_channel, Kind::RecoverableReceiver),
+        (create_recoverable_channel, Kind::Receiver),
+    ];
+    for (factory, wrong_kind) in factories {
+        let (_, receiver) = factory().unwrap();
+        let mut forged = Id::parse(&receiver).unwrap();
+        forged.kind = wrong_kind;
+        assert_eq!(close(&forged.encode()).unwrap_err().reason(), "wrong_kind");
+        close(&receiver).unwrap();
+    }
 }

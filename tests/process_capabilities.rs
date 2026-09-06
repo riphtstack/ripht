@@ -39,23 +39,30 @@ mod native {
             Err(error)
         }
 
-        fn wait(&mut self) -> i32 {
+        fn wait_status(&mut self) -> i32 {
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {
                 assert!(Instant::now() < deadline, "fixture child exceeded deadline");
                 match self.poll_status() {
                     Ok(Some(status)) => {
-                        assert!(
-                            libc::WIFEXITED(status),
-                            "fixture child terminated abnormally: {status}"
-                        );
-                        return libc::WEXITSTATUS(status);
+                        return status;
                     }
                     Ok(None) => std::thread::sleep(Duration::from_millis(5)),
                     Err(error) if error.raw_os_error() == Some(libc::EINTR) => continue,
                     Err(error) => panic!("fixture waitpid failed: {error}"),
                 }
             }
+        }
+    }
+
+    impl Child {
+        fn wait(&mut self) -> i32 {
+            let status = self.wait_status();
+            assert!(
+                libc::WIFEXITED(status),
+                "fixture child terminated abnormally: {status}"
+            );
+            libc::WEXITSTATUS(status)
         }
     }
 
@@ -334,6 +341,10 @@ mod native {
             let _scope = CapabilityScope::enter().unwrap();
             let (sender, _) = capabilities::create_channel().unwrap();
             let _duplicate = capabilities::clone_sender(&sender).unwrap();
+            let (recoverable, _) = capabilities::create_recoverable_channel().unwrap();
+            std::thread::spawn(move || capabilities::clone_sender(&recoverable).unwrap())
+                .join()
+                .unwrap();
         }
         assert_eq!(count(), before, "abandoned scopes leaked descriptors");
     }
@@ -381,10 +392,231 @@ mod native {
         assert_eq!(child.wait(), 0);
     }
 
+    fn channel() -> (UnixStream, UnixStream) {
+        let pair = UnixStream::pair().unwrap();
+        for socket in [&pair.0, &pair.1] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+        }
+        pair
+    }
+
+    fn sibling_sender_ids_cannot_alias_matching_slots() {
+        let _scope = CapabilityScope::enter().unwrap();
+        let (sender, _) = capabilities::create_channel().unwrap();
+        let (mut parent, mut child_control) = channel();
+        let mut first = fork(|| {
+            let duplicate = capabilities::clone_sender(&sender).unwrap();
+            child_control
+                .write_all(&(duplicate.len() as u16).to_be_bytes())
+                .unwrap();
+            child_control.write_all(duplicate.as_bytes()).unwrap();
+            0
+        });
+        let mut length = [0; 2];
+        parent.read_exact(&mut length).unwrap();
+        let mut bytes = vec![0; usize::from(u16::from_be_bytes(length))];
+        parent.read_exact(&mut bytes).unwrap();
+        let sibling_id = String::from_utf8(bytes).unwrap();
+        assert_eq!(first.wait(), 0);
+        let mut second = fork(|| {
+            let local = capabilities::clone_sender(&sender).unwrap();
+            assert_eq!(
+                capabilities::notify(&sibling_id).unwrap_err().reason(),
+                "wrong_process"
+            );
+            assert_eq!(
+                capabilities::close(&sibling_id).unwrap_err().reason(),
+                "wrong_process"
+            );
+            assert!(capabilities::notify(&local).is_ok());
+            capabilities::close(&local).unwrap();
+            0
+        });
+        assert_eq!(second.wait(), 0);
+    }
+
+    fn recoverable_claim_excludes_live_owner_and_allows_retry() {
+        let _scope = CapabilityScope::enter().unwrap();
+        let (_, receiver) = capabilities::create_recoverable_channel().unwrap();
+        let (mut parent, mut owner_control) = channel();
+        let mut owner = fork(|| {
+            let waiter = capabilities::after_fork(&receiver, options()).unwrap();
+            assert_eq!(
+                capabilities::after_fork(&receiver, options())
+                    .unwrap_err()
+                    .reason(),
+                "receiver_consumed"
+            );
+            owner_control.write_all(&[1]).unwrap();
+            owner_control.read_exact(&mut [0]).unwrap();
+            capabilities::close(&waiter).unwrap();
+            0
+        });
+        parent.read_exact(&mut [0]).unwrap();
+        // Closing a sibling's copy must not release the owner's process lock.
+        let mut closer = fork(|| {
+            capabilities::close(&receiver).unwrap();
+            0
+        });
+        assert_eq!(closer.wait(), 0);
+        let (mut parent_retry, mut retry_control) = channel();
+        let mut contender = fork(|| {
+            let error = capabilities::after_fork(&receiver, options()).unwrap_err();
+            assert_eq!(error.reason(), "receiver_in_use");
+            assert!(!error.receiver_consumed());
+            retry_control.write_all(&[1]).unwrap();
+            retry_control.read_exact(&mut [0]).unwrap();
+            let waiter = capabilities::after_fork(&receiver, options()).unwrap();
+            capabilities::close(&waiter).unwrap();
+            0
+        });
+        parent_retry.read_exact(&mut [0]).unwrap();
+        parent.write_all(&[1]).unwrap();
+        assert_eq!(owner.wait(), 0);
+        parent_retry.write_all(&[1]).unwrap();
+        assert_eq!(contender.wait(), 0);
+    }
+
+    fn killed_owner_preserves_pending_work_and_consumed_work_recovery() {
+        use std::os::unix::fs::FileExt;
+        let _scope = CapabilityScope::enter().unwrap();
+        let (sender, receiver) = capabilities::create_recoverable_channel().unwrap();
+        let durable = tempfile::tempfile().unwrap();
+        for consume in [false, true] {
+            durable.write_all_at(&[1], 0).unwrap();
+            capabilities::notify(&sender).unwrap();
+            let (mut parent, mut child_control) = channel();
+            let mut owner = fork(|| {
+                let waiter = capabilities::after_fork(&receiver, options()).unwrap();
+                if consume {
+                    let events = capabilities::wait(&waiter, Some(0)).unwrap();
+                    let Event::WorkReady { token } = &events[0] else {
+                        panic!("expected durable wake")
+                    };
+                    capabilities::consume_work(&waiter, token).unwrap();
+                }
+                child_control.write_all(&[1]).unwrap();
+                child_control.read_exact(&mut [0]).unwrap();
+                0
+            });
+            parent.read_exact(&mut [0]).unwrap();
+            // SAFETY: This unreaped fixture child is owned by `owner` and confirmed ready.
+            assert_eq!(unsafe { libc::kill(owner.0, libc::SIGKILL) }, 0);
+            let status = owner.wait_status();
+            assert!(libc::WIFSIGNALED(status));
+            assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+            let mut replacement = fork(|| {
+                let waiter = capabilities::after_fork(&receiver, options()).unwrap();
+                let events = capabilities::wait(&waiter, Some(0)).unwrap();
+                let work = events.iter().find_map(|event| match event {
+                    Event::WorkReady { token } => Some(token),
+                    _ => None,
+                });
+                assert_eq!(work.is_some(), !consume);
+                if let Some(token) = work {
+                    capabilities::consume_work(&waiter, token).unwrap();
+                }
+                // Recovery reconciles durable state even when its predecessor consumed
+                // the hint immediately before crashing.
+                let mut pending = [0];
+                durable.read_exact_at(&mut pending, 0).unwrap();
+                assert_eq!(pending, [1]);
+                durable.write_all_at(&[0], 0).unwrap();
+                capabilities::close(&waiter).unwrap();
+                0
+            });
+            assert_eq!(replacement.wait(), 0);
+        }
+    }
+
+    fn recoverable_constructor_failure_releases_lease() {
+        let _scope = CapabilityScope::enter().unwrap();
+        let (_, first) = capabilities::create_channel().unwrap();
+        let (_, receiver) = capabilities::create_recoverable_channel().unwrap();
+        let mut failing = fork(|| {
+            let waiter = capabilities::after_fork(&first, ProcessEventOptions::default()).unwrap();
+            let error =
+                capabilities::after_fork(&receiver, ProcessEventOptions::default()).unwrap_err();
+            assert_eq!(error.reason(), "signal_authority_in_use");
+            assert!(error.receiver_consumed());
+            capabilities::close(&waiter).unwrap();
+            0
+        });
+        assert_eq!(failing.wait(), 0);
+        let mut replacement = fork(|| {
+            let waiter =
+                capabilities::after_fork(&receiver, ProcessEventOptions::default()).unwrap();
+            capabilities::close(&waiter).unwrap();
+            0
+        });
+        assert_eq!(replacement.wait(), 0);
+    }
+
+    fn refork_cleanup_cannot_release_live_ancestor_lease() {
+        let _scope = CapabilityScope::enter().unwrap();
+        let (sender, receiver) = capabilities::create_recoverable_channel().unwrap();
+        let (mut parent, mut owner_control) = channel();
+        let mut owner = fork(|| {
+            let waiter = capabilities::after_fork(&receiver, options()).unwrap();
+            let mut descendant = fork(|| {
+                // A sender callback also retires inherited waiter state on this thread.
+                capabilities::notify(&sender).unwrap();
+                assert_eq!(
+                    capabilities::wait(&waiter, Some(0)).unwrap_err().reason(),
+                    "wrong_process"
+                );
+                0
+            });
+            assert_eq!(descendant.wait(), 0);
+            owner_control.write_all(&[1]).unwrap();
+            owner_control.read_exact(&mut [0]).unwrap();
+            capabilities::close(&waiter).unwrap();
+            0
+        });
+        parent.read_exact(&mut [0]).unwrap();
+        let mut contender = fork(|| {
+            assert_eq!(
+                capabilities::after_fork(&receiver, options())
+                    .unwrap_err()
+                    .reason(),
+                "receiver_in_use"
+            );
+            0
+        });
+        assert_eq!(contender.wait(), 0);
+        parent.write_all(&[1]).unwrap();
+        assert_eq!(owner.wait(), 0);
+    }
+
     type Case = (&'static str, fn());
 
     pub fn run() {
-        let cases: [Case; 10] = [
+        let cases: [Case; 15] = [
+            (
+                "sibling sender provenance",
+                sibling_sender_ids_cannot_alias_matching_slots,
+            ),
+            (
+                "recoverable claim contention and retry",
+                recoverable_claim_excludes_live_owner_and_allows_retry,
+            ),
+            (
+                "killed owner durable wake recovery",
+                killed_owner_preserves_pending_work_and_consumed_work_recovery,
+            ),
+            (
+                "recoverable construction failure",
+                recoverable_constructor_failure_releases_lease,
+            ),
+            (
+                "refork retains ancestor lease",
+                refork_cleanup_cannot_release_live_ancestor_lease,
+            ),
             (
                 "sender inheritance and work tokens",
                 sender_inheritance_and_work_tokens,

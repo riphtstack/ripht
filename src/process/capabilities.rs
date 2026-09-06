@@ -1,8 +1,10 @@
 //! Execution-scoped capabilities for synchronous host-provided PHP callbacks.
 //!
 //! Endpoints survive a single-threaded fork on the execution thread. Waiters never do:
-//! the first callback in a descendant drops inherited waiters before accessing a handle.
-//! No resource registry or lock is shared between execution threads.
+//! the first callback on the surviving execution thread drops inherited waiters before
+//! accessing a handle. Other callback carriers access only senders.
+//! Senders alone use a synchronized execution store across callback carriers. Eligible fork
+//! parents are single-threaded, outside callbacks, with that store unlocked.
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -10,7 +12,11 @@ use std::io::{Read, Write};
 use std::marker::PhantomData;
 use std::os::unix::net::UnixStream;
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod lease;
+use lease::Lease;
 use std::time::{Duration, Instant};
 
 use super::ProcessIdentity;
@@ -20,6 +26,7 @@ use super::events::{
 };
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static SENDERS: Mutex<Option<SenderState>> = Mutex::new(None);
 
 thread_local! {
     static THREAD: Cell<Option<u64>> = const { Cell::new(None) };
@@ -103,10 +110,12 @@ fn next_id() -> Result<u64, CapabilityError> {
         .map_err(|_| CapabilityError::new("token_exhausted", "capability identity space exhausted"))
 }
 
-/// Owns every capability issued by one host PHP execution on its calling thread.
+/// Owns every capability issued by one host PHP execution.
 ///
 /// Keep this guard alive through PHP request shutdown. The PHP execution and any fork
-/// must occur on this thread. Forking while a capability callback runs is unsupported.
+/// must enter on this thread. Senders may be used on serialized callback carriers;
+/// receivers and waiters remain on this thread. Every fork parent must be single-threaded
+/// and outside a capability callback, so the shared sender store cannot be inherited locked.
 #[must_use]
 pub struct CapabilityScope {
     scope: u64,
@@ -119,6 +128,13 @@ impl CapabilityScope {
     /// # Errors
     /// Fails for nested scopes, unavailable process identity, or exhausted identities.
     pub fn enter() -> Result<Self, CapabilityError> {
+        let mut senders = SENDERS.lock().unwrap_or_else(|error| error.into_inner());
+        if senders.is_some() {
+            return Err(CapabilityError::new(
+                "scope_active",
+                "a capability scope is already active",
+            ));
+        }
         STATE.with(|cell| {
             let mut state = cell.try_borrow_mut().map_err(|_| busy())?;
             if state.is_some() {
@@ -139,6 +155,12 @@ impl CapabilityScope {
             })?;
             let scope = next_id()?;
             let process = ProcessIdentity::current().map_err(ProcessEventError::from)?;
+            *senders = Some(SenderState {
+                thread,
+                scope,
+                process,
+                senders: Table::default(),
+            });
             *state = Some(State {
                 thread,
                 scope,
@@ -166,6 +188,13 @@ impl Drop for CapabilityScope {
                 state.take();
             }
         });
+        let mut senders = SENDERS.lock().unwrap_or_else(|error| error.into_inner());
+        if senders
+            .as_ref()
+            .is_some_and(|state| state.scope == self.scope)
+        {
+            senders.take();
+        }
     }
 }
 
@@ -260,6 +289,7 @@ pub enum Event {
 enum Kind {
     Sender,
     Receiver,
+    RecoverableReceiver,
     Waiter,
     Watch,
     Work,
@@ -270,6 +300,7 @@ impl Kind {
         match self {
             Self::Sender => "s",
             Self::Receiver => "r",
+            Self::RecoverableReceiver => "q",
             Self::Waiter => "e",
             Self::Watch => "t",
             Self::Work => "w",
@@ -302,6 +333,7 @@ impl Id {
         let kind = match fields.next() {
             Some("s") => Kind::Sender,
             Some("r") => Kind::Receiver,
+            Some("q") => Kind::RecoverableReceiver,
             Some("e") => Kind::Waiter,
             Some("t") => Kind::Watch,
             Some("w") => Kind::Work,
@@ -393,30 +425,15 @@ impl<T> Table<T> {
         IssuedId { id, encoded }
     }
 
-    fn insert_pair(
-        &mut self,
-        first_id: Id,
-        first: T,
-        second_id: Id,
-        second: T,
-        between: impl FnOnce(),
-    ) -> (String, String) {
-        let first = self.insert(first_id, first);
-        let mut rollback = SlotRollback {
-            table: self,
-            id: Some(first.id),
-        };
-        between();
-        let second = rollback.table.insert(second_id, second);
-        rollback.id = None;
-        (first.encoded, second.encoded)
-    }
-
     fn slot_mut(&mut self, id: Id) -> Result<&mut Slot<T>, CapabilityError> {
         let Some(slot) = self.slots.get_mut(id.slot) else {
             return Err(stale());
         };
-        if slot.id.generation != id.generation {
+        if slot.id.generation != id.generation
+            || slot.id.scope != id.scope
+            || slot.id.thread != id.thread
+            || slot.id.owner != id.owner
+        {
             return Err(stale());
         }
         if slot.id.pid != id.pid || slot.id.birth != id.birth {
@@ -472,16 +489,81 @@ impl<T> Drop for SlotRollback<'_, T> {
     }
 }
 
-enum Endpoint {
-    Sender(WakeSender),
-    Receiver {
-        wake: WakeReceiver,
-        claim: UnixStream,
-    },
+enum Claim {
+    Once(UnixStream),
+    Recoverable(Lease),
+}
+
+struct Endpoint {
+    wake: WakeReceiver,
+    claim: Claim,
+}
+
+struct SenderState {
+    thread: u64,
+    scope: u64,
+    process: ProcessIdentity,
+    senders: Table<WakeSender>,
+}
+
+impl SenderState {
+    fn validate(&self, value: &str) -> Result<Id, CapabilityError> {
+        let id = Id::parse(value)?;
+        if id.kind != Kind::Sender || id.owner != 0 {
+            return Err(wrong_kind());
+        }
+        if id.scope != self.scope || id.thread != self.thread {
+            return Err(stale());
+        }
+        Ok(id)
+    }
+
+    fn mint(&self) -> Id {
+        Id {
+            kind: Kind::Sender,
+            thread: self.thread,
+            scope: self.scope,
+            pid: self.process.pid().get(),
+            birth: self.process.start_token(),
+            owner: 0,
+            slot: 0,
+            generation: 1,
+        }
+    }
+}
+
+fn with_senders<T>(
+    operation: impl FnOnce(&mut SenderState) -> Result<T, CapabilityError>,
+) -> Result<T, CapabilityError> {
+    STATE.with(|cell| -> Result<(), CapabilityError> {
+        // Creation already holds and refreshes TLS. A standalone sender callback on
+        // the surviving execution thread retires inherited waiters before accessing a
+        // handle. Other carriers have no access to that thread's waiter state.
+        if let Ok(mut state) = cell.try_borrow_mut()
+            && let Some(state) = state.as_mut()
+            && state.process.pid().get() != std::process::id()
+        {
+            state.waiters = Table::default();
+            state.process = ProcessIdentity::current().map_err(ProcessEventError::from)?;
+        }
+        Ok(())
+    })?;
+    // Operations never call PHP or yield while holding this lock. An unwind leaves only
+    // completed table operations or locally owned resources; recovering poison is safe.
+    let mut store = SENDERS.lock().unwrap_or_else(|error| error.into_inner());
+    let state = store.as_mut().ok_or_else(|| {
+        CapabilityError::new("wrong_thread", "no execution capability scope exists")
+    })?;
+    if state.process.pid().get() != std::process::id() {
+        state.process = ProcessIdentity::current().map_err(ProcessEventError::from)?;
+    }
+    operation(state)
 }
 
 struct Waiter {
     core: ProcessEventWait,
+    // Field order releases all reading/signal authority before the process lock.
+    _lease: Option<Lease>,
     owner: u64,
     watches: Table<WatchToken>,
     work: Table<WorkToken>,
@@ -523,15 +605,21 @@ impl State {
         if id.scope != self.scope {
             return Err(stale());
         }
-        if !matches!(id.kind, Kind::Sender | Kind::Receiver)
-            && (id.pid != self.process.pid().get() || id.birth != self.process.start_token())
+        if !matches!(
+            id.kind,
+            Kind::Sender | Kind::Receiver | Kind::RecoverableReceiver
+        ) && (id.pid != self.process.pid().get() || id.birth != self.process.start_token())
         {
             return Err(CapabilityError::new(
                 "wrong_process",
                 "capability belongs to another process",
             ));
         }
-        if matches!(id.kind, Kind::Sender | Kind::Receiver | Kind::Waiter) && id.owner != 0 {
+        if matches!(
+            id.kind,
+            Kind::Sender | Kind::Receiver | Kind::RecoverableReceiver | Kind::Waiter
+        ) && id.owner != 0
+        {
             return Err(wrong_kind());
         }
         Ok(id)
@@ -573,40 +661,65 @@ fn with_state<T>(
 /// # Errors
 /// Returns scope, identity, or kernel setup failures.
 pub fn create_channel() -> Result<(String, String), CapabilityError> {
+    create_with_claim(
+        || {
+            let (claim, mut writer) = UnixStream::pair().map_err(kernel)?;
+            writer.write_all(&[1]).map_err(kernel)?;
+            drop(writer);
+            claim.set_nonblocking(true).map_err(kernel)?;
+            Ok(Claim::Once(claim))
+        },
+        || {},
+    )
+}
+
+/// Creates a channel whose receiver can be claimed by successive descendant processes.
+///
+/// Every successful claim still consumes its local receiver. A single-threaded manager
+/// retains its inherited copy for replacements; no receiver or lease descriptor is cloned.
+///
+/// # Errors
+/// Returns scope, identity, wake setup, or unsupported/unavailable local lease failures.
+pub fn create_recoverable_channel() -> Result<(String, String), CapabilityError> {
+    create_with_claim(|| Lease::create().map(Claim::Recoverable), || {})
+}
+
+fn create_with_claim(
+    claim: impl FnOnce() -> Result<Claim, CapabilityError>,
+    between: impl FnOnce(),
+) -> Result<(String, String), CapabilityError> {
     with_state(|state| {
-        let (sender, receiver) = wake_channel()?;
-        let (claim, mut writer) = UnixStream::pair().map_err(kernel)?;
-        writer.write_all(&[1]).map_err(kernel)?;
-        drop(writer);
-        claim.set_nonblocking(true).map_err(kernel)?;
-        Ok(state.endpoints.insert_pair(
-            state.mint(Kind::Sender, 0),
-            Endpoint::Sender(sender),
-            state.mint(Kind::Receiver, 0),
-            Endpoint::Receiver {
-                wake: receiver,
-                claim,
-            },
-            || {},
-        ))
+        let (sender, wake) = wake_channel()?;
+        let claim = claim()?;
+        let kind = match claim {
+            Claim::Once(_) => Kind::Receiver,
+            Claim::Recoverable(_) => Kind::RecoverableReceiver,
+        };
+        with_senders(|senders| {
+            let sender = senders.senders.insert(senders.mint(), sender);
+            let mut rollback = SlotRollback {
+                table: &mut senders.senders,
+                id: Some(sender.id),
+            };
+            between();
+            let receiver = state
+                .endpoints
+                .insert(state.mint(kind, 0), Endpoint { wake, claim });
+            rollback.id = None;
+            Ok((sender.encoded, receiver.encoded))
+        })
     })
 }
 
-/// Duplicates this process's sender endpoint.
+/// Duplicates this process's sender endpoint on any callback carrier.
 ///
 /// # Errors
 /// Returns invalid capability or kernel duplication failures.
 pub fn clone_sender(sender: &str) -> Result<String, CapabilityError> {
-    with_state(|state| {
-        let id = state.validate(sender, Some(Kind::Sender))?;
-        let Endpoint::Sender(sender) = state.endpoints.get(id)? else {
-            return Err(wrong_kind());
-        };
-        let sender = sender.try_clone()?;
-        Ok(state
-            .endpoints
-            .insert(state.mint(Kind::Sender, 0), Endpoint::Sender(sender))
-            .encoded)
+    with_senders(|state| {
+        let id = state.validate(sender)?;
+        let sender = state.senders.get(id)?.try_clone()?;
+        Ok(state.senders.insert(state.mint(), sender).encoded)
     })
 }
 
@@ -615,12 +728,9 @@ pub fn clone_sender(sender: &str) -> Result<String, CapabilityError> {
 /// # Errors
 /// Returns invalid capability, receiver closure, or kernel failures.
 pub fn notify(sender: &str) -> Result<WakeStatus, CapabilityError> {
-    with_state(|state| {
-        let id = state.validate(sender, Some(Kind::Sender))?;
-        let Endpoint::Sender(sender) = state.endpoints.get(id)? else {
-            return Err(wrong_kind());
-        };
-        sender.notify().map_err(Into::into)
+    with_senders(|state| {
+        let id = state.validate(sender)?;
+        state.senders.get(id)?.notify().map_err(Into::into)
     })
 }
 
@@ -633,33 +743,52 @@ pub fn notify(sender: &str) -> Result<WakeStatus, CapabilityError> {
 /// Returns ownership, duplicate claim, or core constructor failures.
 pub fn after_fork(receiver: &str, options: ProcessEventOptions) -> Result<String, CapabilityError> {
     with_state(|state| {
-        let id = state.validate(receiver, Some(Kind::Receiver))?;
+        let id = state.validate(receiver, None)?;
+        if !matches!(id.kind, Kind::Receiver | Kind::RecoverableReceiver) {
+            return Err(wrong_kind());
+        }
         if id.pid == state.process.pid().get() && id.birth == state.process.start_token() {
             return Err(CapabilityError::new(
                 "parent_process",
                 "receiver must be claimed after fork",
             ));
         }
-        let Endpoint::Receiver { claim, .. } = state.endpoints.get(id)? else {
-            return Err(wrong_kind());
-        };
-        let mut byte = [0];
-        let read = loop {
-            match claim.read(&mut byte) {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                result => break result.map_err(kernel)?,
-            }
-        };
+        // Local ownership closes a newly acquired lease even if later construction unwinds.
+        // A failed lock attempt restores the same slot without allocating or changing generation.
         let endpoint = state.endpoints.take(id, true)?;
-        if read == 0 {
-            return Err(CapabilityError::new(
-                "receiver_already_claimed",
-                "another descendant claimed the receiver",
-            )
-            .consumed());
+        let claimed = match &endpoint.claim {
+            Claim::Once(claim) => {
+                let mut claim = claim;
+                let mut byte = [0];
+                loop {
+                    match claim.read(&mut byte) {
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => break result.map(|read| read != 0).map_err(kernel),
+                    }
+                }
+            }
+            Claim::Recoverable(lease) => lease.acquire().map(|()| true),
+        };
+        match claimed {
+            Err(error) => {
+                let slot = &mut state.endpoints.slots[id.slot];
+                slot.value = Some(endpoint);
+                slot.consumed = false;
+                return Err(error);
+            }
+            Ok(false) => {
+                return Err(CapabilityError::new(
+                    "receiver_already_claimed",
+                    "another descendant claimed the receiver",
+                )
+                .consumed());
+            }
+            Ok(true) => {}
         }
-        let Endpoint::Receiver { wake, .. } = endpoint else {
-            return Err(wrong_kind());
+        let Endpoint { wake, claim } = endpoint;
+        let lease = match claim {
+            Claim::Once(_) => None,
+            Claim::Recoverable(lease) => Some(lease),
         };
         let owner = next_id().map_err(CapabilityError::consumed)?;
         let core = ProcessEventWait::after_fork(wake, options)
@@ -667,6 +796,7 @@ pub fn after_fork(receiver: &str, options: ProcessEventOptions) -> Result<String
             .map_err(CapabilityError::consumed)?;
         let waiter = Waiter {
             core,
+            _lease: lease,
             owner,
             watches: Table::default(),
             work: Table::default(),
@@ -814,16 +944,23 @@ pub fn consume_work(waiter: &str, token: &str) -> Result<(), CapabilityError> {
 /// # Errors
 /// Returns malformed, stale, closed, foreign, or wrong-kind capability failures.
 pub fn close(capability: &str) -> Result<(), CapabilityError> {
+    if Id::parse(capability)?.kind == Kind::Sender {
+        return with_senders(|state| {
+            let id = state.validate(capability)?;
+            state.senders.take(id, false)?;
+            Ok(())
+        });
+    }
     with_state(|state| {
         let id = state.validate(capability, None)?;
         match id.kind {
-            Kind::Sender | Kind::Receiver => {
+            Kind::Receiver | Kind::RecoverableReceiver => {
                 state.endpoints.take(id, false)?;
             }
             Kind::Waiter => {
                 state.waiters.take(id, false)?;
             }
-            Kind::Watch | Kind::Work => return Err(wrong_kind()),
+            Kind::Sender | Kind::Watch | Kind::Work => return Err(wrong_kind()),
         }
         Ok(())
     })
