@@ -1,6 +1,8 @@
 #include <stdarg.h>
 #include <stdint.h>
+#include <unistd.h>
 #include <main/php.h>
+#include <main/php_network.h>
 #include <main/php_streams.h>
 #include <main/php_variables.h>
 #include <Zend/zend_call_stack.h>
@@ -38,13 +40,106 @@ void ripht_sapi_refresh_stack_limits(void) {
 #endif
 }
 
+typedef struct {
+    zend_resource *stream_out;
+    zend_resource *stream_err;
+} ripht_stdio_cleanup;
+
+static int ripht_stdio_cleanup_resource_type = -1;
+
+static void ripht_clear_owned_no_close(zend_resource *resource) {
+    php_stream *stream;
+
+    /* The regular resource list owns the zend_resource allocation until its
+     * final destroy pass. An earlier fclose invalidates it in place by setting
+     * type to -1 and ptr to NULL, so this check never follows a stale stream. */
+    if (
+        resource == NULL
+        || (
+            resource->type != php_file_le_stream()
+            && resource->type != php_file_le_pstream()
+        )
+    ) {
+        return;
+    }
+
+    stream = (php_stream *) resource->ptr;
+    if (stream != NULL) {
+        stream->flags &= ~PHP_STREAM_FLAG_NO_CLOSE;
+    }
+}
+
+static void ripht_stdio_cleanup_dtor(zend_resource *resource) {
+    ripht_stdio_cleanup *cleanup;
+
+    cleanup = (ripht_stdio_cleanup *) resource->ptr;
+    if (cleanup == NULL) {
+        return;
+    }
+
+    ripht_clear_owned_no_close(cleanup->stream_out);
+    ripht_clear_owned_no_close(cleanup->stream_err);
+    efree(cleanup);
+}
+
+int ripht_sapi_register_stdio_cleanup_resource(int module_number) {
+    ripht_stdio_cleanup_resource_type = zend_register_list_destructors_ex(
+        ripht_stdio_cleanup_dtor,
+        NULL,
+        "ripht invocation stdio cleanup",
+        module_number
+    );
+
+    return ripht_stdio_cleanup_resource_type == FAILURE ? FAILURE : SUCCESS;
+}
+
+static void ripht_register_stdio_cleanup(
+    zend_resource *stream_out,
+    zend_resource *stream_err
+) {
+    ripht_stdio_cleanup *cleanup;
+
+    if (stream_out == NULL && stream_err == NULL) {
+        return;
+    }
+
+    cleanup = emalloc(sizeof(*cleanup));
+    cleanup->stream_out = stream_out;
+    cleanup->stream_err = stream_err;
+    zend_register_resource(cleanup, ripht_stdio_cleanup_resource_type);
+}
+
+static zend_resource *ripht_register_stream_constant(
+    php_stream *stream,
+    const char *name,
+    size_t name_length
+) {
+    zend_constant constant;
+    zend_resource *resource;
+
+    /* Capture the resource while the stream is live. A rejected constant owns
+     * and destroys its value, so neither pointer may be read after failure. */
+    resource = stream->res;
+    php_stream_to_zval(stream, &constant.value);
+    Z_CONSTANT_FLAGS(constant.value) = 0;
+    constant.name = zend_string_init_interned(name, name_length, 0);
+
+    if (zend_register_constant(&constant) == NULL) {
+        return NULL;
+    }
+
+    return resource;
+}
+
 void ripht_sapi_register_cli_file_handles(void) {
     php_stream *stream_in;
     php_stream *stream_out;
     php_stream *stream_err;
-    zend_constant constant_in;
-    zend_constant constant_out;
-    zend_constant constant_err;
+    zend_resource *registered_out;
+    zend_resource *registered_err;
+    php_socket_t in_fd;
+    php_socket_t out_fd;
+    php_socket_t err_fd;
 
     stream_in = php_stream_open_wrapper_ex("php://stdin", "rb", 0, NULL, NULL);
     stream_out = php_stream_open_wrapper_ex("php://stdout", "wb", 0, NULL, NULL);
@@ -54,26 +149,29 @@ void ripht_sapi_register_cli_file_handles(void) {
      * correct there and wrong here, and the difference is which descriptor the
      * stream is holding.
      *
-     * `php_stream_url_wrap_php` branches on the SAPI name: under `cli` it wraps
-     * STDIN_FILENO/STDOUT_FILENO/STDERR_FILENO *directly*, so letting the
-     * resource destructor close the stream would close the process's own
-     * standard streams and a script's `fclose(STDOUT)` would take the terminal
-     * with it. Under every other name -- ours is `embed` -- it hands back a
-     * `dup()`. Verified by interposing `dup` and reading the backtrace: three
-     * calls per request, `dup(0)`, `dup(1)`, `dup(2)`, all from
+     * `php_stream_url_wrap_php` branches on the SAPI name. Under `cli`, and
+     * under the staged PHP 8.5 `micro` patch, the first open wraps the process
+     * standard descriptor directly and later opens return duplicates. Under
+     * every other name -- ours is `embed` -- each open returns a `dup()`.
+     * Verified by interposing `dup` and reading the backtrace: three calls per
+     * request, `dup(0)`, `dup(1)`, `dup(2)`, all from
      * `php_stream_url_wrap_php` by way of this function.
      *
-     * So the stream owns a duplicate that nothing else refers to, and the flag
-     * only prevents that duplicate from ever being released. php-cli can afford
-     * the leak because it serves one script and exits. This engine serves a
-     * worker's whole lifetime: three descriptors per request, linear, no
-     * plateau, and a 245,760-entry table gone in roughly 80,000 requests --
-     * surfacing as an EMFILE a long way from here.
+     * When the wrapper returns a duplicate, the stream owns a handle that
+     * nothing else refers to, and the flag only prevents that duplicate from
+     * ever being released. php-cli can afford the leak because it serves one
+     * script and exits. This engine serves a worker's whole lifetime: three
+     * descriptors per request, linear, no plateau, and a 245,760-entry table
+     * gone in roughly 80,000 requests -- surfacing as an EMFILE a long way from
+     * here.
      *
-     * Without the flag the request's resource destructor closes each stream at
-     * request shutdown, which closes the duplicate and nothing else. A script
-     * that calls `fclose(STDOUT)` closes its own copy; the next request opens a
-     * fresh one. roadmap item.
+     * Without the flag the request's resource destructor normally closes each
+     * stream, which closes the duplicate and nothing else. Swoole's RSHUTDOWN
+     * marks stdout and stderr with PHP_STREAM_FLAG_NO_CLOSE. A private resource
+     * registered after both streams clears that flag during Zend's reverse
+     * resource shutdown, immediately before their ordinary destructors run. A
+     * script that calls `fclose(STDOUT)` still closes its own copy; the next
+     * request opens a fresh one. roadmap item and roadmap item.
      */
 
     if (stream_in == NULL || stream_out == NULL || stream_err == NULL) {
@@ -89,21 +187,70 @@ void ripht_sapi_register_cli_file_handles(void) {
         return;
     }
 
-    php_stream_to_zval(stream_in, &constant_in.value);
-    php_stream_to_zval(stream_out, &constant_out.value);
-    php_stream_to_zval(stream_err, &constant_err.value);
+    /* PHP 8.5's cli and staged micro paths use the process descriptor for the
+     * first stream, then duplicates for later streams. Inspect the exact handle
+     * while each stream is live instead of inferring ownership from the SAPI
+     * name. AS_FD with INTERNAL neither changes stream ops nor creates a FILE*
+     * cast. */
+    if (
+        php_stream_cast(
+            stream_in,
+            PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL,
+            (void **) &in_fd,
+            0
+        ) == FAILURE
+    ) {
+        in_fd = STDIN_FILENO;
+    }
+    if (
+        php_stream_cast(
+            stream_out,
+            PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL,
+            (void **) &out_fd,
+            0
+        ) == FAILURE
+    ) {
+        out_fd = STDOUT_FILENO;
+    }
+    if (
+        php_stream_cast(
+            stream_err,
+            PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL,
+            (void **) &err_fd,
+            0
+        ) == FAILURE
+    ) {
+        err_fd = STDERR_FILENO;
+    }
 
-    Z_CONSTANT_FLAGS(constant_in.value) = 0;
-    constant_in.name = zend_string_init_interned("STDIN", sizeof("STDIN") - 1, 0);
-    zend_register_constant(&constant_in);
+    if (in_fd == STDIN_FILENO) {
+        stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
 
-    Z_CONSTANT_FLAGS(constant_out.value) = 0;
-    constant_out.name = zend_string_init_interned("STDOUT", sizeof("STDOUT") - 1, 0);
-    zend_register_constant(&constant_out);
+    (void) ripht_register_stream_constant(
+        stream_in,
+        "STDIN",
+        sizeof("STDIN") - 1
+    );
+    registered_out = ripht_register_stream_constant(
+        stream_out,
+        "STDOUT",
+        sizeof("STDOUT") - 1
+    );
+    registered_err = ripht_register_stream_constant(
+        stream_err,
+        "STDERR",
+        sizeof("STDERR") - 1
+    );
 
-    Z_CONSTANT_FLAGS(constant_err.value) = 0;
-    constant_err.name = zend_string_init_interned("STDERR", sizeof("STDERR") - 1, 0);
-    zend_register_constant(&constant_err);
+    /* The cleanup resource is inserted after stderr and therefore runs
+     * immediately before stderr and stdout in zend_close_rsrc_list's reverse
+     * walk, after every RSHUTDOWN. Runtime descriptor identity protects direct
+     * cli/micro process handles while still closing their later duplicates. */
+    ripht_register_stdio_cleanup(
+        out_fd == STDOUT_FILENO ? NULL : registered_out,
+        err_fd == STDERR_FILENO ? NULL : registered_err
+    );
 }
 
 void ripht_sapi_register_cli_args(

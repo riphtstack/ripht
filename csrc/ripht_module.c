@@ -1,8 +1,10 @@
 /* Ripht's PHP module entry.
  *
- * This exists for one reason: `zend_observer_fcall_register()` may only be
- * called from a module MINIT, and MINIT runs inside `php_module_startup()`.
- * Without a module there is no window at all. Confirmed against php-src
+ * This owns process-lifetime Zend registrations: the function observer and
+ * the private resource destructor that restores invocation-owned stdio before
+ * resource shutdown. `zend_observer_fcall_register()` may only be called from
+ * a module MINIT, and resource types belong to a module number. Confirmed
+ * against php-src
  * `main/main.c`: `zend_observer_startup()` at :2230, the additional module is
  * registered at :2342, MINITs run at :2354, and `zend_observer_post_startup()`
  * freezes handle offsets at :2380.
@@ -28,6 +30,8 @@
 
 #include "ripht_tracer.h"
 
+int ripht_sapi_register_stdio_cleanup_resource(int module_number);
+
 /* Proof that MINIT ran. Rust asserts on this after `php_module_startup`
  * returns, which converts "the module was silently never registered" -- the
  * failure mode with no symptom -- into a loud one. */
@@ -35,8 +39,10 @@ static int ripht_minit_calls = 0;
 
 static PHP_MINIT_FUNCTION(ripht) {
     (void) type;
-    (void) module_number;
     ripht_minit_calls += 1;
+    if (ripht_sapi_register_stdio_cleanup_resource(module_number) == FAILURE) {
+        return FAILURE;
+    }
     /* The only window in which `zend_observer_fcall_register` is legal. Whether
      * it actually registers depends on a capability the host set before
      * `php_module_startup`; declining is silent here and reported to Rust
@@ -47,9 +53,10 @@ static PHP_MINIT_FUNCTION(ripht) {
      * and `zend_startup_modules` runs from `php_module_startup` under no
      * `zend_try` — Rust calls `php_module_startup` with no bailout target
      * installed either — so `_zend_bailout` (Zend/zend.c) takes its
-     * `!EG(bailout)` branch and calls `exit(-1)`. Anything that can refuse
-     * records its refusal in a static and reports SUCCESS; Rust reads that
-     * static after `php_module_startup` returns. */
+     * `!EG(bailout)` branch and calls `exit(-1)`. The stdio resource type is a
+     * required cleanup primitive, so its registration failure is fatal. The
+     * optional tracer records refusal in a static and reports SUCCESS; Rust
+     * reads that static after `php_module_startup` returns. */
     return SUCCESS;
 }
 
