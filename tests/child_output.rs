@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht_host::child_output::{
     Cancel, ThreadWait, Woken, set_nonblocking, wait_for_output, wait_for_threads,
@@ -73,23 +73,34 @@ fn cancellation_descriptors_are_close_on_exec() {
 fn thread_wait_reports_completion_and_deadline_separately() {
     let finished = thread::spawn(|| {});
     assert_eq!(
-        wait_for_threads(std::slice::from_ref(&finished), Duration::from_secs(1)),
+        wait_for_threads(
+            std::slice::from_ref(&finished),
+            Instant::now() + Duration::from_secs(1)
+        ),
         ThreadWait::Finished
     );
     finished.join().unwrap();
 
     let active = thread::spawn(|| thread::sleep(Duration::from_millis(100)));
     assert_eq!(
-        wait_for_threads(std::slice::from_ref(&active), Duration::ZERO),
+        wait_for_threads(std::slice::from_ref(&active), Instant::now()),
         ThreadWait::DeadlineExceeded
     );
     active.join().unwrap();
 
-    let overflow = thread::spawn(thread::park);
+    let bounded = thread::spawn(thread::park);
+    let started = Instant::now();
+
     assert_eq!(
-        wait_for_threads(std::slice::from_ref(&overflow), Duration::MAX),
-        ThreadWait::DeadlineOverflow
+        wait_for_threads(
+            std::slice::from_ref(&bounded),
+            started + Duration::from_millis(1)
+        ),
+        ThreadWait::DeadlineExceeded
     );
-    overflow.thread().unpark();
-    overflow.join().unwrap();
+
+    bounded.thread().unpark();
+    bounded.join().unwrap();
+
+    assert!(started.elapsed() < Duration::from_millis(10));
 }

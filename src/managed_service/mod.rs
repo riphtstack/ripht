@@ -5,10 +5,14 @@
 //! nearest real deadline; stable idle has no recurring timer.
 
 mod actor;
+mod failure_guard;
 mod state;
 mod types;
 
 pub use actor::{ManagedService, ManagedServiceController, ManagedServiceWait};
+pub use failure_guard::{
+    ManagedServiceCleanup, ManagedServiceCleanupError, ManagedServiceFailureGuard,
+};
 pub use types::{
     ManagedServiceCompletion, ManagedServiceConfig, ManagedServiceControlError,
     ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth, ManagedServiceLaunchError,

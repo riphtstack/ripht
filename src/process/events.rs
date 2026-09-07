@@ -513,6 +513,16 @@ impl ProcessEventWait {
         })
     }
 
+    /// Creates a thread-bound exit observer without claiming process signal policy.
+    pub(crate) fn observer(wake: WakeReceiver) -> Result<Self, ProcessEventError> {
+        Self::after_fork(
+            wake,
+            ProcessEventOptions::default()
+                .with_interrupt(false)
+                .with_terminate(false),
+        )
+    }
+
     /// Registers one exact process instance for one-shot exit observation.
     ///
     /// On Linux, the initial PID association is distinguished at the platform start token's
@@ -775,6 +785,125 @@ mod tests {
 
     assert_impl_all!(WakeSender: Send, Sync);
     assert_not_impl_any!(ProcessEventWait: Send, Sync);
+
+    struct FixtureChild(std::process::Child);
+
+    impl FixtureChild {
+        fn spawn() -> Self {
+            Self(
+                std::process::Command::new("/bin/sh")
+                    .args(["-c", "exec sleep 30"])
+                    .spawn()
+                    .unwrap(),
+            )
+        }
+    }
+
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = super::super::registry::collect_child_until(
+                &mut self.0,
+                Instant::now() + Duration::from_secs(2),
+            );
+        }
+    }
+
+    #[test]
+    fn observer_fixture_collects_its_child_when_the_body_unwinds() {
+        let mut identity = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let child = FixtureChild::spawn();
+
+            identity = ProcessIdentity::read(child.0.id()).unwrap();
+
+            panic!("injected observer fixture failure");
+        }));
+
+        assert!(result.is_err());
+
+        assert!(!identity.unwrap().is_current().unwrap());
+    }
+
+    #[test]
+    fn ordinary_thread_observer_preserves_signal_policy_and_waits_for_exit() {
+        let worker = std::thread::spawn(|| {
+            fn signal_policy() -> (Vec<i32>, Vec<(usize, i32)>) {
+                let mut mask = std::mem::MaybeUninit::<libc::sigset_t>::zeroed();
+
+                // SAFETY: a null new mask only reads this thread's mask into
+                // initialized, writable storage without changing signal policy.
+                assert_eq!(
+                    unsafe { libc::pthread_sigmask(0, std::ptr::null(), mask.as_mut_ptr()) },
+                    0
+                );
+
+                // SAFETY: pthread_sigmask initialized the output above.
+                let mask = unsafe { mask.assume_init() };
+                let mut selected = Vec::new();
+                let mut actions = Vec::new();
+
+                for signal in [libc::SIGINT, libc::SIGTERM] {
+                    let mut action = std::mem::MaybeUninit::<libc::sigaction>::zeroed();
+
+                    // SAFETY: both calls only inspect this valid signal's
+                    // current policy; no disposition or mask is changed.
+                    unsafe {
+                        selected.push(libc::sigismember(&mask, signal));
+
+                        assert_eq!(
+                            libc::sigaction(signal, std::ptr::null(), action.as_mut_ptr()),
+                            0
+                        );
+                    }
+
+                    // SAFETY: sigaction initialized the output above.
+                    let action = unsafe { action.assume_init() };
+
+                    actions.push((action.sa_sigaction, action.sa_flags));
+                }
+
+                (selected, actions)
+            }
+
+            let before = signal_policy();
+            let (_sender, receiver) = wake_channel().unwrap();
+            let mut observer = ProcessEventWait::observer(receiver).unwrap();
+
+            assert_eq!(signal_policy(), before);
+
+            let mut child = FixtureChild::spawn();
+            let identity = ProcessIdentity::read(child.0.id()).unwrap().unwrap();
+            let watch = observer.watch(identity).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(10);
+            let events = observer.wait_until(Some(deadline)).unwrap();
+
+            assert!(events.as_slice().contains(&ProcessEvent::DeadlineReached));
+
+            child.0.kill().unwrap();
+
+            let events = observer
+                .wait_until(Some(Instant::now() + Duration::from_secs(2)))
+                .unwrap();
+
+            assert!(events.as_slice().contains(&ProcessEvent::ProcessExited {
+                watch,
+                process: identity
+            }));
+
+            super::super::registry::collect_child_until(
+                &mut child.0,
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap();
+
+            drop(observer);
+
+            assert_eq!(signal_policy(), before);
+        });
+
+        worker.join().unwrap();
+    }
 
     #[test]
     fn default_options_observe_both_supported_signals() {

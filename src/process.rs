@@ -16,6 +16,8 @@ pub mod capabilities;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod events;
 #[cfg(unix)]
+pub mod failure_conduit;
+#[cfg(unix)]
 mod registry;
 mod topology;
 

@@ -11,6 +11,7 @@ use crate::process::{
     OwnedProcessRegistry, ProcessIdentity, ProcessOutputActivity, ProcessOutputBatch, ProcessWait,
 };
 
+use super::failure_guard::{FailureRegistration, ManagedServiceCleanupError};
 use super::state::{ServiceAction, ServiceEvent, ServiceState};
 use super::types::{
     ManagedServiceCompletion, ManagedServiceConfig, ManagedServiceControlError,
@@ -23,6 +24,10 @@ type CommandResponse = oneshot::Sender<CommandResult>;
 type OutputResponse = oneshot::Sender<Result<ProcessOutputBatch, ManagedServiceControlError>>;
 
 enum ServiceCommand {
+    #[cfg(test)]
+    Panic,
+    #[cfg(test)]
+    FailCleanup,
     Ready(CommandResponse),
     Refused {
         refusal: ManagedServiceRefusal,
@@ -197,13 +202,86 @@ impl ManagedService {
     pub async fn launch(
         configuration: ManagedServiceConfig,
     ) -> Result<Self, ManagedServiceLaunchError> {
-        let child_events = tokio::signal::unix::signal(SignalKind::child())
-            .map_err(ManagedServiceLaunchError::ChildEvents)?;
+        // Declare the endpoint/cleanup lease before the registry so every
+        // launch error destroys owned children before acknowledging cleanup.
+        let failure = configuration.failure;
+        let child_events = match tokio::signal::unix::signal(SignalKind::child()) {
+            Ok(events) => events,
+            Err(error) => {
+                if let Some(failure) = failure {
+                    failure.finish(Ok(()));
+                }
+
+                return Err(ManagedServiceLaunchError::ChildEvents(error));
+            }
+        };
         let registry = OwnedProcessRegistry::default();
-        let launched = registry.launch(configuration.launch)?;
+        let launched = match registry.launch(configuration.launch) {
+            Ok(launched) => launched,
+            Err(error) => {
+                let cleanup = match &error {
+                    crate::process::ProcessRegistryError::Cleanup(_)
+                    | crate::process::ProcessRegistryError::Wait { .. } => {
+                        Err(ManagedServiceCleanupError::LaunchRollbackUnverified)
+                    }
+                    _ => registry.cleanup().map_err(ManagedServiceCleanupError::from),
+                };
+
+                match cleanup {
+                    Ok(()) => {
+                        if let Some(failure) = failure {
+                            failure.finish(Ok(()));
+                        }
+
+                        registry.retain_cleanup(|| {});
+                    }
+                    Err(error) => {
+                        if let Some(failure) = &failure {
+                            failure.fail(error);
+                        }
+
+                        registry.retain_cleanup(move || {
+                            if let Some(failure) = failure {
+                                failure.finish(Ok(()));
+                            }
+                        });
+                    }
+                }
+
+                return Err(error.into());
+            }
+        };
         let identity = launched.identity();
         let captured = launched.captured();
-        let output = registry.subscribe_output(identity)?;
+        let output = match registry.subscribe_output(identity) {
+            Ok(output) => output,
+            Err(error) => {
+                let cleanup = registry.cleanup().map_err(ManagedServiceCleanupError::from);
+
+                match cleanup {
+                    Ok(()) => {
+                        if let Some(failure) = failure {
+                            failure.finish(Ok(()));
+                        }
+
+                        registry.retain_cleanup(|| {});
+                    }
+                    Err(error) => {
+                        if let Some(failure) = &failure {
+                            failure.fail(error);
+                        }
+
+                        registry.retain_cleanup(move || {
+                            if let Some(failure) = failure {
+                                failure.finish(Ok(()));
+                            }
+                        });
+                    }
+                }
+
+                return Err(error.into());
+            }
+        };
         let state = ServiceState::new(
             configuration.generation,
             identity,
@@ -230,7 +308,10 @@ impl ManagedService {
             completion: Some(completion_tx),
             child_events,
             commands_open: true,
+            failure,
+            cleanup_outcome: None,
         };
+
         tokio::spawn(actor.run());
 
         Ok(Self {
@@ -252,6 +333,10 @@ struct ServiceActor {
     completion: Option<oneshot::Sender<ManagedServiceCompletion>>,
     child_events: Signal,
     commands_open: bool,
+    // The actor's Drop explicitly verifies registry cleanup before releasing
+    // this endpoint lease and acknowledging its outcome.
+    failure: Option<FailureRegistration>,
+    cleanup_outcome: Option<Result<(), ManagedServiceCleanupError>>,
 }
 
 impl ServiceActor {
@@ -282,6 +367,9 @@ impl ServiceActor {
             _ = &mut deadline => {
                 let _ = self.apply(ServiceEvent::Deadline(tokio::time::Instant::now()));
             }
+            event = observe_failure(&mut self.failure) => {
+                let _ = self.apply(event);
+            }
             event = self.child_events.recv() => {
                 if event.is_some() {
                     self.poll_child();
@@ -304,6 +392,19 @@ impl ServiceActor {
         };
 
         let (event, response) = match command {
+            #[cfg(test)]
+            ServiceCommand::Panic => panic!("injected managed actor failure"),
+            #[cfg(test)]
+            ServiceCommand::FailCleanup => {
+                self.registry
+                    .as_ref()
+                    .unwrap()
+                    .inject_cleanup_failure(self.identity);
+
+                self.poll_child();
+
+                return;
+            }
             ServiceCommand::Ready(response) => (Ok(ServiceEvent::Ready), response),
             ServiceCommand::Refused { refusal, response } => (
                 deadline_after(self.refusal_kill_after)
@@ -396,10 +497,40 @@ impl ServiceActor {
     fn fail(&mut self, message: String) {
         self.state.fail(message);
         self.publish();
+    }
 
-        if let Some(registry) = self.registry.take() {
-            drop(registry);
+    fn cleanup(&mut self) -> Result<(), ManagedServiceCleanupError> {
+        if let Some(result) = &self.cleanup_outcome {
+            return result.clone();
         }
+
+        let result = self.registry.as_ref().map_or(Ok(()), |registry| {
+            registry.cleanup().map_err(ManagedServiceCleanupError::from)
+        });
+
+        self.cleanup_outcome = Some(result.clone());
+
+        if let Err(error) = &result {
+            self.state.fail(error.to_string());
+
+            let failure = self.failure.take();
+
+            if let Some(failure) = &failure {
+                failure.fail(error.clone());
+            }
+
+            if let Some(registry) = self.registry.take() {
+                registry.retain_cleanup(move || {
+                    if let Some(failure) = failure {
+                        failure.finish(Ok(()));
+                    }
+                });
+            }
+        } else if let Some(failure) = self.failure.take() {
+            failure.finish(Ok(()));
+        }
+
+        result
     }
 
     fn publish(&self) {
@@ -410,9 +541,13 @@ impl ServiceActor {
     }
 
     fn complete(&mut self) {
+        let cleanup = self.cleanup();
+
         self.publish();
-        let output = if self.captured {
-            match self.registry.as_ref() {
+
+        let output = match cleanup {
+            Err(error) => Err(ManagedServiceControlError::Operation(error.to_string())),
+            Ok(()) if self.captured => match self.registry.as_ref() {
                 Some(registry) => registry
                     .read_output(self.identity, usize::MAX)
                     .map(Some)
@@ -420,16 +555,37 @@ impl ServiceActor {
                 None => Err(ManagedServiceControlError::Operation(
                     "captured output is unavailable after lifecycle failure".to_string(),
                 )),
-            }
-        } else {
-            Ok(None)
+            },
+            Ok(()) => Ok(None),
         };
+
         if let Some(completion) = self.completion.take() {
             let _ = completion.send(ManagedServiceCompletion {
                 status: self.state.status().clone(),
                 output,
             });
         }
+    }
+}
+
+impl Drop for ServiceActor {
+    fn drop(&mut self) {
+        let failure = self.failure.take();
+
+        if let Some(registry) = self.registry.take() {
+            registry.retain_cleanup(move || {
+                if let Some(failure) = failure {
+                    failure.finish(Ok(()));
+                }
+            });
+        }
+    }
+}
+
+async fn observe_failure(failure: &mut Option<FailureRegistration>) -> ServiceEvent {
+    match failure {
+        Some(failure) => failure.observe().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -464,3 +620,6 @@ fn deadline_after(
         })
         .transpose()
 }
+
+#[cfg(test)]
+mod tests;

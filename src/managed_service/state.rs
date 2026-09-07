@@ -166,7 +166,13 @@ impl ServiceState {
         kill_at: Option<Instant>,
         actions: &mut Vec<ServiceAction>,
     ) {
-        if self.status.phase.is_terminal() || self.status.phase == ManagedServicePhase::Stopping {
+        if self.status.phase.is_terminal() || self.status.forced {
+            return;
+        }
+
+        if self.status.phase == ManagedServicePhase::Stopping {
+            self.kill_at = earlier(self.kill_at, kill_at);
+
             return;
         }
 
@@ -399,6 +405,42 @@ mod tests {
             state.reduce(ServiceEvent::Deadline(
                 now + std::time::Duration::from_secs(4)
             )),
+            vec![ServiceAction::SignalTree(ProcessSignal::Kill)]
+        );
+    }
+
+    #[test]
+    fn accepted_stop_can_gain_and_tighten_a_hard_deadline() {
+        let mut state = state();
+        let now = Instant::now();
+        let early = now + std::time::Duration::from_secs(1);
+        let late = now + std::time::Duration::from_secs(10);
+
+        state.reduce(ServiceEvent::Drain {
+            stop_at: None,
+            kill_at: None,
+        });
+        state.reduce(ServiceEvent::AcceptStop);
+
+        for deadline in [late, early, late] {
+            assert!(
+                state
+                    .reduce(ServiceEvent::Drain {
+                        stop_at: Some(now),
+                        kill_at: Some(deadline),
+                    })
+                    .is_empty()
+            );
+
+            assert_eq!(state.status().phase, ManagedServicePhase::Stopping);
+
+            assert_eq!(state.status().stop_deadline, None);
+        }
+
+        assert_eq!(state.status().kill_deadline, Some(early));
+
+        assert_eq!(
+            state.reduce(ServiceEvent::Deadline(early)),
             vec![ServiceAction::SignalTree(ProcessSignal::Kill)]
         );
     }

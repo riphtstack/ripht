@@ -1,12 +1,16 @@
 use std::fmt;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
+use crate::process::failure_conduit::FailureReceiver;
 use crate::process::{
     ProcessIdentity, ProcessLaunchSpec, ProcessOutputBatch, ProcessRegistryError, ProcessSignal,
 };
+
+use super::failure_guard::{FailureRegistration, ManagedServiceFailureGuard};
 
 /// Configuration for one host-neutral managed child service.
 pub struct ManagedServiceConfig {
@@ -16,6 +20,7 @@ pub struct ManagedServiceConfig {
     pub(crate) drain_signal: Option<ProcessSignal>,
     pub(crate) stop_signal: ProcessSignal,
     pub(crate) refusal_kill_after: Option<Duration>,
+    pub(super) failure: Option<FailureRegistration>,
 }
 
 impl ManagedServiceConfig {
@@ -28,6 +33,7 @@ impl ManagedServiceConfig {
             drain_signal: None,
             stop_signal: ProcessSignal::Terminate,
             refusal_kill_after: Some(Duration::from_secs(5)),
+            failure: None,
         }
     }
 
@@ -57,6 +63,24 @@ impl ManagedServiceConfig {
     pub fn refusal_kill_after(mut self, timeout: Option<Duration>) -> Self {
         self.refusal_kill_after = timeout;
         self
+    }
+
+    /// Registers one prelaunch monitor outside the ordinary command mailbox.
+    ///
+    /// The endpoint remains owned until launch rollback or exact tree cleanup.
+    /// The guard freezes the hard budget at its first observation, including
+    /// observations made before the actor is launched.
+    #[must_use]
+    pub fn with_failure_guard(
+        mut self,
+        endpoint: Arc<FailureReceiver>,
+        kill_after: Duration,
+    ) -> (Self, ManagedServiceFailureGuard) {
+        let (registration, guard) = FailureRegistration::new(endpoint, kill_after);
+
+        self.failure = Some(registration);
+
+        (self, guard)
     }
 }
 

@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -271,6 +271,8 @@ pub enum ProcessRegistryError {
         /// Operating-system failure.
         source: io::Error,
     },
+    /// Owned producers could not be verified terminal before the cleanup deadline.
+    Cleanup(io::Error),
     /// Shared registry state was poisoned by a panic.
     Poisoned(&'static str),
 }
@@ -298,6 +300,9 @@ impl fmt::Display for ProcessRegistryError {
                     "could not signal owned process group {identity}: {source}"
                 )
             }
+            Self::Cleanup(error) => {
+                write!(formatter, "could not finish owned group cleanup: {error}")
+            }
             Self::Poisoned(name) => write!(formatter, "the {name} lock was poisoned"),
         }
     }
@@ -308,7 +313,7 @@ impl std::error::Error for ProcessRegistryError {
         match self {
             Self::Identity(error) => Some(error),
             Self::Spawn { source, .. } | Self::Wait { source, .. } => Some(source),
-            Self::Capture(error) => Some(error),
+            Self::Capture(error) | Self::Cleanup(error) => Some(error),
             Self::ExactSignal(error) => Some(error),
             Self::GroupSignal { source, .. } => Some(source),
             _ => None,
@@ -326,6 +331,8 @@ impl From<ProcessIdentityError> for ProcessRegistryError {
 pub struct OwnedProcessRegistry {
     children: Mutex<HashMap<ProcessIdentity, Launched>>,
     sampler: Mutex<ProcessSampler>,
+    cleanup_deadline: OnceLock<Instant>,
+    retention: OnceLock<retention::Owner>,
 }
 
 impl Default for OwnedProcessRegistry {
@@ -333,6 +340,8 @@ impl Default for OwnedProcessRegistry {
         Self {
             children: Mutex::new(HashMap::new()),
             sampler: Mutex::new(ProcessSampler::default()),
+            cleanup_deadline: OnceLock::new(),
+            retention: OnceLock::new(),
         }
     }
 }
@@ -346,11 +355,20 @@ impl OwnedProcessRegistry {
     /// # Errors
     ///
     /// Returns a typed spawn, capture, identity, or registry error. A partial
-    /// launch is killed and reaped before the error returns.
+    /// launch receives bounded cleanup; unverifiable retirement is an error.
     pub fn launch(
         &self,
         specification: ProcessLaunchSpec,
     ) -> Result<ProcessLaunch, ProcessRegistryError> {
+        self.launch_with(specification, &mut ReaderThreads::default())
+    }
+
+    fn launch_with(
+        &self,
+        specification: ProcessLaunchSpec,
+        readers: &mut ReaderThreads,
+    ) -> Result<ProcessLaunch, ProcessRegistryError> {
+        let retention = self.retention_owner()?;
         let mut command = Command::new(&specification.program);
         let destination = if specification.capture_output {
             Stdio::piped
@@ -384,52 +402,122 @@ impl OwnedProcessRegistry {
             });
         }
 
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|source| ProcessRegistryError::Spawn {
                 program: specification.program,
                 source,
             })?;
+        let mut pending = PendingChild::new(retention::OwnedChild::new(child, retention));
+        let child = pending.child();
         let pid = child.id();
+        #[cfg(test)]
+        {
+            readers.child_pid = Some(pid);
+        }
         let identity = match ProcessIdentity::read(pid) {
             Ok(Some(identity)) => identity,
             Ok(None) => {
-                retire_partial_child(&mut child);
+                pending.retire()?;
                 return Err(ProcessRegistryError::Identity(
                     ProcessIdentityError::IdentityUnavailable(pid),
                 ));
             }
             Err(error) => {
-                retire_partial_child(&mut child);
+                pending.retire()?;
                 return Err(error.into());
             }
         };
         let capture = if specification.capture_output {
-            match Capture::start(&mut child) {
+            match Capture::start(pending.child(), readers) {
                 Ok(capture) => Some(capture),
                 Err(error) => {
-                    retire_partial_child(&mut child);
-                    return Err(ProcessRegistryError::Capture(error));
+                    let CaptureStartError { source, capture } = error;
+
+                    pending.capture = capture;
+                    pending.retire()?;
+
+                    return Err(ProcessRegistryError::Capture(source));
                 }
             }
         } else {
             None
         };
         let captured = capture.is_some();
-        self.children
-            .lock()
-            .map_err(|_| ProcessRegistryError::Poisoned("child registry"))?
-            .insert(
-                identity,
-                Launched {
-                    child,
-                    identity,
-                    capture,
-                    exit: None,
-                },
-            );
+        let launched = Launched {
+            child: pending.take(),
+            identity,
+            capture,
+            exit: None,
+            retirement: None,
+        };
+
+        self.insert(launched)?;
 
         Ok(ProcessLaunch { identity, captured })
+    }
+
+    fn retention_owner(&self) -> Result<retention::Owner, ProcessRegistryError> {
+        if let Some(owner) = self.retention.get() {
+            return Ok(owner.clone());
+        }
+
+        let prepared = retention::Owner::prepare().map_err(ProcessRegistryError::Cleanup)?;
+        let _ = self.retention.set(prepared);
+
+        Ok(self
+            .retention
+            .get()
+            .expect("retention owner initialized")
+            .clone())
+    }
+
+    fn insert(&self, launched: Launched) -> Result<(), ProcessRegistryError> {
+        self.insert_until(launched, cleanup::deadline())
+    }
+
+    fn insert_until(
+        &self,
+        mut launched: Launched,
+        deadline: Instant,
+    ) -> Result<(), ProcessRegistryError> {
+        match self.children.lock() {
+            Ok(mut children) => {
+                children.insert(launched.identity, launched);
+
+                Ok(())
+            }
+            Err(poisoned) => {
+                let result = launched.retire(deadline);
+
+                // Even refused publication retains exact custody. Cleanup
+                // failure must remain visible to the later launch rollback.
+                poisoned.into_inner().insert(launched.identity, launched);
+                result?;
+
+                Err(ProcessRegistryError::Poisoned("child registry"))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pause_retention(
+        &self,
+    ) -> (std::sync::mpsc::Sender<()>, Arc<thread::JoinHandle<()>>) {
+        let (owner, release) = retention::Owner::paused().unwrap();
+        let completed = owner.completion();
+
+        assert!(self.retention.set(owner).is_ok());
+
+        (release, completed)
+    }
+
+    pub(crate) fn retain_cleanup(self, completed: impl FnOnce() + Send + 'static) {
+        if let Some(owner) = self.retention.get().cloned() {
+            owner.registry(self, Box::new(completed));
+        } else {
+            completed();
+        }
     }
 
     /// Resolves a PID only when it is the current host or a registered child.
@@ -597,7 +685,9 @@ impl OwnedProcessRegistry {
             .map(Capture::subscribe))
     }
 
-    /// Polls and reaps one registered child without blocking.
+    /// Polls one child and verifies owned producers have exited before reaping.
+    ///
+    /// Terminal group cleanup may block for its bounded exit-observation budget.
     ///
     /// # Errors
     ///
@@ -612,8 +702,12 @@ impl OwnedProcessRegistry {
             return Ok(ProcessWait::Unknown);
         };
 
-        if let Some(exit) = launched.exit {
-            return Ok(exit);
+        if let Some(result) = &launched.retirement {
+            retirement_result(result)?;
+
+            return Ok(launched
+                .exit
+                .expect("verified retirement collected the child"));
         }
         if !exited_without_reaping(&launched.child).map_err(|source| {
             ProcessRegistryError::Wait {
@@ -624,26 +718,63 @@ impl OwnedProcessRegistry {
             return Ok(ProcessWait::Running);
         }
 
-        retire_exited_group(identity)?;
-        let status = launched
-            .child
-            .wait()
-            .map_err(|source| ProcessRegistryError::Wait {
-                pid: identity.pid().get(),
-                source,
-            })?;
-        let exit = ProcessWait::Exited {
-            code: status.code(),
-            signal: status.signal(),
-        };
-        launched.exit = Some(exit);
-        if let Some(capture) = &mut launched.capture {
-            capture.finish();
-        } else {
+        launched.retire(cleanup::deadline())?;
+
+        let exit = launched
+            .exit
+            .expect("retirement collected the direct child");
+
+        if launched.capture.is_none() {
             children.remove(&identity);
         }
 
         Ok(exit)
+    }
+
+    pub(crate) fn cleanup(&self) -> Result<(), ProcessRegistryError> {
+        // Final cleanup has one budget even if lock admission fails before a
+        // child can record its own sticky result. Drop inherits this deadline.
+        self.cleanup_until(*self.cleanup_deadline.get_or_init(cleanup::deadline))
+    }
+
+    fn cleanup_until(&self, deadline: Instant) -> Result<(), ProcessRegistryError> {
+        let mut children = loop {
+            match self.children.try_lock() {
+                Ok(children) => break children,
+                Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+
+            let remaining = deadline.saturating_duration_since(Instant::now());
+
+            if remaining.is_zero() {
+                return Err(ProcessRegistryError::Cleanup(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "owned child registry remained locked at the cleanup deadline",
+                )));
+            }
+
+            thread::sleep(remaining.min(Duration::from_millis(1)));
+        };
+        let mut first = None;
+
+        for launched in children.values_mut() {
+            if let Err(error) = launched.retire(deadline) {
+                first.get_or_insert(error);
+            }
+        }
+
+        first.map_or(Ok(()), Err)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_cleanup_failure(&self, identity: ProcessIdentity) {
+        let mut children = self.children.lock().unwrap();
+        let child = children.get_mut(&identity).unwrap();
+
+        let _ = child.retire_with(cleanup::deadline(), |_, _| {
+            Err(io::Error::other("injected owned cleanup failure"))
+        });
     }
 
     fn authorize(&self, identity: ProcessIdentity) -> Result<bool, ProcessRegistryError> {
@@ -662,23 +793,166 @@ impl OwnedProcessRegistry {
     }
 }
 
+impl Drop for OwnedProcessRegistry {
+    fn drop(&mut self) {
+        // Owned child fields transfer custody to the prepared worker.
+        // Destruction never starts or waits for another cleanup budget.
+    }
+}
+
+// The spawn result has cleanup ownership before identity and capture setup can
+// fail or unwind. Taking the Child transfers that responsibility exactly once.
+struct PendingChild {
+    child: Option<retention::OwnedChild>,
+    capture: Option<Capture>,
+}
+
+impl PendingChild {
+    fn new(child: retention::OwnedChild) -> Self {
+        Self {
+            child: Some(child),
+            capture: None,
+        }
+    }
+
+    fn child(&mut self) -> &mut Child {
+        self.child
+            .as_mut()
+            .expect("pending child has not transferred")
+    }
+
+    fn take(&mut self) -> retention::OwnedChild {
+        self.child
+            .take()
+            .expect("pending child has not transferred")
+    }
+
+    fn retire(&mut self) -> Result<(), ProcessRegistryError> {
+        let deadline = cleanup::deadline();
+        let retired = retire_partial_child_with(
+            self.child
+                .as_mut()
+                .expect("pending child has not transferred"),
+            deadline,
+            cleanup::retire_group,
+        );
+        let captured = self
+            .capture
+            .as_mut()
+            .map_or(Ok(()), |capture| capture.finish(deadline))
+            .map_err(ProcessRegistryError::Cleanup);
+
+        retired.and(captured)
+    }
+}
+
+impl Drop for PendingChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            child.transfer(self.capture.take());
+        }
+    }
+}
+
 struct Launched {
-    child: Child,
+    child: retention::OwnedChild,
     identity: ProcessIdentity,
     capture: Option<Capture>,
     exit: Option<ProcessWait>,
+    retirement: Option<Result<(), Arc<ProcessRegistryError>>>,
+}
+
+impl Launched {
+    fn finish_retained(&mut self) -> bool {
+        if !self.child.finish(self.capture.as_mut()) {
+            return false;
+        }
+
+        if let Ok(Some(status)) = self.child.try_wait() {
+            self.exit = Some(ProcessWait::Exited {
+                code: status.code(),
+                signal: status.signal(),
+            });
+
+            return true;
+        }
+
+        false
+    }
+
+    fn retire(&mut self, deadline: Instant) -> Result<(), ProcessRegistryError> {
+        self.retire_with(deadline, cleanup::retire_group)
+    }
+
+    fn retire_with(
+        &mut self,
+        deadline: Instant,
+        verify: impl FnOnce(u32, Instant) -> io::Result<()>,
+    ) -> Result<(), ProcessRegistryError> {
+        if let Some(result) = &self.retirement {
+            return retirement_result(result);
+        }
+
+        // Publish failure before any effect so unwinding cannot start another
+        // cleanup budget in Drop or acknowledge an incomplete attempt.
+        self.retirement = Some(Err(Arc::new(ProcessRegistryError::Cleanup(
+            io::Error::other("owned retirement was interrupted"),
+        ))));
+
+        let verification = verify(self.identity.pid().get(), deadline);
+        let collected = match &verification {
+            Ok(()) => {
+                self.child.group_verified = true;
+
+                collect_child_until(&mut self.child, deadline)
+            }
+            Err(_) => {
+                let _ = force_owned_child(&mut self.child);
+
+                Err(io::Error::other(
+                    "session leader retained until group verification succeeds",
+                ))
+            }
+        };
+
+        if let Ok(status) = &collected {
+            self.exit = Some(ProcessWait::Exited {
+                code: status.code(),
+                signal: status.signal(),
+            });
+        }
+
+        let captured = self
+            .capture
+            .as_mut()
+            .map_or(Ok(()), |capture| capture.finish(deadline));
+        let result = verification
+            .and(collected.map(|_| ()))
+            .and(captured)
+            .map_err(|error| Arc::new(ProcessRegistryError::Cleanup(error)));
+
+        let returned = retirement_result(&result);
+
+        self.retirement = Some(result);
+
+        returned
+    }
+}
+
+fn retirement_result(
+    result: &Result<(), Arc<ProcessRegistryError>>,
+) -> Result<(), ProcessRegistryError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(ProcessRegistryError::Cleanup(io::Error::other(
+            error.clone(),
+        ))),
+    }
 }
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        if self.exit.is_none() {
-            let _ = signal_owned_group(self.identity, ProcessSignal::Kill);
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-        if let Some(capture) = &mut self.capture {
-            capture.finish();
-        }
+        self.child.transfer(self.capture.take());
     }
 }
 
@@ -689,48 +963,127 @@ struct Capture {
     cancel: child_output::Cancel,
 }
 
+struct CaptureStartError {
+    source: io::Error,
+    capture: Option<Capture>,
+}
+
+#[derive(Default)]
+struct ReaderThreads {
+    #[cfg(test)]
+    attempts: usize,
+    #[cfg(test)]
+    fail_at: Option<usize>,
+    #[cfg(test)]
+    child_pid: Option<u32>,
+}
+
+impl ReaderThreads {
+    fn spawn(
+        &mut self,
+        source: impl Read + AsRawFd + Send + 'static,
+        stream: ProcessOutputStream,
+        transcript: &Arc<Mutex<Transcript>>,
+        activity: watch::Sender<ProcessOutputActivity>,
+        launched: Instant,
+        cancel: child_output::CancelWatch,
+    ) -> io::Result<thread::JoinHandle<io::Result<()>>> {
+        #[cfg(test)]
+        {
+            self.attempts += 1;
+
+            if self.fail_at == Some(self.attempts) {
+                return Err(io::Error::other("injected reader thread failure"));
+            }
+        }
+
+        spawn_reader(source, stream, transcript, activity, launched, cancel)
+    }
+
+    #[cfg(test)]
+    fn failing_at(attempt: usize) -> Self {
+        Self {
+            attempts: 0,
+            fail_at: Some(attempt),
+            child_pid: None,
+        }
+    }
+}
+
+impl CaptureStartError {
+    fn before_capture(source: io::Error) -> Self {
+        Self {
+            source,
+            capture: None,
+        }
+    }
+}
+
 impl Capture {
-    fn start(child: &mut Child) -> io::Result<Self> {
+    fn start(child: &mut Child, readers: &mut ReaderThreads) -> Result<Self, CaptureStartError> {
         let stdout = child
             .stdout
             .take()
-            .ok_or_else(|| io::Error::other("the child's stdout was not a pipe"))?;
+            .ok_or_else(|| io::Error::other("the child's stdout was not a pipe"))
+            .map_err(CaptureStartError::before_capture)?;
         let stderr = child
             .stderr
             .take()
-            .ok_or_else(|| io::Error::other("the child's stderr was not a pipe"))?;
-        child_output::set_nonblocking(&stdout)?;
-        child_output::set_nonblocking(&stderr)?;
+            .ok_or_else(|| io::Error::other("the child's stderr was not a pipe"))
+            .map_err(CaptureStartError::before_capture)?;
+
+        child_output::set_nonblocking(&stdout).map_err(CaptureStartError::before_capture)?;
+        child_output::set_nonblocking(&stderr).map_err(CaptureStartError::before_capture)?;
 
         let transcript = Arc::new(Mutex::new(Transcript::default()));
         let (activity, _) = watch::channel(ProcessOutputActivity::default());
-        let cancel = child_output::Cancel::open()?;
+        let cancel = child_output::Cancel::open().map_err(CaptureStartError::before_capture)?;
+        let stdout_cancel = cancel.watch().map_err(CaptureStartError::before_capture)?;
+        let stderr_cancel = cancel.watch().map_err(CaptureStartError::before_capture)?;
         let launched = Instant::now();
-        let readers = vec![
-            spawn_reader(
-                stdout,
-                ProcessOutputStream::Stdout,
-                &transcript,
-                activity.clone(),
-                launched,
-                cancel.watch()?,
-            ),
-            spawn_reader(
-                stderr,
-                ProcessOutputStream::Stderr,
-                &transcript,
-                activity.clone(),
-                launched,
-                cancel.watch()?,
-            ),
-        ];
-
-        Ok(Self {
+        let capture = Self {
             transcript,
             activity,
-            readers,
+            readers: Vec::with_capacity(2),
             cancel,
-        })
+        };
+
+        let reader = readers.spawn(
+            stdout,
+            ProcessOutputStream::Stdout,
+            &capture.transcript,
+            capture.activity.clone(),
+            launched,
+            stdout_cancel,
+        );
+        let capture = capture.with_reader(reader)?;
+        let reader = readers.spawn(
+            stderr,
+            ProcessOutputStream::Stderr,
+            &capture.transcript,
+            capture.activity.clone(),
+            launched,
+            stderr_cancel,
+        );
+
+        capture.with_reader(reader)
+    }
+
+    fn with_reader(
+        mut self,
+        reader: io::Result<thread::JoinHandle<io::Result<()>>>,
+    ) -> Result<Self, CaptureStartError> {
+        match reader {
+            Ok(reader) => {
+                self.readers.push(reader);
+
+                Ok(self)
+            }
+            Err(source) => Err(CaptureStartError {
+                source,
+                capture: Some(self),
+            }),
+        }
     }
 
     fn subscribe(&self) -> watch::Receiver<ProcessOutputActivity> {
@@ -752,19 +1105,62 @@ impl Capture {
         Ok((lines, dropped, more))
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, deadline: Instant) -> io::Result<()> {
         if self.readers.is_empty() {
-            return;
+            return Ok(());
         }
-        if child_output::wait_for_threads(&self.readers, CAPTURE_DRAIN_TIMEOUT)
+
+        let drain = deadline.min(Instant::now() + CAPTURE_DRAIN_TIMEOUT);
+        let mut failure = None;
+
+        if child_output::wait_for_threads(&self.readers, drain)
             != child_output::ThreadWait::Finished
         {
-            let _ = self.cancel.signal();
-            child_output::wait_for_threads(&self.readers, CAPTURE_CANCEL_TIMEOUT);
+            failure = self.cancel.signal().err();
+
+            let cancel = deadline.min(Instant::now() + CAPTURE_CANCEL_TIMEOUT);
+
+            child_output::wait_for_threads(&self.readers, cancel);
         }
+
+        let mut unfinished = Vec::new();
+
         for reader in self.readers.drain(..) {
-            let _ = reader.join();
+            if !reader.is_finished() {
+                failure.get_or_insert_with(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "owned output reader did not finish before the cleanup deadline",
+                    )
+                });
+
+                unfinished.push(reader);
+
+                continue;
+            }
+
+            match reader.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    failure.get_or_insert(error);
+                }
+                Err(payload) => {
+                    drop(payload);
+
+                    failure.get_or_insert_with(|| io::Error::other("owned output reader panicked"));
+                }
+            }
         }
+
+        self.readers = unfinished;
+
+        failure.map_or(Ok(()), Err)
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let _ = self.cancel.signal();
     }
 }
 
@@ -822,9 +1218,11 @@ fn spawn_reader(
     activity: watch::Sender<ProcessOutputActivity>,
     launched: Instant,
     cancel: child_output::CancelWatch,
-) -> thread::JoinHandle<io::Result<()>> {
+) -> io::Result<thread::JoinHandle<io::Result<()>>> {
     let transcript = Arc::clone(transcript);
-    thread::spawn(move || read_lines(source, stream, &transcript, &activity, launched, &cancel))
+
+    thread::Builder::new()
+        .spawn(move || read_lines(source, stream, &transcript, &activity, launched, &cancel))
 }
 
 fn read_lines(
@@ -943,12 +1341,120 @@ fn record(
     }
 }
 
-fn retire_partial_child(child: &mut Child) {
-    // SAFETY: `setsid` ran before exec and this unreaped `Child` still reserves
-    // the PID, so the negative PID can name only its newly owned process group.
-    let _ = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-    let _ = child.kill();
-    let _ = child.wait();
+fn retire_partial_child_with(
+    child: &mut retention::OwnedChild,
+    deadline: Instant,
+    verify: impl FnOnce(u32, Instant) -> io::Result<()>,
+) -> Result<(), ProcessRegistryError> {
+    let verification = verify(child.id(), deadline);
+    if let Err(error) = verification {
+        let _ = force_owned_child(child);
+
+        return Err(ProcessRegistryError::Cleanup(error));
+    }
+
+    child.group_verified = true;
+
+    collect_child_until(child, deadline)
+        .map(|_| ())
+        .map_err(ProcessRegistryError::Cleanup)
+}
+
+fn force_owned_child(child: &mut Child) -> io::Result<()> {
+    // SAFETY: setsid ran before exec and this unreaped Child still reserves
+    // the PID, so its negative PID can name only the newly owned process group.
+    let result = unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+    let group = if result == -1 {
+        let error = io::Error::last_os_error();
+
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(())
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(())
+    };
+    let direct = child.kill();
+
+    group.and(direct)
+}
+
+pub(super) fn collect_child_until(
+    child: &mut Child,
+    deadline: Instant,
+) -> io::Result<std::process::ExitStatus> {
+    collect_child_until_with(child, deadline, |observer, identity| {
+        observer.watch(identity).map(|_| ())
+    })
+}
+
+fn collect_child_until_with(
+    child: &mut Child,
+    deadline: Instant,
+    register: impl FnOnce(
+        &mut super::events::ProcessEventWait,
+        ProcessIdentity,
+    ) -> Result<(), super::events::ProcessEventError>,
+) -> io::Result<std::process::ExitStatus> {
+    use super::events::{ProcessEventError, ProcessEventWait, wake_channel};
+
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "owned child is not terminal at the cleanup deadline",
+        ));
+    }
+
+    let identity = ProcessIdentity::read(child.id()).map_err(io::Error::other)?;
+    let Some(identity) = identity else {
+        return collect_terminal_child(child, deadline);
+    };
+    let (_sender, receiver) = wake_channel().map_err(io::Error::other)?;
+    let mut observer = ProcessEventWait::observer(receiver).map_err(io::Error::other)?;
+
+    if let Err(error) = register(&mut observer, identity) {
+        return if matches!(error, ProcessEventError::ProcessGone(_)) {
+            collect_terminal_child(child, deadline)
+        } else {
+            child.try_wait()?.ok_or_else(|| io::Error::other(error))
+        };
+    }
+
+    observer
+        .wait_until(Some(deadline))
+        .map_err(io::Error::other)?;
+
+    collect_terminal_child(child, deadline)
+}
+
+fn collect_terminal_child(
+    child: &mut Child,
+    deadline: Instant,
+) -> io::Result<std::process::ExitStatus> {
+    // macOS can publish NOTE_EXIT or reject a dying PID before waitpid makes
+    // its status collectable. This bounded terminal handoff never blocks in
+    // waitpid and never grants a second cleanup budget.
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "owned child did not become collectible before the cleanup deadline",
+            ));
+        }
+
+        thread::sleep(remaining.min(Duration::from_millis(1)));
+    }
 }
 
 fn exited_without_reaping(child: &Child) -> io::Result<bool> {
@@ -1013,21 +1519,11 @@ fn signal_owned_group(
     })
 }
 
-fn retire_exited_group(identity: ProcessIdentity) -> Result<(), ProcessRegistryError> {
-    match signal_owned_group(identity, ProcessSignal::Kill) {
-        Ok(_) => Ok(()),
-        Err(ProcessRegistryError::GroupSignal { source, .. })
-            if source.raw_os_error() == Some(libc::EPERM) =>
-        {
-            // macOS reports EPERM when the reserved process group contains
-            // only its unreaped zombie leader. Every live member inherited
-            // this non-privileged launch's credentials and remains signalable;
-            // the real-descendant regression covers that distinct case.
-            Ok(())
-        }
-        Err(error) => Err(error),
-    }
-}
+mod cleanup;
+mod retention;
+
+#[cfg(test)]
+mod retirement_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1076,6 +1572,73 @@ mod tests {
         framer.finish(|bytes, terminator| records.push((bytes, terminator)));
 
         records
+    }
+
+    #[test]
+    fn observer_and_census_failures_retain_the_unreaped_session_leader() {
+        for cause in ["observer allocation failed", "group census failed"] {
+            let registry = OwnedProcessRegistry::default();
+            let launch = registry
+                .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
+                .unwrap();
+            let identity = launch.identity();
+            let completed = registry.retention.get().unwrap().completion();
+            let mut children = registry.children.lock().unwrap();
+            let child = children.get_mut(&identity).unwrap();
+            let first = child
+                .retire_with(cleanup::deadline(), |_, _| Err(io::Error::other(cause)))
+                .unwrap_err();
+            let repeated = child.retire(cleanup::deadline()).unwrap_err();
+
+            assert!(first.to_string().contains(cause));
+
+            assert_eq!(first.to_string(), repeated.to_string());
+
+            assert!(child.exit.is_none());
+
+            // SAFETY: the unreaped fixture Child still reserves this PID.
+            assert_eq!(
+                unsafe { libc::kill(identity.pid().get() as libc::pid_t, 0) },
+                0
+            );
+
+            drop(children);
+
+            drop(registry);
+
+            retirement_tests::finish_worker(completed);
+        }
+    }
+
+    #[test]
+    fn partial_launch_verification_failure_retains_retry_authority() {
+        let registry = OwnedProcessRegistry::default();
+        let launch = registry
+            .launch(ProcessLaunchSpec::new("sleep").arguments(["30"]))
+            .unwrap();
+        let identity = launch.identity();
+        let completed = registry.retention.get().unwrap().completion();
+        let mut owned = registry.children.lock().unwrap().remove(&identity).unwrap();
+        let error = retire_partial_child_with(&mut owned.child, cleanup::deadline(), |_, _| {
+            Err(io::Error::other("observer unavailable"))
+        })
+        .unwrap_err();
+
+        assert!(error.to_string().contains("observer unavailable"));
+
+        assert!(!owned.child.group_verified);
+
+        // SAFETY: the failed cleanup has not collected this fixture Child.
+        assert_eq!(
+            unsafe { libc::kill(identity.pid().get() as libc::pid_t, 0) },
+            0
+        );
+
+        drop(owned);
+
+        drop(registry);
+
+        retirement_tests::finish_worker(completed);
     }
 
     #[test]
@@ -1175,11 +1738,14 @@ mod tests {
     #[test]
     fn child_outside_the_registry_has_no_authority() {
         let registry = OwnedProcessRegistry::default();
-        let mut child = Command::new("sleep")
+        let child = Command::new("sleep")
             .arg("30")
+            .process_group(0)
             .spawn()
             .expect("spawn child");
-        let identity = ProcessIdentity::read(child.id())
+        let owner = retention::Owner::prepare().unwrap();
+        let mut pending = PendingChild::new(retention::OwnedChild::new(child, owner));
+        let identity = ProcessIdentity::read(pending.child().id())
             .expect("read child identity")
             .expect("live child");
 
@@ -1188,8 +1754,7 @@ mod tests {
             Err(ProcessRegistryError::NotOwned(found)) if found == identity
         ));
 
-        child.kill().expect("clean up fixture child");
-        child.wait().expect("reap fixture child");
+        pending.retire().expect("collect exact fixture child");
     }
 
     #[test]
@@ -1394,6 +1959,10 @@ mod tests {
             .expect("inspect descendant")
             .expect("live descendant");
 
+        let (_sender, receiver) = super::super::events::wake_channel().unwrap();
+        let mut observer = super::super::events::ProcessEventWait::observer(receiver).unwrap();
+        let watch = observer.watch(descendant).unwrap();
+
         signal_exact(descendant, ProcessSignal::Terminate).expect("send ignored TERM");
         thread::sleep(Duration::from_millis(50));
         assert!(
@@ -1408,14 +1977,17 @@ mod tests {
             }
         );
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while descendant.is_current().expect("inspect exact descendant") {
-            assert!(
-                Instant::now() < deadline,
-                "exact descendant survived root terminalization"
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        let events = observer.wait_until(Some(Instant::now())).unwrap();
+
+        assert!(
+            events
+                .as_slice()
+                .contains(&super::super::events::ProcessEvent::ProcessExited {
+                    watch,
+                    process: descendant,
+                }),
+            "registry completion must already include the exact descendant's kernel exit"
+        );
     }
 
     #[test]

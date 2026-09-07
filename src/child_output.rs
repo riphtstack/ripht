@@ -198,31 +198,27 @@ pub enum ThreadWait {
     Finished,
     /// At least one thread remained active at the deadline.
     DeadlineExceeded,
-    /// The requested timeout cannot be represented by the monotonic clock.
-    DeadlineOverflow,
 }
 
 /// Waits for every thread to finish without consuming its join handle.
 ///
 /// This bounded retry is used only during terminal drain or escalation. It is
 /// not an idle child-output cadence; active readers block in [`wait_for_output`].
-pub fn wait_for_threads<T>(threads: &[thread::JoinHandle<T>], timeout: Duration) -> ThreadWait {
+pub fn wait_for_threads<T>(threads: &[thread::JoinHandle<T>], deadline: Instant) -> ThreadWait {
     if threads.iter().all(thread::JoinHandle::is_finished) {
         return ThreadWait::Finished;
     }
-
-    let Some(deadline) = Instant::now().checked_add(timeout) else {
-        return ThreadWait::DeadlineOverflow;
-    };
 
     loop {
         if threads.iter().all(thread::JoinHandle::is_finished) {
             return ThreadWait::Finished;
         }
-        if Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
             return ThreadWait::DeadlineExceeded;
         }
 
-        thread::sleep(THREAD_COMPLETION_POLL_INTERVAL);
+        thread::sleep(remaining.min(THREAD_COMPLETION_POLL_INTERVAL));
     }
 }
