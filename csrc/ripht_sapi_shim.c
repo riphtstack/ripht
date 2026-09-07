@@ -50,15 +50,31 @@ void ripht_sapi_register_cli_file_handles(void) {
     stream_out = php_stream_open_wrapper_ex("php://stdout", "wb", 0, NULL, NULL);
     stream_err = php_stream_open_wrapper_ex("php://stderr", "wb", 0, NULL, NULL);
 
-    if (stream_in) {
-        stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-    }
-    if (stream_out) {
-        stream_out->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-    }
-    if (stream_err) {
-        stream_err->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
-    }
+    /* php-cli sets PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE on all three here. That is
+     * correct there and wrong here, and the difference is which descriptor the
+     * stream is holding.
+     *
+     * `php_stream_url_wrap_php` branches on the SAPI name: under `cli` it wraps
+     * STDIN_FILENO/STDOUT_FILENO/STDERR_FILENO *directly*, so letting the
+     * resource destructor close the stream would close the process's own
+     * standard streams and a script's `fclose(STDOUT)` would take the terminal
+     * with it. Under every other name -- ours is `embed` -- it hands back a
+     * `dup()`. Verified by interposing `dup` and reading the backtrace: three
+     * calls per request, `dup(0)`, `dup(1)`, `dup(2)`, all from
+     * `php_stream_url_wrap_php` by way of this function.
+     *
+     * So the stream owns a duplicate that nothing else refers to, and the flag
+     * only prevents that duplicate from ever being released. php-cli can afford
+     * the leak because it serves one script and exits. This engine serves a
+     * worker's whole lifetime: three descriptors per request, linear, no
+     * plateau, and a 245,760-entry table gone in roughly 80,000 requests --
+     * surfacing as an EMFILE a long way from here.
+     *
+     * Without the flag the request's resource destructor closes each stream at
+     * request shutdown, which closes the duplicate and nothing else. A script
+     * that calls `fclose(STDOUT)` closes its own copy; the next request opens a
+     * fresh one. roadmap item.
+     */
 
     if (stream_in == NULL || stream_out == NULL || stream_err == NULL) {
         if (stream_in) {
