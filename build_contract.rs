@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
@@ -63,6 +64,13 @@ pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     // fails as a raw C compile error that names nothing actionable.
     "Zend/zend_observer.h",
 ];
+
+const PHP_CONFIG_HEADER: &str = "main/php_config.h";
+const PHP_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
+const ARCHIVE_HEADER_LEN: u64 = 60;
+const MAX_ARCHIVE_MEMBER_NAME_LEN: usize = 4_096;
+const JIT_ARCHIVE_MEMBER: &str = "zend_jit.o";
+const STDEXT_ARCHIVE_MEMBER: &str = "swoole_stdext.o";
 
 #[derive(Deserialize)]
 struct LinkPlan {
@@ -171,6 +179,7 @@ pub enum PrefixSelectionError {
 pub enum PrefixValidationError {
     MissingStaticLibrary,
     MissingHeaders,
+    StaticRuntimeContract(String),
     LinkPlanSource(String),
     InvalidDerivedLinkPlan(String),
     InvalidLinkPlan { path: PathBuf, detail: String },
@@ -185,6 +194,7 @@ impl std::fmt::Display for PrefixValidationError {
             Self::MissingHeaders => {
                 formatter.write_str("required PHP headers are missing")
             }
+            Self::StaticRuntimeContract(detail) => formatter.write_str(detail),
             Self::LinkPlanSource(detail) => formatter.write_str(detail),
             Self::InvalidDerivedLinkPlan(detail) => {
                 write!(
@@ -295,6 +305,8 @@ fn validate_php_prefix_result(
     if php_include_dir(prefix).is_none() {
         return Err(PrefixValidationError::MissingHeaders);
     }
+    validate_static_runtime_contract(prefix)
+        .map_err(PrefixValidationError::StaticRuntimeContract)?;
 
     let input = link_plan_input(prefix, target_os)
         .map_err(PrefixValidationError::LinkPlanSource)?;
@@ -744,6 +756,215 @@ pub fn validate_runtime_prefix(
     validate_php_prefix_result(prefix, target_os, target_arch, target_env)
         .map(|_| ())
         .map_err(|error| error.to_string())
+}
+
+/// Validates the compiled JIT and Swoole stdext relationship promised by the
+/// installed runtime. Whether JIT is enabled is an engine-state assertion and
+/// is intentionally verified by executing PHP rather than by reading ini.
+pub fn validate_static_runtime_contract(prefix: &Path) -> Result<(), String> {
+    let include_dir = php_include_dir(prefix).ok_or_else(|| {
+        "RIPHT_STATIC_PHP_HEADERS_MISSING: required PHP headers are missing"
+            .to_string()
+    })?;
+    let config_path = include_dir.join(PHP_CONFIG_HEADER);
+    let config = fs::read_to_string(&config_path).map_err(|error| {
+        format!(
+            "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {}: {error}",
+            config_path.display()
+        )
+    })?;
+    let have_jit = config.lines().any(|line| {
+        line.split_whitespace()
+            .eq(["#define", "HAVE_JIT", "1"])
+    });
+
+    if !have_jit {
+        return Err(format!(
+            "RIPHT_STATIC_PHP_JIT_HEADER_MISMATCH: {} must declare #define HAVE_JIT 1",
+            config_path.display()
+        ));
+    }
+
+    let archive_path = prefix.join("lib/libphp.a");
+    let members = archive_members(&archive_path)?;
+
+    for required in [JIT_ARCHIVE_MEMBER, STDEXT_ARCHIVE_MEMBER] {
+        if !members.contains(required) {
+            return Err(format!(
+                "RIPHT_STATIC_PHP_ARCHIVE_MEMBER_MISSING: {} must contain {required}",
+                archive_path.display()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn archive_members(path: &Path) -> Result<BTreeSet<String>, String> {
+    let mut archive =
+        fs::File::open(path).map_err(|error| invalid_archive(path, error))?;
+    let archive_len = archive
+        .metadata()
+        .map_err(|error| invalid_archive(path, error))?
+        .len();
+    let mut magic = [0_u8; 8];
+    archive
+        .read_exact(&mut magic)
+        .map_err(|error| invalid_archive(path, error))?;
+
+    if &magic != PHP_ARCHIVE_MAGIC {
+        return Err(format!(
+            "RIPHT_STATIC_PHP_ARCHIVE_INVALID: {} is not an ar archive",
+            path.display()
+        ));
+    }
+
+    let mut members = BTreeSet::new();
+    let mut long_names = None;
+
+    loop {
+        let header_start = archive
+            .stream_position()
+            .map_err(|error| invalid_archive(path, error))?;
+        if header_start == archive_len {
+            break;
+        }
+        if archive_len.saturating_sub(header_start) < ARCHIVE_HEADER_LEN {
+            return Err(invalid_archive(path, "has a truncated member header"));
+        }
+
+        let mut header = [0_u8; 60];
+        archive
+            .read_exact(&mut header)
+            .map_err(|error| invalid_archive(path, error))?;
+        if &header[58..] != b"`\n" {
+            return Err(invalid_archive(path, "has a malformed member header"));
+        }
+
+        let size = std::str::from_utf8(&header[48..58])
+            .ok()
+            .and_then(|value| {
+                value
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .ok_or_else(|| {
+                invalid_archive(path, "has a malformed member size")
+            })?;
+        let data_start = header_start + ARCHIVE_HEADER_LEN;
+        let next_header = data_start
+            .checked_add(size)
+            .and_then(|end| end.checked_add(size % 2))
+            .filter(|end| *end <= archive_len)
+            .ok_or_else(|| {
+                invalid_archive(path, "has a truncated member body")
+            })?;
+        let raw_name = std::str::from_utf8(&header[..16])
+            .map_err(|error| invalid_archive(path, error))?
+            .trim();
+
+        if raw_name == "//" {
+            long_names = Some((data_start, size));
+        } else if let Some(length) = raw_name.strip_prefix("#1/") {
+            let length = length
+                .parse::<usize>()
+                .map_err(|error| invalid_archive(path, error))?;
+            if length > MAX_ARCHIVE_MEMBER_NAME_LEN || length as u64 > size {
+                return Err(invalid_archive(
+                    path,
+                    "has an invalid BSD member name length",
+                ));
+            }
+            let mut name = vec![0_u8; length];
+            archive
+                .read_exact(&mut name)
+                .map_err(|error| invalid_archive(path, error))?;
+            let name = String::from_utf8(name)
+                .map_err(|error| invalid_archive(path, error))?;
+            members.insert(
+                name.trim_end_matches('\0')
+                    .to_string(),
+            );
+        } else if let Some(offset) = raw_name.strip_prefix('/') {
+            if !offset.is_empty()
+                && offset
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+            {
+                let offset = offset
+                    .parse::<u64>()
+                    .map_err(|error| invalid_archive(path, error))?;
+                members.insert(read_gnu_archive_name(
+                    &mut archive,
+                    path,
+                    long_names,
+                    offset,
+                )?);
+            }
+        } else {
+            let name = raw_name
+                .strip_suffix('/')
+                .unwrap_or(raw_name);
+            members.insert(name.to_string());
+        }
+
+        archive
+            .seek(SeekFrom::Start(next_header))
+            .map_err(|error| invalid_archive(path, error))?;
+    }
+
+    Ok(members)
+}
+
+fn read_gnu_archive_name(
+    archive: &mut fs::File,
+    path: &Path,
+    long_names: Option<(u64, u64)>,
+    offset: u64,
+) -> Result<String, String> {
+    let (table_start, table_len) = long_names
+        .filter(|(_, length)| offset < *length)
+        .ok_or_else(|| {
+            invalid_archive(path, "has an unavailable GNU name offset")
+        })?;
+    archive
+        .seek(SeekFrom::Start(table_start + offset))
+        .map_err(|error| invalid_archive(path, error))?;
+
+    let remaining = table_len - offset;
+    let mut source = archive.take(remaining);
+    let mut name = Vec::new();
+    let mut chunk = [0_u8; 256];
+    'name: loop {
+        let read = source
+            .read(&mut chunk)
+            .map_err(|error| invalid_archive(path, error))?;
+        if read == 0 {
+            break;
+        }
+        for byte in &chunk[..read] {
+            if *byte == b'/' {
+                break 'name;
+            }
+            if *byte == b'\n' || name.len() == MAX_ARCHIVE_MEMBER_NAME_LEN {
+                return Err(invalid_archive(
+                    path,
+                    "has an invalid GNU member name",
+                ));
+            }
+            name.push(*byte);
+        }
+    }
+
+    String::from_utf8(name).map_err(|error| invalid_archive(path, error))
+}
+
+fn invalid_archive(path: &Path, detail: impl std::fmt::Display) -> String {
+    format!(
+        "RIPHT_STATIC_PHP_ARCHIVE_INVALID: {} {detail}",
+        path.display()
+    )
 }
 
 fn resolve_directive(
