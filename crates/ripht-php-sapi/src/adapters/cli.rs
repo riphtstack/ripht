@@ -1,0 +1,379 @@
+//! CLI request builder for command-line style execution.
+//!
+//! Provides minimal `$_SERVER` variables (no HTTP context). Use for
+//! scripts that expect CLI-style invocation.
+
+use std::path::{Path, PathBuf};
+
+use crate::execution::ExecutionContext;
+use crate::sapi::ServerVars;
+
+#[cfg(feature = "tracing")]
+use tracing::debug;
+
+/// Errors from building a CLI request.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum CliRequestError {
+    /// The script path did not exist on disk.
+    ScriptNotFound(PathBuf),
+}
+
+impl std::error::Error for CliRequestError {}
+
+impl std::fmt::Display for CliRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ScriptNotFound(path) => {
+                write!(f, "Script not found: {}", path.display())
+            }
+        }
+    }
+}
+
+/// Builder for CLI-style PHP requests.
+///
+/// Configure arguments, stdin, environment, and INI overrides.
+#[derive(Debug, Clone)]
+pub struct CliRequest {
+    stdin: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    working_dir: Option<PathBuf>,
+    env_vars: Vec<(String, String)>,
+    ini_overrides: Vec<(String, String)>,
+}
+
+impl Default for CliRequest {
+    fn default() -> Self {
+        Self {
+            stdin: Default::default(),
+            argv: Default::default(),
+            working_dir: Default::default(),
+            env_vars: Default::default(),
+            ini_overrides: vec![
+                ("register_argc_argv".to_string(), "0".to_string()),
+                ("html_errors".to_string(), "0".to_string()),
+                ("display_errors".to_string(), "1".to_string()),
+                ("implicit_flush".to_string(), "1".to_string()),
+                ("max_input_time".to_string(), "-1".to_string()),
+                ("output_buffering".to_string(), "0".to_string()),
+                ("max_execution_time".to_string(), "0".to_string()),
+            ],
+        }
+    }
+}
+
+impl CliRequest {
+    /// Creates a CLI request with PHP CLI-style `php.ini` defaults.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one CLI argument.
+    ///
+    /// Bytes, not `String` -- argv carries raw bytes end to end (the internal
+    /// `ServerVars::cli_argv` path is byte-exact). `&str` and `String`
+    /// satisfy the bound, so string callers are unaffected; a caller holding an
+    /// `OsString` passes `into_vec()` and keeps every byte the shell gave it.
+    #[must_use]
+    pub fn with_arg(mut self, s: impl Into<Vec<u8>>) -> Self {
+        self.argv.push(s.into());
+        self
+    }
+
+    /// Appends multiple CLI arguments; see [`CliRequest::with_arg`] for byte handling.
+    #[must_use]
+    pub fn with_args<I, S>(mut self, iter: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<Vec<u8>>,
+    {
+        self.argv.extend(
+            iter.into_iter()
+                .map(|s| s.into()),
+        );
+
+        self
+    }
+
+    /// Sets the request input bytes — the script reads them via
+    /// `php://input`; the `STDIN` constant stays bound to the host
+    /// process's real stdin.
+    #[must_use]
+    pub fn with_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.stdin = bytes.into();
+        self
+    }
+
+    /// Adds an environment variable visible to the script.
+    #[must_use]
+    pub fn with_env(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.env_vars
+            .push((key.into(), value.into()));
+        self
+    }
+
+    /// Adds multiple environment variables; see [`CliRequest::with_env`].
+    #[must_use]
+    pub fn with_envs<I, K, V>(mut self, iter: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.env_vars.extend(
+            iter.into_iter()
+                .map(|(k, v)| (k.into(), v.into())),
+        );
+
+        self
+    }
+
+    /// Adds a `php.ini` override applied for this request.
+    #[must_use]
+    pub fn with_ini(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.ini_overrides
+            .push((key.into(), value.into()));
+        self
+    }
+
+    /// Adds multiple `php.ini` overrides; see [`CliRequest::with_ini`].
+    #[must_use]
+    pub fn with_ini_overrides<I, K, V>(mut self, iter: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.ini_overrides.extend(
+            iter.into_iter()
+                .map(|(k, v)| (k.into(), v.into())),
+        );
+        self
+    }
+
+    /// Sets the `$_SERVER['PWD']` working-directory value; it does not change
+    /// the host process's working directory.
+    #[must_use]
+    pub fn with_working_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.working_dir = Some(path.into());
+
+        self
+    }
+
+    /// Builds an [`ExecutionContext`] for running `script_path` as a CLI script.
+    ///
+    /// The script path is prepended as `$argv[0]` exactly as spelled (a
+    /// relative path stays relative), ahead of arguments added with
+    /// [`CliRequest::with_arg`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] if `script_path` does not exist.
+    pub fn build(
+        self,
+        script_path: impl AsRef<Path>,
+    ) -> Result<ExecutionContext, CliRequestError> {
+        let script_path = script_path
+            .as_ref()
+            .to_path_buf();
+
+        #[cfg(feature = "tracing")]
+        debug!(
+            script_path = %script_path.display(),
+            args = ?self.argv,
+            "Building CLI request"
+        );
+
+        if !script_path.exists() {
+            return Err(CliRequestError::ScriptNotFound(script_path));
+        }
+
+        // PHP CLI preserves the script token supplied by its caller. The resolved
+        // file identity comes from the executor, but argv[0] and the CLI script
+        // globals must retain relative or absolute invocation spelling.
+        let script_invocation = script_path
+            .to_string_lossy()
+            .into_owned();
+        let argv = std::iter::once(
+            script_invocation
+                .clone()
+                .into_bytes(),
+        )
+        .chain(self.argv.iter().cloned())
+        .collect::<Vec<_>>();
+
+        let mut vars = ServerVars::cli_defaults();
+
+        vars.script_filename(&script_path)
+            .script_name(&script_invocation)
+            .path_translated(&script_path)
+            .cli_argv(argv);
+
+        if let Some(ref wd) = self.working_dir {
+            vars.pwd(wd);
+        }
+
+        Ok(ExecutionContext {
+            script_path,
+            server_vars: vars,
+            input: self.stdin,
+            env_vars: self.env_vars,
+            ini_overrides: self.ini_overrides,
+            log_to_stderr: true,
+        })
+    }
+
+    /// Builds an [`ExecutionContext`] that mimics invoking the interpreter
+    /// itself (as `php -v` or `php -r` would) rather than a named script:
+    /// `PHP_SELF`, `SCRIPT_NAME`, `SCRIPT_FILENAME`, and `PATH_TRANSLATED` are
+    /// blank and no `$argv` is synthesized. The script at `script_path` still
+    /// runs, but arguments added with [`CliRequest::with_arg`] are ignored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] if `script_path` does not exist.
+    pub fn build_interpreter_probe(
+        self,
+        script_path: impl AsRef<Path>,
+    ) -> Result<ExecutionContext, CliRequestError> {
+        let script_path = script_path
+            .as_ref()
+            .to_path_buf();
+
+        #[cfg(feature = "tracing")]
+        debug!(
+            script_path = %script_path.display(),
+            "Building CLI interpreter probe request"
+        );
+
+        if !script_path.exists() {
+            return Err(CliRequestError::ScriptNotFound(script_path));
+        }
+
+        let mut vars = ServerVars::cli_defaults();
+        vars.set("PHP_SELF", "")
+            .set("SCRIPT_NAME", "")
+            .set("SCRIPT_FILENAME", "")
+            .set("PATH_TRANSLATED", "");
+
+        if let Some(ref wd) = self.working_dir {
+            vars.pwd(wd);
+        }
+
+        Ok(ExecutionContext {
+            script_path,
+            server_vars: vars,
+            input: self.stdin,
+            env_vars: self.env_vars,
+            ini_overrides: self.ini_overrides,
+            log_to_stderr: true,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn php_script_path(name: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/php_scripts")
+            .join(name)
+    }
+
+    #[test]
+    fn test_cli_request_sets_log_to_stderr() {
+        let script_path = php_script_path("hello.php");
+
+        let ctx = CliRequest::new()
+            .build(&script_path)
+            .expect("failed to build CLI request");
+
+        assert!(
+            ctx.log_to_stderr,
+            "CLI request should set log_to_stderr to true"
+        );
+    }
+
+    #[test]
+    fn test_interpreter_probe_blanks_script_globals_and_omits_argv() {
+        let script_path = php_script_path("hello.php");
+
+        let ctx = CliRequest::new()
+            .with_arg("ignored")
+            .build_interpreter_probe(&script_path)
+            .expect("failed to build CLI interpreter probe");
+
+        let vars = ctx
+            .server_vars
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<std::collections::HashMap<_, _>>();
+
+        for key in [
+            "SCRIPT_FILENAME",
+            "SCRIPT_NAME",
+            "PATH_TRANSLATED",
+            "PHP_SELF",
+        ] {
+            assert!(
+                vars.get(key)
+                    .is_some_and(|value| value.is_empty()),
+                "interpreter probe must blank {key}"
+            );
+        }
+
+        let cstring_vars = ctx
+            .server_vars
+            .into_cstring_pairs();
+        assert!(
+            cstring_vars
+                .cli_argv
+                .is_none(),
+            "interpreter probe must not synthesize PHP argv"
+        );
+    }
+
+    #[test]
+    fn test_cli_execution_captures_messages() {
+        use crate::RiphtSapi;
+
+        let sapi = RiphtSapi::instance();
+        let script_path = php_script_path("error_log_test.php");
+
+        let ctx = CliRequest::new()
+            .build(&script_path)
+            .expect("failed to build CLI request");
+
+        let result = sapi
+            .execute(ctx)
+            .expect("execution should succeed");
+
+        assert!(
+            result
+                .all_messages()
+                .any(|_| true),
+            "CLI execution should capture error_log messages"
+        );
+
+        assert!(
+            result
+                .all_messages()
+                .any(|m| m
+                    .message
+                    .contains("Test error log message")),
+            "Should contain the error_log message"
+        );
+    }
+}

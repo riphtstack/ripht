@@ -1,0 +1,360 @@
+# ripht-php-sapi
+
+[![Crates.io](https://img.shields.io/crates/v/ripht-php-sapi)](https://crates.io/crates/ripht-php-sapi)
+[![docs.rs](https://docs.rs/ripht-php-sapi/badge.svg)](https://docs.rs/ripht-php-sapi)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Safe, pragmatic Rust bindings for embedding PHP via the embed SAPI.
+
+## Why ripht-php-sapi?
+1) Provide tooling that will allow additional PHP tooling to be built in Rust.
+
+2) I hadn't seen another Rust crate offering comparable features.
+
+3) I'm planning to build more tooling on this (stay tuned...).
+
+## Execution model
+
+This crate embeds non-ZTS PHP: the engine keeps request state in process
+globals, so all PHP work happens on one thread — the thread that first calls
+`RiphtSapi::instance()`. Calls from any other thread fail with a typed
+`WrongThread` error rather than corrupting engine state. In async hosts,
+dedicate one thread (or a single-threaded runtime) to PHP and route requests
+to it; requests execute one at a time. There are no plans to support ZTS
+builds.
+
+API documentation builds on docs.rs without a PHP prefix; compiling a project
+that depends on this crate requires one (next section).
+
+## Getting a PHP prefix
+
+The build statically links a PHP prefix, which must contain:
+
+- `lib/libphp.a` — the embed SAPI built as a static, non-symlink archive
+- `lib/*.a` — the archives PHP was linked against
+- `include/php/` — PHP headers
+
+The linker-input source is target-specific:
+
+| Target | Required source |
+| --- | --- |
+| macOS | `bin/php-config`, or staged schema-5 `lib/ripht-link-plan.json` |
+| Linux | staged schema-5 `lib/ripht-link-plan.json` |
+
+On macOS, the build derives a plan from `bin/php-config` when none is staged.
+A raw `make install` does not install compiler-rt, so a manual
+`./configure --enable-embed=static --prefix=…` prefix must be supplemented with
+the single archive reported by `clang -print-file-name=libclang_rt.osx.a`,
+copied into `<prefix>/lib/`. Consumer's StaticPHP prefix producer performs that
+step during construction. Linux derivation is unavailable; its prefix producer
+must stage the current-name schema-5 plan.
+
+A staged plan is validated and used. On macOS, it is also compared against a
+derived plan when derivation succeeds, so a disagreement is visible rather
+than silent. The older `lib/consumer-link-plan.json` remains warning-bearing
+compatibility input, not the current producer contract. Plan archive hashes
+are checked; a hand-edited plan whose seals no longer match the prefix is
+rejected.
+
+Point `RIPHT_PHP_SAPI_PREFIX` at a prefix, or install one at a fallback
+location the build searches in order:
+
+1. `~/.ripht/php` (recommended)
+2. `~/.local/php`
+3. `/usr/local`
+
+Fallback locations are considered usable only when the archive, required PHP
+headers, and target-specific linker-input source produce a valid plan.
+Incomplete fallback locations are skipped so a later complete location can be
+selected. An explicit `RIPHT_PHP_SAPI_PREFIX` that is incomplete fails
+immediately. ZTS builds are unsupported.
+
+Archive-bearing linker directives in the plan use the platform's native
+force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence
+`--whole-archive`, `<archive>`, `--no-whole-archive`. Ripht normalizes either
+complete form to one propagating static-link directive. Other archive-bearing
+linker argument forms are rejected rather than passed through unvalidated.
+
+## Function tracing
+
+`SapiConfig::function_tracing(true)` registers Ripht's per-function tracer when
+the engine starts. **Off by default, and boot-time only** — the registration
+window is a module MINIT inside `php_module_startup`, so this cannot be turned
+on in a running process, and declining to register is the only zero-cost
+option. What gets traced within a registered engine stays changeable at
+runtime; whether the engine can trace at all does not.
+
+```rust,no_run
+use ripht_php_sapi::{RiphtSapi, SapiConfig};
+
+RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
+let php = RiphtSapi::try_instance()?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+Registering also means `extension_loaded('ripht')` is true from PHP — the
+module entry is present on every build, whether or not tracing is requested.
+
+*What* gets traced is chosen at runtime, and a change takes effect on the next
+request without a restart:
+
+```rust,no_run
+use ripht_php_sapi::{RiphtSapi, TracePatterns};
+
+let php = RiphtSapi::try_instance()?;
+php.set_trace_patterns(
+    &TracePatterns::new()
+        .include("App\\*")
+        .exclude("Illuminate\\Support\\Str::*"),
+)?;
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+A pattern is `Scope::method`, either half optional, either half allowing one
+trailing `*`. Exclude wins over include, an empty include list selects nothing,
+and matching is case-sensitive. The resulting tree arrives on
+`ExecutionResult::trace` / `ExecutionReport::trace`, and reports its own
+truncation through `FunctionTrace::dropped`.
+
+## Feature flags
+
+| Feature | Default | Effect |
+| --- | --- | --- |
+| `serde` | yes | Serde implementations on request/report types |
+| `http` | yes | `http`-crate interop (`WebRequest::from_http_parts`, `from_http_request`) |
+| `tracing` | no | Instrumentation via the `tracing` crate |
+| `consumer-links-static-php` | no | Hands final static-PHP link-plan emission to the consuming binary |
+
+`default = ["serde", "http"]`. Hosts that disable default features keep the
+full execution surface; they lose only the integrations above.
+
+Final binaries that must preserve their own platform-specific archive ordering
+enable `consumer-links-static-php`. The consumer must then emit the complete
+validated static-PHP link plan itself; Ripht still builds and links its SAPI
+shim.
+
+## Quick start
+
+Add the crate to your `Cargo.toml`:
+
+```toml
+[dependencies]
+ripht-php-sapi = "0.2.0-beta.1"
+```
+
+For convenience, the crate provides a `prelude` module — import it with `use ripht_php_sapi::prelude::*;` to get commonly used types.
+
+### Web Example
+
+Simulate an HTTP request. This populates `$_GET`, `$_SERVER`, etc.
+
+```rust,no_run
+use ripht_php_sapi::prelude::*;
+
+let sapi = RiphtSapi::instance();
+let script = std::path::Path::new("index.php");
+
+let req = WebRequest::get()
+    .with_uri("/?id=123")
+    .with_header("User-Agent", "Ripht")
+    .build(&script)
+    .expect("build failed");
+
+let res = sapi.execute(req).expect("execution failed");
+
+assert_eq!(res.status_code(), 200);
+println!("{}", res.body_string());
+```
+
+The query string comes from the request URI; `$_GET['id']` is `"123"` here.
+
+### PUT Method Example
+
+Use `WebRequest::new()` with any HTTP method. The `Method` enum implements `TryFrom<&str>`, making it easy to parse methods from incoming requests:
+
+```rust,no_run
+use ripht_php_sapi::prelude::*;
+
+let sapi = RiphtSapi::instance();
+let script = std::path::Path::new("api.php");
+
+let method_str = "pUt";
+let method = Method::try_from(method_str).expect("invalid method");
+
+let req = WebRequest::new(method)
+    .with_uri("/users/42")
+    .with_content_type("application/json")
+    .with_body(r#"{"name": "Alice", "email": "alice@example.com"}"#)
+    .with_header("Authorization", "Bearer token123")
+    .build(&script)
+    .expect("build failed");
+
+let res = sapi.execute(req).expect("execution failed");
+
+println!("Status: {}", res.status_code());
+println!("Response: {}", res.body_string());
+```
+
+### CLI Example
+
+Run a script as if from the command line. This sets CLI-compatible `$argc`/`$argv` and avoids HTTP superglobals. Arguments carry raw bytes end to end — an `OsString` argument that is not valid UTF-8 reaches PHP unchanged.
+
+```rust,no_run
+use ripht_php_sapi::prelude::*;
+
+let sapi = RiphtSapi::instance();
+let script = std::path::Path::new("script.php");
+
+let req = CliRequest::new()
+    .with_arg("my-argument")
+    .with_env("MY_ENV_VAR", "value")
+    .build(&script)
+    .expect("build failed");
+
+let res = sapi.execute(req).expect("execution failed");
+
+println!("{}", res.body_string());
+```
+
+### Hooks Example
+
+`ExecutionHooks` observes the request lifecycle. `on_output` receives the
+buffered output once the request finishes and decides whether it stays in
+the result body (`OutputAction::Continue`) or is treated as consumed
+(`OutputAction::Done`); the return value never affects script execution.
+Panics in hook callbacks are contained and recorded on the result rather
+than crossing the engine.
+
+```rust,no_run
+use ripht_php_sapi::prelude::*;
+
+struct StreamHooks;
+
+impl ExecutionHooks for StreamHooks {
+    fn on_output(&mut self, data: &[u8]) -> OutputAction {
+        print!("{}", String::from_utf8_lossy(data));
+
+        // Consumed here: drop it from the buffered result body.
+        OutputAction::Done
+    }
+}
+
+let sapi = RiphtSapi::instance();
+let ctx = WebRequest::get()
+    .build("index.php")
+    .expect("build failed");
+
+sapi.execute_with_hooks(ctx, StreamHooks).expect("execution failed");
+```
+
+### Sinks, deadlines, and reports
+
+`execute_with_sink` streams status, headers, and body chunks into a
+`ResponseSink` as PHP produces them, and returns an `ExecutionReport`
+(`php_success`, `timed_out`, `abort_reason`, `finalized_early`,
+`post_finish_duration`). `ExecutionOptions` adds a per-request deadline and
+host-side cancellation via `ExecutionControl`.
+
+Deadlines are cooperative: they are observed at output edges and cut off
+delivery, but a CPU-bound script that emits nothing is not preempted —
+pair them with process-level supervision when a hard stop is required. See
+[`sink_and_control.rs`](examples/sink_and_control.rs) and
+[`early_finish.rs`](examples/early_finish.rs) for runnable versions,
+including `fastcgi_finish_request()` observed from the host side.
+
+Buffered execution (`execute`) holds the full response body in memory with
+no size cap; for large or unbounded output, use `execute_with_sink` or
+`execute_streaming` instead.
+
+### Native PHP Functions
+
+`SapiConfig::native_functions(...)` appends host-provided native PHP functions
+after Ripht's built-in compatibility functions. Ripht currently registers
+`fastcgi_finish_request()` as a built-in, so custom functions are additional
+entries rather than a replacement for the built-in table. See
+[`native_function.rs`](examples/native_function.rs) for registration and
+[`native_bridge.rs`](examples/native_bridge.rs) for passing PHP values
+directly across the boundary as typed `PhpValue`s — scalars, strings with
+arbitrary bytes, lists, and maps — without JSON tunneling. Every handler enters
+through `native::invoke`; its `Call<'_>` is the only safe surface for arguments,
+manual tracing, request finish, and the PHP return value.
+
+## Development notes
+
+- The build script requires a usable PHP prefix with `lib/libphp.a` and the
+  schema-5 link plan — see [Getting a PHP prefix](#getting-a-php-prefix).
+- Tests run serially (`cargo test -- --test-threads=1`) because the target
+  PHP build is non-ZTS.
+- Example debug/run helpers and bench configuration are in `.cargo/config.toml.example`.
+- Declared minimum supported Rust version: 1.87 (the feature floor; developed and gated against current stable).
+
+## Examples
+
+Start here:
+
+- [`basic_execution.rs`](examples/basic_execution.rs) - Simple GET request handling
+- [`post_form.rs`](examples/post_form.rs) - Form data handling
+- [`post_json.rs`](examples/post_json.rs) - JSON request processing
+- [`env_and_ini.rs`](examples/env_and_ini.rs) - Environment variables and INI overrides
+- [`cli_script.rs`](examples/cli_script.rs) - CLI-style execution: argv, env, piped input, exit codes
+- [`http_interop.rs`](examples/http_interop.rs) - `http`-crate requests in, `http::Response` out
+- [`config_and_ini.rs`](examples/config_and_ini.rs) - Engine config vs per-request INI
+- [`hooks_basic.rs`](examples/hooks_basic.rs) - Basic hook implementation
+- [`streaming_output.rs`](examples/streaming_output.rs) - Output streaming
+- [`sink_and_control.rs`](examples/sink_and_control.rs) - Response sink, deadline, and execution report
+- [`early_finish.rs`](examples/early_finish.rs) - `fastcgi_finish_request()` observed from the host
+- [`error_handling.rs`](examples/error_handling.rs) - Error management
+- [`http_server.rs`](examples/http_server.rs) - HTTP server integration
+- [`native_function.rs`](examples/native_function.rs) - Registering native PHP functions
+- [`native_bridge.rs`](examples/native_bridge.rs) - Typed PHP↔Rust value bridge
+
+More lifecycle and integration examples:
+
+- [`hooks_comprehensive.rs`](examples/hooks_comprehensive.rs) - Full hook lifecycle
+- [`session_handling.rs`](examples/session_handling.rs) - PHP sessions
+- [`file_upload.rs`](examples/file_upload.rs) - File upload handling
+- [`tracing_demo.rs`](examples/tracing_demo.rs) - Observability integration
+
+Hardening demonstrations (edge cases, not onboarding):
+
+- [`exception_recovery.rs`](examples/exception_recovery.rs) - Exception handling
+- [`memory_pressure.rs`](examples/memory_pressure.rs) - Memory usage testing
+- [`file_io.rs`](examples/file_io.rs) - File system operations
+- [`encoding_gauntlet.rs`](examples/encoding_gauntlet.rs) - Character encoding tests
+
+Run any example with:
+```bash
+cargo run --example <example_name>
+```
+
+## Benchmarking
+
+Performance benchmarks are available in the `benches/` directory:
+
+- [`sapi_performance.rs`](benches/sapi_performance.rs) - Ripht-only performance runs
+- [`sapi_comparison.rs`](benches/sapi_comparison.rs) - Comparison against php-fpm and FrankenPHP (auto-enables comparison mode and auto-detects binaries on `PATH`)
+- [`throughput.rs`](benches/throughput.rs) - Request throughput testing
+
+```bash
+# Ripht-only performance
+cargo bench --bench sapi_performance
+
+# Comparison run with explicit binaries
+BENCH_FPM_BIN=/path/to/php-fpm \
+    BENCH_FRANKENPHP_BIN=/path/to/frankenphp \
+    cargo bench --bench sapi_comparison
+```
+
+For benchmark configuration and debug helpers, see `.cargo/config.toml.example`.
+
+## Support My Work
+- [Patreon](https://www.patreon.com/cw/jhavenz)
+
+## Contributing
+
+If you'd like to help, small and focused changes are appreciated. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for development setup.
+
+## License
+
+MIT

@@ -1,0 +1,546 @@
+#include <stdarg.h>
+#include <stdint.h>
+#include <unistd.h>
+#include <main/php.h>
+#include <main/php_network.h>
+#include <main/php_streams.h>
+#include <main/php_variables.h>
+#include <Zend/zend_call_stack.h>
+
+int ripht_php_sapi_exit_status(void) {
+    return EG(exit_status);
+}
+
+void ripht_php_sapi_reset_exit_status(void) {
+    EG(exit_status) = 0;
+}
+
+void ripht_sapi_error_shim(int type, const char *error_msg, ...) {
+    (void) type;
+    (void) error_msg;
+}
+
+void ripht_sapi_set_skip_shebang(uint8_t skip) {
+    CG(skip_shebang) = skip != 0;
+}
+
+void ripht_sapi_disable_script_chdir(void) {
+    SG(options) |= SAPI_OPTION_NO_CHDIR;
+}
+
+/* Recomputes the engine's stack bounds for the calling thread. The bounds
+ * are captured once per zend_call_stack_init call, not per request; a host
+ * whose engine thread changed between requests would otherwise run scripts
+ * against a dead thread's stack range and trip (or miss) the stack-limit
+ * detector arbitrarily. No-op when the engine was built without
+ * ZEND_CHECK_STACK_LIMIT. */
+void ripht_sapi_refresh_stack_limits(void) {
+#ifdef ZEND_CHECK_STACK_LIMIT
+    zend_call_stack_init();
+#endif
+}
+
+typedef struct {
+    zend_resource *stream_out;
+    zend_resource *stream_err;
+} ripht_stdio_cleanup;
+
+static int ripht_stdio_cleanup_resource_type = -1;
+
+static void ripht_clear_owned_no_close(zend_resource *resource) {
+    php_stream *stream;
+
+    /* The regular resource list owns the zend_resource allocation until its
+     * final destroy pass. An earlier fclose invalidates it in place by setting
+     * type to -1 and ptr to NULL, so this check never follows a stale stream. */
+    if (
+        resource == NULL
+        || (
+            resource->type != php_file_le_stream()
+            && resource->type != php_file_le_pstream()
+        )
+    ) {
+        return;
+    }
+
+    stream = (php_stream *) resource->ptr;
+    if (stream != NULL) {
+        stream->flags &= ~PHP_STREAM_FLAG_NO_CLOSE;
+    }
+}
+
+static void ripht_stdio_cleanup_dtor(zend_resource *resource) {
+    ripht_stdio_cleanup *cleanup;
+
+    cleanup = (ripht_stdio_cleanup *) resource->ptr;
+    if (cleanup == NULL) {
+        return;
+    }
+
+    ripht_clear_owned_no_close(cleanup->stream_out);
+    ripht_clear_owned_no_close(cleanup->stream_err);
+    efree(cleanup);
+}
+
+int ripht_sapi_register_stdio_cleanup_resource(int module_number) {
+    ripht_stdio_cleanup_resource_type = zend_register_list_destructors_ex(
+        ripht_stdio_cleanup_dtor,
+        NULL,
+        "ripht invocation stdio cleanup",
+        module_number
+    );
+
+    return ripht_stdio_cleanup_resource_type == FAILURE ? FAILURE : SUCCESS;
+}
+
+static void ripht_register_stdio_cleanup(
+    zend_resource *stream_out,
+    zend_resource *stream_err
+) {
+    ripht_stdio_cleanup *cleanup;
+
+    if (stream_out == NULL && stream_err == NULL) {
+        return;
+    }
+
+    cleanup = emalloc(sizeof(*cleanup));
+    cleanup->stream_out = stream_out;
+    cleanup->stream_err = stream_err;
+    zend_register_resource(cleanup, ripht_stdio_cleanup_resource_type);
+}
+
+static zend_resource *ripht_register_stream_constant(
+    php_stream *stream,
+    const char *name,
+    size_t name_length
+) {
+    zend_constant constant;
+    zend_resource *resource;
+
+    /* Capture the resource while the stream is live. A rejected constant owns
+     * and destroys its value, so neither pointer may be read after failure. */
+    resource = stream->res;
+    php_stream_to_zval(stream, &constant.value);
+    Z_CONSTANT_FLAGS(constant.value) = 0;
+    constant.name = zend_string_init_interned(name, name_length, 0);
+
+    if (zend_register_constant(&constant) == NULL) {
+        return NULL;
+    }
+
+    return resource;
+}
+
+void ripht_sapi_register_cli_file_handles(void) {
+    php_stream *stream_in;
+    php_stream *stream_out;
+    php_stream *stream_err;
+    zend_resource *registered_out;
+    zend_resource *registered_err;
+    php_socket_t in_fd;
+    php_socket_t out_fd;
+    php_socket_t err_fd;
+
+    stream_in = php_stream_open_wrapper_ex("php://stdin", "rb", 0, NULL, NULL);
+    stream_out = php_stream_open_wrapper_ex("php://stdout", "wb", 0, NULL, NULL);
+    stream_err = php_stream_open_wrapper_ex("php://stderr", "wb", 0, NULL, NULL);
+
+    /* php-cli sets PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE on all three here. That is
+     * correct there and wrong here, and the difference is which descriptor the
+     * stream is holding.
+     *
+     * `php_stream_url_wrap_php` branches on the SAPI name. Under `cli`, and
+     * under the staged PHP 8.5 `micro` patch, the first open wraps the process
+     * standard descriptor directly and later opens return duplicates. Under
+     * every other name -- ours is `embed` -- each open returns a `dup()`.
+     * Verified by interposing `dup` and reading the backtrace: three calls per
+     * request, `dup(0)`, `dup(1)`, `dup(2)`, all from
+     * `php_stream_url_wrap_php` by way of this function.
+     *
+     * When the wrapper returns a duplicate, the stream owns a handle that
+     * nothing else refers to, and the flag only prevents that duplicate from
+     * ever being released. php-cli can afford the leak because it serves one
+     * script and exits. This engine serves a worker's whole lifetime: three
+     * descriptors per request, linear, no plateau, and a 245,760-entry table
+     * gone in roughly 80,000 requests -- surfacing as an EMFILE a long way from
+     * here.
+     *
+     * Without the flag the request's resource destructor normally closes each
+     * stream, which closes the duplicate and nothing else. Swoole's RSHUTDOWN
+     * marks stdout and stderr with PHP_STREAM_FLAG_NO_CLOSE. A private resource
+     * registered after both streams clears that flag during Zend's reverse
+     * resource shutdown, immediately before their ordinary destructors run. A
+     * script that calls `fclose(STDOUT)` still closes its own copy; the next
+     * request opens a fresh one. roadmap item and roadmap item.
+     */
+
+    if (stream_in == NULL || stream_out == NULL || stream_err == NULL) {
+        if (stream_in) {
+            php_stream_close(stream_in);
+        }
+        if (stream_out) {
+            php_stream_close(stream_out);
+        }
+        if (stream_err) {
+            php_stream_close(stream_err);
+        }
+        return;
+    }
+
+    /* PHP 8.5's cli and staged micro paths use the process descriptor for the
+     * first stream, then duplicates for later streams. Inspect the exact handle
+     * while each stream is live instead of inferring ownership from the SAPI
+     * name. AS_FD with INTERNAL neither changes stream ops nor creates a FILE*
+     * cast. */
+    if (
+        php_stream_cast(
+            stream_in,
+            PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL,
+            (void **) &in_fd,
+            0
+        ) == FAILURE
+    ) {
+        in_fd = STDIN_FILENO;
+    }
+    if (
+        php_stream_cast(
+            stream_out,
+            PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL,
+            (void **) &out_fd,
+            0
+        ) == FAILURE
+    ) {
+        out_fd = STDOUT_FILENO;
+    }
+    if (
+        php_stream_cast(
+            stream_err,
+            PHP_STREAM_AS_FD | PHP_STREAM_CAST_INTERNAL,
+            (void **) &err_fd,
+            0
+        ) == FAILURE
+    ) {
+        err_fd = STDERR_FILENO;
+    }
+
+    if (in_fd == STDIN_FILENO) {
+        stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
+
+    (void) ripht_register_stream_constant(
+        stream_in,
+        "STDIN",
+        sizeof("STDIN") - 1
+    );
+    registered_out = ripht_register_stream_constant(
+        stream_out,
+        "STDOUT",
+        sizeof("STDOUT") - 1
+    );
+    registered_err = ripht_register_stream_constant(
+        stream_err,
+        "STDERR",
+        sizeof("STDERR") - 1
+    );
+
+    /* The cleanup resource is inserted after stderr and therefore runs
+     * immediately before stderr and stdout in zend_close_rsrc_list's reverse
+     * walk, after every RSHUTDOWN. Runtime descriptor identity protects direct
+     * cli/micro process handles while still closing their later duplicates. */
+    ripht_register_stdio_cleanup(
+        out_fd == STDOUT_FILENO ? NULL : registered_out,
+        err_fd == STDERR_FILENO ? NULL : registered_err
+    );
+}
+
+void ripht_sapi_register_cli_args(
+    zval *track_vars_array,
+    uint32_t argc,
+    const char * const *argv,
+    const size_t *argv_lens
+) {
+    zval global_argv;
+    zval global_argc;
+
+    if (track_vars_array != NULL) {
+        zval server_argv;
+        zval server_argc;
+
+        array_init_size(&server_argv, argc);
+        for (uint32_t i = 0; i < argc; i++) {
+            add_next_index_stringl(&server_argv, argv[i], argv_lens[i]);
+        }
+        php_register_variable_ex("argv", &server_argv, track_vars_array);
+
+        ZVAL_LONG(&server_argc, argc);
+        php_register_variable_ex("argc", &server_argc, track_vars_array);
+    }
+
+    array_init_size(&global_argv, argc);
+    for (uint32_t i = 0; i < argc; i++) {
+        add_next_index_stringl(&global_argv, argv[i], argv_lens[i]);
+    }
+    zend_hash_str_update(&EG(symbol_table), "argv", sizeof("argv") - 1, &global_argv);
+
+    ZVAL_LONG(&global_argc, argc);
+    zend_hash_str_update(&EG(symbol_table), "argc", sizeof("argc") - 1, &global_argc);
+}
+
+typedef int (*ripht_array_visit_func)(
+    uint8_t key_kind,
+    const char *key,
+    size_t key_len,
+    uint64_t index,
+    const zval *value,
+    void *ctx
+);
+
+typedef int (*ripht_data_map_visit_func)(
+    const char *key,
+    size_t key_len,
+    const zval *value,
+    void *ctx
+);
+
+static zend_object *ripht_exact_stdclass(const zval *value) {
+    if (value == NULL) {
+        return NULL;
+    }
+
+    ZVAL_DEREF(value);
+
+    if (
+        Z_TYPE_P(value) != IS_OBJECT
+        || Z_OBJCE_P(value) != zend_standard_class_def
+    ) {
+        return NULL;
+    }
+
+    return Z_OBJ_P(value);
+}
+
+uint32_t ripht_zval_type(const zval *value) {
+    if (value == NULL) {
+        return IS_UNDEF;
+    }
+
+    ZVAL_DEREF(value);
+
+    return Z_TYPE_P(value);
+}
+
+int64_t ripht_zval_long(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_LVAL_P(value);
+}
+
+double ripht_zval_double(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_DVAL_P(value);
+}
+
+const char *ripht_zval_string_ptr(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_STRVAL_P(value);
+}
+
+size_t ripht_zval_string_len(const zval *value) {
+    ZVAL_DEREF(value);
+
+    return Z_STRLEN_P(value);
+}
+
+uint32_t ripht_array_len(const zval *value) {
+    ZVAL_DEREF(value);
+
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_num_elements(Z_ARRVAL_P(value));
+}
+
+int ripht_array_is_list(const zval *value) {
+    ZVAL_DEREF(value);
+
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_array_is_list(Z_ARRVAL_P(value)) ? 1 : 0;
+}
+
+int ripht_array_visit(const zval *value, ripht_array_visit_func visit, void *ctx) {
+    zend_string *key;
+    zend_ulong index;
+    zval *item;
+
+    if (value == NULL || visit == NULL) {
+        return 0;
+    }
+
+    ZVAL_DEREF(value);
+
+    if (Z_TYPE_P(value) != IS_ARRAY) {
+        return 0;
+    }
+
+    ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(value), index, key, item) {
+        ZVAL_DEREF(item);
+
+        if (key != NULL) {
+            if (!visit(1, ZSTR_VAL(key), ZSTR_LEN(key), 0, item, ctx)) {
+                return 0;
+            }
+        } else if (!visit(0, NULL, 0, index, item, ctx)) {
+            return 0;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return 1;
+}
+
+int ripht_data_map_is_exact(const zval *value) {
+    return ripht_exact_stdclass(value) != NULL ? 1 : 0;
+}
+
+uint32_t ripht_data_map_len(const zval *value) {
+    zend_object *object = ripht_exact_stdclass(value);
+
+    if (object == NULL || object->properties == NULL) {
+        return 0;
+    }
+
+    return zend_hash_num_elements(object->properties);
+}
+
+int ripht_data_map_visit(
+    const zval *value,
+    ripht_data_map_visit_func visit,
+    void *ctx
+) {
+    zend_object *object = ripht_exact_stdclass(value);
+    zend_string *key;
+    zval *item;
+
+    if (object == NULL || visit == NULL) {
+        return 0;
+    }
+
+    if (object->properties == NULL) {
+        return 1;
+    }
+
+    ZEND_HASH_FOREACH_STR_KEY_VAL(object->properties, key, item) {
+        if (key == NULL) {
+            return 0;
+        }
+
+        ZVAL_DEREF(item);
+
+        if (!visit(ZSTR_VAL(key), ZSTR_LEN(key), item, ctx)) {
+            return 0;
+        }
+    } ZEND_HASH_FOREACH_END();
+
+    return 1;
+}
+
+int ripht_array_init(zval *value, uint32_t capacity) {
+    if (value == NULL) {
+        return 0;
+    }
+
+    array_init_size(value, capacity);
+
+    return 1;
+}
+
+int ripht_data_map_init(zval *value, uint32_t capacity) {
+    if (value == NULL) {
+        return 0;
+    }
+
+    (void) capacity;
+    object_init(value);
+
+    return ripht_exact_stdclass(value) != NULL ? 1 : 0;
+}
+
+void ripht_zval_set_null(zval *value) {
+    if (value != NULL) {
+        ZVAL_NULL(value);
+    }
+}
+
+void ripht_zval_set_bool(zval *value, uint8_t enabled) {
+    if (value != NULL) {
+        ZVAL_BOOL(value, enabled != 0);
+    }
+}
+
+void ripht_zval_set_long(zval *value, int64_t number) {
+    if (value != NULL) {
+        ZVAL_LONG(value, number);
+    }
+}
+
+void ripht_zval_set_double(zval *value, double number) {
+    if (value != NULL) {
+        ZVAL_DOUBLE(value, number);
+    }
+}
+
+void ripht_zval_set_stringl(zval *value, const char *bytes, size_t len) {
+    if (value != NULL) {
+        ZVAL_STRINGL(value, bytes, len);
+    }
+}
+
+int ripht_array_add_next_zval(zval *array, zval *value) {
+    if (array == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_next_index_insert(Z_ARRVAL_P(array), value) != NULL;
+}
+
+int ripht_array_add_index_zval(zval *array, uint64_t index, zval *value) {
+    if (array == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_index_update(Z_ARRVAL_P(array), index, value) != NULL;
+}
+
+int ripht_array_add_assoc_zval(zval *array, const char *key, size_t key_len, zval *value) {
+    if (array == NULL || key == NULL || value == NULL || Z_TYPE_P(array) != IS_ARRAY) {
+        return 0;
+    }
+
+    return zend_hash_str_update(Z_ARRVAL_P(array), key, key_len, value) != NULL;
+}
+
+int ripht_data_map_add_zval(
+    zval *map,
+    const char *key,
+    size_t key_len,
+    zval *value
+) {
+    zend_object *object = ripht_exact_stdclass(map);
+    HashTable *properties;
+
+    if (object == NULL || key == NULL || value == NULL) {
+        return 0;
+    }
+
+    properties = zend_std_get_properties(object);
+    if (properties == NULL) {
+        return 0;
+    }
+
+    return zend_hash_str_update(properties, key, key_len, value) != NULL;
+}

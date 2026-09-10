@@ -1,0 +1,1352 @@
+//! Low-level native PHP function integration.
+//!
+//! Hosts can register native functions before PHP startup, while argument and
+//! return helpers keep the call-frame assumptions centralized in ripht.
+
+use std::marker::PhantomData;
+use std::os::raw::{c_char, c_void};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ptr::{self, NonNull};
+use std::rc::Rc;
+
+use super::ffi;
+use super::ffi::zend_function_entry;
+use super::ffi::zend_string;
+use thiserror::Error;
+
+/// Raw C signature PHP calls for a native function.
+///
+/// Write handlers with the safe callback wrapper ([`invoke`])
+/// rather than touching the raw pointers directly.
+pub type Handler = unsafe extern "C" fn(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+);
+
+/// PHP's return-value slot (a raw `zval`). Fill it through [`invoke`].
+pub type ReturnValue = ffi::zval;
+
+const ARRAY_KEY_INDEX: u8 = 0;
+const ARRAY_KEY_STRING: u8 = 1;
+const MAX_VALUE_DEPTH: usize = 128;
+const MAY_BE_ANY: u32 = (1 << 18) - 1;
+
+/// Result alias used throughout the native bridge.
+pub type NativeResult<T> = Result<T, NativeError>;
+
+#[derive(Debug, Error)]
+#[non_exhaustive]
+/// Why a native-bridge operation failed.
+///
+/// These surface inside native function handlers; converting one into a
+/// PHP-visible failure is the handler's choice through [`invoke`]'s fallback.
+pub enum NativeError {
+    /// PHP invoked the handler without a call frame (engine anomaly).
+    #[error("PHP did not provide an execute_data call frame")]
+    MissingCallFrame,
+    /// PHP invoked the handler without a return-value slot.
+    #[error("PHP did not provide a return_value slot")]
+    MissingReturnValue,
+    /// The 1-based argument index is beyond what PHP passed.
+    #[error("argument #{index} is missing")]
+    MissingArgument {
+        /// The 1-based argument position that was requested.
+        index: usize,
+    },
+    /// `expect_argc` mismatch.
+    #[error("expected {expected} argument(s), got {actual}")]
+    ArgumentCountMismatch {
+        /// Arguments the handler required.
+        expected: u32,
+        /// Arguments PHP actually passed.
+        actual: u32,
+    },
+    /// A typed argument accessor met the wrong PHP type.
+    #[error("argument #{index} must be {expected}, got {actual}")]
+    TypeMismatch {
+        /// The 1-based argument position.
+        index: usize,
+        /// The type the accessor required.
+        expected: &'static str,
+        /// The PHP type actually present.
+        actual: &'static str,
+    },
+    /// A typed value accessor met the wrong PHP type.
+    #[error("PHP value must be {expected}, got {actual}")]
+    ValueTypeMismatch {
+        /// The type the accessor required.
+        expected: &'static str,
+        /// The PHP type actually present.
+        actual: &'static str,
+    },
+    /// `string()` on bytes that are not UTF-8 — use `bytes()` instead.
+    #[error("PHP string is not valid UTF-8")]
+    InvalidUtf8,
+    /// The zval type has no [`PhpValue`] mapping (non-stdClass objects,
+    /// resources, references-to-unsupported).
+    #[error("PHP value type {actual} is not supported by this native bridge")]
+    UnsupportedType {
+        /// The unsupported PHP type's name.
+        actual: &'static str,
+    },
+    /// Array nesting exceeded the bridge depth limit (guards against
+    /// cycles and runaway recursion).
+    #[error("PHP array nesting exceeds the native bridge limit")]
+    RecursionLimit,
+    /// The engine reported failure while iterating an array.
+    #[error("PHP array iteration failed")]
+    ArrayIterationFailed,
+    /// The engine reported failure while building an array.
+    #[error("PHP array write failed")]
+    ArrayWriteFailed,
+    /// The engine reported failure while iterating an exact `stdClass` map.
+    #[error("PHP data-map iteration failed")]
+    MapIterationFailed,
+    /// The engine reported failure while building an exact `stdClass` map.
+    #[error("PHP data-map write failed")]
+    MapWriteFailed,
+    /// The handler closure panicked; the panic was contained.
+    #[error("native function panicked")]
+    Panic,
+    /// The PHP engine could not grant callback-scoped access.
+    #[error("PHP engine is unavailable to the active native callback")]
+    EngineUnavailable,
+}
+
+/// A PHP array key: integer index or (byte) string.
+///
+/// `From` impls cover `u64`, `&str`, and `String`, so
+/// [`PhpValue::assoc`] accepts plain literals as keys.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhpKey {
+    /// An integer key, like `$arr[3]`.
+    Index(u64),
+    /// A string key (raw bytes — PHP strings are not required to be UTF-8).
+    String(Vec<u8>),
+}
+
+impl From<&str> for PhpKey {
+    fn from(value: &str) -> Self {
+        Self::String(value.as_bytes().to_vec())
+    }
+}
+
+impl From<String> for PhpKey {
+    fn from(value: String) -> Self {
+        Self::String(value.into_bytes())
+    }
+}
+
+impl From<u64> for PhpKey {
+    fn from(value: u64) -> Self {
+        Self::Index(value)
+    }
+}
+
+/// A PHP value crossing the boundary as data — no JSON, no serialization.
+///
+/// | Variant | PHP side |
+/// |---|---|
+/// | `Null` / `Bool` / `Int` / `Float` | the matching scalar |
+/// | `String` | a PHP string (raw bytes; embedded NULs fine) |
+/// | `List` | a packed array `[0 => .., 1 => ..]` |
+/// | `Array` | an ordered key/value array |
+/// | `Map` | an exact `stdClass` with byte-string property names |
+///
+/// User-defined objects, `stdClass` subclasses, resources, and closures have
+/// no mapping — [`NativeError::UnsupportedType`] by design.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PhpValue {
+    /// PHP `null`.
+    Null,
+    /// PHP `bool`.
+    Bool(bool),
+    /// PHP `int`.
+    Int(i64),
+    /// PHP `float`.
+    Float(f64),
+    /// PHP string as raw bytes.
+    String(Vec<u8>),
+    /// Packed (sequential-integer-key) array.
+    List(Vec<PhpValue>),
+    /// Ordered key/value array; insertion order is preserved.
+    Array(Vec<(PhpKey, PhpValue)>),
+    /// Ordered data map projected as exact PHP `stdClass`.
+    ///
+    /// Keys are raw string bytes. Integer keys are deliberately unavailable,
+    /// keeping this shape distinct from PHP arrays even when it is empty.
+    Map(Vec<(Vec<u8>, PhpValue)>),
+}
+
+impl PhpValue {
+    /// Builds a [`PhpValue::Array`] from key/value pairs, preserving insertion order.
+    pub fn assoc(
+        fields: impl IntoIterator<Item = (impl Into<PhpKey>, PhpValue)>,
+    ) -> Self {
+        Self::Array(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.into(), value))
+                .collect(),
+        )
+    }
+
+    /// Builds a [`PhpValue::Map`] from byte-string keys, preserving insertion order.
+    pub fn map(
+        fields: impl IntoIterator<Item = (impl AsRef<[u8]>, PhpValue)>,
+    ) -> Self {
+        Self::Map(
+            fields
+                .into_iter()
+                .map(|(key, value)| (key.as_ref().to_vec(), value))
+                .collect(),
+        )
+    }
+
+    /// Builds a [`PhpValue::String`] from raw bytes (PHP strings are bytes, not UTF-8).
+    pub fn string(value: impl Into<Vec<u8>>) -> Self {
+        Self::String(value.into())
+    }
+}
+
+impl From<bool> for PhpValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<i64> for PhpValue {
+    fn from(value: i64) -> Self {
+        Self::Int(value)
+    }
+}
+
+impl From<i32> for PhpValue {
+    fn from(value: i32) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<u32> for PhpValue {
+    fn from(value: u32) -> Self {
+        Self::Int(i64::from(value))
+    }
+}
+
+impl From<f64> for PhpValue {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+impl From<&str> for PhpValue {
+    fn from(value: &str) -> Self {
+        Self::String(value.as_bytes().to_vec())
+    }
+}
+
+impl From<String> for PhpValue {
+    fn from(value: String) -> Self {
+        Self::String(value.into_bytes())
+    }
+}
+
+impl<T> From<Option<T>> for PhpValue
+where
+    T: Into<PhpValue>,
+{
+    fn from(value: Option<T>) -> Self {
+        value.map_or(Self::Null, Into::into)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl TryFrom<serde_json::Value> for PhpValue {
+    type Error = NativeError;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        match value {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Bool(value) => Ok(Self::Bool(value)),
+            serde_json::Value::Number(value) => {
+                if let Some(value) = value.as_i64() {
+                    Ok(Self::Int(value))
+                } else if let Some(value) = value.as_u64() {
+                    i64::try_from(value)
+                        .map(Self::Int)
+                        .map_err(|_| NativeError::UnsupportedType {
+                            actual: "unsigned integer larger than PHP int",
+                        })
+                } else if let Some(value) = value.as_f64() {
+                    Ok(Self::Float(value))
+                } else {
+                    Err(NativeError::UnsupportedType {
+                        actual: "JSON number",
+                    })
+                }
+            }
+            serde_json::Value::String(value) => {
+                Ok(Self::String(value.into_bytes()))
+            }
+            serde_json::Value::Array(values) => values
+                .into_iter()
+                .map(Self::try_from)
+                .collect::<Result<Vec<_>, _>>()
+                .map(Self::List),
+            serde_json::Value::Object(values) => values
+                .into_iter()
+                .map(|(key, value)| {
+                    Ok((
+                        PhpKey::String(key.into_bytes()),
+                        Self::try_from(value)?,
+                    ))
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map(Self::Array),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+#[repr(transparent)]
+/// A registrable native function: name, handler, and arginfo, in the exact
+/// `#[repr(C)]` shape PHP's function table wants.
+///
+/// Build entries in a `static` table and hand them to
+/// [`SapiConfig::native_functions`](crate::SapiConfig::native_functions) —
+/// PHP holds the pointers for the life of the process.
+pub struct Function {
+    entry: zend_function_entry,
+}
+
+impl Function {
+    /// Creates a native PHP function entry from raw Zend metadata.
+    ///
+    /// # Safety
+    ///
+    /// `fname` must point to a process-lifetime nul-terminated string.
+    /// `arg_info` must point to process-lifetime Zend-compatible arginfo.
+    /// `handler` must obey PHP's `zif_handler` calling convention.
+    pub const unsafe fn new_unchecked(
+        fname: *const c_char,
+        handler: Handler,
+        arg_info: *const c_void,
+        num_args: u32,
+    ) -> Self {
+        Self {
+            entry: zend_function_entry {
+                fname,
+                handler: Some(handler),
+                arg_info,
+                num_args,
+                flags: 0,
+                frameless_function_infos: std::ptr::null(),
+                doc_comment: std::ptr::null(),
+            },
+        }
+    }
+
+    pub(crate) const fn entry(self) -> zend_function_entry {
+        self.entry
+    }
+
+    /// The declared argument count (`num_args`) recorded in this entry —
+    /// the arginfo parameter-row count, not Zend's required-argument
+    /// figure (that lives in arginfo row 0).
+    pub const fn required_num_args(&self) -> u32 {
+        self.entry.num_args
+    }
+
+    /// The name this entry registers the function under.
+    ///
+    /// Lets a host assert that its own name table and the entries it built from
+    /// that table still agree — the kind of index slip that otherwise registers
+    /// a handler under a neighbour's name and compiles cleanly.
+    pub const fn registered_name(&self) -> *const c_char {
+        self.entry.fname
+    }
+}
+
+/// PHP parameter/return type used in arginfo declarations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum NativeType {
+    /// `mixed` — any value.
+    Mixed = 16,
+    /// `null`.
+    Null = ffi::IS_NULL,
+    /// `bool`.
+    Bool = 18,
+    /// `int`.
+    Int = ffi::IS_LONG,
+    /// `float`.
+    Float = ffi::IS_DOUBLE,
+    /// `string`.
+    String = ffi::IS_STRING,
+    /// `array`.
+    Array = ffi::IS_ARRAY,
+    /// `object`.
+    Object = ffi::IS_OBJECT,
+}
+
+/// The engine's packed type descriptor inside an [`ArgInfo`] row. Built by
+/// the [`ArgInfo`] constructors; not used directly.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct ZendType {
+    ptr: *const c_void,
+    type_mask: u32,
+    _padding: u32,
+}
+
+/// One row of a function's arginfo table: the return-type row first, then
+/// one row per parameter.
+///
+/// Rows are `#[repr(C)]` and must live in `static` tables — PHP keeps
+/// pointers to them for the life of the process. See
+/// `examples/native_function.rs` for the full registration shape.
+#[derive(Clone, Copy, Debug)]
+#[repr(C)]
+pub struct ArgInfo {
+    name: *const c_char,
+    type_info: ZendType,
+    default_value: *const c_char,
+}
+
+// SAFETY: arginfo rows are immutable process-lifetime static metadata.
+unsafe impl Sync for ArgInfo {}
+
+impl ArgInfo {
+    /// Generates the return-type row of an arginfo table (row 0), with `null`
+    /// not allowed.
+    ///
+    /// `required_num_args` is how many leading parameters PHP will *insist* on;
+    /// calling with fewer raises `ArgumentCountError` before the handler runs.
+    /// It is not the total parameter count — that is the row count, recorded
+    /// separately as `num_args` on the function entry.
+    ///
+    /// # Why row 0 carries an argument count
+    ///
+    /// PHP overlays this row with `zend_internal_function_info`, whose first
+    /// field is `required_num_args` and occupies the same bytes as [`Self`]'s
+    /// `name`. Row 0 therefore has no name, and the slot is read as an integer
+    /// rather than dereferenced. `ZEND_BEGIN_ARG_INFO_EX` does the same thing
+    /// in C, casting the count straight into the pointer field.
+    pub const fn return_type(
+        native_type: NativeType,
+        required_num_args: u32,
+    ) -> Self {
+        Self::return_type_nullable(native_type, false, required_num_args)
+    }
+
+    /// Generates the return-type row of an arginfo table, optionally allowing
+    /// `null`. See [`Self::return_type`] for what `required_num_args` means.
+    pub const fn return_type_nullable(
+        native_type: NativeType,
+        allow_null: bool,
+        required_num_args: u32,
+    ) -> Self {
+        Self {
+            // Not a pointer to anything — an integer PHP reads out of the
+            // pointer-shaped slot. `without_provenance` says exactly that;
+            // this field previously held `ptr::dangling()`, which for an
+            // align-1 type is the address `1`, so every function built through
+            // this constructor silently claimed one required argument no matter
+            // what it declared.
+            name: ptr::without_provenance(required_num_args as usize),
+            type_info: type_info(native_type, allow_null),
+            default_value: ptr::null(),
+        }
+    }
+
+    /// Generates a required-argument row named `name`, with `null` not allowed.
+    ///
+    /// `name` must point to a process-lifetime nul-terminated string; PHP keeps the pointer.
+    pub const fn required(
+        name: *const c_char,
+        native_type: NativeType,
+    ) -> Self {
+        Self::nullable(name, native_type, false)
+    }
+
+    /// Generates an argument row named `name`, optionally allowing `null`.
+    ///
+    /// `name` must point to a process-lifetime nul-terminated string; PHP keeps the pointer.
+    pub const fn nullable(
+        name: *const c_char,
+        native_type: NativeType,
+        allow_null: bool,
+    ) -> Self {
+        Self {
+            name,
+            type_info: type_info(native_type, allow_null),
+            default_value: ptr::null(),
+        }
+    }
+}
+
+const fn type_info(native_type: NativeType, allow_null: bool) -> ZendType {
+    ZendType {
+        ptr: ptr::null(),
+        type_mask: type_mask(native_type)
+            | if allow_null { 1 << ffi::IS_NULL } else { 0 },
+        _padding: 0,
+    }
+}
+
+const fn type_mask(native_type: NativeType) -> u32 {
+    match native_type {
+        NativeType::Mixed => MAY_BE_ANY,
+        NativeType::Bool => (1 << ffi::IS_FALSE) | (1 << ffi::IS_TRUE),
+        _ => 1 << native_type as u32,
+    }
+}
+
+/// The active native call: callback-scoped authority over PHP request state.
+///
+/// Arguments are **1-based** ([`arg_value(1)`](Self::arg_value) is the
+/// first). Borrowed views ([`ZvalRef`]) live only as long as the call
+/// frame — nothing PHP owns escapes the callback.
+///
+/// `Call` is intentionally neither `Send` nor `Sync`: a serialized host may
+/// move PHP execution between carrier threads, but the authority granted to
+/// one native callback cannot leave that callback or cross a thread boundary.
+///
+/// ```compile_fail
+/// use ripht_php_sapi::native::Call;
+///
+/// fn assert_send<T: Send>() {}
+/// assert_send::<Call<'static>>();
+/// ```
+///
+/// ```compile_fail
+/// use ripht_php_sapi::native::Call;
+///
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<Call<'static>>();
+/// ```
+pub struct Call<'frame> {
+    execute_data: *mut c_void,
+    num_args: u32,
+    _entry: super::EngineEntry,
+    _frame: PhantomData<&'frame mut ReturnValue>,
+    _thread_bound: CallbackThreadBound,
+}
+
+struct CallbackThreadBound(PhantomData<Rc<()>>);
+
+const _: () = assert!(std::mem::size_of::<CallbackThreadBound>() == 0);
+
+impl CallbackThreadBound {
+    const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<'frame> Call<'frame> {
+    unsafe fn open(
+        execute_data: *mut c_void,
+        entry: super::EngineEntry,
+    ) -> Self {
+        // SAFETY: `invoke` receives the active PHP callback frame, validates it
+        // before this call, and keeps `Call` inside its higher-ranked closure.
+        let num_args = unsafe { ffi::call_num_args(execute_data) };
+
+        Self {
+            execute_data,
+            num_args,
+            _entry: entry,
+            _frame: PhantomData,
+            _thread_bound: CallbackThreadBound::new(),
+        }
+    }
+
+    /// Returns the number of arguments PHP passed to this call.
+    pub fn num_args(&self) -> u32 {
+        self.num_args
+    }
+
+    fn arg_ptr(&self, n: usize) -> Option<NonNull<ReturnValue>> {
+        if n == 0 || n as u32 > self.num_args {
+            return None;
+        }
+
+        // SAFETY: the argument index was checked against PHP's call-frame count.
+        NonNull::new(unsafe { ffi::call_arg_unchecked(self.execute_data, n) })
+    }
+
+    /// Returns a typed view of argument `n`.
+    ///
+    /// Arguments are **1-based**, matching PHP's call-frame convention:
+    /// `arg_value(1)` is the first argument, and `arg_value(0)` fails.
+    pub fn arg_value(&'frame self, n: usize) -> NativeResult<ZvalRef<'frame>> {
+        self.arg_ptr(n)
+            .map(ZvalRef::new)
+            .ok_or(NativeError::MissingArgument { index: n })
+    }
+
+    /// Fails with [`NativeError::ArgumentCountMismatch`] unless PHP passed
+    /// exactly `expected` arguments.
+    pub fn expect_argc(&self, expected: u32) -> NativeResult<()> {
+        if self.num_args == expected {
+            Ok(())
+        } else {
+            Err(NativeError::ArgumentCountMismatch {
+                expected,
+                actual: self.num_args,
+            })
+        }
+    }
+
+    /// Returns argument `n` as raw bytes (1-based; see [`Call::arg_value`]).
+    pub fn arg_string(&'frame self, n: usize) -> Option<&'frame [u8]> {
+        self.arg_value(n)
+            .ok()?
+            .bytes()
+            .ok()
+    }
+
+    /// Finalizes the active request response without ending PHP execution.
+    ///
+    /// Returns `false` when no request response remains open. The callback
+    /// capability already holds the engine entry, so this operation cannot be
+    /// invoked from capability-free safe Rust.
+    pub fn finish_current_request(&self) -> bool {
+        super::callbacks::finish_current_request()
+    }
+
+    fn write_response(
+        &self,
+        return_value: *mut ReturnValue,
+        fallback: &PhpValue,
+        response: NativeResult<PhpValue>,
+    ) -> NativeResult<()> {
+        debug_assert!(super::current_thread_holds_engine());
+
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                write_fallback(return_value, fallback);
+                return Err(error);
+            }
+        };
+
+        let primary = catch_unwind(AssertUnwindSafe(|| unsafe {
+            set_value(return_value, &response)
+        }))
+        .unwrap_or(Err(NativeError::Panic));
+
+        if let Err(error) = primary {
+            write_fallback(return_value, fallback);
+            return Err(error);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+/// A borrowed, typed view of one PHP value in the active call frame.
+///
+/// Accessors are strict about types (except [`float`](Self::float), which
+/// also accepts PHP ints); [`owned_value`](Self::owned_value) converts to
+/// an owned [`PhpValue`]. The borrow cannot outlive the call.
+pub struct ZvalRef<'frame> {
+    value: NonNull<ReturnValue>,
+    _marker: PhantomData<&'frame ReturnValue>,
+}
+
+impl<'frame> ZvalRef<'frame> {
+    fn new(value: NonNull<ReturnValue>) -> Self {
+        Self {
+            value,
+            _marker: PhantomData,
+        }
+    }
+
+    /// Returns the value's raw PHP type tag.
+    pub fn kind(&self) -> u32 {
+        unsafe { ffi::ripht_zval_type(self.value.as_ptr()) }
+    }
+
+    /// Returns a readable name for the value's type, such as `"string"` or `"int"`.
+    pub fn kind_name(&self) -> &'static str {
+        kind_name(self.kind())
+    }
+
+    /// Returns `true` when the value is PHP `null`.
+    pub fn is_null(&self) -> bool {
+        self.kind() == ffi::IS_NULL
+    }
+
+    /// Returns the value as a bool, or [`NativeError::ValueTypeMismatch`] for
+    /// any other PHP type.
+    pub fn bool(&self) -> NativeResult<bool> {
+        match self.kind() {
+            ffi::IS_FALSE => Ok(false),
+            ffi::IS_TRUE => Ok(true),
+            actual => Err(NativeError::ValueTypeMismatch {
+                expected: "bool",
+                actual: kind_name(actual),
+            }),
+        }
+    }
+
+    /// Returns the value as an int, or [`NativeError::ValueTypeMismatch`] for
+    /// any other PHP type.
+    pub fn int(&self) -> NativeResult<i64> {
+        if self.kind() != ffi::IS_LONG {
+            return Err(NativeError::ValueTypeMismatch {
+                expected: "int",
+                actual: self.kind_name(),
+            });
+        }
+
+        Ok(unsafe { ffi::ripht_zval_long(self.value.as_ptr()) })
+    }
+
+    /// Returns the value as a float; PHP ints are converted, and any other
+    /// type is a [`NativeError::ValueTypeMismatch`].
+    pub fn float(&self) -> NativeResult<f64> {
+        match self.kind() {
+            ffi::IS_DOUBLE => {
+                Ok(unsafe { ffi::ripht_zval_double(self.value.as_ptr()) })
+            }
+            ffi::IS_LONG => {
+                Ok(unsafe { ffi::ripht_zval_long(self.value.as_ptr()) as f64 })
+            }
+            actual => Err(NativeError::ValueTypeMismatch {
+                expected: "float",
+                actual: kind_name(actual),
+            }),
+        }
+    }
+
+    /// Returns the raw bytes of a PHP string argument.
+    ///
+    /// The borrow is tied to `'frame`, the active native call: the argument
+    /// zval is owned by PHP's call frame for exactly that duration, so the
+    /// slice can never outlive the zend_string it points into. Nothing
+    /// mutates an argument string during the call — the bridge takes no
+    /// `&mut` path to arguments.
+    pub fn bytes(&self) -> NativeResult<&'frame [u8]> {
+        if self.kind() != ffi::IS_STRING {
+            return Err(NativeError::ValueTypeMismatch {
+                expected: "string",
+                actual: self.kind_name(),
+            });
+        }
+
+        let ptr = unsafe { ffi::ripht_zval_string_ptr(self.value.as_ptr()) };
+        let len = unsafe { ffi::ripht_zval_string_len(self.value.as_ptr()) };
+
+        if ptr.is_null() && len != 0 {
+            return Err(NativeError::ValueTypeMismatch {
+                expected: "string",
+                actual: "null string pointer",
+            });
+        }
+
+        Ok(unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) })
+    }
+
+    /// Returns the value as UTF-8 text: non-strings are a
+    /// [`NativeError::ValueTypeMismatch`], non-UTF-8 bytes a
+    /// [`NativeError::InvalidUtf8`]. Use [`ZvalRef::bytes`] for raw bytes.
+    pub fn string(&self) -> NativeResult<&'frame str> {
+        std::str::from_utf8(self.bytes()?).map_err(|_| NativeError::InvalidUtf8)
+    }
+
+    /// Deep-copies the value into an owned [`PhpValue`], recursing into arrays
+    /// and exact `stdClass` data maps up to a depth limit. User objects and
+    /// other unsupported types are a [`NativeError::UnsupportedType`].
+    pub fn owned_value(&self) -> NativeResult<PhpValue> {
+        self.owned_value_at(0)
+    }
+
+    fn owned_value_at(&self, depth: usize) -> NativeResult<PhpValue> {
+        if depth > MAX_VALUE_DEPTH {
+            return Err(NativeError::RecursionLimit);
+        }
+
+        match self.kind() {
+            ffi::IS_NULL => Ok(PhpValue::Null),
+            ffi::IS_FALSE => Ok(PhpValue::Bool(false)),
+            ffi::IS_TRUE => Ok(PhpValue::Bool(true)),
+            ffi::IS_LONG => Ok(PhpValue::Int(unsafe {
+                ffi::ripht_zval_long(self.value.as_ptr())
+            })),
+            ffi::IS_DOUBLE => Ok(PhpValue::Float(unsafe {
+                ffi::ripht_zval_double(self.value.as_ptr())
+            })),
+            ffi::IS_STRING => Ok(PhpValue::String(self.bytes()?.to_vec())),
+            ffi::IS_ARRAY => self.owned_array_at(depth + 1),
+            ffi::IS_OBJECT => self.owned_map_at(depth + 1),
+            actual => Err(NativeError::UnsupportedType {
+                actual: kind_name(actual),
+            }),
+        }
+    }
+
+    fn owned_array_at(&self, depth: usize) -> NativeResult<PhpValue> {
+        let mut ctx = ArrayReadContext {
+            depth,
+            result: Ok(Vec::with_capacity(unsafe {
+                ffi::ripht_array_len(self.value.as_ptr()) as usize
+            })),
+        };
+
+        let ok = unsafe {
+            ffi::ripht_array_visit(
+                self.value.as_ptr(),
+                Some(visit_array_value),
+                (&mut ctx as *mut ArrayReadContext).cast::<c_void>(),
+            )
+        };
+
+        if ok == 0 {
+            return ctx
+                .result
+                .and(Err(NativeError::ArrayIterationFailed));
+        }
+
+        let entries = ctx.result?;
+
+        if unsafe { ffi::ripht_array_is_list(self.value.as_ptr()) } != 0 {
+            Ok(PhpValue::List(
+                entries
+                    .into_iter()
+                    .map(|(_, value)| value)
+                    .collect::<Vec<_>>(),
+            ))
+        } else {
+            Ok(PhpValue::Array(entries))
+        }
+    }
+
+    fn owned_map_at(&self, depth: usize) -> NativeResult<PhpValue> {
+        if unsafe { ffi::ripht_data_map_is_exact(self.value.as_ptr()) } == 0 {
+            return Err(NativeError::UnsupportedType { actual: "object" });
+        }
+
+        let mut ctx = MapReadContext {
+            depth,
+            result: Ok(Vec::with_capacity(unsafe {
+                ffi::ripht_data_map_len(self.value.as_ptr()) as usize
+            })),
+        };
+
+        let ok = unsafe {
+            ffi::ripht_data_map_visit(
+                self.value.as_ptr(),
+                Some(visit_map_value),
+                (&mut ctx as *mut MapReadContext).cast::<c_void>(),
+            )
+        };
+
+        if ok == 0 {
+            return ctx
+                .result
+                .and(Err(NativeError::MapIterationFailed));
+        }
+
+        ctx.result.map(PhpValue::Map)
+    }
+}
+
+struct ArrayReadContext {
+    depth: usize,
+    result: NativeResult<Vec<(PhpKey, PhpValue)>>,
+}
+
+unsafe extern "C" fn visit_array_value(
+    key_kind: u8,
+    key: *const c_char,
+    key_len: usize,
+    index: u64,
+    value: *const ReturnValue,
+    ctx: *mut c_void,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctx) = ctx
+            .cast::<ArrayReadContext>()
+            .as_mut()
+        else {
+            return false;
+        };
+        if ctx.result.is_err() || value.is_null() {
+            return false;
+        }
+
+        let key = match key_kind {
+            ARRAY_KEY_INDEX => PhpKey::Index(index),
+            ARRAY_KEY_STRING => {
+                if key.is_null() && key_len != 0 {
+                    ctx.result = Err(NativeError::ArrayIterationFailed);
+                    return false;
+                }
+
+                PhpKey::String(
+                    std::slice::from_raw_parts(key.cast::<u8>(), key_len)
+                        .to_vec(),
+                )
+            }
+            _ => {
+                ctx.result = Err(NativeError::ArrayIterationFailed);
+                return false;
+            }
+        };
+        let Some(value) = NonNull::new(value.cast_mut()) else {
+            ctx.result = Err(NativeError::ArrayIterationFailed);
+            return false;
+        };
+        let value = ZvalRef::new(value).owned_value_at(ctx.depth);
+
+        match (&mut ctx.result, value) {
+            (Ok(entries), Ok(value)) => entries.push((key, value)),
+            (_, Err(error)) => {
+                ctx.result = Err(error);
+                return false;
+            }
+            (Err(_), Ok(_)) => return false,
+        }
+
+        true
+    }));
+
+    i32::from(result.unwrap_or(false))
+}
+
+struct MapReadContext {
+    depth: usize,
+    result: NativeResult<Vec<(Vec<u8>, PhpValue)>>,
+}
+
+unsafe extern "C" fn visit_map_value(
+    key: *const c_char,
+    key_len: usize,
+    value: *const ReturnValue,
+    ctx: *mut c_void,
+) -> i32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let Some(ctx) = ctx
+            .cast::<MapReadContext>()
+            .as_mut()
+        else {
+            return false;
+        };
+        if ctx.result.is_err() || value.is_null() {
+            return false;
+        }
+        if key.is_null() {
+            ctx.result = Err(NativeError::MapIterationFailed);
+            return false;
+        }
+
+        let key =
+            std::slice::from_raw_parts(key.cast::<u8>(), key_len).to_vec();
+        let Some(value) = NonNull::new(value.cast_mut()) else {
+            ctx.result = Err(NativeError::MapIterationFailed);
+            return false;
+        };
+        let value = ZvalRef::new(value).owned_value_at(ctx.depth);
+
+        match (&mut ctx.result, value) {
+            (Ok(entries), Ok(value)) => entries.push((key, value)),
+            (_, Err(error)) => {
+                ctx.result = Err(error);
+                return false;
+            }
+            (Err(_), Ok(_)) => return false,
+        }
+
+        true
+    }));
+
+    i32::from(result.unwrap_or(false))
+}
+
+fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        ffi::IS_UNDEF => "undef",
+        ffi::IS_NULL => "null",
+        ffi::IS_FALSE | ffi::IS_TRUE => "bool",
+        ffi::IS_LONG => "int",
+        ffi::IS_DOUBLE => "float",
+        ffi::IS_STRING => "string",
+        ffi::IS_ARRAY => "array",
+        ffi::IS_OBJECT => "object",
+        ffi::IS_RESOURCE => "resource",
+        ffi::IS_REFERENCE => "reference",
+        _ => "unknown",
+    }
+}
+
+unsafe fn set_null(return_value: *mut ReturnValue) {
+    if !return_value.is_null() {
+        unsafe { ffi::ripht_zval_set_null(return_value) };
+    }
+}
+
+unsafe fn set_value(
+    return_value: *mut ReturnValue,
+    value: &PhpValue,
+) -> NativeResult<()> {
+    if return_value.is_null() {
+        return Err(NativeError::MissingReturnValue);
+    }
+
+    validate_value_depth(value, 0)?;
+
+    unsafe { write_value(return_value, value) }
+}
+
+/// Runs one PHP native callback under a callback-scoped engine capability.
+///
+/// The wrapper validates the PHP pointers, claims serialized inner engine
+/// access, contains handler and return-write panics, and holds [`Call`] until
+/// the final PHP return value is written. Handler errors and malformed call
+/// frames write `fallback` under the same engine authority and are returned to
+/// the raw handler for optional diagnostics. If engine authority itself cannot
+/// be acquired, no PHP value is mutated and [`NativeError::EngineUnavailable`]
+/// is returned.
+///
+/// # Safety
+///
+/// `execute_data` and `return_value` must be the pointers PHP supplied to the
+/// active invocation. Neither pointer may be retained by `respond`.
+///
+/// ```compile_fail
+/// use std::ffi::c_void;
+/// use ripht_php_sapi::native::{self, Call, PhpValue, ReturnValue};
+///
+/// let mut escaped: Option<&Call<'_>> = None;
+/// let execute_data = std::ptr::null_mut::<c_void>();
+/// let return_value = std::ptr::null_mut::<ReturnValue>();
+///
+/// unsafe {
+///     let _ = native::invoke(
+///         execute_data,
+///         return_value,
+///         PhpValue::Null,
+///         |call| {
+///             escaped = Some(call);
+///             Ok(PhpValue::Null)
+///         },
+///     );
+/// }
+/// ```
+pub unsafe fn invoke<F>(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+    fallback: PhpValue,
+    respond: F,
+) -> NativeResult<()>
+where
+    F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
+{
+    catch_unwind(AssertUnwindSafe(|| {
+        if return_value.is_null() {
+            return Err(NativeError::MissingReturnValue);
+        }
+
+        let entry = super::enter_native_callback()
+            .map_err(|_| NativeError::EngineUnavailable)?;
+
+        if execute_data.is_null() {
+            debug_assert!(super::current_thread_holds_engine());
+            write_fallback(return_value, &fallback);
+            drop(entry);
+            return Err(NativeError::MissingCallFrame);
+        }
+
+        // SAFETY: guaranteed by this function's caller and checked for null
+        // above. The entry moves into `Call` before PHP's frame is read.
+        let call = unsafe { Call::open(execute_data, entry) };
+
+        let response = catch_unwind(AssertUnwindSafe(|| respond(&call)))
+            .unwrap_or(Err(NativeError::Panic));
+        let outcome = call.write_response(return_value, &fallback, response);
+
+        drop(call);
+
+        outcome
+    }))
+    .unwrap_or(Err(NativeError::Panic))
+}
+
+fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
+    debug_assert!(super::current_thread_holds_engine());
+
+    let written = catch_unwind(AssertUnwindSafe(|| unsafe {
+        set_value(return_value, fallback)
+    }))
+    .unwrap_or(Err(NativeError::Panic));
+
+    if written.is_err() {
+        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+            set_null(return_value);
+        }));
+    }
+}
+
+unsafe fn write_value(
+    target: *mut ReturnValue,
+    value: &PhpValue,
+) -> NativeResult<()> {
+    match value {
+        PhpValue::Null => unsafe { ffi::ripht_zval_set_null(target) },
+        PhpValue::Bool(value) => unsafe {
+            ffi::ripht_zval_set_bool(target, u8::from(*value))
+        },
+        PhpValue::Int(value) => unsafe {
+            ffi::ripht_zval_set_long(target, *value)
+        },
+        PhpValue::Float(value) => unsafe {
+            ffi::ripht_zval_set_double(target, *value)
+        },
+        PhpValue::String(value) => unsafe {
+            ffi::ripht_zval_set_stringl(
+                target,
+                value
+                    .as_ptr()
+                    .cast::<c_char>(),
+                value.len(),
+            )
+        },
+        PhpValue::List(values) => {
+            unsafe { ffi::ripht_array_init(target, values.len() as u32) };
+            for value in values {
+                let mut child = uninit_zval();
+                unsafe { write_value(&mut child, value)? };
+                if unsafe { ffi::ripht_array_add_next_zval(target, &mut child) }
+                    == 0
+                {
+                    return Err(NativeError::ArrayWriteFailed);
+                }
+            }
+        }
+        PhpValue::Array(entries) => {
+            unsafe { ffi::ripht_array_init(target, entries.len() as u32) };
+            for (key, value) in entries {
+                let mut child = uninit_zval();
+                unsafe { write_value(&mut child, value)? };
+                match key {
+                    PhpKey::Index(index) => {
+                        if unsafe {
+                            ffi::ripht_array_add_index_zval(
+                                target, *index, &mut child,
+                            )
+                        } == 0
+                        {
+                            return Err(NativeError::ArrayWriteFailed);
+                        }
+                    }
+                    PhpKey::String(key) => {
+                        if unsafe {
+                            ffi::ripht_array_add_assoc_zval(
+                                target,
+                                key.as_ptr().cast::<c_char>(),
+                                key.len(),
+                                &mut child,
+                            )
+                        } == 0
+                        {
+                            return Err(NativeError::ArrayWriteFailed);
+                        }
+                    }
+                }
+            }
+        }
+        PhpValue::Map(entries) => {
+            if unsafe { ffi::ripht_data_map_init(target, entries.len() as u32) }
+                == 0
+            {
+                return Err(NativeError::MapWriteFailed);
+            }
+
+            for (key, value) in entries {
+                let mut child = uninit_zval();
+                unsafe { write_value(&mut child, value)? };
+                if unsafe {
+                    ffi::ripht_data_map_add_zval(
+                        target,
+                        key.as_ptr().cast::<c_char>(),
+                        key.len(),
+                        &mut child,
+                    )
+                } == 0
+                {
+                    return Err(NativeError::MapWriteFailed);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_value_depth(value: &PhpValue, depth: usize) -> NativeResult<()> {
+    if depth > MAX_VALUE_DEPTH {
+        return Err(NativeError::RecursionLimit);
+    }
+
+    match value {
+        PhpValue::List(values) => {
+            for value in values {
+                validate_value_depth(value, depth + 1)?;
+            }
+        }
+        PhpValue::Array(entries) => {
+            for (_, value) in entries {
+                validate_value_depth(value, depth + 1)?;
+            }
+        }
+        PhpValue::Map(entries) => {
+            for (_, value) in entries {
+                validate_value_depth(value, depth + 1)?;
+            }
+        }
+        PhpValue::Null
+        | PhpValue::Bool(_)
+        | PhpValue::Int(_)
+        | PhpValue::Float(_)
+        | PhpValue::String(_) => {}
+    }
+
+    Ok(())
+}
+
+fn uninit_zval() -> ReturnValue {
+    ReturnValue {
+        value: ffi::zend_value { lval: 0 },
+        type_info: ffi::IS_UNDEF,
+        _u2: 0,
+    }
+}
+
+/// # Safety
+///
+/// Must be called while the PHP engine allocator is initialized.
+pub unsafe fn zend_string(value: &[u8]) -> *mut zend_string {
+    // SAFETY: guaranteed by the caller.
+    unsafe { ffi::zend_string_init_rust(value) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn fake_handler(
+        _execute_data: *mut c_void,
+        _return_value: *mut ReturnValue,
+    ) {
+    }
+
+    #[test]
+    fn function_wraps_static_zend_metadata() {
+        let name = b"ripht_test_native\0";
+
+        // SAFETY: the function name is static, this test does not invoke the handler,
+        // and a null arginfo pointer is enough to validate metadata wrapping.
+        let function = unsafe {
+            Function::new_unchecked(
+                name.as_ptr() as *const c_char,
+                fake_handler,
+                std::ptr::null(),
+                2,
+            )
+        };
+
+        let entry = function.entry();
+
+        assert_eq!(entry.fname, name.as_ptr() as *const c_char);
+        assert_eq!(entry.num_args, 2);
+        assert!(entry.handler.is_some());
+        assert!(entry.arg_info.is_null());
+        assert_eq!(function.required_num_args(), 2);
+    }
+
+    #[test]
+    fn call_bounds_arguments_against_php_frame_count() {
+        let _test = super::super::ENGINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut frame = (0..7)
+            .map(|_| ffi::zval {
+                value: ffi::zend_value { lval: 0 },
+                type_info: 0,
+                _u2: 0,
+            })
+            .collect::<Vec<_>>();
+
+        frame[2]._u2 = 2;
+
+        // SAFETY: the zvals are locally owned and used only for this synthetic frame test.
+        unsafe {
+            frame[5].set_long(10);
+            frame[6].set_long(20);
+        }
+
+        // `frame` is laid out to satisfy the limited call-frame offsets used
+        // by `Call` for num_args and argument lookup. This unit test constructs
+        // the capability directly because public construction is intentionally
+        // impossible; dropping the synthetic entry restores idle occupancy.
+        let call = Call {
+            execute_data: frame
+                .as_mut_ptr()
+                .cast::<c_void>(),
+            num_args: 2,
+            _entry: super::super::EngineEntry { from_php: false },
+            _frame: PhantomData,
+            _thread_bound: CallbackThreadBound::new(),
+        };
+
+        assert_eq!(call.num_args(), 2);
+        assert!(matches!(
+            call.arg_value(0),
+            Err(NativeError::MissingArgument { index: 0 })
+        ));
+        assert_eq!(
+            call.arg_value(1)
+                .unwrap()
+                .int()
+                .unwrap(),
+            10
+        );
+        assert_eq!(
+            call.arg_value(2)
+                .unwrap()
+                .int()
+                .unwrap(),
+            20
+        );
+        assert!(matches!(
+            call.arg_value(3),
+            Err(NativeError::MissingArgument { index: 3 })
+        ));
+    }
+
+    #[test]
+    fn php_value_write_depth_is_bounded_before_zval_mutation() {
+        let mut value = PhpValue::Null;
+
+        for _ in 0..=MAX_VALUE_DEPTH {
+            value = PhpValue::List(vec![value]);
+        }
+
+        assert!(matches!(
+            validate_value_depth(&value, 0),
+            Err(NativeError::RecursionLimit)
+        ));
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn serde_json_objects_keep_the_existing_array_projection() {
+        let value = PhpValue::try_from(serde_json::json!({"name": "ripht"}))
+            .expect("JSON object should convert");
+
+        assert!(matches!(value, PhpValue::Array(_)));
+    }
+}

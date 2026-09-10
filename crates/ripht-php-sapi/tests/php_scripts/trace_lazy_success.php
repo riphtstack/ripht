@@ -1,0 +1,21 @@
+<?php
+
+namespace LazyFiberTrace;
+
+function parent_call(): void
+{
+    $GLOBALS['lazy_fiber_probe'] = 'parent';
+}
+
+function child_call(): void
+{
+    $GLOBALS['lazy_fiber_probe'] = 'child';
+}
+
+$session = \ripht_trace_test_begin();
+parent_call();
+$child = new \Fiber(child_call(...));
+$child->start();
+unset($child);
+
+echo 'success=' . \ripht_trace_test_finish($session) . "\n";

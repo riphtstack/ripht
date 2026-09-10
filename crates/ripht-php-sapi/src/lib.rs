@@ -1,0 +1,251 @@
+//! Rust bindings to PHP's Server API (SAPI) for embedding PHP in Rust applications.
+//!
+//! Execute PHP scripts from Rust with real request semantics: superglobals,
+//! headers, request bodies, INI control, streaming output, and native Rust
+//! functions callable from PHP. The engine binary is statically linked —
+//! no PHP installation provides *code* at runtime, though PHP still
+//! discovers a `php.ini` unless [`SapiConfig`]'s `ignore_php_ini` is set.
+//!
+//! # Quick start
+//!
+//! ```no_run
+//! use ripht_php_sapi::{RiphtSapi, WebRequest};
+//!
+//! let php = RiphtSapi::instance();
+//!
+//! let request = WebRequest::get()
+//!     .with_uri("/api/users?id=42")
+//!     .build("/var/www/index.php")
+//!     .expect("valid request");
+//!
+//! let result = php.execute(request).expect("execution");
+//! println!("{}: {}", result.status_code(), result.body_string());
+//! ```
+//!
+//! Building the crate needs a static PHP prefix
+//! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
+//! docs.rs builds work without one; compiling your project does not.
+//!
+//! # One engine, one caller at a time
+//!
+//! The embedded PHP is non-ZTS: request state lives in process globals, so
+//! engine calls must never overlap and one request runs at a time.
+//!
+//! What that requires is mutual exclusion, not thread affinity. A host may
+//! carry one execution across threads — a coroutine runtime does exactly
+//! that, running each unit of work on its own thread — and the engine admits
+//! those hand-offs. What it refuses is two threads inside at once.
+//!
+//! | Rule | What enforces it |
+//! |---|---|
+//! | One thread inside the engine at a time | [`SapiError::WrongThread`] / [`ExecutionError::WrongThread`] |
+//! | A second execution cannot start while one is in flight | outer entries require an idle engine |
+//! | PHP's own callbacks may arrive on any thread | the execution hand-off around script execution |
+//! | An idle engine accepts any thread | non-ZTS globals are process-wide, not thread-affine |
+//! | Shutdown is permanent for the process | [`RiphtSapi::shutdown`], then [`SapiError::ShutDown`] |
+//!
+//! ## What the host must guarantee
+//!
+//! Ripht enforces the half it can observe: no two threads inside its own
+//! code. It does not drive PHP's scheduler and cannot see when PHP is
+//! running, so one rule is yours to keep:
+//!
+//! > **A host must never execute PHP on two threads at the same time.**
+//!
+//! A single-threaded host satisfies this trivially. A coroutine host such as
+//! Swoole satisfies it by serializing its scheduler. A host that genuinely
+//! runs PHP in parallel cannot use a non-ZTS build at all, with or without
+//! this crate.
+//!
+//! # Which execute method?
+//!
+//! | You want | Call | Returns |
+//! |---|---|---|
+//! | The whole response, buffered | [`RiphtSapi::execute`] | [`ExecutionResult`] |
+//! | Output chunks as PHP writes them | [`RiphtSapi::execute_streaming`] | [`ExecutionResult`] |
+//! | Lifecycle callbacks (start, headers, output, finish) | [`RiphtSapi::execute_with_hooks`] | [`ExecutionResult`] |
+//! | Full host control: status/header/body events + outcome report | [`RiphtSapi::execute_with_sink`] | [`ExecutionReport`] |
+//! | Sink plus a deadline or host-side cancellation | [`RiphtSapi::execute_with_sink_and_options`] | [`ExecutionReport`] |
+//!
+//! `execute` buffers the entire body in memory with no size cap — switch to
+//! a sink or streaming for large or unbounded output.
+//!
+//! # Function tracing
+//!
+//! [`SapiConfig::function_tracing`] asks the engine to register Ripht's
+//! per-function tracer at startup. It is **off by default and boot-time only**:
+//! the registration window is a module MINIT inside `php_module_startup`, so a
+//! process that starts without the capability cannot gain it later, and
+//! declining to register is the only genuinely free option. Configure it before
+//! the first [`RiphtSapi::instance`] call:
+//!
+//! ```no_run
+//! use ripht_php_sapi::{RiphtSapi, SapiConfig};
+//!
+//! RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
+//! let php = RiphtSapi::try_instance()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! Startup fails with `InitializationFailed` if the capability is requested and
+//! nothing registers, rather than leaving an engine that silently traces
+//! nothing.
+//!
+//! With the capability registered, *what* is traced is chosen at runtime and
+//! changes take effect on the next request — the engine re-decides selection
+//! once per distinct function per request, so nothing needs invalidating:
+//!
+//! ```no_run
+//! use ripht_php_sapi::{RiphtSapi, TracePatterns};
+//!
+//! let php = RiphtSapi::try_instance()?;
+//! php.set_trace_patterns(
+//!     &TracePatterns::new()
+//!         .include("App\\*")
+//!         .include("Illuminate\\Database\\*")
+//!         .exclude("Illuminate\\Support\\Str::*"),
+//! )?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The tree then arrives on [`ExecutionResult::trace`] and
+//! [`ExecutionReport::trace`]. [`RiphtSapi::set_trace_enabled`] pauses without
+//! discarding the selection, [`RiphtSapi::clear_trace_patterns`] stops, and
+//! [`RiphtSapi::trace_capability`] reports whether the engine can trace at all.
+//! Automatic execute sessions reserve at most 4,096 nodes by default; hosts can
+//! change that startup bound with [`SapiConfig::automatic_trace_node_limit`].
+//!
+//! A persistent interpreter host owns request boundaries itself. Configure
+//! [`SapiConfig::automatic_trace_sessions`] as `false`, then start and finish
+//! an opaque session token inside that host's request callback. Child Fibers
+//! inherit the active token; sibling root Fibers start unbound. Manual hosts
+//! choose their own bound through the callback-scoped [`native::Call`]:
+//!
+//! ```no_run
+//! use ripht_php_sapi::native::{self, PhpValue};
+//! use ripht_php_sapi::{RiphtSapi, SapiConfig};
+//!
+//! RiphtSapi::configure(
+//!     SapiConfig::new()
+//!         .function_tracing(true)
+//!         .automatic_trace_sessions(false),
+//! )?;
+//! let _php = RiphtSapi::try_instance()?;
+//!
+//! # unsafe extern "C" fn host_request(
+//! #     execute_data: *mut std::ffi::c_void,
+//! #     return_value: *mut native::ReturnValue,
+//! # ) {
+//! # unsafe {
+//! let _ = native::invoke(execute_data, return_value, PhpValue::Null, |call| {
+//!     let session = call
+//!         .begin_trace_session()
+//!         .map_err(|_| native::NativeError::Panic)?;
+//!     // ... execute the request's PHP work ...
+//!     let trace = call
+//!         .finish_trace_session(session)
+//!         .map_err(|_| native::NativeError::Panic)?;
+//!     Ok(PhpValue::Int(trace.calls() as i64))
+//! });
+//! # }
+//! # }
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! # Feature flags
+//!
+//! | Feature | Default | Adds |
+//! |---|---|---|
+//! | `serde` | yes | `TryFrom<serde_json::Value>` for [`native::PhpValue`] |
+//! | `http` | yes | [`from_http_parts`] / [`from_http_request`] interop with the `http` crate |
+//! | `tracing` | no | instrumentation via the `tracing` crate |
+//!
+//! # Prelude
+//!
+//! `use ripht_php_sapi::prelude::*;` imports the types most programs touch.
+
+#![allow(static_mut_refs)]
+#![warn(missing_docs)]
+
+#[path = "../build_contract.rs"]
+#[allow(dead_code)]
+mod build_contract;
+
+#[path = "../link_plan_gen.rs"]
+#[allow(dead_code)]
+mod link_plan_gen;
+
+pub use build_contract::{
+    cargo_plan, cargo_plan_from_bytes, staged_link_plan,
+    validate_runtime_prefix, LinkPlanOutput, LEGACY_LINK_PLAN, LINK_PLAN,
+    REQUIRED_PHP_HEADERS,
+};
+pub use link_plan_gen::{generate as generate_link_plan, GenerateError};
+
+pub mod adapters;
+pub mod execution;
+
+mod sapi;
+
+pub use adapters::{
+    AdapterError, CliRequest, CliRequestError, InvalidMethod, Method,
+    PhpSapiAdapter, WebRequest, WebRequestError,
+};
+
+pub use sapi::{
+    native, BufferedResponseSink, ExecutionError, Executor, RiphtSapi,
+    SapiConfig, SapiError, StreamingResponseSink,
+};
+
+pub use execution::{
+    AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
+    ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
+    FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
+    SinkResult, StreamingCallback, SyslogLevel, TraceContext, TraceError,
+    TraceNode, TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+};
+
+/// The types most programs touch, importable in one line.
+///
+/// ```
+/// use ripht_php_sapi::prelude::*;
+/// ```
+pub mod prelude {
+    pub use crate::{
+        AbortReason, AdapterError, BufferedResponseSink, CliRequest,
+        CliRequestError, ExecutionContext, ExecutionControl, ExecutionHooks,
+        ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
+        Executor, Method, NoOpHooks, OutputAction, PhpSapiAdapter,
+        ResponseHeader, ResponseSink, RiphtSapi, SapiConfig, SapiError,
+        SinkResult, StreamingCallback, StreamingResponseSink, SyslogLevel,
+        WebRequest, WebRequestError,
+    };
+    pub use crate::{
+        FunctionTrace, TraceContext, TraceError, TraceNode, TracePatterns,
+        MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+    };
+
+    #[cfg(feature = "http")]
+    pub use crate::{from_http_parts, from_http_request};
+}
+
+#[cfg(feature = "http")]
+pub use adapters::{from_http_parts, from_http_request};
+
+#[cfg(test)]
+use std::path::PathBuf;
+
+/// Test helper: absolute path to a fixture under tests/php_scripts.
+#[cfg(test)]
+pub fn php_script_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/php_scripts")
+        .join(name)
+}
+
+/// Compiles every README code block as a doctest so the published
+/// quick-start can never drift from the real API. `no_run` blocks
+/// compile-check without executing PHP.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
