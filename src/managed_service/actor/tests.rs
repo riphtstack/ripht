@@ -243,8 +243,6 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
             .contains("injected owned cleanup failure")
     );
 
-    assert!(!identity.is_current().unwrap());
-
     tokio::time::timeout(Duration::from_secs(4), async {
         while endpoint.upgrade().is_some() {
             tokio::time::sleep(Duration::from_millis(1)).await;
@@ -254,6 +252,7 @@ async fn unverified_cleanup_fails_completion_and_every_cleanup_subscriber() {
     .unwrap();
 
     assert!(endpoint.upgrade().is_none());
+    assert!(!identity.is_current().unwrap());
 }
 
 #[tokio::test]
