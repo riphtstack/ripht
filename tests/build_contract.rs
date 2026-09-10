@@ -15,7 +15,8 @@ use build_contract::{
     docs_rs_enabled, fallback_prefixes, invalid_prefix_message,
     link_plan_input, missing_prefix_message, propagating_directive,
     sapi_shim_defines, select_php_prefix, validate_runtime_prefix,
-    LinkPlanInput, LinkPlanWarning, PrefixSelectionError, StaticPhpLinkOwner,
+    validate_static_runtime_contract, LinkPlanInput, LinkPlanWarning,
+    PrefixSelectionError, StaticPhpLinkOwner,
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LEGACY_LINK_PLAN, LINK_PLAN,
     LINUX_REQUIRED_LINK_DIRECTIVES, MACOS_REQUIRED_LINK_DIRECTIVES,
     PHP_PREFIX_ENV, REQUIRED_PHP_HEADERS,
@@ -278,7 +279,7 @@ fn schema_five_plan_rejects_host_linker_paths() {
     let plan = serde_json::json!({
         "schema_version": 5,
         "target": {"os": "macos", "arch": "aarch64", "env": ""},
-        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(&prefix)}],
         "directives": directives,
         "directives_sha256": hash("rustc-link-arg=/private/toolchain/libphp.a\n"),
         "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
@@ -345,6 +346,52 @@ fn prefix_validation_requires_complete_static_php_prefix() {
         fallback_prefixes("/tmp/ripht")[0],
         PathBuf::from("/tmp/ripht/.ripht/php")
     );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
+    let prefix = prefix("static-runtime");
+
+    validate_static_runtime_contract(&prefix).expect("static runtime contract");
+    write_gnu_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
+    validate_static_runtime_contract(&prefix)
+        .expect("GNU long-name static runtime contract");
+
+    fs::write(
+        prefix.join("include/php/main/php_config.h"),
+        b"#undef HAVE_JIT\n",
+    )
+    .expect("replace php_config.h");
+    let error = validate_static_runtime_contract(&prefix)
+        .expect_err("HAVE_JIT must be declared");
+    assert!(error.contains("HAVE_JIT 1"), "{error}");
+
+    write_php_config_header(&prefix);
+    write_static_archive(&prefix, &["swoole_stdext.o"]);
+    let error = validate_static_runtime_contract(&prefix)
+        .expect_err("the JIT object must be present");
+    assert!(error.contains("zend_jit.o"), "{error}");
+
+    write_static_archive(&prefix, &["zend_jit.o"]);
+    let error = validate_static_runtime_contract(&prefix)
+        .expect_err("Swoole stdext must be present");
+    assert!(error.contains("swoole_stdext.o"), "{error}");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn static_runtime_contract_refuses_truncated_archive_members() {
+    let prefix = prefix("static-runtime-truncated");
+    let mut bytes = b"!<arch>\n".to_vec();
+    append_archive_member_header(&mut bytes, "zend_jit.o/", 1_000_000);
+    fs::write(prefix.join("lib/libphp.a"), bytes).expect("truncated archive");
+
+    let error = validate_static_runtime_contract(&prefix)
+        .expect_err("a truncated archive member must be refused");
+    assert!(error.contains("truncated member body"), "{error}");
+
     let _ = fs::remove_dir_all(prefix);
 }
 
@@ -1037,7 +1084,7 @@ fn write_source_plan(
     let plan = serde_json::json!({
         "schema_version": 5,
         "target": {"os": "macos", "arch": "aarch64", "env": ""},
-        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
         "directives": directives,
         "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
         "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
@@ -1057,7 +1104,7 @@ fn prefix(name: &str) -> PathBuf {
     ));
     let _ = fs::remove_dir_all(&prefix);
     fs::create_dir_all(prefix.join("lib")).expect("lib");
-    fs::write(prefix.join("lib/libphp.a"), b"php").expect("archive");
+    write_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
     // Sourced from the contract, never restated. A hardcoded copy here is how
     // `Zend/zend_observer.h` came to be included by the shim while the contract
     // did not require it: every fixture kept passing.
@@ -1072,8 +1119,77 @@ fn prefix(name: &str) -> PathBuf {
         .expect("header directory");
         fs::write(path, b"header").expect("header");
     }
+    write_php_config_header(&prefix);
     write_plan(&prefix, "macos", "aarch64", None);
     prefix
+}
+
+fn write_php_config_header(prefix: &Path) {
+    fs::write(
+        prefix.join("include/php/main/php_config.h"),
+        b"#define HAVE_JIT 1\n",
+    )
+    .expect("php_config.h");
+}
+
+fn write_static_archive(prefix: &Path, members: &[&str]) {
+    let mut bytes = b"!<arch>\n".to_vec();
+
+    for member in members {
+        let name = format!("{member}/");
+        if name.len() <= 16 {
+            append_archive_member(&mut bytes, &name, &[]);
+        } else {
+            let mut extended_name = vec![0_u8; 20];
+            extended_name[..member.len()].copy_from_slice(member.as_bytes());
+            append_archive_member(&mut bytes, "#1/20", &extended_name);
+        }
+    }
+
+    fs::write(prefix.join("lib/libphp.a"), bytes).expect("archive");
+}
+
+fn write_gnu_static_archive(prefix: &Path, members: &[&str]) {
+    let long_names = members
+        .iter()
+        .map(|member| format!("{member}/\n"))
+        .collect::<String>();
+    let mut bytes = b"!<arch>\n".to_vec();
+    append_archive_member(&mut bytes, "//", long_names.as_bytes());
+
+    let mut offset = 0;
+    for member in members {
+        append_archive_member(&mut bytes, &format!("/{offset}"), &[]);
+        offset += member.len() + 2;
+    }
+
+    fs::write(prefix.join("lib/libphp.a"), bytes).expect("GNU archive");
+}
+
+fn append_archive_member(archive: &mut Vec<u8>, name: &str, body: &[u8]) {
+    append_archive_member_header(archive, name, body.len());
+    archive.extend(body);
+    if !body.len().is_multiple_of(2) {
+        archive.push(b'\n');
+    }
+}
+
+fn append_archive_member_header(
+    archive: &mut Vec<u8>,
+    name: &str,
+    body_len: usize,
+) {
+    archive.extend(
+        format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            0, 0, 0, 0, body_len
+        )
+        .as_bytes(),
+    );
+}
+
+fn archive_hash(prefix: &Path) -> String {
+    hash(fs::read(prefix.join("lib/libphp.a")).expect("archive bytes"))
 }
 
 /// A `bin/php-config` whose `--libs` prints `libs`.
@@ -1123,7 +1239,7 @@ fn write_plan(
     let plan = serde_json::json!({
         "schema_version": 5,
         "target": {"os": os, "arch": arch, "env": if os == "linux" { "musl" } else { "" }},
-        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
         "directives": directives,
         "directives_sha256": directive_hash,
         "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
@@ -1162,7 +1278,7 @@ fn write_macos_directives_plan(
     let plan = serde_json::json!({
         "schema_version": 5,
         "target": {"os": "macos", "arch": "aarch64", "env": ""},
-        "archives": [{"path": "lib/libphp.a", "sha256": hash(b"php")}],
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
         "directives": directives,
         "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
         "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
