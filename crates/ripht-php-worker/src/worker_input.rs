@@ -1,0 +1,867 @@
+use std::io::Read;
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use crate::protocol::{
+    ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
+};
+use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
+use serde::de::DeserializeOwned;
+use thiserror::Error;
+
+struct ActiveRequest {
+    request_id: u64,
+    control: Arc<ExecutionControl>,
+}
+
+#[derive(Default)]
+struct RequestRegistry {
+    active: Option<ActiveRequest>,
+    completed: Option<u64>,
+    /// The newest trace selection received, waiting to be applied.
+    ///
+    /// Held rather than applied here: patterns are engine state and the engine
+    /// is pinned to one thread, which is not this reader. The execution side
+    /// takes it before running a request, which is also exactly the documented
+    /// semantics — a selection change takes effect on the next request.
+    pending_trace: Option<TraceSelection>,
+    /// The newest generation seen, whether or not it is still pending.
+    ///
+    /// Separate from `pending_trace` because taking the selection must not
+    /// forget which one it was. Holding the generation inside `pending_trace`
+    /// meant a take reset the comparison to "nothing seen", so a resend of an
+    /// older generation was accepted and rolled the selection backwards — the
+    /// exact thing the generation exists to prevent.
+    ///
+    /// Never cleared, unlike `completed` above, which is scoped to one request.
+    /// This is a process-lifetime high-water mark over a monotonic counter from
+    /// a single producer, so it cannot wrap and has nothing to reset to. The
+    /// cost is that a selection, once applied, can never be re-applied at the
+    /// same or a lower generation — deliberate, and invisible to the host,
+    /// which sees `Ok(())` either way.
+    trace_generation: Option<u64>,
+}
+
+/// A trace selection handed from the input reader to the engine thread.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceSelection {
+    /// Patterns selecting functions to observe.
+    pub include: Vec<String>,
+    /// Patterns overriding `include`.
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug)]
+/// One request handed from the worker input reader to synchronous PHP execution.
+pub struct WorkerExecution<T> {
+    request_id: u64,
+    identity: WorkerIdentity,
+    payload: T,
+    control: Arc<ExecutionControl>,
+}
+
+/// Proof that one exact worker request completed synchronous PHP cleanup.
+pub struct CompletedRequest {
+    request_id: u64,
+    identity: WorkerIdentity,
+}
+
+impl CompletedRequest {
+    /// Returns the completed host-unique request identifier.
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Returns the exact worker generation that completed the request.
+    pub fn identity(&self) -> WorkerIdentity {
+        self.identity
+    }
+}
+
+impl<T> WorkerExecution<T> {
+    /// Returns the host-unique request identifier.
+    pub fn request_id(&self) -> u64 {
+        self.request_id
+    }
+
+    /// Returns the exact worker generation assigned to the request.
+    pub fn identity(&self) -> WorkerIdentity {
+        self.identity
+    }
+
+    /// Returns the request-scoped control registered before handoff.
+    pub fn control(&self) -> &Arc<ExecutionControl> {
+        &self.control
+    }
+
+    /// Separates the payload and request-scoped options for synchronous execution.
+    pub fn into_payload_and_options(self) -> (T, ExecutionOptions) {
+        let options = ExecutionOptions::with_control(self.control);
+
+        (self.payload, options)
+    }
+}
+
+/// Process-lifetime reader for tagged worker request and control frames.
+pub struct WorkerInput<T> {
+    identity: WorkerIdentity,
+    registry: Arc<Mutex<RequestRegistry>>,
+    requests: Receiver<Result<WorkerExecution<T>, WorkerInputError>>,
+    reader: Option<JoinHandle<()>>,
+}
+
+impl<T> WorkerInput<T>
+where
+    T: DeserializeOwned + Send + 'static,
+{
+    /// Starts the sole reader for the worker's parent-to-child stream.
+    pub fn spawn<R>(reader: R, identity: WorkerIdentity) -> Result<Self, WorkerInputError>
+    where
+        R: Read + Send + 'static,
+    {
+        let registry = Arc::new(Mutex::new(RequestRegistry::default()));
+        let reader_registry = Arc::clone(&registry);
+        let (requests, receiver) = mpsc::sync_channel(1);
+        let reader = thread::Builder::new()
+            .name("ripht-worker-input".to_string())
+            .spawn(move || read_inputs(reader, identity, reader_registry, requests))?;
+
+        Ok(Self {
+            identity,
+            registry,
+            requests: receiver,
+            reader: Some(reader),
+        })
+    }
+
+    /// Blocks until the next request, terminal protocol failure, or clean EOF.
+    pub fn next_request(&self) -> Result<Option<WorkerExecution<T>>, WorkerInputError> {
+        match self.requests.recv() {
+            Ok(Ok(request)) => Ok(Some(request)),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Takes the trace selection received since the last call, if any.
+    ///
+    /// Call on the engine thread before running a request: patterns are engine
+    /// state, the engine is pinned to one thread, and the reader is not it.
+    /// Returning `None` means nothing changed, so the caller leaves the current
+    /// selection alone rather than reapplying it every request.
+    pub fn take_trace_selection(&self) -> Result<Option<TraceSelection>, WorkerInputError> {
+        let mut registry = lock_registry(&self.registry)?;
+
+        Ok(registry.pending_trace.take())
+    }
+
+    /// Records that a request finished, releasing the worker for the next one.
+    pub fn complete(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+    ) -> Result<CompletedRequest, WorkerInputError> {
+        validate_identity(self.identity, identity)?;
+
+        let mut registry = lock_registry(&self.registry)?;
+        let current = registry
+            .active
+            .as_ref()
+            .ok_or(WorkerInputError::NoActiveRequest { actual: request_id })?;
+
+        if current.request_id != request_id {
+            return Err(ProtocolError::RequestIdentity {
+                expected: current.request_id,
+                actual: request_id,
+            }
+            .into());
+        }
+
+        registry.active.take();
+        registry.completed = Some(request_id);
+
+        Ok(CompletedRequest {
+            request_id,
+            identity,
+        })
+    }
+
+    /// Waits for the input reader after the stream reaches a terminal state.
+    pub fn join(mut self) -> Result<(), WorkerInputError> {
+        let reader = self
+            .reader
+            .take()
+            .expect("worker input reader is joined at most once");
+        reader.join().map_err(|_| WorkerInputError::ReaderPanicked)
+    }
+}
+
+fn read_inputs<R, T>(
+    mut reader: R,
+    identity: WorkerIdentity,
+    registry: Arc<Mutex<RequestRegistry>>,
+    requests: SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
+) where
+    R: Read,
+    T: DeserializeOwned,
+{
+    loop {
+        let frame = match read_frame::<WorkerInputFrame<T>>(&mut reader) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => {
+                if has_active_request(&registry) {
+                    fail_reader(&registry, &requests, WorkerInputError::UnexpectedEof);
+                }
+
+                return;
+            }
+            Err(error) => {
+                fail_reader(&registry, &requests, error.into());
+
+                return;
+            }
+        };
+
+        if let Err(error) = apply_frame(frame, identity, &registry, &requests) {
+            fail_reader(&registry, &requests, error);
+
+            return;
+        }
+    }
+}
+
+fn apply_frame<T>(
+    frame: WorkerInputFrame<T>,
+    identity: WorkerIdentity,
+    registry: &Arc<Mutex<RequestRegistry>>,
+    requests: &SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
+) -> Result<(), WorkerInputError> {
+    validate_identity(identity, frame.identity())?;
+
+    match frame {
+        WorkerInputFrame::Request {
+            request_id,
+            identity,
+            deadline_remaining_ns,
+            payload,
+        } => {
+            let control = request_control(deadline_remaining_ns)?;
+            let mut registry = lock_registry(registry)?;
+
+            if let Some(current) = registry.active.as_ref() {
+                return Err(WorkerInputError::RequestAlreadyActive {
+                    active: current.request_id,
+                    actual: request_id,
+                });
+            }
+
+            registry.completed = None;
+            registry.active = Some(ActiveRequest {
+                request_id,
+                control: Arc::clone(&control),
+            });
+            drop(registry);
+
+            requests
+                .send(Ok(WorkerExecution {
+                    request_id,
+                    identity,
+                    payload,
+                    control,
+                }))
+                .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
+        }
+        WorkerInputFrame::Configure {
+            generation,
+            include,
+            exclude,
+            ..
+        } => {
+            let mut registry = lock_registry(registry)?;
+
+            // Older or repeated generations are ignored, so a resend cannot
+            // roll the selection backwards. Compared against the watermark, not
+            // against what is still pending: an applied selection is no longer
+            // pending, and forgetting it would make every generation look new.
+            if registry
+                .trace_generation
+                .is_none_or(|seen| generation > seen)
+            {
+                registry.trace_generation = Some(generation);
+                registry.pending_trace = Some(TraceSelection { include, exclude });
+            }
+            Ok(())
+        }
+        WorkerInputFrame::Control {
+            request_id, action, ..
+        } => {
+            let registry = lock_registry(registry)?;
+
+            if registry.completed == Some(request_id) {
+                return Ok(());
+            }
+
+            let current = registry
+                .active
+                .as_ref()
+                .ok_or(WorkerInputError::NoActiveRequest { actual: request_id })?;
+
+            if current.request_id != request_id {
+                return Err(ProtocolError::RequestIdentity {
+                    expected: current.request_id,
+                    actual: request_id,
+                }
+                .into());
+            }
+
+            apply_control(&current.control, action);
+
+            Ok(())
+        }
+    }
+}
+
+fn request_control(
+    deadline_remaining_ns: Option<u64>,
+) -> Result<Arc<ExecutionControl>, WorkerInputError> {
+    let Some(remaining_ns) = deadline_remaining_ns else {
+        return Ok(Arc::new(ExecutionControl::default()));
+    };
+    let deadline = Instant::now()
+        .checked_add(Duration::from_nanos(remaining_ns))
+        .ok_or(WorkerInputError::DeadlineOverflow)?;
+
+    Ok(Arc::new(ExecutionControl::with_deadline(deadline)))
+}
+
+fn apply_control(control: &ExecutionControl, action: WorkerControlAction) {
+    match action {
+        WorkerControlAction::ClientClosed => control.mark_client_closed(),
+        WorkerControlAction::HostAbort => control.cancel(),
+        WorkerControlAction::DeadlineExceeded => {
+            let now = Instant::now();
+            control.set_deadline(now);
+            control.deadline_exceeded(now);
+        }
+    }
+}
+
+fn validate_identity(
+    expected: WorkerIdentity,
+    actual: WorkerIdentity,
+) -> Result<(), WorkerInputError> {
+    if expected != actual {
+        return Err(ProtocolError::WorkerIdentity { expected, actual }.into());
+    }
+
+    Ok(())
+}
+
+fn has_active_request(registry: &Mutex<RequestRegistry>) -> bool {
+    registry
+        .lock()
+        .map(|registry| registry.active.is_some())
+        .unwrap_or(true)
+}
+
+fn fail_reader<T>(
+    registry: &Mutex<RequestRegistry>,
+    requests: &SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
+    error: WorkerInputError,
+) {
+    if let Ok(registry) = registry.lock()
+        && let Some(active) = registry.active.as_ref()
+    {
+        active.control.cancel();
+    }
+
+    let _ = requests.send(Err(error));
+}
+
+fn lock_registry(
+    registry: &Mutex<RequestRegistry>,
+) -> Result<std::sync::MutexGuard<'_, RequestRegistry>, WorkerInputError> {
+    registry.lock().map_err(|_| WorkerInputError::StatePoisoned)
+}
+
+#[non_exhaustive]
+#[derive(Debug, Error)]
+/// Failure while receiving or applying worker input frames.
+pub enum WorkerInputError {
+    /// Framing, serialization, request identity, or worker identity failed.
+    #[error(transparent)]
+    Protocol(#[from] ProtocolError),
+    /// The parent stream ended while a request was still active.
+    #[error("worker input ended while a request was active")]
+    UnexpectedEof,
+    /// A request arrived before the active request completed cleanup.
+    #[error("request {actual} arrived while request {active} was active")]
+    RequestAlreadyActive {
+        /// Request still executing or cleaning up.
+        active: u64,
+        /// Newly received request.
+        actual: u64,
+    },
+    /// A control or completion arrived without an active request.
+    #[error("request {actual} is not active")]
+    NoActiveRequest {
+        /// Request carried by the operation.
+        actual: u64,
+    },
+    /// The relative deadline could not be represented on this worker clock.
+    #[error("worker request deadline exceeds the monotonic clock range")]
+    DeadlineOverflow,
+    /// The execution receiver was dropped while the reader was active.
+    #[error("worker execution receiver closed")]
+    ExecutionReceiverClosed,
+    /// The request registry lock was poisoned.
+    #[error("worker request registry is poisoned")]
+    StatePoisoned,
+    /// The operating system could not start the input reader.
+    #[error("worker input reader could not start: {0}")]
+    ReaderStart(#[from] std::io::Error),
+    /// The input reader panicked.
+    #[error("worker input reader panicked")]
+    ReaderPanicked,
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::io::Write;
+    use std::num::{NonZeroU32, NonZeroU64};
+    use std::os::unix::net::UnixStream;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use crate::protocol::{WorkerControlAction, WorkerInputFrame, write_frame};
+
+    use super::*;
+
+    fn identity(generation: u64) -> WorkerIdentity {
+        WorkerIdentity::new(
+            3,
+            NonZeroU64::new(generation).expect("generation"),
+            NonZeroU32::new(42).expect("pid"),
+        )
+    }
+
+    fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        while !condition() {
+            assert!(Instant::now() < deadline, "control was not applied");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn reader_registers_control_before_request_handoff() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(
+                11,
+                worker,
+                Some(Duration::from_secs(1)),
+                "payload".to_string(),
+            ),
+        )
+        .expect("request");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+        )
+        .expect("control");
+
+        let request = input
+            .next_request()
+            .expect("read request")
+            .expect("request");
+        wait_until(|| request.control().is_client_closed());
+
+        assert_eq!(request.request_id(), 11);
+        assert_eq!(request.identity(), worker);
+
+        input.complete(11, worker).expect("complete request");
+        drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn stale_control_cannot_target_the_active_request() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+        )
+        .expect("request");
+        let request = input
+            .next_request()
+            .expect("read request")
+            .expect("request");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::control(10, worker, WorkerControlAction::ClientClosed),
+        )
+        .expect("stale control");
+
+        let error = input
+            .next_request()
+            .expect_err("stale control must fail closed");
+
+        assert!(matches!(
+            error,
+            WorkerInputError::Protocol(ProtocolError::RequestIdentity {
+                expected: 11,
+                actual: 10,
+            })
+        ));
+        assert!(!request.control().is_client_closed());
+        assert!(request.control().is_cancelled());
+        drop(writer);
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn wrong_generation_and_active_eof_fail_closed() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+        )
+        .expect("request");
+        let request = input
+            .next_request()
+            .expect("read request")
+            .expect("request");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::control(11, identity(8), WorkerControlAction::HostAbort),
+        )
+        .expect("wrong generation");
+
+        assert!(matches!(
+            input.next_request(),
+            Err(WorkerInputError::Protocol(
+                ProtocolError::WorkerIdentity { .. }
+            ))
+        ));
+        assert!(request.control().is_cancelled());
+        drop(writer);
+        input.join().expect("join reader");
+
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(12, worker, None, "active".to_string()),
+        )
+        .expect("request");
+        let request = input
+            .next_request()
+            .expect("read request")
+            .expect("request");
+        drop(writer);
+
+        assert!(matches!(
+            input.next_request(),
+            Err(WorkerInputError::UnexpectedEof)
+        ));
+        assert!(request.control().is_cancelled());
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn malformed_input_cancels_the_active_request() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+        )
+        .expect("request");
+        let request = input
+            .next_request()
+            .expect("read request")
+            .expect("request");
+        writer
+            .write_all(&3_u32.to_be_bytes())
+            .expect("invalid frame length");
+        writer.write_all(b"not").expect("invalid frame");
+
+        assert!(matches!(
+            input.next_request(),
+            Err(WorkerInputError::Protocol(ProtocolError::Json(_)))
+        ));
+        assert!(request.control().is_cancelled());
+        drop(writer);
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn completion_is_required_before_the_next_request() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+        )
+        .expect("first request");
+        let first = input
+            .next_request()
+            .expect("read first")
+            .expect("first request");
+        input
+            .complete(first.request_id(), first.identity())
+            .expect("complete first");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+        )
+        .expect("second request");
+        let second = input
+            .next_request()
+            .expect("read second")
+            .expect("second request");
+
+        assert_eq!(second.request_id(), 12);
+        assert!(!second.control().is_cancelled());
+
+        input.complete(12, worker).expect("complete second");
+        drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn matching_control_after_completion_is_absorbed_before_next_request() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+        )
+        .expect("first request");
+        let first = input
+            .next_request()
+            .expect("read first")
+            .expect("first request");
+        input
+            .complete(first.request_id(), first.identity())
+            .expect("complete first");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+        )
+        .expect("late matching control");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+        )
+        .expect("second request");
+
+        let second = input
+            .next_request()
+            .expect("read second")
+            .expect("second request");
+
+        assert_eq!(second.request_id(), 12);
+        assert!(!second.control().is_client_closed());
+        assert!(!second.control().is_cancelled());
+
+        input.complete(12, worker).expect("complete second");
+        drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
+        input.join().expect("join reader");
+    }
+
+    /// A resent older generation cannot roll an applied selection backwards.
+    ///
+    /// The generation is a watermark, so taking a selection must not forget
+    /// which one it was. While the generation lived inside `pending_trace`, a
+    /// take reset the comparison to "nothing seen" and the next frame — however
+    /// old — won.
+    ///
+    /// Every wait is a `Request` frame rather than a poll. The reader applies
+    /// frames strictly in sequence and only then hands the request to the
+    /// channel, so `next_request` returning is proof that the `Configure` ahead
+    /// of it on the wire has already been applied.
+    #[test]
+    fn an_older_configure_generation_is_refused_after_the_newer_one_is_taken() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        let configure = |generation: u64, include: &str| WorkerInputFrame::<String>::Configure {
+            generation,
+            identity: worker,
+            include: vec![include.to_string()],
+            exclude: Vec::new(),
+        };
+        let barrier = |writer: &mut UnixStream, request_id: u64| {
+            write_frame(
+                writer,
+                &WorkerInputFrame::request(request_id, worker, None, "sync".to_string()),
+            )
+            .expect("barrier request");
+            let request = input.next_request().expect("read").expect("request");
+            input
+                .complete(request.request_id(), request.identity())
+                .expect("complete");
+        };
+
+        // Generation 5 arrives and is taken, so nothing is pending any more.
+        write_frame(&mut writer, &configure(5, "App\\*")).expect("generation 5");
+        barrier(&mut writer, 11);
+        let applied = input
+            .take_trace_selection()
+            .expect("take")
+            .expect("generation 5 is pending");
+
+        assert_eq!(applied.include, vec!["App\\*".to_string()]);
+
+        // Generation 3 is a resend of something older. It must not win.
+        write_frame(&mut writer, &configure(3, "Stale\\*")).expect("generation 3");
+        barrier(&mut writer, 12);
+
+        assert!(
+            input
+                .take_trace_selection()
+                .expect("take after the stale resend")
+                .is_none(),
+            "an older generation rolled the selection backwards"
+        );
+
+        // A newer one still applies.
+        write_frame(&mut writer, &configure(6, "Fresh\\*")).expect("generation 6");
+        barrier(&mut writer, 13);
+        let fresh = input
+            .take_trace_selection()
+            .expect("take")
+            .expect("generation 6 is pending");
+
+        assert_eq!(fresh.include, vec!["Fresh\\*".to_string()]);
+
+        drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn matching_control_racing_completion_preserves_reader() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let mut control_writer = writer.try_clone().expect("control writer");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+        )
+        .expect("first request");
+        let first = input
+            .next_request()
+            .expect("read first")
+            .expect("first request");
+        let control_barrier = Arc::clone(&barrier);
+        let control = thread::spawn(move || {
+            control_barrier.wait();
+            write_frame(
+                &mut control_writer,
+                &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::HostAbort),
+            )
+            .expect("racing control");
+        });
+
+        barrier.wait();
+        input
+            .complete(first.request_id(), first.identity())
+            .expect("complete first");
+        control.join().expect("control writer");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+        )
+        .expect("second request");
+
+        let second = input
+            .next_request()
+            .expect("read second")
+            .expect("second request");
+
+        assert_eq!(second.request_id(), 12);
+        assert!(!second.control().is_cancelled());
+
+        input.complete(12, worker).expect("complete second");
+        drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn prior_control_after_next_request_fails_closed_without_applying_action() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "first".to_string()),
+        )
+        .expect("first request");
+        let first = input
+            .next_request()
+            .expect("read first")
+            .expect("first request");
+        input
+            .complete(first.request_id(), first.identity())
+            .expect("complete first");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(12, worker, None, "second".to_string()),
+        )
+        .expect("second request");
+        let second = input
+            .next_request()
+            .expect("read second")
+            .expect("second request");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+        )
+        .expect("stale prior control");
+
+        assert!(matches!(
+            input.next_request(),
+            Err(WorkerInputError::Protocol(ProtocolError::RequestIdentity {
+                expected: 12,
+                actual: 11,
+            }))
+        ));
+        assert!(!second.control().is_client_closed());
+        assert!(second.control().is_cancelled());
+        drop(writer);
+        input.join().expect("join reader");
+    }
+}
