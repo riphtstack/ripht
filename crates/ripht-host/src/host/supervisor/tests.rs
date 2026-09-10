@@ -1,0 +1,1833 @@
+use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+
+use super::{
+    ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
+    RETAINED_RETRY_DELAY, SlotEventContext, SpawnIntent, StopIntent, Supervisor, SupervisorRuntime,
+    cleanup_bootstrap_children, finalize_shutdown_lifecycle, flush_pending_spawns,
+    handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
+    send_stop,
+};
+use crate::access::ObserverLease;
+use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
+use crate::host::{
+    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
+};
+use crate::pool::FailedSpawnOwnership;
+use crate::protocol::WorkerIdentity;
+use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
+use crate::{
+    ExitAction, Job, Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount,
+    WorkerExit, WorkerMemoryPolicy, WorkerPool, WorkerState,
+};
+
+struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
+
+impl super::WorkerMemoryProbe for FakeMemoryProbe {
+    fn observe(&mut self, _workers: &[WorkerIdentity]) -> Vec<super::WorkerMemoryObservation> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[test]
+fn operation_allocator_never_reuses_terminal_identifier() {
+    let mut operations = OperationAllocator {
+        last: u64::MAX - 2,
+        exhausted: false,
+    };
+
+    assert_eq!(operations.next(), Some(OperationId(u64::MAX - 1)));
+    assert_eq!(operations.next(), None);
+    assert_eq!(operations.next(), None);
+    assert!(operations.is_exhausted());
+}
+
+fn test_config() -> PoolConfig {
+    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config")
+}
+
+fn memory_policy() -> WorkerMemoryPolicy {
+    WorkerMemoryPolicy::new(
+        std::num::NonZeroU64::new(1024).expect("rss limit"),
+        Duration::from_secs(1),
+    )
+    .expect("memory policy")
+}
+
+fn deadline_runtime(
+    config: PoolConfig,
+    pool: WorkerPool<Work<()>>,
+) -> (SupervisorRuntime<(), ()>, DeadlineSenders) {
+    let (admission, admission_rx) = mpsc::unbounded_channel();
+    let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
+    let (control, control_rx) = mpsc::channel(1);
+    let (events, event_rx) = mpsc::channel(1);
+    let (status_tx, _status) = watch::channel(host_status(&pool));
+    let runtime = SupervisorRuntime {
+        config,
+        pool,
+        _init: std::marker::PhantomData,
+        admission_rx,
+        maintenance_rx,
+        control_rx,
+        event_rx,
+        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
+        memory_sampler: None,
+        memory_unavailable: BTreeMap::new(),
+        next_memory_sample: None,
+        status_tx,
+        capacity: AdmissionCapacity::new(1),
+        slots: BTreeMap::new(),
+        slot_tasks: JoinSet::new(),
+        slot_owners: BTreeMap::new(),
+        task_slots: HashMap::new(),
+        operations: OperationAllocator::default(),
+        active_cancellations: BTreeMap::new(),
+        idle_since: BTreeMap::new(),
+        stopping: BTreeMap::new(),
+        pending_spawns: BTreeMap::new(),
+        stop_failures: FailureLedger::default(),
+        retained_exits: BTreeMap::new(),
+        retained_failure_ops: BTreeMap::new(),
+        retained_retry_at: None,
+        shutdown_started: None,
+        shutdown_waiters: Vec::new(),
+        completed_shutdown: None,
+        abandoned_request_ids: Vec::new(),
+        admission_open: true,
+        maintenance_open: true,
+        control_open: true,
+        event_open: true,
+    };
+
+    (
+        runtime,
+        DeadlineSenders {
+            _admission: admission,
+            maintenance,
+            _control: control,
+            _events: events,
+        },
+    )
+}
+
+struct DeadlineSenders {
+    _admission: mpsc::UnboundedSender<AdmissionCommand<()>>,
+    maintenance: mpsc::UnboundedSender<()>,
+    _control: mpsc::Sender<ControlCommand>,
+    _events: mpsc::Sender<SlotEvent<()>>,
+}
+
+fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
+    let capacity = AdmissionCapacity::new(1);
+    let (frames, _frame_rx) = mpsc::channel(1);
+    let (cancel_tx, cancelled) = watch::channel(false);
+    let (completion, _completed) = oneshot::channel();
+
+    Work {
+        payload: (),
+        frames,
+        cancel_tx,
+        cancelled,
+        completion,
+        worker_control: None,
+        observer: ObserverLease::new(None),
+        _permit: capacity.try_acquire().expect("admission permit"),
+        deadline,
+    }
+}
+
+#[test]
+fn unchanged_status_is_not_published() {
+    let pool = WorkerPool::<()>::from_fixed(
+        PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .queue(NonZeroU32::MIN)
+            .max_requests(NonZeroU32::MIN)
+            .request_timeout(Duration::from_secs(1))
+            .startup_timeout(Duration::from_secs(1))
+            .shutdown_grace(Duration::from_secs(1))
+            .restart(RestartPolicy::Never)
+            .build()
+            .expect("pool config"),
+    )
+    .expect("fixed pool");
+    let (status_tx, status) = watch::channel(host_status(&pool));
+
+    publish_status_if_changed(&status_tx, &pool);
+
+    assert!(!status.has_changed().expect("status channel"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
+    use crate::runtime::ProcessFaultControl;
+
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_millis(20))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let faults = ProcessFaultControl::default();
+    let kill_gate = faults.block_next_kill();
+    let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+        .expect("absolute command")
+        .arg("30")
+        .with_process_fault_control(&faults);
+    let pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let (admission_tx, admission_rx) = mpsc::unbounded_channel();
+    let (_maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
+    let (control_tx, control_rx) = mpsc::channel(1);
+    let (status_tx, _status_rx) = watch::channel(host_status(&pool));
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let supervisor = Supervisor {
+        config,
+        pool,
+        commands: BTreeMap::from([(0, command)]),
+        init: Arc::new(()),
+        admission_rx,
+        maintenance_rx,
+        control_rx,
+        status_tx,
+        ready_tx,
+        capacity: AdmissionCapacity::new(2),
+    };
+    let task = tokio::spawn(supervisor.launch());
+
+    let startup = tokio::time::timeout(Duration::from_millis(250), ready_rx)
+        .await
+        .expect("startup result was prompt")
+        .expect("startup channel remained owned");
+    assert!(matches!(startup, Err(RuntimeError::StartupTimeout)));
+    tokio::time::timeout(Duration::from_millis(250), kill_gate.wait_until_blocked())
+        .await
+        .expect("supervisor entered retained-child cleanup");
+    assert!(!task.is_finished());
+
+    kill_gate.release();
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("cleanup completed after release")
+        .expect("supervisor task joined");
+    drop((admission_tx, control_tx));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_open() {
+    use std::process::Stdio;
+
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+        .expect("absolute command")
+        .arg("30");
+    let mut process = tokio::process::Command::new("/bin/sleep");
+    process
+        .arg("30")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let child = ChildWorker::from_test_child(
+        process.spawn().expect("sleep process"),
+        0,
+        NonZeroU64::MIN,
+        &command,
+    )
+    .expect("owned child");
+    let identity = child.identity();
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    pool.mark_ready(identity).expect("ready worker");
+    let (admission, admission_rx) = mpsc::unbounded_channel();
+    let (_maintenance, maintenance_rx) = mpsc::unbounded_channel();
+    let (control, control_rx) = mpsc::channel(2);
+    let (status_tx, mut status) = watch::channel(host_status(&pool));
+    let (ready_tx, ready_rx) = oneshot::channel();
+    drop(ready_rx);
+    let supervisor = Supervisor {
+        config,
+        pool,
+        commands: BTreeMap::from([(0, command)]),
+        init: Arc::new(()),
+        admission_rx,
+        maintenance_rx,
+        control_rx,
+        status_tx,
+        ready_tx,
+        capacity: AdmissionCapacity::new(2),
+    };
+    let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while status.borrow().control.phase != ShutdownPhase::Stopped {
+            status.changed().await.expect("supervisor status sender");
+        }
+    })
+    .await
+    .expect("dropped startup receiver converged");
+    assert!(control.try_reserve().is_ok());
+    assert!(!process_exists(identity.pid().get()));
+    let (waiter, completion) = oneshot::channel();
+    control
+        .send(ControlCommand::WaitStopped(waiter))
+        .await
+        .expect("wait command");
+    let outcome = completion
+        .await
+        .expect("wait response")
+        .expect("confirmed shutdown");
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+
+    drop((control, admission));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("supervisor exit")
+        .expect("supervisor task");
+}
+
+#[cfg(unix)]
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
+struct TestRuntimeFixture {
+    runtime: SupervisorRuntime<(), ()>,
+    control: mpsc::Sender<ControlCommand>,
+    admission: mpsc::UnboundedSender<AdmissionCommand<()>>,
+    _maintenance: mpsc::UnboundedSender<()>,
+    status: watch::Receiver<HostStatus>,
+    aborts: Vec<tokio::task::AbortHandle>,
+}
+
+#[cfg(unix)]
+fn runtime_with_real_children(
+    count: u32,
+    faults: &crate::runtime::ProcessFaultControl,
+) -> TestRuntimeFixture {
+    use std::process::Stdio;
+
+    let count = NonZeroU32::new(count).expect("nonzero test worker count");
+    let config = PoolConfig::builder(WorkerCount::Fixed(count))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+        .expect("absolute command")
+        .arg("30")
+        .with_process_fault_control(faults);
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let (event_tx, event_rx) = mpsc::channel(count.get() as usize * 4);
+    let mut slots = BTreeMap::new();
+    let mut slot_tasks = JoinSet::new();
+    let mut slot_owners = BTreeMap::new();
+    let mut task_slots = HashMap::new();
+    let mut aborts = Vec::new();
+    for slot_id in 0..count.get() {
+        let mut process = tokio::process::Command::new("/bin/sleep");
+        process
+            .arg("30")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = ChildWorker::from_test_child(
+            process.spawn().expect("sleep process"),
+            slot_id,
+            NonZeroU64::MIN,
+            &command,
+        )
+        .expect("owned child");
+        pool.mark_ready(child.identity()).expect("ready worker");
+        let owner = Arc::new(Mutex::new(Some(OwnedChild::Ready(child))));
+        let (slot_tx, slot_rx) = mpsc::channel(1);
+        let task = slot_tasks.spawn(run_slot(
+            slot_id,
+            Arc::clone(&owner),
+            command.clone(),
+            Arc::new(()),
+            Duration::from_secs(1),
+            slot_rx,
+            event_tx.clone(),
+        ));
+        task_slots.insert(task.id(), slot_id);
+        aborts.push(task);
+        slots.insert(slot_id, slot_tx);
+        slot_owners.insert(slot_id, owner);
+    }
+    drop(event_tx);
+    let (admission_tx, admission_rx) = mpsc::unbounded_channel();
+    let (maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
+    let (control_tx, control_rx) = mpsc::channel(8);
+    let (status_tx, status_rx) = watch::channel(host_status(&pool));
+    let runtime = SupervisorRuntime {
+        config,
+        pool,
+        _init: std::marker::PhantomData,
+        admission_rx,
+        maintenance_rx,
+        control_rx,
+        event_rx,
+        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
+        memory_sampler: None,
+        memory_unavailable: BTreeMap::new(),
+        next_memory_sample: None,
+        status_tx,
+        capacity: AdmissionCapacity::new(count.get() as usize + 1),
+        slots,
+        slot_tasks,
+        slot_owners,
+        task_slots,
+        operations: OperationAllocator::default(),
+        active_cancellations: BTreeMap::new(),
+        idle_since: (0..count.get())
+            .map(|slot_id| (slot_id, tokio::time::Instant::now()))
+            .collect(),
+        stopping: BTreeMap::new(),
+        pending_spawns: BTreeMap::new(),
+        stop_failures: FailureLedger::default(),
+        retained_exits: BTreeMap::new(),
+        retained_failure_ops: BTreeMap::new(),
+        retained_retry_at: None,
+        shutdown_started: None,
+        shutdown_waiters: Vec::new(),
+        completed_shutdown: None,
+        abandoned_request_ids: Vec::new(),
+        admission_open: true,
+        maintenance_open: true,
+        control_open: true,
+        event_open: true,
+    };
+    TestRuntimeFixture {
+        runtime,
+        control: control_tx,
+        admission: admission_tx,
+        _maintenance: maintenance_tx,
+        status: status_rx,
+        aborts,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn runtime_without_deadlines_stays_quiescent_until_explicit_wake() {
+    let config = test_config();
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, senders) = deadline_runtime(config, pool);
+    let started = tokio::time::Instant::now();
+    let receive = runtime.receive_once();
+    tokio::pin!(receive);
+
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), &mut receive)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        tokio::time::Instant::now(),
+        started + Duration::from_secs(10)
+    );
+
+    senders.maintenance.send(()).expect("maintenance wake");
+    receive.await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_idle_deadline_becomes_inert_during_shutdown() {
+    let idle_timeout = Duration::from_secs(5);
+    let config = test_config()
+        .with_idle_timeout(idle_timeout)
+        .expect("idle timeout");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
+        .expect("ready worker");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let started = tokio::time::Instant::now();
+    runtime.idle_since.insert(
+        0,
+        started.checked_sub(idle_timeout).expect("idle timestamp"),
+    );
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(
+                None,
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(20)),
+            )
+            .expect("shutdown request"),
+        )
+        .expect("shutdown transition");
+
+    assert!(runtime.idle_since.is_empty());
+    runtime.idle_since.insert(
+        0,
+        started.checked_sub(idle_timeout).expect("idle timestamp"),
+    );
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(started + Duration::from_secs(10))
+    );
+
+    let receive = runtime.receive_once();
+    tokio::pin!(receive);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(9), &mut receive)
+            .await
+            .is_err()
+    );
+
+    receive.await;
+
+    assert_eq!(
+        tokio::time::Instant::now(),
+        started + Duration::from_secs(10)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn bootstrap_cleanup_retries_exact_children_with_capped_progress_backoff() {
+    use std::process::Stdio;
+
+    use crate::runtime::ProcessFaultControl;
+
+    let persistent = ProcessFaultControl::default();
+    persistent.fail_persistently(false, false, true);
+    let progressing = ProcessFaultControl::default();
+    progressing.fail_persistently(false, false, true);
+
+    let mut children = BTreeMap::new();
+    let mut pids = Vec::new();
+    for (slot_id, faults) in [(0, &persistent), (1, &progressing)] {
+        let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+            .expect("absolute command")
+            .arg("30")
+            .with_process_fault_control(faults);
+        let mut process = tokio::process::Command::new("/bin/sleep");
+        process
+            .arg("30")
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let child = ChildWorker::from_test_child(
+            process.spawn().expect("sleep process"),
+            slot_id,
+            NonZeroU64::MIN,
+            &command,
+        )
+        .expect("owned child");
+        pids.push(child.identity().pid().get());
+        children.insert(slot_id, OwnedChild::Ready(child));
+    }
+
+    // Bootstrap cleanup stops with a zero grace, so the first pass signals both
+    // children before it waits on either. What the retry loop still owes after
+    // that is an exact reap, and the wait cadence below is what measures it —
+    // liveness is not the retry's subject.
+    let task = tokio::spawn(cleanup_bootstrap_children(children));
+    wait_for_process_attempts(&persistent, 1).await;
+    wait_for_process_exit(pids[0]).await;
+    wait_for_process_exit(pids[1]).await;
+
+    for delay in [100, 200, 400, 800, 1_000, 1_000].map(Duration::from_millis) {
+        let attempts = persistent.wait_attempts();
+        tokio::time::advance(delay - Duration::from_millis(1)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(persistent.wait_attempts(), attempts);
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        wait_for_process_attempts(&persistent, attempts + 1).await;
+    }
+
+    progressing.release();
+    let attempts = persistent.wait_attempts();
+    tokio::time::advance(Duration::from_millis(999)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(persistent.wait_attempts(), attempts);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait_for_process_attempts(&persistent, attempts + 1).await;
+
+    // The reaped child leaves the set, so the backoff resets to its initial
+    // delay rather than continuing at the cap.
+    let attempts = persistent.wait_attempts();
+    tokio::time::advance(Duration::from_millis(99)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(persistent.wait_attempts(), attempts);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait_for_process_attempts(&persistent, attempts + 1).await;
+
+    persistent.release();
+    tokio::time::advance(Duration::from_millis(200)).await;
+    task.await.expect("bootstrap cleanup task");
+    assert!(pids.iter().all(|pid| !process_exists(*pid)));
+}
+
+#[cfg(unix)]
+async fn wait_for_process_attempts(faults: &crate::runtime::ProcessFaultControl, expected: usize) {
+    for _ in 0..32 {
+        if faults.wait_attempts() >= expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    panic!("cleanup attempt {expected} was not observed");
+}
+
+#[cfg(unix)]
+async fn wait_for_process_exit(pid: u32) {
+    for _ in 0..32 {
+        if !process_exists(pid) {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    panic!("process {pid} remained live after cleanup progress");
+}
+
+#[tokio::test(start_paused = true)]
+async fn next_deadline_selects_every_source_and_the_earliest_candidate() {
+    let started = tokio::time::Instant::now();
+
+    let config = test_config();
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let queued = started + Duration::from_secs(7);
+    pool.admit(Job {
+        request_id: 1,
+        payload: deadline_work(queued),
+    })
+    .expect("queued work");
+    let (runtime, _maintenance) = deadline_runtime(config, pool);
+    assert_eq!(runtime.next_deadline(), Some(queued));
+
+    let idle_timeout = Duration::from_secs(9);
+    let config = test_config()
+        .with_idle_timeout(idle_timeout)
+        .expect("idle timeout");
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _maintenance) = deadline_runtime(config, pool);
+    runtime.idle_since.insert(0, started);
+    assert_eq!(runtime.next_deadline(), Some(started + idle_timeout));
+
+    let config = test_config();
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
+        .expect("ready worker");
+    let (mut runtime, _maintenance) = deadline_runtime(config, pool);
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(
+                None,
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(20)),
+            )
+            .expect("shutdown request"),
+        )
+        .expect("shutdown transition");
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(started + Duration::from_secs(10))
+    );
+
+    tokio::time::advance(Duration::from_secs(3)).await;
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(
+                None,
+                Some(Duration::from_secs(8)),
+                Some(Duration::from_secs(15)),
+            )
+            .expect("tighter shutdown request"),
+        )
+        .expect("tighter shutdown transition");
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(started + Duration::from_secs(8))
+    );
+
+    tokio::time::advance(Duration::from_secs(5)).await;
+    runtime.advance_shutdown();
+    assert_eq!(
+        runtime.pool.control_snapshot().phase,
+        ShutdownPhase::Cancelling
+    );
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(started + Duration::from_secs(15))
+    );
+
+    let retained = started + Duration::from_secs(5);
+    runtime.retained_retry_at = Some(retained);
+    assert_eq!(runtime.next_deadline(), Some(retained));
+
+    runtime.idle_since.insert(0, started);
+    runtime
+        .pool
+        .admit(Job {
+            request_id: 2,
+            payload: deadline_work(started + Duration::from_secs(6)),
+        })
+        .expect_err("shutdown refuses new queued work");
+    assert_eq!(runtime.next_deadline(), Some(retained));
+
+    let mixed_started = tokio::time::Instant::now();
+    let config = test_config()
+        .with_idle_timeout(Duration::from_secs(11))
+        .expect("idle timeout");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    pool.mark_ready(WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN))
+        .expect("ready worker");
+    pool.admit(Job {
+        request_id: 3,
+        payload: deadline_work(mixed_started + Duration::from_secs(12)),
+    })
+    .expect("queued work before shutdown");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    runtime.idle_since.insert(0, mixed_started);
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(
+                None,
+                Some(Duration::from_secs(10)),
+                Some(Duration::from_secs(20)),
+            )
+            .expect("shutdown request"),
+        )
+        .expect("shutdown transition");
+    runtime.retained_retry_at = Some(mixed_started + Duration::from_secs(5));
+
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(mixed_started + Duration::from_secs(5))
+    );
+
+    runtime.retained_retry_at = None;
+    assert_eq!(
+        runtime.next_deadline(),
+        Some(mixed_started + Duration::from_secs(10))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn enabled_memory_sampling_adds_a_running_deadline() {
+    let started = tokio::time::Instant::now();
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .worker_memory(memory_policy())
+        .build()
+        .expect("pool config");
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let sample = started + Duration::from_secs(4);
+    runtime.next_memory_sample = Some(sample);
+
+    assert_eq!(runtime.next_deadline(), Some(sample));
+
+    runtime
+        .transition_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .expect("shutdown transition");
+    assert_eq!(runtime.next_deadline(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn memory_sample_recycles_exact_idle_worker() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .worker_memory(memory_policy())
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let (slot_tx, mut slot_rx) = mpsc::channel(1);
+    runtime.slots.insert(0, slot_tx);
+    runtime.next_memory_sample = Some(tokio::time::Instant::now());
+    runtime.memory_probe = Some(Box::new(FakeMemoryProbe(vec![
+        super::WorkerMemoryObservation::Measured {
+            identity,
+            rss_bytes: 2048,
+        },
+    ])));
+
+    runtime.observe_worker_memory().await;
+
+    assert_eq!(
+        runtime.pool.status().next().expect("status").state,
+        WorkerState::Stopping
+    );
+    match slot_rx.recv().await.expect("stop command") {
+        SlotCommand::Stop { expected, exit, .. } => {
+            assert_eq!(expected, identity);
+            assert_eq!(exit, WorkerExit::Recycle);
+        }
+        _ => panic!("unexpected command"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unavailable_memory_sample_is_fail_open() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .worker_memory(memory_policy())
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    runtime.next_memory_sample = Some(tokio::time::Instant::now());
+    runtime.memory_probe = Some(Box::new(FakeMemoryProbe(vec![
+        super::WorkerMemoryObservation::Unavailable {
+            identity,
+            reason: super::WorkerMemoryUnavailableReason::MemoryReadFailed(
+                "test observation failure".to_string(),
+            ),
+        },
+    ])));
+
+    runtime.observe_worker_memory().await;
+
+    assert_eq!(
+        runtime.pool.status().next().expect("status").state,
+        WorkerState::Idle
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn retained_retry_deadline_does_not_wake_early() {
+    let config = test_config();
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _maintenance) = deadline_runtime(config, pool);
+    let started = tokio::time::Instant::now();
+    runtime.retained_retry_at = Some(started + RETAINED_RETRY_DELAY);
+    let receive = runtime.receive_once();
+    tokio::pin!(receive);
+
+    assert!(
+        tokio::time::timeout(
+            RETAINED_RETRY_DELAY - Duration::from_millis(1),
+            &mut receive
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        tokio::time::Instant::now(),
+        started + RETAINED_RETRY_DELAY - Duration::from_millis(1)
+    );
+
+    receive.await;
+
+    assert_eq!(tokio::time::Instant::now(), started + RETAINED_RETRY_DELAY);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn join_error_recovers_exact_owner_before_terminal_completion() {
+    let faults = crate::runtime::ProcessFaultControl::default();
+    faults.fail_persistently(false, true, true);
+    let fixture = runtime_with_real_children(1, &faults);
+    let mut runtime = fixture.runtime;
+    let expected = runtime
+        .slot_owners
+        .get(&0)
+        .expect("slot owner")
+        .lock()
+        .await
+        .as_ref()
+        .and_then(OwnedChild::identity)
+        .expect("exact child identity");
+    fixture.aborts[0].abort();
+    let joined = runtime.slot_tasks.join_next_with_id().await;
+    assert!(matches!(joined, Some(Err(ref error)) if error.is_cancelled()));
+    runtime.handle_joined_slot(joined).await;
+
+    assert!(runtime.task_slots.is_empty());
+    assert!(runtime.slot_owners.is_empty());
+    assert!(runtime.slot_tasks.is_empty());
+    let retained = runtime.retained_exits.get(&0).expect("retained child");
+    assert_eq!(retained.identity(), Some(expected));
+    assert!(retained.is_live());
+    assert!(runtime.pool.has_owned_workers());
+    assert!(runtime.completed_shutdown.is_none());
+    assert_eq!(runtime.pool.control_snapshot().phase, ShutdownPhase::Forced);
+    assert_eq!(runtime.stop_failures.0.len(), 2);
+
+    faults.release();
+    runtime.maintain_runtime().await;
+
+    assert!(!runtime.pool.has_owned_workers());
+    assert!(runtime.retained_exits.is_empty());
+    assert!(runtime.retained_failure_ops.is_empty());
+    assert_eq!(
+        runtime.pool.control_snapshot().phase,
+        ShutdownPhase::Stopped
+    );
+    assert!(matches!(
+        runtime.completed_shutdown,
+        Some(ShutdownCompletion::Failure(_))
+    ));
+    let failures = runtime.stop_failures.public_failures();
+    assert_eq!(failures.len(), 1);
+    assert!(failures[0].1.contains("task"));
+    drop((fixture.control, fixture.admission));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wait_stopped_remains_pending_until_failed_reap_is_retried() {
+    let faults = crate::runtime::ProcessFaultControl::default();
+    faults.fail_persistently(false, true, true);
+    let fixture = runtime_with_real_children(1, &faults);
+    let task = tokio::spawn(fixture.runtime.run());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    fixture
+        .control
+        .send(ControlCommand::RequestShutdown {
+            request: ShutdownRequest::forced(None),
+            result: shutdown_tx,
+        })
+        .await
+        .expect("shutdown command");
+    shutdown_rx
+        .await
+        .expect("shutdown response")
+        .expect("shutdown");
+    let (waiter, mut completion) = oneshot::channel();
+    fixture
+        .control
+        .send(ControlCommand::WaitStopped(waiter))
+        .await
+        .expect("wait command");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(75), &mut completion)
+            .await
+            .is_err()
+    );
+
+    faults.release();
+    let outcome = tokio::time::timeout(Duration::from_secs(1), completion)
+        .await
+        .expect("completion after reap")
+        .expect("wait channel")
+        .expect("transient cleanup failure resolved");
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_eq!(
+        fixture.status.borrow().control.phase,
+        ShutdownPhase::Stopped
+    );
+    drop((fixture.control, fixture.admission));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("runtime exit")
+        .expect("runtime task");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn allocator_exhaustion_reaps_all_owned_slots_before_failure_completion() {
+    let faults = crate::runtime::ProcessFaultControl::default();
+    let fixture = runtime_with_real_children(2, &faults);
+    let mut runtime = fixture.runtime;
+    runtime.operations = OperationAllocator {
+        last: u64::MAX - 2,
+        exhausted: false,
+    };
+    let task = tokio::spawn(runtime.run());
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    fixture
+        .control
+        .send(ControlCommand::RequestShutdown {
+            request: ShutdownRequest::forced(None),
+            result: shutdown_tx,
+        })
+        .await
+        .expect("shutdown command");
+    shutdown_rx
+        .await
+        .expect("shutdown response")
+        .expect("shutdown");
+    let (waiter, completion) = oneshot::channel();
+    fixture
+        .control
+        .send(ControlCommand::WaitStopped(waiter))
+        .await
+        .expect("wait command");
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), completion)
+            .await
+            .expect("terminal completion")
+            .expect("wait channel"),
+        Err(RuntimeError::StopFailures(failures))
+            if failures.iter().any(|(_, message)| message.contains("identifier space exhausted"))
+    ));
+    assert_eq!(
+        fixture.status.borrow().control.phase,
+        ShutdownPhase::Stopped
+    );
+    drop((fixture.control, fixture.admission));
+    tokio::time::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("runtime exit")
+        .expect("runtime task");
+}
+
+#[tokio::test]
+async fn stale_stop_rejection_never_mutates_or_commands_replacement() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(stale).expect("initial ready");
+    let ExitAction::Restart { generation } = pool
+        .worker_exited(stale, WorkerExit::Crash)
+        .expect("initial exit")
+    else {
+        panic!("crashed worker did not restart");
+    };
+    let replacement =
+        WorkerIdentity::new(0, generation, NonZeroU32::new(2).expect("replacement pid"));
+    pool.mark_ready(replacement).expect("replacement ready");
+    let (slot, mut commands) = mpsc::channel(1);
+    let slots = BTreeMap::from([(0, slot)]);
+    let intent = StopIntent {
+        operation: OperationId(1),
+        expected: stale,
+        grace: Duration::ZERO,
+        exit: WorkerExit::Crash,
+    };
+    let mut stopping = BTreeMap::from([(stale.into(), intent)]);
+    let mut cancellations = BTreeMap::new();
+    let mut idle_since = BTreeMap::new();
+    let mut pending_spawns = BTreeMap::new();
+    let mut failures = FailureLedger::default();
+    let mut operations = OperationAllocator::default();
+
+    handle_slot_event::<()>(
+        SlotEvent::StopRejected {
+            operation: intent.operation,
+            expected: stale,
+            actual: Some(replacement),
+        },
+        SlotEventContext {
+            pool: &mut pool,
+            slots: &slots,
+            active_cancellations: &mut cancellations,
+            idle_since: &mut idle_since,
+            stopping: &mut stopping,
+            pending_spawns: &mut pending_spawns,
+            stop_failures: &mut failures,
+            operations: &mut operations,
+            accepted_spawn: None,
+        },
+    )
+    .await;
+
+    let status = pool.status().next().expect("replacement status");
+    assert_eq!(status.generation, replacement.generation());
+    assert_eq!(status.pid, Some(replacement.pid().get()));
+    assert_eq!(status.state, WorkerState::Idle);
+    assert!(commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn stale_run_rejection_never_mutates_replacement() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let stale = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(stale).expect("initial ready");
+    let ExitAction::Restart { generation } = pool
+        .worker_exited(stale, WorkerExit::Crash)
+        .expect("initial exit")
+    else {
+        panic!("crashed worker did not restart");
+    };
+    let replacement =
+        WorkerIdentity::new(0, generation, NonZeroU32::new(2).expect("replacement pid"));
+    pool.mark_ready(replacement).expect("replacement ready");
+    let capacity = AdmissionCapacity::new(1);
+    let permit = capacity.try_acquire().expect("admission permit");
+    let (frames, _frame_rx) = mpsc::channel(1);
+    let (cancel_tx, cancelled) = watch::channel(false);
+    let (completion, completed) = oneshot::channel();
+    let lease = Lease {
+        worker: stale,
+        job: Job {
+            request_id: 7,
+            payload: Work {
+                payload: (),
+                frames,
+                cancel_tx,
+                cancelled,
+                completion,
+                worker_control: None,
+                observer: ObserverLease::new(None),
+                _permit: permit,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(1),
+            },
+        },
+    };
+    let slots = BTreeMap::new();
+    let mut stopping = BTreeMap::new();
+    let mut cancellations = BTreeMap::new();
+    let mut idle_since = BTreeMap::new();
+    let mut pending_spawns = BTreeMap::new();
+    let mut failures = FailureLedger::default();
+    let mut operations = OperationAllocator::default();
+
+    handle_slot_event(
+        SlotEvent::RunRejected {
+            expected: stale,
+            actual: Some(replacement),
+            lease,
+        },
+        SlotEventContext {
+            pool: &mut pool,
+            slots: &slots,
+            active_cancellations: &mut cancellations,
+            idle_since: &mut idle_since,
+            stopping: &mut stopping,
+            pending_spawns: &mut pending_spawns,
+            stop_failures: &mut failures,
+            operations: &mut operations,
+            accepted_spawn: None,
+        },
+    )
+    .await;
+
+    assert!(matches!(
+        completed.await,
+        Ok(Err(RuntimeError::WorkerUnavailable))
+    ));
+    let status = pool.status().next().expect("replacement status");
+    assert_eq!(status.generation, replacement.generation());
+    assert_eq!(status.pid, Some(replacement.pid().get()));
+    assert_eq!(status.state, WorkerState::Idle);
+}
+
+#[tokio::test]
+async fn stale_spawn_rejection_never_mutates_replacement() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let initial = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(initial).expect("initial ready");
+    let ExitAction::Restart { generation } = pool
+        .worker_exited(initial, WorkerExit::Crash)
+        .expect("initial exit")
+    else {
+        panic!("crashed worker did not restart");
+    };
+    let replacement =
+        WorkerIdentity::new(0, generation, NonZeroU32::new(2).expect("replacement pid"));
+    pool.mark_ready(replacement).expect("replacement ready");
+    let slots = BTreeMap::new();
+    let pending = SpawnIntent {
+        operation: OperationId(2),
+        slot_id: 0,
+        generation,
+        dispatched: true,
+    };
+    let mut pending_spawns = BTreeMap::from([(0, pending)]);
+    let mut stopping = BTreeMap::new();
+    let mut cancellations = BTreeMap::new();
+    let mut idle_since = BTreeMap::new();
+    let mut failures = FailureLedger::default();
+    let mut operations = OperationAllocator::default();
+
+    handle_slot_event::<()>(
+        SlotEvent::SpawnRejected {
+            operation: OperationId(1),
+            slot_id: 0,
+            generation,
+            actual: Some(replacement),
+        },
+        SlotEventContext {
+            pool: &mut pool,
+            slots: &slots,
+            active_cancellations: &mut cancellations,
+            idle_since: &mut idle_since,
+            stopping: &mut stopping,
+            pending_spawns: &mut pending_spawns,
+            stop_failures: &mut failures,
+            operations: &mut operations,
+            accepted_spawn: None,
+        },
+    )
+    .await;
+
+    let status = pool.status().next().expect("replacement status");
+    assert_eq!(status.generation, replacement.generation());
+    assert_eq!(status.pid, Some(replacement.pid().get()));
+    assert_eq!(status.state, WorkerState::Idle);
+    assert_eq!(
+        pending_spawns.get(&0).map(|intent| intent.operation),
+        Some(OperationId(2))
+    );
+}
+
+#[tokio::test]
+async fn matching_spawn_rejection_preserves_and_reconciles_actual_child() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let initial = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(initial).expect("initial ready");
+    let ExitAction::Restart { generation } = pool
+        .worker_exited(initial, WorkerExit::Crash)
+        .expect("initial exit")
+    else {
+        panic!("crashed worker did not restart");
+    };
+    let actual = WorkerIdentity::new(0, generation, NonZeroU32::new(2).expect("actual pid"));
+    let intent = SpawnIntent {
+        operation: OperationId(1),
+        slot_id: 0,
+        generation,
+        dispatched: true,
+    };
+    let mut pending_spawns = BTreeMap::from([(0, intent)]);
+    let (slot, mut commands) = mpsc::channel(1);
+    let slots = BTreeMap::from([(0, slot)]);
+    let mut stopping = BTreeMap::new();
+    let mut cancellations = BTreeMap::new();
+    let mut idle_since = BTreeMap::new();
+    let mut failures = FailureLedger::default();
+    let mut operations = OperationAllocator::default();
+
+    handle_slot_event::<()>(
+        SlotEvent::SpawnRejected {
+            operation: intent.operation,
+            slot_id: 0,
+            generation,
+            actual: Some(actual),
+        },
+        SlotEventContext {
+            pool: &mut pool,
+            slots: &slots,
+            active_cancellations: &mut cancellations,
+            idle_since: &mut idle_since,
+            stopping: &mut stopping,
+            pending_spawns: &mut pending_spawns,
+            stop_failures: &mut failures,
+            operations: &mut operations,
+            accepted_spawn: None,
+        },
+    )
+    .await;
+
+    let status = pool.status().next().expect("retained status");
+    assert_eq!(status.generation, generation);
+    assert_eq!(status.pid, Some(actual.pid().get()));
+    assert_eq!(status.state, WorkerState::Unavailable);
+    assert!(pending_spawns.is_empty());
+    assert!(matches!(
+        commands.recv().await,
+        Some(SlotCommand::Stop { expected, .. }) if expected == actual
+    ));
+}
+
+#[tokio::test]
+async fn matching_spawn_rejection_reconciles_different_live_generation() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let initial = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(initial).expect("initial ready");
+    let ExitAction::Restart { generation } = pool
+        .worker_exited(initial, WorkerExit::Crash)
+        .expect("initial exit")
+    else {
+        panic!("crashed worker did not restart");
+    };
+    let actual = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(2).expect("actual pid"));
+    let intent = SpawnIntent {
+        operation: OperationId(1),
+        slot_id: 0,
+        generation,
+        dispatched: true,
+    };
+    let pending_spawns = BTreeMap::from([(0, intent)]);
+    let (slot, mut commands) = mpsc::channel(1);
+    let slots = BTreeMap::from([(0, slot)]);
+    let stopping = BTreeMap::new();
+    let cancellations = BTreeMap::new();
+    let idle_since = BTreeMap::new();
+    let failures = FailureLedger::default();
+    let operations = OperationAllocator {
+        last: intent.operation.0,
+        exhausted: false,
+    };
+
+    let (_admission_tx, admission_rx) = mpsc::unbounded_channel();
+    let (_maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
+    let (_control_tx, control_rx) = mpsc::channel(1);
+    let (_event_tx, event_rx) = mpsc::channel(1);
+    let (status_tx, _status_rx) = watch::channel(host_status(&pool));
+    let mut runtime = SupervisorRuntime::<(), ()> {
+        config,
+        pool,
+        _init: std::marker::PhantomData,
+        admission_rx,
+        maintenance_rx,
+        control_rx,
+        event_rx,
+        memory_probe: Some(Box::new(super::SystemWorkerMemoryProbe::default())),
+        memory_sampler: None,
+        memory_unavailable: BTreeMap::new(),
+        next_memory_sample: None,
+        status_tx,
+        capacity: AdmissionCapacity::new(1),
+        slots,
+        slot_tasks: JoinSet::new(),
+        slot_owners: BTreeMap::new(),
+        task_slots: HashMap::new(),
+        operations,
+        active_cancellations: cancellations,
+        idle_since,
+        stopping,
+        pending_spawns,
+        stop_failures: failures,
+        retained_exits: BTreeMap::new(),
+        retained_failure_ops: BTreeMap::new(),
+        retained_retry_at: None,
+        shutdown_started: None,
+        shutdown_waiters: Vec::new(),
+        completed_shutdown: None,
+        abandoned_request_ids: Vec::new(),
+        admission_open: true,
+        maintenance_open: true,
+        control_open: true,
+        event_open: true,
+    };
+
+    runtime
+        .handle_slot_event(SlotEvent::SpawnRejected {
+            operation: intent.operation,
+            slot_id: 0,
+            generation,
+            actual: Some(actual),
+        })
+        .await;
+
+    let status = runtime.pool.status().next().expect("retained status");
+    assert_eq!(status.generation, actual.generation());
+    assert_eq!(status.pid, Some(actual.pid().get()));
+    assert_eq!(status.state, WorkerState::Unavailable);
+    assert!(runtime.shutdown_started.is_some());
+    assert_eq!(runtime.pool.control_snapshot().phase, ShutdownPhase::Forced);
+    assert_eq!(runtime.pool.queued(), 0);
+    assert!(runtime.pending_spawns.is_empty());
+    assert!(matches!(
+        commands.recv().await,
+        Some(SlotCommand::Stop { expected, .. }) if expected == actual
+    ));
+
+    runtime
+        .handle_slot_event(SlotEvent::Exited {
+            identity: actual,
+            exit: WorkerExit::Crash,
+        })
+        .await;
+    runtime.maintain_runtime().await;
+
+    assert_eq!(
+        runtime.pool.control_snapshot().phase,
+        ShutdownPhase::Stopped
+    );
+    assert!(matches!(
+        runtime.completed_shutdown,
+        Some(ShutdownCompletion::Failure(_))
+    ));
+}
+
+#[tokio::test]
+async fn confirmed_exact_exit_resolves_prior_stop_failure() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    let operation = OperationId(7);
+    let intent = StopIntent {
+        operation,
+        expected: identity,
+        grace: Duration::ZERO,
+        exit: WorkerExit::Crash,
+    };
+    let mut stopping = BTreeMap::from([(identity.into(), intent)]);
+    let mut failures = FailureLedger::default();
+    failures.record(
+        operation,
+        FailureSubject::Worker(identity),
+        "prior stop failed".to_string(),
+    );
+    let slots = BTreeMap::new();
+    let mut cancellations = BTreeMap::new();
+    let mut idle_since = BTreeMap::new();
+    let mut pending_spawns = BTreeMap::new();
+    let mut operations = OperationAllocator::default();
+
+    handle_slot_event::<()>(
+        SlotEvent::Exited {
+            identity,
+            exit: WorkerExit::Crash,
+        },
+        SlotEventContext {
+            pool: &mut pool,
+            slots: &slots,
+            active_cancellations: &mut cancellations,
+            idle_since: &mut idle_since,
+            stopping: &mut stopping,
+            pending_spawns: &mut pending_spawns,
+            stop_failures: &mut failures,
+            operations: &mut operations,
+            accepted_spawn: None,
+        },
+    )
+    .await;
+
+    assert!(stopping.is_empty());
+    assert!(failures.is_empty());
+    assert!(failures.public_failures().is_empty());
+    assert_eq!(
+        pool.status().next().expect("stopped worker").state,
+        WorkerState::Dead
+    );
+}
+
+#[tokio::test]
+async fn failed_spawn_cleanup_success_resolves_only_its_operation() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    pool.start_failed(0, NonZeroU64::MIN, FailedSpawnOwnership::Retained(None))
+        .expect("retained failed spawn");
+    let slots = BTreeMap::new();
+    let mut stopping = BTreeMap::new();
+    let mut cancellations = BTreeMap::new();
+    let mut idle_since = BTreeMap::new();
+    let mut pending_spawns = BTreeMap::new();
+    let unrelated = OperationId(8);
+    let cleanup = OperationId(9);
+    let synthetic = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    let mut failures = FailureLedger::default();
+    failures.record(
+        unrelated,
+        FailureSubject::SlotTask(u32::MAX),
+        "unrelated".to_string(),
+    );
+    failures.record(
+        cleanup,
+        FailureSubject::Worker(synthetic),
+        "cleanup".to_string(),
+    );
+    let mut operations = OperationAllocator::default();
+
+    handle_slot_event::<()>(
+        SlotEvent::FailedSpawnReaped {
+            operation: cleanup,
+            slot_id: 0,
+            generation: NonZeroU64::MIN,
+            result: Ok(()),
+            child_live: false,
+        },
+        SlotEventContext {
+            pool: &mut pool,
+            slots: &slots,
+            active_cancellations: &mut cancellations,
+            idle_since: &mut idle_since,
+            stopping: &mut stopping,
+            pending_spawns: &mut pending_spawns,
+            stop_failures: &mut failures,
+            operations: &mut operations,
+            accepted_spawn: None,
+        },
+    )
+    .await;
+
+    assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
+    assert!(
+        failures
+            .0
+            .values()
+            .any(|failure| failure.operation == unrelated)
+    );
+    assert!(
+        !failures
+            .0
+            .values()
+            .any(|failure| failure.operation == cleanup)
+    );
+}
+
+#[tokio::test]
+async fn full_stop_channel_remains_retryable() {
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    let (sender, mut receiver) = mpsc::channel::<SlotCommand<()>>(1);
+    sender
+        .try_send(SlotCommand::Stop {
+            operation: OperationId(99),
+            expected: identity,
+            grace: Duration::ZERO,
+            exit: WorkerExit::Recycle,
+        })
+        .expect("fill channel");
+    let slots = BTreeMap::from([(0, sender)]);
+    let mut stopping = BTreeMap::new();
+    let intent = StopIntent {
+        operation: OperationId(1),
+        expected: identity,
+        grace: Duration::ZERO,
+        exit: WorkerExit::Recycle,
+    };
+
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            send_stop(intent, &slots, &mut stopping)
+        )
+        .await
+        .is_err()
+    );
+    assert!(!stopping.contains_key(&identity.into()));
+    receiver.recv().await.expect("filled command");
+    send_stop(intent, &slots, &mut stopping)
+        .await
+        .expect("retry");
+    assert_eq!(
+        stopping
+            .get(&identity.into())
+            .map(|intent| intent.operation),
+        Some(OperationId(1))
+    );
+}
+
+#[tokio::test]
+async fn closed_stop_channel_records_one_terminal_failure_without_stranding_retry_state() {
+    let identity = WorkerIdentity::new(2, NonZeroU64::MIN, NonZeroU32::MIN);
+    let (sender, receiver) = mpsc::channel::<SlotCommand<()>>(1);
+    drop(receiver);
+    let slots = BTreeMap::from([(2, sender)]);
+    let mut stopping = BTreeMap::new();
+    let mut failures = FailureLedger::default();
+
+    for operation in 1..=2 {
+        let intent = StopIntent {
+            operation: OperationId(operation),
+            expected: identity,
+            grace: Duration::ZERO,
+            exit: WorkerExit::Recycle,
+        };
+        let error = send_stop(intent, &slots, &mut stopping)
+            .await
+            .expect_err("closed channel");
+        error.record(intent, &mut failures);
+        assert!(!stopping.contains_key(&identity.into()));
+    }
+    assert_eq!(failures.0.len(), 1);
+    let failure = failures.0.values().next().expect("deduplicated failure");
+    assert_eq!(failure.operation, OperationId(2));
+    assert_eq!(failure.subject, FailureSubject::Worker(identity));
+}
+
+#[tokio::test]
+async fn full_spawn_channel_remains_pending_until_capacity_returns() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    let (sender, mut receiver) = mpsc::channel(1);
+    sender
+        .try_send(SlotCommand::Stop {
+            operation: OperationId(99),
+            expected: identity,
+            grace: Duration::ZERO,
+            exit: WorkerExit::Recycle,
+        })
+        .expect("fill slot mailbox");
+    let slots = BTreeMap::from([(0, sender)]);
+    let generation = NonZeroU64::new(2).expect("generation");
+    let intent = SpawnIntent {
+        operation: OperationId(1),
+        slot_id: 0,
+        generation,
+        dispatched: false,
+    };
+    let mut pending = BTreeMap::from([(0, intent)]);
+
+    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending);
+    assert!(!pending.get(&0).expect("pending spawn").dispatched);
+    receiver.recv().await.expect("filled command");
+    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending);
+
+    assert!(pending.get(&0).expect("in-flight spawn").dispatched);
+    assert!(matches!(
+        receiver.recv().await,
+        Some(SlotCommand::Spawn(actual)) if actual.operation == intent.operation && actual.generation == generation
+    ));
+}
+
+#[tokio::test]
+async fn failed_shutdown_completion_is_stable_for_every_waiter() {
+    let completion = ShutdownCompletion::Failure(vec![(4, "stop failed".to_string())]);
+    for _ in 0..2 {
+        let (sender, receiver) = oneshot::channel();
+        completion.send(sender);
+        assert!(matches!(
+            receiver.await.expect("completion"),
+            Err(RuntimeError::StopFailures(failures)) if failures == vec![(4, "stop failed".to_string())]
+        ));
+    }
+}
+
+#[tokio::test]
+async fn failed_shutdown_finalizes_after_later_successful_reap() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    pool.request_shutdown(ShutdownRequest::forced(None))
+        .expect("forced shutdown");
+
+    let failures = vec![(0, "stop failed".to_string())];
+    let mut failure_ledger = FailureLedger::default();
+    failure_ledger.record(
+        OperationId(1),
+        FailureSubject::Worker(identity),
+        "stop failed".to_string(),
+    );
+    let mut completion = None;
+    pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
+        .expect("later successful reap");
+    let mut waiters = Vec::new();
+    let mut abandoned_request_ids = Vec::new();
+    let snapshot = finalize_shutdown_lifecycle(&mut pool, &mut abandoned_request_ids);
+    publish_terminal_shutdown(
+        snapshot,
+        &mut completion,
+        &mut waiters,
+        &abandoned_request_ids,
+        &failure_ledger,
+    );
+
+    assert_eq!(pool.control_snapshot().phase, ShutdownPhase::Stopped);
+    for _ in 0..2 {
+        let (sender, receiver) = oneshot::channel();
+        completion.as_ref().expect("completion").send(sender);
+        assert!(matches!(
+            receiver.await.expect("completion"),
+            Err(RuntimeError::StopFailures(actual)) if actual == failures
+        ));
+    }
+}
+
+#[tokio::test]
+async fn graceful_shutdown_publishes_after_control_already_reaches_stopped() {
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+        .expect("graceful shutdown");
+    pool.worker_exited_during_shutdown(identity, WorkerExit::Clean)
+        .expect("worker reap");
+
+    assert_eq!(
+        pool.advance_shutdown(Duration::ZERO).phase,
+        ShutdownPhase::Stopped
+    );
+
+    let mut completion = None;
+    let (waiter, receiver) = oneshot::channel();
+    let mut waiters = vec![waiter];
+    let mut abandoned_request_ids = Vec::new();
+    let snapshot = finalize_shutdown_lifecycle(&mut pool, &mut abandoned_request_ids);
+    publish_terminal_shutdown(
+        snapshot,
+        &mut completion,
+        &mut waiters,
+        &abandoned_request_ids,
+        &FailureLedger::default(),
+    );
+
+    assert!(matches!(
+        receiver.await.expect("completion"),
+        Ok(ShutdownOutcome { snapshot, abandoned_request_ids })
+            if snapshot.phase == ShutdownPhase::Stopped && abandoned_request_ids.is_empty()
+    ));
+    assert!(matches!(completion, Some(ShutdownCompletion::Success(_))));
+}
+
+#[tokio::test(start_paused = true)]
+async fn forced_shutdown_finalizes_a_worker_that_has_no_process_yet() {
+    let config = test_config();
+    let pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let status = runtime.pool.status().next().cloned().expect("slot status");
+
+    assert_eq!(status.state, WorkerState::Starting);
+    assert_eq!(status.pid, None);
+
+    runtime
+        .transition_shutdown(ShutdownRequest::forced(Some("forced".to_string())))
+        .expect("forced shutdown");
+    runtime.maintain_runtime().await;
+
+    assert!(
+        runtime.completed_shutdown.is_some(),
+        "a slot with no process identity must not hold the forced shutdown open"
+    );
+    assert!(!runtime.pool.has_owned_workers());
+}
+
+#[tokio::test(start_paused = true)]
+async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
+    let config = test_config();
+    let mut pool = WorkerPool::from_fixed(config.clone()).expect("fixed pool");
+    pool.admit(Job {
+        request_id: 1,
+        payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(30)),
+    })
+    .expect("admitted job");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+
+    runtime
+        .transition_shutdown(
+            ShutdownRequest::graceful(None, Some(Duration::from_secs(10)), None)
+                .expect("shutdown request"),
+        )
+        .expect("graceful shutdown");
+    runtime.maintain_runtime().await;
+
+    assert_eq!(
+        runtime.pool.control_snapshot().phase,
+        ShutdownPhase::Draining
+    );
+    assert!(
+        runtime.completed_shutdown.is_none(),
+        "a starting worker may still serve admitted work while draining"
+    );
+}

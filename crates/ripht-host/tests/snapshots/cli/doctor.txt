@@ -1,0 +1,16 @@
+Validate the runtime bundle and application Composer platform
+
+Usage: ripht doctor [OPTIONS] [APP]
+
+Arguments:
+  [APP]  Application root containing `composer.json` [default: .]
+
+Options:
+      --document-root <DIR>            Document root relative to the application root [default: public]
+      --entry-script <FILE>            Front-controller script relative to the document root [default: index.php]
+      --probe-path <PATH>              Origin-form path used for the application probe [default: /]
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --dev                            Include Composer require-dev platform requirements
+      --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

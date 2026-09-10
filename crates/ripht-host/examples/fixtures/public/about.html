@@ -1,0 +1,24 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>php_host fixture</title>
+
+<h1>Static, straight off disk</h1>
+
+<p>
+  This file never reached PHP. The resolver matched it as a static file and the
+  host answered it in-process, before reserving a worker or buffering a body.
+  Its <code>Content-Type</code> came from the file extension.
+</p>
+
+<p>
+  Both serving modes answer this identically. They try the request path against
+  the public root first and only differ once nothing matches: front-controller
+  mode falls through to <code>index.php</code>, which routes it; script-file
+  mode looks for a <code>.php</code> prefix and otherwise returns 404.
+</p>
+
+<p>
+  The controllers behind <code>/api/v1/foo/getUsers</code> are not files under
+  this directory at all — they sit in <code>app/</code>, outside the public
+  root, and only the router can reach them.
+</p>

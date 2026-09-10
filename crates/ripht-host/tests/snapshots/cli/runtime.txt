@@ -1,0 +1,8 @@
+Inspect the selected PHP runtime bundle
+
+Usage: ripht runtime [OPTIONS]
+
+Options:
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

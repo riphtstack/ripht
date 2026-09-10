@@ -1,0 +1,1014 @@
+//! Concurrent host runtime.
+//!
+//! [`HostRuntime`] owns request admission, payload projection through
+//! [`RuntimeAdapter`], and the supervisor task that leases work to child
+//! workers. Submodules `slot` and `supervisor` hold the actor internals.
+
+use std::collections::BTreeMap;
+use std::marker::PhantomData;
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::access::{AccessObserver, ObserverLease, RequestId, next_request_id};
+use crate::protocol::{
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
+    validate_worker_request_size_with_limit,
+};
+use crate::runtime::{RuntimeError, WorkerCommand, WorkerRequestControl};
+use crate::{
+    ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
+    WorkerCount, WorkerPool, WorkerState, WorkerStatus,
+};
+
+/// PHP response shutdown state observed while a request is completing.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpShutdownState {
+    /// Operator-provided shutdown reason.
+    pub reason: Option<String>,
+    /// Process-local origin projected by the worker.
+    pub source: Option<String>,
+    /// Remaining duration until graceful cancellation begins.
+    pub graceful_remaining_ns: Option<u64>,
+    /// Remaining duration until forced termination begins.
+    pub hard_remaining_ns: Option<u64>,
+    /// Whether active execution should be cancelled.
+    pub cancel: bool,
+    /// Whether the process should be terminated immediately.
+    pub force: bool,
+}
+
+/// PHP request abort classification.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PhpAbortReason {
+    /// The client closed the response.
+    ClientClosed,
+    /// The response sink failed.
+    SinkFailure,
+    /// The host cancelled request execution.
+    HostAbort,
+    /// The request deadline elapsed.
+    DeadlineExceeded,
+}
+
+/// PHP execution message severity.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PhpMessageLevel {
+    /// Emergency condition.
+    Emergency,
+    /// Immediate action required.
+    Alert,
+    /// Critical condition.
+    Critical,
+    /// Error condition.
+    Error,
+    /// Warning condition.
+    Warning,
+    /// Normal but significant message.
+    Notice,
+    /// Informational message.
+    Info,
+    /// Debug message.
+    Debug,
+}
+
+/// One message emitted during PHP execution.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpExecutionMessage {
+    /// Message severity.
+    pub level: PhpMessageLevel,
+    /// Message text.
+    pub message: String,
+}
+
+/// One observed call in a request's function-call tree.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpTraceNode {
+    /// Index of the nearest recorded ancestor, or `None` at a root.
+    pub parent: Option<u32>,
+    /// Index into [`PhpTrace::names`].
+    pub name: u32,
+    /// Inclusive wall time.
+    pub elapsed_ns: u64,
+    /// Distance from a root, counting only recorded frames.
+    pub depth: u32,
+}
+
+/// A request's function-call tree, as the worker recorded it.
+///
+/// Names are held once and indexed, matching how the engine interns them: a
+/// request can produce tens of thousands of calls across a few hundred distinct
+/// functions.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpTrace {
+    /// Distinct function names.
+    pub names: Vec<String>,
+    /// Recorded calls in call order; a node's parent always precedes it.
+    pub nodes: Vec<PhpTraceNode>,
+    /// Calls the worker could not record or had to trim. Zero means complete.
+    pub dropped: u64,
+}
+
+impl PhpTrace {
+    /// The name of a node, or `"<unknown>"` if its index is out of range.
+    #[must_use]
+    pub fn name_of(&self, node: &PhpTraceNode) -> &str {
+        self.names
+            .get(node.name as usize)
+            .map_or("<unknown>", String::as_str)
+    }
+}
+
+/// PHP execution outcome available after response delivery and cleanup.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct PhpExecutionReport {
+    /// Final PHP response status.
+    pub status_code: u16,
+    /// PHP script exit status.
+    pub exit_status: i32,
+    /// Whether PHP execution completed successfully.
+    pub php_success: bool,
+    /// Whether response delivery finalized before PHP cleanup.
+    pub finalized_early: bool,
+    /// Whether request execution or response delivery aborted.
+    pub aborted: bool,
+    /// Whether the client closed during the request.
+    pub client_closed: bool,
+    /// Whether the request deadline elapsed.
+    pub timed_out: bool,
+    /// Nanoseconds spent executing after early response finalization.
+    pub post_finish_duration_ns: Option<u64>,
+    /// Request abort classification, when present.
+    pub abort_reason: Option<PhpAbortReason>,
+    /// PHP execution messages in observation order.
+    pub messages: Vec<PhpExecutionMessage>,
+}
+
+/// Validated PHP response event delivered to a request adapter.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub enum PhpResponseEvent {
+    /// Starts the HTTP response.
+    Head {
+        /// HTTP response status code.
+        status: u16,
+        /// Ordered response headers.
+        headers: Vec<(String, String)>,
+        /// Shutdown state observed by the worker, when present.
+        shutdown: Option<PhpShutdownState>,
+    },
+    /// Carries one response-body chunk.
+    Body {
+        /// Response-body bytes.
+        bytes: Vec<u8>,
+    },
+    /// Preserves a semantic response flush barrier.
+    Flush,
+    /// Marks the end of HTTP response delivery.
+    ResponseEnd {
+        /// Shutdown state observed by the worker, when present.
+        shutdown: Option<PhpShutdownState>,
+    },
+    /// Stops response delivery before normal response completion.
+    ResponseAbort {
+        /// Reason response delivery stopped.
+        reason: PhpAbortReason,
+    },
+    /// The request's function-call tree, when tracing recorded one.
+    ///
+    /// Arrives after the response frames and before `RequestDone`, so a
+    /// consumer has already finished with the response body.
+    Trace {
+        /// The recorded tree.
+        trace: PhpTrace,
+    },
+    /// Marks completion of post-response PHP cleanup.
+    RequestDone {
+        /// Serializable PHP execution outcome.
+        report: PhpExecutionReport,
+        /// Shutdown state observed by the worker, when present.
+        shutdown: Option<PhpShutdownState>,
+    },
+}
+
+impl PhpResponseEvent {
+    fn from_frame(frame: &WorkerResponseFrame) -> Self {
+        match frame {
+            WorkerResponseFrame::Head {
+                status,
+                headers,
+                shutdown,
+                ..
+            } => Self::Head {
+                status: *status,
+                headers: headers.clone(),
+                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
+            },
+            WorkerResponseFrame::Body { bytes, .. } => Self::Body {
+                bytes: bytes.clone(),
+            },
+            WorkerResponseFrame::Flush { .. } => Self::Flush,
+            WorkerResponseFrame::ResponseEnd { shutdown, .. } => Self::ResponseEnd {
+                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
+            },
+            WorkerResponseFrame::ResponseAbort { reason, .. } => Self::ResponseAbort {
+                reason: PhpAbortReason::from_wire(*reason),
+            },
+            WorkerResponseFrame::Trace {
+                names,
+                nodes,
+                dropped,
+                ..
+            } => Self::Trace {
+                trace: PhpTrace {
+                    names: names.clone(),
+                    nodes: nodes
+                        .iter()
+                        .map(|node| PhpTraceNode {
+                            parent: node.parent,
+                            name: node.name,
+                            elapsed_ns: node.elapsed_ns,
+                            depth: node.depth,
+                        })
+                        .collect(),
+                    dropped: *dropped,
+                },
+            },
+            WorkerResponseFrame::RequestDone {
+                report, shutdown, ..
+            } => Self::RequestDone {
+                report: PhpExecutionReport::from_wire(report),
+                shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
+            },
+        }
+    }
+}
+
+impl PhpShutdownState {
+    pub(crate) fn from_wire(value: &ripht_php_worker::ShutdownRelay) -> Self {
+        Self {
+            reason: value.reason.clone(),
+            source: value.source.clone(),
+            graceful_remaining_ns: value.graceful_remaining_ns,
+            hard_remaining_ns: value.hard_remaining_ns,
+            cancel: value.cancel,
+            force: value.force,
+        }
+    }
+}
+
+impl PhpAbortReason {
+    pub(crate) fn from_wire(value: ripht_php_worker::WorkerAbortReason) -> Self {
+        match value {
+            ripht_php_worker::WorkerAbortReason::ClientClosed => Self::ClientClosed,
+            ripht_php_worker::WorkerAbortReason::SinkFailure => Self::SinkFailure,
+            ripht_php_worker::WorkerAbortReason::HostAbort => Self::HostAbort,
+            ripht_php_worker::WorkerAbortReason::DeadlineExceeded => Self::DeadlineExceeded,
+        }
+    }
+}
+
+impl PhpMessageLevel {
+    pub(crate) fn from_wire(value: ripht_php_worker::WorkerMessageLevel) -> Self {
+        match value {
+            ripht_php_worker::WorkerMessageLevel::Emergency => Self::Emergency,
+            ripht_php_worker::WorkerMessageLevel::Alert => Self::Alert,
+            ripht_php_worker::WorkerMessageLevel::Critical => Self::Critical,
+            ripht_php_worker::WorkerMessageLevel::Error => Self::Error,
+            ripht_php_worker::WorkerMessageLevel::Warning => Self::Warning,
+            ripht_php_worker::WorkerMessageLevel::Notice => Self::Notice,
+            ripht_php_worker::WorkerMessageLevel::Info => Self::Info,
+            ripht_php_worker::WorkerMessageLevel::Debug => Self::Debug,
+        }
+    }
+}
+
+impl PhpExecutionReport {
+    pub(crate) fn from_wire(value: &ripht_php_worker::WorkerExecutionReport) -> Self {
+        Self {
+            status_code: value.status_code,
+            exit_status: value.exit_status,
+            php_success: value.php_success,
+            finalized_early: value.finalized_early,
+            aborted: value.aborted,
+            client_closed: value.client_closed,
+            timed_out: value.timed_out,
+            post_finish_duration_ns: value.post_finish_duration_ns,
+            abort_reason: value.abort_reason.map(PhpAbortReason::from_wire),
+            messages: value
+                .messages
+                .iter()
+                .map(|message| PhpExecutionMessage {
+                    level: PhpMessageLevel::from_wire(message.level),
+                    message: message.message.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Advanced host seam: turns one PHP request into a worker payload and its
+/// validated PHP response events into a response.
+///
+/// One adapter instance handles one request (the factory you give
+/// [`host_router`](crate::host_router) is called per request). The host
+/// drives it in a fixed order:
+///
+/// ```text
+/// project(request) → payload            once
+/// [control(sender)]                     once, only if accepts_control()
+/// emit(&event)                          per validated event, in order
+/// finish() → response                   once, after RequestDone
+/// ```
+///
+/// Events arriving at `emit` are already identity- and sequence-validated:
+/// `Head`, `Body`* (with `Flush` possibly interleaved), then
+/// `ResponseEnd` — the complete-the-HTTP-response signal while worker
+/// cleanup continues — or `ResponseAbort` on failure, then `RequestDone`.
+/// Handle the frames you care about and ignore the rest.
+///
+/// # Examples
+///
+/// An adapter that forwards the request as JSON and collects the body:
+///
+/// ```no_run
+/// use ripht_host::{DynamicRequest, PhpResponseEvent, RuntimeAdapter, RuntimeError};
+///
+/// #[derive(Default)]
+/// struct Collect(Vec<u8>);
+///
+/// impl RuntimeAdapter<DynamicRequest> for Collect {
+///     type Payload = serde_json::Value;
+///     type Response = Vec<u8>;
+///
+///     fn project(&mut self, req: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+///         Ok(serde_json::json!({ "path": req.path }))
+///     }
+///     fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
+///         if let PhpResponseEvent::Body { bytes } = event {
+///             self.0.extend_from_slice(bytes);
+///         }
+///         Ok(())
+///     }
+///     fn finish(self) -> Result<Self::Response, RuntimeError> {
+///         Ok(self.0)
+///     }
+/// }
+/// ```
+pub trait RuntimeAdapter<Request>: Sized {
+    /// Serializable payload delivered to an application worker.
+    type Payload: Serialize;
+    /// Host-defined response produced after the complete PHP event sequence.
+    type Response;
+
+    /// Projects a host request into the worker payload.
+    fn project(&mut self, request: Request) -> Result<Self::Payload, RuntimeError>;
+
+    /// Reports whether this adapter consumes a cooperative control handle.
+    fn accepts_control(&self) -> bool {
+        false
+    }
+
+    /// Receives a request-bound control sender when [`Self::accepts_control`] is true.
+    fn control(&mut self, _control: WorkerRequestControl) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    /// Consumes one identity- and sequence-validated PHP response event.
+    fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError>;
+
+    /// Finishes response projection after `RequestDone`.
+    fn finish(self) -> Result<Self::Response, RuntimeError>;
+}
+
+/// Immutable host, queue, and exact-worker status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostStatus {
+    /// Current shutdown control state.
+    pub control: ControlSnapshot,
+    /// Fixed worker slots in slot order.
+    pub workers: Vec<WorkerStatus>,
+    /// Number of admitted requests awaiting a lease.
+    pub queued: usize,
+    /// Detached response-completion failures observed by the host.
+    pub background_failures: u64,
+}
+
+/// Completed shutdown state and requests not dispatched before termination.
+#[derive(Clone, Debug)]
+pub struct ShutdownOutcome {
+    /// Final stopped control state.
+    pub snapshot: ControlSnapshot,
+    /// Request identifiers abandoned by forced or deadline-driven termination.
+    pub abandoned_request_ids: Vec<u64>,
+}
+
+/// Concurrent owner of request resolution, bounded admission, and worker actors.
+///
+/// Dropping the final handle requests best-effort forced cleanup on the active
+/// Tokio runtime. Call [`Self::shutdown`] when confirmed process reaping matters.
+pub struct HostRuntime<I, P> {
+    resolver: ServeResolver,
+    admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
+    control: mpsc::Sender<ControlCommand>,
+    status: watch::Receiver<HostStatus>,
+    capacity: Arc<AdmissionCapacity>,
+    request_timeout: Duration,
+    frame_limit: usize,
+    background_failures: BackgroundFailures,
+    maintenance: mpsc::UnboundedSender<()>,
+    request_ids: AtomicU64,
+    _init: Arc<I>,
+}
+
+#[derive(Clone)]
+pub(crate) struct BackgroundFailures(Arc<AtomicU64>);
+
+impl BackgroundFailures {
+    fn new() -> Self {
+        Self(Arc::new(AtomicU64::new(0)))
+    }
+
+    pub(crate) fn record(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn count(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+pub(crate) struct AdmissionReservation {
+    permit: AdmissionPermit,
+    deadline: tokio::time::Instant,
+}
+
+impl AdmissionReservation {
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+}
+
+struct AdmissionCapacity {
+    total: usize,
+    limit: AtomicUsize,
+    used: AtomicUsize,
+}
+
+impl AdmissionCapacity {
+    fn new(total: usize) -> Arc<Self> {
+        Arc::new(Self {
+            total,
+            limit: AtomicUsize::new(total),
+            used: AtomicUsize::new(0),
+        })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Result<AdmissionPermit, RuntimeError> {
+        loop {
+            let used = self.used.load(Ordering::SeqCst);
+            if used >= self.limit.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Admission(crate::AdmissionError::QueueFull));
+            }
+            let next = used + 1;
+            if self
+                .used
+                .compare_exchange(used, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                continue;
+            }
+            if next <= self.limit.load(Ordering::SeqCst) {
+                return Ok(AdmissionPermit {
+                    capacity: Arc::clone(self),
+                });
+            }
+
+            self.used.fetch_sub(1, Ordering::SeqCst);
+            return Err(RuntimeError::Admission(crate::AdmissionError::QueueFull));
+        }
+    }
+
+    fn reconcile(&self, unavailable_workers: usize) {
+        self.limit.store(
+            self.total.saturating_sub(unavailable_workers),
+            Ordering::SeqCst,
+        );
+    }
+}
+
+struct AdmissionPermit {
+    capacity: Arc<AdmissionCapacity>,
+}
+
+impl Drop for AdmissionPermit {
+    fn drop(&mut self) {
+        let previous = self.capacity.used.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0, "admission permit count underflow");
+    }
+}
+
+/// Shared concurrent host handle used by Axum state.
+pub type SharedHostRuntime<I, P> = Arc<HostRuntime<I, P>>;
+
+impl<I, P> HostRuntime<I, P>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+{
+    /// Starts every configured slot and validates each worker handshake.
+    ///
+    /// `commands` supplies one [`WorkerCommand`](crate::WorkerCommand) per
+    /// worker slot: its length **must equal** the pool's fixed worker
+    /// count, or startup fails with
+    /// [`RuntimeError::WorkerCommandCount`](crate::RuntimeError) before
+    /// anything spawns. Each worker must complete the
+    /// `WorkerInit`/`WorkerReady` handshake within the pool's startup
+    /// timeout.
+    ///
+    /// # Errors
+    ///
+    /// [`RuntimeError::MissingCommands`](crate::RuntimeError) for an empty
+    /// command list, [`RuntimeError::TooManyCommands`](crate::RuntimeError)
+    /// past `u32::MAX`, [`RuntimeError::WorkerCommandCount`](crate::RuntimeError)
+    /// on the count mismatch; spawn, handshake, and protocol failures
+    /// surface as their respective [`RuntimeError`](crate::RuntimeError)
+    /// variants.
+    pub async fn start(
+        config: PoolConfig,
+        commands: Vec<WorkerCommand>,
+        init: I,
+        resolver: ServeResolver,
+    ) -> Result<Self, RuntimeError> {
+        let command_count =
+            u32::try_from(commands.len()).map_err(|_| RuntimeError::TooManyCommands)?;
+        let count = NonZeroU32::new(command_count).ok_or(RuntimeError::MissingCommands)?;
+        let pool = match config.workers() {
+            WorkerCount::Fixed(expected) if expected == count => {
+                WorkerPool::from_fixed(config.clone())?
+            }
+            WorkerCount::Fixed(expected) => {
+                return Err(RuntimeError::WorkerCommandCount {
+                    expected: expected.get(),
+                    actual: count.get(),
+                });
+            }
+            WorkerCount::Auto => WorkerPool::from_auto(config.clone(), || count)?,
+        };
+        let commands = commands
+            .into_iter()
+            .enumerate()
+            .map(|(slot, command)| (slot as u32, command))
+            .collect::<BTreeMap<_, _>>();
+        let init = Arc::new(init);
+        let initial_status = host_status(&pool);
+        let (status_tx, status) = watch::channel(initial_status);
+        let total_capacity = (count.get() as usize)
+            .checked_add(config.queue().get() as usize)
+            .ok_or(RuntimeError::TooManyCommands)?;
+        let capacity = AdmissionCapacity::new(total_capacity);
+        let background_failures = BackgroundFailures::new();
+        let request_timeout = config.request_timeout();
+        let (admission, admission_rx) = mpsc::unbounded_channel();
+        let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
+        let (control, control_rx) = mpsc::channel(8);
+        let (ready_tx, ready_rx) = oneshot::channel();
+
+        tokio::spawn(run_supervisor(Supervisor {
+            config,
+            pool,
+            commands,
+            init: Arc::clone(&init),
+            admission_rx,
+            maintenance_rx,
+            control_rx,
+            status_tx,
+            ready_tx,
+            capacity: Arc::clone(&capacity),
+        }));
+        ready_rx
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)??;
+
+        Ok(Self {
+            resolver,
+            admission,
+            control,
+            status,
+            capacity,
+            request_timeout,
+            frame_limit: DEFAULT_FRAME_LIMIT,
+            background_failures,
+            maintenance,
+            request_ids: AtomicU64::new(0),
+            _init: init,
+        })
+    }
+
+    /// Resolves a request without executing PHP or reading a static body.
+    pub fn resolve(&self, request: &ServeRequest) -> ServePlan {
+        self.resolver.resolve(request)
+    }
+
+    /// Projects, admits, dispatches, and completes one dynamic request.
+    pub async fn dispatch<Request, Adapter>(
+        &self,
+        request: Request,
+        adapter: Adapter,
+    ) -> Result<Adapter::Response, RuntimeError>
+    where
+        Adapter: RuntimeAdapter<Request, Payload = P> + Send,
+    {
+        let request_id = self.next_request_id()?;
+        let reservation = self.try_reserve()?;
+
+        self.dispatch_reserved(request_id, reservation, request, adapter)
+            .await
+    }
+
+    pub(crate) fn next_request_id(&self) -> Result<RequestId, RuntimeError> {
+        next_request_id(&self.request_ids)
+    }
+
+    pub(crate) fn try_reserve(&self) -> Result<AdmissionReservation, RuntimeError> {
+        if !self.status.borrow().control.admits_work() {
+            return Err(RuntimeError::Admission(crate::AdmissionError::Draining));
+        }
+        if self
+            .status
+            .borrow()
+            .workers
+            .iter()
+            .all(|worker| matches!(worker.state, WorkerState::Dead | WorkerState::Unavailable))
+        {
+            return Err(RuntimeError::WorkerUnavailable);
+        }
+        reserve_admission(&self.capacity, self.request_timeout)
+    }
+
+    pub(crate) async fn dispatch_reserved<Request, Adapter>(
+        &self,
+        request_id: RequestId,
+        reservation: AdmissionReservation,
+        request: Request,
+        adapter: Adapter,
+    ) -> Result<Adapter::Response, RuntimeError>
+    where
+        Adapter: RuntimeAdapter<Request, Payload = P> + Send,
+    {
+        let mut dispatch = self
+            .begin_dispatch_reserved(request_id, reservation, request, adapter, false, None)
+            .await?;
+        while let Some(frame) = dispatch.next_frame().await {
+            if let Err(operation) = dispatch.emit(&frame) {
+                return Err(dispatch.abort_cleanup(operation).await);
+            }
+        }
+
+        dispatch.finish().await
+    }
+
+    pub(crate) async fn begin_dispatch_reserved<Request, Adapter>(
+        &self,
+        request_id: RequestId,
+        reservation: AdmissionReservation,
+        request: Request,
+        mut adapter: Adapter,
+        require_control: bool,
+        observer: Option<AccessObserver>,
+    ) -> Result<OwnedDispatch<Request, Adapter>, RuntimeError>
+    where
+        Adapter: RuntimeAdapter<Request, Payload = P> + Send,
+    {
+        let payload = adapter.project(request)?;
+        validate_payload_size(&payload, self.frame_limit)?;
+        let (frames_tx, frames_rx) = mpsc::channel(1);
+        let (completion_tx, completion_rx) = oneshot::channel();
+        let wants_control = require_control || adapter.accepts_control();
+        let (worker_control_tx, worker_control_rx) = if wants_control {
+            let (sender, receiver) = oneshot::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let (admitted_tx, admitted_rx) = oneshot::channel();
+        let command = AdmissionCommand {
+            request_id,
+            work: Work {
+                payload,
+                frames: frames_tx,
+                cancel_tx: cancel_tx.clone(),
+                cancelled: cancel_rx,
+                completion: completion_tx,
+                worker_control: worker_control_tx,
+                observer: ObserverLease::new(observer.clone()),
+                _permit: reservation.permit,
+                deadline: reservation.deadline,
+            },
+            admitted: admitted_tx,
+        };
+
+        let mut cancellation = CancellationGuard::new(cancel_tx, self.maintenance.clone());
+        self.admission
+            .send(command)
+            .map_err(|_| RuntimeError::SupervisorClosed)?;
+        admitted_rx
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)??;
+        let mut control = None;
+        if let Some(worker_control_rx) = worker_control_rx {
+            let worker_control = match worker_control_rx.await {
+                Ok(control) => control,
+                Err(_) => {
+                    completion_rx
+                        .await
+                        .map_err(|_| RuntimeError::SupervisorClosed)??;
+
+                    return Err(RuntimeError::ControlReceiverClosed);
+                }
+            };
+            if adapter.accepts_control()
+                && let Err(operation) = adapter.control(worker_control.clone())
+            {
+                cancellation.cancel();
+                let cleanup = completion_rx
+                    .await
+                    .map_err(|_| RuntimeError::SupervisorClosed);
+
+                return match cleanup {
+                    Ok(Ok(())) => Err(operation),
+                    Ok(Err(cleanup)) | Err(cleanup) => Err(RuntimeError::Cleanup {
+                        operation: Box::new(operation),
+                        cleanup: Box::new(cleanup),
+                    }),
+                };
+            }
+            control = Some(worker_control);
+        }
+        Ok(OwnedDispatch {
+            adapter: Some(adapter),
+            frames: frames_rx,
+            completion: Some(completion_rx),
+            cancellation,
+            control,
+            observer,
+            _request: PhantomData,
+            background_failures: self.background_failures.clone(),
+        })
+    }
+
+    /// Returns a point-in-time host and worker snapshot without waiting on work.
+    pub fn status(&self) -> HostStatus {
+        let mut status = self.status.borrow().clone();
+        status.background_failures = self.background_failures.count();
+        status
+    }
+
+    /// Begins or tightens shutdown without waiting for worker termination.
+    pub async fn request_shutdown(
+        &self,
+        request: ShutdownRequest,
+    ) -> Result<ControlSnapshot, RuntimeError> {
+        let (result_tx, result_rx) = oneshot::channel();
+
+        self.control
+            .send(ControlCommand::RequestShutdown {
+                request,
+                result: result_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?;
+
+        result_rx
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?
+    }
+
+    /// Waits until all exact child processes are reaped.
+    pub async fn wait_stopped(&self) -> Result<ShutdownOutcome, RuntimeError> {
+        let (result_tx, result_rx) = oneshot::channel();
+
+        self.control
+            .send(ControlCommand::WaitStopped(result_tx))
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?;
+
+        result_rx
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?
+    }
+
+    /// Requests shutdown and waits until all exact child processes are reaped.
+    pub async fn shutdown(
+        &self,
+        request: ShutdownRequest,
+    ) -> Result<ShutdownOutcome, RuntimeError> {
+        self.request_shutdown(request).await?;
+        self.wait_stopped().await
+    }
+}
+
+fn validate_payload_size<T: Serialize + ?Sized>(
+    payload: &T,
+    limit: usize,
+) -> Result<(), RuntimeError> {
+    match validate_worker_request_size_with_limit(payload, limit) {
+        Err(ProtocolError::FrameTooLarge { length, limit }) => {
+            Err(RuntimeError::RequestPayloadTooLarge { length, limit })
+        }
+        Err(error) => Err(RuntimeError::from_wire_protocol(error)),
+        Ok(()) => Ok(()),
+    }
+}
+
+fn reserve_admission(
+    capacity: &Arc<AdmissionCapacity>,
+    timeout: Duration,
+) -> Result<AdmissionReservation, RuntimeError> {
+    let permit = capacity.try_acquire()?;
+    let deadline = crate::lifecycle::tokio_deadline_after(tokio::time::Instant::now(), timeout)
+        .map_err(|_| RuntimeError::DeadlineOverflow(crate::TimeoutPhase::Request))?;
+
+    Ok(AdmissionReservation { permit, deadline })
+}
+
+struct CancellationGuard {
+    sender: watch::Sender<bool>,
+    maintenance: mpsc::UnboundedSender<()>,
+    armed: bool,
+}
+
+impl CancellationGuard {
+    fn new(sender: watch::Sender<bool>, maintenance: mpsc::UnboundedSender<()>) -> Self {
+        Self {
+            sender,
+            maintenance,
+            armed: true,
+        }
+    }
+
+    fn cancel(&mut self) {
+        let _ = self.sender.send(true);
+        let _ = self.maintenance.send(());
+        self.armed = false;
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancellationGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.sender.send(true);
+            let _ = self.maintenance.send(());
+        }
+    }
+}
+
+pub(crate) struct OwnedDispatch<Request, Adapter> {
+    adapter: Option<Adapter>,
+    frames: mpsc::Receiver<WorkerResponseFrame>,
+    completion: Option<oneshot::Receiver<Result<(), RuntimeError>>>,
+    cancellation: CancellationGuard,
+    control: Option<WorkerRequestControl>,
+    observer: Option<AccessObserver>,
+    _request: PhantomData<fn(Request)>,
+    background_failures: BackgroundFailures,
+}
+
+impl<Request, Adapter> OwnedDispatch<Request, Adapter>
+where
+    Adapter: RuntimeAdapter<Request>,
+{
+    pub(crate) async fn next_frame(&mut self) -> Option<WorkerResponseFrame> {
+        self.frames.recv().await
+    }
+
+    pub(crate) fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
+        let event = PhpResponseEvent::from_frame(frame);
+        if let Some(observer) = &self.observer {
+            observer.observe_php_event(&event);
+        }
+        let result = self
+            .adapter
+            .as_mut()
+            .expect("owned dispatch adapter")
+            .emit(&event);
+        if let Err(error) = &result
+            && let Some(observer) = &self.observer
+        {
+            observer.mark_runtime_error(error);
+        }
+        result
+    }
+
+    pub(crate) fn control(&self) -> Option<WorkerRequestControl> {
+        self.control.clone()
+    }
+
+    pub(crate) fn mark_runtime_error(&self, error: &RuntimeError) {
+        if let Some(observer) = &self.observer {
+            observer.mark_runtime_error(error);
+        }
+    }
+
+    pub(crate) fn background_failures(&self) -> BackgroundFailures {
+        self.background_failures.clone()
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<Adapter::Response, RuntimeError> {
+        if let Err(error) = self.await_completion().await {
+            if let Some(observer) = &self.observer {
+                observer.mark_runtime_error(&error);
+                observer.mark_php_terminal();
+            }
+            return Err(error);
+        }
+        self.cancellation.disarm();
+        let result = self
+            .adapter
+            .take()
+            .expect("owned dispatch adapter")
+            .finish();
+        if let Err(error) = &result
+            && let Some(observer) = &self.observer
+        {
+            observer.mark_runtime_error(error);
+        }
+        if let Some(observer) = &self.observer {
+            observer.mark_php_terminal();
+        }
+        result
+    }
+
+    pub(crate) async fn abort_cleanup(mut self, operation: RuntimeError) -> RuntimeError {
+        self.cancellation.cancel();
+        let result = match self.await_completion().await {
+            Ok(()) => operation,
+            Err(cleanup) => RuntimeError::Cleanup {
+                operation: Box::new(operation),
+                cleanup: Box::new(cleanup),
+            },
+        };
+        if let Some(observer) = &self.observer {
+            observer.mark_runtime_error(&result);
+            observer.mark_php_terminal();
+        }
+        result
+    }
+
+    async fn await_completion(&mut self) -> Result<(), RuntimeError> {
+        self.completion
+            .take()
+            .expect("owned dispatch completion")
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?
+    }
+}
+
+struct Work<P> {
+    payload: P,
+    frames: mpsc::Sender<WorkerResponseFrame>,
+    cancel_tx: watch::Sender<bool>,
+    cancelled: watch::Receiver<bool>,
+    completion: oneshot::Sender<Result<(), RuntimeError>>,
+    worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
+    observer: ObserverLease,
+    _permit: AdmissionPermit,
+    deadline: tokio::time::Instant,
+}
+
+struct AdmissionCommand<P> {
+    request_id: RequestId,
+    work: Work<P>,
+    admitted: oneshot::Sender<Result<u64, RuntimeError>>,
+}
+
+enum ShutdownCompletion {
+    Success(ShutdownOutcome),
+    Failure(Vec<(u32, String)>),
+}
+
+impl ShutdownCompletion {
+    fn send(&self, waiter: oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>) {
+        let result = match self {
+            Self::Success(outcome) => Ok(outcome.clone()),
+            Self::Failure(failures) => Err(RuntimeError::StopFailures(failures.clone())),
+        };
+        let _ = waiter.send(result);
+    }
+}
+
+mod slot;
+mod supervisor;
+
+use supervisor::{ControlCommand, Supervisor, host_status, run_supervisor};
+
+#[cfg(test)]
+mod tests;

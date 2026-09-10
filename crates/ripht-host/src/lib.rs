@@ -1,0 +1,133 @@
+#![warn(missing_docs)]
+
+//! PHP-first HTTP host mechanics for embedded PHP applications.
+//!
+//! This is a **library, not a runnable server** — you build a host process
+//! with it. The private `ripht-php-worker` bridge owns the framed protocol
+//! and the public `ripht-php-sapi` crate owns embedded PHP execution.
+//!
+//! # Start with a job
+//!
+//! ```text
+//! HTTP request
+//!   ├─ static asset ───────► ServeResolver ──► static_response ──► client
+//!   │
+//!   └─ dynamic request ────► host_router ────► RuntimeAdapter::project
+//!                                                    │
+//!                                                    ▼
+//!                                             HostRuntime
+//!                                                    │
+//!                                                    ▼
+//!                                            worker process pool
+//! ```
+//!
+//! The smallest useful integration is a resolver plus a static response:
+//!
+//! ```rust,no_run
+//! use std::path::Path;
+//!
+//! use axum::http::{HeaderMap, Method};
+//! use ripht_host::{
+//!     ResolverConfig, ServePlan, ServeRequest, ServeResolver, static_response,
+//! };
+//!
+//! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
+//! let resolver = ServeResolver::new(Path::new("."), &ResolverConfig::default())?;
+//! let request = ServeRequest::get("/assets/app.css");
+//!
+//! if let ServePlan::StaticFile(plan) = resolver.resolve(&request) {
+//!     let response = static_response(plan, &Method::GET, &HeaderMap::new()).await?;
+//!     println!("{}", response.status());
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For a worker-backed host, start with [`host_router`] and [`HostRuntime`].
+//! The complete runnable shape is [`examples/echo_host.rs`](https://github.com/jhavenz/ripht-host/blob/main/examples/echo_host.rs): it starts a real worker process, exposes `/_ripht/status`, and drains on Ctrl-C.
+//!
+//! Runnable walkthroughs live in `examples/`: `static_serve` (asset delivery),
+//! `echo_host` (worker-backed host, status, and shutdown), and `pool_tuning`
+//! (production pool policy).
+//!
+//! The library installs no signal handlers — SIGTERM-to-drain wiring
+//! belongs to your host process via [`HostControl`] /
+//! [`HostRuntime::shutdown`]. Await `shutdown` before dropping a runtime;
+//! Rust has no async `Drop`, and dropping a shutdown future does not reap
+//! children.
+//!
+//! The host owns PHP request routing, worker lifecycle, static assets, and
+//! shutdown policy; the SAPI crate owns the embedded engine boundary.
+
+mod access;
+#[cfg(unix)]
+pub mod child_output;
+mod config;
+mod control;
+mod forwarded;
+mod host;
+mod http;
+mod lifecycle;
+#[cfg(unix)]
+pub mod managed_service;
+mod pool;
+pub mod process;
+mod protocol;
+mod request;
+mod resolver;
+mod runtime;
+mod runtime_bundle;
+mod runtime_profile;
+#[cfg(unix)]
+pub mod service_endpoint;
+mod worker;
+mod worker_memory;
+
+pub use config::{
+    HiddenFiles, PoolConfig, PoolConfigBuilder, PoolConfigError, PrecompressedEncoding,
+    ResolverConfig, RestartPolicy, ServeMode, SymlinkPolicy, WorkerCount, WorkerMemoryPolicy,
+    WorkerMemoryPolicyError,
+};
+pub use control::{
+    ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
+    ShutdownRequestError,
+};
+pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
+pub use host::{
+    HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
+    PhpMessageLevel, PhpResponseEvent, PhpShutdownState, RuntimeAdapter, SharedHostRuntime,
+    ShutdownOutcome,
+};
+pub use http::{
+    DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
+    host_router, static_response,
+};
+pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
+pub use pool::{
+    AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
+    WorkerExit, WorkerPool, WorkerState, WorkerStatus,
+};
+pub use protocol::{
+    WorkerControlAction, WorkerIdentityFacts, WorkerProtocolError, WorkerRuntimeIdentity,
+    WorkerRuntimeIdentityError,
+};
+pub use request::{ConnectionMetadata, PhpRequestPayload, RequestProjectionError, project_request};
+pub use resolver::{
+    PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
+};
+pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
+pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
+pub use runtime_profile::{
+    ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
+    ExtensionNameError, ExtensionResolutionError, ExtensionSource,
+    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
+    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+};
+
+/// Compiles every README code block as a doctest so the published
+/// quick-start can never drift from the real API. `no_run` blocks
+/// compile-check without executing.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}

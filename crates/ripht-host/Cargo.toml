@@ -1,0 +1,123 @@
+[package]
+name = "ripht-host"
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.95"
+description = "PHP-first HTTP host and worker-pool runtime for embedded PHP applications"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/jhavenz/ripht-host"
+homepage = "https://github.com/jhavenz/ripht-host"
+documentation = "https://docs.rs/ripht-host"
+keywords = ["php", "http", "server", "worker-pool", "ripht"]
+categories = ["web-programming::http-server"]
+exclude = [
+    ".cargo/config.toml",
+    "tests/**",
+    "src/bin/ripht-host-smoke.rs",
+    "log/**",
+]
+
+[workspace]
+members = [".", "xtask"]
+resolver = "3"
+
+[workspace.dependencies]
+axum = "0.8"
+cap-fs-ext = "4.0"
+cap-std = "4.0"
+cargo_metadata = "0.23"
+command-group = { version = "5.0.1", features = ["with-tokio"] }
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.5"
+getrandom = "0.4"
+http = "1.4"
+http-body = "1.0"
+http-body-util = "0.1"
+http-range = "0.1"
+httpdate = "1.0"
+httparse = "1.10"
+libc = "0.2"
+mime = "0.3"
+mime_guess = "2.0"
+nix = { version = "0.31.3", default-features = false, features = ["event", "fs", "signal"] }
+percent-encoding = "2.3"
+processkit = { version = "3.3.1", default-features = false, features = ["process-control"] }
+ripht-php-sapi = { version = "0.2.0-beta.1", path = "../ripht-php-sapi", default-features = false, features = ["http"] }
+ripht-php-worker = { version = "0.1.0", path = "../ripht-php-worker" }
+ripht-host = { version = "0.1.0-alpha.1", path = "." }
+rustix = { version = "1.1.4", default-features = false, features = ["process", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+socket2 = { version = "0.6", features = ["all"] }
+static_assertions = "1.1"
+strict-path = "0.2"
+sysinfo = { version = "0.39.6", default-features = false, features = ["system"] }
+tempfile = "3.27"
+thiserror = "2"
+tokio = "1.48"
+tokio-util = "0.7"
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tower = { version = "0.5", features = ["util"] }
+
+[dependencies]
+axum.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+clap.workspace = true
+command-group.workspace = true
+getrandom.workspace = true
+http-body.workspace = true
+http-body-util.workspace = true
+http-range.workspace = true
+httpdate.workspace = true
+http.workspace = true
+mime_guess.workspace = true
+percent-encoding.workspace = true
+processkit.workspace = true
+ripht-php-sapi.workspace = true
+ripht-php-worker.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+strict-path.workspace = true
+sysinfo.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { workspace = true, features = ["io"] }
+tokio-stream.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tower.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+nix.workspace = true
+socket2.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
+[dev-dependencies]
+static_assertions.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[[test]]
+name = "request_map"
+path = "tests/request_map.rs"
+harness = false
+
+[[test]]
+name = "process_events"
+path = "tests/process_events.rs"
+harness = false
+
+[[test]]
+name = "process_capabilities"
+path = "tests/process_capabilities.rs"
+harness = false

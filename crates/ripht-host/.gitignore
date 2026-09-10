@@ -1,0 +1,9 @@
+.*
+*.md
+target/
+log/
+
+!.gitignore
+!.cargo/
+!.github/
+.cargo/*
