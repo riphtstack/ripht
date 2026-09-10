@@ -12,9 +12,9 @@ use thiserror::Error;
 #[cfg(feature = "tracing")]
 use tracing::{debug, error, trace};
 
+use super::SapiError;
 use super::response::StreamingResponseSink;
 use super::server_context::ServerContext;
-use super::SapiError;
 use super::{callbacks, ffi};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
@@ -47,7 +47,9 @@ pub enum ExecutionError {
     ControlAlreadyUsed,
 
     /// The engine was shut down for this process.
-    #[error("PHP engine has been shut down; the non-ZTS engine cannot restart in this process")]
+    #[error(
+        "PHP engine has been shut down; the non-ZTS engine cannot restart in this process"
+    )]
     ShutDown,
 
     /// The call came from the wrong thread — see the crate docs' thread
@@ -448,25 +450,29 @@ impl<'sapi> Executor<'sapi> {
 
     /// Populates `sapi_globals.request_info` from the server context.
     unsafe fn setup_globals(ctx: &ServerContext) {
-        ffi::sapi_globals
-            .request_info
-            .request_method = ctx.request_method_ptr();
+        // SAFETY: The caller holds exclusive NTS engine access, and `ctx`
+        // outlives the request interval in which PHP reads these pointers.
+        unsafe {
+            ffi::sapi_globals
+                .request_info
+                .request_method = ctx.request_method_ptr();
 
-        ffi::sapi_globals
-            .request_info
-            .content_type = ctx.content_type_ptr();
+            ffi::sapi_globals
+                .request_info
+                .content_type = ctx.content_type_ptr();
 
-        ffi::sapi_globals
-            .request_info
-            .content_length = ctx.post_data.len() as i64;
+            ffi::sapi_globals
+                .request_info
+                .content_length = ctx.post_data.len() as i64;
 
-        ffi::sapi_globals
-            .request_info
-            .query_string = ctx.query_string_ptr();
+            ffi::sapi_globals
+                .request_info
+                .query_string = ctx.query_string_ptr();
 
-        ffi::sapi_globals
-            .sapi_headers
-            .http_response_code = 200;
+            ffi::sapi_globals
+                .sapi_headers
+                .http_response_code = 200;
+        }
     }
 
     /// Runs the PHP script via `php_execute_script`.
@@ -482,44 +488,56 @@ impl<'sapi> Executor<'sapi> {
     /// executor's Rust frames; the failure mode is process-fatal, matching
     /// embed-SAPI norms for out-of-memory during request setup.
     unsafe fn run_script(script_cstr: &CString) -> i32 {
-        // The engine may have migrated to this thread between requests; the
-        // stack-limit detector's bounds must describe the executing thread.
-        ffi::ripht_sapi_refresh_stack_limits();
+        // SAFETY: The caller owns the initialized engine and active request.
+        // `script_cstr` and the stack-local file handle live through every
+        // synchronous PHP call below.
+        unsafe {
+            // The engine may have migrated to this thread between requests; the
+            // stack-limit detector's bounds must describe the executing thread.
+            ffi::ripht_sapi_refresh_stack_limits();
 
-        let mut file_handle = ffi::zend_file_handle::default();
-        ffi::zend_stream_init_filename(&mut file_handle, script_cstr.as_ptr());
-        file_handle.primary_script = 1;
-        ffi::ripht_sapi_set_skip_shebang(1);
+            let mut file_handle = ffi::zend_file_handle::default();
+            ffi::zend_stream_init_filename(
+                &mut file_handle,
+                script_cstr.as_ptr(),
+            );
+            file_handle.primary_script = 1;
+            ffi::ripht_sapi_set_skip_shebang(1);
 
-        // Match PHP CLI: execute primary scripts from the caller's directory.
-        ffi::ripht_sapi_disable_script_chdir();
+            // Match PHP CLI: execute primary scripts from the caller's directory.
+            ffi::ripht_sapi_disable_script_chdir();
 
-        let handoff = super::EngineHandoff::begin();
-        let exec_result = ffi::php_execute_script(&mut file_handle);
-        drop(handoff);
-        ffi::zend_destroy_file_handle(&mut file_handle);
-        exec_result
+            let handoff = super::EngineHandoff::begin();
+            let exec_result = ffi::php_execute_script(&mut file_handle);
+            drop(handoff);
+            ffi::zend_destroy_file_handle(&mut file_handle);
+            exec_result
+        }
     }
 
     /// Clears request-related pointers to prevent stale access between requests.
     unsafe fn cleanup_globals() {
-        ffi::sapi_globals.server_context = std::ptr::null_mut();
+        // SAFETY: The caller holds exclusive NTS engine access after request
+        // shutdown, so no PHP code can concurrently read these globals.
+        unsafe {
+            ffi::sapi_globals.server_context = std::ptr::null_mut();
 
-        ffi::sapi_globals
-            .request_info
-            .content_type = std::ptr::null();
+            ffi::sapi_globals
+                .request_info
+                .content_type = std::ptr::null();
 
-        ffi::sapi_globals
-            .request_info
-            .query_string = std::ptr::null_mut();
+            ffi::sapi_globals
+                .request_info
+                .query_string = std::ptr::null_mut();
 
-        ffi::sapi_globals
-            .request_info
-            .cookie_data = std::ptr::null_mut();
+            ffi::sapi_globals
+                .request_info
+                .cookie_data = std::ptr::null_mut();
 
-        ffi::sapi_globals
-            .request_info
-            .request_method = std::ptr::null();
+            ffi::sapi_globals
+                .request_info
+                .request_method = std::ptr::null();
+        }
     }
 
     /// Applies per-request INI overrides from the server context.
@@ -533,56 +551,69 @@ impl<'sapi> Executor<'sapi> {
     unsafe fn apply_ini_overrides(
         ctx: &ServerContext,
     ) -> Result<(), ExecutionError> {
-        if ctx.ini_overrides.is_empty() {
-            return Ok(());
-        }
-
-        let init = ffi::zend_string_init_interned.expect("PHP not initialized");
-
-        for (key, value) in &ctx.ini_overrides {
-            let failed_key = || ExecutionError::IniOverrideFailed {
-                key: key
-                    .to_string_lossy()
-                    .into_owned(),
-            };
-
-            // SAFETY: Create an interned zend_string for the INI key.
-            // CString::as_ptr() returns a valid null-terminated string.
-            let name = init(key.as_ptr(), key.as_bytes().len(), false);
-            if name.is_null() {
-                return Err(failed_key());
+        // SAFETY: The caller holds the initialized engine during an active
+        // request. PHP consumes each borrowed key and value synchronously.
+        unsafe {
+            if ctx.ini_overrides.is_empty() {
+                return Ok(());
             }
 
-            // SAFETY: zend_alter_ini_entry_chars modifies PHP's INI settings.
-            // This is safe to call after php_request_startup().
-            // ZEND_INI_USER | ZEND_INI_SYSTEM allows changing most settings.
-            // ZEND_INI_STAGE_RUNTIME indicates we're in script execution.
-            let result = ffi::zend_alter_ini_entry_chars(
-                name,
-                value.as_ptr(),
-                value.as_bytes().len(),
-                ffi::ZEND_INI_USER | ffi::ZEND_INI_SYSTEM,
-                ffi::ZEND_INI_STAGE_RUNTIME,
-            );
+            let init =
+                ffi::zend_string_init_interned.expect("PHP not initialized");
 
-            if result != ffi::SUCCESS {
-                return Err(failed_key());
+            for (key, value) in &ctx.ini_overrides {
+                let failed_key = || ExecutionError::IniOverrideFailed {
+                    key: key
+                        .to_string_lossy()
+                        .into_owned(),
+                };
+
+                // SAFETY: Create an interned zend_string for the INI key.
+                // CString::as_ptr() returns a valid null-terminated string.
+                let name = init(key.as_ptr(), key.as_bytes().len(), false);
+                if name.is_null() {
+                    return Err(failed_key());
+                }
+
+                // SAFETY: zend_alter_ini_entry_chars modifies PHP's INI settings.
+                // This is safe to call after php_request_startup().
+                // ZEND_INI_USER | ZEND_INI_SYSTEM allows changing most settings.
+                // ZEND_INI_STAGE_RUNTIME indicates we're in script execution.
+                let result = ffi::zend_alter_ini_entry_chars(
+                    name,
+                    value.as_ptr(),
+                    value.as_bytes().len(),
+                    ffi::ZEND_INI_USER | ffi::ZEND_INI_SYSTEM,
+                    ffi::ZEND_INI_STAGE_RUNTIME,
+                );
+
+                if result != ffi::SUCCESS {
+                    return Err(failed_key());
+                }
             }
-        }
 
-        Ok(())
+            Ok(())
+        }
     }
 
     unsafe fn register_cli_file_handles() {
-        ffi::ripht_sapi_register_cli_file_handles();
+        // SAFETY: The caller holds the initialized engine during request
+        // setup; the C shim installs PHP-owned stream handles synchronously.
+        unsafe {
+            ffi::ripht_sapi_register_cli_file_handles();
+        }
     }
 
     unsafe fn register_cli_arg_globals(ctx: &ServerContext) {
-        let Some(argv) = ctx.cli_argv() else {
-            return;
-        };
+        // SAFETY: The caller holds the active request, and `ctx` owns argv for
+        // the full duration of synchronous PHP-global registration.
+        unsafe {
+            let Some(argv) = ctx.cli_argv() else {
+                return;
+            };
 
-        callbacks::register_cli_arg_globals(argv);
+            callbacks::register_cli_arg_globals(argv);
+        }
     }
 }
 
@@ -607,34 +638,38 @@ impl RequestGuard {
     /// `ctx_ptr` must come from `Box::into_raw` and be the pointer currently
     /// stored in `sapi_globals.server_context`.
     unsafe fn new(ctx_ptr: *mut ServerContext) -> Self {
-        let resolved = super::RESOLVED_CONFIG.get();
-        let automatic_trace_sessions =
-            resolved.is_none_or(|config| config.automatic_trace_sessions);
-        let automatic_trace_node_limit = resolved.map_or(
-            super::config::DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
-            |config| config.automatic_trace_node_limit,
-        );
-        if automatic_trace_sessions {
-            // Belt-and-braces against a bailout inside a previous request's
-            // shutdown, which can skip ordinary trace release. Reset detaches
-            // every surviving Fiber before freeing any session it inherited.
-            ffi::ripht_tracer_reset();
-        }
-        let trace_session = if ffi::ripht_tracer_registered() != 0
-            && automatic_trace_sessions
-        {
-            Some(ffi::ripht_tracer_session_begin_limited(
-                automatic_trace_node_limit.get(),
-            ))
-            .filter(|session| *session != 0)
-        } else {
-            None
-        };
+        // SAFETY: The caller satisfies the pointer contract above and holds
+        // exclusive engine access while trace session state is initialized.
+        unsafe {
+            let resolved = super::RESOLVED_CONFIG.get();
+            let automatic_trace_sessions =
+                resolved.is_none_or(|config| config.automatic_trace_sessions);
+            let automatic_trace_node_limit = resolved.map_or(
+                super::config::DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
+                |config| config.automatic_trace_node_limit,
+            );
+            if automatic_trace_sessions {
+                // Belt-and-braces against a bailout inside a previous request's
+                // shutdown, which can skip ordinary trace release. Reset detaches
+                // every surviving Fiber before freeing any session it inherited.
+                ffi::ripht_tracer_reset();
+            }
+            let trace_session = if ffi::ripht_tracer_registered() != 0
+                && automatic_trace_sessions
+            {
+                Some(ffi::ripht_tracer_session_begin_limited(
+                    automatic_trace_node_limit.get(),
+                ))
+                .filter(|session| *session != 0)
+            } else {
+                None
+            };
 
-        Self {
-            ctx_ptr,
-            trace_session,
-            reset_trace_state: automatic_trace_sessions,
+            Self {
+                ctx_ptr,
+                trace_session,
+                reset_trace_state: automatic_trace_sessions,
+            }
         }
     }
 
@@ -658,28 +693,32 @@ impl RequestGuard {
         trace_session: Option<u64>,
         reset_trace_state: bool,
     ) -> (Box<ServerContext>, std::ffi::c_int) {
-        ffi::sapi_globals.post_read = 1;
-        ffi::php_request_shutdown(std::ptr::null_mut());
-        let exit_status = ffi::ripht_php_sapi_exit_status();
-        ffi::sapi_globals.server_context = std::ptr::null_mut();
+        // SAFETY: `ctx_ptr` is the unique Box allocation installed for this
+        // request. Serialized shutdown ends all PHP access before reclamation.
+        unsafe {
+            ffi::sapi_globals.post_read = 1;
+            ffi::php_request_shutdown(std::ptr::null_mut());
+            let exit_status = ffi::ripht_php_sapi_exit_status();
+            ffi::sapi_globals.server_context = std::ptr::null_mut();
 
-        // Drained *after* `php_request_shutdown`, deliberately. Destructors and
-        // `register_shutdown_function` callbacks remain inside the session, and
-        // finishing detaches every Fiber before the copied storage is released.
-        let trace = trace_session
-            .and_then(crate::execution::FunctionTrace::finish_session);
-        if reset_trace_state {
-            // Reset here rather than only before the next request: a bailout
-            // inside request shutdown can skip ordinary cleanup, and reset
-            // makes the next execution start with no attached Fiber.
-            ffi::ripht_tracer_reset();
+            // Drained *after* `php_request_shutdown`, deliberately. Destructors and
+            // `register_shutdown_function` callbacks remain inside the session, and
+            // finishing detaches every Fiber before the copied storage is released.
+            let trace = trace_session
+                .and_then(crate::execution::FunctionTrace::finish_session);
+            if reset_trace_state {
+                // Reset here rather than only before the next request: a bailout
+                // inside request shutdown can skip ordinary cleanup, and reset
+                // makes the next execution start with no attached Fiber.
+                ffi::ripht_tracer_reset();
+            }
+
+            let mut server_ctx = Box::from_raw(ctx_ptr);
+            server_ctx.trace = trace;
+            Executor::cleanup_globals();
+
+            (server_ctx, exit_status)
         }
-
-        let mut server_ctx = Box::from_raw(ctx_ptr);
-        server_ctx.trace = trace;
-        Executor::cleanup_globals();
-
-        (server_ctx, exit_status)
     }
 }
 
@@ -750,25 +789,35 @@ mod tests {
 
             Executor::cleanup_globals();
 
-            assert!(ffi::sapi_globals
-                .server_context
-                .is_null());
-            assert!(ffi::sapi_globals
-                .request_info
-                .request_method
-                .is_null());
-            assert!(ffi::sapi_globals
-                .request_info
-                .content_type
-                .is_null());
-            assert!(ffi::sapi_globals
-                .request_info
-                .query_string
-                .is_null());
-            assert!(ffi::sapi_globals
-                .request_info
-                .cookie_data
-                .is_null());
+            assert!(
+                ffi::sapi_globals
+                    .server_context
+                    .is_null()
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .request_method
+                    .is_null()
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .content_type
+                    .is_null()
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .query_string
+                    .is_null()
+            );
+            assert!(
+                ffi::sapi_globals
+                    .request_info
+                    .cookie_data
+                    .is_null()
+            );
         }
     }
 }

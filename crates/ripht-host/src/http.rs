@@ -41,12 +41,12 @@ use tokio_util::io::ReaderStream;
 
 use crate::access::{AccessObserver, ObservedBody, RouteKind};
 use crate::host::OwnedDispatch;
-use crate::protocol::{WorkerControlAction, WorkerResponseFrame};
 use crate::runtime::NoDelayTcpListener;
 use crate::{
     AdmissionError, HostStatus, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
     SharedHostRuntime, StaticPlan, SymlinkPolicy,
 };
+use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
 
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 /// The router's default retained-response ceiling.
@@ -55,7 +55,6 @@ const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 /// router that buffers more than a worker will send, or less, turns one side's
 /// limit into the other's truncation — and a shared constant is the only way
 /// that agreement survives someone changing one of them.
-const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = ripht_php_worker::DEFAULT_RESPONSE_BUFFER_LIMIT;
 /// Renders the status document a host serves at its status path.
 ///
 /// The engine owns the route and the engine's own default document. A host

@@ -1,8 +1,8 @@
 #![warn(missing_docs)]
 
-//! The worker side of Ripht: the protocol, and the process that speaks it.
+//! The PHP worker process that speaks the shared Ripht protocol.
 //!
-//! The crate validates request frames, projects public SAPI request types, and
+//! The crate consumes validated request frames, projects public SAPI request types, and
 //! maps response, control, and completion-report events into protocol frames.
 //! It also runs the worker itself — [`PhpWorker`] owns the handshake, the
 //! frame loop, the descriptor arrangement that keeps PHP output out of the
@@ -14,8 +14,6 @@
 //! must do identically no matter who wrote it — which is why the loop lives
 //! here rather than being rewritten by each consumer.
 
-pub mod protocol;
-pub mod request;
 mod worker;
 mod worker_input;
 mod worker_response;
@@ -30,11 +28,7 @@ use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use ripht_php_sapi::{ExecutionContext, WebRequest, WebRequestError};
 use thiserror::Error;
 
-pub use protocol::*;
-pub use request::{
-    ConnectionMetadata, PHP_REQUEST_FRAME_VERSION, PhpRequestFrame, PhpRequestFrameError,
-    PhpRequestParts,
-};
+pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
     is_worker_process,
@@ -845,9 +839,8 @@ mod tests {
 
     fn server_var<'a>(context: &'a ExecutionContext, name: &str) -> Option<&'a str> {
         context
-            .server_vars
-            .iter()
-            .find_map(|(key, value)| (key == name).then_some(value.as_str()))
+            .server_vars()
+            .find_map(|(key, value)| (key == name).then_some(value))
     }
 
     #[test]
@@ -886,11 +879,8 @@ mod tests {
         assert_eq!(server_var(&context, "CONTENT_LENGTH"), Some("2"));
         assert_eq!(
             context
-                .server_vars
-                .iter()
-                .filter_map(|(name, value)| {
-                    (name == "HTTP_X_FEATURE").then_some(value.as_str())
-                })
+                .server_vars()
+                .filter_map(|(name, value)| { (name == "HTTP_X_FEATURE").then_some(value) })
                 .collect::<Vec<_>>(),
             ["first, second"]
         );

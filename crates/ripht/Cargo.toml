@@ -1,0 +1,26 @@
+[package]
+name = "ripht"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Public facade for embedded PHP execution and serving"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+documentation = "https://docs.rs/ripht"
+keywords = ["php", "embed", "server", "runtime"]
+categories = ["web-programming"]
+
+[features]
+default = ["run", "runtime"]
+run = ["dep:ripht-php-sapi"]
+runtime = ["dep:ripht-runtime-manifest"]
+serve = ["run", "runtime", "dep:ripht-host", "dep:ripht-php-worker"]
+bundle = ["runtime", "dep:ripht-host"]
+full = ["run", "runtime", "serve", "bundle"]
+
+[dependencies]
+ripht-host = { workspace = true, optional = true }
+ripht-php-sapi = { workspace = true, optional = true }
+ripht-php-worker = { workspace = true, optional = true }
+ripht-runtime-manifest = { workspace = true, optional = true }

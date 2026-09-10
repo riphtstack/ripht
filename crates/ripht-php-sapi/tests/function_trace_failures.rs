@@ -1,5 +1,7 @@
 //! Feature-gated allocation-failure and cleanup proofs for Fiber tracing.
 
+mod support;
+
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -8,7 +10,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeError, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    native, CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns,
+    CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns, native,
 };
 
 unsafe extern "C" {
@@ -235,12 +237,6 @@ fn begin_case() -> (MutexGuard<'static, ()>, RiphtSapi) {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = RiphtSapi::configure(
-        SapiConfig::new()
-            .function_tracing(true)
-            .automatic_trace_sessions(false)
-            .native_functions(trace_native_functions()),
-    );
     let php = RiphtSapi::try_instance().expect("engine failed to start");
 
     // SAFETY: this binary's lock excludes concurrent requests and test-hook
@@ -254,6 +250,17 @@ fn begin_case() -> (MutexGuard<'static, ()>, RiphtSapi) {
         .expect("patterns");
 
     (guard, php)
+}
+
+fn configure_engine() {
+    native::configure(
+        SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(true)
+            .automatic_trace_sessions(false),
+        trace_native_functions(),
+    )
+    .expect("carrier configuration must precede engine initialization");
 }
 
 fn run_fixture(php: &RiphtSapi, name: &str) -> String {
@@ -276,7 +283,6 @@ fn run_fixture(php: &RiphtSapi, name: &str) -> String {
     result.body_string()
 }
 
-#[test]
 fn stack_allocation_failure_counts_each_lost_call() {
     let (_guard, php) = begin_case();
 
@@ -287,7 +293,6 @@ fn stack_allocation_failure_counts_each_lost_call() {
     assert_storage_metrics(1, 1, 1, 0);
 }
 
-#[test]
 fn ancestor_allocation_failure_releases_partial_storage() {
     let (_guard, php) = begin_case();
 
@@ -298,7 +303,6 @@ fn ancestor_allocation_failure_releases_partial_storage() {
     assert_storage_metrics(1, 1, 1, 0);
 }
 
-#[test]
 fn repeated_callbacks_on_failed_storage_report_every_loss() {
     let (_guard, php) = begin_case();
 
@@ -309,7 +313,6 @@ fn repeated_callbacks_on_failed_storage_report_every_loss() {
     assert_storage_metrics(2, 2, 2, 0);
 }
 
-#[test]
 fn destroying_failed_fiber_keeps_session_usable() {
     let (_guard, php) = begin_case();
 
@@ -320,7 +323,6 @@ fn destroying_failed_fiber_keeps_session_usable() {
     assert_storage_metrics(2, 2, 1, 0);
 }
 
-#[test]
 fn finish_detaches_a_suspended_failed_fiber() {
     let (_guard, php) = begin_case();
 
@@ -331,7 +333,6 @@ fn finish_detaches_a_suspended_failed_fiber() {
     assert_storage_metrics(3, 3, 1, 0);
 }
 
-#[test]
 fn discard_detaches_a_suspended_failed_fiber() {
     let (_guard, php) = begin_case();
 
@@ -342,7 +343,6 @@ fn discard_detaches_a_suspended_failed_fiber() {
     assert_storage_metrics(3, 3, 1, 0);
 }
 
-#[test]
 fn reset_detaches_a_suspended_failed_fiber() {
     let (_guard, php) = begin_case();
 
@@ -353,7 +353,6 @@ fn reset_detaches_a_suspended_failed_fiber() {
     assert_storage_metrics(3, 3, 1, 0);
 }
 
-#[test]
 fn reset_releases_a_stranded_recording_session() {
     let (_guard, php) = begin_case();
 
@@ -386,4 +385,49 @@ fn assert_storage_metrics(
         );
         assert_eq!(ripht_tracer_test_fiber_storage_live_blocks(), live_blocks);
     }
+}
+
+static CARRIER_CASES: &[support::Case] = &[
+    (
+        "stack_allocation_failure_counts_each_lost_call",
+        stack_allocation_failure_counts_each_lost_call,
+    ),
+    (
+        "ancestor_allocation_failure_releases_partial_storage",
+        ancestor_allocation_failure_releases_partial_storage,
+    ),
+    (
+        "repeated_callbacks_on_failed_storage_report_every_loss",
+        repeated_callbacks_on_failed_storage_report_every_loss,
+    ),
+    (
+        "destroying_failed_fiber_keeps_session_usable",
+        destroying_failed_fiber_keeps_session_usable,
+    ),
+    (
+        "finish_detaches_a_suspended_failed_fiber",
+        finish_detaches_a_suspended_failed_fiber,
+    ),
+    (
+        "discard_detaches_a_suspended_failed_fiber",
+        discard_detaches_a_suspended_failed_fiber,
+    ),
+    (
+        "reset_detaches_a_suspended_failed_fiber",
+        reset_detaches_a_suspended_failed_fiber,
+    ),
+    (
+        "reset_releases_a_stranded_recording_session",
+        reset_releases_a_stranded_recording_session,
+    ),
+];
+
+#[test]
+fn function_trace_failures_cases_run_on_one_carrier() {
+    support::run_on_carrier(
+        "function_trace_failures",
+        CARRIER_CASES,
+        8,
+        configure_engine,
+    );
 }

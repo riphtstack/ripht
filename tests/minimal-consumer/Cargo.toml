@@ -1,0 +1,16 @@
+[package]
+name = "ripht-minimal-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["run", "runtime"]
+run = ["ripht/run"]
+runtime = ["ripht/runtime"]
+serve = ["ripht/serve"]
+bundle = ["ripht/bundle"]
+full = ["ripht/full"]
+
+[dependencies]
+ripht = { path = "../../crates/ripht", default-features = false }

@@ -5,10 +5,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::{
-    artifact_path, artifact_report_path, ripht_mode_adapters,
-    write_json_artifact, GauntletCase, HeaderValue, LifecycleCaseReport,
-    LifecycleEvent, LifecycleReport, ReportMetadata, RuntimeAdapter,
-    RuntimeFailure, RuntimeFailureKind, RuntimeMode, RuntimeResult,
+    GauntletCase, HeaderValue, LifecycleCaseReport, LifecycleEvent,
+    LifecycleReport, ReportMetadata, RuntimeAdapter, RuntimeFailure,
+    RuntimeFailureKind, RuntimeMode, RuntimeResult, artifact_path,
+    artifact_report_path, ripht_mode_adapters, write_json_artifact,
 };
 
 pub const RIPHT_LIFECYCLE_ARTIFACT: &str = "ripht-lifecycle.json";
@@ -884,9 +884,11 @@ mod tests {
 
         let failures = assert_php_messages(&result, &[]);
 
-        assert!(failures
-            .iter()
-            .any(|failure| failure == "expected at least one PHP message"));
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "expected at least one PHP message")
+        );
     }
 
     fn runtime_result(mode: RuntimeMode) -> RuntimeResult {

@@ -10,13 +10,15 @@
 //! The regression lives in one test binary and one test because configuration
 //! is process-global and Swoole does not support changing carrier threads.
 
+mod support;
+
 use std::collections::BTreeSet;
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ripht_php_sapi::prelude::*;
 
@@ -27,7 +29,7 @@ const STDERR_WARMUP_MARKER: &[u8] = b"ripht-stderr-warmup\n";
 const STDOUT_LOOP_MARKER: &[u8] = b"ripht-stdout-loop\n";
 const STDERR_LOOP_MARKER: &[u8] = b"ripht-stderr-loop\n";
 
-extern "C" {
+unsafe extern "C" {
     fn ripht_sapi_register_cli_file_handles();
 }
 
@@ -279,8 +281,7 @@ impl ExecutionHooks for DuplicateRegistrationHooks {
     }
 }
 
-#[test]
-fn cli_family_sapi_child() {
+fn cli_family_sapi_child_case() {
     let Ok(sapi_name) = std::env::var(CLI_FAMILY_SAPI_ENV) else {
         return;
     };
@@ -315,6 +316,18 @@ fn cli_family_sapi_child() {
     write_output_markers(STDOUT_LOOP_MARKER, STDERR_LOOP_MARKER);
 }
 
+#[test]
+fn cli_family_sapi_child() {
+    if std::env::var(CLI_FAMILY_SAPI_ENV).is_err() {
+        return;
+    }
+
+    static CASES: &[support::Case] =
+        &[("cli_family_sapi_child", cli_family_sapi_child_case)];
+
+    support::run_on_carrier("descriptor-cli-family", CASES, 1, || {});
+}
+
 fn assert_cli_family_sapi_ownership(sapi_name: &str) {
     let output = Command::new(
         std::env::current_exe().expect("test executable path is available"),
@@ -345,8 +358,7 @@ fn assert_cli_family_sapi_ownership(sapi_name: &str) {
     assert_contains_marker(&output.stderr, STDERR_LOOP_MARKER, "loop stderr");
 }
 
-#[test]
-fn serving_sapi_releases_only_invocation_owned_descriptors() {
+fn serving_sapi_releases_only_invocation_owned_descriptors_case() {
     assert_cli_family_sapi_ownership("cli");
     assert_cli_family_sapi_ownership("micro");
 
@@ -457,4 +469,14 @@ fn serving_sapi_releases_only_invocation_owned_descriptors() {
     let recovered = execute_cli(&php, script("descriptor_plain.php"));
     assert_eq!(recovered.body_string(), "plain");
     assert_table_unchanged(&booted, "the recovery request");
+}
+
+#[test]
+fn serving_sapi_releases_only_invocation_owned_descriptors() {
+    static CASES: &[support::Case] = &[(
+        "serving_sapi_releases_only_invocation_owned_descriptors",
+        serving_sapi_releases_only_invocation_owned_descriptors_case,
+    )];
+
+    support::run_on_carrier("descriptor-embed", CASES, 1, || {});
 }

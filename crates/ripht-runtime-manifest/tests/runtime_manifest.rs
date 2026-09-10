@@ -1,0 +1,1160 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
+
+use ripht_runtime_manifest::{
+    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
+    LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV,
+    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
+    archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
+    docs_rs_enabled, fallback_prefixes, generate_link_plan as generate, inspect_link_plan,
+    invalid_prefix_message, link_plan_input, missing_prefix_message, propagating_directive,
+    sapi_shim_defines, select_php_prefix, validate_runtime_prefix,
+    validate_static_runtime_contract,
+};
+
+#[test]
+fn schema_five_plan_resolves_only_the_declared_final_prefix() {
+    let prefix = prefix("valid");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
+
+    let plan = cargo_plan("macos", "aarch64", "", &prefix, &plan).expect("plan");
+    assert_eq!(plan.archives, vec![PathBuf::from("lib/libphp.a")]);
+    let directives = plan.directives;
+
+    assert!(
+        directives
+            .iter()
+            .any(|directive| directive == "rustc-link-lib=static:-bundle=php")
+    );
+    assert!(
+        !directives
+            .iter()
+            .any(|directive| directive.starts_with("rustc-link-arg=") && directive.ends_with(".a"))
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn static_php_link_owner_selects_exactly_one_emitter() {
+    assert_eq!(
+        CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV,
+        "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP"
+    );
+
+    let prefix = prefix("link-owner");
+    let plan_path = write_plan(&prefix, "macos", "aarch64", None);
+    let plan = cargo_plan("macos", "aarch64", "", &prefix, &plan_path).expect("plan");
+
+    let ripht = StaticPhpLinkOwner::from_consumer_feature(false);
+    assert_eq!(ripht.metadata_value(), "ripht");
+    assert_eq!(ripht.directives(&plan), plan.directives);
+
+    let consumer = StaticPhpLinkOwner::from_consumer_feature(true);
+    assert_eq!(consumer.metadata_value(), "consumer");
+    assert!(consumer.directives(&plan).is_empty());
+    assert_eq!(plan.archives, vec![PathBuf::from("lib/libphp.a")]);
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn linux_sapi_shim_enables_gnu_header_declarations() {
+    assert_eq!(sapi_shim_defines("linux"), &["_GNU_SOURCE"]);
+    assert!(sapi_shim_defines("macos").is_empty());
+}
+
+#[test]
+fn schema_five_macos_plan_refuses_missing_platform_link_inputs() {
+    let prefix = prefix("missing-macos-platform-inputs");
+
+    for missing in MACOS_REQUIRED_LINK_DIRECTIVES {
+        let plan = write_incomplete_macos_plan(&prefix, missing);
+        let error = match cargo_plan("macos", "aarch64", "", &prefix, &plan) {
+            Ok(_) => panic!("an incomplete macOS plan must be refused"),
+            Err(error) => error,
+        };
+
+        assert!(
+            error.contains(missing),
+            "the refusal should name {missing}: {error}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generated_macos_platform_floor_is_exactly_once() {
+    let mut directives = vec![
+        "rustc-link-lib=framework=CoreFoundation".to_string(),
+        "rustc-link-lib=dylib=z".to_string(),
+        "rustc-link-lib=framework=CoreFoundation".to_string(),
+    ];
+
+    complete_generated_platform_directives("macos", &mut directives);
+
+    for required in MACOS_REQUIRED_LINK_DIRECTIVES {
+        assert_eq!(
+            directives
+                .iter()
+                .filter(|directive| directive.as_str() == required)
+                .count(),
+            1,
+            "generated plans must carry {required} exactly once"
+        );
+    }
+}
+
+#[test]
+fn platform_validation_requires_the_target_floor() {
+    let prefix = prefix("non-macos-platform-inputs");
+    let plan = write_plan(&prefix, "linux", "x86_64", None);
+    let output = match cargo_plan("linux", "x86_64", "musl", &prefix, &plan) {
+        Ok(output) => output,
+        Err(error) => panic!("Linux plan failed: {error}"),
+    };
+
+    for macos_only in MACOS_REQUIRED_LINK_DIRECTIVES {
+        assert!(!output.directives.iter().any(|value| value == macos_only));
+    }
+    assert!(
+        output
+            .directives
+            .iter()
+            .any(|directive| directive == "rustc-link-lib=static:+whole-archive,-bundle=php")
+    );
+    assert!(
+        output
+            .directives
+            .iter()
+            .any(|directive| directive == "rustc-link-arg=-lstdc++")
+    );
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn archive_linker_args_become_propagating_link_libs() {
+    assert_eq!(
+        propagating_directive("rustc-link-arg=-Wl,-force_load,/opt/php/lib/libphp.a".to_string())
+            .expect("force_load"),
+        "rustc-link-lib=static:+whole-archive,-bundle=php"
+    );
+    assert_eq!(
+        propagating_directive("rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string())
+            .expect("plain archive"),
+        "rustc-link-lib=static:-bundle=clang_rt.osx"
+    );
+    assert_eq!(
+        propagating_directive(
+            "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive"
+                .to_string()
+        )
+        .expect("gnu whole-archive"),
+        "rustc-link-lib=static:+whole-archive,-bundle=php"
+    );
+}
+
+#[test]
+fn non_archive_directives_pass_through_unchanged() {
+    for directive in [
+        "rustc-link-arg=-pthread",
+        "rustc-link-lib=dylib=c++",
+        "rustc-link-search=native=/opt/php/lib",
+        "rustc-link-arg=/opt/php/lib/notanarchive.txt",
+    ] {
+        assert_eq!(
+            propagating_directive(directive.to_string()).expect("pass-through"),
+            directive
+        );
+    }
+}
+
+#[test]
+fn unrecognized_archive_linker_args_are_rejected() {
+    for directive in [
+        "rustc-link-arg=-Wl,--whole-archive",
+        "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a",
+        "rustc-link-arg=-Wl,--whole-archive,/opt/php/lib/libphp.a,--no-whole-archive,extra",
+        "rustc-link-arg=-Wl,/opt/php/lib/extra.a",
+    ] {
+        assert!(
+            propagating_directive(directive.to_string()).is_err(),
+            "expected rejection: {directive}"
+        );
+    }
+}
+
+#[test]
+fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
+    let message = missing_prefix_message("macos");
+    assert!(message.contains("~/.ripht/php"));
+    assert!(message.contains("~/.local/php"));
+    assert!(message.contains("/usr/local"));
+    assert!(message.contains("Getting a PHP prefix"));
+    // What a prefix must carry, not who built it. The message used to say a
+    // hand-built prefix "does not satisfy this contract", which stopped being
+    // true once the directives became derivable.
+    assert!(message.contains("bin/php-config"));
+    assert!(message.contains("lib/libphp.a"));
+
+    let invalid = invalid_prefix_message(Path::new("/tmp/bad"), "macos");
+    assert!(invalid.contains("lib/libphp.a"));
+    assert!(
+        invalid.contains("bin/php-config"),
+        "macOS should name its derivation input: {invalid}"
+    );
+    assert!(invalid.contains("Getting a PHP prefix"));
+}
+
+#[test]
+fn schema_five_plan_rejects_target_identity_mismatch() {
+    let prefix = prefix("mismatch");
+    let plan = write_plan(&prefix, "linux", "x86_64", None);
+
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn schema_five_plan_rejects_symlinked_archives() {
+    let prefix = prefix("symlink");
+    let outside = prefix.parent().expect("parent").join("outside.a");
+    fs::write(&outside, b"outside").expect("outside");
+    fs::remove_file(prefix.join("lib/libphp.a")).expect("remove archive");
+    std::os::unix::fs::symlink(&outside, prefix.join("lib/libphp.a")).expect("symlink");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
+
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+    let _ = fs::remove_file(outside);
+}
+
+#[test]
+fn schema_five_plan_rejects_tampered_directive_identity() {
+    let prefix = prefix("identity");
+    let plan = write_plan(&prefix, "macos", "aarch64", Some("0".repeat(64)));
+
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn schema_five_plan_rejects_tampered_final_prefix_archive() {
+    let prefix = prefix("archive-identity");
+    let plan = write_plan(&prefix, "macos", "aarch64", None);
+    fs::write(prefix.join("lib/libphp.a"), b"tampered").expect("tamper archive");
+
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn schema_five_plan_rejects_host_linker_paths() {
+    let prefix = prefix("host-path");
+    let mut directives = vec!["rustc-link-arg=/private/toolchain/libphp.a".to_string()];
+    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    let plan = serde_json::json!({
+        "schema_version": 5,
+        "target": {"os": "macos", "arch": "aarch64", "env": ""},
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(&prefix)}],
+        "directives": directives,
+        "directives_sha256": hash("rustc-link-arg=/private/toolchain/libphp.a\n"),
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let plan_path = prefix.join("lib").join(LINK_PLAN);
+    fs::write(&plan_path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan_path).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn schema_five_plan_rejects_undeclared_or_escaped_prefix_archives() {
+    let prefix = prefix("archive-operands");
+    let plan = write_directive_plan(&prefix, "rustc-link-arg={prefix}/lib/unlisted.a");
+
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err());
+    let escaped = write_directive_plan(&prefix, "rustc-link-arg={prefix}escape/lib/libphp.a");
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &escaped).is_err());
+    let by_name = write_directive_plan(&prefix, "rustc-link-arg=-lunlisted");
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &by_name).is_err());
+    let static_by_name = write_directive_plan(&prefix, "rustc-link-lib=static=unlisted");
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &static_by_name).is_err());
+    let bare_by_name = write_directive_plan(&prefix, "rustc-link-lib=unlisted");
+    assert!(cargo_plan("macos", "aarch64", "", &prefix, &bare_by_name).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_requires_complete_static_php_prefix() {
+    let prefix = prefix("validation");
+    assert!(validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_ok());
+    assert!(invalid_prefix_message(&prefix, "macos").contains(PHP_PREFIX_ENV));
+    assert_eq!(LINK_PLAN, "ripht-link-plan.json");
+    assert!(docs_rs_enabled(Some("1")));
+    assert!(missing_prefix_message("linux").contains(LINK_PLAN));
+
+    // A macOS prefix without a staged plan is complete when php-config can
+    // supply the directives.
+    write_php_config(&prefix, "-lz");
+    write_compiler_rt(&prefix);
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+    assert!(
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_ok(),
+        "a prefix with no staged link plan must still be usable"
+    );
+    assert_eq!(
+        fallback_prefixes("/tmp/ripht")[0],
+        PathBuf::from("/tmp/ripht/.ripht/php")
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
+    let prefix = prefix("static-runtime");
+
+    validate_static_runtime_contract(&prefix).expect("static runtime contract");
+    write_gnu_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
+    validate_static_runtime_contract(&prefix).expect("GNU long-name static runtime contract");
+
+    fs::write(
+        prefix.join("include/php/main/php_config.h"),
+        b"#undef HAVE_JIT\n",
+    )
+    .expect("replace php_config.h");
+    let error = validate_static_runtime_contract(&prefix).expect_err("HAVE_JIT must be declared");
+    assert!(error.contains("HAVE_JIT 1"), "{error}");
+
+    write_php_config_header(&prefix);
+    write_static_archive(&prefix, &["swoole_stdext.o"]);
+    let error =
+        validate_static_runtime_contract(&prefix).expect_err("the JIT object must be present");
+    assert!(error.contains("zend_jit.o"), "{error}");
+
+    write_static_archive(&prefix, &["zend_jit.o"]);
+    let error =
+        validate_static_runtime_contract(&prefix).expect_err("Swoole stdext must be present");
+    assert!(error.contains("swoole_stdext.o"), "{error}");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn static_runtime_contract_refuses_truncated_archive_members() {
+    let prefix = prefix("static-runtime-truncated");
+    let mut bytes = b"!<arch>\n".to_vec();
+    append_archive_member_header(&mut bytes, "zend_jit.o/", 1_000_000);
+    fs::write(prefix.join("lib/libphp.a"), bytes).expect("truncated archive");
+
+    let error = validate_static_runtime_contract(&prefix)
+        .expect_err("a truncated archive member must be refused");
+    assert!(error.contains("truncated member body"), "{error}");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn fallback_selection_skips_incomplete_prefixes() {
+    let incomplete = prefix("fallback-incomplete");
+    // This macOS fixture remains incomplete because libphp is missing, not
+    // because its plan source is unusable.
+    fs::remove_file(incomplete.join("lib/libphp.a")).expect("remove libphp.a");
+    let complete = prefix("fallback-complete");
+
+    let selected = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        None,
+        &[incomplete.clone(), complete.clone()],
+    )
+    .expect("complete fallback");
+
+    assert_eq!(selected.path(), complete);
+    assert!(matches!(selected.input(), LinkPlanInput::Staged(_)));
+    assert!(!selected.plan().directives.is_empty());
+    let _ = fs::remove_dir_all(incomplete);
+    let _ = fs::remove_dir_all(complete);
+}
+
+#[test]
+fn explicit_incomplete_prefix_fails_without_trying_fallbacks() {
+    let explicit = prefix("explicit-incomplete");
+    fs::remove_dir_all(explicit.join("include")).expect("remove headers");
+    let fallback = prefix("explicit-fallback");
+
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        Some(&explicit),
+        std::slice::from_ref(&fallback),
+    )
+    .expect_err("invalid explicit prefix");
+
+    assert_eq!(
+        error,
+        PrefixSelectionError::ExplicitInvalid {
+            prefix: explicit.clone(),
+            cause: PrefixValidationError::MissingHeaders,
+        }
+    );
+    let _ = fs::remove_dir_all(explicit);
+    let _ = fs::remove_dir_all(fallback);
+}
+
+#[test]
+fn prefix_selection_uses_the_target_specific_plan_source() {
+    let macos_only = prefix("target-macos-derived");
+    fs::remove_file(macos_only.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&macos_only, "-lz");
+    write_compiler_rt(&macos_only);
+
+    assert!(validate_runtime_prefix(&macos_only, "macos", "aarch64", "").is_ok());
+    assert!(matches!(
+        link_plan_input(&macos_only, "macos"),
+        Ok(LinkPlanInput::Derived)
+    ));
+    assert!(
+        validate_runtime_prefix(&macos_only, "linux", "x86_64", "musl").is_err(),
+        "Linux must not treat php-config as a link-plan source"
+    );
+
+    let linux = prefix("target-linux-staged");
+    write_plan(&linux, "linux", "x86_64", None);
+    let selected = select_php_prefix(
+        "linux",
+        "x86_64",
+        "musl",
+        None,
+        &[macos_only.clone(), linux.clone()],
+    )
+    .expect("Linux staged fallback");
+
+    assert_eq!(selected.path(), linux);
+    assert!(matches!(
+        select_php_prefix(
+            "linux",
+            "x86_64",
+            "musl",
+            Some(&macos_only),
+            std::slice::from_ref(&linux),
+        ),
+        Err(PrefixSelectionError::ExplicitInvalid { prefix, .. })
+            if prefix == macos_only
+    ));
+
+    let _ = fs::remove_dir_all(macos_only);
+    let _ = fs::remove_dir_all(linux);
+}
+
+#[test]
+fn linux_accepts_only_the_canonical_plan_name() {
+    let prefix = prefix("linux-plan-name");
+    let current = write_plan(&prefix, "linux", "x86_64", None);
+
+    let LinkPlanInput::Staged(staged) =
+        link_plan_input(&prefix, "linux").expect("current Linux plan")
+    else {
+        panic!("Linux must select a staged plan");
+    };
+    assert_eq!(staged.path(), current);
+
+    let legacy = prefix.join("lib").join("consumer-link-plan.json");
+    fs::rename(&current, &legacy).expect("legacy plan name");
+    let error = link_plan_input(&prefix, "linux").expect_err("legacy name must be refused");
+    assert!(
+        error.contains(LINK_PLAN),
+        "refusal should name the canonical plan: {error}"
+    );
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn linux_requires_a_plan_even_when_php_config_exists() {
+    let prefix = prefix("linux-plan-required");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&prefix, "-lz");
+
+    let error = validate_runtime_prefix(&prefix, "linux", "x86_64", "musl")
+        .expect_err("Linux must require its staged plan");
+
+    assert!(error.contains("RIPHT_LINK_PLAN_REQUIRED"));
+    assert!(error.contains(LINK_PLAN));
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn unsupported_targets_fail_before_prefix_or_plan_validation() {
+    let prefix = prefix("unsupported-target");
+
+    assert_eq!(
+        select_php_prefix("windows", "x86_64", "msvc", Some(&prefix), &[]),
+        Err(PrefixSelectionError::UnsupportedTarget(
+            "windows".to_string()
+        ))
+    );
+    assert!(
+        link_plan_input(&prefix, "windows")
+            .expect_err("unsupported target")
+            .contains("RIPHT_STATIC_PHP_TARGET_UNSUPPORTED")
+    );
+    let error = match cargo_plan_from_bytes(
+        "windows",
+        "x86_64",
+        "msvc",
+        &prefix,
+        b"{}",
+        "unsupported plan",
+    ) {
+        Ok(_) => panic!("unsupported plan target must fail"),
+        Err(error) => error,
+    };
+    assert!(error.contains("unsupported"));
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_validation_requires_usable_headers() {
+    let prefix = prefix("validation-contract");
+
+    // A staged plan is authoritative. Selection validates it before accepting
+    // the prefix, so a fallback may continue to a complete generation.
+    let plan = prefix.join("lib").join(LINK_PLAN);
+    let mut old_plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(&plan).expect("read plan")).expect("parse plan");
+    old_plan["schema_version"] = 3.into();
+    fs::write(
+        &plan,
+        serde_json::to_vec(&old_plan).expect("encode old plan"),
+    )
+    .expect("write old plan");
+    assert!(
+        cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
+        "a schema-3 plan must be refused when it is read"
+    );
+    assert!(
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
+        "a bad staged plan must make the prefix unusable"
+    );
+    let error = select_php_prefix("macos", "aarch64", "", Some(&prefix), &[])
+        .expect_err("a malformed explicit plan must preserve its cause");
+    assert!(matches!(
+        &error,
+        PrefixSelectionError::ExplicitInvalid {
+            cause: PrefixValidationError::InvalidLinkPlan {
+                detail,
+                ..
+            },
+            ..
+        } if detail.contains("schema 3")
+    ));
+    let PrefixSelectionError::ExplicitInvalid { cause, .. } = error else {
+        unreachable!("the malformed explicit prefix was classified above")
+    };
+    assert!(
+        cause.to_string().starts_with("RIPHT_LINK_PLAN_INVALID:"),
+        "the build diagnostic marker must remain reachable: {cause}"
+    );
+
+    // Every required header, one at a time — so a header added to the contract
+    // is automatically covered here, and one the shim needs but the contract
+    // omits cannot pass by being untested.
+    for header in REQUIRED_PHP_HEADERS {
+        write_plan(&prefix, "macos", "aarch64", None);
+        let path = prefix.join("include/php").join(header);
+        fs::remove_file(&path).expect("remove header");
+        assert!(
+            validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
+            "a prefix missing {header} must be refused by the contract, \
+             not by the C compiler halfway through the build"
+        );
+        fs::write(&path, b"header").expect("restore header");
+    }
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn prefix_without_a_plan_or_php_config_is_refused() {
+    let prefix = prefix("no-directive-source");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+
+    // Accepting this prefix defers the same rejection to the build, past the
+    // point where another fallback could have been tried — and past the point
+    // where a host has already handed it to a worker.
+    assert!(
+        validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
+        "a prefix with neither a staged plan nor bin/php-config carries no \
+         linker directives and no way to derive them"
+    );
+    let error = validate_runtime_prefix(&prefix, "macos", "aarch64", "")
+        .expect_err("runtime validation must refuse it too");
+    assert!(
+        error.contains("bin/php-config"),
+        "the refusal must name what is missing: {error}"
+    );
+
+    write_php_config(&prefix, "-lz");
+    write_compiler_rt(&prefix);
+
+    assert!(validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_ok());
+    validate_runtime_prefix(&prefix, "macos", "aarch64", "")
+        .expect("bin/php-config is enough to derive directives from");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn fallback_selection_skips_an_unusable_derived_plan() {
+    let unusable = prefix("fallback-derived-unusable");
+    fs::remove_file(unusable.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&unusable, "-lz");
+
+    let usable = prefix("fallback-derived-usable");
+    fs::remove_file(usable.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&usable, "-lz");
+    write_compiler_rt(&usable);
+
+    let selected = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        None,
+        &[unusable.clone(), usable.clone()],
+    )
+    .expect("later derivable fallback");
+
+    assert_eq!(selected.path(), usable);
+    let _ = fs::remove_dir_all(unusable);
+    let _ = fs::remove_dir_all(usable);
+}
+
+#[test]
+fn explicit_prefix_with_an_unusable_derived_plan_fails_immediately() {
+    let explicit = prefix("explicit-derived-unusable");
+    fs::remove_file(explicit.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&explicit, "-lz");
+
+    let fallback = prefix("explicit-derived-fallback");
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        Some(&explicit),
+        std::slice::from_ref(&fallback),
+    )
+    .expect_err("invalid explicit derivation");
+
+    assert!(matches!(
+        error,
+        PrefixSelectionError::ExplicitInvalid {
+            prefix,
+            cause: PrefixValidationError::LinkPlanSource(detail),
+        } if prefix == explicit
+            && detail.contains("RIPHT_LINK_PLAN_REQUIRED")
+            && detail.contains("exactly one is required")
+    ));
+    let _ = fs::remove_dir_all(explicit);
+    let _ = fs::remove_dir_all(fallback);
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_derivation_requires_an_executable_php_config() {
+    let prefix = prefix("php-config-not-executable");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+    let php_config = prefix.join("bin/php-config");
+    fs::create_dir_all(php_config.parent().expect("bin parent")).expect("bin");
+    fs::write(&php_config, "#!/bin/sh\necho '-lz'\n").expect("php-config");
+
+    let error =
+        link_plan_input(&prefix, "macos").expect_err("a non-executable php-config must be refused");
+    assert!(
+        error.contains("RIPHT_PHP_CONFIG_INVALID") && error.contains("execute"),
+        "the refusal must preserve the execution cause: {error}"
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn macos_derivation_requires_php_config_linker_output() {
+    let prefix = prefix("php-config-empty");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+    write_php_config(&prefix, "");
+
+    let error =
+        link_plan_input(&prefix, "macos").expect_err("an empty php-config result must be refused");
+    assert!(
+        error.contains("RIPHT_PHP_CONFIG_INVALID") && error.contains("no linker inputs"),
+        "the refusal must name the unusable output: {error}"
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_derivation_requires_utf8_php_config_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let prefix = prefix("php-config-non-utf8");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+    let php_config = prefix.join("bin/php-config");
+    fs::create_dir_all(php_config.parent().expect("bin parent")).expect("bin");
+    fs::write(&php_config, "#!/bin/sh\nprintf '\\377'\n").expect("php-config");
+    fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).expect("php-config mode");
+
+    let error =
+        link_plan_input(&prefix, "macos").expect_err("non-UTF-8 php-config output must be refused");
+    assert!(
+        error.contains("RIPHT_PHP_CONFIG_INVALID") && error.contains("non-UTF-8 output"),
+        "the refusal must name the unusable encoding: {error}"
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[cfg(unix)]
+#[test]
+fn macos_derivation_requires_a_successful_php_config() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let prefix = prefix("php-config-failure");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+    let php_config = prefix.join("bin/php-config");
+    fs::create_dir_all(php_config.parent().expect("bin parent")).expect("bin");
+    fs::write(&php_config, "#!/bin/sh\nexit 23\n").expect("php-config");
+    fs::set_permissions(&php_config, fs::Permissions::from_mode(0o755)).expect("php-config mode");
+
+    let error =
+        link_plan_input(&prefix, "macos").expect_err("a failing php-config must be refused");
+    assert!(
+        error.contains("RIPHT_PHP_CONFIG_INVALID") && error.contains("23"),
+        "the refusal must preserve the exit status: {error}"
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generation_refuses_a_php_config_naming_no_libraries() {
+    let prefix = prefix("empty-libs");
+    write_php_config(&prefix, "");
+    // The empty library list is the only thing wrong with this prefix, so a
+    // plan comes back rather than a different refusal.
+    fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins").expect("compiler-rt archive");
+
+    // The search path and the force-load of libphp.a are structural, so a plan
+    // derived from nothing still carries two directives and passes the
+    // contract, failing instead at link time on undefined symbols.
+    let error =
+        generate("macos", "aarch64", "", &prefix).expect_err("empty --libs must be refused");
+
+    assert!(
+        matches!(&error, GenerateError::NoLibs(_)),
+        "expected a refusal naming the prefix: {error}"
+    );
+    assert!(error.to_string().contains(&prefix.display().to_string()));
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generation_places_required_macos_link_inputs_before_compiler_rt() {
+    let prefix = prefix("generated-macos-platform-inputs");
+    write_php_config(&prefix, "-lz -lstdc++");
+    fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins").expect("compiler-rt archive");
+
+    let generated =
+        generate("macos", "aarch64", "", &prefix).expect("fresh-prefix plan generation");
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&generated).expect("generated plan JSON");
+    let directives = parsed["directives"]
+        .as_array()
+        .expect("directives array")
+        .iter()
+        .map(|value| value.as_str().expect("directive string"))
+        .collect::<Vec<_>>();
+    let compiler_rt = "rustc-link-arg={prefix}/lib/libclang_rt.osx.a";
+    let compiler_rt_index = directives
+        .iter()
+        .position(|directive| *directive == compiler_rt)
+        .expect("compiler-rt directive");
+
+    assert_eq!(
+        compiler_rt_index,
+        directives.len() - 1,
+        "compiler-rt should be the final generated directive"
+    );
+
+    for required in MACOS_REQUIRED_LINK_DIRECTIVES {
+        assert_eq!(
+            directives
+                .iter()
+                .filter(|directive| **directive == required)
+                .count(),
+            1,
+            "generated plan should contain {required} exactly once"
+        );
+        let required_index = directives
+            .iter()
+            .position(|directive| *directive == required)
+            .expect("required macOS directive");
+        assert!(
+            required_index < compiler_rt_index,
+            "{required} should precede compiler-rt"
+        );
+    }
+    cargo_plan_from_bytes(
+        "macos",
+        "aarch64",
+        "",
+        &prefix,
+        &generated,
+        "generated plan",
+    )
+    .expect("generated plan satisfies the macOS contract");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn generation_refuses_absent_or_ambiguous_compiler_rt() {
+    let prefix = prefix("compiler-rt");
+    write_php_config(&prefix, "-lz");
+
+    let error = generate("macos", "aarch64", "", &prefix)
+        .expect_err("a prefix with no compiler-rt must be refused");
+    assert!(
+        matches!(&error, GenerateError::CompilerRt { found: 0 }),
+        "expected a refusal naming the count: {error}"
+    );
+
+    for name in ["libclang_rt.osx.a", "libclang_rt.profile_osx.a"] {
+        fs::write(prefix.join("lib").join(name), b"builtins").expect("compiler-rt archive");
+    }
+
+    let error = generate("macos", "aarch64", "", &prefix)
+        .expect_err("two compiler-rt archives leave nothing to choose on");
+    assert!(
+        matches!(&error, GenerateError::CompilerRt { found: 2 }),
+        "expected a refusal naming the count: {error}"
+    );
+
+    fs::remove_file(prefix.join("lib/libclang_rt.profile_osx.a"))
+        .expect("remove the second archive");
+    generate("macos", "aarch64", "", &prefix)
+        .expect("exactly one compiler-rt archive is the answerable case");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn an_archive_whose_name_will_not_decode_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let error = archive_name(OsStr::from_bytes(b"libz\xff.a"))
+        .expect_err("an undecodable archive name must be refused");
+    assert!(
+        error.to_string().contains("libz"),
+        "the refusal must name the entry: {error}"
+    );
+
+    assert_eq!(
+        archive_name(OsStr::new("libphp.a")).expect("plain archive"),
+        Some("libphp.a".to_string())
+    );
+    // Not this module's business, so its name never has to decode.
+    assert_eq!(
+        archive_name(OsStr::from_bytes(b"libz\xff.dylib")).expect("not an archive"),
+        None
+    );
+}
+
+#[test]
+fn plan_accepts_declared_source_identity() {
+    let prefix = prefix("source-identity");
+    let plan = write_source_plan(
+        &prefix,
+        serde_json::json!({
+            "php_version": "8.5.9",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "2e30a7fe5679de1acb776915247bc4bfdf79ef0b",
+            "patched_files_sha256": hash(b"patched sources"),
+        }),
+    );
+
+    let bytes = fs::read(&plan).expect("plan bytes");
+    let inspected =
+        inspect_link_plan("macos", "aarch64", "", &prefix, &plan).expect("inspected plan");
+
+    assert_eq!(inspected.sha256(), hash(&bytes));
+    assert_eq!(inspected.target().os(), "macos");
+    assert_eq!(inspected.target().arch(), "aarch64");
+    assert_eq!(inspected.target().env(), "");
+    assert_eq!(inspected.archives().len(), 1);
+    assert_eq!(inspected.archives()[0].path(), "lib/libphp.a");
+    assert_eq!(inspected.archives()[0].sha256(), archive_hash(&prefix));
+    assert_eq!(
+        inspected.platform_inputs().compiler_sha256(),
+        hash(b"compiler")
+    );
+    assert_eq!(inspected.platform_inputs().sdk_sha256(), hash(b"sdk"));
+    let source = inspected.source_inputs().expect("source identity");
+    assert_eq!(source.php_version(), "8.5.9");
+    assert_eq!(source.php_tarball(), "php-8.5.9.tar.xz");
+    assert_eq!(
+        source.php_tarball_hash(),
+        "2e30a7fe5679de1acb776915247bc4bfdf79ef0b"
+    );
+    assert_eq!(source.patched_files_sha256(), hash(b"patched sources"));
+    assert_eq!(inspected.resolved_php_version(), Some("8.5.9"));
+    assert_eq!(
+        inspected.directives_sha256(),
+        hash(format!(
+            "{}\n",
+            [
+                "rustc-link-search=native={prefix}/lib",
+                "rustc-link-arg={prefix}/lib/libphp.a",
+                "rustc-link-lib=dylib=c++",
+                "rustc-link-lib=framework=CoreFoundation",
+                "rustc-link-lib=framework=CoreServices",
+                "rustc-link-lib=framework=SystemConfiguration",
+            ]
+            .join("\n")
+        ))
+    );
+    cargo_plan("macos", "aarch64", "", &prefix, &plan).expect("plan with source identity");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn plan_rejects_incomplete_source_identity() {
+    // A build that cannot say which php-src it used is the failure this field
+    // exists to surface, so a half-filled record is refused rather than kept.
+    let cases = [
+        serde_json::json!({
+            "php_version": "",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "2e30a7fe",
+            "patched_files_sha256": hash(b"sources"),
+        }),
+        serde_json::json!({
+            "php_version": "8.5.9",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "",
+            "patched_files_sha256": hash(b"sources"),
+        }),
+        serde_json::json!({
+            "php_version": "8.5.9",
+            "php_tarball": "php-8.5.9.tar.xz",
+            "php_tarball_hash": "2e30a7fe",
+            "patched_files_sha256": "not-a-digest",
+        }),
+    ];
+
+    for (index, source) in cases.into_iter().enumerate() {
+        let prefix = prefix(&format!("source-identity-invalid-{index}"));
+        let plan = write_source_plan(&prefix, source);
+        assert!(
+            cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
+            "case {index} should be rejected"
+        );
+        let _ = fs::remove_dir_all(prefix);
+    }
+}
+
+fn write_source_plan(prefix: &Path, source_inputs: serde_json::Value) -> PathBuf {
+    let mut directives = vec![
+        "rustc-link-search=native={prefix}/lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+    ];
+    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    let plan = serde_json::json!({
+        "schema_version": 5,
+        "target": {"os": "macos", "arch": "aarch64", "env": ""},
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
+        "directives": directives,
+        "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
+        "platform_inputs": {
+            "compiler_sha256": hash(b"compiler"),
+            "sdk_sha256": hash(b"sdk")
+        },
+        "source_inputs": source_inputs,
+    });
+    let path = prefix.join("lib").join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    path
+}
+
+fn prefix(name: &str) -> PathBuf {
+    let prefix = std::env::temp_dir().join(format!(
+        "ripht-build-contract-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&prefix);
+    fs::create_dir_all(prefix.join("lib")).expect("lib");
+    write_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
+    // Sourced from the contract, never restated. A hardcoded copy here is how
+    // `Zend/zend_observer.h` came to be included by the shim while the contract
+    // did not require it: every fixture kept passing.
+    for header in REQUIRED_PHP_HEADERS {
+        let path = prefix.join("include/php").join(header);
+        fs::create_dir_all(path.parent().expect("header parent")).expect("header directory");
+        fs::write(path, b"header").expect("header");
+    }
+    write_php_config_header(&prefix);
+    write_plan(&prefix, "macos", "aarch64", None);
+    prefix
+}
+
+fn write_php_config_header(prefix: &Path) {
+    fs::write(
+        prefix.join("include/php/main/php_config.h"),
+        b"#define HAVE_JIT 1\n",
+    )
+    .expect("php_config.h");
+}
+
+fn write_static_archive(prefix: &Path, members: &[&str]) {
+    let mut bytes = b"!<arch>\n".to_vec();
+
+    for member in members {
+        let name = format!("{member}/");
+        if name.len() <= 16 {
+            append_archive_member(&mut bytes, &name, &[]);
+        } else {
+            let mut extended_name = vec![0_u8; 20];
+            extended_name[..member.len()].copy_from_slice(member.as_bytes());
+            append_archive_member(&mut bytes, "#1/20", &extended_name);
+        }
+    }
+
+    fs::write(prefix.join("lib/libphp.a"), bytes).expect("archive");
+}
+
+fn write_gnu_static_archive(prefix: &Path, members: &[&str]) {
+    let long_names = members
+        .iter()
+        .map(|member| format!("{member}/\n"))
+        .collect::<String>();
+    let mut bytes = b"!<arch>\n".to_vec();
+    append_archive_member(&mut bytes, "//", long_names.as_bytes());
+
+    let mut offset = 0;
+    for member in members {
+        append_archive_member(&mut bytes, &format!("/{offset}"), &[]);
+        offset += member.len() + 2;
+    }
+
+    fs::write(prefix.join("lib/libphp.a"), bytes).expect("GNU archive");
+}
+
+fn append_archive_member(archive: &mut Vec<u8>, name: &str, body: &[u8]) {
+    append_archive_member_header(archive, name, body.len());
+    archive.extend(body);
+    if !body.len().is_multiple_of(2) {
+        archive.push(b'\n');
+    }
+}
+
+fn append_archive_member_header(archive: &mut Vec<u8>, name: &str, body_len: usize) {
+    archive.extend(
+        format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            0, 0, 0, 0, body_len
+        )
+        .as_bytes(),
+    );
+}
+
+fn archive_hash(prefix: &Path) -> String {
+    hash(fs::read(prefix.join("lib/libphp.a")).expect("archive bytes"))
+}
+
+/// A `bin/php-config` whose `--libs` prints `libs`.
+fn write_php_config(prefix: &Path, libs: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = prefix.join("bin");
+    fs::create_dir_all(&bin).expect("bin");
+
+    let path = bin.join("php-config");
+    fs::write(&path, format!("#!/bin/sh\necho '{libs}'\n")).expect("php-config");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("php-config mode");
+}
+
+fn write_compiler_rt(prefix: &Path) {
+    fs::write(prefix.join("lib/libclang_rt.osx.a"), b"builtins").expect("compiler-rt archive");
+}
+
+fn write_plan(prefix: &Path, os: &str, arch: &str, identity: Option<String>) -> PathBuf {
+    let mut directives = vec!["rustc-link-search=native={prefix}/lib".to_string()];
+    if os == "macos" {
+        directives.push("rustc-link-arg={prefix}/lib/libphp.a".to_string());
+        directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    } else if os == "linux" {
+        directives.extend([
+            "rustc-link-arg=-Wl,--whole-archive".to_string(),
+            "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+            "rustc-link-arg=-Wl,--no-whole-archive".to_string(),
+        ]);
+        directives.extend(
+            LINUX_REQUIRED_LINK_DIRECTIVES[2..]
+                .iter()
+                .map(|value| (*value).to_string()),
+        );
+    }
+    let directive_hash = identity.unwrap_or_else(|| hash(format!("{}\n", directives.join("\n"))));
+    let plan = serde_json::json!({
+        "schema_version": 5,
+        "target": {"os": os, "arch": arch, "env": if os == "linux" { "musl" } else { "" }},
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
+        "directives": directives,
+        "directives_sha256": directive_hash,
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let path = prefix.join("lib").join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    path
+}
+
+fn write_incomplete_macos_plan(prefix: &Path, missing: &str) -> PathBuf {
+    let mut directives = vec![
+        "rustc-link-search=native={prefix}/lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
+    ];
+    directives.extend(
+        MACOS_REQUIRED_LINK_DIRECTIVES
+            .into_iter()
+            .filter(|directive| *directive != missing)
+            .map(str::to_string),
+    );
+    write_macos_directives_plan(prefix, directives)
+}
+
+fn write_directive_plan(prefix: &Path, directive: &str) -> PathBuf {
+    let mut directives = vec![directive.to_string()];
+    directives.extend(MACOS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    write_macos_directives_plan(prefix, directives)
+}
+
+fn write_macos_directives_plan(prefix: &Path, directives: Vec<String>) -> PathBuf {
+    let plan = serde_json::json!({
+        "schema_version": 5,
+        "target": {"os": "macos", "arch": "aarch64", "env": ""},
+        "archives": [{"path": "lib/libphp.a", "sha256": archive_hash(prefix)}],
+        "directives": directives,
+        "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let path = prefix.join("lib").join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    path
+}
+
+fn hash(value: impl AsRef<[u8]>) -> String {
+    format!("{:x}", Sha256::digest(value.as_ref()))
+}

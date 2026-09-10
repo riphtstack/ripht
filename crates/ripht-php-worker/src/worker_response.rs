@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::protocol::{
+use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, WireTraceNode, WorkerAbortReason,
     WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel,
     WorkerResponseFrame, validate_worker_body_frame_size_with_limit,
@@ -16,7 +16,7 @@ use thiserror::Error;
 use crate::CompletedRequest;
 
 /// Default maximum body retained for an ordinary buffered response.
-pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
+pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
 
 struct ResponseHead {
     status: u16,
@@ -703,7 +703,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use crate::protocol::{WorkerResponseFrame, read_frame};
+    use ripht_php_protocol::{WorkerResponseFrame, read_frame};
 
     use super::*;
 
@@ -1207,5 +1207,32 @@ mod tests {
             .flatten()
             .collect::<Vec<_>>();
         assert_eq!(body, b"12345678");
+    }
+
+    #[test]
+    fn a_trace_at_the_engine_cap_fits_the_frame_limit() {
+        let cap = ripht_php_sapi::MAX_TRACE_NODES as usize;
+        let nodes = (0..cap)
+            .map(|index| WireTraceNode {
+                parent: index
+                    .checked_sub(1)
+                    .and_then(|value| u32::try_from(value).ok()),
+                name: 0,
+                elapsed_ns: u64::MAX,
+                depth: 1,
+            })
+            .collect();
+        let frame = WorkerResponseFrame::Trace {
+            request_id: 9,
+            identity: identity(),
+            names: vec!["Illuminate\\Database\\Query\\Builder::where".to_string()],
+            nodes,
+            dropped: u64::MAX,
+        };
+        let length = serde_json::to_vec(&frame)
+            .expect("encoded trace frame")
+            .len();
+
+        assert!(length < DEFAULT_FRAME_LIMIT);
     }
 }

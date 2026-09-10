@@ -1,0 +1,46 @@
+[package]
+name = "ripht-cli"
+version = "0.1.0-alpha.1"
+edition.workspace = true
+rust-version.workspace = true
+description = "Installed command for Ripht PHP applications"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+autobins = false
+
+[features]
+test-support = ["dep:ripht-php-protocol"]
+
+[dependencies]
+axum.workspace = true
+clap.workspace = true
+command-group.workspace = true
+http-body-util.workspace = true
+ripht = { workspace = true, features = ["bundle", "serve"] }
+ripht-php-protocol = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ripht-php-protocol.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[[bin]]
+name = "ripht"
+path = "src/main.rs"
+
+[[bin]]
+name = "ripht-cli-test-worker"
+path = "src/bin/ripht-cli-test-worker.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "cli_package"
+path = "tests/cli_package.rs"
+required-features = ["test-support"]

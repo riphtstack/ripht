@@ -51,10 +51,9 @@ must stage the current-name schema-5 plan.
 
 A staged plan is validated and used. On macOS, it is also compared against a
 derived plan when derivation succeeds, so a disagreement is visible rather
-than silent. The older `lib/consumer-link-plan.json` remains warning-bearing
-compatibility input, not the current producer contract. Plan archive hashes
-are checked; a hand-edited plan whose seals no longer match the prefix is
-rejected.
+than silent. Only the canonical `lib/ripht-link-plan.json` filename is
+accepted. Plan archive hashes are checked; a hand-edited plan whose seals no
+longer match the prefix is rejected.
 
 Point `RIPHT_PHP_SAPI_PREFIX` at a prefix, or install one at a fallback
 location the build searches in order:
@@ -268,8 +267,8 @@ no size cap; for large or unbounded output, use `execute_with_sink` or
 
 ### Native PHP Functions
 
-`SapiConfig::native_functions(...)` appends host-provided native PHP functions
-after Ripht's built-in compatibility functions. Ripht currently registers
+`native::configure(SapiConfig, functions)` appends host-provided native PHP
+functions after Ripht's built-in compatibility functions. Ripht currently registers
 `fastcgi_finish_request()` as a built-in, so custom functions are additional
 entries rather than a replacement for the built-in table. See
 [`native_function.rs`](examples/native_function.rs) for registration and

@@ -10,12 +10,12 @@
 use std::ffi::{CStr, CString};
 use std::num::NonZeroU32;
 
+use super::SapiError;
 use super::ffi::zend_function_entry;
 use super::native::Function as NativeFunction;
 use super::native_functions;
-use super::SapiError;
 
-const DEFAULT_SAPI_NAME: &str = "ripht";
+const DEFAULT_SAPI_NAME: &str = "embed";
 const DEFAULT_PRETTY_NAME: &str = "Ripht PHP SAPI";
 const DEFAULT_SERVER_SOFTWARE: &str =
     concat!("Ripht/", env!("CARGO_PKG_VERSION"));
@@ -69,16 +69,27 @@ const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
 ///
 /// RiphtSapi::configure(
 ///     SapiConfig::new()
-///         .sapi_name("my-host")
+///         .sapi_name("embed")
 ///         .ini_entry("memory_limit", "256M")
 ///         .ignore_php_ini(true),
 /// )
 /// .expect("configure before first instance()");
 /// ```
+///
+/// Native function registration lives behind the explicit
+/// [`native`](crate::native) boundary rather than this ordinary builder.
+///
+/// ```compile_fail
+/// use ripht_php_sapi::native::Function;
+/// use ripht_php_sapi::SapiConfig;
+///
+/// let functions: &'static [Function] = &[];
+/// let _ = SapiConfig::new().native_functions(functions);
+/// ```
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct SapiConfig {
-    /// Value PHP reports from `php_sapi_name()`. Default: `"ripht"`.
+    /// Value PHP reports from `php_sapi_name()`. Default: `"embed"`.
     ///
     /// A compatibility contract, not a branding surface. Extensions branch on
     /// it — Swoole compares against `cli`, `phpdbg`, `embed` and `micro`, and
@@ -87,10 +98,8 @@ pub struct SapiConfig {
     /// SAPI. Branding belongs in [`pretty_name`](Self::pretty_name) and
     /// [`server_software`](Self::server_software), not here.
     ///
-    /// The default is `"ripht"`, which is outside that set, so Swoole's runtime
-    /// is unavailable to hosts that take it. `"embed"` is the correct value and
-    /// is blocked only on measuring what Swoole's per-request lifecycle costs
-    /// once it starts running — see `RW-ENGINE.17`.
+    /// The default is `"embed"`, which activates the extension capabilities
+    /// expected from an embedded PHP runtime.
     pub sapi_name: String,
     /// Human-readable engine name (shows in `phpinfo()`).
     pub pretty_name: String,
@@ -296,12 +305,7 @@ impl SapiConfig {
         self
     }
 
-    /// Registers host-provided native PHP functions in addition to Ripht's built-ins.
-    ///
-    /// Ripht always registers its compatibility functions first, then appends these
-    /// entries before PHP's function-table terminator.
-    #[must_use]
-    pub fn native_functions(
+    pub(crate) fn with_native_functions(
         mut self,
         entries: &'static [NativeFunction],
     ) -> Self {
@@ -464,9 +468,11 @@ mod tests {
 
     #[test]
     fn default_sapi_name() {
-        assert_eq!(
-            SapiConfig::default().sapi_name,
-            "ripht",
+        let sapi_name = SapiConfig::default().sapi_name;
+
+        assert_eq!(sapi_name, "embed");
+        assert!(
+            matches!(sapi_name.as_str(), "cli" | "phpdbg" | "embed" | "micro"),
             "extensions branch on this name; Swoole disables its runtime for \
              anything outside cli/phpdbg/embed/micro"
         );
@@ -479,9 +485,11 @@ mod tests {
 
     #[test]
     fn default_server_software_prefix() {
-        assert!(SapiConfig::default()
-            .server_software
-            .starts_with("Ripht/"));
+        assert!(
+            SapiConfig::default()
+                .server_software
+                .starts_with("Ripht/")
+        );
     }
 
     #[test]
@@ -512,9 +520,11 @@ mod tests {
     #[test]
     fn default_ini_contains_variables_order() {
         let config = SapiConfig::default();
-        assert!(config
-            .ini_entries
-            .contains(&("variables_order".to_owned(), "EGPCS".to_owned())));
+        assert!(
+            config
+                .ini_entries
+                .contains(&("variables_order".to_owned(), "EGPCS".to_owned()))
+        );
     }
 
     #[test]
@@ -719,17 +729,25 @@ mod tests {
         let resolved = SapiConfig::default()
             .resolve()
             .unwrap();
-        assert_eq!(resolved.sapi_name, b"ripht\0");
+        assert_eq!(resolved.sapi_name, b"embed\0");
+        assert!(matches!(
+            resolved.sapi_name,
+            b"cli\0" | b"phpdbg\0" | b"embed\0" | b"micro\0"
+        ));
         assert_eq!(resolved.pretty_name, b"Ripht PHP SAPI\0");
-        assert!(resolved
-            .server_software
-            .starts_with("Ripht/"));
+        assert!(
+            resolved
+                .server_software
+                .starts_with("Ripht/")
+        );
         assert!(!resolved.ignore_php_ini);
         assert!(resolved.ignore_cwd_ini);
         assert!(resolved.ini_path.is_none());
-        assert!(resolved
-            .executable_location
-            .is_none());
+        assert!(
+            resolved
+                .executable_location
+                .is_none()
+        );
         assert_eq!(
             resolved
                 .automatic_trace_node_limit
@@ -778,7 +796,7 @@ mod tests {
         ];
 
         let resolved = SapiConfig::new()
-            .native_functions(&CUSTOM)
+            .with_native_functions(&CUSTOM)
             .resolve()
             .unwrap();
 
@@ -794,12 +812,14 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(names, vec!["fastcgi_finish_request", "ripht_test_native"]);
-        assert!(resolved
-            .native_functions
-            .last()
-            .unwrap()
-            .fname
-            .is_null());
+        assert!(
+            resolved
+                .native_functions
+                .last()
+                .unwrap()
+                .fname
+                .is_null()
+        );
     }
 
     #[test]
@@ -815,8 +835,10 @@ mod tests {
                 .len(),
             1
         );
-        assert!(resolved.native_functions[0]
-            .fname
-            .is_null());
+        assert!(
+            resolved.native_functions[0]
+                .fname
+                .is_null()
+        );
     }
 }

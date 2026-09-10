@@ -1,7 +1,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 
 use super::matches_expected_identity;
-use crate::protocol::WorkerIdentity;
+use ripht_php_protocol::WorkerIdentity;
 
 #[cfg(unix)]
 use std::sync::Arc;

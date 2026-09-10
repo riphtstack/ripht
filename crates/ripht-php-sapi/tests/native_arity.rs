@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{native, CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, SapiError, native};
 
 static NONE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static TWO_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -97,10 +97,12 @@ fn php_reports_the_declared_required_argument_count() {
     NONE_CALLS.store(0, Ordering::Relaxed);
     TWO_CALLS.store(0, Ordering::Relaxed);
 
-    RiphtSapi::configure(
-        SapiConfig::new().native_functions(native_functions()),
-    )
-    .expect("configure must precede the first instance() in this binary");
+    native::configure(SapiConfig::new(), native_functions())
+        .expect("configure must precede the first instance() in this binary");
+    assert!(matches!(
+        RiphtSapi::configure(SapiConfig::new()),
+        Err(SapiError::AlreadyConfigured)
+    ));
 
     let php = RiphtSapi::try_instance().expect("engine failed to start");
 

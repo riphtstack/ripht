@@ -182,11 +182,7 @@ fn native_functions() -> &'static [Function] {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::configure(
-        SapiConfig::new()
-            .sapi_name("cli")
-            .native_functions(native_functions()),
-    )?;
+    native::configure(SapiConfig::new().sapi_name("cli"), native_functions())?;
 
     let script_path = std::env::temp_dir()
         .join(format!("ripht-native-bridge-{}.php", std::process::id()));

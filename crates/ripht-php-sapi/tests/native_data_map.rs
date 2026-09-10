@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{native, CliRequest, RiphtSapi, SapiConfig};
+use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig, native};
 
 unsafe extern "C" fn zif_ripht_make_data_map(
     execute_data: *mut c_void,
@@ -88,10 +88,8 @@ fn native_functions() -> &'static [Function] {
 
 #[test]
 fn exact_stdclass_maps_roundtrip_and_unsupported_values_are_refused() {
-    RiphtSapi::configure(
-        SapiConfig::new().native_functions(native_functions()),
-    )
-    .expect("configure must precede the first instance() in this binary");
+    native::configure(SapiConfig::new(), native_functions())
+        .expect("configure must precede the first instance() in this binary");
 
     let php = RiphtSapi::try_instance().expect("engine failed to start");
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -1,51 +1,15 @@
-//! Private host view of the worker-owned PHP request frame.
+//! Host projection into the shared PHP request frame.
 
 use std::fmt;
-use std::net::SocketAddr;
 
 use crate::DynamicRequest;
 
-pub(crate) use ripht_php_worker::request::{PhpRequestFrame, PhpRequestParts};
+pub(crate) use ripht_php_protocol::{ConnectionMetadata, PhpRequestFrame, PhpRequestParts};
 
 /// Host-owned, wire-compatible PHP request payload.
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(transparent)]
-pub struct PhpRequestPayload(ripht_php_worker::request::PhpRequestFrame);
-
-/// Network facts observed by the host HTTP listener.
-#[derive(Clone, Copy, Debug, serde::Deserialize, PartialEq, Eq, serde::Serialize)]
-#[non_exhaustive]
-pub struct ConnectionMetadata {
-    remote_addr: SocketAddr,
-    local_addr: SocketAddr,
-    tls: bool,
-}
-
-impl ConnectionMetadata {
-    /// Creates connection metadata from listener-observed addresses.
-    pub fn new(remote_addr: SocketAddr, local_addr: SocketAddr, tls: bool) -> Self {
-        Self {
-            remote_addr,
-            local_addr,
-            tls,
-        }
-    }
-
-    /// Returns the connected peer address.
-    pub fn remote_addr(self) -> SocketAddr {
-        self.remote_addr
-    }
-
-    /// Returns the local listener address for this connection.
-    pub fn local_addr(self) -> SocketAddr {
-        self.local_addr
-    }
-
-    /// Returns whether the listener terminated TLS.
-    pub fn tls(self) -> bool {
-        self.tls
-    }
-}
+pub struct PhpRequestPayload(PhpRequestFrame);
 
 /// Failure to project a resolved request into the PHP worker payload.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,8 +81,8 @@ impl fmt::Display for RequestProjectionError {
 impl std::error::Error for RequestProjectionError {}
 
 impl RequestProjectionError {
-    pub(crate) fn from_wire(error: ripht_php_worker::request::PhpRequestFrameError) -> Self {
-        use ripht_php_worker::request::PhpRequestFrameError as WireError;
+    pub(crate) fn from_wire(error: ripht_php_protocol::PhpRequestFrameError) -> Self {
+        use ripht_php_protocol::PhpRequestFrameError as WireError;
 
         match error {
             WireError::Version { expected, actual } => Self::Version { expected, actual },
@@ -174,7 +138,7 @@ pub fn project_request(
         .map_err(|_| RequestProjectionError::NonUtf8DocumentRoot)?;
 
     let connection = connection.map(|metadata| {
-        ripht_php_worker::request::ConnectionMetadata::new(
+        ConnectionMetadata::new(
             metadata.remote_addr(),
             metadata.local_addr(),
             metadata.tls(),
@@ -210,7 +174,7 @@ mod tests {
 
     use super::*;
     use crate::{DynamicRequest, ResolverConfig, ServePlan, ServeRequest, ServeResolver};
-    use ripht_php_worker::request::PhpRequestFrameError;
+    use ripht_php_protocol::PhpRequestFrameError;
 
     #[test]
     fn wire_projection_errors_keep_the_host_classification() {

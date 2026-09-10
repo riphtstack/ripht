@@ -9,31 +9,16 @@ use crate::{
     RuntimeError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeSapi, ThreadModel,
     WorkerCommand,
 };
-use ripht_php_sapi::validate_runtime_prefix;
-use ripht_php_worker::{WORKER_ENV, WORKER_TOKEN};
+use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
+use ripht_runtime_manifest::{
+    REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, staged_link_plan, validate_runtime_prefix,
+};
 use sha2::{Digest, Sha256};
 
 const RUNTIME_METADATA_FILE: &str = "ripht-runtime.json";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_CONFIG: &str = "bin/php-config";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
-/// The headers a prefix must ship, taken from the SAPI crate rather than
-/// restated here.
-///
-/// A local copy drifts. When the SAPI shim began including
-/// `Zend/zend_observer.h` the contract grew a sixth entry, and a host holding
-/// its own list of five would have accepted a generation that the very crate
-/// it hands that generation to refuses to build against.
-use ripht_php_sapi::REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES;
-
-/// The link plan a generation may stage, resolved by the SAPI crate rather than
-/// named here.
-///
-/// The same reasoning as the headers above, and the same mistake avoided: the
-/// filename used to be restated ten lines up, so a rename would have left the
-/// host demanding one name while the validator it calls read another.
-use ripht_php_sapi::staged_link_plan;
-
 /// A validated, immutable PHP runtime generation.
 #[derive(Clone, Debug)]
 pub struct RuntimeBundle {
@@ -204,7 +189,7 @@ impl RuntimeBundle {
             STATIC_PHP_LIBRARY,
         )?;
 
-        // A staged plan is optional only on macOS, where the SAPI crate can
+        // A staged plan is optional only on macOS, where the manifest crate can
         // derive it from php-config. Linux validation below requires one. Any
         // staged plan is an attestation whose recorded digest must match.
         let staged_plan = staged_link_plan(&prefix);
@@ -224,7 +209,7 @@ impl RuntimeBundle {
             (None, None) => {}
         }
 
-        // Planless macOS admission executes php-config through the shared SAPI
+        // Planless macOS admission executes php-config through the shared manifest
         // validator. Constrain that executable to this immutable generation
         // before handing it across the crate boundary. Absence still reaches
         // the shared validator so its public diagnostic remains unchanged.

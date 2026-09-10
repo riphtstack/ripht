@@ -10,7 +10,7 @@
 
 use std::path::PathBuf;
 
-use ripht_php_sapi::{from_http_request, RiphtSapi};
+use ripht_php_sapi::{RiphtSapi, from_http_request};
 
 fn script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/php_scripts/api.php")

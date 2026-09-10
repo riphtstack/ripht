@@ -22,9 +22,9 @@ use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
 #[cfg(feature = "tracing")]
 use tracing::{debug, error, info, trace, warn};
 
+use super::RESOLVED_CONFIG;
 use super::ffi;
 use super::server_context::ServerContext;
-use super::RESOLVED_CONFIG;
 use crate::execution::{ExecutionMessage, ResponseHeader};
 
 const HTTP_STATUS_MIN: i32 = 100;
@@ -34,18 +34,22 @@ const HTTP_STATUS_FALLBACK: u16 = 500;
 /// Returns the [`ServerContext`] pointer if valid. See module docs for safety.
 #[inline]
 pub(crate) unsafe fn get_context() -> Option<*mut ServerContext> {
-    let ptr = ffi::sapi_globals.server_context as *mut ServerContext;
-    if ptr.is_null() {
-        return None;
-    }
+    // SAFETY: The caller holds serialized NTS engine access. PHP only mutates
+    // `server_context` within that same request-owned interval.
+    unsafe {
+        let ptr = ffi::sapi_globals.server_context as *mut ServerContext;
+        if ptr.is_null() {
+            return None;
+        }
 
-    // Alignment check catches corruption
-    let align = std::mem::align_of::<ServerContext>();
-    if !(ptr as usize).is_multiple_of(align) {
-        return None;
-    }
+        // Alignment check catches corruption
+        let align = std::mem::align_of::<ServerContext>();
+        if !(ptr as usize).is_multiple_of(align) {
+            return None;
+        }
 
-    Some(ptr)
+        Some(ptr)
+    }
 }
 
 /// Panic boundary for callback bodies.
@@ -59,22 +63,30 @@ unsafe fn contain_panic<T>(
     default: T,
     body: impl FnOnce() -> T,
 ) -> T {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-        Ok(value) => value,
-        Err(_) => {
-            let _ =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some(ctx_ptr) = get_context() {
-                        (*ctx_ptr).record_callback_panic(site);
-                    }
-                }));
+    // SAFETY: The caller invokes this boundary while PHP owns the active
+    // request. Any context pointer returned here remains valid until the
+    // callback returns, including while recording a contained panic.
+    unsafe {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+            Ok(value) => value,
+            Err(_) => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    || {
+                        if let Some(ctx_ptr) = get_context() {
+                            (*ctx_ptr).record_callback_panic(site);
+                        }
+                    },
+                ));
 
-            default
+                default
+            }
         }
     }
 }
 
 pub(super) fn finish_current_request() -> bool {
+    // SAFETY: This helper runs only from the registered native callback while
+    // that callback holds serialized engine access and the request context.
     unsafe {
         contain_panic("finish_current_request", false, || {
             let Some(ctx_ptr) = get_context() else {
@@ -96,305 +108,359 @@ pub(super) fn finish_current_request() -> bool {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_startup(
     _module: *mut ffi::sapi_module_struct,
 ) -> c_int {
     ffi::SUCCESS
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_shutdown(
     _module: *mut ffi::sapi_module_struct,
 ) -> c_int {
     ffi::SUCCESS
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ripht_sapi_activate() -> c_int {
     ffi::SUCCESS
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn ripht_sapi_deactivate() -> c_int {
     ffi::SUCCESS
 }
 
 /// Unbuffered write callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_ub_write(
     str: *const c_char,
     str_length: usize,
 ) -> usize {
-    if str.is_null() || str_length == 0 {
-        return 0;
-    }
-
-    contain_panic("ripht_sapi_ub_write", 0, || {
-        if ffi::sapi_globals.headers_sent == 0 {
-            ffi::sapi_send_headers();
+    // SAFETY: PHP supplies `str` for this callback and keeps its bytes valid
+    // for `str_length` until the callback returns. The request context has the
+    // same callback-scoped lifetime.
+    unsafe {
+        if str.is_null() || str_length == 0 {
+            return 0;
         }
 
-        let Some(ctx_ptr) = get_context() else {
-            return 0;
-        };
+        contain_panic("ripht_sapi_ub_write", 0, || {
+            if ffi::sapi_globals.headers_sent == 0 {
+                ffi::sapi_send_headers();
+            }
 
-        let bytes = std::slice::from_raw_parts(str as *const u8, str_length);
+            let Some(ctx_ptr) = get_context() else {
+                return 0;
+            };
 
-        #[cfg(feature = "tracing")]
-        trace!(bytes_written = str_length, "Output captured");
+            let bytes =
+                std::slice::from_raw_parts(str as *const u8, str_length);
 
-        (*ctx_ptr).write_output(bytes)
-    })
+            #[cfg(feature = "tracing")]
+            trace!(bytes_written = str_length, "Output captured");
+
+            (*ctx_ptr).write_output(bytes)
+        })
+    }
 }
 
 /// Flush output callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_flush(_server_context: *mut c_void) {
-    contain_panic("ripht_sapi_flush", (), || {
-        #[cfg(feature = "tracing")]
-        trace!("Flush called");
+    // SAFETY: PHP invokes this callback during an active serialized request;
+    // the SAPI globals and request context remain valid through the call.
+    unsafe {
+        contain_panic("ripht_sapi_flush", (), || {
+            #[cfg(feature = "tracing")]
+            trace!("Flush called");
 
-        if ffi::sapi_globals.headers_sent == 0 {
-            ffi::sapi_send_headers();
-        }
+            if ffi::sapi_globals.headers_sent == 0 {
+                ffi::sapi_send_headers();
+            }
 
-        let Some(ctx_ptr) = get_context() else {
-            return;
-        };
+            let Some(ctx_ptr) = get_context() else {
+                return;
+            };
 
-        (*ctx_ptr).flush();
-    });
+            (*ctx_ptr).flush();
+        });
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_header_handler(
     _sapi_header: *mut ffi::sapi_header_struct,
     _op: c_int,
     _sapi_headers: *mut ffi::sapi_headers_struct,
 ) -> c_int {
-    contain_panic("ripht_sapi_header_handler", 0, || {
-        let Some(ctx_ptr) = get_context() else {
-            return ffi::SAPI_HEADER_ADD;
-        };
+    // SAFETY: PHP invokes this callback during an active serialized request;
+    // only the request-owned context is accessed, and it cannot escape.
+    unsafe {
+        contain_panic("ripht_sapi_header_handler", 0, || {
+            let Some(ctx_ptr) = get_context() else {
+                return ffi::SAPI_HEADER_ADD;
+            };
 
-        if (*ctx_ptr).headers_finalized() {
-            return 0;
-        }
+            if (*ctx_ptr).headers_finalized() {
+                return 0;
+            }
 
-        ffi::SAPI_HEADER_ADD
-    })
+            ffi::SAPI_HEADER_ADD
+        })
+    }
 }
 
 /// Send all response headers callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_send_headers(
     sapi_headers: *mut ffi::sapi_headers_struct,
 ) -> c_int {
-    if sapi_headers.is_null() {
-        return ffi::SAPI_HEADER_SEND_FAILED;
-    }
+    // SAFETY: The null check validates `sapi_headers`; PHP owns the remaining
+    // header list and keeps every traversed node valid for this callback.
+    unsafe {
+        if sapi_headers.is_null() {
+            return ffi::SAPI_HEADER_SEND_FAILED;
+        }
 
-    contain_panic(
-        "ripht_sapi_send_headers",
-        ffi::SAPI_HEADER_SEND_FAILED,
-        || {
-            let Some(ctx_ptr) = get_context() else {
-                return ffi::SAPI_HEADER_SEND_FAILED;
-            };
-
-            let status = (*sapi_headers).http_response_code;
-            let status_code: u16 =
-                if !(HTTP_STATUS_MIN..=HTTP_STATUS_MAX).contains(&status) {
-                    HTTP_STATUS_FALLBACK
-                } else {
-                    status as u16
+        contain_panic(
+            "ripht_sapi_send_headers",
+            ffi::SAPI_HEADER_SEND_FAILED,
+            || {
+                let Some(ctx_ptr) = get_context() else {
+                    return ffi::SAPI_HEADER_SEND_FAILED;
                 };
 
-            if !(*ctx_ptr).start_headers(status_code) {
-                return ffi::SAPI_HEADER_SENT_SUCCESSFULLY;
-            }
+                let status = (*sapi_headers).http_response_code;
+                let status_code: u16 =
+                    if !(HTTP_STATUS_MIN..=HTTP_STATUS_MAX).contains(&status) {
+                        HTTP_STATUS_FALLBACK
+                    } else {
+                        status as u16
+                    };
 
-            // Iterate PHP's header list
-            let mut elem = (*sapi_headers).headers.head;
-            while !elem.is_null() {
-                let header_ptr =
-                    (*elem).data.as_ptr() as *mut ffi::sapi_header_struct;
-                ripht_sapi_send_header(header_ptr, std::ptr::null_mut());
-                elem = (*elem).next;
-            }
+                if !(*ctx_ptr).start_headers(status_code) {
+                    return ffi::SAPI_HEADER_SENT_SUCCESSFULLY;
+                }
 
-            (*ctx_ptr).finalize_headers();
+                // Iterate PHP's header list
+                let mut elem = (*sapi_headers).headers.head;
+                while !elem.is_null() {
+                    let header_ptr =
+                        (*elem).data.as_ptr() as *mut ffi::sapi_header_struct;
+                    ripht_sapi_send_header(header_ptr, std::ptr::null_mut());
+                    elem = (*elem).next;
+                }
 
-            ffi::SAPI_HEADER_SENT_SUCCESSFULLY
-        },
-    )
+                (*ctx_ptr).finalize_headers();
+
+                ffi::SAPI_HEADER_SENT_SUCCESSFULLY
+            },
+        )
+    }
 }
 
 /// Send single response header callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_send_header(
     sapi_header: *mut ffi::sapi_header_struct,
     _server_context: *mut c_void,
 ) {
-    if sapi_header.is_null() {
-        return;
+    // SAFETY: The null checks validate PHP's header structure and byte buffer;
+    // both remain PHP-owned and live until this callback returns.
+    unsafe {
+        if sapi_header.is_null() {
+            return;
+        }
+
+        contain_panic("ripht_sapi_send_header", (), || {
+            let Some(ctx_ptr) = get_context() else {
+                return;
+            };
+
+            let header_ptr = (*sapi_header).header;
+            let header_len = (*sapi_header).header_len;
+
+            if header_ptr.is_null() || header_len == 0 {
+                return;
+            }
+
+            let bytes =
+                std::slice::from_raw_parts(header_ptr as *const u8, header_len);
+
+            if let Some(h) = ResponseHeader::parse(bytes) {
+                (*ctx_ptr).add_header(h);
+            }
+        });
     }
-
-    contain_panic("ripht_sapi_send_header", (), || {
-        let Some(ctx_ptr) = get_context() else {
-            return;
-        };
-
-        let header_ptr = (*sapi_header).header;
-        let header_len = (*sapi_header).header_len;
-
-        if header_ptr.is_null() || header_len == 0 {
-            return;
-        }
-
-        let bytes =
-            std::slice::from_raw_parts(header_ptr as *const u8, header_len);
-
-        if let Some(h) = ResponseHeader::parse(bytes) {
-            (*ctx_ptr).add_header(h);
-        }
-    });
 }
 
 /// Read POST body callback. May be called multiple times.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_read_post(
     buffer: *mut c_char,
     count_bytes: usize,
 ) -> usize {
-    if buffer.is_null() || count_bytes == 0 {
-        return 0;
-    }
-
-    contain_panic("ripht_sapi_read_post", 0, || {
-        let Some(ctx_ptr) = get_context() else {
+    // SAFETY: The null check validates PHP's destination buffer, which is
+    // writable for `count_bytes` during this callback. The context is active.
+    unsafe {
+        if buffer.is_null() || count_bytes == 0 {
             return 0;
-        };
+        }
 
-        let slice =
-            std::slice::from_raw_parts_mut(buffer as *mut u8, count_bytes);
-        (*ctx_ptr).read_post(slice)
-    })
+        contain_panic("ripht_sapi_read_post", 0, || {
+            let Some(ctx_ptr) = get_context() else {
+                return 0;
+            };
+
+            let slice =
+                std::slice::from_raw_parts_mut(buffer as *mut u8, count_bytes);
+            (*ctx_ptr).read_post(slice)
+        })
+    }
 }
 
 /// Read cookies callback. Returns pointer to Cookie header value.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_read_cookies() -> *mut c_char {
-    contain_panic("ripht_sapi_read_cookies", std::ptr::null_mut(), || {
-        let Some(ctx_ptr) = get_context() else {
-            return std::ptr::null_mut();
-        };
-        (*ctx_ptr).cookie_data_ptr()
-    })
+    // SAFETY: PHP invokes this callback during the active request whose
+    // context owns the returned cookie buffer.
+    unsafe {
+        contain_panic("ripht_sapi_read_cookies", std::ptr::null_mut(), || {
+            let Some(ctx_ptr) = get_context() else {
+                return std::ptr::null_mut();
+            };
+            (*ctx_ptr).cookie_data_ptr()
+        })
+    }
 }
 
 /// Register $_SERVER variables callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_register_server_variables(
     track_vars_array: *mut ffi::zval,
 ) {
-    if track_vars_array.is_null() {
-        return;
-    }
-
-    contain_panic("ripht_sapi_register_server_variables", (), || {
-        let sw = RESOLVED_CONFIG
-            .get()
-            .map(|c| c.server_software)
-            .unwrap_or("Ripht/unknown");
-        register_var_static(track_vars_array, c"SERVER_SOFTWARE", sw);
-
-        let Some(ctx_ptr) = get_context() else {
+    // SAFETY: The null check validates PHP's destination zval. Registration
+    // copies Rust-owned names and values before this callback returns.
+    unsafe {
+        if track_vars_array.is_null() {
             return;
-        };
-
-        let ctx = &*ctx_ptr;
-        for (name, value) in ctx.server_vars() {
-            ffi::php_register_variable_safe(
-                name.as_ptr(),
-                value.as_ptr(),
-                value.as_bytes().len(),
-                track_vars_array,
-            );
         }
 
-        if let Some(argv) = ctx.cli_argv() {
-            register_cli_args(track_vars_array, argv);
-        }
-    });
+        contain_panic("ripht_sapi_register_server_variables", (), || {
+            let sw = RESOLVED_CONFIG
+                .get()
+                .map(|c| c.server_software)
+                .unwrap_or("Ripht/unknown");
+            register_var_static(track_vars_array, c"SERVER_SOFTWARE", sw);
+
+            let Some(ctx_ptr) = get_context() else {
+                return;
+            };
+
+            let ctx = &*ctx_ptr;
+            for (name, value) in ctx.server_vars() {
+                ffi::php_register_variable_safe(
+                    name.as_ptr(),
+                    value.as_ptr(),
+                    value.as_bytes().len(),
+                    track_vars_array,
+                );
+            }
+
+            if let Some(argv) = ctx.cli_argv() {
+                register_cli_args(track_vars_array, argv);
+            }
+        });
+    }
 }
 
 #[inline]
 unsafe fn register_cli_args(array: *mut ffi::zval, argv: &[Vec<u8>]) {
-    register_cli_args_for(array, argv);
+    // SAFETY: The caller supplies a PHP array valid for synchronous
+    // registration and keeps every argv byte buffer alive through the call.
+    unsafe {
+        register_cli_args_for(array, argv);
+    }
 }
 
 pub(crate) unsafe fn register_cli_arg_globals(argv: &[Vec<u8>]) {
-    register_cli_args_for(std::ptr::null_mut(), argv);
+    // SAFETY: The active request owns PHP's argument globals, and `argv`
+    // remains borrowed until the synchronous registration completes.
+    unsafe {
+        register_cli_args_for(std::ptr::null_mut(), argv);
+    }
 }
 
 unsafe fn register_cli_args_for(array: *mut ffi::zval, argv: &[Vec<u8>]) {
-    let argc = match c_uint::try_from(argv.len()) {
-        Ok(argc) => argc,
-        Err(_) => return,
-    };
+    // SAFETY: PHP owns `array` when non-null. The pointer and length vectors
+    // borrow `argv`, remain live for the call, and the C shim copies them.
+    unsafe {
+        let argc = match c_uint::try_from(argv.len()) {
+            Ok(argc) => argc,
+            Err(_) => return,
+        };
 
-    let ptrs: Vec<*const c_char> = argv
-        .iter()
-        .map(|arg| arg.as_ptr() as *const c_char)
-        .collect();
+        let ptrs: Vec<*const c_char> = argv
+            .iter()
+            .map(|arg| arg.as_ptr() as *const c_char)
+            .collect();
 
-    let lens: Vec<usize> = argv
-        .iter()
-        .map(Vec::len)
-        .collect();
+        let lens: Vec<usize> = argv
+            .iter()
+            .map(Vec::len)
+            .collect();
 
-    // SAFETY: `ptrs` and `lens` are derived from `argv` byte buffers that
-    // remain alive for the duration of this synchronous PHP registration call.
-    // The C shim copies each byte slice into PHP-owned zvals before returning,
-    // and this helper is only called inside the callback's panic boundary.
-    ffi::ripht_sapi_register_cli_args(
-        array,
-        argc,
-        ptrs.as_ptr(),
-        lens.as_ptr(),
-    );
-}
-
-#[inline]
-unsafe fn register_var_static(array: *mut ffi::zval, name: &CStr, value: &str) {
-    if let Ok(value_cstr) = CString::new(value) {
-        ffi::php_register_variable_safe(
-            name.as_ptr(),
-            value_cstr.as_ptr(),
-            value_cstr.as_bytes().len(),
+        // SAFETY: `ptrs` and `lens` are derived from `argv` byte buffers that
+        // remain alive for the duration of this synchronous PHP registration call.
+        // The C shim copies each byte slice into PHP-owned zvals before returning,
+        // and this helper is only called inside the callback's panic boundary.
+        ffi::ripht_sapi_register_cli_args(
             array,
+            argc,
+            ptrs.as_ptr(),
+            lens.as_ptr(),
         );
     }
 }
 
-#[no_mangle]
+#[inline]
+unsafe fn register_var_static(array: *mut ffi::zval, name: &CStr, value: &str) {
+    // SAFETY: The caller supplies an active PHP array. Both C strings remain
+    // live through the synchronous function, which copies their bytes.
+    unsafe {
+        if let Ok(value_cstr) = CString::new(value) {
+            ffi::php_register_variable_safe(
+                name.as_ptr(),
+                value_cstr.as_ptr(),
+                value_cstr.as_bytes().len(),
+                array,
+            );
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn ripht_sapi_default_post_reader() {}
 
 /// Parse GET/POST data callback. Delegates to PHP's default.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_treat_data(
     arg: c_int,
     str: *mut c_char,
     dest_array: *mut ffi::zval,
 ) {
-    contain_panic("ripht_sapi_treat_data", (), || {
-        ffi::php_default_treat_data(arg, str, dest_array);
-    });
+    // SAFETY: PHP owns `str` and `dest_array` for this callback and its
+    // default parser consumes them synchronously under the panic boundary.
+    unsafe {
+        contain_panic("ripht_sapi_treat_data", (), || {
+            ffi::php_default_treat_data(arg, str, dest_array);
+        });
+    }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_input_filter(
     _arg: c_int,
     _var: *const c_char,
@@ -402,113 +468,140 @@ pub unsafe extern "C" fn ripht_sapi_input_filter(
     _val_len: usize,
     _new_val_len: *mut usize,
 ) -> c_uint {
-    contain_panic("ripht_sapi_input_filter", 0, || {
-        ffi::php_default_input_filter(_arg, _var, _val, _val_len, _new_val_len)
-    })
+    // SAFETY: PHP supplies every pointer and length for this callback. The
+    // default input filter uses them synchronously and retains none of them.
+    unsafe {
+        contain_panic("ripht_sapi_input_filter", 0, || {
+            ffi::php_default_input_filter(
+                _arg,
+                _var,
+                _val,
+                _val_len,
+                _new_val_len,
+            )
+        })
+    }
 }
 
 /// Log message callback (errors, warnings, notices).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_log_message(
     message: *const c_char,
     syslog_type: c_int,
 ) {
-    contain_panic("ripht_sapi_log_message", (), || {
-        if message.is_null() {
-            return;
-        }
+    // SAFETY: A non-null `message` is a PHP-owned nul-terminated string valid
+    // for this callback; the active request context has the same lifetime.
+    unsafe {
+        contain_panic("ripht_sapi_log_message", (), || {
+            if message.is_null() {
+                return;
+            }
 
-        let msg = CStr::from_ptr(message).to_string_lossy();
+            let msg = CStr::from_ptr(message).to_string_lossy();
 
-        let should_log_to_stderr = get_context()
-            .map(|ctx_ptr| (*ctx_ptr).log_to_stderr)
-            .unwrap_or(false);
+            let should_log_to_stderr = get_context()
+                .map(|ctx_ptr| (*ctx_ptr).log_to_stderr)
+                .unwrap_or(false);
 
-        if should_log_to_stderr {
-            eprintln!("{msg}");
-        }
+            if should_log_to_stderr {
+                eprintln!("{msg}");
+            }
 
-        #[cfg(feature = "tracing")]
-        match syslog_type {
-            0..=3 => error!(message = %msg, "PHP error"),
-            4 => warn!(message = %msg, "PHP warning"),
-            5 => info!(message = %msg, "PHP notice"),
-            6 => info!(message = %msg, "PHP info"),
-            _ => debug!(message = %msg, "PHP debug"),
-        }
+            #[cfg(feature = "tracing")]
+            match syslog_type {
+                0..=3 => error!(message = %msg, "PHP error"),
+                4 => warn!(message = %msg, "PHP warning"),
+                5 => info!(message = %msg, "PHP notice"),
+                6 => info!(message = %msg, "PHP info"),
+                _ => debug!(message = %msg, "PHP debug"),
+            }
 
-        if let Some(ctx_ptr) = get_context() {
-            (*ctx_ptr).add_message(ExecutionMessage::from_syslog(
-                syslog_type,
-                msg.to_string(),
-            ));
-        }
-    });
+            if let Some(ctx_ptr) = get_context() {
+                (*ctx_ptr).add_message(ExecutionMessage::from_syslog(
+                    syslog_type,
+                    msg.to_string(),
+                ));
+            }
+        });
+    }
 }
 
 /// Get request time callback.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_get_request_time(
     request_time: *mut c_double,
 ) -> c_int {
-    if request_time.is_null() {
-        return ffi::FAILURE;
+    // SAFETY: The null check validates PHP's writable `request_time` pointer,
+    // which remains live until this callback returns.
+    unsafe {
+        if request_time.is_null() {
+            return ffi::FAILURE;
+        }
+
+        contain_panic("ripht_sapi_get_request_time", ffi::FAILURE, || {
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0);
+
+            *request_time = now;
+            ffi::SUCCESS
+        })
     }
-
-    contain_panic("ripht_sapi_get_request_time", ffi::FAILURE, || {
-        use std::time::{SystemTime, UNIX_EPOCH};
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs_f64())
-            .unwrap_or(0.0);
-
-        *request_time = now;
-        ffi::SUCCESS
-    })
 }
 
 /// PHP's asking for an environment variable
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn ripht_sapi_getenv(
     name: *const c_char,
     name_len: usize,
 ) -> *mut c_char {
-    if name.is_null() || name_len == 0 {
-        return std::ptr::null_mut();
-    }
-
-    contain_panic("ripht_sapi_getenv", std::ptr::null_mut(), || {
-        let name_bytes =
-            std::slice::from_raw_parts(name as *const u8, name_len);
-
-        if let Some(ctx_ptr) = get_context() {
-            if let Some(ptr) = (*ctx_ptr).get_env(name_bytes) {
-                return ptr as *mut c_char;
-            }
+    // SAFETY: PHP keeps `name` readable for `name_len` during this callback;
+    // any returned pointer is owned by the active request context.
+    unsafe {
+        if name.is_null() || name_len == 0 {
+            return std::ptr::null_mut();
         }
 
-        std::ptr::null_mut()
-    })
+        contain_panic("ripht_sapi_getenv", std::ptr::null_mut(), || {
+            let name_bytes =
+                std::slice::from_raw_parts(name as *const u8, name_len);
+
+            if let Some(ctx_ptr) = get_context()
+                && let Some(ptr) = (*ctx_ptr).get_env(name_bytes)
+            {
+                return ptr as *mut c_char;
+            }
+
+            std::ptr::null_mut()
+        })
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use crate::{php_script_path, RiphtSapi, WebRequest};
+pub(crate) mod tests {
+    use crate::{RiphtSapi, WebRequest, php_script_path};
 
     use super::*;
 
     unsafe fn get_context_for_test() -> Option<*mut ServerContext> {
-        let ptr = super::ffi::sapi_globals.server_context as *mut ServerContext;
+        // SAFETY: Each caller holds the engine test lock or runs serially and
+        // controls the test-only `server_context` assignment.
+        unsafe {
+            let ptr =
+                super::ffi::sapi_globals.server_context as *mut ServerContext;
 
-        if ptr.is_null() {
-            return None;
+            if ptr.is_null() {
+                return None;
+            }
+            let align = std::mem::align_of::<ServerContext>();
+            if !(ptr as usize).is_multiple_of(align) {
+                return None;
+            }
+            Some(ptr)
         }
-        let align = std::mem::align_of::<ServerContext>();
-        if !(ptr as usize).is_multiple_of(align) {
-            return None;
-        }
-        Some(ptr)
     }
 
     #[test]
@@ -615,8 +708,7 @@ mod tests {
         assert!(!finish_current_request());
     }
 
-    #[test]
-    fn test_read_post_bounds() {
+    pub(crate) fn test_read_post_bounds() {
         let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
@@ -657,8 +749,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_send_headers_invalid_status() {
+    pub(crate) fn test_send_headers_invalid_status() {
         let php = RiphtSapi::instance();
 
         let script_path = php_script_path("hello.php");
@@ -701,8 +792,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_header_parsing_whitespace() {
+    pub(crate) fn test_header_parsing_whitespace() {
         let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
@@ -729,8 +819,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_header_parsing_no_colon() {
+    pub(crate) fn test_header_parsing_no_colon() {
         let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
@@ -768,8 +857,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_header_parsing_colon_at_start() {
+    pub(crate) fn test_header_parsing_colon_at_start() {
         let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
@@ -807,8 +895,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_header_parsing_empty_value() {
+    pub(crate) fn test_header_parsing_empty_value() {
         let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
@@ -851,8 +938,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_header_parsing_colon_at_end() {
+    pub(crate) fn test_header_parsing_colon_at_end() {
         let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 

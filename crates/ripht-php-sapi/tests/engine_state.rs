@@ -1,12 +1,12 @@
-//! Engine state-machine coverage: wrong-thread rejection, between-requests
-//! thread migration, and the shutdown latch.
+//! Engine state-machine coverage: wrong-thread rejection, sequential carrier
+//! execution, recovery, and the shutdown latch.
 //!
 //! These probes poison the process-wide engine — the shutdown latch is
 //! permanent for the process — so they live in their own integration-test
 //! binary, which cargo runs as a separate process from `tests/sapi.rs`.
-//! Ordering matters (the foreign-thread probe needs a live pinned thread,
-//! migration needs a dead one, and shutdown must come last), so the whole
-//! sequence is a single test function.
+//! The named carrier owns initialization, requests, recovery, and shutdown.
+//! The libtest thread only attempts a concurrent entry while that carrier is
+//! parked inside a native function.
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -18,7 +18,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    native, ExecutionError, RiphtSapi, SapiConfig, SapiError, WebRequest,
+    ExecutionError, RiphtSapi, SapiConfig, SapiError, WebRequest, native,
 };
 
 /// Set by the parking native once it holds the engine.
@@ -117,152 +117,127 @@ fn php_script_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn engine_rejects_foreign_threads_migrates_then_latches_shut_down() {
-    // Pin the engine to a worker thread that initializes it, proves a
-    // request, then parks until this thread has run the foreign-thread
-    // probes against the still-live pin.
-    let (probe_done_tx, probe_done_rx) = mpsc::channel::<()>();
-    let (pinned_ready_tx, pinned_ready_rx) = mpsc::channel::<()>();
+fn engine_rejects_overlap_and_recovers_on_its_carrier() {
+    PARKED.store(false, Ordering::Release);
+    RELEASE.store(false, Ordering::Release);
 
-    RiphtSapi::configure(SapiConfig::default().native_functions(park_native()))
-        .expect("configure should precede the first instance");
+    let (carrier_ready_tx, carrier_ready_rx) = mpsc::channel::<()>();
+    let carrier = std::thread::Builder::new()
+        .name("ripht-php-engine-state".to_owned())
+        .spawn(move || {
+            assert_eq!(
+                std::thread::current().name(),
+                Some("ripht-php-engine-state")
+            );
 
-    let pinned = std::thread::spawn(move || {
-        let php = RiphtSapi::try_instance().expect("engine should initialize");
-        let exec = WebRequest::get()
-            .build(php_script_path("hello.php"))
-            .expect("failed to build WebRequest");
-        let result = php
-            .execute(exec)
-            .expect("execute on the pinned thread should succeed");
-        assert!(result
-            .body_string()
-            .contains("Hello"));
+            native::configure(
+                SapiConfig::default().sapi_name("embed"),
+                park_native(),
+            )
+            .expect("configure should precede the first instance");
 
-        pinned_ready_tx
-            .send(())
-            .expect("main thread should be waiting");
+            let php =
+                RiphtSapi::try_instance().expect("engine should initialize");
+            let exec = WebRequest::get()
+                .build(php_script_path("hello.php"))
+                .expect("failed to build WebRequest");
+            let result = php
+                .execute(exec)
+                .expect("first carrier request should succeed");
+            assert!(result.body_string().contains("Hello"));
 
-        // Park inside a native. The engine is held by this thread and is not
-        // handed to PHP, so a second thread entering now is real overlap.
-        let exec = WebRequest::get()
-            .build(php_script_path("engine_occupancy.php"))
-            .expect("failed to build parking request");
-        let parked = php
-            .execute(exec)
-            .expect("parking request should complete");
-        assert!(parked
-            .body_string()
-            .contains("parked"));
+            carrier_ready_tx
+                .send(())
+                .expect("main thread should be waiting");
 
-        probe_done_rx
-            .recv()
-            .expect("main thread should signal probe completion");
-    });
+            let exec = WebRequest::get()
+                .build(php_script_path("engine_occupancy.php"))
+                .expect("failed to build parking request");
+            let parked = php
+                .execute(exec)
+                .expect("parking request should complete");
+            assert!(parked.body_string().contains("parked"));
 
-    pinned_ready_rx
+            let exec = WebRequest::get()
+                .build(php_script_path("stack_probe.php"))
+                .expect("failed to build stack probe request");
+            let result = php
+                .execute(exec)
+                .expect("stack probe should complete as a PHP-level failure");
+            assert!(
+                !result.body_string().contains("unreachable"),
+                "unbounded recursion must not run to completion"
+            );
+            assert!(
+                result.exit_status() != 0 || result.status_code() >= 500,
+                "stack probe should surface a PHP failure, got exit={} status={}",
+                result.exit_status(),
+                result.status_code()
+            );
+
+            let exec = WebRequest::get()
+                .build(php_script_path("hello.php"))
+                .expect("failed to build recovery WebRequest");
+            let result = php
+                .execute(exec)
+                .expect("execute after the overlap probe should succeed");
+            assert!(result.body_string().contains("Hello"));
+
+            let executor = php
+                .executor()
+                .expect("executor should be available before shutdown");
+
+            RiphtSapi::shutdown();
+            assert!(
+                !php.is_initialized(),
+                "is_initialized should be false after shutdown"
+            );
+
+            let exec = WebRequest::get()
+                .build(php_script_path("hello.php"))
+                .expect("failed to build post-shutdown WebRequest");
+            let error = executor
+                .execute(exec)
+                .expect_err("execute after shutdown should fail");
+            assert!(
+                matches!(error, ExecutionError::ShutDown),
+                "execute after shutdown should fail with ShutDown, got {error:?}"
+            );
+
+            let error = RiphtSapi::try_instance()
+                .err()
+                .expect("try_instance after shutdown should fail");
+            assert!(
+                matches!(error, SapiError::ShutDown),
+                "try_instance after shutdown should fail with ShutDown, got {error:?}"
+            );
+
+            RiphtSapi::shutdown();
+        })
+        .expect("failed to spawn the engine carrier");
+
+    carrier_ready_rx
         .recv()
-        .expect("pinned thread should initialize");
+        .expect("carrier should initialize the engine");
 
-    // Wait for the pinned thread to be provably inside engine code.
     let deadline = Instant::now() + Duration::from_secs(10);
     while !PARKED.load(Ordering::Acquire) && Instant::now() < deadline {
         std::hint::spin_loop();
     }
     assert!(
         PARKED.load(Ordering::Acquire),
-        "pinned thread should have parked inside the engine"
+        "carrier should have parked inside the engine"
     );
 
-    // The engine excludes concurrent callers, not foreign ones. An execution
-    // is actively inside Ripht on the pinned thread, so starting a second one
-    // here is refused with a typed error. Serialized carrier movement is legal
-    // only while Ripht has handed occupancy back to PHP; the private state
-    // machine fixture proves that distinct InPhp case directly.
     let foreign_instance = RiphtSapi::try_instance().err();
     assert!(
         matches!(foreign_instance, Some(SapiError::WrongThread)),
-        "try_instance while another thread is inside the engine should fail \
-         with WrongThread, got {foreign_instance:?}"
+        "try_instance while the carrier is inside the engine should fail with \
+         WrongThread, got {foreign_instance:?}"
     );
+
     RELEASE.store(true, Ordering::Release);
-    probe_done_tx
-        .send(())
-        .expect("pinned thread should be parked");
-    pinned
+    carrier
         .join()
-        .expect("pinned thread should exit cleanly");
-
-    // The engine is idle again, so this thread may claim it. Migration is
-    // safe because non-ZTS globals are process-wide, not thread-affine.
-    let php = RiphtSapi::try_instance()
-        .expect("engine should migrate to this thread once idle");
-
-    // Migration proof for stack-limit detection: unbounded recursion on the
-    // migrated thread must end in PHP's graceful stack/fatal handling, not a
-    // process crash. Stale stack bounds from the dead thread would surface
-    // here as a segfault (killing this test binary) or as the script
-    // reaching its "unreachable" tail.
-    let exec = WebRequest::get()
-        .build(php_script_path("stack_probe.php"))
-        .expect("failed to build stack probe request");
-    let result = php
-        .execute(exec)
-        .expect("stack probe should complete as a PHP-level failure");
-    assert!(
-        !result
-            .body_string()
-            .contains("unreachable"),
-        "unbounded recursion must not run to completion"
-    );
-    assert!(
-        result.exit_status() != 0 || result.status_code() >= 500,
-        "stack probe should surface a PHP failure, got exit={} status={}",
-        result.exit_status(),
-        result.status_code()
-    );
-
-    // A normal request still succeeds on the migrated thread.
-    let exec = WebRequest::get()
-        .build(php_script_path("hello.php"))
-        .expect("failed to build post-migration WebRequest");
-    let result = php
-        .execute(exec)
-        .expect("execute after migration should succeed");
-    assert!(result
-        .body_string()
-        .contains("Hello"));
-
-    let executor = php
-        .executor()
-        .expect("executor should be available before shutdown");
-
-    // Shut down: the latch is permanent for this process.
-    RiphtSapi::shutdown();
-    assert!(
-        !php.is_initialized(),
-        "is_initialized should be false after shutdown"
-    );
-
-    let exec = WebRequest::get()
-        .build(php_script_path("hello.php"))
-        .expect("failed to build post-shutdown WebRequest");
-    let error = executor
-        .execute(exec)
-        .expect_err("execute after shutdown should fail");
-    assert!(
-        matches!(error, ExecutionError::ShutDown),
-        "execute after shutdown should fail with ShutDown, got {error:?}"
-    );
-
-    let error = RiphtSapi::try_instance()
-        .err()
-        .expect("try_instance after shutdown should fail");
-    assert!(
-        matches!(error, SapiError::ShutDown),
-        "try_instance after shutdown should fail with ShutDown, got {error:?}"
-    );
-
-    // A second shutdown is a harmless no-op.
-    RiphtSapi::shutdown();
+        .expect("engine carrier should recover and shut down cleanly");
 }

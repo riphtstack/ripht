@@ -1,7 +1,7 @@
 use std::io::Write;
 use std::num::NonZeroU32;
 
-use ripht_php_worker::{
+use ripht_php_protocol::{
     PROTOCOL_VERSION, PhpRequestFrame, WireTraceNode, WorkerAbortReason, WorkerControlAction,
     WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
     WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,

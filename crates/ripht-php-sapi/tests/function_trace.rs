@@ -6,12 +6,14 @@
 //! be exercised in a binary that boots nowhere else. `tests/sapi.rs` boots with
 //! defaults, which is exactly the off-path this file is the counterpart to.
 
+mod support;
+
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 use ripht_php_sapi::{
-    CliRequest, ExecutionContext, FunctionTrace, RiphtSapi, SapiConfig,
-    TraceError, TracePatterns, MAX_TRACE_PATTERNS,
+    CliRequest, ExecutionContext, FunctionTrace, MAX_TRACE_PATTERNS, RiphtSapi,
+    SapiConfig, TraceError, TracePatterns,
 };
 
 fn php_script_path(name: &str) -> PathBuf {
@@ -45,7 +47,6 @@ fn engine() -> TestEngine {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = RiphtSapi::configure(SapiConfig::new().function_tracing(true));
     let sapi = RiphtSapi::try_instance()
         .expect("engine failed to start with function tracing requested");
 
@@ -53,6 +54,15 @@ fn engine() -> TestEngine {
         sapi,
         _guard: guard,
     }
+}
+
+fn configure_engine() {
+    RiphtSapi::configure(
+        SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(true),
+    )
+    .expect("carrier configuration must precede engine initialization");
 }
 
 /// Booting with tracing requested succeeds, which is itself the proof.
@@ -63,7 +73,6 @@ fn engine() -> TestEngine {
 /// registered and fails with `InitializationFailed` when they disagree — so a
 /// successful boot here means `zend_observer_fcall_register` genuinely ran
 /// inside MINIT. There is no weaker reading of this passing.
-#[test]
 fn engine_boots_with_function_tracing_requested() {
     let php = engine();
 
@@ -115,7 +124,6 @@ fn trace_fixture(php: &RiphtSapi) -> FunctionTrace {
 /// The structural assertions matter more than the counts. A shadow stack that
 /// pops the wrong frame still yields plausible-looking names in a plausible
 /// order — only the parent/depth and containment invariants catch it.
-#[test]
 fn patterns_select_and_the_tree_is_well_formed() {
     let php = engine();
 
@@ -192,7 +200,6 @@ fn patterns_select_and_the_tree_is_well_formed() {
 }
 
 /// Selection changes between requests, in one process, with no restart.
-#[test]
 fn patterns_change_on_a_live_process() {
     let php = engine();
 
@@ -244,7 +251,6 @@ fn patterns_change_on_a_live_process() {
 ///
 /// This is what proves the gate is in the init handler: a `begin`-side flag
 /// would still install handlers and pay full dispatch to do nothing.
-#[test]
 fn disarming_records_nothing() {
     let php = engine();
 
@@ -270,7 +276,6 @@ fn disarming_records_nothing() {
 }
 
 /// One request's tree never bleeds into the next.
-#[test]
 fn requests_do_not_contaminate_each_other() {
     let php = engine();
 
@@ -291,7 +296,6 @@ fn requests_do_not_contaminate_each_other() {
 
 /// Automatic execute sessions use the documented 4,096-node default rather
 /// than reserving the native 65,536-node ceiling.
-#[test]
 fn automatic_trace_sessions_stop_at_the_configured_default() {
     let php = engine();
 
@@ -319,7 +323,6 @@ fn automatic_trace_sessions_stop_at_the_configured_default() {
 /// `lane_child`. When the child resumes, `lane_after` must still attach to
 /// `lane_root`, proving the switch restored the child stack rather than merely
 /// clearing it.
-#[test]
 fn native_fibers_keep_their_frame_ownership_across_suspension() {
     let php = engine();
 
@@ -381,7 +384,6 @@ fn native_fibers_keep_their_frame_ownership_across_suspension() {
 }
 
 /// A malformed pattern is refused, and refusal leaves nothing half-applied.
-#[test]
 fn a_refused_pattern_clears_the_whole_set() {
     let php = engine();
 
@@ -412,7 +414,6 @@ fn a_refused_pattern_clears_the_whole_set() {
 /// whatever is on top of the shadow stack and closes another frame's node — and
 /// the result still looks plausible, which is why it needs a test and not a
 /// careful reading.
-#[test]
 fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
     let php = engine();
 
@@ -480,7 +481,6 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
 /// frame is open, so an end that pops without checking identity closes that
 /// outer node while its children are still running — leaving a parent that
 /// finished before its own child.
-#[test]
 fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
     let php = engine();
 
@@ -540,7 +540,6 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
 /// interning race has an already-interned one beneath it. Under the previous
 /// derivation that node became a root at non-zero depth — a fragment floating
 /// in the middle of the tree, which every structural check below rejects.
-#[test]
 #[cfg(feature = "tracer-test-hooks")]
 fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     let php = engine();
@@ -609,7 +608,6 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
 /// Both refusals used to return the same value, so a host adding a routine
 /// framework selection was told one of its perfectly good patterns was
 /// unparseable — and the whole selection was cleared on the way out.
-#[test]
 fn a_selection_past_the_ceiling_reports_the_ceiling() {
     let php = engine();
 
@@ -632,7 +630,6 @@ fn a_selection_past_the_ceiling_reports_the_ceiling() {
 }
 
 /// And a genuinely malformed pattern still names itself.
-#[test]
 fn a_malformed_pattern_still_names_itself() {
     let php = engine();
 
@@ -643,5 +640,73 @@ fn a_malformed_pattern_still_names_itself() {
     assert!(
         matches!(&error, TraceError::InvalidPattern(text) if text.is_empty()),
         "a malformed pattern must name itself: {error:?}"
+    );
+}
+
+static CARRIER_CASES: &[support::Case] = &[
+    (
+        "engine_boots_with_function_tracing_requested",
+        engine_boots_with_function_tracing_requested,
+    ),
+    (
+        "patterns_select_and_the_tree_is_well_formed",
+        patterns_select_and_the_tree_is_well_formed,
+    ),
+    (
+        "patterns_change_on_a_live_process",
+        patterns_change_on_a_live_process,
+    ),
+    ("disarming_records_nothing", disarming_records_nothing),
+    (
+        "requests_do_not_contaminate_each_other",
+        requests_do_not_contaminate_each_other,
+    ),
+    (
+        "automatic_trace_sessions_stop_at_the_configured_default",
+        automatic_trace_sessions_stop_at_the_configured_default,
+    ),
+    (
+        "native_fibers_keep_their_frame_ownership_across_suspension",
+        native_fibers_keep_their_frame_ownership_across_suspension,
+    ),
+    (
+        "a_refused_pattern_clears_the_whole_set",
+        a_refused_pattern_clears_the_whole_set,
+    ),
+    (
+        "exceeding_the_depth_cap_truncates_without_corrupting_the_tree",
+        exceeding_the_depth_cap_truncates_without_corrupting_the_tree,
+    ),
+    (
+        "filling_the_node_arena_truncates_without_corrupting_the_tree",
+        filling_the_node_arena_truncates_without_corrupting_the_tree,
+    ),
+    #[cfg(feature = "tracer-test-hooks")]
+    (
+        "a_recorded_call_beneath_an_unrecorded_one_stays_attached",
+        a_recorded_call_beneath_an_unrecorded_one_stays_attached,
+    ),
+    (
+        "a_selection_past_the_ceiling_reports_the_ceiling",
+        a_selection_past_the_ceiling_reports_the_ceiling,
+    ),
+    (
+        "a_malformed_pattern_still_names_itself",
+        a_malformed_pattern_still_names_itself,
+    ),
+];
+
+#[cfg(feature = "tracer-test-hooks")]
+const EXPECTED_CARRIER_CASES: usize = 13;
+#[cfg(not(feature = "tracer-test-hooks"))]
+const EXPECTED_CARRIER_CASES: usize = 12;
+
+#[test]
+fn function_trace_cases_run_on_one_carrier() {
+    support::run_on_carrier(
+        "function_trace",
+        CARRIER_CASES,
+        EXPECTED_CARRIER_CASES,
+        configure_engine,
     );
 }

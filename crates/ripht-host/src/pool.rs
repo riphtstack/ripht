@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::config::{PoolConfig, RestartPolicy, WorkerCount};
 use crate::control::{ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest};
-use crate::protocol::WorkerIdentity;
+use ripht_php_protocol::WorkerIdentity;
 
 const MAX_MEMORY_RECYCLES: u8 = 3;
 

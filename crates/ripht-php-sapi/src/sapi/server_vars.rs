@@ -65,14 +65,11 @@ impl ServerVars {
         self.vars.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.vars.is_empty()
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = &(String, String)> {
         self.vars.iter()
     }
 
+    #[cfg(test)]
     pub fn into_vec(self) -> Vec<(String, String)> {
         self.vars
     }
@@ -151,10 +148,6 @@ impl ServerVars {
     /// format is `protocol/version` (e.g., `HTTP/1.1`).
     pub fn server_protocol(&mut self, proto: &str) -> &mut Self {
         self.set("SERVER_PROTOCOL", proto)
-    }
-
-    pub fn server_software(&mut self, software: &str) -> &mut Self {
-        self.set("SERVER_SOFTWARE", software)
     }
 
     /// Sets `GATEWAY_INTERFACE` meta-variable.
@@ -256,18 +249,22 @@ impl ServerVars {
         vars
     }
 
+    #[cfg(test)]
     pub fn get_content_type(&self) -> Option<&str> {
         self.content_type.as_deref()
     }
 
+    #[cfg(test)]
     pub fn get_query_string(&self) -> Option<&str> {
         self.query_string.as_deref()
     }
 
+    #[cfg(test)]
     pub fn get_cookie(&self) -> Option<&str> {
         self.cookie.as_deref()
     }
 
+    #[cfg(test)]
     pub fn get_request_method(&self) -> Option<&str> {
         self.request_method.as_deref()
     }
@@ -430,17 +427,23 @@ mod tests {
 
         let cstring_vars = vars.into_cstring_pairs();
 
-        assert!(cstring_vars
-            .request_method
-            .is_some());
+        assert!(
+            cstring_vars
+                .request_method
+                .is_some()
+        );
 
-        assert!(cstring_vars
-            .content_type
-            .is_some());
+        assert!(
+            cstring_vars
+                .content_type
+                .is_some()
+        );
 
-        assert!(cstring_vars
-            .query_string
-            .is_some());
+        assert!(
+            cstring_vars
+                .query_string
+                .is_some()
+        );
 
         assert!(cstring_vars.cookie.is_some());
 

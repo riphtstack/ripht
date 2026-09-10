@@ -74,17 +74,50 @@ fn directives_sha256(directives: &[String]) -> String {
     format!("{:x}", digest.finalize())
 }
 
+fn static_php_archive() -> Vec<u8> {
+    let mut archive = b"!<arch>\n".to_vec();
+
+    for name in ["zend_jit.o/", "swoole_stdext.o/"] {
+        let body = b"fixture";
+        let header = format!(
+            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            0,
+            0,
+            0,
+            "100644",
+            body.len()
+        );
+        assert_eq!(header.len(), 60);
+        archive.extend_from_slice(header.as_bytes());
+        archive.extend_from_slice(body);
+
+        if !body.len().is_multiple_of(2) {
+            archive.push(b'\n');
+        }
+    }
+
+    archive
+}
+
 fn write_bundle(root: &Path) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
-    // From the contract, not restated. See `tests/cli.rs` for the same note.
-    for header in ripht_php_sapi::REQUIRED_PHP_HEADERS {
+    // From the contract, not restated. See the `ripht-cli` package fixture for
+    // the same note.
+    for header in ripht_runtime_manifest::REQUIRED_PHP_HEADERS {
         let path = root.join("prefix/include/php").join(header);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, b"fixture").unwrap();
     }
-    fs::write(root.join("prefix/lib/libphp.a"), b"fixture").unwrap();
+    fs::write(
+        root.join("prefix/include/php/main/php_config.h"),
+        b"#define HAVE_JIT 1\n",
+    )
+    .unwrap();
+    let archive = static_php_archive();
+    fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
+    let archive_digest = format!("{:x}", Sha256::digest(&archive));
     let directives = link_directives();
     fs::write(
         root.join("prefix/lib/ripht-link-plan.json"),
@@ -97,7 +130,7 @@ fn write_bundle(root: &Path) {
             },
             "archives": [{
                 "path": "lib/libphp.a",
-                "sha256": "f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d"
+                "sha256": archive_digest
             }],
             "directives": directives,
             "directives_sha256": directives_sha256(&directives),

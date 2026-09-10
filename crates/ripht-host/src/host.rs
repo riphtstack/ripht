@@ -15,14 +15,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, RequestId, next_request_id};
-use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
-    validate_worker_request_size_with_limit,
-};
 use crate::runtime::{RuntimeError, WorkerCommand, WorkerRequestControl};
 use crate::{
     ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
     WorkerCount, WorkerPool, WorkerState, WorkerStatus,
+};
+use ripht_php_protocol::{
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
+    validate_worker_request_size_with_limit,
 };
 
 /// PHP response shutdown state observed while a request is completing.
@@ -248,7 +248,7 @@ impl PhpResponseEvent {
 }
 
 impl PhpShutdownState {
-    pub(crate) fn from_wire(value: &ripht_php_worker::ShutdownRelay) -> Self {
+    pub(crate) fn from_wire(value: &ripht_php_protocol::ShutdownRelay) -> Self {
         Self {
             reason: value.reason.clone(),
             source: value.source.clone(),
@@ -261,33 +261,33 @@ impl PhpShutdownState {
 }
 
 impl PhpAbortReason {
-    pub(crate) fn from_wire(value: ripht_php_worker::WorkerAbortReason) -> Self {
+    pub(crate) fn from_wire(value: ripht_php_protocol::WorkerAbortReason) -> Self {
         match value {
-            ripht_php_worker::WorkerAbortReason::ClientClosed => Self::ClientClosed,
-            ripht_php_worker::WorkerAbortReason::SinkFailure => Self::SinkFailure,
-            ripht_php_worker::WorkerAbortReason::HostAbort => Self::HostAbort,
-            ripht_php_worker::WorkerAbortReason::DeadlineExceeded => Self::DeadlineExceeded,
+            ripht_php_protocol::WorkerAbortReason::ClientClosed => Self::ClientClosed,
+            ripht_php_protocol::WorkerAbortReason::SinkFailure => Self::SinkFailure,
+            ripht_php_protocol::WorkerAbortReason::HostAbort => Self::HostAbort,
+            ripht_php_protocol::WorkerAbortReason::DeadlineExceeded => Self::DeadlineExceeded,
         }
     }
 }
 
 impl PhpMessageLevel {
-    pub(crate) fn from_wire(value: ripht_php_worker::WorkerMessageLevel) -> Self {
+    pub(crate) fn from_wire(value: ripht_php_protocol::WorkerMessageLevel) -> Self {
         match value {
-            ripht_php_worker::WorkerMessageLevel::Emergency => Self::Emergency,
-            ripht_php_worker::WorkerMessageLevel::Alert => Self::Alert,
-            ripht_php_worker::WorkerMessageLevel::Critical => Self::Critical,
-            ripht_php_worker::WorkerMessageLevel::Error => Self::Error,
-            ripht_php_worker::WorkerMessageLevel::Warning => Self::Warning,
-            ripht_php_worker::WorkerMessageLevel::Notice => Self::Notice,
-            ripht_php_worker::WorkerMessageLevel::Info => Self::Info,
-            ripht_php_worker::WorkerMessageLevel::Debug => Self::Debug,
+            ripht_php_protocol::WorkerMessageLevel::Emergency => Self::Emergency,
+            ripht_php_protocol::WorkerMessageLevel::Alert => Self::Alert,
+            ripht_php_protocol::WorkerMessageLevel::Critical => Self::Critical,
+            ripht_php_protocol::WorkerMessageLevel::Error => Self::Error,
+            ripht_php_protocol::WorkerMessageLevel::Warning => Self::Warning,
+            ripht_php_protocol::WorkerMessageLevel::Notice => Self::Notice,
+            ripht_php_protocol::WorkerMessageLevel::Info => Self::Info,
+            ripht_php_protocol::WorkerMessageLevel::Debug => Self::Debug,
         }
     }
 }
 
 impl PhpExecutionReport {
-    pub(crate) fn from_wire(value: &ripht_php_worker::WorkerExecutionReport) -> Self {
+    pub(crate) fn from_wire(value: &ripht_php_protocol::WorkerExecutionReport) -> Self {
         Self {
             status_code: value.status_code,
             exit_status: value.exit_status,

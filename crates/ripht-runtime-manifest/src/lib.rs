@@ -1,0 +1,31 @@
+#![warn(missing_docs)]
+
+//! Provider-neutral PHP runtime identity and static-link manifest validation.
+//!
+//! This leaf crate defines the immutable runtime profile and schema-5 static
+//! PHP link-plan contract shared by builders, hosts, and final link owners. It
+//! does not initialize PHP, start workers, or depend on an async runtime.
+
+mod build_contract;
+mod link_plan_gen;
+mod runtime_profile;
+
+pub use build_contract::{
+    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES,
+    LinkPlanArchive, LinkPlanInput, LinkPlanOutput, LinkPlanPlatformInputs, LinkPlanSourceInputs,
+    LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, PhpPrefix,
+    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StagedLinkPlan,
+    StaticPhpLinkOwner, ValidatedLinkPlan, cargo_plan, cargo_plan_from_bytes,
+    complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes, inspect_link_plan,
+    inspect_link_plan_from_bytes, invalid_prefix_message, link_plan_input, missing_prefix_message,
+    php_include_dir, propagating_directive, sapi_shim_defines, select_php_prefix, staged_link_plan,
+    staged_link_plan_entry, validate_runtime_prefix, validate_static_runtime_contract,
+};
+pub use link_plan_gen::{GenerateError, archive_name, generate as generate_link_plan};
+pub use runtime_profile::{
+    ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
+    ExtensionNameError, ExtensionResolutionError, ExtensionSource,
+    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
+    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+};

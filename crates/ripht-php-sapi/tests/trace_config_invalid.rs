@@ -1,6 +1,6 @@
 use std::num::NonZeroU32;
 
-use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError, MAX_TRACE_NODES};
+use ripht_php_sapi::{MAX_TRACE_NODES, RiphtSapi, SapiConfig, SapiError};
 
 #[test]
 fn excessive_automatic_trace_limit_fails_before_php_startup() {

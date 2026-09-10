@@ -662,7 +662,7 @@ mod http_compat {
 pub use http_compat::{from_http_parts, from_http_request};
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -753,8 +753,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_web_execution_captures_messages() {
+    pub(crate) fn test_web_execution_captures_messages() {
         use crate::RiphtSapi;
 
         let sapi = RiphtSapi::instance();

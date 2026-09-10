@@ -2,10 +2,10 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
+    GauntletCase, HeaderValue, LifecycleEvent, ModesReport, ReportMetadata,
+    RuntimeFailure, RuntimeFailureKind, RuntimeMode, RuntimeResult,
     artifact_path, artifact_report_path, ripht_mode_adapters,
-    write_json_artifact, GauntletCase, HeaderValue, LifecycleEvent,
-    ModesReport, ReportMetadata, RuntimeFailure, RuntimeFailureKind,
-    RuntimeMode, RuntimeResult,
+    write_json_artifact,
 };
 
 pub const RIPHT_MODES_ARTIFACT: &str = "ripht-modes.json";
@@ -56,13 +56,13 @@ fn evaluate_ripht_modes_results(results: &mut [RuntimeResult]) -> bool {
     let mut passed = true;
 
     for result in results.iter_mut() {
-        if result.failure.is_none() {
-            if let Some(message) = result_failure_message(result) {
-                result.failure = Some(RuntimeFailure::new(
-                    RuntimeFailureKind::Assertion,
-                    message,
-                ));
-            }
+        if result.failure.is_none()
+            && let Some(message) = result_failure_message(result)
+        {
+            result.failure = Some(RuntimeFailure::new(
+                RuntimeFailureKind::Assertion,
+                message,
+            ));
         }
 
         passed &= result.failure.is_none();
@@ -194,22 +194,23 @@ fn now_unix_epoch_secs() -> std::io::Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{build_ripht_modes_report, evaluate_ripht_modes_results};
     use crate::{
         HeaderValue, LifecycleEvent, ReportMetadata, RuntimeMode, RuntimeResult,
     };
 
-    #[test]
-    fn ripht_modes_report_requires_all_modes_to_pass() {
+    pub(crate) fn ripht_modes_report_requires_all_modes_to_pass() {
         let report = build_ripht_modes_report(0);
 
         assert!(report.passed);
         assert_eq!(report.results.len(), 5);
-        assert!(report
-            .results
-            .iter()
-            .all(|result| result.failure.is_none()));
+        assert!(
+            report
+                .results
+                .iter()
+                .all(|result| result.failure.is_none())
+        );
     }
 
     #[test]

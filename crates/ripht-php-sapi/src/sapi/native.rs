@@ -5,7 +5,7 @@
 
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
@@ -312,11 +312,32 @@ impl TryFrom<serde_json::Value> for PhpValue {
 /// A registrable native function: name, handler, and arginfo, in the exact
 /// `#[repr(C)]` shape PHP's function table wants.
 ///
-/// Build entries in a `static` table and hand them to
-/// [`SapiConfig::native_functions`](crate::SapiConfig::native_functions) —
-/// PHP holds the pointers for the life of the process.
+/// Build entries in a `static` table and hand them to [`configure`] — PHP
+/// holds the pointers for the life of the process.
 pub struct Function {
     entry: zend_function_entry,
+}
+
+/// Configures the engine with host-provided native PHP functions.
+///
+/// Ripht registers its compatibility functions first, then appends `functions`
+/// before PHP's function-table terminator. Both the function table and every
+/// pointer it contains must remain valid for the life of the process.
+///
+/// This is the explicit raw-native startup seam. Ordinary hosts should use
+/// [`RiphtSapi::configure`](crate::RiphtSapi::configure) instead.
+///
+/// # Errors
+///
+/// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
+/// if PHP is already running, or
+/// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
+/// either configuration entry point was already called.
+pub fn configure(
+    config: crate::SapiConfig,
+    functions: &'static [Function],
+) -> Result<(), crate::SapiError> {
+    crate::RiphtSapi::configure_with_native_functions(config, functions)
 }
 
 impl Function {
@@ -867,54 +888,58 @@ unsafe extern "C" fn visit_array_value(
     value: *const ReturnValue,
     ctx: *mut c_void,
 ) -> i32 {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let Some(ctx) = ctx
-            .cast::<ArrayReadContext>()
-            .as_mut()
-        else {
-            return false;
-        };
-        if ctx.result.is_err() || value.is_null() {
-            return false;
-        }
+    // SAFETY: The C shim provides callback-scoped context, key, and value
+    // pointers. The callback copies all borrowed bytes and retains no pointer.
+    unsafe {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let Some(ctx) = ctx
+                .cast::<ArrayReadContext>()
+                .as_mut()
+            else {
+                return false;
+            };
+            if ctx.result.is_err() || value.is_null() {
+                return false;
+            }
 
-        let key = match key_kind {
-            ARRAY_KEY_INDEX => PhpKey::Index(index),
-            ARRAY_KEY_STRING => {
-                if key.is_null() && key_len != 0 {
+            let key = match key_kind {
+                ARRAY_KEY_INDEX => PhpKey::Index(index),
+                ARRAY_KEY_STRING => {
+                    if key.is_null() && key_len != 0 {
+                        ctx.result = Err(NativeError::ArrayIterationFailed);
+                        return false;
+                    }
+
+                    PhpKey::String(
+                        std::slice::from_raw_parts(key.cast::<u8>(), key_len)
+                            .to_vec(),
+                    )
+                }
+                _ => {
                     ctx.result = Err(NativeError::ArrayIterationFailed);
                     return false;
                 }
-
-                PhpKey::String(
-                    std::slice::from_raw_parts(key.cast::<u8>(), key_len)
-                        .to_vec(),
-                )
-            }
-            _ => {
+            };
+            let Some(value) = NonNull::new(value.cast_mut()) else {
                 ctx.result = Err(NativeError::ArrayIterationFailed);
                 return false;
+            };
+            let value = ZvalRef::new(value).owned_value_at(ctx.depth);
+
+            match (&mut ctx.result, value) {
+                (Ok(entries), Ok(value)) => entries.push((key, value)),
+                (_, Err(error)) => {
+                    ctx.result = Err(error);
+                    return false;
+                }
+                (Err(_), Ok(_)) => return false,
             }
-        };
-        let Some(value) = NonNull::new(value.cast_mut()) else {
-            ctx.result = Err(NativeError::ArrayIterationFailed);
-            return false;
-        };
-        let value = ZvalRef::new(value).owned_value_at(ctx.depth);
 
-        match (&mut ctx.result, value) {
-            (Ok(entries), Ok(value)) => entries.push((key, value)),
-            (_, Err(error)) => {
-                ctx.result = Err(error);
-                return false;
-            }
-            (Err(_), Ok(_)) => return false,
-        }
+            true
+        }));
 
-        true
-    }));
-
-    i32::from(result.unwrap_or(false))
+        i32::from(result.unwrap_or(false))
+    }
 }
 
 struct MapReadContext {
@@ -928,42 +953,46 @@ unsafe extern "C" fn visit_map_value(
     value: *const ReturnValue,
     ctx: *mut c_void,
 ) -> i32 {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let Some(ctx) = ctx
-            .cast::<MapReadContext>()
-            .as_mut()
-        else {
-            return false;
-        };
-        if ctx.result.is_err() || value.is_null() {
-            return false;
-        }
-        if key.is_null() {
-            ctx.result = Err(NativeError::MapIterationFailed);
-            return false;
-        }
-
-        let key =
-            std::slice::from_raw_parts(key.cast::<u8>(), key_len).to_vec();
-        let Some(value) = NonNull::new(value.cast_mut()) else {
-            ctx.result = Err(NativeError::MapIterationFailed);
-            return false;
-        };
-        let value = ZvalRef::new(value).owned_value_at(ctx.depth);
-
-        match (&mut ctx.result, value) {
-            (Ok(entries), Ok(value)) => entries.push((key, value)),
-            (_, Err(error)) => {
-                ctx.result = Err(error);
+    // SAFETY: The C shim provides callback-scoped context, key, and value
+    // pointers. The callback copies all borrowed bytes and retains no pointer.
+    unsafe {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let Some(ctx) = ctx
+                .cast::<MapReadContext>()
+                .as_mut()
+            else {
+                return false;
+            };
+            if ctx.result.is_err() || value.is_null() {
                 return false;
             }
-            (Err(_), Ok(_)) => return false,
-        }
+            if key.is_null() {
+                ctx.result = Err(NativeError::MapIterationFailed);
+                return false;
+            }
 
-        true
-    }));
+            let key =
+                std::slice::from_raw_parts(key.cast::<u8>(), key_len).to_vec();
+            let Some(value) = NonNull::new(value.cast_mut()) else {
+                ctx.result = Err(NativeError::MapIterationFailed);
+                return false;
+            };
+            let value = ZvalRef::new(value).owned_value_at(ctx.depth);
 
-    i32::from(result.unwrap_or(false))
+            match (&mut ctx.result, value) {
+                (Ok(entries), Ok(value)) => entries.push((key, value)),
+                (_, Err(error)) => {
+                    ctx.result = Err(error);
+                    return false;
+                }
+                (Err(_), Ok(_)) => return false,
+            }
+
+            true
+        }));
+
+        i32::from(result.unwrap_or(false))
+    }
 }
 
 fn kind_name(kind: u32) -> &'static str {

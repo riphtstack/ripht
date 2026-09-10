@@ -33,13 +33,13 @@ use tokio::sync::{mpsc, oneshot, watch};
 use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
 use crate::process::{ProcessSignal, ProcessTopology};
-use crate::protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WORKER_APPLICATION_STDOUT_FD, WireWorkerControlAction,
-    WorkerControlAction, WorkerIdentity, WorkerIdentityFacts, WorkerInit, WorkerInputFrame,
-    WorkerProtocolError, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-};
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
+use ripht_php_protocol::{
+    DEFAULT_FRAME_LIMIT, ProtocolError, WORKER_APPLICATION_STDOUT_FD, WorkerControlAction,
+    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame,
+    WorkerRuntimeIdentity,
+};
 
 /// Concrete command used to spawn an application worker.
 ///
@@ -340,10 +340,20 @@ impl WorkerCommand {
     pub fn from_runtime_bundle(bundle: &crate::RuntimeBundle) -> Result<Self, RuntimeError> {
         let profile = bundle.metadata();
         let program = bundle.root().join(profile.artifacts().worker().as_str());
+        let runtime_identity = WorkerRuntimeIdentity::try_new(
+            profile.runtime_fingerprint(),
+            profile.php_version(),
+            profile
+                .extensions()
+                .iter()
+                .map(|extension| extension.name().to_owned())
+                .collect(),
+        )
+        .expect("validated runtime profile must produce a canonical worker identity");
         Self::new(program).map(|command| {
             command
                 .current_dir(bundle.root().to_path_buf())
-                .runtime_identity(profile.worker_identity())
+                .runtime_identity(runtime_identity)
         })
     }
 
@@ -563,12 +573,10 @@ impl WorkerInputWriter {
         &self,
         request_id: u64,
         identity: WorkerIdentity,
-        action: WireWorkerControlAction,
+        action: WorkerControlAction,
     ) -> Result<(), RuntimeError> {
         let bytes = encode_frame(&WorkerInputFrame::<()>::control(
-            request_id,
-            identity.into_wire(),
-            action,
+            request_id, identity, action,
         ))?;
         let (result, response) = oneshot::channel();
 
@@ -755,7 +763,7 @@ impl WorkerRequestControl {
     /// - [`RuntimeError::Io`] — writing the frame to worker stdin failed.
     pub async fn send(&self, action: WorkerControlAction) -> Result<(), RuntimeError> {
         self.input
-            .control(self.request_id, self.identity, action.into_wire())
+            .control(self.request_id, self.identity, action)
             .await
     }
 }
@@ -897,9 +905,8 @@ impl ChildWorker {
             let ready: WorkerReady = read_required(&mut stdout).await?;
             let identity = ready
                 .validate(slot_id, generation, identity.pid())
-                .map(WorkerIdentityFacts::from_wire)
                 .map_err(RuntimeError::from_wire_protocol)?;
-            let actual_runtime = WorkerRuntimeIdentity::from_wire(ready.runtime);
+            let actual_runtime = ready.runtime;
             if let Some(expected) = command.runtime.as_ref()
                 && actual_runtime != *expected
             {
@@ -1000,12 +1007,8 @@ impl ChildWorker {
         control: Option<oneshot::Sender<WorkerRequestControl>>,
     ) -> Result<(), RuntimeError> {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let request = WorkerInputFrame::request(
-            request_id,
-            self.identity.into_wire(),
-            Some(remaining),
-            payload,
-        );
+        let request =
+            WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
         let exchange = async {
             self.input
                 .start_request(request_id, self.identity, &request)
@@ -1019,7 +1022,7 @@ impl ChildWorker {
                     })
                     .map_err(|_| RuntimeError::ControlReceiverClosed)?;
             }
-            let mut sequence = ResponseSequence::new(request_id, self.identity.into_wire());
+            let mut sequence = ResponseSequence::new(request_id, self.identity);
             while !sequence.is_reusable() {
                 let frame = read_required(&mut self.stdout).await?;
                 sequence
@@ -1212,7 +1215,7 @@ pub enum RuntimeError {
     /// The host could not duplicate stdout for worker application output.
     WorkerApplicationStdout(std::io::Error),
     /// Framed protocol validation failed.
-    Protocol(WorkerProtocolError),
+    Protocol(ProtocolError),
     /// PHP request-frame projection failed.
     RequestFrame(crate::RequestProjectionError),
     /// A host response adapter could not project a worker response.
@@ -1514,7 +1517,7 @@ impl From<std::io::Error> for RuntimeError {
 
 impl RuntimeError {
     pub(crate) fn from_wire_protocol(error: ProtocolError) -> Self {
-        Self::Protocol(WorkerProtocolError::from_wire(error))
+        Self::Protocol(error)
     }
 }
 
@@ -1852,7 +1855,7 @@ mod tests {
     async fn queued_control_after_deactivation_emits_no_frame() {
         let (mut child, mut stdout, input, owner) = input_process(false);
         let identity = input_identity();
-        let request = WorkerInputFrame::request(7, identity.into_wire(), None, vec![1_u8]);
+        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
         input
             .start_request(7, identity, &request)
             .await
@@ -1894,7 +1897,7 @@ mod tests {
             "inactive control emitted bytes"
         );
 
-        let next = WorkerInputFrame::request(8, identity.into_wire(), None, vec![2_u8]);
+        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
         input
             .start_request(8, identity, &next)
             .await
@@ -1916,8 +1919,7 @@ mod tests {
     async fn cancelled_request_send_finishes_frame_and_preserves_reuse() {
         let (mut child, mut stdout, input, owner) = input_process(true);
         let identity = input_identity();
-        let request =
-            WorkerInputFrame::request(7, identity.into_wire(), None, vec![u8::MAX; 1024 * 1024]);
+        let request = WorkerInputFrame::request(7, identity, None, vec![u8::MAX; 1024 * 1024]);
         let request_input = input.clone();
         let send =
             tokio::spawn(async move { request_input.start_request(7, identity, &request).await });
@@ -1934,7 +1936,7 @@ mod tests {
             .await
             .expect("deactivate cancelled caller request");
 
-        let next = WorkerInputFrame::request(8, identity.into_wire(), None, vec![2_u8]);
+        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
         input
             .start_request(8, identity, &next)
             .await
@@ -1956,7 +1958,7 @@ mod tests {
     async fn cancelled_control_send_finishes_frame_and_preserves_reuse() {
         let (mut child, mut stdout, input, owner) = input_process(false);
         let identity = input_identity();
-        let request = WorkerInputFrame::request(7, identity.into_wire(), None, vec![1_u8]);
+        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
         input
             .start_request(7, identity, &request)
             .await
@@ -1987,7 +1989,7 @@ mod tests {
             decoded,
             WorkerInputFrame::Control {
                 request_id: 7,
-                action: WireWorkerControlAction::ClientClosed,
+                action: WorkerControlAction::ClientClosed,
                 ..
             }
         ));
@@ -1996,7 +1998,7 @@ mod tests {
             .await
             .expect("deactivate request");
 
-        let next = WorkerInputFrame::request(8, identity.into_wire(), None, vec![2_u8]);
+        let next = WorkerInputFrame::request(8, identity, None, vec![2_u8]);
         input
             .start_request(8, identity, &next)
             .await

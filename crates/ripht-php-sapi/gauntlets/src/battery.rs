@@ -2,14 +2,14 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    artifact_path, artifact_report_path, run_cli_parity, run_fpm_parity,
-    run_frankenphp_parity, run_gauntlet_report, run_ripht_lifecycle,
-    run_ripht_modes, run_ripht_resiliency, run_ripht_smoke,
-    write_json_artifact, CliParityRun, LifecycleRun, ModesRun, ReportRun,
-    ResiliencyRun, SmokeRun, RIPHT_CLI_PARITY_ARTIFACT,
+    CliParityRun, LifecycleRun, ModesRun, RIPHT_CLI_PARITY_ARTIFACT,
     RIPHT_FPM_PARITY_ARTIFACT, RIPHT_FRANKENPHP_PARITY_ARTIFACT,
     RIPHT_LIFECYCLE_ARTIFACT, RIPHT_MODES_ARTIFACT, RIPHT_REPORT_ARTIFACT,
-    RIPHT_RESILIENCY_ARTIFACT, RIPHT_SMOKE_ARTIFACT,
+    RIPHT_RESILIENCY_ARTIFACT, RIPHT_SMOKE_ARTIFACT, ReportRun, ResiliencyRun,
+    SmokeRun, artifact_path, artifact_report_path, run_cli_parity,
+    run_fpm_parity, run_frankenphp_parity, run_gauntlet_report,
+    run_ripht_lifecycle, run_ripht_modes, run_ripht_resiliency,
+    run_ripht_smoke, write_json_artifact,
 };
 
 pub const RIPHT_BATTERY_ARTIFACT: &str = "ripht-battery.json";
@@ -351,7 +351,7 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        external_case, summarize_cases, BatteryCaseReport, STRICT_EXTERNAL_ENV,
+        BatteryCaseReport, STRICT_EXTERNAL_ENV, external_case, summarize_cases,
     };
 
     #[test]
@@ -391,11 +391,12 @@ mod tests {
         assert!(!case.passed);
         assert!(case.skipped);
         assert!(case.blocking_failure);
-        assert!(case
-            .failure_summary
-            .as_deref()
-            .unwrap_or_default()
-            .contains(STRICT_EXTERNAL_ENV));
+        assert!(
+            case.failure_summary
+                .as_deref()
+                .unwrap_or_default()
+                .contains(STRICT_EXTERNAL_ENV)
+        );
     }
 
     #[test]

@@ -11,7 +11,7 @@
 mod shared;
 
 use criterion::{
-    black_box, criterion_group, criterion_main, Criterion, Throughput,
+    Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
 use shared::{Backend, Method, SapiBackend};
 

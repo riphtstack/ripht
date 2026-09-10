@@ -282,7 +282,7 @@ impl CliRequest {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::path::PathBuf;
 
@@ -345,8 +345,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_cli_execution_captures_messages() {
+    pub(crate) fn test_cli_execution_captures_messages() {
         use crate::RiphtSapi;
 
         let sapi = RiphtSapi::instance();

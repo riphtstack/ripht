@@ -18,7 +18,7 @@
 mod shared;
 
 use criterion::{
-    black_box, criterion_group, criterion_main, Criterion, Throughput,
+    Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
 use shared::{
     Backend, BenchSuite, FpmBackend, FrankenPhpBackend, Method, Pool,
@@ -85,32 +85,32 @@ fn run_suite(c: &mut Criterion, suite: &BenchSuite) {
         });
     }
 
-    if shared::should_run_fpm_sapi() {
-        if let Some(mut backend) = FpmBackend::start() {
-            group.bench_function(backend.name(), |b| {
-                b.iter(|| {
-                    black_box(backend.execute(
-                        suite.script,
-                        suite.method,
-                        suite.body,
-                    ))
-                })
-            });
-        }
+    if shared::should_run_fpm_sapi()
+        && let Some(mut backend) = FpmBackend::start()
+    {
+        group.bench_function(backend.name(), |b| {
+            b.iter(|| {
+                black_box(backend.execute(
+                    suite.script,
+                    suite.method,
+                    suite.body,
+                ))
+            })
+        });
     }
 
-    if shared::should_run_frankenphp_sapi() {
-        if let Some(mut backend) = FrankenPhpBackend::start() {
-            group.bench_function(backend.name(), |b| {
-                b.iter(|| {
-                    black_box(backend.execute(
-                        suite.script,
-                        suite.method,
-                        suite.body,
-                    ))
-                })
-            });
-        }
+    if shared::should_run_frankenphp_sapi()
+        && let Some(mut backend) = FrankenPhpBackend::start()
+    {
+        group.bench_function(backend.name(), |b| {
+            b.iter(|| {
+                black_box(backend.execute(
+                    suite.script,
+                    suite.method,
+                    suite.body,
+                ))
+            })
+        });
     }
 
     group.finish();

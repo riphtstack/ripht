@@ -4,7 +4,7 @@
 //! (head → body/flush → response end or abort → at most one trace → request
 //! done) and exact request and worker identity on every frame.
 
-use crate::protocol::{ProtocolError, WireWorkerIdentity, WorkerResponseFrame};
+use ripht_php_protocol::{ProtocolError, WorkerIdentity, WorkerResponseFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Valid response-frame sequence phase.
@@ -25,7 +25,7 @@ pub(crate) enum ResponsePhase {
 /// Validator for one leased worker response sequence.
 pub(crate) struct ResponseSequence {
     request_id: u64,
-    worker: WireWorkerIdentity,
+    worker: WorkerIdentity,
     phase: ResponsePhase,
     /// Whether this request has already delivered its call tree.
     ///
@@ -40,7 +40,7 @@ pub(crate) struct ResponseSequence {
 
 impl ResponseSequence {
     /// Starts validation for one request and exact worker generation.
-    pub(crate) fn new(request_id: u64, worker: WireWorkerIdentity) -> Self {
+    pub(crate) fn new(request_id: u64, worker: WorkerIdentity) -> Self {
         Self {
             request_id,
             worker,
@@ -144,9 +144,7 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{
-        WireTraceNode, WireWorkerIdentity as WorkerIdentity, WorkerExecutionReport,
-    };
+    use ripht_php_protocol::{WireTraceNode, WorkerExecutionReport};
     use std::num::{NonZeroU32, NonZeroU64};
 
     fn identity() -> WorkerIdentity {
@@ -272,7 +270,7 @@ mod tests {
                     .accept(&WorkerResponseFrame::ResponseAbort {
                         request_id: 7,
                         identity: identity(),
-                        reason: crate::protocol::WorkerAbortReason::SinkFailure,
+                        reason: ripht_php_protocol::WorkerAbortReason::SinkFailure,
                     })
                     .expect("response abort"),
                 ResponsePhase::ResponseAborted
@@ -338,7 +336,7 @@ mod tests {
                 WorkerResponseFrame::ResponseAbort {
                     request_id: 7,
                     identity: identity(),
-                    reason: crate::protocol::WorkerAbortReason::ClientClosed,
+                    reason: ripht_php_protocol::WorkerAbortReason::ClientClosed,
                 }
             } else {
                 WorkerResponseFrame::ResponseEnd {

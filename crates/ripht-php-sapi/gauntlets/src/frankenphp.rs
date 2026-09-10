@@ -7,11 +7,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
+    FrankenPhpParityReport, GauntletCase, HeaderValue, HttpMethod,
+    ParityComparison, RiphtBufferedAdapter, RuntimeAdapter, RuntimeFailure,
+    RuntimeFailureKind, RuntimeMessage, RuntimeMode, RuntimeResult,
     artifact_path, artifact_report_path, case::scripts_dir,
-    compare_runtime_parity, write_json_artifact, FrankenPhpParityReport,
-    GauntletCase, HeaderValue, HttpMethod, ParityComparison,
-    RiphtBufferedAdapter, RuntimeAdapter, RuntimeFailure, RuntimeFailureKind,
-    RuntimeMessage, RuntimeMode, RuntimeResult,
+    compare_runtime_parity, write_json_artifact,
 };
 
 pub const RIPHT_FRANKENPHP_PARITY_ARTIFACT: &str =
@@ -604,11 +604,11 @@ fn now_unix_epoch_secs() -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_chunked_body, parse_http_response, truncate_to_content_length,
-        write_http_request, FrankenPhpStartError,
+        FrankenPhpStartError, decode_chunked_body, parse_http_response,
+        truncate_to_content_length, write_http_request,
     };
     use crate::{
-        compare_runtime_parity, HeaderValue, RuntimeMode, RuntimeResult,
+        HeaderValue, RuntimeMode, RuntimeResult, compare_runtime_parity,
     };
 
     #[test]
@@ -695,8 +695,10 @@ mod tests {
     #[test]
     fn frankenphp_start_skip_is_limited_to_missing_binary_cases() {
         assert!(FrankenPhpStartError::MissingBinary.is_skip());
-        assert!(!FrankenPhpStartError::InvalidEnvPath("missing".to_string())
-            .is_skip());
+        assert!(
+            !FrankenPhpStartError::InvalidEnvPath("missing".to_string())
+                .is_skip()
+        );
         assert!(!FrankenPhpStartError::Spawn("boom".to_string()).is_skip());
         assert!(!FrankenPhpStartError::Timeout("log".to_string()).is_skip());
     }

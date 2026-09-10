@@ -206,30 +206,38 @@ mod tests {
     fn options_reject_reused_cancelled_control() {
         let control = Arc::new(ExecutionControl::default());
 
-        assert!(ExecutionOptions::with_control(Arc::clone(&control))
-            .into_control()
-            .is_some());
+        assert!(
+            ExecutionOptions::with_control(Arc::clone(&control))
+                .into_control()
+                .is_some()
+        );
 
         control.cancel();
 
-        assert!(ExecutionOptions::with_control(control)
-            .into_control()
-            .is_none());
+        assert!(
+            ExecutionOptions::with_control(control)
+                .into_control()
+                .is_none()
+        );
     }
 
     #[test]
     fn options_reject_reused_client_closed_control() {
         let control = Arc::new(ExecutionControl::default());
 
-        assert!(ExecutionOptions::with_control(Arc::clone(&control))
-            .into_control()
-            .is_some());
+        assert!(
+            ExecutionOptions::with_control(Arc::clone(&control))
+                .into_control()
+                .is_some()
+        );
 
         control.mark_client_closed();
 
-        assert!(ExecutionOptions::with_control(control)
-            .into_control()
-            .is_none());
+        assert!(
+            ExecutionOptions::with_control(control)
+                .into_control()
+                .is_none()
+        );
     }
 
     #[test]
@@ -238,15 +246,19 @@ mod tests {
             Instant::now() - Duration::from_secs(1),
         ));
 
-        assert!(ExecutionOptions::with_control(Arc::clone(&control))
-            .into_control()
-            .is_some());
+        assert!(
+            ExecutionOptions::with_control(Arc::clone(&control))
+                .into_control()
+                .is_some()
+        );
 
         assert!(control.deadline_exceeded(Instant::now()));
 
-        assert!(ExecutionOptions::with_control(control)
-            .deadline(Instant::now())
-            .into_control()
-            .is_none());
+        assert!(
+            ExecutionOptions::with_control(control)
+                .deadline(Instant::now())
+                .into_control()
+                .is_none()
+        );
     }
 }

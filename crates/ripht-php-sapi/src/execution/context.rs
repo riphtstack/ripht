@@ -2,13 +2,23 @@ use std::ffi::CString;
 use std::fmt;
 use std::path::PathBuf;
 
-use crate::sapi::ServerVars;
 use crate::ExecutionError;
+use crate::sapi::ServerVars;
 
 /// Parameters for PHP script execution.
 ///
 /// Use the builder methods to configure the script path, server variables,
 /// POST body, environment variables, and INI overrides.
+///
+/// The server-variable representation is private; read it through
+/// [`ExecutionContext::server_vars`].
+///
+/// ```compile_fail
+/// use ripht_php_sapi::ExecutionContext;
+///
+/// let context = ExecutionContext::script("index.php");
+/// let _ = &context.server_vars;
+/// ```
 #[derive(Debug, Clone)]
 pub struct ExecutionContext {
     /// Raw request body PHP reads through `php://input` (and parses into
@@ -18,7 +28,7 @@ pub struct ExecutionContext {
     pub script_path: PathBuf,
     /// CGI-style server variables backing `$_SERVER` (internal
     /// representation; use the builders or request adapters to set them).
-    pub server_vars: ServerVars,
+    pub(crate) server_vars: ServerVars,
     /// Environment variables visible to the script via `getenv()`/`$_ENV`.
     pub env_vars: Vec<(String, String)>,
     /// Per-request INI overrides, applied after request startup and
@@ -67,6 +77,13 @@ impl ExecutionContext {
     {
         self.server_vars.extend(iter);
         self
+    }
+
+    /// Returns the configured `$_SERVER` keys and values in insertion order.
+    pub fn server_vars(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.server_vars
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
     }
 
     /// Sets the raw request body.

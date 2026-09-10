@@ -10,7 +10,7 @@ use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::process::ProcessIdentity;
-use crate::protocol::WorkerIdentity;
+use ripht_php_protocol::WorkerIdentity;
 
 pub(crate) enum WorkerMemoryObservation {
     Measured {

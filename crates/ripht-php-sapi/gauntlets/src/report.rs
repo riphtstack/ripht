@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    artifact_path, artifact_report_path, write_json_artifact, HeaderValue,
-    ParityComparison, RuntimeFailure, RuntimeFailureKind, RuntimeMode,
-    RuntimeResult,
+    HeaderValue, ParityComparison, RuntimeFailure, RuntimeFailureKind,
+    RuntimeMode, RuntimeResult, artifact_path, artifact_report_path,
+    write_json_artifact,
 };
 
 pub const RIPHT_REPORT_ARTIFACT: &str = "ripht-report.json";
@@ -403,30 +403,38 @@ mod tests {
     use crate::{RuntimeMessage, RuntimeMode};
 
     use super::{
-        compare_runtime_parity, report_policy, runtime_result,
         ExpectedComparison, HeaderValue, PROBE_HEADER_NAME, PROBE_HEADER_VALUE,
+        compare_runtime_parity, report_policy, runtime_result,
     };
 
     #[test]
     fn report_policy_declares_matching_rules() {
         let policy = report_policy();
 
-        assert!(policy
-            .exact_fields
-            .contains(&"status_code".to_string()));
-        assert!(policy
-            .ignored_headers
-            .contains(&"Date".to_string()));
-        assert!(policy
-            .exact_fields
-            .contains(&"reported external runtime messages".to_string()));
+        assert!(
+            policy
+                .exact_fields
+                .contains(&"status_code".to_string())
+        );
+        assert!(
+            policy
+                .ignored_headers
+                .contains(&"Date".to_string())
+        );
+        assert!(
+            policy
+                .exact_fields
+                .contains(&"reported external runtime messages".to_string())
+        );
         assert!(policy.allowed_divergences.contains(
             &"process/server logs are not request-scoped or normalized in this report"
                 .to_string()
         ));
-        assert!(policy
-            .skip_semantics
-            .contains("missing optional external binaries skip"));
+        assert!(
+            policy
+                .skip_semantics
+                .contains("missing optional external binaries skip")
+        );
     }
 
     #[test]

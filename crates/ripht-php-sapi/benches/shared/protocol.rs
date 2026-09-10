@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_bytes::ByteBuf;
 use std::io::{self, Read, Write};
 
@@ -93,7 +93,7 @@ pub fn read_message<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        read_message, write_message, ByteBuf, Method, Request, Response,
+        ByteBuf, Method, Request, Response, read_message, write_message,
     };
 
     #[test]

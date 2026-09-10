@@ -2,7 +2,7 @@
 
 use super::backend::Backend;
 use super::env::workers_from_env;
-use super::protocol::{read_message, write_message, Method, Request, Response};
+use super::protocol::{Method, Request, Response, read_message, write_message};
 use serde_bytes::ByteBuf;
 use std::io::{BufReader, BufWriter};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};

@@ -12,9 +12,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         run.report.summary.passed,
         run.report.summary.failed,
         run.report.summary.skipped,
-        run.report.summary.required_failed,
-        run.report.summary.optional_failed,
-        run.report.summary.blocking_failed,
+        run.report
+            .summary
+            .required_failed,
+        run.report
+            .summary
+            .optional_failed,
+        run.report
+            .summary
+            .blocking_failed,
         run.report.strict_external,
         run.artifact_path.display()
     );

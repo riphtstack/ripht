@@ -39,15 +39,15 @@ use ripht_php_sapi::{ResponseHeader, ResponseSink, RiphtSapi, SinkResult, TraceP
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::protocol::{
-    PROTOCOL_VERSION, ShutdownRelay, WorkerExecutionReport, WorkerIdentity, WorkerInit,
-    WorkerReady, WorkerRuntimeIdentity, read_frame, write_frame,
-};
-use crate::request::PhpRequestFrame;
 use crate::worker_response::DEFAULT_RESPONSE_BUFFER_LIMIT;
 use crate::{
     RequestMapErrorClass, TraceSelection, WorkerInput, WorkerResponseSession, WorkerResponseSink,
     execution_context,
+};
+use ripht_php_protocol::PhpRequestFrame;
+use ripht_php_protocol::{
+    PROTOCOL_VERSION, ShutdownRelay, WorkerExecutionReport, WorkerIdentity, WorkerInit,
+    WorkerReady, WorkerRuntimeIdentity, read_frame, write_frame,
 };
 
 /// Environment variable naming a process as a Ripht worker.
@@ -56,20 +56,20 @@ use crate::{
 /// binary, so a host ships one artifact. Gating on the environment rather than
 /// on `argv` keeps the signal invisible to whatever argument parsing the
 /// consumer already does.
-pub const WORKER_ENV: &str = "RIPHT_WORKER";
+pub use ripht_php_protocol::WORKER_ENV;
 
 /// The value [`WORKER_ENV`] carries, versioned with the wire protocol.
 ///
 /// Versioned so a host and a worker from different builds refuse each other at
 /// the environment rather than midway through a handshake.
-pub const WORKER_TOKEN: &str = concat!("worker-v", 5);
+pub use ripht_php_protocol::WORKER_TOKEN;
 
 /// Private descriptor carrying PHP application stdout into the worker.
 ///
 /// The host installs this descriptor before spawning the worker. The worker
 /// moves it onto fd 1 after preserving the original stdout as its private
 /// response-frame stream.
-pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
+pub use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 
 /// Whether this process was spawned to serve requests.
 ///
@@ -97,10 +97,10 @@ pub struct WorkerEngine {
 pub enum WorkerError {
     /// Reading the init frame failed, or it carried something unreadable.
     #[error("reading the worker init frame")]
-    Init(#[source] crate::protocol::ProtocolError),
+    Init(#[source] ripht_php_protocol::ProtocolError),
     /// Announcing readiness failed.
     #[error("announcing worker readiness")]
-    Ready(#[source] crate::protocol::ProtocolError),
+    Ready(#[source] ripht_php_protocol::ProtocolError),
     /// The stream ended before the init frame.
     #[error("worker input ended before the init frame")]
     MissingInit,

@@ -4,6 +4,8 @@
 //! sessions so native callbacks can model a persistent host that starts
 //! sessions inside independent root Fibers.
 
+mod support;
+
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -12,7 +14,7 @@ use ripht_php_sapi::native::{
     ArgInfo, Function, NativeError, NativeType, PhpValue, ReturnValue,
 };
 use ripht_php_sapi::{
-    native, CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns,
+    CliRequest, RiphtSapi, SapiConfig, TraceError, TracePatterns, native,
 };
 
 unsafe extern "C" {
@@ -166,12 +168,6 @@ fn begin_case(pattern: &str) -> (MutexGuard<'static, ()>, RiphtSapi) {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = RiphtSapi::configure(
-        SapiConfig::new()
-            .function_tracing(true)
-            .automatic_trace_sessions(false)
-            .native_functions(trace_native_functions()),
-    );
     let php = RiphtSapi::try_instance().expect("engine failed to start");
 
     // SAFETY: the test lock serializes every request in this binary, and no
@@ -181,6 +177,17 @@ fn begin_case(pattern: &str) -> (MutexGuard<'static, ()>, RiphtSapi) {
         .expect("patterns");
 
     (guard, php)
+}
+
+fn configure_engine() {
+    native::configure(
+        SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(true)
+            .automatic_trace_sessions(false),
+        trace_native_functions(),
+    )
+    .expect("carrier configuration must precede engine initialization");
 }
 
 fn run_fixture(php: &RiphtSapi, name: &str) -> String {
@@ -203,7 +210,6 @@ fn run_fixture(php: &RiphtSapi, name: &str) -> String {
     result.body_string()
 }
 
-#[test]
 fn inactive_fibers_need_no_trace_session() {
     let (_guard, php) = begin_case("InactiveTrace\\*");
 
@@ -213,7 +219,6 @@ fn inactive_fibers_need_no_trace_session() {
     );
 }
 
-#[test]
 fn independent_manual_sessions_remain_fiber_scoped() {
     let (_guard, php) = begin_case("SessionTrace\\*");
 
@@ -223,12 +228,36 @@ fn independent_manual_sessions_remain_fiber_scoped() {
     );
 }
 
-#[test]
 fn child_fiber_records_when_storage_is_available() {
     let (_guard, php) = begin_case("LazyFiberTrace\\*");
 
     assert_eq!(
         run_fixture(&php, "trace_lazy_success.php"),
         "success=LazyFiberTrace\\parent_call>LazyFiberTrace\\child_call|calls=2|dropped=0|unbalanced=0\n"
+    );
+}
+
+static CARRIER_CASES: &[support::Case] = &[
+    (
+        "inactive_fibers_need_no_trace_session",
+        inactive_fibers_need_no_trace_session,
+    ),
+    (
+        "independent_manual_sessions_remain_fiber_scoped",
+        independent_manual_sessions_remain_fiber_scoped,
+    ),
+    (
+        "child_fiber_records_when_storage_is_available",
+        child_fiber_records_when_storage_is_available,
+    ),
+];
+
+#[test]
+fn function_trace_sessions_cases_run_on_one_carrier() {
+    support::run_on_carrier(
+        "function_trace_sessions",
+        CARRIER_CASES,
+        3,
+        configure_engine,
     );
 }

@@ -18,9 +18,9 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use super::Work;
 use super::supervisor::{OperationId, SpawnIntent};
 use crate::access::AccessObserver;
-use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
 use crate::{Job, Lease, WorkerExit};
+use ripht_php_protocol::WorkerIdentity;
 
 // Retry cadence for the three externally-paced operations: respawning
 // after a failed spawn, reaping a child that has not exited yet, and

@@ -11,10 +11,10 @@ use ripht_php_sapi::{
 use serde_json::Value;
 
 use crate::{
-    artifact_path, artifact_report_path, case::scripts_dir,
-    write_json_artifact, HeaderValue, LifecycleEvent, ReportMetadata,
-    ResiliencyCaseReport, ResiliencyReport, RuntimeFailure, RuntimeFailureKind,
-    RuntimeMessage, RuntimeMode, RuntimeResult,
+    HeaderValue, LifecycleEvent, ReportMetadata, ResiliencyCaseReport,
+    ResiliencyReport, RuntimeFailure, RuntimeFailureKind, RuntimeMessage,
+    RuntimeMode, RuntimeResult, artifact_path, artifact_report_path,
+    case::scripts_dir, write_json_artifact,
 };
 
 pub const RIPHT_RESILIENCY_ARTIFACT: &str = "ripht-resiliency.json";
@@ -1129,7 +1129,7 @@ fn now_unix_epoch_secs() -> std::io::Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{
         assert_client_closed_write, assert_deadline_pre_delivery,
         assert_sink_finish_abort, build_ripht_resiliency_report,
@@ -1137,16 +1137,17 @@ mod tests {
     };
     use crate::{LifecycleEvent, ReportMetadata, RuntimeMode, RuntimeResult};
 
-    #[test]
-    fn resiliency_report_requires_all_cases_to_pass() {
+    pub(crate) fn resiliency_report_requires_all_cases_to_pass() {
         let report = build_ripht_resiliency_report(0);
 
         assert!(report.passed);
         assert_eq!(report.cases.len(), 10);
-        assert!(report
-            .cases
-            .iter()
-            .all(|case| case.result.failure.is_none()));
+        assert!(
+            report
+                .cases
+                .iter()
+                .all(|case| case.result.failure.is_none())
+        );
     }
 
     #[test]
@@ -1199,18 +1200,26 @@ mod tests {
 
         let failures = assert_sink_finish_abort(&result, &[]);
 
-        assert!(failures
-            .iter()
-            .any(|failure| failure == "expected not client_closed"));
-        assert!(failures
-            .iter()
-            .any(|failure| failure == "expected not timed out"));
-        assert!(failures
-            .iter()
-            .any(|failure| failure == "expected not finalized early"));
-        assert!(failures
-            .iter()
-            .any(|failure| failure == "expected no post-finish duration"));
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "expected not client_closed")
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "expected not timed out")
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "expected not finalized early")
+        );
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "expected no post-finish duration")
+        );
     }
 
     #[test]
@@ -1268,9 +1277,11 @@ mod tests {
 
         let failures = assert_client_closed_write(&result, &[]);
 
-        assert!(failures
-            .iter()
-            .any(|failure| failure == "expected body to exclude `omega`"));
+        assert!(
+            failures
+                .iter()
+                .any(|failure| failure == "expected body to exclude `omega`")
+        );
     }
 
     fn result_with_report(

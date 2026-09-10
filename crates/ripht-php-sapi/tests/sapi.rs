@@ -1,4 +1,6 @@
 use std::path::{Path, PathBuf};
+mod support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -513,7 +515,6 @@ impl ExecutionHooks for ScriptStatusHooks {
     }
 }
 
-#[test]
 fn execute_hello_php() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -526,9 +527,10 @@ fn execute_hello_php() {
 
     match result {
         Ok(resp) => {
-            assert!(resp
-                .body_string()
-                .contains("Hello"));
+            assert!(
+                resp.body_string()
+                    .contains("Hello")
+            );
         }
         Err(e) => {
             panic!("Failed to execute script: {}", e);
@@ -536,7 +538,6 @@ fn execute_hello_php() {
     }
 }
 
-#[test]
 fn fastcgi_finish_request_finalizes_response_once() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish.php");
@@ -566,12 +567,16 @@ fn fastcgi_finish_request_finalizes_response_once() {
 
     assert_eq!(json["available"], true);
     assert_eq!(json["pre"], true);
-    assert!(result
-        .body_string()
-        .contains("available"));
-    assert!(!result
-        .body_string()
-        .contains("after"));
+    assert!(
+        result
+            .body_string()
+            .contains("available")
+    );
+    assert!(
+        !result
+            .body_string()
+            .contains("after")
+    );
     assert_eq!(result.header_val("X-Ripht-Finalized"), Some("yes"));
 
     let returns: serde_json::Value = serde_json::from_slice(
@@ -586,7 +591,6 @@ fn fastcgi_finish_request_finalizes_response_once() {
     let _ = std::fs::remove_file(result_path);
 }
 
-#[test]
 fn fastcgi_finish_request_continues_after_finish() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_marker.php");
@@ -627,7 +631,6 @@ fn fastcgi_finish_request_continues_after_finish() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn fastcgi_finish_request_discards_late_output_and_headers() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_late_output.php");
@@ -655,9 +658,11 @@ fn fastcgi_finish_request_discards_late_output_and_headers() {
     let json: serde_json::Value = serde_json::from_slice(&result.body())
         .expect("finalized response body should be valid JSON");
     assert_eq!(json["before"], true);
-    assert!(!result
-        .body_string()
-        .contains("after"));
+    assert!(
+        !result
+            .body_string()
+            .contains("after")
+    );
     assert_eq!(result.header_val("X-Ripht-Before-Finish"), Some("yes"));
     assert_eq!(result.header_val("X-Ripht-After-Finish"), None);
 
@@ -673,7 +678,6 @@ fn fastcgi_finish_request_discards_late_output_and_headers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn fastcgi_finish_request_finalizes_output_handlers() {
     let php = RiphtSapi::instance();
     let script_path =
@@ -714,7 +718,6 @@ fn fastcgi_finish_request_finalizes_output_handlers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_duplicate_buffers.php");
@@ -750,7 +753,6 @@ fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn host_sink_observes_headers_body_flush_finish_in_order() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -776,9 +778,11 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
     let events = events.lock().unwrap();
 
     assert!(matches!(events.first(), Some(SinkEvent::Headers(200, _))));
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Flush)));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Flush))
+    );
     assert!(matches!(events.last(), Some(SinkEvent::Finish { .. })));
 
     let body = events
@@ -792,7 +796,6 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
     assert_eq!(body, "alphaomega");
 }
 
-#[test]
 fn host_sink_observes_finish_before_post_finish_marker() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_marker.php");
@@ -848,7 +851,6 @@ fn host_sink_observes_finish_before_post_finish_marker() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_with_sink_reports_early_finish_and_final_output() {
     let php = RiphtSapi::instance();
     let script_path =
@@ -880,9 +882,11 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
     assert!(report.finalized_early);
     assert!(!report.aborted);
     assert!(!report.timed_out);
-    assert!(report
-        .post_finish_duration
-        .is_some());
+    assert!(
+        report
+            .post_finish_duration
+            .is_some()
+    );
 
     let events = events.lock().unwrap();
     let body = events
@@ -899,7 +903,6 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn host_sink_discards_late_output_and_headers_after_finish() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_late_output.php");
@@ -927,9 +930,11 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
         .expect("execute_with_sink() failed");
 
     assert!(report.finalized_early);
-    assert!(report
-        .post_finish_duration
-        .is_some());
+    assert!(
+        report
+            .post_finish_duration
+            .is_some()
+    );
 
     let events = events.lock().unwrap();
     let body = events
@@ -958,7 +963,6 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_with_sink_preserves_php_messages() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("errors.php");
@@ -981,7 +985,6 @@ fn execute_with_sink_preserves_php_messages() {
     assert_eq!(report.post_finish_duration, None);
 }
 
-#[test]
 fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1020,12 +1023,13 @@ fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
             SinkEvent::Abort(AbortReason::ClientClosed)
         ]
     ));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Finish { .. })));
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+    );
 }
 
-#[test]
 fn execute_with_sink_and_options_uses_default_options() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1049,14 +1053,15 @@ fn execute_with_sink_and_options_uses_default_options() {
     assert!(!report.timed_out);
     assert_eq!(report.post_finish_duration, None);
     assert_eq!(report.abort_reason, None);
-    assert!(events
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Finish { .. })));
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+    );
 }
 
-#[test]
 fn reused_execution_control_returns_error_before_sink_delivery() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1092,13 +1097,14 @@ fn reused_execution_control_returns_error_before_sink_delivery() {
         .expect_err("reused ExecutionControl should fail");
 
     assert!(matches!(error, ExecutionError::ControlAlreadyUsed));
-    assert!(second_events
-        .lock()
-        .unwrap()
-        .is_empty());
+    assert!(
+        second_events
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 }
 
-#[test]
 fn script_not_found_does_not_consume_execution_control() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1117,10 +1123,12 @@ fn script_not_found_does_not_consume_execution_control() {
         .expect_err("missing script should fail before claiming control");
 
     assert!(matches!(missing_error, ExecutionError::ScriptNotFound(_)));
-    assert!(missing_events
-        .lock()
-        .unwrap()
-        .is_empty());
+    assert!(
+        missing_events
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 
     let valid_exec = WebRequest::get()
         .build(&script_path)
@@ -1135,14 +1143,15 @@ fn script_not_found_does_not_consume_execution_control() {
         .expect("valid request should still be able to use control");
 
     assert!(report.php_success);
-    assert!(valid_events
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Finish { .. })));
+    assert!(
+        valid_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+    );
 }
 
-#[test]
 fn delivery_callback_can_cancel_request() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("control_probe.php");
@@ -1186,12 +1195,14 @@ fn delivery_callback_can_cancel_request() {
     assert!(events.iter().any(
         |event| matches!(event, SinkEvent::Write(body) if body == "alpha")
     ));
-    assert!(events
-        .iter()
-        .any(|event| matches!(
-            event,
-            SinkEvent::Abort(AbortReason::HostAbort)
-        )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(
+                event,
+                SinkEvent::Abort(AbortReason::HostAbort)
+            ))
+    );
     assert!(!events.iter().any(
         |event| matches!(event, SinkEvent::Write(body) if body == "omega")
     ));
@@ -1199,7 +1210,6 @@ fn delivery_callback_can_cancel_request() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn deadline_exceeded_sets_deadline_abort_reason() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1228,18 +1238,21 @@ fn deadline_exceeded_sets_deadline_abort_reason() {
     assert!(control.is_deadline_exceeded());
 
     let events = events.lock().unwrap();
-    assert!(events
-        .iter()
-        .any(|event| matches!(
-            event,
-            SinkEvent::Abort(AbortReason::DeadlineExceeded)
-        )));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Write(_))));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(
+                event,
+                SinkEvent::Abort(AbortReason::DeadlineExceeded)
+            ))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Write(_)))
+    );
 }
 
-#[test]
 fn cancel_or_deadline_does_not_skip_request_shutdown() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("control_probe.php");
@@ -1282,7 +1295,6 @@ fn cancel_or_deadline_does_not_skip_request_shutdown() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn post_finish_host_cancel_reports_abort_reason() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_marker.php");
@@ -1317,9 +1329,11 @@ fn post_finish_host_cancel_reports_abort_reason() {
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(!report.timed_out);
-    assert!(report
-        .post_finish_duration
-        .is_some());
+    assert!(
+        report
+            .post_finish_duration
+            .is_some()
+    );
     assert_eq!(report.abort_reason, Some(AbortReason::HostAbort));
     assert!(control.is_cancelled());
 
@@ -1333,17 +1347,20 @@ fn post_finish_host_cancel_reports_abort_reason() {
     assert_eq!(marker["marker"], "after-finish");
 
     let events = events.lock().unwrap();
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Finish { .. })));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Abort(_))));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Abort(_)))
+    );
 
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn post_finish_deadline_reports_deadline_reason() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_marker.php");
@@ -1375,9 +1392,11 @@ fn post_finish_deadline_reports_deadline_reason() {
     assert!(report.aborted);
     assert!(!report.client_closed);
     assert!(report.timed_out);
-    assert!(report
-        .post_finish_duration
-        .is_some());
+    assert!(
+        report
+            .post_finish_duration
+            .is_some()
+    );
     assert_eq!(report.abort_reason, Some(AbortReason::DeadlineExceeded));
     assert!(control.is_deadline_exceeded());
 
@@ -1391,17 +1410,20 @@ fn post_finish_deadline_reports_deadline_reason() {
     assert_eq!(marker["marker"], "after-finish");
 
     let events = events.lock().unwrap();
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Finish { .. })));
-    assert!(!events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Abort(_))));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Abort(_)))
+    );
 
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn client_closed_then_host_cancel_preserves_both_states() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1432,15 +1454,16 @@ fn client_closed_then_host_cancel_preserves_both_states() {
     assert!(control.is_cancelled());
 
     let events = events.lock().unwrap();
-    assert!(events
-        .iter()
-        .any(|event| matches!(
-            event,
-            SinkEvent::Abort(AbortReason::ClientClosed)
-        )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(
+                event,
+                SinkEvent::Abort(AbortReason::ClientClosed)
+            ))
+    );
 }
 
-#[test]
 fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1466,16 +1489,17 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
 
     let events = events.lock().unwrap();
     assert!(matches!(events.first(), Some(SinkEvent::Headers(200, _))));
-    assert!(events
-        .iter()
-        .any(|event| matches!(event, SinkEvent::Finish { .. })));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, SinkEvent::Finish { .. }))
+    );
     assert!(matches!(
         events.last(),
         Some(SinkEvent::Abort(AbortReason::SinkFailure))
     ));
 }
 
-#[test]
 fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish.php");
@@ -1514,7 +1538,6 @@ fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_late_output.php");
@@ -1537,12 +1560,16 @@ fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
     assert!(result.body().is_empty());
     assert!(body.contains("\"before\":true"));
     assert!(!body.contains("after"));
-    assert!(result
-        .header_val("X-Ripht-Before-Finish")
-        .is_some());
-    assert!(result
-        .header_val("X-Ripht-After-Finish")
-        .is_none());
+    assert!(
+        result
+            .header_val("X-Ripht-Before-Finish")
+            .is_some()
+    );
+    assert!(
+        result
+            .header_val("X-Ripht-After-Finish")
+            .is_none()
+    );
 
     let marker: serde_json::Value = serde_json::from_slice(
         &std::fs::read(&marker_path)
@@ -1556,7 +1583,6 @@ fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
     let php = RiphtSapi::instance();
     let script_path =
@@ -1591,7 +1617,6 @@ fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_streaming_sink_events_flush_does_not_finish() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -1607,7 +1632,6 @@ fn execute_streaming_sink_events_flush_does_not_finish() {
     assert_eq!(String::from_utf8_lossy(&body), "alphaomega");
 }
 
-#[test]
 fn execute_remains_buffered_compatible_after_sink_api() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -1621,12 +1645,13 @@ fn execute_remains_buffered_compatible_after_sink_api() {
         .expect("hello.php execution failed");
 
     assert_eq!(result.status_code(), 200);
-    assert!(result
-        .body_string()
-        .contains("Hello"));
+    assert!(
+        result
+            .body_string()
+            .contains("Hello")
+    );
 }
 
-#[test]
 fn post_request_works() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("post_form.php");
@@ -1649,7 +1674,6 @@ fn post_request_works() {
     assert_eq!(json["method"], "POST");
 }
 
-#[test]
 fn cli_request_populates_argv_and_argc_like_php_cli() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("cli_argv.php");
@@ -1694,7 +1718,6 @@ fn cli_request_populates_argv_and_argc_like_php_cli() {
 /// shim's ptr+len pairs -- already carried bytes. A host holding an `OsString`
 /// therefore had to narrow it lossily to say it, and PHP received U+FFFD where
 /// the caller had given a stray byte.
-#[test]
 fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("cli_argv_bytes.php");
@@ -1728,7 +1751,6 @@ fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
     );
 }
 
-#[test]
 fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("cli_argv.php");
@@ -1756,7 +1778,6 @@ fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
     assert_eq!(json["global_argc"], 1);
 }
 
-#[test]
 fn cli_request_preserves_the_callers_working_directory() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("cli_argv.php");
@@ -1782,7 +1803,6 @@ fn cli_request_preserves_the_callers_working_directory() {
     );
 }
 
-#[test]
 fn cli_request_executes_extensionless_shebang_script_like_php_cli() {
     let php = RiphtSapi::instance();
     let script_path = std::env::temp_dir().join(format!(
@@ -1860,7 +1880,6 @@ echo json_encode([
     assert_eq!(json["stderr_write"], true);
 }
 
-#[test]
 fn web_request_does_not_populate_cli_argv_or_argc() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("cli_argv.php");
@@ -1888,7 +1907,6 @@ fn web_request_does_not_populate_cli_argv_or_argc() {
     assert!(json["global_argc"].is_null());
 }
 
-#[test]
 fn stress_sequential_requests() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -1912,7 +1930,6 @@ fn stress_sequential_requests() {
     }
 }
 
-#[test]
 fn stress_large_output() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("large_output.php");
@@ -1932,7 +1949,6 @@ fn stress_large_output() {
     );
 }
 
-#[test]
 fn stress_mixed_methods() {
     let php = RiphtSapi::instance();
 
@@ -1972,7 +1988,6 @@ fn stress_mixed_methods() {
     }
 }
 
-#[test]
 fn test_context_isolation_between_requests() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("server_vars.php");
@@ -2003,7 +2018,6 @@ fn test_context_isolation_between_requests() {
     }
 }
 
-#[test]
 fn test_cstring_pointer_validity_during_execution() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("post_form.php");
@@ -2024,7 +2038,6 @@ fn test_cstring_pointer_validity_during_execution() {
     assert_eq!(result.status_code(), 200);
 }
 
-#[test]
 fn test_post_data_bounds_with_real_script() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("large_input.php");
@@ -2068,7 +2081,6 @@ fn test_post_data_bounds_with_real_script() {
 /// emits through untouched — so without a default this leaks the exact patch
 /// version on every response. Asserted against a real response rather than the
 /// config, because the config only records the intent.
-#[test]
 fn responses_do_not_announce_the_php_version() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("headers.php");
@@ -2087,7 +2099,6 @@ fn responses_do_not_announce_the_php_version() {
     );
 }
 
-#[test]
 fn test_header_parsing_with_real_php_headers() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("headers.php");
@@ -2129,7 +2140,6 @@ fn test_header_parsing_with_real_php_headers() {
     }
 }
 
-#[test]
 fn test_error_handling_with_errors_script() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("errors.php");
@@ -2164,7 +2174,6 @@ fn test_error_handling_with_errors_script() {
     );
 }
 
-#[test]
 fn test_state_isolation_after_errors() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -2184,11 +2193,25 @@ fn test_state_isolation_after_errors() {
     assert_eq!(good_result.status_code(), 200);
 }
 
-#[test]
 fn test_sapi_initializes() {
     let php = RiphtSapi::instance();
 
     assert!(php.is_initialized());
+
+    let exec = CliRequest::new()
+        .build(php_script_path("config_probe.php"))
+        .expect("failed to build SAPI identity probe");
+    let result = php
+        .execute(exec)
+        .expect("SAPI identity probe failed");
+
+    assert!(
+        result
+            .body_string()
+            .contains("sapi:          embed\n"),
+        "default php_sapi_name() must activate the embedded runtime: {}",
+        result.body_string()
+    );
 }
 
 #[test]
@@ -2198,7 +2221,6 @@ fn test_file_not_found() {
     assert!(req.is_err());
 }
 
-#[test]
 fn test_get_ini_display_errors() {
     let php = RiphtSapi::instance();
     let _ = php.set_ini("display_errors", "0");
@@ -2206,7 +2228,6 @@ fn test_get_ini_display_errors() {
     assert_eq!(php.get_ini("display_errors"), Some("0".into()));
 }
 
-#[test]
 fn test_get_ini_nonexistent() {
     let php = RiphtSapi::instance();
 
@@ -2214,7 +2235,6 @@ fn test_get_ini_nonexistent() {
     assert!(value.is_none(), "Non-existent INI should return None");
 }
 
-#[test]
 fn test_set_ini_and_get_ini() {
     let php = RiphtSapi::instance();
 
@@ -2230,7 +2250,6 @@ fn test_set_ini_and_get_ini() {
     );
 }
 
-#[test]
 fn test_set_ini_invalid_key() {
     let php = RiphtSapi::instance();
 
@@ -2241,7 +2260,6 @@ fn test_set_ini_invalid_key() {
     );
 }
 
-#[test]
 fn test_set_ini_invalid_value() {
     let php = RiphtSapi::instance();
 
@@ -2252,7 +2270,6 @@ fn test_set_ini_invalid_value() {
     );
 }
 
-#[test]
 fn test_execution_error_script_not_found() {
     let php = RiphtSapi::instance();
 
@@ -2271,7 +2288,6 @@ fn test_execution_error_script_not_found() {
     );
 }
 
-#[test]
 fn test_multipart_upload_basic() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("file_upload.php");
@@ -2312,7 +2328,6 @@ test_value\r\n\
     );
 }
 
-#[test]
 fn test_multipart_upload_with_file() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("file_upload.php");
@@ -2389,7 +2404,6 @@ A test file\r\n\
     );
 }
 
-#[test]
 fn test_multipart_upload_temp_file_creation() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("file_upload.php");
@@ -2469,7 +2483,6 @@ Content-Type: text/plain\r\n\
     );
 }
 
-#[test]
 fn test_session_basic() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("session.php");
@@ -2533,7 +2546,6 @@ fn test_session_basic() {
     }
 }
 
-#[test]
 fn test_head_request_method() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -2548,7 +2560,6 @@ fn test_head_request_method() {
     assert_eq!(result.status_code(), 200);
 }
 
-#[test]
 fn test_options_request_method() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -2562,7 +2573,6 @@ fn test_options_request_method() {
     assert_eq!(result.status_code(), 200);
 }
 
-#[test]
 fn test_streaming_sse_output() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("streaming.php");
@@ -2615,7 +2625,6 @@ fn test_streaming_sse_output() {
     );
 }
 
-#[test]
 fn exit_status_reports_php_exit_code() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("shutdown_behavior.php");
@@ -2632,7 +2641,6 @@ fn exit_status_reports_php_exit_code() {
     assert_eq!(result.exit_status(), 42);
 }
 
-#[test]
 fn exit_status_reports_shutdown_exit_code() {
     let php = RiphtSapi::instance();
     let marker_path = sidecar_path("buffered-shutdown-exit");
@@ -2654,7 +2662,6 @@ fn exit_status_reports_shutdown_exit_code() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn streaming_exit_status_reports_shutdown_exit_code() {
     let php = RiphtSapi::instance();
     let marker_path = sidecar_path("streaming-shutdown-exit");
@@ -2677,7 +2684,6 @@ fn streaming_exit_status_reports_shutdown_exit_code() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
     let php = RiphtSapi::instance();
     let marker_path = sidecar_path("sink-shutdown-exit");
@@ -2719,7 +2725,6 @@ fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
     let php = RiphtSapi::instance();
     let marker_path = sidecar_path("hooks-shutdown-exit");
@@ -2748,7 +2753,6 @@ fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_with_hooks_reports_fatal_script_failure() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("shutdown_behavior.php");
@@ -2772,7 +2776,6 @@ fn execute_with_hooks_reports_fatal_script_failure() {
     assert_eq!(*statuses.lock().unwrap(), vec![false]);
 }
 
-#[test]
 fn streaming_exit_status_reports_php_fatal_error() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("shutdown_behavior.php");
@@ -2808,7 +2811,6 @@ fn streaming_exit_status_reports_php_fatal_error() {
     assert!(body.contains("Fatal error"));
 }
 
-#[test]
 fn execute_with_sink_reports_php_failure_for_fatal_error() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("shutdown_behavior.php");
@@ -2845,7 +2847,6 @@ fn execute_with_sink_reports_php_failure_for_fatal_error() {
     assert!(body.contains("Fatal error"));
 }
 
-#[test]
 fn test_streaming_large_output() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("large_output.php");
@@ -2907,7 +2908,6 @@ fn test_streaming_large_output() {
 // have been moved to src/sapi/callbacks.rs unit tests since they require
 // access to internal FFI types.
 
-#[test]
 fn test_header_edge_cases_duplicate_set_cookie_headers() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("header_edge_cases.php");
@@ -2929,18 +2929,23 @@ fn test_header_edge_cases_duplicate_set_cookie_headers() {
         set_cookies
     );
 
-    assert!(set_cookies
-        .iter()
-        .any(|v| v.contains("a=1")));
-    assert!(set_cookies
-        .iter()
-        .any(|v| v.contains("b=2")));
-    assert!(set_cookies
-        .iter()
-        .any(|v| v.contains("c=3")));
+    assert!(
+        set_cookies
+            .iter()
+            .any(|v| v.contains("a=1"))
+    );
+    assert!(
+        set_cookies
+            .iter()
+            .any(|v| v.contains("b=2"))
+    );
+    assert!(
+        set_cookies
+            .iter()
+            .any(|v| v.contains("c=3"))
+    );
 }
 
-#[test]
 fn test_header_edge_cases_header_remove() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("header_edge_cases.php");
@@ -2968,7 +2973,6 @@ fn test_header_edge_cases_header_remove() {
     assert!(kept, "X-Kept should be present");
 }
 
-#[test]
 fn test_status_codes_and_redirect_location_header() {
     let php = RiphtSapi::instance();
 
@@ -3015,7 +3019,6 @@ fn test_status_codes_and_redirect_location_header() {
     );
 }
 
-#[test]
 fn test_binary_output_byte_integrity() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("binary_output.php");
@@ -3034,7 +3037,6 @@ fn test_binary_output_byte_integrity() {
     assert_eq!(result.body()[255], 255);
 }
 
-#[test]
 fn test_webrequest_shaping_via_superglobals() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("superglobals.php");
@@ -3079,7 +3081,6 @@ fn test_webrequest_shaping_via_superglobals() {
     assert_eq!(json["SERVER"]["CONTENT_LENGTH"], body.len().to_string());
 }
 
-#[test]
 fn execute_with_hooks_calls_output_once_with_final_body() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("hello.php");
@@ -3102,12 +3103,13 @@ fn execute_with_hooks_calls_output_once_with_final_body() {
     let outputs = outputs.lock().unwrap();
     assert_eq!(outputs.len(), 1);
     assert_eq!(outputs[0], result.body());
-    assert!(result
-        .body_string()
-        .contains("Hello"));
+    assert!(
+        result
+            .body_string()
+            .contains("Hello")
+    );
 }
 
-#[test]
 fn execute_with_hooks_observes_php_flush_once() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("sink_events.php");
@@ -3130,7 +3132,6 @@ fn execute_with_hooks_observes_php_flush_once() {
     assert_eq!(*flushes.lock().unwrap(), 1);
 }
 
-#[test]
 fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("fastcgi_finish_late_output.php");
@@ -3159,12 +3160,16 @@ fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
         .expect("execute_with_hooks() failed");
 
     assert!(result.body().is_empty());
-    assert!(result
-        .header_val("X-Ripht-Before-Finish")
-        .is_some());
-    assert!(result
-        .header_val("X-Ripht-After-Finish")
-        .is_none());
+    assert!(
+        result
+            .header_val("X-Ripht-Before-Finish")
+            .is_some()
+    );
+    assert!(
+        result
+            .header_val("X-Ripht-After-Finish")
+            .is_none()
+    );
 
     let outputs = outputs.lock().unwrap();
     assert_eq!(outputs.len(), 1);
@@ -3185,7 +3190,6 @@ fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
     let php = RiphtSapi::instance();
     let script_path =
@@ -3231,7 +3235,6 @@ fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
     let _ = std::fs::remove_file(marker_path);
 }
 
-#[test]
 fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("headers.php");
@@ -3274,9 +3277,11 @@ fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
         "Body should be empty when hooks handle output"
     );
 
-    assert!(result
-        .header_val("X-Custom-Header")
-        .is_some());
+    assert!(
+        result
+            .header_val("X-Custom-Header")
+            .is_some()
+    );
     assert!(
         result
             .header_val("X-Another-Header")
@@ -3296,7 +3301,6 @@ fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
     assert_eq!(captured_json["method"], "GET");
 }
 
-#[test]
 fn test_env_vars_visible_via_getenv() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("env_vars.php");
@@ -3317,7 +3321,6 @@ fn test_env_vars_visible_via_getenv() {
     assert!(json["MISSING_ENV_KEY"].is_null());
 }
 
-#[test]
 fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("ini_overrides.php");
@@ -3392,7 +3395,6 @@ fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
     );
 }
 
-#[test]
 fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
     struct PanickingStartHooks;
 
@@ -3429,9 +3431,11 @@ fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
     let result = php
         .execute(exec)
         .expect("engine should execute normally after a host hook panic");
-    assert!(result
-        .body_string()
-        .contains("Hello"));
+    assert!(
+        result
+            .body_string()
+            .contains("Hello")
+    );
     assert!(
         result
             .callback_panics()
@@ -3440,7 +3444,6 @@ fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
     );
 }
 
-#[test]
 fn php_driven_flush_hook_panic_is_contained_and_recorded() {
     struct PanickingFlushHooks;
 
@@ -3472,7 +3475,6 @@ fn php_driven_flush_hook_panic_is_contained_and_recorded() {
     );
 }
 
-#[test]
 fn sink_write_panic_is_contained_and_recorded_on_report() {
     struct PanickingWriteSink {
         finished: bool,
@@ -3536,7 +3538,6 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
 /// validates only dependencies and duplicate names, so a rejected or misshapen
 /// module can leave startup reporting success while everything registered from
 /// MINIT silently never works. Ask PHP directly instead.
-#[test]
 fn module_entry_is_registered_with_the_engine() {
     let php = RiphtSapi::instance();
     let script_path = php_script_path("module_registered.php");
@@ -3565,4 +3566,298 @@ fn module_entry_is_registered_with_the_engine() {
         "module version does not match the crate version {}: {body}",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+static CARRIER_CASES: &[support::Case] = &[
+    ("execute_hello_php", execute_hello_php),
+    (
+        "fastcgi_finish_request_finalizes_response_once",
+        fastcgi_finish_request_finalizes_response_once,
+    ),
+    (
+        "fastcgi_finish_request_continues_after_finish",
+        fastcgi_finish_request_continues_after_finish,
+    ),
+    (
+        "fastcgi_finish_request_discards_late_output_and_headers",
+        fastcgi_finish_request_discards_late_output_and_headers,
+    ),
+    (
+        "fastcgi_finish_request_finalizes_output_handlers",
+        fastcgi_finish_request_finalizes_output_handlers,
+    ),
+    (
+        "duplicate_fastcgi_finish_does_not_drain_new_buffers",
+        duplicate_fastcgi_finish_does_not_drain_new_buffers,
+    ),
+    (
+        "host_sink_observes_headers_body_flush_finish_in_order",
+        host_sink_observes_headers_body_flush_finish_in_order,
+    ),
+    (
+        "host_sink_observes_finish_before_post_finish_marker",
+        host_sink_observes_finish_before_post_finish_marker,
+    ),
+    (
+        "execute_with_sink_reports_early_finish_and_final_output",
+        execute_with_sink_reports_early_finish_and_final_output,
+    ),
+    (
+        "host_sink_discards_late_output_and_headers_after_finish",
+        host_sink_discards_late_output_and_headers_after_finish,
+    ),
+    (
+        "execute_with_sink_preserves_php_messages",
+        execute_with_sink_preserves_php_messages,
+    ),
+    (
+        "host_sink_closed_write_reports_client_closed_and_aborts_sink",
+        host_sink_closed_write_reports_client_closed_and_aborts_sink,
+    ),
+    (
+        "execute_with_sink_and_options_uses_default_options",
+        execute_with_sink_and_options_uses_default_options,
+    ),
+    (
+        "reused_execution_control_returns_error_before_sink_delivery",
+        reused_execution_control_returns_error_before_sink_delivery,
+    ),
+    (
+        "script_not_found_does_not_consume_execution_control",
+        script_not_found_does_not_consume_execution_control,
+    ),
+    (
+        "delivery_callback_can_cancel_request",
+        delivery_callback_can_cancel_request,
+    ),
+    (
+        "deadline_exceeded_sets_deadline_abort_reason",
+        deadline_exceeded_sets_deadline_abort_reason,
+    ),
+    (
+        "cancel_or_deadline_does_not_skip_request_shutdown",
+        cancel_or_deadline_does_not_skip_request_shutdown,
+    ),
+    (
+        "post_finish_host_cancel_reports_abort_reason",
+        post_finish_host_cancel_reports_abort_reason,
+    ),
+    (
+        "post_finish_deadline_reports_deadline_reason",
+        post_finish_deadline_reports_deadline_reason,
+    ),
+    (
+        "client_closed_then_host_cancel_preserves_both_states",
+        client_closed_then_host_cancel_preserves_both_states,
+    ),
+    (
+        "host_sink_abort_finish_reports_sink_failure_and_aborts_sink",
+        host_sink_abort_finish_reports_sink_failure_and_aborts_sink,
+    ),
+    (
+        "execute_streaming_fastcgi_finish_delivers_pre_finish_output",
+        execute_streaming_fastcgi_finish_delivers_pre_finish_output,
+    ),
+    (
+        "execute_streaming_fastcgi_finish_discards_late_output_and_headers",
+        execute_streaming_fastcgi_finish_discards_late_output_and_headers,
+    ),
+    (
+        "execute_streaming_fastcgi_finish_finalizes_output_handlers",
+        execute_streaming_fastcgi_finish_finalizes_output_handlers,
+    ),
+    (
+        "execute_streaming_sink_events_flush_does_not_finish",
+        execute_streaming_sink_events_flush_does_not_finish,
+    ),
+    (
+        "execute_remains_buffered_compatible_after_sink_api",
+        execute_remains_buffered_compatible_after_sink_api,
+    ),
+    ("post_request_works", post_request_works),
+    (
+        "cli_request_populates_argv_and_argc_like_php_cli",
+        cli_request_populates_argv_and_argc_like_php_cli,
+    ),
+    (
+        "cli_request_preserves_argument_bytes_that_are_not_utf8",
+        cli_request_preserves_argument_bytes_that_are_not_utf8,
+    ),
+    (
+        "cli_request_populates_script_only_argv_without_leaking_prior_args",
+        cli_request_populates_script_only_argv_without_leaking_prior_args,
+    ),
+    (
+        "cli_request_preserves_the_callers_working_directory",
+        cli_request_preserves_the_callers_working_directory,
+    ),
+    (
+        "cli_request_executes_extensionless_shebang_script_like_php_cli",
+        cli_request_executes_extensionless_shebang_script_like_php_cli,
+    ),
+    (
+        "web_request_does_not_populate_cli_argv_or_argc",
+        web_request_does_not_populate_cli_argv_or_argc,
+    ),
+    ("stress_sequential_requests", stress_sequential_requests),
+    ("stress_large_output", stress_large_output),
+    ("stress_mixed_methods", stress_mixed_methods),
+    (
+        "test_context_isolation_between_requests",
+        test_context_isolation_between_requests,
+    ),
+    (
+        "test_cstring_pointer_validity_during_execution",
+        test_cstring_pointer_validity_during_execution,
+    ),
+    (
+        "test_post_data_bounds_with_real_script",
+        test_post_data_bounds_with_real_script,
+    ),
+    (
+        "responses_do_not_announce_the_php_version",
+        responses_do_not_announce_the_php_version,
+    ),
+    (
+        "test_header_parsing_with_real_php_headers",
+        test_header_parsing_with_real_php_headers,
+    ),
+    (
+        "test_error_handling_with_errors_script",
+        test_error_handling_with_errors_script,
+    ),
+    (
+        "test_state_isolation_after_errors",
+        test_state_isolation_after_errors,
+    ),
+    ("test_sapi_initializes", test_sapi_initializes),
+    ("test_get_ini_display_errors", test_get_ini_display_errors),
+    ("test_get_ini_nonexistent", test_get_ini_nonexistent),
+    ("test_set_ini_and_get_ini", test_set_ini_and_get_ini),
+    ("test_set_ini_invalid_key", test_set_ini_invalid_key),
+    ("test_set_ini_invalid_value", test_set_ini_invalid_value),
+    (
+        "test_execution_error_script_not_found",
+        test_execution_error_script_not_found,
+    ),
+    ("test_multipart_upload_basic", test_multipart_upload_basic),
+    (
+        "test_multipart_upload_with_file",
+        test_multipart_upload_with_file,
+    ),
+    (
+        "test_multipart_upload_temp_file_creation",
+        test_multipart_upload_temp_file_creation,
+    ),
+    ("test_session_basic", test_session_basic),
+    ("test_head_request_method", test_head_request_method),
+    ("test_options_request_method", test_options_request_method),
+    ("test_streaming_sse_output", test_streaming_sse_output),
+    (
+        "exit_status_reports_php_exit_code",
+        exit_status_reports_php_exit_code,
+    ),
+    (
+        "exit_status_reports_shutdown_exit_code",
+        exit_status_reports_shutdown_exit_code,
+    ),
+    (
+        "streaming_exit_status_reports_shutdown_exit_code",
+        streaming_exit_status_reports_shutdown_exit_code,
+    ),
+    (
+        "execute_with_sink_reports_shutdown_exit_as_php_failure",
+        execute_with_sink_reports_shutdown_exit_as_php_failure,
+    ),
+    (
+        "execute_with_hooks_reports_shutdown_exit_in_final_result",
+        execute_with_hooks_reports_shutdown_exit_in_final_result,
+    ),
+    (
+        "execute_with_hooks_reports_fatal_script_failure",
+        execute_with_hooks_reports_fatal_script_failure,
+    ),
+    (
+        "streaming_exit_status_reports_php_fatal_error",
+        streaming_exit_status_reports_php_fatal_error,
+    ),
+    (
+        "execute_with_sink_reports_php_failure_for_fatal_error",
+        execute_with_sink_reports_php_failure_for_fatal_error,
+    ),
+    ("test_streaming_large_output", test_streaming_large_output),
+    (
+        "test_header_edge_cases_duplicate_set_cookie_headers",
+        test_header_edge_cases_duplicate_set_cookie_headers,
+    ),
+    (
+        "test_header_edge_cases_header_remove",
+        test_header_edge_cases_header_remove,
+    ),
+    (
+        "test_status_codes_and_redirect_location_header",
+        test_status_codes_and_redirect_location_header,
+    ),
+    (
+        "test_binary_output_byte_integrity",
+        test_binary_output_byte_integrity,
+    ),
+    (
+        "test_webrequest_shaping_via_superglobals",
+        test_webrequest_shaping_via_superglobals,
+    ),
+    (
+        "execute_with_hooks_calls_output_once_with_final_body",
+        execute_with_hooks_calls_output_once_with_final_body,
+    ),
+    (
+        "execute_with_hooks_observes_php_flush_once",
+        execute_with_hooks_observes_php_flush_once,
+    ),
+    (
+        "execute_with_hooks_fastcgi_finish_discards_late_output_and_headers",
+        execute_with_hooks_fastcgi_finish_discards_late_output_and_headers,
+    ),
+    (
+        "execute_with_hooks_fastcgi_finish_finalizes_output_handlers",
+        execute_with_hooks_fastcgi_finish_finalizes_output_handlers,
+    ),
+    (
+        "test_execute_with_hooks_can_filter_headers_and_handle_output",
+        test_execute_with_hooks_can_filter_headers_and_handle_output,
+    ),
+    (
+        "test_env_vars_visible_via_getenv",
+        test_env_vars_visible_via_getenv,
+    ),
+    (
+        "test_request_scoped_ini_overrides_apply_and_do_not_leak",
+        test_request_scoped_ini_overrides_apply_and_do_not_leak,
+    ),
+    (
+        "host_hook_panic_unwinds_to_caller_and_engine_recovers",
+        host_hook_panic_unwinds_to_caller_and_engine_recovers,
+    ),
+    (
+        "php_driven_flush_hook_panic_is_contained_and_recorded",
+        php_driven_flush_hook_panic_is_contained_and_recorded,
+    ),
+    (
+        "sink_write_panic_is_contained_and_recorded_on_report",
+        sink_write_panic_is_contained_and_recorded_on_report,
+    ),
+    (
+        "module_entry_is_registered_with_the_engine",
+        module_entry_is_registered_with_the_engine,
+    ),
+];
+
+fn configure_engine() {
+    RiphtSapi::configure(ripht_php_sapi::SapiConfig::new().sapi_name("embed"))
+        .expect("carrier configuration must precede engine initialization");
+}
+
+#[test]
+fn sapi_cases_run_on_one_carrier() {
+    support::run_on_carrier("sapi", CARRIER_CASES, 83, configure_engine);
 }

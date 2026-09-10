@@ -1,0 +1,19 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+cargo_metadata.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+getrandom.workspace = true
+httparse.workspace = true
+ripht-host.workspace = true
+ripht-php-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tempfile.workspace = true

@@ -7,11 +7,11 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
-    artifact_path, artifact_report_path, case::scripts_dir,
-    compare_runtime_parity, write_json_artifact, FpmParityReport, GauntletCase,
-    HeaderValue, HttpMethod, ParityComparison, RiphtBufferedAdapter,
-    RuntimeAdapter, RuntimeFailure, RuntimeFailureKind, RuntimeMessage,
-    RuntimeMode, RuntimeResult,
+    FpmParityReport, GauntletCase, HeaderValue, HttpMethod, ParityComparison,
+    RiphtBufferedAdapter, RuntimeAdapter, RuntimeFailure, RuntimeFailureKind,
+    RuntimeMessage, RuntimeMode, RuntimeResult, artifact_path,
+    artifact_report_path, case::scripts_dir, compare_runtime_parity,
+    write_json_artifact,
 };
 
 pub const RIPHT_FPM_PARITY_ARTIFACT: &str = "ripht-fpm-parity.json";
@@ -314,9 +314,14 @@ impl std::fmt::Display for FpmStartError {
             Self::ConfigWrite(message) => {
                 write!(f, "failed to write php-fpm config: {message}")
             }
-            Self::Spawn(message) => write!(f, "failed to start php-fpm: {message}"),
+            Self::Spawn(message) => {
+                write!(f, "failed to start php-fpm: {message}")
+            }
             Self::Exited { status, log } => {
-                write!(f, "php-fpm exited before socket readiness: {status}; {log}")
+                write!(
+                    f,
+                    "php-fpm exited before socket readiness: {status}; {log}"
+                )
             }
             Self::Timeout(log) => {
                 write!(f, "timed out waiting for php-fpm socket; {log}")
@@ -733,10 +738,10 @@ fn now_unix_epoch_secs() -> std::io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_fcgi_params, parse_cgi_response, FcgiOutput, FpmStartError,
+        FcgiOutput, FpmStartError, build_fcgi_params, parse_cgi_response,
     };
     use crate::{
-        compare_runtime_parity, HeaderValue, RuntimeMode, RuntimeResult,
+        HeaderValue, RuntimeMode, RuntimeResult, compare_runtime_parity,
     };
 
     #[test]
@@ -758,15 +763,21 @@ mod tests {
     fn fcgi_output_separates_stdout_stderr_and_end_status() {
         let mut output = FcgiOutput::new();
 
-        assert!(!output
-            .consume(6, b"stdout")
-            .unwrap());
-        assert!(!output
-            .consume(7, b"stderr")
-            .unwrap());
-        assert!(output
-            .consume(3, &[0, 0, 0, 9, 0])
-            .unwrap());
+        assert!(
+            !output
+                .consume(6, b"stdout")
+                .unwrap()
+        );
+        assert!(
+            !output
+                .consume(7, b"stderr")
+                .unwrap()
+        );
+        assert!(
+            output
+                .consume(3, &[0, 0, 0, 9, 0])
+                .unwrap()
+        );
 
         assert_eq!(output.stdout, b"stdout");
         assert_eq!(output.stderr, b"stderr");
@@ -808,7 +819,9 @@ mod tests {
     #[test]
     fn fpm_start_skip_is_limited_to_missing_binary_cases() {
         assert!(FpmStartError::MissingBinary.is_skip());
-        assert!(!FpmStartError::InvalidEnvPath("missing".to_string()).is_skip());
+        assert!(
+            !FpmStartError::InvalidEnvPath("missing".to_string()).is_skip()
+        );
         assert!(!FpmStartError::Spawn("boom".to_string()).is_skip());
         assert!(!FpmStartError::Timeout("log".to_string()).is_skip());
     }

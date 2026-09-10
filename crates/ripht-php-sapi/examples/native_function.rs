@@ -7,7 +7,7 @@ use std::os::raw::c_void;
 use ripht_php_sapi::native::{
     ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht_php_sapi::{native, RiphtSapi, SapiConfig, WebRequest};
+use ripht_php_sapi::{RiphtSapi, SapiConfig, WebRequest, native};
 
 unsafe extern "C" fn zif_ripht_content_hash(
     execute_data: *mut c_void,
@@ -57,11 +57,7 @@ fn native_functions() -> &'static [Function] {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::configure(
-        SapiConfig::new()
-            .sapi_name("cli")
-            .native_functions(native_functions()),
-    )?;
+    native::configure(SapiConfig::new().sapi_name("cli"), native_functions())?;
 
     let script_path = std::env::temp_dir()
         .join(format!("ripht-native-function-{}.php", std::process::id()));

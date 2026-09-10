@@ -89,49 +89,64 @@ impl zval {
     }
 
     pub unsafe fn as_long(&self) -> Option<i64> {
-        if self.ztype() == IS_LONG {
-            Some(self.value.lval)
-        } else {
-            None
+        // SAFETY: The type-tag check proves the active union field is `lval`.
+        unsafe {
+            if self.ztype() == IS_LONG {
+                Some(self.value.lval)
+            } else {
+                None
+            }
         }
     }
 
     pub unsafe fn as_str(&self) -> Option<&[u8]> {
-        if self.ztype() != 6 {
-            return None;
+        // SAFETY: The type-tag and null checks prove the active union field is
+        // a live zend_string whose buffer remains tied to this zval borrow.
+        unsafe {
+            if self.ztype() != 6 {
+                return None;
+            }
+
+            let s = self.value.str;
+
+            if s.is_null() {
+                return None;
+            }
+
+            let len = (*s).len;
+            let ptr = (*s).val.as_ptr() as *const u8;
+
+            Some(std::slice::from_raw_parts(ptr, len))
         }
-
-        let s = self.value.str;
-
-        if s.is_null() {
-            return None;
-        }
-
-        let len = (*s).len;
-        let ptr = (*s).val.as_ptr() as *const u8;
-
-        Some(std::slice::from_raw_parts(ptr, len))
     }
 }
 
 pub unsafe fn call_num_args(execute_data: *mut c_void) -> u32 {
-    // num_args is in the This.u2 field of zend_execute_data.
-    // This is a zval at offset 32 bytes (4 pointers) into the struct.
-    // u2 is at offset 12 within the zval (after 8-byte value + 4-byte type_info).
-    let ptr = (execute_data as *const u8).add(32 + 12) as *const u32;
+    // SAFETY: The caller supplies a live PHP call frame with the Zend layout
+    // encoded below, so the computed `This.u2.num_args` field is readable.
+    unsafe {
+        // num_args is in the This.u2 field of zend_execute_data.
+        // This is a zval at offset 32 bytes (4 pointers) into the struct.
+        // u2 is at offset 12 within the zval (after 8-byte value + 4-byte type_info).
+        let ptr = (execute_data as *const u8).add(32 + 12) as *const u32;
 
-    *ptr
+        *ptr
+    }
 }
 
 pub unsafe fn call_arg_unchecked(
     execute_data: *mut c_void,
     n: usize,
 ) -> *mut zval {
-    // ZEND_CALL_FRAME_SLOT = (sizeof(zend_execute_data) + 15) / 16 = 5
-    // Args start at ((zval*)execute_data) + FRAME_SLOT + (n-1)
-    let base = execute_data as *mut zval;
+    // SAFETY: The caller supplies a live PHP call frame and guarantees `n` is
+    // within its reported argument count.
+    unsafe {
+        // ZEND_CALL_FRAME_SLOT = (sizeof(zend_execute_data) + 15) / 16 = 5
+        // Args start at ((zval*)execute_data) + FRAME_SLOT + (n-1)
+        let base = execute_data as *mut zval;
 
-    base.add(5 + n - 1)
+        base.add(5 + n - 1)
+    }
 }
 
 pub type ripht_array_visit_func = Option<
@@ -535,26 +550,31 @@ pub struct zend_string {
 pub const GC_STRING: u32 = 6;
 
 pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
-    let struct_size = std::mem::size_of::<zend_string>() - 1 + s.len() + 1;
-    let aligned = (struct_size + 7) & !7;
-    let ptr = _emalloc(aligned) as *mut zend_string;
+    // SAFETY: The caller guarantees PHP's allocator is initialized. `_emalloc`
+    // returns storage for the computed variable-length string, and the source
+    // slice remains live through the non-overlapping copy.
+    unsafe {
+        let struct_size = std::mem::size_of::<zend_string>() - 1 + s.len() + 1;
+        let aligned = (struct_size + 7) & !7;
+        let ptr = _emalloc(aligned) as *mut zend_string;
 
-    (*ptr).gc.refcount = 1;
-    (*ptr).gc.type_info = GC_STRING | (1 << 8);
-    (*ptr).h = 0;
-    (*ptr).len = s.len();
+        (*ptr).gc.refcount = 1;
+        (*ptr).gc.type_info = GC_STRING | (1 << 8);
+        (*ptr).h = 0;
+        (*ptr).len = s.len();
 
-    std::ptr::copy_nonoverlapping(
-        s.as_ptr(),
-        (*ptr).val.as_mut_ptr() as *mut u8,
-        s.len(),
-    );
-    *((*ptr)
-        .val
-        .as_mut_ptr()
-        .add(s.len())) = 0;
+        std::ptr::copy_nonoverlapping(
+            s.as_ptr(),
+            (*ptr).val.as_mut_ptr() as *mut u8,
+            s.len(),
+        );
+        *((*ptr)
+            .val
+            .as_mut_ptr()
+            .add(s.len())) = 0;
 
-    ptr
+        ptr
+    }
 }
 
 // Function pointer exported by PHP for creating interned zend_string values.
@@ -578,7 +598,9 @@ pub const RIPHT_TRACE_PATTERN_ADDED: c_int = 1;
 /// The list already holds [`crate::MAX_TRACE_PATTERNS`].
 pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
 
-extern "C" {
+// SAFETY: These declarations match the linked PHP and Ripht C shim headers;
+// callers uphold each function's pointer and engine-lifecycle contracts.
+unsafe extern "C" {
     /// Ripht's module entry, for `php_module_startup`'s `additional_module`.
     ///
     /// Points at a file-scope `static` in `csrc/ripht_module.c` with process

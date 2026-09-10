@@ -22,8 +22,7 @@ Use the complete-prefix producer or manual setup described in
 [Getting a PHP prefix](README.md#getting-a-php-prefix). A raw `make install`
 does not install compiler-rt; supplement a manual macOS prefix with exactly one
 `lib/libclang_rt*.a` archive before selecting it. A Linux producer must also
-stage the current-name schema-5 plan. The older `lib/consumer-link-plan.json`
-remains warning-bearing compatibility input only.
+stage the canonical schema-5 `lib/ripht-link-plan.json` plan.
 
 ### Building the Crate
 

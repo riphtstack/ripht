@@ -1,5 +1,5 @@
 use super::env::scripts_dir;
-use super::protocol::{read_message, write_message, Method, Request, Response};
+use super::protocol::{Method, Request, Response, read_message, write_message};
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 use serde_bytes::ByteBuf;
 use std::io::{self, BufReader, BufWriter};

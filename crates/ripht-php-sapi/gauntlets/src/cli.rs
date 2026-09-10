@@ -7,10 +7,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ripht_php_sapi::{CliRequest, RiphtSapi};
 
 use crate::{
+    CliParityReport, GauntletCase, ParityComparison, RuntimeFailure,
+    RuntimeFailureKind, RuntimeMessage, RuntimeMode, RuntimeResult,
     artifact_path, artifact_report_path, case::scripts_dir,
-    write_json_artifact, CliParityReport, GauntletCase, ParityComparison,
-    RuntimeFailure, RuntimeFailureKind, RuntimeMessage, RuntimeMode,
-    RuntimeResult,
+    write_json_artifact,
 };
 
 pub const RIPHT_CLI_PARITY_ARTIFACT: &str = "ripht-cli-parity.json";
@@ -126,7 +126,7 @@ fn execute_ripht_cli(case: &GauntletCase) -> RuntimeResult {
                     RuntimeFailureKind::BuildRequest,
                     err.to_string(),
                 ),
-            )
+            );
         }
     };
 
@@ -189,23 +189,20 @@ fn execute_php_cli(
                     RuntimeFailureKind::Execute,
                     err.to_string(),
                 ),
-            )
+            );
         }
     };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(CLI_STDIN) {
-            return RuntimeResult::failure(
-                "php_cli",
-                RuntimeMode::PhpCli,
-                case.name,
-                started_at.elapsed(),
-                RuntimeFailure::new(
-                    RuntimeFailureKind::Execute,
-                    err.to_string(),
-                ),
-            );
-        }
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(CLI_STDIN)
+    {
+        return RuntimeResult::failure(
+            "php_cli",
+            RuntimeMode::PhpCli,
+            case.name,
+            started_at.elapsed(),
+            RuntimeFailure::new(RuntimeFailureKind::Execute, err.to_string()),
+        );
     }
 
     match child.wait_with_output() {

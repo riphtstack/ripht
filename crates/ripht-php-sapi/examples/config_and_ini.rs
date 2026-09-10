@@ -22,7 +22,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Configure BEFORE the first instance() — this is engine startup state.
     RiphtSapi::configure(
         SapiConfig::new()
-            .sapi_name("config-demo")
+            .sapi_name("embed")
             .ini_entry("memory_limit", "192M")
             .ignore_php_ini(true),
     )?;

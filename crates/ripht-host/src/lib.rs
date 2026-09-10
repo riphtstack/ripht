@@ -3,8 +3,8 @@
 //! PHP-first HTTP host mechanics for embedded PHP applications.
 //!
 //! This is a **library, not a runnable server** — you build a host process
-//! with it. The private `ripht-php-worker` bridge owns the framed protocol
-//! and the public `ripht-php-sapi` crate owns embedded PHP execution.
+//! with it. `ripht-php-protocol` owns the framed wire contract,
+//! `ripht-php-worker` runs it, and `ripht-php-sapi` owns PHP execution.
 //!
 //! # Start with a job
 //!
@@ -72,12 +72,10 @@ mod lifecycle;
 pub mod managed_service;
 mod pool;
 pub mod process;
-mod protocol;
 mod request;
 mod resolver;
 mod runtime;
 mod runtime_bundle;
-mod runtime_profile;
 #[cfg(unix)]
 pub mod service_endpoint;
 mod worker;
@@ -95,8 +93,8 @@ pub use control::{
 pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
 pub use host::{
     HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
-    PhpMessageLevel, PhpResponseEvent, PhpShutdownState, RuntimeAdapter, SharedHostRuntime,
-    ShutdownOutcome,
+    PhpMessageLevel, PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter,
+    SharedHostRuntime, ShutdownOutcome,
 };
 pub use http::{
     DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
@@ -107,23 +105,23 @@ pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
     WorkerExit, WorkerPool, WorkerState, WorkerStatus,
 };
-pub use protocol::{
-    WorkerControlAction, WorkerIdentityFacts, WorkerProtocolError, WorkerRuntimeIdentity,
-    WorkerRuntimeIdentityError,
-};
-pub use request::{ConnectionMetadata, PhpRequestPayload, RequestProjectionError, project_request};
+pub use request::{PhpRequestPayload, RequestProjectionError, project_request};
 pub use resolver::{
     PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
 };
-pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
-pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
-pub use runtime_profile::{
+pub use ripht_php_protocol::{
+    ConnectionMetadata, ProtocolError as WorkerProtocolError, WorkerControlAction,
+    WorkerIdentity as WorkerIdentityFacts, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
+};
+pub use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
     ExtensionNameError, ExtensionResolutionError, ExtensionSource,
     RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
 };
+pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
+pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
 
 /// Compiles every README code block as a doctest so the published
 /// quick-start can never drift from the real API. `no_run` blocks

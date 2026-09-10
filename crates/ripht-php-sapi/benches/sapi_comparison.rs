@@ -19,8 +19,10 @@
 
 mod shared;
 
+use std::sync::Once;
+
 use criterion::{
-    black_box, criterion_group, criterion_main, Criterion, Throughput,
+    Criterion, Throughput, black_box, criterion_group, criterion_main,
 };
 use shared::{
     Backend, BenchSuite, FpmBackend, FrankenPhpBackend, Method, PooledBackend,
@@ -28,38 +30,43 @@ use shared::{
 };
 
 fn ensure_comparison_mode() {
-    std::env::set_var("BENCH_COMPARE", "1");
+    static CONFIGURE: Once = Once::new();
 
-    // Auto-detect binaries if needed
-    if std::env::var("BENCH_FPM_BIN").is_err() {
-        if let Ok(output) = std::process::Command::new("which")
-            .arg("php-fpm")
-            .output()
+    CONFIGURE.call_once(|| {
+        // SAFETY: this is the first benchmark setup action. `Once` prevents
+        // later suites from mutating the environment after backends can spawn.
+        unsafe { std::env::set_var("BENCH_COMPARE", "1") };
+
+        if std::env::var("BENCH_FPM_BIN").is_err()
+            && let Ok(output) = std::process::Command::new("which")
+                .arg("php-fpm")
+                .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let path_str = String::from_utf8_lossy(&output.stdout);
-                let path = path_str.trim();
-                if !path.is_empty() {
-                    std::env::set_var("BENCH_FPM_BIN", path);
-                }
+            let path_str = String::from_utf8_lossy(&output.stdout);
+            let path = path_str.trim();
+            if !path.is_empty() {
+                // SAFETY: this runs in the same one-time setup before any
+                // benchmark backend can create another thread.
+                unsafe { std::env::set_var("BENCH_FPM_BIN", path) };
             }
         }
-    }
 
-    if std::env::var("BENCH_FRANKENPHP_BIN").is_err() {
-        if let Ok(output) = std::process::Command::new("which")
-            .arg("frankenphp")
-            .output()
+        if std::env::var("BENCH_FRANKENPHP_BIN").is_err()
+            && let Ok(output) = std::process::Command::new("which")
+                .arg("frankenphp")
+                .output()
+            && output.status.success()
         {
-            if output.status.success() {
-                let path_str = String::from_utf8_lossy(&output.stdout);
-                let path = path_str.trim();
-                if !path.is_empty() {
-                    std::env::set_var("BENCH_FRANKENPHP_BIN", path);
-                }
+            let path_str = String::from_utf8_lossy(&output.stdout);
+            let path = path_str.trim();
+            if !path.is_empty() {
+                // SAFETY: this runs in the same one-time setup before any
+                // benchmark backend can create another thread.
+                unsafe { std::env::set_var("BENCH_FRANKENPHP_BIN", path) };
             }
         }
-    }
+    });
 }
 
 const SUITES: &[BenchSuite] = &[
@@ -134,7 +141,9 @@ fn run_suite(c: &mut Criterion, suite: &BenchSuite) {
                 })
             });
         } else {
-            eprintln!("Warning: php-fpm benchmark skipped (binary not found or failed to start)");
+            eprintln!(
+                "Warning: php-fpm benchmark skipped (binary not found or failed to start)"
+            );
         }
     }
 
@@ -150,7 +159,9 @@ fn run_suite(c: &mut Criterion, suite: &BenchSuite) {
                 })
             });
         } else {
-            eprintln!("Warning: FrankenPHP benchmark skipped (binary not found or failed to start)");
+            eprintln!(
+                "Warning: FrankenPHP benchmark skipped (binary not found or failed to start)"
+            );
         }
     }
 

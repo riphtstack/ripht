@@ -19,12 +19,12 @@ use crate::host::{
     AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
 };
 use crate::pool::FailedSpawnOwnership;
-use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::{
     ExitAction, Job, Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount,
     WorkerExit, WorkerMemoryPolicy, WorkerPool, WorkerState,
 };
+use ripht_php_protocol::WorkerIdentity;
 
 struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
 

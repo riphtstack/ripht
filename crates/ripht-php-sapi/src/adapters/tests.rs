@@ -133,14 +133,18 @@ fn test_adapter_error_source() {
     let web_error = WebRequestError::InvalidMethod("INVALID".to_string());
     let adapter_error = AdapterError::Web(web_error.clone());
 
-    assert!(adapter_error
-        .source()
-        .is_some());
+    assert!(
+        adapter_error
+            .source()
+            .is_some()
+    );
 
     let missing_config = AdapterError::MissingConfiguration("test".to_string());
-    assert!(missing_config
-        .source()
-        .is_none());
+    assert!(
+        missing_config
+            .source()
+            .is_none()
+    );
 }
 
 #[test]

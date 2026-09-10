@@ -26,6 +26,8 @@ use thiserror::Error;
 use tracing::{error, info, trace};
 
 mod callbacks;
+#[cfg(test)]
+pub(crate) use callbacks::tests as callback_tests;
 pub mod config;
 mod executor;
 pub(crate) mod ffi;
@@ -250,7 +252,9 @@ pub enum SapiError {
     InitializationFailed(String),
 
     /// [`RiphtSapi::configure`] came after the engine already started.
-    #[error("PHP engine already initialized — configure() must be called before instance()")]
+    #[error(
+        "PHP engine already initialized — configure() must be called before instance()"
+    )]
     AlreadyInitialized,
 
     /// [`RiphtSapi::configure`] was called twice.
@@ -364,6 +368,13 @@ impl RiphtSapi {
         SAPI_CONFIG
             .set(config)
             .map_err(|_| SapiError::AlreadyConfigured)
+    }
+
+    pub(crate) fn configure_with_native_functions(
+        config: SapiConfig,
+        functions: &'static [native::Function],
+    ) -> Result<(), SapiError> {
+        Self::configure(config.with_native_functions(functions))
     }
 
     /// Returns the engine handle, initializing PHP on first call.

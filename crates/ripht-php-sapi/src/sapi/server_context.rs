@@ -8,8 +8,8 @@ use crate::execution::{
     ExecutionReport, ExecutionReportParts, ExecutionResult, ResponseHeader,
     ResponseSink, SinkResult,
 };
-use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 use crate::sapi::ServerVarsCString;
+use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
 
 const MIN_BUFFER_SIZE: usize = 4096;
 const DEFAULT_BUFFER_SIZE: usize = 65536;

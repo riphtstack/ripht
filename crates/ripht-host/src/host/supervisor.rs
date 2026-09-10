@@ -35,7 +35,6 @@ use super::{
 };
 use crate::access::AccessObserver;
 use crate::pool::FailedSpawnOwnership;
-use crate::protocol::WorkerIdentity;
 use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
 #[cfg(test)]
 use crate::worker_memory::WorkerMemoryProbe;
@@ -48,6 +47,7 @@ use crate::{
     CompletionAction, ControlSnapshot, ExitAction, Job, Lease, PoolConfig, ShutdownPhase,
     ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
 };
+use ripht_php_protocol::WorkerIdentity;
 
 // Retry cadence for stopping a worker that still holds a retained exit —
 // the slot must confirm the reap before shutdown can complete.

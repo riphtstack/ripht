@@ -1,23 +1,9 @@
-[workspace]
-resolver = "3"
-
-[workspace.dependencies]
-axum = "0.8"
-http = "1.4"
-mime = "0.3"
-ripht-php-sapi = { version = "0.2.0-beta.1", path = "../ripht-php-sapi", default-features = false, features = ["http"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tempfile = "3.27"
-thiserror = "2"
-tokio = "1.48"
-
 [package]
 name = "ripht-php-worker"
 version = "0.1.0"
-edition = "2024"
-rust-version = "1.95"
-description = "Worker-side Ripht protocol, request/response bridge, and worker loop"
+edition.workspace = true
+rust-version.workspace = true
+description = "PHP request/response projection and worker loop for Ripht"
 license = "MIT"
 readme = "README.md"
 publish = false
@@ -27,6 +13,7 @@ axum.workspace = true
 http.workspace = true
 mime.workspace = true
 ripht-php-sapi.workspace = true
+ripht-php-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

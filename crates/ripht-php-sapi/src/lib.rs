@@ -167,25 +167,19 @@
 #![allow(static_mut_refs)]
 #![warn(missing_docs)]
 
-#[path = "../build_contract.rs"]
-#[allow(dead_code)]
-mod build_contract;
-
-#[path = "../link_plan_gen.rs"]
-#[allow(dead_code)]
-mod link_plan_gen;
-
-pub use build_contract::{
-    cargo_plan, cargo_plan_from_bytes, staged_link_plan,
-    validate_runtime_prefix, LinkPlanOutput, LEGACY_LINK_PLAN, LINK_PLAN,
-    REQUIRED_PHP_HEADERS,
+pub use ripht_runtime_manifest::generate_link_plan;
+pub use ripht_runtime_manifest::{
+    GenerateError, LINK_PLAN, LinkPlanOutput, REQUIRED_PHP_HEADERS, cargo_plan,
+    cargo_plan_from_bytes, staged_link_plan, validate_runtime_prefix,
 };
-pub use link_plan_gen::{generate as generate_link_plan, GenerateError};
 
 pub mod adapters;
 pub mod execution;
 
 mod sapi;
+
+#[cfg(test)]
+mod php_carrier_tests;
 
 pub use adapters::{
     AdapterError, CliRequest, CliRequestError, InvalidMethod, Method,
@@ -193,16 +187,16 @@ pub use adapters::{
 };
 
 pub use sapi::{
-    native, BufferedResponseSink, ExecutionError, Executor, RiphtSapi,
-    SapiConfig, SapiError, StreamingResponseSink,
+    BufferedResponseSink, ExecutionError, Executor, RiphtSapi, SapiConfig,
+    SapiError, StreamingResponseSink, native,
 };
 
 pub use execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionHooks,
     ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
-    FunctionTrace, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
-    SinkResult, StreamingCallback, SyslogLevel, TraceContext, TraceError,
-    TraceNode, TracePatterns, MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+    FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
+    OutputAction, ResponseHeader, ResponseSink, SinkResult, StreamingCallback,
+    SyslogLevel, TraceContext, TraceError, TraceNode, TracePatterns,
 };
 
 /// The types most programs touch, importable in one line.
@@ -221,8 +215,8 @@ pub mod prelude {
         WebRequest, WebRequestError,
     };
     pub use crate::{
-        FunctionTrace, TraceContext, TraceError, TraceNode, TracePatterns,
-        MAX_TRACE_NODES, MAX_TRACE_PATTERNS,
+        FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, TraceContext,
+        TraceError, TraceNode, TracePatterns,
     };
 
     #[cfg(feature = "http")]

@@ -33,17 +33,13 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
-mod build_contract;
-#[path = "link_plan_gen.rs"]
-mod link_plan_gen;
-
-use build_contract::{
-    cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
+use ripht_runtime_manifest::{
+    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LinkPlanInput,
+    LinkPlanOutput, PHP_PREFIX_ENV, PhpPrefix, PrefixSelectionError,
+    PrefixValidationError, StaticPhpLinkOwner, cargo_plan_from_bytes,
+    docs_rs_enabled, fallback_prefixes, generate_link_plan,
     invalid_prefix_message, missing_prefix_message, php_include_dir,
-    sapi_shim_defines, select_php_prefix, LinkPlanInput, LinkPlanOutput,
-    PhpPrefix, PrefixSelectionError, StaticPhpLinkOwner,
-    CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LEGACY_LINK_PLAN, LINK_PLAN,
-    PHP_PREFIX_ENV,
+    sapi_shim_defines, select_php_prefix,
 };
 
 /// C sources compiled into the SAPI shim archive.
@@ -79,7 +75,6 @@ fn main() {
     .expect("write trace limits");
 
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=build_contract.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
     println!(
         "cargo:rerun-if-env-changed={CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV}"
@@ -115,12 +110,12 @@ fn main() {
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
     }
 
-    // Both names are watched: a plan appearing under either changes the build,
-    // and watching only the one that happens to exist today would miss a prefix
-    // regenerated under the other.
-    for name in [LINK_PLAN, LEGACY_LINK_PLAN] {
-        println!("cargo:rerun-if-changed={}", lib_dir.join(name).display());
-    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        lib_dir
+            .join(LINK_PLAN)
+            .display()
+    );
     println!(
         "cargo:rerun-if-changed={}",
         prefix
@@ -166,9 +161,8 @@ fn find_php_prefix(
         Err(PrefixSelectionError::ExplicitInvalid { prefix, cause }) => {
             if matches!(
                 &cause,
-                build_contract::PrefixValidationError::InvalidDerivedLinkPlan(
-                    _
-                ) | build_contract::PrefixValidationError::InvalidLinkPlan { .. }
+                PrefixValidationError::InvalidDerivedLinkPlan(_)
+                    | PrefixValidationError::InvalidLinkPlan { .. }
             ) {
                 panic!("{cause}");
             }
@@ -200,33 +194,29 @@ fn emit_link_plan(
     target_arch: &str,
     target_env: &str,
 ) {
-    if let LinkPlanInput::Staged(staged) = prefix.input() {
-        if let Some(warning) = staged.warning() {
-            println!("cargo:warning={}", warning.message());
-        }
-
-        if target_os == "macos" {
-            match link_plan_gen::generate(
+    if let LinkPlanInput::Staged(staged) = prefix.input()
+        && target_os == "macos"
+    {
+        match generate_link_plan(
+            target_os,
+            target_arch,
+            target_env,
+            prefix.path(),
+        ) {
+            Ok(bytes) => compare_derived(
                 target_os,
                 target_arch,
                 target_env,
                 prefix.path(),
-            ) {
-                Ok(bytes) => compare_derived(
-                    target_os,
-                    target_arch,
-                    target_env,
-                    prefix.path(),
-                    &bytes,
-                    prefix.plan(),
-                ),
-                Err(error) => println!(
-                    "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: \
+                &bytes,
+                prefix.plan(),
+            ),
+            Err(error) => println!(
+                "cargo:warning=RIPHT_LINK_PLAN_CROSS_CHECK_UNAVAILABLE: \
                      link plan staged at {} is in use; deriving one from the \
                      prefix failed: {error}",
-                    staged.path().display()
-                ),
-            }
+                staged.path().display()
+            ),
         }
     }
 
@@ -332,7 +322,9 @@ fn generate_bindgen_validation(php_prefix: &Path) {
     let output_path = out_dir.join("bindgen_validation.rs");
 
     let Some(include_dir) = php_include_dir(php_prefix) else {
-        println!("cargo:warning=PHP SAPI.h not found, writing stub bindgen_validation.rs");
+        println!(
+            "cargo:warning=PHP SAPI.h not found, writing stub bindgen_validation.rs"
+        );
         fs::write(
             &output_path,
             "// Bindgen validation skipped - PHP headers not available\n",

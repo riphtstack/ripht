@@ -29,6 +29,8 @@ use std::path::PathBuf;
 
 use ripht_php_sapi::prelude::*;
 
+mod support;
+
 /// Every descriptor this process holds right now.
 ///
 /// The census must not pollute what it counts, and it does so in two ways if
@@ -71,7 +73,6 @@ fn engine() -> RiphtSapi {
 /// The count is the whole point, so it is asserted at a scale where a leak
 /// cannot hide in noise. Two hundred requests of a script that does nothing
 /// would have shown 605 descriptors before the fix.
-#[test]
 fn two_hundred_requests_leave_the_table_where_they_found_it() {
     let php = engine();
     let path = script("descriptor_plain.php");
@@ -102,7 +103,6 @@ fn two_hundred_requests_leave_the_table_where_they_found_it() {
 /// Every way a request can end, not only the way it ends when nothing goes
 /// wrong. A reclamation that only runs on the happy path is a reclamation that
 /// does not run.
-#[test]
 fn every_ending_leaves_the_table_where_it_found_it() {
     let php = engine();
     let booted = census();
@@ -150,7 +150,6 @@ fn every_ending_leaves_the_table_where_it_found_it() {
 /// the wrapper ever stops duplicating — a SAPI name change is all it would take
 /// — this same code would close the process's real standard streams, and the
 /// symptom would be output silently vanishing rather than an error.
-#[test]
 fn the_process_keeps_its_own_standard_streams() {
     let php = engine();
     let path = script("descriptor_closes_std.php");
@@ -237,7 +236,6 @@ impl ResponseSink for CountingSink {
 /// registers the standard streams separately. A guard that only exercises
 /// `execute` would have proved the fix on the one path a long-lived worker
 /// never takes.
-#[test]
 fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
     let php = engine();
     let path = script("descriptor_plain.php");
@@ -271,7 +269,6 @@ fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
 /// A script's own stream must live for the whole request and no longer. The
 /// first half is what an over-eager reclamation would break, and it would break
 /// it in the middle of user code.
-#[test]
 fn a_scripts_own_file_is_usable_for_the_whole_request() {
     let php = engine();
     let request = CliRequest::new()
@@ -286,5 +283,43 @@ fn a_scripts_own_file_is_usable_for_the_whole_request() {
         "own-file-ok",
         "a script could not read back what it had just written to its own \
          open file"
+    );
+}
+
+static CARRIER_CASES: &[support::Case] = &[
+    (
+        "two_hundred_requests_leave_the_table_where_they_found_it",
+        two_hundred_requests_leave_the_table_where_they_found_it,
+    ),
+    (
+        "every_ending_leaves_the_table_where_it_found_it",
+        every_ending_leaves_the_table_where_it_found_it,
+    ),
+    (
+        "the_process_keeps_its_own_standard_streams",
+        the_process_keeps_its_own_standard_streams,
+    ),
+    (
+        "the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it",
+        the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it,
+    ),
+    (
+        "a_scripts_own_file_is_usable_for_the_whole_request",
+        a_scripts_own_file_is_usable_for_the_whole_request,
+    ),
+];
+
+fn configure_engine() {
+    RiphtSapi::configure(SapiConfig::new().sapi_name("embed"))
+        .expect("carrier configuration must precede engine initialization");
+}
+
+#[test]
+fn descriptor_restoration_cases_run_on_one_carrier() {
+    support::run_on_carrier(
+        "descriptor-restoration",
+        CARRIER_CASES,
+        5,
+        configure_engine,
     );
 }

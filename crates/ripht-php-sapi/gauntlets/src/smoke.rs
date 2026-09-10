@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
-    artifact_path, artifact_report_path, write_json_artifact, GauntletCase,
-    RiphtBufferedAdapter, RuntimeAdapter, RuntimeFailure, RuntimeFailureKind,
-    RuntimeResult, SmokeReport,
+    GauntletCase, RiphtBufferedAdapter, RuntimeAdapter, RuntimeFailure,
+    RuntimeFailureKind, RuntimeResult, SmokeReport, artifact_path,
+    artifact_report_path, write_json_artifact,
 };
 
 pub const RIPHT_SMOKE_ARTIFACT: &str = "ripht-smoke.json";
@@ -78,15 +78,14 @@ fn now_unix_epoch_secs() -> std::io::Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::{RuntimeMode, RuntimeResult};
 
     use super::{
-        build_ripht_smoke_report, evaluate_ripht_smoke_result, EXPECTED_BODY,
+        EXPECTED_BODY, build_ripht_smoke_report, evaluate_ripht_smoke_result,
     };
 
-    #[test]
-    fn ripht_smoke_requires_exact_success_fields() {
+    pub(crate) fn ripht_smoke_requires_exact_success_fields() {
         let report = build_ripht_smoke_report(0);
         let result = &report.result;
 

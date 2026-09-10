@@ -536,11 +536,10 @@ struct HookState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    #[test]
-    fn ripht_mode_adapters_cover_all_modes() {
+    pub(crate) fn ripht_mode_adapters_cover_all_modes() {
         let modes: Vec<_> = ripht_mode_adapters()
             .into_iter()
             .map(|adapter| adapter.mode())

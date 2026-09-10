@@ -1,0 +1,17 @@
+[package]
+name = "ripht-runtime-manifest"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Provider-neutral PHP runtime identity and static-link manifest validation"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+documentation = "https://docs.rs/ripht-runtime-manifest"
+keywords = ["php", "runtime", "manifest", "ripht"]
+categories = ["config"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

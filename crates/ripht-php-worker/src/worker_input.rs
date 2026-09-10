@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crate::protocol::{
+use ripht_php_protocol::{
     ProtocolError, WorkerControlAction, WorkerIdentity, WorkerInputFrame, read_frame,
 };
 use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
@@ -435,7 +435,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use crate::protocol::{WorkerControlAction, WorkerInputFrame, write_frame};
+    use ripht_php_protocol::{WorkerControlAction, WorkerInputFrame, write_frame};
 
     use super::*;
 
