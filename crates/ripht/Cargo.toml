@@ -24,3 +24,23 @@ ripht-host = { workspace = true, optional = true }
 ripht-php-sapi = { workspace = true, optional = true }
 ripht-php-worker = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
+
+[[example]]
+name = "execute_php"
+required-features = ["run"]
+
+[[example]]
+name = "cli_request"
+required-features = ["run"]
+
+[[example]]
+name = "response_sink"
+required-features = ["run"]
+
+[[example]]
+name = "runtime_profile"
+required-features = ["runtime"]
+
+[[example]]
+name = "pool_policy"
+required-features = ["serve"]
