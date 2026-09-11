@@ -1,4 +1,4 @@
-//! Stream a PHP response into a Rust-owned transport sink.
+//! Combine stable response values with advanced transport sink controls.
 //!
 //! Run from the workspace root:
 //! `cargo run -p ripht --example response_sink --locked --offline`
@@ -10,9 +10,8 @@ use std::time::{Duration, Instant};
 
 use ripht::{
     Engine,
-    execution::{
-        AbortReason, ExecutionOptions, ResponseHeader, ResponseSink, SinkResult, WebRequest,
-    },
+    advanced::execution::{ExecutionOptions, ResponseSink, SinkResult},
+    execution::{AbortReason, ResponseHeader, WebRequest},
 };
 
 #[derive(Default)]

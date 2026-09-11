@@ -164,8 +164,8 @@
 //!
 //! `use ripht_php_sapi::prelude::*;` imports the types most programs touch.
 
-#![allow(static_mut_refs)]
 #![warn(missing_docs)]
+#![allow(static_mut_refs)]
 
 pub use ripht_runtime_manifest::generate_link_plan;
 pub use ripht_runtime_manifest::{

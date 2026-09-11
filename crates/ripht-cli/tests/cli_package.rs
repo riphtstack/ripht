@@ -6,7 +6,7 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use ripht::runtime::REQUIRED_PHP_HEADERS;
+use ripht::advanced::build::REQUIRED_PHP_HEADERS;
 use ripht::runtime::{
     ExtensionInputs, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
     RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,

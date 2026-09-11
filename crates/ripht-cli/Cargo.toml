@@ -17,7 +17,7 @@ axum.workspace = true
 clap.workspace = true
 command-group.workspace = true
 http-body-util.workspace = true
-ripht = { workspace = true, features = ["bundle", "serve"] }
+ripht = { workspace = true, features = ["runtime-bundle", "serve"] }
 ripht-php-protocol = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

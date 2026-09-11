@@ -1,3 +1,5 @@
+//! Workspace verification and release tooling.
+
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -31,6 +33,7 @@ const DEFAULT_HOLD_MS: u64 = 100;
 const WARMUP_REQUESTS: u64 = 25;
 const READINESS_ATTEMPTS: usize = 200;
 const READINESS_DELAY: Duration = Duration::from_millis(25);
+const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
 const PRODUCTION_PACKAGES: [(&str, &str); 7] = [
     ("ripht", "crates/ripht/Cargo.toml"),
     ("ripht-cli", "crates/ripht-cli/Cargo.toml"),
@@ -225,7 +228,7 @@ fn run_check_workspace() -> DynResult<()> {
 
     run_cargo(
         &workspace,
-        [
+        &[
             "check",
             "--workspace",
             "--all-targets",
@@ -234,6 +237,7 @@ fn run_check_workspace() -> DynResult<()> {
             "--offline",
         ],
     )?;
+    run_minimal_consumer_matrix(&workspace)?;
     eprintln!("workspace ok: facade, CLI, protocol, manifest, SAPI, worker, and host");
     Ok(())
 }
@@ -244,6 +248,31 @@ fn validate_workspace_layout(workspace: &Path, manifests: &[(&str, &Path)]) -> D
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "cohesive workspace is missing its root Cargo.lock",
+        )
+        .into());
+    }
+
+    let consumer_manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
+    let consumer_lock = consumer_manifest
+        .parent()
+        .expect("minimal consumer manifest has a parent")
+        .join("Cargo.lock");
+    for path in [&consumer_manifest, &consumer_lock] {
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("independent minimal consumer is missing {}", path.display()),
+            )
+            .into());
+        }
+    }
+
+    if manifests
+        .iter()
+        .any(|(_, manifest)| manifest_path_matches(&manifest.to_string_lossy(), &consumer_manifest))
+    {
+        return Err(io::Error::other(
+            "minimal consumer must be excluded from the cohesive workspace",
         )
         .into());
     }
@@ -279,7 +308,7 @@ fn validate_workspace_layout(workspace: &Path, manifests: &[(&str, &Path)]) -> D
     Ok(())
 }
 
-fn run_cargo<const N: usize>(directory: &Path, args: [&str; N]) -> DynResult<()> {
+fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
     let status = Command::new("cargo")
         .current_dir(directory)
         .args(args)
@@ -290,6 +319,45 @@ fn run_cargo<const N: usize>(directory: &Path, args: [&str; N]) -> DynResult<()>
     } else {
         Err(io::Error::other(format!("cargo {:?} failed with {status}", args)).into())
     }
+}
+
+fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
+    let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
+    let target = workspace.join("target");
+    let matrix: [(&str, &[&str]); 7] = [
+        ("none", &["--no-default-features"]),
+        ("run", &["--no-default-features", "--features", "run"]),
+        (
+            "runtime",
+            &["--no-default-features", "--features", "runtime"],
+        ),
+        (
+            "runtime-bundle",
+            &["--no-default-features", "--features", "runtime-bundle"],
+        ),
+        ("serve", &["--no-default-features", "--features", "serve"]),
+        ("default", &[]),
+        ("full", &["--no-default-features", "--features", "full"]),
+    ];
+
+    for (name, features) in matrix {
+        let status = Command::new("cargo")
+            .current_dir(workspace)
+            .args(["check", "--locked", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .args(features)
+            .env("CARGO_TARGET_DIR", &target)
+            .env("DOCS_RS", "1")
+            .status()?;
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "minimal consumer {name} feature check failed with {status}"
+            ))
+            .into());
+        }
+    }
+
+    Ok(())
 }
 
 fn manifest_path_matches(actual: &str, expected: &Path) -> bool {
@@ -1164,6 +1232,25 @@ mod tests {
         }
     }
 
+    fn workspace_layout(root: &Path) -> Vec<(&'static str, PathBuf)> {
+        fs::write(root.join("Cargo.lock"), b"").unwrap();
+
+        let consumer = root.join("tests/minimal-consumer");
+        fs::create_dir_all(&consumer).unwrap();
+        fs::write(consumer.join("Cargo.toml"), b"[workspace]\n").unwrap();
+        fs::write(consumer.join("Cargo.lock"), b"").unwrap();
+
+        PRODUCTION_PACKAGES
+            .iter()
+            .map(|(name, relative)| {
+                let manifest = root.join(relative);
+                fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+                fs::write(&manifest, b"[package]\n").unwrap();
+                (*name, manifest)
+            })
+            .collect()
+    }
+
     #[test]
     fn cli_defaults_are_stable() {
         let cli = Cli::try_parse_from(["xtask", "sink-http-latency"]).unwrap();
@@ -1233,16 +1320,7 @@ mod tests {
     #[test]
     fn workspace_layout_requires_all_production_packages() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("Cargo.lock"), b"").unwrap();
-        let manifests = PRODUCTION_PACKAGES
-            .iter()
-            .map(|(name, relative)| {
-                let manifest = temp.path().join(relative);
-                fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-                fs::write(&manifest, b"[package]\n").unwrap();
-                (*name, manifest)
-            })
-            .collect::<Vec<_>>();
+        let manifests = workspace_layout(temp.path());
         let borrowed = manifests
             .iter()
             .map(|(name, manifest)| (*name, manifest.as_path()))
@@ -1257,16 +1335,7 @@ mod tests {
     #[test]
     fn workspace_layout_rejects_nested_lockfiles() {
         let temp = tempfile::tempdir().unwrap();
-        fs::write(temp.path().join("Cargo.lock"), b"").unwrap();
-        let manifests = PRODUCTION_PACKAGES
-            .iter()
-            .map(|(name, relative)| {
-                let manifest = temp.path().join(relative);
-                fs::create_dir_all(manifest.parent().unwrap()).unwrap();
-                fs::write(&manifest, b"[package]\n").unwrap();
-                (*name, manifest)
-            })
-            .collect::<Vec<_>>();
+        let manifests = workspace_layout(temp.path());
         fs::write(manifests[2].1.parent().unwrap().join("Cargo.lock"), b"").unwrap();
         let borrowed = manifests
             .iter()
@@ -1275,6 +1344,27 @@ mod tests {
 
         let error = validate_workspace_layout(temp.path(), &borrowed).unwrap_err();
         assert!(error.to_string().contains("nested lockfile is forbidden"));
+    }
+
+    #[test]
+    fn workspace_layout_rejects_minimal_consumer_membership() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut manifests = workspace_layout(temp.path());
+        manifests.push((
+            "ripht-minimal-consumer",
+            temp.path().join(MINIMAL_CONSUMER_MANIFEST),
+        ));
+        let borrowed = manifests
+            .iter()
+            .map(|(name, manifest)| (*name, manifest.as_path()))
+            .collect::<Vec<_>>();
+
+        let error = validate_workspace_layout(temp.path(), &borrowed).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("minimal consumer must be excluded")
+        );
     }
 
     #[test]

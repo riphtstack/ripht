@@ -2,7 +2,6 @@
 members = [
     "crates/ripht",
     "crates/ripht-cli",
-    "tests/minimal-consumer",
     "crates/ripht-host",
     "xtask",
     "crates/ripht-php-sapi",
@@ -11,6 +10,7 @@ members = [
     "crates/ripht-php-protocol",
     "crates/ripht-runtime-manifest",
 ]
+exclude = ["tests/minimal-consumer"]
 default-members = [
     "crates/ripht",
     "crates/ripht-cli",

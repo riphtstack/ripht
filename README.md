@@ -2,19 +2,21 @@
 
 Ripht gives a Rust application one front door into embedded PHP, immutable
 runtime metadata, HTTP serving, worker pools, and exact process ownership.
-Choose the capabilities with Cargo features; keep the internal crates behind
-the facade.
+Start with the stable application modules, move into `ripht::advanced` when a
+host or provider tool needs lower-level control, or depend on a leaf crate for
+a custom adapter.
 
 ```text
 your Rust application
-        │
-        ▼
-      ripht
-   ┌────┼──────────┬──────────┐
-   │    │          │          │
- run  runtime    serve      bundle
-   │    │          │          │
- PHP  metadata  host/pool  validated runtime
+├─ ripht facade
+│  ├─ Engine (transitional)
+│  ├─ stable: execution · runtime · process
+│  └─ advanced
+│     ├─ execution · runtime · build · process
+│     └─ serve
+│        └─ worker
+└─ specialist leaf crate
+   └─ custom adapters and lower-level contracts
 ```
 
 The cohesive workspace is pre-release and is not published on crates.io yet.
@@ -78,13 +80,13 @@ body, PHP exit status, and diagnostics.
 | default | `run` + `runtime` | Yes |
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
-| `bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
+| `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
 | `serve` | Execution, runtime metadata, host, pool, and worker APIs | Yes |
 | `full` | Every current facade capability | Yes |
 
-`serve` and `bundle` are separate on purpose. A tool can inspect a runtime
-bundle without linking the embedded engine, while an application host can opt
-into execution and serving together.
+`serve` and `runtime-bundle` are separate on purpose. A tool can inspect a
+runtime bundle without linking the embedded engine, while an application host
+can opt into execution and serving together.
 
 ## Run the examples
 
@@ -120,29 +122,73 @@ PHP
                        ExecutionReport
 ```
 
-`ExecutionOptions` adds a shared cancellation control or a deadline.
-Deadlines are cooperative: they stop delivery at an output edge. They do not
-preempt a PHP script stuck in a silent CPU loop; a process host supplies the
-hard timeout.
+The stable `ripht::execution` module supplies request, response, header, and
+report values. The sink, its options, and delivery outcomes live in
+`ripht::advanced::execution` because a transport host controls their lifecycle.
 
-## Use the current Rust API
+`ExecutionOptions` adds a shared cancellation control or a deadline. Deadlines
+are cooperative: they stop delivery at an output edge. They do not preempt a
+PHP script stuck in a silent CPU loop; a process host supplies the hard timeout.
+
+## Choose how deep to go
+
+The facade separates values an application passes every day from the controls
+needed to build a PHP host. Both layers preserve the typed errors from their
+owning crates.
 
 | Path | Current responsibility |
 |---|---|
-| `ripht::Engine` | Fallible access to the process-wide embedded PHP engine |
-| `ripht::execution` | Web/CLI requests, results, sinks, hooks, controls, reports, and tracing |
+| `ripht::Engine` | Transitional, fallible access to the process-wide embedded PHP engine |
+| `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
-| `ripht::serve` | Request resolution, static responses, worker pools, host lifecycle, and exact process ownership |
-| `ripht::serve::managed_service` | Unix managed-child lifecycle |
-| `ripht::serve::process` | Exact process identity, launch, sampling, signaling, and output |
-| `ripht::worker` | Ordinary PHP worker bootstrap |
+| `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
+| `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, and SAPI configuration |
+| `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
+| `ripht::advanced::build` | Static PHP prefix and link-plan validation |
+| `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
+| `ripht::advanced::serve` | Request resolution, static responses, worker pools, host lifecycle, managed services, and service endpoints |
+| `ripht::advanced::serve::worker` | Ordinary PHP worker bootstrap |
 
-The facade re-exports typed errors from the owning crate. It does not erase
-failure details behind a generic error type.
+Use a leaf crate when the facade deliberately stops above the layer you need:
+
+| Leaf crate | Use it directly for |
+|---|---|
+| `ripht-php-sapi` | Custom adapters, the native PHP function registry, or the Zend boundary |
+| `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
+| `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
+| `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine |
+| `ripht-runtime-manifest` | Provider tooling that needs runtime metadata without the facade |
+
+### Register native PHP functions
+
+The raw native boundary stays in `ripht-php-sapi`; the facade does not
+re-export Zend access. `Function` and `ArgInfo` declare process-lifetime
+registration metadata. `native::invoke` contains handler and return-write
+panics, gives the callback a scoped `Call<'_>`, and writes an owned `PhpValue`.
+Handler errors and primary return-write failures use the declared fallback; a
+fallback that cannot be written becomes PHP `null`.
+
+```text
+PHP call ─▶ Function + ArgInfo ─▶ native::invoke
+                                  ├─ Call<'_> reads callback arguments
+                                  ├─ success writes an owned PhpValue
+                                  └─ handler/write failure tries the fallback
+```
+
+Run both leaf-level examples from the workspace root after selecting a static
+PHP prefix:
+
+| Example | What it demonstrates | Command |
+|---|---|---|
+| [`native_function`](crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
+| [`native_bridge`](crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
 
 Process Events remain a checkpoint-private Consumer capability. Exact process
-identity is public today; wake channels and the native PHP Process Events
-bridge are not.
+identity is supported through the facade today. Low-level Process Events items
+are publicly reachable inside `ripht-host` for Consumer's current integration, but
+`ripht` does not re-export them and the leaf crate does not promise them as a
+stable consumer contract. Wake channels and the native PHP bridge remain
+outside the supported consumer API.
 
 ## Respect the embedded engine
 
@@ -250,11 +296,12 @@ crates/
 ├── ripht-php-worker/         worker bootstrap
 └── ripht-host/               serving, pools, processes, and lifecycle
 xtask/                        workspace verification
-tests/minimal-consumer/       external facade feature matrix
+tests/minimal-consumer/       independent external facade feature matrix
 ```
 
-The dependency direction points inward from the facade. Applications should
-not reconstruct the workspace topology with direct leaf dependencies.
+The dependency direction points inward from the facade. Applications can stay
+on `ripht`; specialist hosts can choose the smallest leaf crate that exposes
+the lower-level contract they need.
 
 ## Verify a checkout
 
@@ -267,7 +314,7 @@ cargo check -p ripht --all-targets --all-features --locked --offline
 Run the workspace architecture gate:
 
 ```bash
-cargo run -p xtask -- check-workspace
+cargo run -p xtask --locked --offline -- check-workspace
 ```
 
 Run strict lint:

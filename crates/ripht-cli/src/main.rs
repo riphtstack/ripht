@@ -1,3 +1,5 @@
+//! The installed Ripht command-line application.
+
 use std::error::Error;
 use std::io::IsTerminal;
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -10,13 +12,14 @@ use axum::body::Body;
 use axum::http::{Method, Request};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use http_body_util::BodyExt;
-use ripht::runtime::{ResolvedExtensions, RuntimeBundle, RuntimeProfileMetadata};
-use ripht::serve::{
+use ripht::advanced::runtime::{RuntimeBundle, RuntimeError, WorkerCommand};
+use ripht::advanced::serve::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
-    PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError,
-    ServePlan, ServeRequest, ServeResolver, ShutdownOutcome, ShutdownRequest, WorkerCommand,
-    WorkerCount, host_router, project_request, serve_router,
+    PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter, ServePlan,
+    ServeRequest, ServeResolver, ShutdownOutcome, ShutdownRequest, WorkerCount, host_router,
+    project_request, serve_router,
 };
+use ripht::runtime::{ResolvedExtensions, RuntimeProfileMetadata};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tower::ServiceExt;

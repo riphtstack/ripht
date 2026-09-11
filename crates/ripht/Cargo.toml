@@ -16,8 +16,8 @@ default = ["run", "runtime"]
 run = ["dep:ripht-php-sapi"]
 runtime = ["dep:ripht-runtime-manifest"]
 serve = ["run", "runtime", "dep:ripht-host", "dep:ripht-php-worker"]
-bundle = ["runtime", "dep:ripht-host"]
-full = ["run", "runtime", "serve", "bundle"]
+runtime-bundle = ["runtime", "dep:ripht-host"]
+full = ["run", "runtime", "serve", "runtime-bundle"]
 
 [dependencies]
 ripht-host = { workspace = true, optional = true }

@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use command_group::AsyncCommandGroup;
-use ripht::runtime::RuntimeBundle;
+use ripht::advanced::runtime::RuntimeBundle;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};

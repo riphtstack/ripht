@@ -1,4 +1,4 @@
-//! Resolve one provider-neutral PHP extension profile.
+//! Resolve one PHP extension profile through the stable runtime facade.
 //!
 //! This example needs no PHP runtime:
 //! `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline`

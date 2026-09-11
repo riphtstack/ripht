@@ -1,4 +1,4 @@
-//! Build validated PHP worker-pool policy through the public facade.
+//! Build validated PHP worker-pool policy through the advanced facade.
 //!
 //! Run from the workspace root:
 //! `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline`
@@ -6,7 +6,7 @@
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
-use ripht::serve::{PoolConfig, RestartPolicy, WorkerCount, WorkerMemoryPolicy};
+use ripht::advanced::serve::{PoolConfig, RestartPolicy, WorkerCount, WorkerMemoryPolicy};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let workers = WorkerCount::Fixed(NonZeroU32::new(4).expect("nonzero worker count"));

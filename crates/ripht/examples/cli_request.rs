@@ -1,4 +1,4 @@
-//! Run PHP with command-line arguments, environment, and request input.
+//! Run PHP with command-line arguments through the stable execution facade.
 //!
 //! Run from the workspace root:
 //! `cargo run -p ripht --example cli_request --locked --offline`

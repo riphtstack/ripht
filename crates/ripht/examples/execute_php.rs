@@ -1,4 +1,4 @@
-//! Execute one web-style PHP request through the public Ripht facade.
+//! Execute one web-style PHP request through the stable execution facade.
 //!
 //! Run from the workspace root:
 //! `cargo run -p ripht --example execute_php --locked --offline`
