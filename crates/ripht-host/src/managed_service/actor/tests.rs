@@ -271,9 +271,10 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
     );
     let (status, _) = watch::channel(state.status().clone());
     let (_commands, command_rx) = mpsc::channel(1);
-    let (completion, _) = oneshot::channel();
+    let (completion, completed) = oneshot::channel();
 
     registry.inject_cleanup_failure(identity);
+    let retained_cleanup_blocked = registry.block_retained_cleanup(identity);
 
     let mut actor = ServiceActor {
         registry: Some(registry),
@@ -288,17 +289,26 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
         commands_open: true,
         failure: configuration.failure,
         cleanup_outcome: None,
+        cleanup_completion: None,
     };
     let started = std::time::Instant::now();
-    let initial = actor.cleanup();
+    actor.complete();
+    let completion = completed.await.unwrap();
+    let mut retained_cleanup = Box::pin(completion.cleanup);
 
     drop(actor);
 
     assert!(started.elapsed() < Duration::from_millis(250));
 
-    assert!(initial.is_err());
+    assert!(completion.output.is_err());
 
     assert!(cleanup.wait().await.is_err());
+
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), retained_cleanup.as_mut())
+            .await
+            .is_err()
+    );
 
     assert!(endpoint.upgrade().is_some());
 
@@ -309,6 +319,26 @@ async fn failed_cleanup_keeps_the_endpoint_and_unreaped_leader_until_worker_comp
     );
 
     drop(release);
+
+    let retained_error = tokio::time::timeout(Duration::from_secs(2), retained_cleanup.as_mut())
+        .await
+        .expect("first retained recovery round is bounded")
+        .unwrap_err();
+
+    assert!(matches!(
+        retained_error,
+        ManagedServiceCleanupError::Operation(_)
+    ));
+
+    assert!(endpoint.upgrade().is_some());
+
+    // SAFETY: the retention worker still holds the exact fixture-owned child.
+    assert_eq!(
+        unsafe { libc::kill(identity.pid().get() as libc::pid_t, 0) },
+        0
+    );
+
+    retained_cleanup_blocked.store(false, std::sync::atomic::Ordering::Release);
 
     assert_eq!(
         crate::child_output::wait_for_threads(

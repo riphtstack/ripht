@@ -1,6 +1,9 @@
 use std::fmt;
+use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -8,9 +11,12 @@ use tokio::time::Instant;
 use crate::process::failure_conduit::FailureReceiver;
 use crate::process::{
     ProcessIdentity, ProcessLaunchSpec, ProcessOutputBatch, ProcessRegistryError, ProcessSignal,
+    RetainedCleanup,
 };
 
-use super::failure_guard::{FailureRegistration, ManagedServiceFailureGuard};
+use super::failure_guard::{
+    FailureRegistration, ManagedServiceCleanupError, ManagedServiceFailureGuard,
+};
 
 /// Configuration for one host-neutral managed child service.
 pub struct ManagedServiceConfig {
@@ -230,6 +236,24 @@ pub struct ManagedServiceCompletion {
     pub status: ManagedServiceStatus,
     /// Final bounded output drain, explicit about disabled capture or failure.
     pub output: Result<Option<ProcessOutputBatch>, ManagedServiceControlError>,
+    /// Result of Ripht's first bounded retained cleanup recovery round.
+    pub cleanup: ManagedServiceCleanupCompletion,
+}
+
+/// Result of the first retained cleanup recovery round after actor completion.
+#[derive(Debug)]
+pub struct ManagedServiceCleanupCompletion {
+    pub(crate) retained: RetainedCleanup,
+}
+
+impl Future for ManagedServiceCleanupCompletion {
+    type Output = Result<(), ManagedServiceCleanupError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.retained)
+            .poll(context)
+            .map(|result| result.map_err(ManagedServiceCleanupError::from))
+    }
 }
 
 /// Why managed-service construction failed.

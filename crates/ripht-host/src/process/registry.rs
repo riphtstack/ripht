@@ -1,16 +1,19 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt;
+use std::future::Future;
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 use crate::child_output;
 
@@ -239,6 +242,49 @@ pub enum ProcessSignalOutcome {
     Signaled,
 }
 
+/// Result of the first cleanup recovery round run by the retention worker.
+#[derive(Debug)]
+pub(crate) struct RetainedCleanup {
+    completed: oneshot::Receiver<Result<(), ProcessRegistryError>>,
+}
+
+impl RetainedCleanup {
+    fn pending() -> (
+        oneshot::Sender<Result<(), ProcessRegistryError>>,
+        RetainedCleanup,
+    ) {
+        let (completed, receiver) = oneshot::channel();
+
+        (
+            completed,
+            Self {
+                completed: receiver,
+            },
+        )
+    }
+
+    pub(crate) fn finished() -> Self {
+        let (completed, receiver) = Self::pending();
+        let _ = completed.send(Ok(()));
+
+        receiver
+    }
+}
+
+impl Future for RetainedCleanup {
+    type Output = Result<(), ProcessRegistryError>;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.completed).poll(context).map(|result| {
+            result.unwrap_or_else(|_| {
+                Err(ProcessRegistryError::Cleanup(io::Error::other(
+                    "retained cleanup ended without publishing its result",
+                )))
+            })
+        })
+    }
+}
+
 /// Why an owned-process operation failed.
 #[derive(Debug)]
 pub enum ProcessRegistryError {
@@ -450,6 +496,8 @@ impl OwnedProcessRegistry {
             capture,
             exit: None,
             retirement: None,
+            #[cfg(test)]
+            retained_cleanup_blocked: None,
         };
 
         self.insert(launched)?;
@@ -512,12 +560,20 @@ impl OwnedProcessRegistry {
         (release, completed)
     }
 
-    pub(crate) fn retain_cleanup(self, completed: impl FnOnce() + Send + 'static) {
+    pub(crate) fn retain_cleanup(
+        self,
+        completed: impl FnOnce() + Send + 'static,
+    ) -> RetainedCleanup {
+        let (result, cleanup) = RetainedCleanup::pending();
+
         if let Some(owner) = self.retention.get().cloned() {
-            owner.registry(self, Box::new(completed));
+            owner.registry(self, Box::new(completed), result);
         } else {
             completed();
+            let _ = result.send(Ok(()));
         }
+
+        cleanup
     }
 
     /// Resolves a PID only when it is the current host or a registered child.
@@ -777,6 +833,20 @@ impl OwnedProcessRegistry {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn block_retained_cleanup(
+        &self,
+        identity: ProcessIdentity,
+    ) -> Arc<std::sync::atomic::AtomicBool> {
+        let blocked = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut children = self.children.lock().unwrap();
+        let child = children.get_mut(&identity).unwrap();
+
+        child.retained_cleanup_blocked = Some(blocked.clone());
+
+        blocked
+    }
+
     fn authorize(&self, identity: ProcessIdentity) -> Result<bool, ProcessRegistryError> {
         if identity.pid().get() == std::process::id() {
             return Ok(false);
@@ -860,10 +930,21 @@ struct Launched {
     capture: Option<Capture>,
     exit: Option<ProcessWait>,
     retirement: Option<Result<(), Arc<ProcessRegistryError>>>,
+    #[cfg(test)]
+    retained_cleanup_blocked: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Launched {
     fn finish_retained(&mut self) -> bool {
+        #[cfg(test)]
+        if self
+            .retained_cleanup_blocked
+            .as_ref()
+            .is_some_and(|blocked| blocked.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return false;
+        }
+
         if !self.child.finish(self.capture.as_mut()) {
             return false;
         }

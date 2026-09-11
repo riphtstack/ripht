@@ -14,9 +14,10 @@ use crate::process::{
 use super::failure_guard::{FailureRegistration, ManagedServiceCleanupError};
 use super::state::{ServiceAction, ServiceEvent, ServiceState};
 use super::types::{
-    ManagedServiceCompletion, ManagedServiceConfig, ManagedServiceControlError,
-    ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth, ManagedServiceLaunchError,
-    ManagedServiceRefusal, ManagedServiceStatus, ManagedServiceStop, ManagedServiceWaitError,
+    ManagedServiceCleanupCompletion, ManagedServiceCompletion, ManagedServiceConfig,
+    ManagedServiceControlError, ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth,
+    ManagedServiceLaunchError, ManagedServiceRefusal, ManagedServiceStatus, ManagedServiceStop,
+    ManagedServiceWaitError,
 };
 
 type CommandResult = Result<ManagedServiceStatus, ManagedServiceControlError>;
@@ -233,18 +234,18 @@ impl ManagedService {
                             failure.finish(Ok(()));
                         }
 
-                        registry.retain_cleanup(|| {});
+                        drop(registry.retain_cleanup(|| {}));
                     }
                     Err(error) => {
                         if let Some(failure) = &failure {
                             failure.fail(error);
                         }
 
-                        registry.retain_cleanup(move || {
+                        drop(registry.retain_cleanup(move || {
                             if let Some(failure) = failure {
                                 failure.finish(Ok(()));
                             }
-                        });
+                        }));
                     }
                 }
 
@@ -264,18 +265,18 @@ impl ManagedService {
                             failure.finish(Ok(()));
                         }
 
-                        registry.retain_cleanup(|| {});
+                        drop(registry.retain_cleanup(|| {}));
                     }
                     Err(error) => {
                         if let Some(failure) = &failure {
                             failure.fail(error);
                         }
 
-                        registry.retain_cleanup(move || {
+                        drop(registry.retain_cleanup(move || {
                             if let Some(failure) = failure {
                                 failure.finish(Ok(()));
                             }
-                        });
+                        }));
                     }
                 }
 
@@ -310,6 +311,7 @@ impl ManagedService {
             commands_open: true,
             failure,
             cleanup_outcome: None,
+            cleanup_completion: None,
         };
 
         tokio::spawn(actor.run());
@@ -337,6 +339,7 @@ struct ServiceActor {
     // this endpoint lease and acknowledging its outcome.
     failure: Option<FailureRegistration>,
     cleanup_outcome: Option<Result<(), ManagedServiceCleanupError>>,
+    cleanup_completion: Option<ManagedServiceCleanupCompletion>,
 }
 
 impl ServiceActor {
@@ -510,7 +513,7 @@ impl ServiceActor {
 
         self.cleanup_outcome = Some(result.clone());
 
-        if let Err(error) = &result {
+        let retained = if let Err(error) = &result {
             self.state.fail(error.to_string());
 
             let failure = self.failure.take();
@@ -519,16 +522,25 @@ impl ServiceActor {
                 failure.fail(error.clone());
             }
 
-            if let Some(registry) = self.registry.take() {
-                registry.retain_cleanup(move || {
-                    if let Some(failure) = failure {
-                        failure.finish(Ok(()));
-                    }
-                });
+            self.registry.take().map_or_else(
+                crate::process::RetainedCleanup::finished,
+                |registry| {
+                    registry.retain_cleanup(move || {
+                        if let Some(failure) = failure {
+                            failure.finish(Ok(()));
+                        }
+                    })
+                },
+            )
+        } else {
+            if let Some(failure) = self.failure.take() {
+                failure.finish(Ok(()));
             }
-        } else if let Some(failure) = self.failure.take() {
-            failure.finish(Ok(()));
-        }
+
+            crate::process::RetainedCleanup::finished()
+        };
+
+        self.cleanup_completion = Some(ManagedServiceCleanupCompletion { retained });
 
         result
     }
@@ -542,6 +554,10 @@ impl ServiceActor {
 
     fn complete(&mut self) {
         let cleanup = self.cleanup();
+        let cleanup_completion = self
+            .cleanup_completion
+            .take()
+            .expect("cleanup establishes its completion");
 
         self.publish();
 
@@ -563,6 +579,7 @@ impl ServiceActor {
             let _ = completion.send(ManagedServiceCompletion {
                 status: self.state.status().clone(),
                 output,
+                cleanup: cleanup_completion,
             });
         }
     }
@@ -573,11 +590,11 @@ impl Drop for ServiceActor {
         let failure = self.failure.take();
 
         if let Some(registry) = self.registry.take() {
-            registry.retain_cleanup(move || {
+            drop(registry.retain_cleanup(move || {
                 if let Some(failure) = failure {
                     failure.finish(Ok(()));
                 }
-            });
+            }));
         }
     }
 }

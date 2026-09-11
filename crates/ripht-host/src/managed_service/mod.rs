@@ -14,8 +14,8 @@ pub use failure_guard::{
     ManagedServiceCleanup, ManagedServiceCleanupError, ManagedServiceFailureGuard,
 };
 pub use types::{
-    ManagedServiceCompletion, ManagedServiceConfig, ManagedServiceControlError,
-    ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth, ManagedServiceLaunchError,
-    ManagedServiceOutcome, ManagedServicePhase, ManagedServiceReadiness, ManagedServiceRefusal,
-    ManagedServiceStatus, ManagedServiceStop, ManagedServiceWaitError,
+    ManagedServiceCleanupCompletion, ManagedServiceCompletion, ManagedServiceConfig,
+    ManagedServiceControlError, ManagedServiceDrain, ManagedServiceExit, ManagedServiceHealth,
+    ManagedServiceLaunchError, ManagedServiceOutcome, ManagedServicePhase, ManagedServiceReadiness,
+    ManagedServiceRefusal, ManagedServiceStatus, ManagedServiceStop, ManagedServiceWaitError,
 };

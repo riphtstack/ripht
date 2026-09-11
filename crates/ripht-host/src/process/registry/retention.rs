@@ -138,10 +138,12 @@ impl Owner {
         &self,
         registry: OwnedProcessRegistry,
         completed: Box<dyn FnOnce() + Send>,
+        result: oneshot::Sender<Result<(), ProcessRegistryError>>,
     ) {
         self.send(Work::Registry {
             registry: Box::new(registry),
             completed: Some(completed),
+            result: Some(result),
         });
     }
 
@@ -217,6 +219,7 @@ enum Work {
     Registry {
         registry: Box<OwnedProcessRegistry>,
         completed: Option<Box<dyn FnOnce() + Send>>,
+        result: Option<oneshot::Sender<Result<(), ProcessRegistryError>>>,
     },
     #[cfg(test)]
     Probe(Option<mpsc::Sender<()>>),
@@ -242,6 +245,7 @@ impl Work {
             Self::Registry {
                 registry,
                 completed,
+                result,
             } => {
                 let mut children = registry
                     .children
@@ -254,6 +258,12 @@ impl Work {
                 let progressed = children.len() < before;
 
                 if !children.is_empty() {
+                    if let Some(result) = result.take() {
+                        let _ = result.send(Err(ProcessRegistryError::Cleanup(io::Error::other(
+                            "retained cleanup recovery round could not verify exact process exit",
+                        ))));
+                    }
+
                     return if progressed {
                         Advancement::Progress
                     } else {
@@ -262,6 +272,10 @@ impl Work {
                 }
 
                 drop(children);
+
+                if let Some(result) = result.take() {
+                    let _ = result.send(Ok(()));
+                }
 
                 // Earlier partial-launch handoffs must finish before this
                 // registry's acknowledgment releases its endpoint lease.
@@ -521,6 +535,7 @@ mod tests {
             cancel: child_output::Cancel::open().unwrap(),
         };
         let (acknowledged, acknowledgment) = mpsc::channel();
+        let (result, _cleanup) = oneshot::channel();
 
         owned.transfer(Some(capture));
 
@@ -531,6 +546,7 @@ mod tests {
             Box::new(move || {
                 let _ = acknowledged.send(());
             }),
+            result,
         );
 
         assert!(matches!(
@@ -647,6 +663,7 @@ mod tests {
         let completed = owner.completion();
         let (entered, callback) = mpsc::channel();
         let (continued, continuation) = mpsc::channel();
+        let (result, _cleanup) = oneshot::channel();
 
         owner.registry(
             OwnedProcessRegistry::default(),
@@ -655,6 +672,7 @@ mod tests {
 
                 panic!("injected retention callback failure");
             }),
+            result,
         );
         owner.probe(continued);
 

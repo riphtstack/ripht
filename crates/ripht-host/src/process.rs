@@ -22,6 +22,8 @@ mod registry;
 mod topology;
 
 #[cfg(unix)]
+pub(crate) use registry::RetainedCleanup;
+#[cfg(unix)]
 pub use registry::{
     OwnedProcessRegistry, ProcessLaunch, ProcessLaunchSpec, ProcessOutputActivity,
     ProcessOutputBatch, ProcessOutputLine, ProcessOutputStream, ProcessOutputTerminator,

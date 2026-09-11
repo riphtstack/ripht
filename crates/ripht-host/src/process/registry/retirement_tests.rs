@@ -423,6 +423,7 @@ fn poisoned_insertion_retains_the_child_and_failed_cleanup_result() {
         capture: None,
         exit: None,
         retirement: None,
+        retained_cleanup_blocked: None,
     };
 
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
