@@ -787,6 +787,7 @@ name = "ripht-minimal-consumer"
 version = "0.0.0"
 dependencies = [
  "ripht",
+ "serde_json",
 ]
 
 [[package]]

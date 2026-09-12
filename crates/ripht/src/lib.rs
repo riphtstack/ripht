@@ -33,7 +33,7 @@ pub mod runtime {
     };
 }
 
-#[cfg(feature = "serve")]
+#[cfg(feature = "process")]
 pub mod process {
     //! Stable exact process identity, observation, and signaling values.
 
@@ -71,7 +71,7 @@ pub mod advanced {
     }
 
     /// Static PHP build and link contracts.
-    #[cfg(feature = "runtime-bundle")]
+    #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
     pub mod build {
         pub use ripht_runtime_manifest::{
             CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
@@ -89,7 +89,7 @@ pub mod advanced {
     }
 
     /// Process launch, ownership, output, and wait operations.
-    #[cfg(feature = "serve")]
+    #[cfg(feature = "process")]
     pub mod process {
         #[cfg(unix)]
         pub use ripht_host::process::{
@@ -170,5 +170,20 @@ pub mod advanced {
                 is_worker_process,
             };
         }
+    }
+}
+
+/// Opt-in implementation APIs for native hosts and transitional integrations.
+pub mod internals {
+    /// PHP engine implementation APIs.
+    #[cfg(feature = "native-functions")]
+    pub mod php {
+        pub use ripht_php_sapi::native;
+    }
+
+    /// Checkpoint-private process-event implementation APIs.
+    #[cfg(feature = "private-process-events")]
+    pub mod process_events {
+        pub use ripht_host::process::{capabilities, events};
     }
 }

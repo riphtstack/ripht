@@ -86,6 +86,23 @@ static OCCUPANCY: Mutex<Occupancy> = Mutex::new(Occupancy::Idle);
 #[cfg(test)]
 pub(crate) static ENGINE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+fn forget_panic_or_else<T>(
+    outcome: std::thread::Result<T>,
+    fallback: impl FnOnce() -> T,
+) -> T {
+    match outcome {
+        Ok(value) => value,
+        Err(payload) => {
+            // A caller can panic with a payload whose destructor also panics.
+            // Never drop the caught panic payload after containment,
+            // especially while returning through a PHP/C callback frame.
+            std::mem::forget(payload);
+
+            fallback()
+        }
+    }
+}
+
 /// Locks [`OCCUPANCY`], ignoring poison.
 ///
 /// A poisoned lock means some thread panicked mid-transition. The state itself
@@ -985,6 +1002,27 @@ impl RiphtSapi {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RecursivePanicPayload;
+
+    impl Drop for RecursivePanicPayload {
+        fn drop(&mut self) {
+            std::panic::panic_any(RecursivePanicPayload);
+        }
+    }
+
+    #[test]
+    fn contained_panic_payload_is_never_dropped() {
+        let outcome = std::panic::catch_unwind(|| {
+            std::panic::panic_any(RecursivePanicPayload);
+        });
+
+        assert_eq!(forget_panic_or_else(outcome, || 41), 41);
+        assert_eq!(
+            forget_panic_or_else(std::panic::catch_unwind(|| 42), || 0),
+            42
+        );
+    }
 
     #[test]
     fn serialized_inner_callback_can_change_carrier_threads() {

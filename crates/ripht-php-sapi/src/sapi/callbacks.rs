@@ -67,20 +67,23 @@ unsafe fn contain_panic<T>(
     // request. Any context pointer returned here remains valid until the
     // callback returns, including while recording a contained panic.
     unsafe {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
-            Ok(value) => value,
-            Err(_) => {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                    || {
-                        if let Some(ctx_ptr) = get_context() {
-                            (*ctx_ptr).record_callback_panic(site);
-                        }
-                    },
-                ));
+        super::forget_panic_or_else(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)),
+            || {
+                super::forget_panic_or_else(
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                        || {
+                            if let Some(ctx_ptr) = get_context() {
+                                (*ctx_ptr).record_callback_panic(site);
+                            }
+                        },
+                    )),
+                    || (),
+                );
 
                 default
-            }
-        }
+            },
+        )
     }
 }
 

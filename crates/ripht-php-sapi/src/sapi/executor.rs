@@ -738,7 +738,7 @@ impl Drop for RequestGuard {
         let ctx_ptr = self.ctx_ptr;
         let trace_session = self.trace_session;
         let reset_trace_state = self.reset_trace_state;
-        let caught =
+        let teardown_panicked = super::forget_panic_or_else(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: `ctx_ptr` came from `Box::into_raw` in `new` and is the
                 // pointer PHP still holds; `drop` runs at most once per guard, and
@@ -751,19 +751,27 @@ impl Drop for RequestGuard {
                         reset_trace_state,
                     );
                 }
-            }));
+            }))
+            .map(|()| false),
+            || true,
+        );
 
         #[cfg(feature = "tracing")]
-        if caught.is_err() {
-            error!(
-                "request teardown panicked during unwind; the engine is \
-                 between requests, but the response sink may not have been \
-                 dropped cleanly"
+        if teardown_panicked {
+            super::forget_panic_or_else(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    error!(
+                        "request teardown panicked during unwind; the engine is \
+                         between requests, but the response sink may not have been \
+                         dropped cleanly"
+                    );
+                })),
+                || (),
             );
         }
 
         #[cfg(not(feature = "tracing"))]
-        let _ = caught;
+        let _ = teardown_panicked;
     }
 }
 

@@ -8,6 +8,7 @@ license = "MIT"
 repository = "https://github.com/jhavenz/ripht"
 homepage = "https://github.com/jhavenz/ripht"
 documentation = "https://docs.rs/ripht"
+readme = "../../README.md"
 keywords = ["php", "embed", "server", "runtime"]
 categories = ["web-programming"]
 
@@ -15,9 +16,14 @@ categories = ["web-programming"]
 default = ["run", "runtime"]
 run = ["dep:ripht-php-sapi"]
 runtime = ["dep:ripht-runtime-manifest"]
-serve = ["run", "runtime", "dep:ripht-host", "dep:ripht-php-worker"]
+process = ["dep:ripht-host"]
+serve = ["run", "runtime", "process", "dep:ripht-php-worker"]
 runtime-bundle = ["runtime", "dep:ripht-host"]
-full = ["run", "runtime", "serve", "runtime-bundle"]
+build-contract = ["runtime"]
+native-functions = ["run", "ripht-php-sapi/serde"]
+private-process-events = ["process"]
+consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
+full = ["serve", "runtime-bundle", "build-contract", "native-functions"]
 
 [dependencies]
 ripht-host = { workspace = true, optional = true }
@@ -44,3 +50,7 @@ required-features = ["runtime"]
 [[example]]
 name = "pool_policy"
 required-features = ["serve"]
+
+[[example]]
+name = "native_function"
+required-features = ["native-functions"]

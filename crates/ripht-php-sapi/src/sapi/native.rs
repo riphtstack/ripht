@@ -12,6 +12,7 @@ use std::rc::Rc;
 use super::ffi;
 use super::ffi::zend_function_entry;
 use super::ffi::zend_string;
+use super::forget_panic_or_else;
 use thiserror::Error;
 
 /// Raw C signature PHP calls for a native function.
@@ -652,10 +653,12 @@ impl<'frame> Call<'frame> {
             }
         };
 
-        let primary = catch_unwind(AssertUnwindSafe(|| unsafe {
-            set_value(return_value, &response)
-        }))
-        .unwrap_or(Err(NativeError::Panic));
+        let primary = forget_panic_or_else(
+            catch_unwind(AssertUnwindSafe(|| unsafe {
+                set_value(return_value, &response)
+            })),
+            || Err(NativeError::Panic),
+        );
 
         if let Err(error) = primary {
             write_fallback(return_value, fallback);
@@ -938,7 +941,7 @@ unsafe extern "C" fn visit_array_value(
             true
         }));
 
-        i32::from(result.unwrap_or(false))
+        i32::from(forget_panic_or_else(result, || false))
     }
 }
 
@@ -991,7 +994,7 @@ unsafe extern "C" fn visit_map_value(
             true
         }));
 
-        i32::from(result.unwrap_or(false))
+        i32::from(forget_panic_or_else(result, || false))
     }
 }
 
@@ -1074,48 +1077,58 @@ pub unsafe fn invoke<F>(
 where
     F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
 {
-    catch_unwind(AssertUnwindSafe(|| {
-        if return_value.is_null() {
-            return Err(NativeError::MissingReturnValue);
-        }
+    forget_panic_or_else(
+        catch_unwind(AssertUnwindSafe(|| {
+            if return_value.is_null() {
+                return Err(NativeError::MissingReturnValue);
+            }
 
-        let entry = super::enter_native_callback()
-            .map_err(|_| NativeError::EngineUnavailable)?;
+            let entry = super::enter_native_callback()
+                .map_err(|_| NativeError::EngineUnavailable)?;
 
-        if execute_data.is_null() {
-            debug_assert!(super::current_thread_holds_engine());
-            write_fallback(return_value, &fallback);
-            drop(entry);
-            return Err(NativeError::MissingCallFrame);
-        }
+            if execute_data.is_null() {
+                debug_assert!(super::current_thread_holds_engine());
+                write_fallback(return_value, &fallback);
+                drop(entry);
+                return Err(NativeError::MissingCallFrame);
+            }
 
-        // SAFETY: guaranteed by this function's caller and checked for null
-        // above. The entry moves into `Call` before PHP's frame is read.
-        let call = unsafe { Call::open(execute_data, entry) };
+            // SAFETY: guaranteed by this function's caller and checked for null
+            // above. The entry moves into `Call` before PHP's frame is read.
+            let call = unsafe { Call::open(execute_data, entry) };
 
-        let response = catch_unwind(AssertUnwindSafe(|| respond(&call)))
-            .unwrap_or(Err(NativeError::Panic));
-        let outcome = call.write_response(return_value, &fallback, response);
+            let response = forget_panic_or_else(
+                catch_unwind(AssertUnwindSafe(|| respond(&call))),
+                || Err(NativeError::Panic),
+            );
+            let outcome =
+                call.write_response(return_value, &fallback, response);
 
-        drop(call);
+            drop(call);
 
-        outcome
-    }))
-    .unwrap_or(Err(NativeError::Panic))
+            outcome
+        })),
+        || Err(NativeError::Panic),
+    )
 }
 
 fn write_fallback(return_value: *mut ReturnValue, fallback: &PhpValue) {
     debug_assert!(super::current_thread_holds_engine());
 
-    let written = catch_unwind(AssertUnwindSafe(|| unsafe {
-        set_value(return_value, fallback)
-    }))
-    .unwrap_or(Err(NativeError::Panic));
+    let written = forget_panic_or_else(
+        catch_unwind(AssertUnwindSafe(|| unsafe {
+            set_value(return_value, fallback)
+        })),
+        || Err(NativeError::Panic),
+    );
 
     if written.is_err() {
-        let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-            set_null(return_value);
-        }));
+        forget_panic_or_else(
+            catch_unwind(AssertUnwindSafe(|| unsafe {
+                set_null(return_value);
+            })),
+            || (),
+        );
     }
 }
 

@@ -40,6 +40,14 @@ pub fn runtime_error_source(
     std::error::Error::source(error)
 }
 
+#[cfg(feature = "build-contract")]
+/// Accepts the dependency-light static PHP build contract.
+pub fn accepts_build_contract(
+    _: ripht::advanced::build::LinkPlanInput,
+    _: ripht::advanced::build::ValidatedLinkPlan,
+) {
+}
+
 #[cfg(feature = "runtime-bundle")]
 /// Accepts a runtime bundle without enabling execution.
 pub fn accepts_bundle(_: ripht::advanced::runtime::RuntimeBundle) {}
@@ -106,13 +114,40 @@ pub fn serving_error_source(
     std::error::Error::source(error)
 }
 
-#[cfg(feature = "serve")]
+#[cfg(feature = "process")]
 /// Accepts exact process observation values without exposing Process Events.
 pub fn accepts_process(
     _: ripht::process::ProcessIdentity,
     _: ripht::process::ProcessSample,
     _: ripht::process::ProcessSignal,
     _: ripht::process::ProcessTopology,
+) {
+}
+
+#[cfg(feature = "native-functions")]
+/// Accepts the opt-in native PHP implementation API.
+pub fn accepts_native_function(
+    _: ripht::internals::php::native::Function,
+    _: ripht::internals::php::native::PhpValue,
+) {
+}
+
+#[cfg(feature = "native-functions")]
+/// Converts JSON through the native PHP value adapter.
+pub fn native_value(
+    value: serde_json::Value,
+) -> Result<ripht::internals::php::native::PhpValue, ripht::internals::php::native::NativeError> {
+    ripht::internals::php::native::PhpValue::try_from(value)
+}
+
+#[cfg(feature = "private-process-events")]
+/// Accepts the checkpoint-private Process Events implementation API.
+pub fn accepts_private_process_events(
+    _: ripht::internals::process_events::capabilities::CapabilityScope,
+    _: ripht::internals::process_events::capabilities::DeliveryGuard,
+    _: ripht::internals::process_events::capabilities::Event,
+    _: ripht::internals::process_events::events::ProcessEventOptions,
+    _: ripht::internals::process_events::events::WakeStatus,
 ) {
 }
 
@@ -129,7 +164,7 @@ pub fn accepts_worker_errors(
 ) {
 }
 
-#[cfg(all(feature = "serve", unix))]
+#[cfg(all(feature = "process", unix))]
 /// Accepts an authenticated service failure notice.
 pub fn accepts_failure(_: ripht::advanced::process::failure::FailureNotice) {}
 
@@ -154,11 +189,11 @@ pub fn accepts_managed_service_outcomes(
 ) {
 }
 
-#[cfg(all(feature = "serve", unix))]
+#[cfg(all(feature = "process", unix))]
 /// Accepts the exact process launch result.
 pub fn accepts_process_launch(_: ripht::advanced::process::ProcessLaunch) {}
 
-#[cfg(all(feature = "serve", unix))]
+#[cfg(all(feature = "process", unix))]
 /// Launches one exact child through facade-owned paths.
 pub fn launch_process(
     registry: &ripht::advanced::process::OwnedProcessRegistry,

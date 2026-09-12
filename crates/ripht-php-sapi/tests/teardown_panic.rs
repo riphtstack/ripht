@@ -16,11 +16,31 @@
 //! Own binary, because the unguarded form is one bad `Drop` away from aborting.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[cfg(feature = "tracing")]
+use tracing::{Event, Level, Subscriber};
+#[cfg(feature = "tracing")]
+use tracing_subscriber::{layer::Context, prelude::*, registry::LookupSpan};
 
 use ripht_php_sapi::{
     AbortReason, CliRequest, ExecutionError, ResponseHeader, ResponseSink,
     RiphtSapi, SinkResult,
 };
+
+static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
+static SINK_DROPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "tracing")]
+static TRACE_EVENTS: AtomicUsize = AtomicUsize::new(0);
+
+struct RecursivePanicPayload;
+
+impl Drop for RecursivePanicPayload {
+    fn drop(&mut self) {
+        PAYLOAD_DROPS.fetch_add(1, Ordering::Relaxed);
+        std::panic::panic_any(RecursivePanicPayload);
+    }
+}
 
 /// A sink that panics when dropped, like host code with a broken destructor.
 struct PanicOnDrop;
@@ -55,7 +75,29 @@ impl ResponseSink for PanicOnDrop {
 
 impl Drop for PanicOnDrop {
     fn drop(&mut self) {
-        panic!("host sink destructor panicked");
+        SINK_DROPS.fetch_add(1, Ordering::Relaxed);
+        std::panic::panic_any(RecursivePanicPayload);
+    }
+}
+
+#[cfg(feature = "tracing")]
+struct PanicOnEvent;
+
+#[cfg(feature = "tracing")]
+impl<S> tracing_subscriber::Layer<S> for PanicOnEvent
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+        if *event.metadata().level() != Level::ERROR
+            || event.metadata().module_path()
+                != Some("ripht_php_sapi::sapi::executor")
+        {
+            return;
+        }
+
+        TRACE_EVENTS.fetch_add(1, Ordering::Relaxed);
+        panic!("tracing subscriber rejected the teardown diagnostic");
     }
 }
 
@@ -74,6 +116,16 @@ fn php_script_path(name: &str) -> String {
 /// assertion is that the returned error still describes the INI failure.
 #[test]
 fn a_panicking_sink_destructor_does_not_replace_the_execution_error() {
+    PAYLOAD_DROPS.store(0, Ordering::Relaxed);
+    SINK_DROPS.store(0, Ordering::Relaxed);
+    #[cfg(feature = "tracing")]
+    TRACE_EVENTS.store(0, Ordering::Relaxed);
+
+    #[cfg(feature = "tracing")]
+    let _subscriber = tracing::subscriber::set_default(
+        tracing_subscriber::registry().with(PanicOnEvent),
+    );
+
     let php = RiphtSapi::instance();
     let context = CliRequest::new()
         .build(php_script_path("hello.php"))
@@ -86,6 +138,10 @@ fn a_panicking_sink_destructor_does_not_replace_the_execution_error() {
         matches!(outcome, Err(ExecutionError::IniOverrideFailed { .. })),
         "the INI failure must survive the panicking destructor: {outcome:?}"
     );
+    assert_eq!(SINK_DROPS.load(Ordering::Relaxed), 1);
+    assert_eq!(PAYLOAD_DROPS.load(Ordering::Relaxed), 0);
+    #[cfg(feature = "tracing")]
+    assert_eq!(TRACE_EVENTS.load(Ordering::Relaxed), 1);
 
     // Reaching here at all proves the panic did not escape. The engine must
     // also still be usable, which is the guard's actual promise.

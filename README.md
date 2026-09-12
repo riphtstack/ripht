@@ -3,18 +3,16 @@
 Ripht gives a Rust application one front door into embedded PHP, immutable
 runtime metadata, HTTP serving, worker pools, and exact process ownership.
 Start with the stable application modules, move into `ripht::advanced` when a
-host or provider tool needs lower-level control, or depend on a leaf crate for
-a custom adapter.
+host or provider tool needs lower-level control, opt into `ripht::internals`
+for native integration, or depend on a leaf crate to build a custom adapter.
 
 ```text
 your Rust application
 ├─ ripht facade
 │  ├─ Engine (transitional)
 │  ├─ stable: execution · runtime · process
-│  └─ advanced
-│     ├─ execution · runtime · build · process
-│     └─ serve
-│        └─ worker
+│  ├─ advanced: execution · runtime · build · process · serve
+│  └─ internals: native PHP · private Process Events
 └─ specialist leaf crate
    └─ custom adapters and lower-level contracts
 ```
@@ -80,13 +78,22 @@ body, PHP exit status, and diagnostics.
 | default | `run` + `runtime` | Yes |
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
+| `process` | Exact process identity, launch, observation, output, and signaling | No |
 | `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
+| `build-contract` | Dependency-light static PHP build and link-plan contracts | No |
 | `serve` | Execution, runtime metadata, host, pool, and worker APIs | Yes |
-| `full` | Every current facade capability | Yes |
+| `native-functions` | Native PHP registration and owned PHP values under `ripht::internals` | Yes |
+| `private-process-events` | Consumer's checkpoint-private Process Events bridge under `ripht::internals` | No |
+| `consumer-links-static-php` | Transfer final static PHP link-plan emission to the binary consumer | Yes |
+| `full` | Stable and advanced capabilities plus native function authoring | Yes |
 
-`serve` and `runtime-bundle` are separate on purpose. A tool can inspect a
-runtime bundle without linking the embedded engine, while an application host
-can opt into execution and serving together.
+`full` deliberately excludes `private-process-events` and static-PHP final-link
+ownership. A tool can select `process` or `build-contract` without pulling in
+the embedded engine.
+
+Leave `consumer-links-static-php` disabled for ordinary applications. A binary
+that enables it must emit the complete validated link plan from its build
+script through `ripht::advanced::build::cargo_plan`.
 
 ## Run the examples
 
@@ -100,6 +107,7 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
 | [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
+| [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::internals` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except
 `runtime_profile`. Each command starts its own process. Within one process, do
@@ -148,12 +156,14 @@ owning crates.
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
 | `ripht::advanced::serve` | Request resolution, static responses, worker pools, host lifecycle, managed services, and service endpoints |
 | `ripht::advanced::serve::worker` | Ordinary PHP worker bootstrap |
+| `ripht::internals::php::native` | Opt-in native function metadata, callback arguments, owned PHP values, and panic-contained invocation |
+| `ripht::internals::process_events` | Checkpoint-private capability and event modules used by Consumer until the stable Process Events API lands |
 
-Use a leaf crate when the facade deliberately stops above the layer you need:
+Use a leaf crate when you need to assemble or replace the facade itself:
 
 | Leaf crate | Use it directly for |
 |---|---|
-| `ripht-php-sapi` | Custom adapters, the native PHP function registry, or the Zend boundary |
+| `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
 | `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
 | `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine |
@@ -161,12 +171,12 @@ Use a leaf crate when the facade deliberately stops above the layer you need:
 
 ### Register native PHP functions
 
-The raw native boundary stays in `ripht-php-sapi`; the facade does not
-re-export Zend access. `Function` and `ArgInfo` declare process-lifetime
-registration metadata. `native::invoke` contains handler and return-write
-panics, gives the callback a scoped `Call<'_>`, and writes an owned `PhpValue`.
-Handler errors and primary return-write failures use the declared fallback; a
-fallback that cannot be written becomes PHP `null`.
+Enable `native-functions` and import `ripht::internals::php::native`. `Function`
+and `ArgInfo` declare process-lifetime registration metadata.
+`native::invoke` contains handler and return-write panics, gives the callback a
+scoped `Call<'_>`, and writes an owned `PhpValue`. Handler errors and primary
+return-write failures use the declared fallback; a fallback that cannot be
+written becomes PHP `null`.
 
 ```text
 PHP call ─▶ Function + ArgInfo ─▶ native::invoke
@@ -175,20 +185,21 @@ PHP call ─▶ Function + ArgInfo ─▶ native::invoke
                                   └─ handler/write failure tries the fallback
 ```
 
-Run both leaf-level examples from the workspace root after selecting a static
-PHP prefix:
+Run the facade example first. The leaf examples then expose the same owner for
+developers building a replacement facade or adapter:
 
 | Example | What it demonstrates | Command |
 |---|---|---|
+| [`ripht/native_function`](crates/ripht/examples/native_function.rs) | Native registration through the facade's opt-in internals tier | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 | [`native_function`](crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
 | [`native_bridge`](crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
 
-Process Events remain a checkpoint-private Consumer capability. Exact process
-identity is supported through the facade today. Low-level Process Events items
-are publicly reachable inside `ripht-host` for Consumer's current integration, but
-`ripht` does not re-export them and the leaf crate does not promise them as a
-stable consumer contract. Wake channels and the native PHP bridge remain
-outside the supported consumer API.
+Process Events remain a checkpoint-private Consumer capability. Consumer reaches the
+capability registry through `ripht::internals::process_events` with the
+`private-process-events` feature; these names are outside Ripht's stable API.
+Exact process identity and ordinary process operations use the stable and
+advanced facade tiers. The planned public Rust and typed PHP Process Events API
+remains roadmap work.
 
 ## Respect the embedded engine
 
@@ -207,7 +218,7 @@ The embedded build is non-ZTS. PHP request state is process-global.
 Run PHP-sensitive tests serially:
 
 ```bash
-cargo test -p ripht --all-features --locked --offline -- --test-threads=1
+cargo test -p ripht --no-default-features --features full,private-process-events --locked --offline -- --test-threads=1
 ```
 
 ## Provide static PHP

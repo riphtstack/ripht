@@ -324,23 +324,85 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
     let target = workspace.join("target");
-    let matrix: [(&str, &[&str]); 7] = [
-        ("none", &["--no-default-features"]),
-        ("run", &["--no-default-features", "--features", "run"]),
+    let matrix: [(&str, &[&str], &[&str]); 11] = [
+        (
+            "none",
+            &["--no-default-features"],
+            &[
+                "ripht-host",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
+            ],
+        ),
+        (
+            "run",
+            &["--no-default-features", "--features", "run"],
+            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+        ),
         (
             "runtime",
             &["--no-default-features", "--features", "runtime"],
+            &[
+                "ripht-host",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
+        ),
+        (
+            "process",
+            &["--no-default-features", "--features", "process"],
+            &["ripht-php-sapi", "ripht-php-worker"],
+        ),
+        (
+            "build-contract",
+            &["--no-default-features", "--features", "build-contract"],
+            &[
+                "ripht-host",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
         ),
         (
             "runtime-bundle",
             &["--no-default-features", "--features", "runtime-bundle"],
+            &["ripht-php-sapi", "ripht-php-worker"],
         ),
-        ("serve", &["--no-default-features", "--features", "serve"]),
-        ("default", &[]),
-        ("full", &["--no-default-features", "--features", "full"]),
+        (
+            "serve",
+            &["--no-default-features", "--features", "serve"],
+            &[],
+        ),
+        (
+            "native-functions",
+            &["--no-default-features", "--features", "native-functions"],
+            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+        ),
+        (
+            "private-process-events",
+            &[
+                "--no-default-features",
+                "--features",
+                "private-process-events",
+            ],
+            &["ripht-php-sapi", "ripht-php-worker"],
+        ),
+        (
+            "default",
+            &[],
+            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+        ),
+        (
+            "full",
+            &["--no-default-features", "--features", "full"],
+            &[],
+        ),
     ];
 
-    for (name, features) in matrix {
+    for (name, features, forbidden_packages) in matrix {
         let status = Command::new("cargo")
             .current_dir(workspace)
             .args(["check", "--locked", "--offline", "--manifest-path"])
@@ -352,6 +414,115 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         if !status.success() {
             return Err(io::Error::other(format!(
                 "minimal consumer {name} feature check failed with {status}"
+            ))
+            .into());
+        }
+
+        assert_minimal_consumer_closure(workspace, &manifest, features, forbidden_packages)?;
+    }
+    assert_minimal_consumer_full_features(workspace, &manifest)?;
+
+    Ok(())
+}
+
+fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> DynResult<()> {
+    let output = Command::new("cargo")
+        .current_dir(workspace)
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--locked",
+            "--offline",
+            "--manifest-path",
+        ])
+        .arg(manifest)
+        .args(["--no-default-features", "--features", "full"])
+        .env("DOCS_RS", "1")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "minimal consumer full feature metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+        .into());
+    }
+
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let package = metadata["packages"]
+        .as_array()
+        .and_then(|packages| packages.iter().find(|package| package["name"] == "ripht"))
+        .ok_or_else(|| io::Error::other("minimal consumer did not resolve ripht"))?;
+    let package_id = package["id"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("resolved ripht package has no identity"))?;
+    let features = metadata["resolve"]["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|node| node["id"] == package_id))
+        .and_then(|node| node["features"].as_array())
+        .ok_or_else(|| io::Error::other("resolved ripht package has no feature list"))?;
+
+    for required in [
+        "full",
+        "serve",
+        "runtime-bundle",
+        "build-contract",
+        "native-functions",
+        "run",
+        "runtime",
+        "process",
+    ] {
+        if !features.iter().any(|feature| feature == required) {
+            return Err(io::Error::other(format!("ripht full did not enable {required}")).into());
+        }
+    }
+
+    for excluded in ["consumer-links-static-php", "private-process-events"] {
+        if features.iter().any(|feature| feature == excluded) {
+            return Err(
+                io::Error::other(format!("ripht full unexpectedly enabled {excluded}")).into(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_minimal_consumer_closure(
+    workspace: &Path,
+    manifest: &Path,
+    features: &[&str],
+    forbidden_packages: &[&str],
+) -> DynResult<()> {
+    if forbidden_packages.is_empty() {
+        return Ok(());
+    }
+
+    let output = Command::new("cargo")
+        .current_dir(workspace)
+        .args(["tree", "--locked", "--offline", "--manifest-path"])
+        .arg(manifest)
+        .args(features)
+        .args(["--prefix", "none", "--format", "{p}"])
+        .env("DOCS_RS", "1")
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "minimal consumer dependency closure failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        ))
+        .into());
+    }
+
+    let tree = String::from_utf8(output.stdout)?;
+    for package in forbidden_packages {
+        if tree.lines().any(|line| {
+            line.split_ascii_whitespace()
+                .next()
+                .is_some_and(|name| name == *package)
+        }) {
+            return Err(io::Error::other(format!(
+                "minimal consumer unexpectedly resolved {package}"
             ))
             .into());
         }
