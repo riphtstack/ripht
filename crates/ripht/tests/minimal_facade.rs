@@ -30,6 +30,28 @@ fn source_intelligence_types_are_available_from_the_facade() {
     let _ = accepts_json;
 }
 
+#[cfg(feature = "env")]
+#[test]
+fn environment_types_are_available_from_the_facade() {
+    fn accepts_environment(_: ripht::Environment) {}
+    fn accepts_stable(
+        _: ripht::environment::EnvironmentEntry,
+        _: ripht::environment::EnvironmentIssue,
+        _: ripht::environment::EnvironmentInputError,
+    ) {
+    }
+    fn accepts_advanced(
+        _: ripht::advanced::environment::EnvironmentBuilder,
+        _: ripht::advanced::environment::EnvironmentSelection,
+        _: ripht::advanced::environment::Redactor,
+    ) {
+    }
+
+    let _ = accepts_environment;
+    let _ = accepts_stable;
+    let _ = accepts_advanced;
+}
+
 #[cfg(feature = "runtime")]
 #[test]
 fn runtime_types_are_available_from_the_facade() {

@@ -30,7 +30,7 @@ const CAPTURE_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CAPTURE_CANCEL_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// A typed child-process launch description.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ProcessLaunchSpec {
     program: OsString,
     arguments: Vec<OsString>,
@@ -72,7 +72,22 @@ impl ProcessLaunchSpec {
     /// Sets one child-only environment value.
     #[must_use]
     pub fn environment(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
-        self.environment.insert(name.into(), value.into());
+        insert_environment(&mut self.environment, name.into(), value.into());
+        self
+    }
+
+    /// Overlays child-only environment values, replacing matching names.
+    #[must_use]
+    pub fn environments<I, K, V>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        for (name, value) in values {
+            insert_environment(&mut self.environment, name.into(), value.into());
+        }
+
         self
     }
 
@@ -81,6 +96,30 @@ impl ProcessLaunchSpec {
     pub fn capture_output(mut self, capture: bool) -> Self {
         self.capture_output = capture;
         self
+    }
+}
+
+fn insert_environment(
+    environment: &mut BTreeMap<OsString, OsString>,
+    name: OsString,
+    value: OsString,
+) {
+    environment.insert(name, value);
+}
+
+impl fmt::Debug for ProcessLaunchSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProcessLaunchSpec")
+            .field("program", &self.program)
+            .field("arguments", &self.arguments)
+            .field("directory", &self.directory)
+            .field(
+                "environment_keys",
+                &self.environment.keys().collect::<Vec<_>>(),
+            )
+            .field("capture_output", &self.capture_output)
+            .finish()
     }
 }
 
@@ -1609,6 +1648,21 @@ mod retirement_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_environment_bulk_addition_preserves_overlay_and_hides_values() {
+        let secret = "launch-debug-secret";
+        let specification = ProcessLaunchSpec::new("/bin/true")
+            .environment("FIRST", "one")
+            .environments([("SECOND", "two"), ("SECRET", secret)]);
+
+        assert_eq!(specification.environment.len(), 3);
+        assert_eq!(
+            specification.environment.get(std::ffi::OsStr::new("FIRST")),
+            Some(&OsString::from("one"))
+        );
+        assert!(!format!("{specification:?}").contains(secret));
+    }
 
     fn wait_for_exit(registry: &OwnedProcessRegistry, identity: ProcessIdentity) -> ProcessWait {
         for _ in 0..100 {

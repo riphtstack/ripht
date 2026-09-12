@@ -43,6 +43,24 @@ pub fn accepts_source_policy(
 ) {
 }
 
+#[cfg(feature = "env")]
+/// Accepts immutable environment values without naming the implementation crate.
+pub fn accepts_environment(
+    _: ripht::Environment,
+    _: ripht::environment::EnvironmentEntry,
+    _: ripht::environment::EnvironmentIssue,
+) {
+}
+
+#[cfg(feature = "env")]
+/// Accepts caller-owned environment resolution and selection controls.
+pub fn accepts_environment_controls(
+    _: ripht::advanced::environment::EnvironmentBuilder,
+    _: ripht::advanced::environment::EnvironmentSelection,
+    _: ripht::advanced::environment::Redactor,
+) {
+}
+
 #[cfg(feature = "run")]
 /// Accepts the public engine without naming its implementation crate.
 pub fn accepts_engine(_: &ripht::Engine) {}

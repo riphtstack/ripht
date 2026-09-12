@@ -326,7 +326,7 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
     let target = workspace.join("target");
-    let matrix: [(&str, &[&str], &[&str]); 13] = [
+    let matrix: [(&str, &[&str], &[&str]); 14] = [
         (
             "none",
             &["--no-default-features"],
@@ -357,6 +357,18 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &["--no-default-features", "--features", "ast"],
             &[
                 "ripht-app",
+                "ripht-host",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
+            ],
+        ),
+        (
+            "env",
+            &["--no-default-features", "--features", "env"],
+            &[
+                "ripht-php-ast",
                 "ripht-host",
                 "ripht-php-sapi",
                 "ripht-php-worker",
@@ -452,12 +464,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "default",
             &[],
-            &[
-                "ripht-app",
-                "ripht-host",
-                "ripht-php-worker",
-                "ripht-php-protocol",
-            ],
+            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
         ),
         (
             "full",
@@ -530,6 +537,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         "full",
         "app",
         "ast",
+        "env",
         "serve",
         "runtime-bundle",
         "build-contract",

@@ -5,9 +5,11 @@
 mod composer;
 mod descriptor;
 mod entrypoint;
+mod environment;
 mod error;
 mod fingerprint;
 mod project;
+mod redaction;
 mod requirement;
 
 use std::io;
@@ -20,12 +22,19 @@ pub use descriptor::ProjectDescriptor;
 pub use entrypoint::{
     ConsoleEntrypoint, EntrypointPolicy, Entrypoints, WebEntrypoint, discover_entrypoints,
 };
+pub use environment::{
+    DotenvFile, DuplicateKeyPolicy, Environment, EnvironmentBuilder, EnvironmentEntry,
+    EnvironmentInputError, EnvironmentIssue, EnvironmentIssueKind, EnvironmentIssueSeverity,
+    EnvironmentKey, EnvironmentPattern, EnvironmentSelection, EnvironmentSource, EnvironmentValue,
+    EnvironmentView,
+};
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;
 pub use project::{
     ComposerLocation, ComposerManifestMatch, ProjectCandidate, ProjectDiscovery, ProjectRoot,
     ProjectSelection, discover_from, locate_composer_from,
 };
+pub use redaction::Redactor;
 pub use requirement::{Requirement, RequirementScope};
 
 /// A discovered PHP application.

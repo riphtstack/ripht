@@ -14,6 +14,9 @@ pub use ripht_php_ast::SourceEngine as SourceIntelligence;
 #[cfg(feature = "run")]
 pub use ripht_php_sapi::RiphtSapi as Engine;
 
+#[cfg(feature = "env")]
+pub use ripht_app::Environment;
+
 #[cfg(feature = "app")]
 pub mod app {
     //! Stable PHP application descriptors and Composer metadata.
@@ -23,6 +26,15 @@ pub mod app {
         DiscoveryFingerprint, Entrypoints, ProjectCandidate, ProjectDescriptor, ProjectDiscovery,
         ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
         WebEntrypoint,
+    };
+}
+
+/// Stable immutable environment values, provenance, and diagnostics.
+#[cfg(feature = "env")]
+pub mod environment {
+    pub use ripht_app::{
+        EnvironmentEntry, EnvironmentInputError, EnvironmentIssue, EnvironmentIssueKind,
+        EnvironmentIssueSeverity, EnvironmentKey, EnvironmentSource, EnvironmentValue,
     };
 }
 
@@ -83,6 +95,15 @@ pub mod process {
 
 /// Lower-level capabilities for hosts that need to compose Ripht directly.
 pub mod advanced {
+    /// Caller-ordered environment resolution, selection, and redaction.
+    #[cfg(feature = "env")]
+    pub mod environment {
+        pub use ripht_app::{
+            DotenvFile, DuplicateKeyPolicy, EnvironmentBuilder, EnvironmentPattern,
+            EnvironmentSelection, EnvironmentView, Redactor,
+        };
+    }
+
     /// Configurable source indexing, structural policy, and compatibility adapters.
     #[cfg(feature = "ast")]
     pub mod ast {

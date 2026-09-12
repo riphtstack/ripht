@@ -9,9 +9,10 @@ publish = false
 resolver = "3"
 
 [features]
-default = ["ast", "run", "runtime"]
+default = ["ast", "env", "run", "runtime"]
 app = ["ripht/app"]
 ast = ["ripht/ast"]
+env = ["ripht/env"]
 run = ["ripht/run"]
 runtime = ["ripht/runtime"]
 process = ["ripht/process"]
@@ -20,7 +21,7 @@ runtime-bundle = ["runtime", "ripht/runtime-bundle"]
 build-contract = ["runtime", "ripht/build-contract"]
 native-functions = ["run", "dep:serde_json", "ripht/native-functions"]
 private-process-events = ["process", "ripht/private-process-events"]
-full = ["app", "ast", "serve", "runtime-bundle", "build-contract", "native-functions", "ripht/full"]
+full = ["app", "ast", "env", "serve", "runtime-bundle", "build-contract", "native-functions", "ripht/full"]
 
 [dependencies]
 ripht = { path = "../../crates/ripht", default-features = false }

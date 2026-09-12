@@ -1205,9 +1205,11 @@ dependencies = [
 name = "ripht-app"
 version = "0.1.0"
 dependencies = [
+ "percent-encoding",
  "serde_json",
  "sha2",
  "thiserror",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1243,6 +1245,7 @@ dependencies = [
  "tokio-util",
  "tower",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

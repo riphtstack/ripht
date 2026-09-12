@@ -10,8 +10,8 @@ for native integration, or depend on a leaf crate to build a custom adapter.
 your Rust application
 ├─ ripht facade
 │  ├─ Engine (transitional)
-│  ├─ stable: app · ast · execution · runtime · process
-│  ├─ advanced: app · ast · execution · runtime · build · process · serve
+│  ├─ stable: app · ast · environment · execution · runtime · process
+│  ├─ advanced: app · ast · environment · execution · runtime · build · process · serve
 │  └─ internals: native PHP · private Process Events
 └─ specialist leaf crate
    └─ custom adapters and lower-level contracts
@@ -87,6 +87,27 @@ discovered entrypoint content changes. Construct a new `SourceIntelligence`
 after `fork`; an inherited engine refuses project indexing before it accesses
 the inherited worker pool or cache.
 
+Environment resolution is immutable and keeps each value as an `OsString`.
+Later caller-ordered layers win, while every assignment remains available with
+its source and line provenance:
+
+```bash
+cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline
+```
+
+Expected output:
+
+```text
+mode=production
+source=deployment
+history=2
+```
+
+The advanced environment module adds byte-preserving dotenv inputs, exact and
+prefix projections, generic secret redaction, and explicit replacement or
+overlay operations for child commands. None of these operations changes the
+parent process environment.
+
 ## Execute PHP inside Rust
 
 Execution requires a compatible static PHP prefix. Ripht looks at
@@ -121,9 +142,10 @@ body, PHP exit status, and diagnostics.
 
 | Feature | What enters through `ripht` | Static PHP needed to build |
 |---|---|---:|
-| default | `ast` + `run` + `runtime` | Yes |
+| default | `ast` + `env` + `run` + `runtime` | Yes |
 | `app` | Composer project metadata and structural entrypoint discovery | No |
 | `ast` | Typed PHP parsing, immutable project indexes, and source queries | No |
+| `env` | Immutable OS-native environment resolution, provenance, selection, and redaction | No |
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
@@ -152,6 +174,7 @@ All public examples live under `crates/ripht/examples` and import only the
 |---|---|---|
 | [`discover_app`](crates/ripht/examples/discover_app.rs) | Composer metadata and structural entrypoint discovery without PHP | `cargo run -p ripht --example discover_app --no-default-features --features app --locked --offline` |
 | [`inspect_source`](crates/ripht/examples/inspect_source.rs) | Typed source indexing and advanced caller-owned analysis policy without PHP | `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline` |
+| [`resolve_environment`](crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
 | [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
 | [`execute_php`](crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
@@ -160,7 +183,7 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::internals` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
-`inspect_source`, and `runtime_profile`. Each command starts its own process.
+`inspect_source`, `resolve_environment`, and `runtime_profile`. Each command starts its own process.
 Within one process, do not overlap PHP requests.
 
 ## Move a response into your transport
@@ -200,6 +223,8 @@ owning crates.
 | `ripht::app` | Project descriptors, Composer metadata, entrypoints, requirements, and discovery facts |
 | `ripht::SourceIntelligence` | PHP parsing and immutable project indexing without starting PHP |
 | `ripht::ast` | Typed source records, queries, index snapshots, and errors |
+| `ripht::Environment` | Immutable effective environment values with assignment history and provenance |
+| `ripht::environment` | Stable OS-native environment entries, sources, diagnostics, and errors |
 | `ripht::Engine` | Transitional, fallible access to the process-wide embedded PHP engine |
 | `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
@@ -207,6 +232,7 @@ owning crates.
 | `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, and SAPI configuration |
 | `ripht::advanced::app` | Caller-defined Composer lookup and structural entrypoint rules |
 | `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
+| `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
 | `ripht::advanced::build` | Static PHP prefix and link-plan validation |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
@@ -219,7 +245,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 
 | Leaf crate | Use it directly for |
 |---|---|
-| `ripht-app` | Application tooling that needs Composer discovery without the facade or PHP engine |
+| `ripht-app` | Application tooling that needs Composer discovery or immutable environment resolution without the facade or PHP engine |
 | `ripht-php-ast` | PHP tooling that needs byte-safe Mago projections, immutable indexes, or custom source-policy adapters without the facade |
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |

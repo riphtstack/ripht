@@ -13,9 +13,10 @@ keywords = ["php", "embed", "server", "runtime"]
 categories = ["web-programming"]
 
 [features]
-default = ["ast", "run", "runtime"]
+default = ["ast", "env", "run", "runtime"]
 app = ["dep:ripht-app"]
 ast = ["dep:ripht-php-ast"]
+env = ["dep:ripht-app"]
 run = ["dep:ripht-php-sapi"]
 runtime = ["dep:ripht-runtime-manifest"]
 process = ["dep:ripht-host"]
@@ -25,7 +26,7 @@ build-contract = ["runtime"]
 native-functions = ["run", "ripht-php-sapi/serde"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
-full = ["app", "ast", "serve", "runtime-bundle", "build-contract", "native-functions"]
+full = ["app", "ast", "env", "serve", "runtime-bundle", "build-contract", "native-functions"]
 
 [dependencies]
 ripht-app = { workspace = true, optional = true }
@@ -38,6 +39,10 @@ ripht-runtime-manifest = { workspace = true, optional = true }
 [[example]]
 name = "discover_app"
 required-features = ["app"]
+
+[[example]]
+name = "resolve_environment"
+required-features = ["env"]
 
 [[example]]
 name = "inspect_source"

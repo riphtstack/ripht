@@ -5,6 +5,7 @@
 //! the crate-wide [`RuntimeError`] taxonomy.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -56,7 +57,7 @@ pub struct WorkerCommand {
     /// Worker-mode command arguments.
     args: Vec<String>,
     /// Explicit environment passed to the worker.
-    env: BTreeMap<String, String>,
+    env: BTreeMap<OsString, OsString>,
     /// Optional application working directory.
     current_dir: Option<PathBuf>,
     /// Optional PHP runtime identity required during the worker handshake.
@@ -368,13 +369,43 @@ impl WorkerCommand {
     /// Workers spawn with a cleared environment, so this map is the whole of
     /// what a worker process will see.
     #[must_use]
-    pub fn environment(&self) -> &BTreeMap<String, String> {
+    pub fn environment(&self) -> &BTreeMap<OsString, OsString> {
         &self.env
     }
 
     /// Adds one explicit worker environment value.
-    pub fn env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.env.insert(name.into(), value.into());
+    pub fn env(mut self, name: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        insert_environment(&mut self.env, name.into(), value.into());
+        self
+    }
+
+    /// Replaces the complete explicit worker environment.
+    pub fn replace_envs<I, K, V>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        self.env.clear();
+
+        for (name, value) in values {
+            insert_environment(&mut self.env, name.into(), value.into());
+        }
+
+        self
+    }
+
+    /// Overlays explicit worker environment values.
+    pub fn overlay_envs<I, K, V>(mut self, values: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<OsString>,
+        V: Into<OsString>,
+    {
+        for (name, value) in values {
+            insert_environment(&mut self.env, name.into(), value.into());
+        }
+
         self
     }
 
@@ -404,6 +435,78 @@ impl WorkerCommand {
     pub(crate) fn with_process_fault_control(mut self, control: &ProcessFaultControl) -> Self {
         self.process_faults = control.0.clone();
         self
+    }
+}
+
+fn insert_environment(
+    environment: &mut BTreeMap<OsString, OsString>,
+    name: OsString,
+    value: OsString,
+) {
+    #[cfg(windows)]
+    if let Some(existing) = environment
+        .keys()
+        .find(|existing| windows_environment_names_equal(existing, &name))
+        .cloned()
+    {
+        environment.remove(&existing);
+    }
+
+    environment.insert(name, value);
+}
+
+#[cfg(windows)]
+fn windows_environment_names_equal(left: &OsString, right: &OsString) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{
+        CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
+    };
+
+    let left = left.encode_wide().collect::<Vec<_>>();
+    let right = right.encode_wide().collect::<Vec<_>>();
+
+    let (Ok(left_len), Ok(right_len)) = (i32::try_from(left.len()), i32::try_from(right.len()))
+    else {
+        return left == right;
+    };
+
+    // SAFETY: both pointers remain valid for the checked slice lengths, and
+    // CompareStringOrdinal does not retain either pointer.
+    let result =
+        unsafe { CompareStringOrdinal(left.as_ptr(), left_len, right.as_ptr(), right_len, 1) };
+
+    match result {
+        CSTR_EQUAL => true,
+        CSTR_LESS_THAN | CSTR_GREATER_THAN => false,
+        _ => panic!(
+            "comparing Windows environment names failed: {}",
+            std::io::Error::last_os_error()
+        ),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_environment_tests {
+    use std::os::windows::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn worker_environment_uses_windows_native_name_comparison() {
+        let first_surrogate = OsString::from_wide(&[0xd800, b'a' as u16]);
+        let later_surrogate = OsString::from_wide(&[0xd800, b'A' as u16]);
+        let command = WorkerCommand::new(PathBuf::from(r"C:\true.exe"))
+            .expect("command")
+            .env("Päth", "first")
+            .env("PÄTH", "second")
+            .env(first_surrogate, "first")
+            .env(later_surrogate.clone(), "second");
+
+        assert_eq!(command.environment().len(), 2);
+        assert_eq!(
+            command.environment().get(&later_surrogate),
+            Some(&OsString::from("second"))
+        );
     }
 }
 
@@ -1629,6 +1732,28 @@ mod tests {
 
     unsafe extern "C" {
         fn fcntl(descriptor: std::ffi::c_int, command: std::ffi::c_int, ...) -> std::ffi::c_int;
+    }
+
+    #[test]
+    fn worker_environment_bulk_operations_are_explicit_and_value_free() {
+        let secret = "worker-debug-secret";
+        let command = WorkerCommand::new(PathBuf::from("/bin/true"))
+            .expect("command")
+            .overlay_envs([("FIRST", "one"), ("SECRET", secret)])
+            .replace_envs([("ONLY", "replacement")])
+            .overlay_envs([("ADDED", "overlay")]);
+
+        assert_eq!(command.environment().len(), 2);
+        assert_eq!(
+            command.environment().get(std::ffi::OsStr::new("ONLY")),
+            Some(&OsString::from("replacement"))
+        );
+        assert_eq!(
+            command.environment().get(std::ffi::OsStr::new("ADDED")),
+            Some(&OsString::from("overlay"))
+        );
+        assert!(!format!("{command:?}").contains(secret));
+        assert!(!format!("{command:?}").contains("replacement"));
     }
 
     fn descriptor_flags(descriptor: RawFd) -> std::ffi::c_int {

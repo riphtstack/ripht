@@ -1,3 +1,4 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 
@@ -492,8 +493,8 @@ fn a_spawned_worker_is_told_it_is_a_worker() {
     assert_eq!(
         command
             .environment()
-            .get(ripht_php_worker::WORKER_ENV)
-            .map(String::as_str),
-        Some(ripht_php_worker::WORKER_TOKEN)
+            .get(OsStr::new(ripht_php_worker::WORKER_ENV))
+            .map(OsString::as_os_str),
+        Some(OsStr::new(ripht_php_worker::WORKER_TOKEN))
     );
 }
