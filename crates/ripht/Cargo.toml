@@ -14,6 +14,7 @@ categories = ["web-programming"]
 
 [features]
 default = ["run", "runtime"]
+app = ["dep:ripht-app"]
 run = ["dep:ripht-php-sapi"]
 runtime = ["dep:ripht-runtime-manifest"]
 process = ["dep:ripht-host"]
@@ -23,13 +24,18 @@ build-contract = ["runtime"]
 native-functions = ["run", "ripht-php-sapi/serde"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
-full = ["serve", "runtime-bundle", "build-contract", "native-functions"]
+full = ["app", "serve", "runtime-bundle", "build-contract", "native-functions"]
 
 [dependencies]
+ripht-app = { workspace = true, optional = true }
 ripht-host = { workspace = true, optional = true }
 ripht-php-sapi = { workspace = true, optional = true }
 ripht-php-worker = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
+
+[[example]]
+name = "discover_app"
+required-features = ["app"]
 
 [[example]]
 name = "execute_php"

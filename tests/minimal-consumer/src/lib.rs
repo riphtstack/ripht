@@ -1,5 +1,26 @@
 //! External compile-time consumer of the public Ripht facade.
 
+#[cfg(feature = "app")]
+/// Accepts a discovered PHP application without naming its implementation crate.
+pub fn accepts_app(_: &ripht::App) {}
+
+#[cfg(feature = "app")]
+/// Preserves project-discovery errors through the facade.
+pub fn app_error_source(
+    error: &ripht::app::DiscoveryError,
+) -> Option<&(dyn std::error::Error + 'static)> {
+    std::error::Error::source(error)
+}
+
+#[cfg(feature = "app")]
+/// Accepts lower-level application discovery controls.
+pub fn accepts_app_discovery(
+    _: ripht::app::ProjectDiscovery,
+    _: ripht::advanced::app::EntrypointPolicy,
+    _: ripht::advanced::app::ComposerManifestMatch,
+) {
+}
+
 #[cfg(feature = "run")]
 /// Accepts the public engine without naming its implementation crate.
 pub fn accepts_engine(_: &ripht::Engine) {}

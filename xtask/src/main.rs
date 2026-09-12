@@ -34,8 +34,9 @@ const WARMUP_REQUESTS: u64 = 25;
 const READINESS_ATTEMPTS: usize = 200;
 const READINESS_DELAY: Duration = Duration::from_millis(25);
 const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
-const PRODUCTION_PACKAGES: [(&str, &str); 7] = [
+const PRODUCTION_PACKAGES: [(&str, &str); 8] = [
     ("ripht", "crates/ripht/Cargo.toml"),
+    ("ripht-app", "crates/ripht-app/Cargo.toml"),
     ("ripht-cli", "crates/ripht-cli/Cargo.toml"),
     ("ripht-php-protocol", "crates/ripht-php-protocol/Cargo.toml"),
     (
@@ -238,7 +239,7 @@ fn run_check_workspace() -> DynResult<()> {
         ],
     )?;
     run_minimal_consumer_matrix(&workspace)?;
-    eprintln!("workspace ok: facade, CLI, protocol, manifest, SAPI, worker, and host");
+    eprintln!("workspace ok: facade, app, CLI, protocol, manifest, SAPI, worker, and host");
     Ok(())
 }
 
@@ -324,10 +325,22 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
     let target = workspace.join("target");
-    let matrix: [(&str, &[&str], &[&str]); 11] = [
+    let matrix: [(&str, &[&str], &[&str]); 12] = [
         (
             "none",
             &["--no-default-features"],
+            &[
+                "ripht-app",
+                "ripht-host",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
+            ],
+        ),
+        (
+            "app",
+            &["--no-default-features", "--features", "app"],
             &[
                 "ripht-host",
                 "ripht-php-sapi",
@@ -339,12 +352,18 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "run",
             &["--no-default-features", "--features", "run"],
-            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+            &[
+                "ripht-app",
+                "ripht-host",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
         ),
         (
             "runtime",
             &["--no-default-features", "--features", "runtime"],
             &[
+                "ripht-app",
                 "ripht-host",
                 "ripht-php-sapi",
                 "ripht-php-worker",
@@ -354,12 +373,13 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "process",
             &["--no-default-features", "--features", "process"],
-            &["ripht-php-sapi", "ripht-php-worker"],
+            &["ripht-app", "ripht-php-sapi", "ripht-php-worker"],
         ),
         (
             "build-contract",
             &["--no-default-features", "--features", "build-contract"],
             &[
+                "ripht-app",
                 "ripht-host",
                 "ripht-php-sapi",
                 "ripht-php-worker",
@@ -369,17 +389,22 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "runtime-bundle",
             &["--no-default-features", "--features", "runtime-bundle"],
-            &["ripht-php-sapi", "ripht-php-worker"],
+            &["ripht-app", "ripht-php-sapi", "ripht-php-worker"],
         ),
         (
             "serve",
             &["--no-default-features", "--features", "serve"],
-            &[],
+            &["ripht-app"],
         ),
         (
             "native-functions",
             &["--no-default-features", "--features", "native-functions"],
-            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+            &[
+                "ripht-app",
+                "ripht-host",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
         ),
         (
             "private-process-events",
@@ -388,12 +413,17 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "--features",
                 "private-process-events",
             ],
-            &["ripht-php-sapi", "ripht-php-worker"],
+            &["ripht-app", "ripht-php-sapi", "ripht-php-worker"],
         ),
         (
             "default",
             &[],
-            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+            &[
+                "ripht-app",
+                "ripht-host",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
         ),
         (
             "full",
@@ -464,6 +494,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
 
     for required in [
         "full",
+        "app",
         "serve",
         "runtime-bundle",
         "build-contract",

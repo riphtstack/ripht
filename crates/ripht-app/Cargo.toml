@@ -1,0 +1,20 @@
+[package]
+name = "ripht-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "PHP application discovery and immutable project metadata for Ripht"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+documentation = "https://docs.rs/ripht-app"
+keywords = ["php", "composer", "discovery", "application"]
+categories = ["development-tools"]
+
+[dependencies]
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

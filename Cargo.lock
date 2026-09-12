@@ -1211,10 +1211,21 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 name = "ripht"
 version = "0.1.0"
 dependencies = [
+ "ripht-app",
  "ripht-host",
  "ripht-php-sapi",
  "ripht-php-worker",
  "ripht-runtime-manifest",
+]
+
+[[package]]
+name = "ripht-app"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

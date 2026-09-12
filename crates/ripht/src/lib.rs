@@ -5,8 +5,23 @@
 //! Applications select the capabilities they need through features and use
 //! this crate without depending on Ripht's internal workspace topology.
 
+#[cfg(feature = "app")]
+pub use ripht_app::App;
+
 #[cfg(feature = "run")]
 pub use ripht_php_sapi::RiphtSapi as Engine;
+
+#[cfg(feature = "app")]
+pub mod app {
+    //! Stable PHP application descriptors and Composer metadata.
+
+    pub use ripht_app::{
+        ComposerAutoload, ComposerPath, ComposerProject, ConsoleEntrypoint, DiscoveryError,
+        DiscoveryFingerprint, Entrypoints, ProjectCandidate, ProjectDescriptor, ProjectDiscovery,
+        ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
+        WebEntrypoint,
+    };
+}
 
 #[cfg(feature = "run")]
 pub mod execution {
@@ -48,6 +63,15 @@ pub mod process {
 
 /// Lower-level capabilities for hosts that need to compose Ripht directly.
 pub mod advanced {
+    /// Caller-defined Composer lookup and structural entrypoint discovery.
+    #[cfg(feature = "app")]
+    pub mod app {
+        pub use ripht_app::{
+            ComposerLocation, ComposerManifestMatch, EntrypointPolicy, discover_entrypoints,
+            discover_from, locate_composer_from, parse_composer,
+        };
+    }
+
     /// Engine configuration, controls, hooks, and response sinks.
     #[cfg(feature = "run")]
     pub mod execution {

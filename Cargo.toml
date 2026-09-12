@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/ripht",
+    "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
     "xtask",
@@ -13,6 +14,7 @@ members = [
 exclude = ["tests/minimal-consumer"]
 default-members = [
     "crates/ripht",
+    "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
     "crates/ripht-php-sapi",
@@ -48,6 +50,7 @@ nix = { version = "0.31.3", default-features = false, features = ["event", "fs",
 percent-encoding = "2.3"
 processkit = { version = "3.3.1", default-features = false, features = ["process-control"] }
 ripht = { version = "0.1.0", path = "crates/ripht" }
+ripht-app = { version = "0.1.0", path = "crates/ripht-app" }
 ripht-host = { version = "0.1.0-alpha.1", path = "crates/ripht-host" }
 ripht-php-sapi = { version = "0.2.0-beta.1", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
 ripht-php-worker = { version = "0.1.0", path = "crates/ripht-php-worker" }
