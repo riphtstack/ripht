@@ -1,0 +1,410 @@
+//! Focused facade, ownership, and cache identity contracts.
+
+use std::fs;
+use std::num::NonZeroUsize;
+
+use ripht_php_ast::{
+    DeclarationQuery, JsonSourceAdapter, ProjectSourcePolicy, SourceEngine, SourceError,
+    SourceFactPolicy, final_expression_range,
+};
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn engine() -> SourceEngine {
+    SourceEngine::builder()
+        .worker_count(NonZeroUsize::new(2).expect("nonzero worker count"))
+        .build()
+        .expect("build source engine")
+}
+
+#[test]
+fn parses_php_without_starting_php() {
+    let payload = engine().parse(
+        b"namespace App; final class Example { public function run(): void {} }",
+        Some("Example.php"),
+    );
+
+    assert!(!payload.has_errors);
+    assert_eq!(payload.declarations[0].fqn, "App\\Example");
+    assert_eq!(payload.declarations[1].fqn, "App\\Example::run");
+    assert_eq!(payload.file.name, "Example.php");
+}
+
+#[test]
+fn indexes_queries_and_invalidates_immutable_snapshots() {
+    let project = TempDir::new().expect("create project");
+    fs::create_dir_all(project.path().join("src")).expect("create source directory");
+    fs::write(
+        project.path().join("src/Example.php"),
+        "<?php namespace App; final class Example {}",
+    )
+    .expect("write source");
+
+    let engine = engine();
+    let first = engine
+        .index(project.path(), false, None)
+        .expect("index project");
+    let cached = engine
+        .index(project.path(), false, None)
+        .expect("reuse project index");
+
+    assert_eq!(first.generation(), 1);
+    assert_eq!(cached.generation(), 1);
+    assert_eq!(first.fingerprint(), cached.fingerprint());
+
+    let found = engine
+        .query_declarations(
+            project.path(),
+            false,
+            None,
+            &DeclarationQuery {
+                kind: Some("class".to_string()),
+                name: Some("Example".to_string()),
+                ..DeclarationQuery::default()
+            },
+        )
+        .expect("query declarations");
+    assert_eq!(found.declarations.len(), 1);
+    assert_eq!(
+        found.declarations[0].file.as_deref(),
+        Some("src/Example.php")
+    );
+
+    fs::write(
+        project.path().join("src/Example.php"),
+        "<?php namespace App; final class Example { public function run(): void {} }",
+    )
+    .expect("change source");
+
+    let changed = engine
+        .index(project.path(), false, None)
+        .expect("refresh project index");
+    assert_eq!(changed.generation(), 2);
+    assert_ne!(first.fingerprint(), changed.fingerprint());
+    assert_eq!(first.declarations().len(), 1);
+    assert_eq!(changed.declarations().len(), 2);
+}
+
+#[test]
+fn applies_caller_owned_path_and_framework_policy() {
+    let project = TempDir::new().expect("create project");
+    fs::create_dir_all(project.path().join("src")).expect("create source directory");
+    fs::create_dir_all(project.path().join("vendor/package")).expect("create vendor directory");
+    fs::create_dir_all(project.path().join("generated")).expect("create generated directory");
+    fs::write(
+        project.path().join("src/Work.php"),
+        r#"<?php
+        namespace Example;
+
+        interface HandlerBoundary {}
+        final class HandlerMap {}
+
+        final class Work implements HandlerBoundary {
+            public HandlerMap $handlers {
+                get => HandlerMap::from(['GET /' => $this->show(...)]);
+            }
+
+            #[Hydrate]
+            private Logger $logger;
+
+            public function show(#[Check] Input $input): array {}
+        }"#,
+    )
+    .expect("write source");
+    fs::write(
+        project.path().join("vendor/package/Vendor.php"),
+        "<?php final class VendorType {}",
+    )
+    .expect("write vendor source");
+    fs::write(
+        project.path().join("generated/Generated.php"),
+        "<?php final class GeneratedType {}",
+    )
+    .expect("write generated source");
+
+    let facts = SourceFactPolicy::default()
+        .injection_attribute("Hydrate")
+        .validation_attribute("Check")
+        .dispatchable_interface("HandlerBoundary", Some("handlers".to_string()))
+        .table_factory("Map", "from");
+    let paths = ProjectSourcePolicy::common().ignoring("generated");
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(facts)
+        .project_policy(paths)
+        .build()
+        .expect("build configured engine");
+    let index = engine
+        .index(project.path(), false, None)
+        .expect("index configured project");
+
+    assert!(
+        index
+            .types()
+            .iter()
+            .all(|record| record.name != "VendorType")
+    );
+    assert!(
+        index
+            .types()
+            .iter()
+            .all(|record| record.name != "GeneratedType")
+    );
+    assert!(index.source_facts().iter().any(|fact| {
+        fact.kind == "inject_property" && fact.target_name == "Example\\Work::$logger"
+    }));
+    assert!(index.source_facts().iter().any(|fact| {
+        fact.kind == "validate_parameter" && fact.target_name == "Example\\Work::show"
+    }));
+    assert!(index.source_facts().iter().any(|fact| {
+        fact.kind == "dispatchable_verb_signature" && fact.target_name == "Example\\Work::show"
+    }));
+}
+
+#[test]
+fn policy_and_descriptor_fingerprints_partition_project_identity() {
+    let project = TempDir::new().expect("create project");
+    fs::write(
+        project.path().join("Example.php"),
+        "<?php final class Example {}",
+    )
+    .expect("write source");
+
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .build()
+        .expect("build engine");
+    let first = engine
+        .index(project.path(), false, Some("composer-a"))
+        .expect("index first project");
+    let cached = engine
+        .index(project.path(), false, Some("composer-a"))
+        .expect("reuse first project");
+    let second = engine
+        .index(project.path(), false, Some("composer-b"))
+        .expect("index second project");
+
+    assert_eq!(first.generation(), 1);
+    assert_eq!(cached.generation(), 1);
+    assert_eq!(second.generation(), 2);
+    assert_ne!(first.fingerprint(), second.fingerprint());
+}
+
+#[test]
+fn project_and_fact_policies_each_partition_project_identity() {
+    let project = TempDir::new().expect("create project");
+    fs::write(
+        project.path().join("Example.php"),
+        "<?php final class Example {}",
+    )
+    .expect("write source");
+    let baseline = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .build()
+        .expect("build baseline engine")
+        .index(project.path(), false, None)
+        .expect("index baseline");
+    let project_policy = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .project_policy(ProjectSourcePolicy::common().ignoring("generated"))
+        .build()
+        .expect("build project-policy engine")
+        .index(project.path(), false, None)
+        .expect("index project policy");
+    let fact_policy = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(SourceFactPolicy::default().executable_method("execute"))
+        .build()
+        .expect("build fact-policy engine")
+        .index(project.path(), false, None)
+        .expect("index fact policy");
+
+    assert_ne!(baseline.fingerprint(), project_policy.fingerprint());
+    assert_ne!(baseline.fingerprint(), fact_policy.fingerprint());
+}
+
+#[test]
+fn policy_fingerprints_are_independent_of_builder_insertion_order() {
+    let project = TempDir::new().expect("create project");
+    fs::write(
+        project.path().join("Example.php"),
+        "<?php final class Example {}",
+    )
+    .expect("write source");
+    let first_policy = SourceFactPolicy::default()
+        .injection_attribute("Hydrate")
+        .validation_attribute("Check")
+        .executable_method("execute");
+    let second_policy = SourceFactPolicy::default()
+        .executable_method("execute")
+        .validation_attribute("Check")
+        .injection_attribute("Hydrate");
+    let first = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(first_policy)
+        .build()
+        .expect("build first engine")
+        .index(project.path(), false, None)
+        .expect("index first policy");
+    let second = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(second_policy)
+        .build()
+        .expect("build second engine")
+        .index(project.path(), false, None)
+        .expect("index second policy");
+
+    assert_eq!(first.fingerprint(), second.fingerprint());
+}
+
+#[test]
+fn preserves_named_json_errors_and_default_source_names() {
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .default_source_name("consumer://inline.php")
+        .build()
+        .expect("build source engine");
+    let malformed: Value = serde_json::from_str(
+        &JsonSourceAdapter::new(&engine).dispatch_named("consumer query", "{"),
+    )
+    .expect("decode error envelope");
+    let parsed: Value = serde_json::from_str(
+        &JsonSourceAdapter::new(&engine)
+            .dispatch(r#"{"op":"parse_source","source":"class Example {}"}"#),
+    )
+    .expect("decode parse envelope");
+
+    assert!(
+        malformed["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("invalid consumer query request:"))
+    );
+    assert_eq!(parsed["file"]["name"], "consumer://inline.php");
+}
+
+#[test]
+fn reports_typed_root_errors_and_final_expression_ranges() {
+    let engine = engine();
+    let error = engine
+        .index(std::path::Path::new(""), false, None)
+        .expect_err("empty root must fail");
+    assert!(matches!(error, SourceError::InvalidRoot { .. }));
+
+    let source = "$value = 21; $value * 2";
+    let range = final_expression_range(source).expect("find final expression");
+    assert_eq!(&source[range], "$value * 2");
+    assert!(final_expression_range("$value = 42").is_none());
+}
+
+#[test]
+fn one_snapshot_serves_multiple_queries_from_one_generation() {
+    let project = TempDir::new().expect("create project");
+    fs::write(
+        project.path().join("App.php"),
+        "<?php final class App { public function run(): void {} }",
+    )
+    .expect("write source");
+    let engine = engine();
+    let index = engine
+        .index(project.path(), false, None)
+        .expect("index project");
+    let generation = index.generation();
+    let classes = index.query_declarations(&DeclarationQuery {
+        kind: Some("class".to_string()),
+        ..DeclarationQuery::default()
+    });
+    let methods = index.query_declarations(&DeclarationQuery {
+        kind: Some("method".to_string()),
+        ..DeclarationQuery::default()
+    });
+
+    fs::write(
+        project.path().join("App.php"),
+        "<?php final class Changed {}",
+    )
+    .expect("change source");
+
+    assert_eq!(classes.meta.generation, Some(generation));
+    assert_eq!(methods.meta.generation, Some(generation));
+    assert_eq!(classes.declarations[0].name, "App");
+    assert_eq!(methods.declarations[0].name, "run");
+    assert_eq!(
+        index
+            .declarations_matching(&DeclarationQuery::default())
+            .count(),
+        2
+    );
+    assert!(
+        engine
+            .index(project.path(), false, None)
+            .expect("reindex")
+            .generation()
+            > generation
+    );
+}
+
+#[test]
+fn project_policy_controls_extensions_and_hidden_entries() {
+    let project = TempDir::new().expect("create project");
+    fs::create_dir(project.path().join(".hidden")).expect("create hidden directory");
+    fs::write(project.path().join("App.php"), "<?php final class App {}")
+        .expect("write PHP source");
+    fs::write(
+        project.path().join("Template.phtml"),
+        "<?php final class Template {}",
+    )
+    .expect("write template source");
+    fs::write(
+        project.path().join(".hidden/Hidden.phtml"),
+        "<?php final class Hidden {}",
+    )
+    .expect("write hidden source");
+
+    let empty = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .project_policy(ProjectSourcePolicy::empty())
+        .build()
+        .expect("build empty-policy engine")
+        .index(project.path(), false, None)
+        .expect("index with empty policy");
+    let templates = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .project_policy(ProjectSourcePolicy::empty().including_extension("phtml"))
+        .build()
+        .expect("build template engine")
+        .index(project.path(), false, None)
+        .expect("index templates");
+    let hidden = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .project_policy(
+            ProjectSourcePolicy::empty()
+                .including_extension("phtml")
+                .including_hidden_entries(),
+        )
+        .build()
+        .expect("build hidden engine")
+        .index(project.path(), false, None)
+        .expect("index hidden templates");
+
+    assert!(empty.files().is_empty());
+    assert_eq!(templates.files().len(), 1);
+    assert_eq!(hidden.files().len(), 2);
+}
+
+#[test]
+fn file_read_errors_preserve_the_path_and_operating_system_source() {
+    let project = TempDir::new().expect("create project");
+    let missing = project.path().join("Missing.php");
+    let error = engine()
+        .parse_file(&missing)
+        .expect_err("missing source must fail");
+
+    match &error {
+        SourceError::SourceRead { path, source } => {
+            assert_eq!(path, &missing);
+            assert_eq!(source.kind(), std::io::ErrorKind::NotFound);
+        }
+        other => panic!("unexpected source error: {other}"),
+    }
+    assert!(std::error::Error::source(&error).is_some());
+}

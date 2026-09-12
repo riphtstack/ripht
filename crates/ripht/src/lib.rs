@@ -8,6 +8,9 @@
 #[cfg(feature = "app")]
 pub use ripht_app::App;
 
+#[cfg(feature = "ast")]
+pub use ripht_php_ast::SourceEngine as SourceIntelligence;
+
 #[cfg(feature = "run")]
 pub use ripht_php_sapi::RiphtSapi as Engine;
 
@@ -21,6 +24,23 @@ pub mod app {
         ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
         WebEntrypoint,
     };
+}
+
+/// Stable typed PHP source records and queries.
+#[cfg(feature = "ast")]
+pub mod ast {
+    pub use ripht_php_ast::{
+        CodeNodeRecord, DeclarationQuery, DeclarationQueryPayload, DeclarationRecord,
+        InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord, ParsePayload,
+        ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
+        SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
+        SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
+        SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,
+        TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub use ripht_php_ast::ProjectIndex;
 }
 
 #[cfg(feature = "run")]
@@ -63,6 +83,19 @@ pub mod process {
 
 /// Lower-level capabilities for hosts that need to compose Ripht directly.
 pub mod advanced {
+    /// Configurable source indexing, structural policy, and compatibility adapters.
+    #[cfg(feature = "ast")]
+    pub mod ast {
+        pub use ripht_php_ast::{
+            JsonSourceAdapter, ProjectSourcePolicy, SourceEngine, SourceEngineBuilder,
+            SourceFactPolicy, SourceRequest, dispatch_query_json, error_json,
+            final_expression_range,
+        };
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        pub use ripht_php_ast::{project_php_files, project_watch_directories};
+    }
+
     /// Caller-defined Composer lookup and structural entrypoint discovery.
     #[cfg(feature = "app")]
     pub mod app {

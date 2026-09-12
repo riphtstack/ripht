@@ -1,0 +1,623 @@
+//! Parser, projection, query, and policy contracts migrated with the source engine.
+
+use std::fs;
+use std::num::NonZeroUsize;
+use std::path::Path;
+
+use ripht_php_ast::{
+    DeclarationQuery, JsonSourceAdapter, NodeQuery, ReferenceQuery, SourceEngine, SourceFactPolicy,
+    SourceFactQuery, TokenQuery, TypeQuery, final_expression_range,
+};
+use serde_json::Value;
+use tempfile::TempDir;
+
+fn engine() -> SourceEngine {
+    SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .build()
+        .expect("build source engine")
+}
+
+fn write_source(root: &Path, relative: &str, source: &str) {
+    let path = root.join(relative);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).expect("create source directory");
+    }
+    fs::write(path, source).expect("write source fixture");
+}
+
+fn json(engine: &SourceEngine, request: Value) -> Value {
+    serde_json::from_str(&JsonSourceAdapter::new(engine).dispatch(&request.to_string()))
+        .expect("decode response")
+}
+
+#[test]
+fn bare_source_is_wrapped_without_changing_offsets() {
+    let payload = engine().parse(b"class Demo {}", Some("demo.php"));
+
+    assert!(payload.file.wrapped);
+    assert_eq!(payload.tokens[0].text, "class");
+    assert_eq!(payload.tokens[0].span.start_offset, 0);
+    assert_eq!(payload.declarations[0].name_span.start_offset, 6);
+}
+
+#[test]
+fn tagged_source_remains_unwrapped() {
+    let payload = engine().parse(b"<?php function demo() {}", Some("tagged.php"));
+
+    assert!(!payload.file.wrapped);
+    assert!(
+        payload
+            .declarations
+            .iter()
+            .any(|record| record.kind == "function")
+    );
+}
+
+#[test]
+fn syntax_errors_are_typed_and_source_relative() {
+    let payload = engine().parse(b"class {", Some("broken.php"));
+
+    assert!(payload.has_errors);
+    assert!(!payload.errors.is_empty());
+    assert!(payload.errors.iter().all(|error| error.file.is_none()));
+    assert!(
+        payload
+            .errors
+            .iter()
+            .all(|error| error.span.start_line >= 1)
+    );
+}
+
+#[test]
+fn declarations_keep_qualified_identity_and_member_context() {
+    let payload = engine().parse(
+        b"namespace App\\Domain; class Demo { public function run(): void {} }",
+        Some("demo.php"),
+    );
+
+    assert_eq!(payload.declarations[0].fqn, "App\\Domain\\Demo");
+    assert_eq!(
+        payload.declarations[0].namespace.as_deref(),
+        Some("App\\Domain")
+    );
+    assert_eq!(payload.declarations[1].fqn, "App\\Domain\\Demo::run");
+    assert_eq!(
+        payload.declarations[1].declaring_type.as_deref(),
+        Some("App\\Domain\\Demo")
+    );
+}
+
+#[test]
+fn projection_records_calls_accesses_and_receivers() {
+    let payload = engine().parse(
+        br#"namespace App;
+        class Demo {
+            public function run(): void {
+                $value = helper($this->name());
+                $this->prop;
+                $this?->maybe();
+                self::make();
+                self::VALUE;
+            }
+        }"#,
+        Some("demo.php"),
+    );
+
+    for (kind, name, receiver) in [
+        ("function", "helper", None),
+        ("method", "name", Some("$this")),
+        ("method", "maybe", Some("$this")),
+        ("static-method", "make", Some("self")),
+        ("property", "prop", Some("$this")),
+        ("class-constant", "VALUE", Some("self")),
+    ] {
+        assert!(payload.references.iter().any(|reference| {
+            reference.kind == kind
+                && reference.name == name
+                && reference.receiver.as_deref() == receiver
+        }));
+    }
+    assert!(payload.nodes.iter().all(|node| node.kind != "variable"));
+}
+
+#[test]
+fn hex_transport_accepts_non_utf8_source_bytes() {
+    let payload = json(
+        &engine(),
+        serde_json::json!({
+            "op": "parse_source",
+            "source_hex": "636c6173732044656d6f207b7dff",
+            "name": "demo.php"
+        }),
+    );
+
+    assert_eq!(payload["ok"], true);
+    assert_eq!(payload["declarations"][0]["name"], "Demo");
+}
+
+#[test]
+fn hex_transport_rejects_odd_length() {
+    let payload = json(
+        &engine(),
+        serde_json::json!({"op": "parse_source", "source_hex": "f"}),
+    );
+
+    assert_eq!(payload["ok"], false);
+    assert_eq!(
+        payload["message"],
+        "source_hex must contain an even number of characters"
+    );
+}
+
+#[test]
+fn hex_transport_rejects_non_hex_characters() {
+    let payload = json(
+        &engine(),
+        serde_json::json!({"op": "parse_source", "source_hex": "no"}),
+    );
+
+    assert_eq!(payload["ok"], false);
+    assert_eq!(
+        payload["message"],
+        "source_hex contains a non-hex character"
+    );
+}
+
+#[test]
+fn source_hex_takes_precedence_when_both_transports_are_present() {
+    let payload = json(
+        &engine(),
+        serde_json::json!({
+            "op": "parse_source",
+            "source": "class Wrong {}",
+            "source_hex": "636c61737320436f7272656374207b7d"
+        }),
+    );
+
+    assert_eq!(payload["declarations"][0]["name"], "Correct");
+}
+
+#[test]
+fn parse_source_requires_one_source_transport() {
+    let payload = json(
+        &engine(),
+        serde_json::json!({"op": "parse_source", "name": "empty.php"}),
+    );
+
+    assert_eq!(payload["ok"], false);
+    assert_eq!(
+        payload["message"],
+        "parse_source queries require source or source_hex"
+    );
+}
+
+#[test]
+fn caller_default_name_applies_only_when_name_is_missing_or_blank() {
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .default_source_name("consumer://inline.php")
+        .build()
+        .expect("build source engine");
+
+    assert_eq!(
+        engine.parse(b"class A {}", None).file.name,
+        "consumer://inline.php"
+    );
+    assert_eq!(
+        engine.parse(b"class B {}", Some("   ")).file.name,
+        "consumer://inline.php"
+    );
+    assert_eq!(
+        engine.parse(b"class C {}", Some("chosen.php")).file.name,
+        "chosen.php"
+    );
+}
+
+#[test]
+fn final_expression_range_maps_to_original_source() {
+    let source = "$value = 21;\n$value * 2";
+    let range = final_expression_range(source).expect("locate final expression");
+
+    assert_eq!(&source[range], "$value * 2");
+}
+
+#[test]
+fn final_expression_range_rejects_assignments_and_tag_only_input() {
+    assert!(final_expression_range("$value = 42").is_none());
+    assert!(final_expression_range("<?php").is_none());
+}
+
+#[test]
+fn declaration_query_filters_kind_name_fqn_and_file() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Demo.php",
+        "<?php namespace App; class Demo { public function run(): void {} }",
+    );
+    let query = DeclarationQuery {
+        kind: Some("method".to_string()),
+        name: Some("run".to_string()),
+        fqn: Some("App\\Demo::run".to_string()),
+        file: Some("src/Demo.php".to_string()),
+    };
+
+    let payload = engine()
+        .query_declarations(project.path(), false, None, &query)
+        .expect("query declarations");
+
+    assert_eq!(payload.declarations.len(), 1);
+}
+
+#[test]
+fn token_query_filters_kind_text_and_file() {
+    let project = TempDir::new().expect("create project");
+    write_source(project.path(), "src/Demo.php", "<?php final class Demo {}");
+    let index = engine()
+        .index(project.path(), false, None)
+        .expect("index project");
+    let class = index
+        .tokens()
+        .iter()
+        .find(|token| token.text == "class")
+        .expect("class token");
+    let query = TokenQuery {
+        kind: Some(class.kind.clone()),
+        text: Some("class".to_string()),
+        file: Some("src/Demo.php".to_string()),
+    };
+
+    let payload = engine()
+        .query_tokens(project.path(), false, None, &query)
+        .expect("query tokens");
+
+    assert_eq!(payload.tokens.len(), 1);
+}
+
+#[test]
+fn node_query_filters_kind_name_context_and_file() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Demo.php",
+        "<?php namespace App; class Demo { public function run(): void {} }",
+    );
+    let query = NodeQuery {
+        kind: Some("method".to_string()),
+        name: Some("run".to_string()),
+        file: Some("src/Demo.php".to_string()),
+        context: Some("App\\Demo".to_string()),
+    };
+
+    let payload = engine()
+        .query_nodes(project.path(), false, None, &query)
+        .expect("query nodes");
+
+    assert_eq!(payload.nodes.len(), 1);
+}
+
+#[test]
+fn reference_query_distinguishes_receivers() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Demo.php",
+        "<?php class Demo { function run($other) { $this->name(); $other->name(); } }",
+    );
+    let query = ReferenceQuery {
+        kind: Some("method".to_string()),
+        name: Some("name".to_string()),
+        receiver: Some("$other".to_string()),
+        file: Some("src/Demo.php".to_string()),
+        context: Some("Demo::run".to_string()),
+    };
+
+    let payload = engine()
+        .query_references(project.path(), false, None, &query)
+        .expect("query references");
+
+    assert_eq!(payload.references.len(), 1);
+    assert_eq!(payload.references[0].receiver.as_deref(), Some("$other"));
+}
+
+#[test]
+fn type_query_follows_imported_and_transitive_interfaces() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Contracts.php",
+        r#"<?php
+        namespace Library;
+        interface Boundary {}
+        interface LocalBoundary extends Boundary {}
+        "#,
+    );
+    write_source(
+        project.path(),
+        "src/Types.php",
+        r#"<?php
+        namespace App;
+        use Library\Boundary;
+        use Library\LocalBoundary as ImportedBoundary;
+        class Direct implements Boundary {}
+        class Transitive implements ImportedBoundary {}
+        class ParentType implements Boundary {}
+        class ChildType extends ParentType {}
+        class Plain {}
+        "#,
+    );
+
+    let payload = engine()
+        .query_types(
+            project.path(),
+            false,
+            None,
+            &TypeQuery {
+                kind: Some("class".to_string()),
+                implements: Some("Library\\Boundary".to_string()),
+                ..TypeQuery::default()
+            },
+        )
+        .expect("query types");
+    let names = payload
+        .types
+        .iter()
+        .map(|record| record.name.as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, ["Direct", "Transitive", "ParentType", "ChildType"]);
+}
+
+#[test]
+fn type_query_filters_qualities_members_and_relative_file() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Types.php",
+        r#"<?php
+        #[Marker]
+        final class Selected {
+            use SharedBehavior;
+            public const VALUE = 1;
+            public string $name;
+            public function run(): void {}
+        }
+        trait SharedBehavior {}
+        class Other {}
+        "#,
+    );
+    let query = TypeQuery {
+        kind: Some("class".to_string()),
+        relative_file: Some("src/Types.php".to_string()),
+        is_abstract: Some(false),
+        is_final: Some(true),
+        is_readonly: Some(false),
+        trait_name: Some("SharedBehavior".to_string()),
+        attribute: Some("Marker".to_string()),
+        method: Some("run".to_string()),
+        property: Some("$name".to_string()),
+        constant: Some("VALUE".to_string()),
+        ..TypeQuery::default()
+    };
+
+    let engine = engine();
+    let payload = engine
+        .query_types(project.path(), false, None, &query)
+        .expect("query types");
+
+    assert_eq!(payload.types.len(), 1, "types: {:#?}", payload.types);
+    assert_eq!(payload.types[0].name, "Selected");
+}
+
+#[test]
+fn missing_type_filter_target_emits_a_machine_readable_warning() {
+    let project = TempDir::new().expect("create project");
+    write_source(project.path(), "src/Type.php", "<?php class Plain {}");
+
+    let payload = engine()
+        .query_types(
+            project.path(),
+            false,
+            None,
+            &TypeQuery {
+                implements: Some("Missing\\Boundary".to_string()),
+                ..TypeQuery::default()
+            },
+        )
+        .expect("query types");
+
+    assert!(payload.types.is_empty());
+    assert_eq!(payload.warnings[0].code, "type_target_not_indexed");
+    assert_eq!(payload.warnings[0].filter, "implements");
+    assert_eq!(payload.warnings[0].target, "Missing\\Boundary");
+}
+
+#[test]
+fn default_fact_policy_does_not_assign_framework_meaning() {
+    let payload = engine().parse(
+        br#"#[Hydrate] final class Work {
+            #[Hydrate] private object $service;
+            public function __invoke(#[Check] mixed $input): mixed {}
+        }"#,
+        Some("work.php"),
+    );
+
+    assert!(payload.source_facts.iter().all(|fact| {
+        fact.kind != "inject_property"
+            && fact.kind != "validate_parameter"
+            && fact.kind != "executable_signature"
+    }));
+}
+
+#[test]
+fn executable_method_classification_is_caller_defined() {
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(SourceFactPolicy::default().executable_method("execute"))
+        .build()
+        .expect("build source engine");
+    let payload = engine.parse(
+        b"final class Work { public function execute(string $input): int {} public function __invoke(): void {} }",
+        Some("work.php"),
+    );
+    let executable = payload
+        .source_facts
+        .iter()
+        .filter(|fact| fact.kind == "executable_signature")
+        .collect::<Vec<_>>();
+
+    assert_eq!(executable.len(), 1);
+    assert_eq!(executable[0].name, "execute");
+    assert_eq!(executable[0].parameters[0].name, "$input");
+    assert_eq!(executable[0].return_type.as_deref(), Some("int"));
+}
+
+#[test]
+fn configured_attribute_and_dispatch_facts_are_queryable() {
+    let project = TempDir::new().expect("create project");
+    write_source(
+        project.path(),
+        "src/Work.php",
+        r#"<?php
+        interface HandlerBoundary {}
+        final class HandlerMap {}
+        final class Work implements HandlerBoundary {
+            public HandlerMap $handlers {
+                get => HandlerMap::from(['GET /' => $this->show(...)]);
+            }
+            #[Hydrate]
+            private Logger $logger;
+            public function show(#[Check] Input $input): array {}
+        }
+        "#,
+    );
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(
+            SourceFactPolicy::default()
+                .injection_attribute("Hydrate")
+                .validation_attribute("Check")
+                .dispatchable_interface("HandlerBoundary", Some("handlers".to_string()))
+                .table_factory("Map", "from"),
+        )
+        .build()
+        .expect("build source engine");
+
+    for kind in [
+        "inject_property",
+        "validate_parameter",
+        "dispatchable_verb_signature",
+    ] {
+        let payload = engine
+            .query_source_facts(
+                project.path(),
+                false,
+                None,
+                &SourceFactQuery {
+                    kind: Some(kind.to_string()),
+                    ..SourceFactQuery::default()
+                },
+            )
+            .expect("query source facts");
+        assert_eq!(payload.source_facts.len(), 1, "missing {kind}");
+    }
+}
+
+#[test]
+fn constructor_style_table_assignment_is_caller_defined() {
+    let engine = SourceEngine::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .fact_policy(
+            SourceFactPolicy::default()
+                .dispatchable_interface("HandlerBoundary", Some("handlers".to_string()))
+                .table_factory("Map", "from")
+                .table_assignment_method("configure"),
+        )
+        .build()
+        .expect("build source engine");
+    let payload = engine.parse(
+        br#"interface HandlerBoundary {}
+        final class HandlerMap {}
+        final class Work implements HandlerBoundary {
+            private HandlerMap $handlers;
+            public function configure() {
+                $this->handlers = HandlerMap::from(['GET /' => $this->show(...)]);
+            }
+            public function show(): array {}
+        }"#,
+        Some("work.php"),
+    );
+
+    assert!(
+        payload
+            .source_facts
+            .iter()
+            .any(|fact| { fact.kind == "dispatchable_verb_signature" && fact.name == "show" })
+    );
+}
+
+#[test]
+fn vendor_sources_require_explicit_opt_in() {
+    let project = TempDir::new().expect("create project");
+    write_source(project.path(), "src/App.php", "<?php final class App {}");
+    write_source(
+        project.path(),
+        "vendor/package/Dependency.php",
+        "<?php final class Dependency {}",
+    );
+    let engine = engine();
+    let without = engine
+        .index(project.path(), false, None)
+        .expect("index application");
+    let with = engine
+        .index(project.path(), true, None)
+        .expect("index dependencies");
+
+    assert_eq!(without.files().len(), 1);
+    assert_eq!(with.files().len(), 2);
+    assert_ne!(without.fingerprint(), with.fingerprint());
+}
+
+#[test]
+fn project_records_are_sorted_by_relative_path() {
+    let project = TempDir::new().expect("create project");
+    write_source(project.path(), "src/Zulu.php", "<?php class Zulu {}");
+    write_source(project.path(), "src/Alpha.php", "<?php class Alpha {}");
+    write_source(
+        project.path(),
+        "src/Nested/Middle.php",
+        "<?php class Middle {}",
+    );
+
+    let index = engine()
+        .index(project.path(), false, None)
+        .expect("index project");
+    let paths = index
+        .file_identities()
+        .iter()
+        .map(|identity| identity.path.as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        paths,
+        ["src/Alpha.php", "src/Nested/Middle.php", "src/Zulu.php"]
+    );
+}
+
+#[test]
+fn indexed_parse_errors_are_attributed_to_relative_files() {
+    let project = TempDir::new().expect("create project");
+    write_source(project.path(), "src/Broken.php", "<?php class {");
+
+    let index = engine()
+        .index(project.path(), false, None)
+        .expect("index project");
+
+    assert!(
+        index
+            .errors()
+            .iter()
+            .any(|error| error.file.as_deref() == Some("src/Broken.php"))
+    );
+}

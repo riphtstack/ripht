@@ -4,6 +4,7 @@ members = [
     "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
+    "crates/ripht-php-ast",
     "xtask",
     "crates/ripht-php-sapi",
     "crates/ripht-php-sapi/gauntlets",
@@ -17,6 +18,7 @@ default-members = [
     "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
+    "crates/ripht-php-ast",
     "crates/ripht-php-sapi",
     "crates/ripht-php-worker",
     "crates/ripht-php-protocol",
@@ -30,6 +32,8 @@ rust-version = "1.95"
 
 [workspace.dependencies]
 axum = "0.8"
+blake3 = "1.8.5"
+bumpalo = "3.19.0"
 cap-fs-ext = "4.0"
 cap-std = "4.0"
 cargo_metadata = "0.23"
@@ -46,17 +50,23 @@ httparse = "1.10"
 libc = "0.2"
 mime = "0.3"
 mime_guess = "2.0"
+mago-database = "=1.29.0"
+mago-span = "=1.29.0"
+mago-syntax = "=1.29.0"
+mago-syntax-core = "=1.29.0"
 nix = { version = "0.31.3", default-features = false, features = ["event", "fs", "signal"] }
 percent-encoding = "2.3"
 processkit = { version = "3.3.1", default-features = false, features = ["process-control"] }
 ripht = { version = "0.1.0", path = "crates/ripht" }
 ripht-app = { version = "0.1.0", path = "crates/ripht-app" }
 ripht-host = { version = "0.1.0-alpha.1", path = "crates/ripht-host" }
+ripht-php-ast = { version = "0.1.0", path = "crates/ripht-php-ast" }
 ripht-php-sapi = { version = "0.2.0-beta.1", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
 ripht-php-worker = { version = "0.1.0", path = "crates/ripht-php-worker" }
 ripht-php-protocol = { version = "0.1.0", path = "crates/ripht-php-protocol" }
 ripht-runtime-manifest = { version = "0.1.0", path = "crates/ripht-runtime-manifest" }
 rustix = { version = "1.1.4", default-features = false, features = ["process", "std"] }
+rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

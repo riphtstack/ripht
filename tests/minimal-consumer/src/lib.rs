@@ -21,6 +21,28 @@ pub fn accepts_app_discovery(
 ) {
 }
 
+#[cfg(all(
+    feature = "ast",
+    any(target_os = "linux", target_os = "macos")
+))]
+/// Accepts PHP source intelligence without naming Mago or the leaf crate.
+pub fn accepts_source_intelligence(
+    _: ripht::SourceIntelligence,
+    _: ripht::ast::ProjectIndex,
+    _: ripht::ast::TypeQuery,
+    _: ripht::ast::SourceError,
+) {
+}
+
+#[cfg(feature = "ast")]
+/// Accepts configurable source policies through the advanced facade.
+pub fn accepts_source_policy(
+    _: ripht::advanced::ast::SourceEngineBuilder,
+    _: ripht::advanced::ast::ProjectSourcePolicy,
+    _: ripht::advanced::ast::SourceFactPolicy,
+) {
+}
+
 #[cfg(feature = "run")]
 /// Accepts the public engine without naming its implementation crate.
 pub fn accepts_engine(_: &ripht::Engine) {}

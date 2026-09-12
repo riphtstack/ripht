@@ -10,8 +10,8 @@ for native integration, or depend on a leaf crate to build a custom adapter.
 your Rust application
 ├─ ripht facade
 │  ├─ Engine (transitional)
-│  ├─ stable: app · execution · runtime · process
-│  ├─ advanced: app · execution · runtime · build · process · serve
+│  ├─ stable: app · ast · execution · runtime · process
+│  ├─ advanced: app · ast · execution · runtime · build · process · serve
 │  └─ internals: native PHP · private Process Events
 └─ specialist leaf crate
    └─ custom adapters and lower-level contracts
@@ -65,6 +65,28 @@ redis (explicit)
 The example merges provider defaults, Composer requirements, and explicit
 project choices into one sorted, validated extension profile.
 
+PHP source intelligence also runs without a PHP runtime. The stable facade
+returns typed declarations and immutable project indexes; the advanced facade
+accepts caller-owned traversal and structural-fact policy:
+
+```bash
+cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline
+```
+
+Expected output:
+
+```text
+generation=1
+classes=1
+source_facts=1
+```
+
+Pass the current `ProjectDescriptor::fingerprint()` to every project index or
+query. A long-lived engine then invalidates its cached index when Composer or
+discovered entrypoint content changes. Construct a new `SourceIntelligence`
+after `fork`; an inherited engine refuses project indexing before it accesses
+the inherited worker pool or cache.
+
 ## Execute PHP inside Rust
 
 Execution requires a compatible static PHP prefix. Ripht looks at
@@ -99,8 +121,9 @@ body, PHP exit status, and diagnostics.
 
 | Feature | What enters through `ripht` | Static PHP needed to build |
 |---|---|---:|
-| default | `run` + `runtime` | Yes |
+| default | `ast` + `run` + `runtime` | Yes |
 | `app` | Composer project metadata and structural entrypoint discovery | No |
+| `ast` | Typed PHP parsing, immutable project indexes, and source queries | No |
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
@@ -128,6 +151,7 @@ All public examples live under `crates/ripht/examples` and import only the
 | Example | What it demonstrates | Command |
 |---|---|---|
 | [`discover_app`](crates/ripht/examples/discover_app.rs) | Composer metadata and structural entrypoint discovery without PHP | `cargo run -p ripht --example discover_app --no-default-features --features app --locked --offline` |
+| [`inspect_source`](crates/ripht/examples/inspect_source.rs) | Typed source indexing and advanced caller-owned analysis policy without PHP | `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline` |
 | [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
 | [`execute_php`](crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
@@ -135,9 +159,9 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
 | [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::internals` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 
-Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`
-and `runtime_profile`. Each command starts its own process. Within one process,
-do not overlap PHP requests.
+Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
+`inspect_source`, and `runtime_profile`. Each command starts its own process.
+Within one process, do not overlap PHP requests.
 
 ## Move a response into your transport
 
@@ -174,12 +198,15 @@ owning crates.
 |---|---|
 | `ripht::App` | Composer application discovery without starting PHP |
 | `ripht::app` | Project descriptors, Composer metadata, entrypoints, requirements, and discovery facts |
+| `ripht::SourceIntelligence` | PHP parsing and immutable project indexing without starting PHP |
+| `ripht::ast` | Typed source records, queries, index snapshots, and errors |
 | `ripht::Engine` | Transitional, fallible access to the process-wide embedded PHP engine |
 | `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
 | `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
 | `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, and SAPI configuration |
 | `ripht::advanced::app` | Caller-defined Composer lookup and structural entrypoint rules |
+| `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
 | `ripht::advanced::build` | Static PHP prefix and link-plan validation |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
@@ -193,6 +220,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | Leaf crate | Use it directly for |
 |---|---|
 | `ripht-app` | Application tooling that needs Composer discovery without the facade or PHP engine |
+| `ripht-php-ast` | PHP tooling that needs byte-safe Mago projections, immutable indexes, or custom source-policy adapters without the facade |
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
 | `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
@@ -333,6 +361,7 @@ crates/
 ├── ripht-cli/                installed `ripht` command
 ├── ripht-runtime-manifest/   runtime identity and static-link contract
 ├── ripht-php-protocol/       dependency-light worker protocol
+├── ripht-php-ast/            PHP parsing and immutable source indexes
 ├── ripht-php-sapi/           PHP embed boundary
 ├── ripht-php-worker/         worker bootstrap
 └── ripht-host/               serving, pools, processes, and lifecycle
@@ -373,10 +402,10 @@ cargo doc -p ripht --all-features --locked --offline --no-deps
 ## Status and licensing
 
 The workspace is in active migration. The facade, CLI, runtime metadata,
-execution, serving, and worker surfaces described here exist in the current
-source; application planning, runtime construction/installation, AST
-intelligence, stable Process Events, and the final package surface remain
-roadmap work.
+source intelligence, execution, serving, and worker surfaces described here
+exist in the current source; application planning, runtime
+construction/installation, stable Process Events, and the final package
+surface remain roadmap work.
 
 Ripht's Rust crates declare the MIT license. This repository does not currently
 distribute a PHP runtime. PHP and extension artifacts supplied by a runtime

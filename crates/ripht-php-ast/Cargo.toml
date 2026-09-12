@@ -1,0 +1,29 @@
+[package]
+name = "ripht-php-ast"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Typed PHP source intelligence for Ripht"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+documentation = "https://docs.rs/ripht-php-ast"
+
+[dependencies]
+blake3.workspace = true
+bumpalo.workspace = true
+libc.workspace = true
+mago-database.workspace = true
+mago-span.workspace = true
+mago-syntax.workspace = true
+mago-syntax-core.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+missing_docs = "warn"

@@ -14,6 +14,22 @@ fn engine_and_execution_types_are_available_from_the_facade() {
     let _ = accepts_config;
 }
 
+#[cfg(all(feature = "ast", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn source_intelligence_types_are_available_from_the_facade() {
+    fn accepts_engine(_: ripht::SourceIntelligence) {}
+    fn accepts_index(_: ripht::ast::ProjectIndex) {}
+    fn accepts_query(_: ripht::ast::TypeQuery) {}
+    fn accepts_policy(_: ripht::advanced::ast::SourceFactPolicy) {}
+    fn accepts_json(_: ripht::advanced::ast::JsonSourceAdapter<'_>) {}
+
+    let _ = accepts_engine;
+    let _ = accepts_index;
+    let _ = accepts_query;
+    let _ = accepts_policy;
+    let _ = accepts_json;
+}
+
 #[cfg(feature = "runtime")]
 #[test]
 fn runtime_types_are_available_from_the_facade() {
