@@ -751,6 +751,34 @@ impl RiphtSapi {
             .execute(ctx)
     }
 
+    /// Runs an inline, stdin, lint, info, or modules PHP CLI command.
+    /// Construct the command with [`CliRequest`](crate::CliRequest).
+    /// A PHP syntax/runtime failure returns an [`ExecutionResult`] with a
+    /// nonzero exit status; source-preparation failures return an error.
+    pub fn execute_cli(
+        &self,
+        command: crate::CliCommand,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        self.executor()
+            .map_err(ExecutionError::from)?
+            .execute_cli(command)
+    }
+
+    /// Runs a PHP CLI command and calls `on_output` with each output chunk.
+    /// The returned [`ExecutionResult`] has an empty body.
+    pub fn execute_cli_streaming<F>(
+        &self,
+        command: crate::CliCommand,
+        on_output: F,
+    ) -> Result<ExecutionResult, ExecutionError>
+    where
+        F: FnMut(&[u8]) + 'static,
+    {
+        self.executor()
+            .map_err(ExecutionError::from)?
+            .execute_cli_streaming(command, on_output)
+    }
+
     /// Runs a script, calling `on_output` with each chunk as PHP writes it.
     ///
     /// The returned [`ExecutionResult`] carries status, headers, and

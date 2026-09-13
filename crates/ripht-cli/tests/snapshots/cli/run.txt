@@ -1,0 +1,10 @@
+Run PHP code or a PHP script
+
+Usage: ripht run [OPTIONS] [PHP_ARG]...
+
+Arguments:
+  [PHP_ARG]...  PHP options, a script, and its arguments
+
+Options:
+      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+  -h, --help           Print help

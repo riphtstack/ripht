@@ -17,6 +17,9 @@ pub use ripht_php_ast::SourceEngine as SourceIntelligence;
 #[cfg(feature = "run")]
 pub use ripht_php_sapi::RiphtSapi as Engine;
 
+#[cfg(feature = "run")]
+pub use command::Command;
+
 #[cfg(feature = "env")]
 pub use ripht_app::Environment;
 
@@ -72,12 +75,16 @@ pub mod execution {
     //! Stable request, result, and execution-fact values.
 
     pub use ripht_php_sapi::{
-        AbortReason, CliRequest, CliRequestError, ExecutionContext, ExecutionError,
+        AbortReason, CliCommand, CliRequest, CliRequestError, ExecutionContext, ExecutionError,
         ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace, InvalidMethod, Method,
         ResponseHeader, SyslogLevel, TraceContext, TraceNode, WebRequest, WebRequestError,
         from_http_parts, from_http_request,
     };
 }
+
+/// PHP CLI command parsing with byte-preserving operands and program arguments.
+#[cfg(feature = "run")]
+pub mod command;
 
 #[cfg(feature = "runtime")]
 pub mod runtime {

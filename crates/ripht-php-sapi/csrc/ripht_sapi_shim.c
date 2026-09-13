@@ -1,11 +1,215 @@
 #include <stdarg.h>
+#include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <strings.h>
 #include <unistd.h>
 #include <main/php.h>
+#include <main/php_main.h>
 #include <main/php_network.h>
 #include <main/php_streams.h>
 #include <main/php_variables.h>
+#include <ext/standard/info.h>
 #include <Zend/zend_call_stack.h>
+#include <Zend/zend_execute.h>
+#include <Zend/zend_extensions.h>
+
+int ripht_sapi_execute_inline(const char *source, size_t length) {
+    zend_result result = FAILURE;
+
+    PG(during_request_startup) = 0;
+    zend_try {
+        result = zend_eval_stringl_ex(
+            source,
+            length,
+            NULL,
+            "Command line code",
+            true
+        );
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
+
+/* The source reader gets a duplicate of fd 0. Zend owns and closes that
+ * duplicate; the host's stdin remains open after execution or a parse error. */
+static int ripht_sapi_run_stdin(bool lint) {
+    zend_file_handle *file_handle;
+    zend_result result = FAILURE;
+    volatile bool initialized = false;
+    int input_fd = dup(STDIN_FILENO);
+    FILE *input;
+
+    if (input_fd < 0) {
+        return -2;
+    }
+
+    input = fdopen(input_fd, "rb");
+    if (input == NULL) {
+        close(input_fd);
+        return -2;
+    }
+
+    file_handle = calloc(1, sizeof(*file_handle));
+    if (file_handle == NULL) {
+        fclose(input);
+        return -3;
+    }
+
+    zend_try {
+        zend_stream_init_fp(file_handle, input, "Standard input code");
+        initialized = true;
+        file_handle->primary_script = 1;
+        PG(during_request_startup) = 0;
+
+        if (lint) {
+            result = php_lint_script(file_handle);
+            if (result == SUCCESS) {
+                zend_printf("No syntax errors detected in Standard input code\n");
+            } else {
+                zend_printf("Errors parsing Standard input code\n");
+                EG(exit_status) = 255;
+            }
+        } else {
+            result = php_execute_script(file_handle) ? SUCCESS : FAILURE;
+        }
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    if (initialized) {
+        zend_try {
+            zend_destroy_file_handle(file_handle);
+        } zend_catch {
+            result = FAILURE;
+        } zend_end_try();
+    } else {
+        fclose(input);
+    }
+    free(file_handle);
+    return result;
+}
+
+int ripht_sapi_execute_stdin(void) {
+    return ripht_sapi_run_stdin(false);
+}
+
+int ripht_sapi_lint_stdin(void) {
+    return ripht_sapi_run_stdin(true);
+}
+
+int ripht_sapi_lint_file(const char *path) {
+    FILE *input = VCWD_FOPEN(path, "rb");
+    zend_file_handle *file_handle;
+    zend_result result = FAILURE;
+    volatile bool initialized = false;
+
+    if (input == NULL) {
+        return -4;
+    }
+
+    file_handle = calloc(1, sizeof(*file_handle));
+    if (file_handle == NULL) {
+        fclose(input);
+        return -3;
+    }
+
+    zend_try {
+        zend_stream_init_fp(file_handle, input, path);
+        initialized = true;
+        file_handle->primary_script = 1;
+        PG(during_request_startup) = 0;
+
+        result = php_lint_script(file_handle);
+        if (result == SUCCESS) {
+            zend_printf("No syntax errors detected in %s\n", path);
+        } else {
+            zend_printf("Errors parsing %s\n", path);
+            EG(exit_status) = 255;
+        }
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    if (initialized) {
+        zend_try {
+            zend_destroy_file_handle(file_handle);
+        } zend_catch {
+            result = FAILURE;
+        } zend_end_try();
+    } else {
+        fclose(input);
+    }
+    free(file_handle);
+    return result;
+}
+
+int ripht_sapi_print_info(void) {
+    zend_result result = SUCCESS;
+
+    zend_try {
+        php_print_info(PHP_INFO_ALL & ~PHP_INFO_CREDITS);
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
+
+static int ripht_sapi_module_name_cmp(Bucket *left, Bucket *right) {
+    zend_module_entry *a = Z_PTR(left->val);
+    zend_module_entry *b = Z_PTR(right->val);
+    return strcasecmp(a->name, b->name);
+}
+
+static int ripht_sapi_extension_name_cmp(
+    const zend_llist_element **left,
+    const zend_llist_element **right
+) {
+    zend_extension *a = (zend_extension *) (*left)->data;
+    zend_extension *b = (zend_extension *) (*right)->data;
+    return strcmp(a->name, b->name);
+}
+
+static void ripht_sapi_print_extension(zend_extension *extension) {
+    zend_printf("%s\n", extension->name);
+}
+
+int ripht_sapi_print_modules(void) {
+    zend_result result = SUCCESS;
+
+    zend_try {
+        HashTable sorted_modules;
+        zend_llist sorted_extensions;
+        zend_module_entry *module;
+
+        zend_printf("[PHP Modules]\n");
+        zend_hash_init(&sorted_modules, 50, NULL, NULL, 0);
+        zend_hash_copy(&sorted_modules, &module_registry, NULL);
+        zend_hash_sort(&sorted_modules, ripht_sapi_module_name_cmp, 0);
+        ZEND_HASH_MAP_FOREACH_PTR(&sorted_modules, module) {
+            zend_printf("%s\n", module->name);
+        } ZEND_HASH_FOREACH_END();
+        zend_hash_destroy(&sorted_modules);
+
+        zend_printf("\n[Zend Modules]\n");
+        zend_llist_copy(&sorted_extensions, &zend_extensions);
+        sorted_extensions.dtor = NULL;
+        zend_llist_sort(&sorted_extensions, ripht_sapi_extension_name_cmp);
+        zend_llist_apply(
+            &sorted_extensions,
+            (llist_apply_func_t) ripht_sapi_print_extension
+        );
+        zend_llist_destroy(&sorted_extensions);
+        zend_printf("\n");
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
 
 int ripht_php_sapi_exit_status(void) {
     return EG(exit_status);
@@ -13,6 +217,10 @@ int ripht_php_sapi_exit_status(void) {
 
 void ripht_php_sapi_reset_exit_status(void) {
     EG(exit_status) = 0;
+}
+
+void ripht_sapi_set_exit_status(int status) {
+    EG(exit_status) = status;
 }
 
 void ripht_sapi_error_shim(int type, const char *error_msg, ...) {

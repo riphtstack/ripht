@@ -14,6 +14,7 @@ fn assert_help(args: &[&str], expected: &str) {
 #[test]
 fn help_surfaces_are_stable() {
     assert_help(&["--help"], include_str!("snapshots/cli/root.txt"));
+    assert_help(&["run", "--help"], include_str!("snapshots/cli/run.txt"));
     assert_help(
         &["serve", "--help"],
         include_str!("snapshots/cli/serve.txt"),

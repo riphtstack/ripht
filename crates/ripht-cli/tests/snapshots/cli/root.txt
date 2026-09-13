@@ -3,6 +3,7 @@ PHP-first application host
 Usage: ripht [OPTIONS] <COMMAND>
 
 Commands:
+  run      Run PHP code or a PHP script
   serve    Serve a PHP application
   runtime  Inspect the selected PHP runtime bundle
   ext      Inspect the extensions selected by a runtime bundle

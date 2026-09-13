@@ -43,6 +43,24 @@ pub struct CliRequest {
     ini_overrides: Vec<(String, String)>,
 }
 
+/// A PHP command whose source is supplied by the interpreter rather than a
+/// normal script request.
+#[derive(Debug, Clone)]
+pub struct CliCommand {
+    pub(crate) context: ExecutionContext,
+    pub(crate) mode: CliCommandMode,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CliCommandMode {
+    Inline(Vec<u8>),
+    Stdin,
+    LintFile(PathBuf),
+    LintStdin,
+    Info,
+    Modules,
+}
+
 impl Default for CliRequest {
     fn default() -> Self {
         Self {
@@ -170,6 +188,91 @@ impl CliRequest {
         self
     }
 
+    /// Builds a `php -r` command. The code is parsed with PHP's native eval
+    /// compiler and reports `__FILE__` as `Command line code`.
+    #[must_use]
+    pub fn build_inline(self, code: impl Into<Vec<u8>>) -> CliCommand {
+        self.command(CliCommandMode::Inline(code.into()), true)
+    }
+
+    /// Builds a command that executes PHP source from the process's stdin.
+    /// The caller supplies stdin as an open descriptor; `with_stdin` configures
+    /// `php://input` and does not replace that descriptor.
+    #[must_use]
+    pub fn build_stdin(self) -> CliCommand {
+        self.command(CliCommandMode::Stdin, true)
+    }
+
+    /// Builds a `php -l <path>` command using PHP's native lint compiler.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] for a missing path.
+    pub fn build_lint(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<CliCommand, CliRequestError> {
+        let path = path.as_ref().to_path_buf();
+        if !path.exists() {
+            return Err(CliRequestError::ScriptNotFound(path));
+        }
+
+        Ok(self.command(CliCommandMode::LintFile(path), false))
+    }
+
+    /// Builds a `php -l` command that lints source from process stdin.
+    #[must_use]
+    pub fn build_lint_stdin(self) -> CliCommand {
+        self.command(CliCommandMode::LintStdin, false)
+    }
+
+    /// Builds a `php -i` command using PHP's native info printer.
+    #[must_use]
+    pub fn build_info(self) -> CliCommand {
+        self.command(CliCommandMode::Info, false)
+    }
+
+    /// Builds a `php -m` command using PHP's loaded module registries.
+    #[must_use]
+    pub fn build_modules(self) -> CliCommand {
+        self.command(CliCommandMode::Modules, false)
+    }
+
+    fn command(self, mode: CliCommandMode, program_argv: bool) -> CliCommand {
+        let mut vars = ServerVars::cli_defaults();
+        vars.set("SCRIPT_FILENAME", "")
+            .set("PATH_TRANSLATED", "")
+            .script_name("Standard input code");
+
+        if program_argv {
+            vars.cli_argv(
+                std::iter::once(b"Standard input code".to_vec())
+                    .chain(self.argv),
+            );
+        }
+
+        if let Some(ref wd) = self.working_dir {
+            vars.pwd(wd);
+        }
+
+        let script_path = match &mode {
+            CliCommandMode::LintFile(path) => path.clone(),
+            _ => PathBuf::new(),
+        };
+
+        CliCommand {
+            context: ExecutionContext {
+                script_path,
+                server_vars: vars,
+                input: self.stdin,
+                env_vars: self.env_vars,
+                ini_overrides: self.ini_overrides,
+                log_to_stderr: true,
+            },
+            mode,
+        }
+    }
+
     /// Builds an [`ExecutionContext`] for running `script_path` as a CLI script.
     ///
     /// The script path is prepended as `$argv[0]` exactly as spelled (a
@@ -204,13 +307,22 @@ impl CliRequest {
         let script_invocation = script_path
             .to_string_lossy()
             .into_owned();
-        let argv = std::iter::once(
-            script_invocation
-                .clone()
-                .into_bytes(),
-        )
-        .chain(self.argv.iter().cloned())
-        .collect::<Vec<_>>();
+        #[cfg(unix)]
+        let script_argv = {
+            use std::os::unix::ffi::OsStrExt;
+
+            script_path
+                .as_os_str()
+                .as_bytes()
+                .to_vec()
+        };
+        #[cfg(not(unix))]
+        let script_argv = script_invocation
+            .clone()
+            .into_bytes();
+        let argv = std::iter::once(script_argv)
+            .chain(self.argv.iter().cloned())
+            .collect::<Vec<_>>();
 
         let mut vars = ServerVars::cli_defaults();
 

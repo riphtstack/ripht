@@ -231,6 +231,7 @@ owning crates.
 | `ripht::Environment` | Immutable effective environment values with assignment history and provenance |
 | `ripht::environment` | Stable OS-native environment entries, sources, diagnostics, and errors |
 | `ripht::Engine` | Transitional, fallible access to the process-wide embedded PHP engine |
+| `ripht::Command` and `ripht::command` | Parse PHP CLI arguments, prepare a typed command, and execute it through a configured engine |
 | `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
 | `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
@@ -372,6 +373,18 @@ ripht ext check --app .
 ```bash
 ripht doctor .
 ```
+
+```bash
+ripht run -r 'echo PHP_VERSION, "\n";'
+```
+
+`ripht run` also accepts a script path with arguments, piped PHP source, `-l`
+for native PHP lint, `-i` for text phpinfo, `-m` for loaded modules, and PHP's
+`-n`, `-c`, and `-d` startup options. `ripht::Command::parse` retains program
+argument bytes. A host can configure `ripht::Engine`, then call
+`CommandAction::prepare` and `PreparedCommand::execute_to_writer` to use the
+same command execution with its own output writer. PHP inspection options such
+as `--ini` and `--rf` are parsed but are not yet executed by `ripht run`.
 
 ```bash
 ripht serve --addr 127.0.0.1:8080 --workers 4 .

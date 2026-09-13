@@ -5,6 +5,8 @@
 use std::any::TypeId;
 use std::cell::RefCell;
 use std::ffi::CString;
+#[cfg(unix)]
+use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
 use thiserror::Error;
@@ -16,6 +18,7 @@ use super::SapiError;
 use super::response::StreamingResponseSink;
 use super::server_context::ServerContext;
 use super::{callbacks, ffi};
+use crate::adapters::cli::{CliCommand, CliCommandMode};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
     ExecutionResult, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
@@ -40,6 +43,18 @@ pub enum ExecutionError {
     /// PHP could not start the request (engine-level failure).
     #[error("Request startup failed")]
     StartupFailed,
+
+    /// Process stdin could not be duplicated for a CLI source reader.
+    #[error("Process stdin is unavailable")]
+    InputUnavailable,
+
+    /// PHP command source preparation could not allocate a file handle.
+    #[error("PHP command source could not be prepared")]
+    CommandPreparationFailed,
+
+    /// A lint source file exists but could not be opened.
+    #[error("Could not open input file: {}", .0.display())]
+    SourceOpenFailed(std::path::PathBuf),
 
     /// The supplied [`ExecutionControl`](crate::ExecutionControl) already
     /// drove a request; controls are single-use.
@@ -105,6 +120,139 @@ impl<'sapi> Executor<'sapi> {
         ctx: ExecutionContext,
     ) -> Result<ExecutionResult, ExecutionError> {
         self.execute_with_hooks(ctx, NoOpHooks)
+    }
+
+    /// Executes a PHP interpreter command whose source is not a normal script
+    /// request. The same request startup, INI, argv, and shutdown path applies.
+    pub fn execute_cli(
+        &self,
+        command: CliCommand,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        self.run_cli(command, None)
+    }
+
+    /// Streams CLI command output to `on_output` as PHP emits it.
+    pub fn execute_cli_streaming<F>(
+        &self,
+        command: CliCommand,
+        on_output: F,
+    ) -> Result<ExecutionResult, ExecutionError>
+    where
+        F: FnMut(&[u8]) + 'static,
+    {
+        self.run_cli(
+            command,
+            Some(Box::new(StreamingResponseSink::new(on_output))),
+        )
+    }
+
+    fn run_cli(
+        &self,
+        command: CliCommand,
+        sink: Option<Box<dyn ResponseSink>>,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        let CliCommand { context, mode } = command;
+        let path = match &mode {
+            CliCommandMode::LintFile(path) => {
+                if !path.exists() {
+                    return Err(ExecutionError::ScriptNotFound(path.clone()));
+                }
+
+                #[cfg(unix)]
+                let encoded = CString::new(path.as_os_str().as_bytes());
+                #[cfg(not(unix))]
+                let encoded = CString::new(
+                    path.to_string_lossy()
+                        .as_bytes(),
+                );
+
+                Some(encoded.map_err(|_| {
+                    ExecutionError::InvalidPath(
+                        "Path contains null byte".to_string(),
+                    )
+                })?)
+            }
+            _ => None,
+        };
+
+        let _entry = self
+            .sapi
+            .enter_engine_scope()
+            .map_err(ExecutionError::from)?;
+        let server_ctx = match sink {
+            Some(sink) => ServerContext::from_context_with_sink(context, sink),
+            None => Box::<ServerContext>::from(context),
+        };
+
+        // SAFETY: The boxed context remains installed until RequestGuard
+        // finishes shutdown. The C helpers contain PHP bailouts before they
+        // return to Rust, including syntax and runtime fatals.
+        unsafe {
+            let ctx_ptr = Box::into_raw(server_ctx);
+            ffi::sapi_globals.server_context = ctx_ptr as *mut std::ffi::c_void;
+            Self::setup_globals(&*ctx_ptr);
+            let guard = RequestGuard::new(ctx_ptr);
+
+            if ffi::php_request_startup() == ffi::FAILURE {
+                drop(guard);
+                return Err(ExecutionError::StartupFailed);
+            }
+
+            Self::apply_ini_overrides(&*ctx_ptr)?;
+            Self::register_cli_file_handles();
+            Self::register_cli_arg_globals(&*ctx_ptr);
+            ffi::ripht_php_sapi_reset_exit_status();
+            // `exit(0)` bails out of Zend like a fatal error. Distinguish its
+            // explicit zero from a failure that never assigned an exit code.
+            ffi::ripht_sapi_set_exit_status(-1);
+            ffi::ripht_sapi_refresh_stack_limits();
+            ffi::ripht_sapi_set_skip_shebang(1);
+            ffi::ripht_sapi_disable_script_chdir();
+
+            let handoff = super::EngineHandoff::begin();
+            let result = match &mode {
+                CliCommandMode::Inline(code) => ffi::ripht_sapi_execute_inline(
+                    code.as_ptr().cast(),
+                    code.len(),
+                ),
+                CliCommandMode::Stdin => ffi::ripht_sapi_execute_stdin(),
+                CliCommandMode::LintFile(_) => ffi::ripht_sapi_lint_file(
+                    path.as_ref()
+                        .expect("lint path validated")
+                        .as_ptr(),
+                ),
+                CliCommandMode::LintStdin => ffi::ripht_sapi_lint_stdin(),
+                CliCommandMode::Info => ffi::ripht_sapi_print_info(),
+                CliCommandMode::Modules => ffi::ripht_sapi_print_modules(),
+            };
+            drop(handoff);
+
+            if result == -2 {
+                return Err(ExecutionError::InputUnavailable);
+            }
+            if result == -3 {
+                return Err(ExecutionError::CommandPreparationFailed);
+            }
+            if result == -4 {
+                let CliCommandMode::LintFile(path) = mode else {
+                    unreachable!("only file lint opens a source path")
+                };
+                return Err(ExecutionError::SourceOpenFailed(path));
+            }
+            if ffi::ripht_php_sapi_exit_status() == -1 {
+                ffi::ripht_sapi_set_exit_status(if result == ffi::FAILURE {
+                    255
+                } else {
+                    0
+                });
+            }
+
+            let (mut server_ctx, exit_status) = guard.finish();
+            server_ctx.finalize_response();
+            let body = server_ctx.take_response_output();
+
+            Ok((*server_ctx).into_result(exit_status, body))
+        }
     }
 
     /// Streaming execution — see [`RiphtSapi::execute_streaming`](super::RiphtSapi::execute_streaming).

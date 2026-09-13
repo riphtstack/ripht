@@ -27,6 +27,7 @@ use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 mod composer;
+mod run;
 
 const DEFAULT_PROBE_PATH: &str = "/";
 /// Largest request body this binary accepts.
@@ -61,6 +62,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum CommandKind {
+    /// Run PHP code or a PHP script.
+    Run(run::RunArgs),
     /// Serve a PHP application.
     Serve(ServeArgs),
     /// Inspect the selected PHP runtime bundle.
@@ -425,7 +428,7 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
 
 fn main() -> ExitCode {
     match run(Cli::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(error) => {
             if error.downcast_ref::<JsonAlreadyRendered>().is_none()
                 && error.downcast_ref::<ServeErrorRendered>().is_none()
@@ -437,14 +440,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
     let config_file = cli.config;
     match cli.command {
+        CommandKind::Run(args) => run::execute(args, config_file.as_deref()),
         CommandKind::Serve(args) => {
             init_observability(args.log_format, args.log_level.as_deref())?;
 
             match run_serve(args, config_file.as_deref()) {
-                Ok(()) => Ok(()),
+                Ok(()) => Ok(ExitCode::SUCCESS),
                 Err(error) => {
                     let error_text = error.to_string().replace(['\r', '\n'], " | ");
                     if let Some(failure) = error.downcast_ref::<ServeFailure>() {
@@ -469,9 +473,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        CommandKind::Runtime(args) => run_runtime(*args, config_file.as_deref()),
-        CommandKind::Ext(args) => run_ext(args, config_file.as_deref()),
-        CommandKind::Doctor(args) => run_doctor(args, config_file.as_deref()),
+        CommandKind::Runtime(args) => {
+            run_runtime(*args, config_file.as_deref()).map(|()| ExitCode::SUCCESS)
+        }
+        CommandKind::Ext(args) => run_ext(args, config_file.as_deref()).map(|()| ExitCode::SUCCESS),
+        CommandKind::Doctor(args) => {
+            run_doctor(args, config_file.as_deref()).map(|()| ExitCode::SUCCESS)
+        }
     }
 }
 

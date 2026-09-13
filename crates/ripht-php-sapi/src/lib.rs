@@ -182,8 +182,8 @@ mod sapi;
 mod php_carrier_tests;
 
 pub use adapters::{
-    AdapterError, CliRequest, CliRequestError, InvalidMethod, Method,
-    PhpSapiAdapter, WebRequest, WebRequestError,
+    AdapterError, CliCommand, CliRequest, CliRequestError, InvalidMethod,
+    Method, PhpSapiAdapter, WebRequest, WebRequestError,
 };
 
 pub use sapi::{
@@ -206,13 +206,13 @@ pub use execution::{
 /// ```
 pub mod prelude {
     pub use crate::{
-        AbortReason, AdapterError, BufferedResponseSink, CliRequest,
-        CliRequestError, ExecutionContext, ExecutionControl, ExecutionHooks,
-        ExecutionMessage, ExecutionOptions, ExecutionReport, ExecutionResult,
-        Executor, Method, NoOpHooks, OutputAction, PhpSapiAdapter,
-        ResponseHeader, ResponseSink, RiphtSapi, SapiConfig, SapiError,
-        SinkResult, StreamingCallback, StreamingResponseSink, SyslogLevel,
-        WebRequest, WebRequestError,
+        AbortReason, AdapterError, BufferedResponseSink, CliCommand,
+        CliRequest, CliRequestError, ExecutionContext, ExecutionControl,
+        ExecutionHooks, ExecutionMessage, ExecutionOptions, ExecutionReport,
+        ExecutionResult, Executor, Method, NoOpHooks, OutputAction,
+        PhpSapiAdapter, ResponseHeader, ResponseSink, RiphtSapi, SapiConfig,
+        SapiError, SinkResult, StreamingCallback, StreamingResponseSink,
+        SyslogLevel, WebRequest, WebRequestError,
     };
     pub use crate::{
         FunctionTrace, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, TraceContext,
