@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use ripht::{Engine, execution::WebRequest};
+use ripht::{Engine, execution::WebRequest, run};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let engine = Engine::try_instance()?;
@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_uri("/hello?name=Rust")
         .with_header("Accept", "application/json")
         .build(example_script("request.php"))?;
-    let result = engine.execute(request)?;
+    let result = run(&engine, request)?;
     let body = result.body_string();
 
     println!("status: {}", result.status_code());

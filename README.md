@@ -125,18 +125,20 @@ cargo run -p ripht --example execute_php --locked --offline
 The Rust side stays small:
 
 ```rust
-use ripht::{Engine, execution::WebRequest};
+use ripht::{Engine, execution::WebRequest, run};
 
 let engine = Engine::try_instance()?;
 let script = "public/index.php";
 let request = WebRequest::get()
     .with_uri("/hello?name=Rust")
     .build(script)?;
-let response = engine.execute(request)?;
+let response = run(&engine, request)?;
 ```
 
 That call returns a typed `ExecutionResult` with the response status, headers,
-body, PHP exit status, and diagnostics.
+body, PHP exit status, and diagnostics. `run` reports overlapping execution as
+`ExecutionError::ConcurrentEntry`. `Engine::try_instance` and `Engine::execute`
+retain their SAPI error types for existing callers.
 
 ## Pick the capability surface
 
@@ -152,7 +154,7 @@ body, PHP exit status, and diagnostics.
 | `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
 | `build-contract` | Dependency-light static PHP build and link-plan contracts | No |
 | `serve` | Execution, runtime metadata, host, pool, and worker APIs | Yes |
-| `native-functions` | Native PHP registration and owned PHP values under `ripht::internals` | Yes |
+| `native-functions` | Native PHP registration and owned PHP values under `ripht::advanced::execution::native` | Yes |
 | `private-process-events` | Consumer's checkpoint-private Process Events bridge under `ripht::internals` | No |
 | `consumer-links-static-php` | Transfer final static PHP link-plan emission to the binary consumer | Yes |
 | `full` | Stable and advanced capabilities plus native function authoring | Yes |
@@ -231,11 +233,12 @@ owning crates.
 | `ripht::Environment` | Immutable effective environment values with assignment history and provenance |
 | `ripht::environment` | Stable OS-native environment entries, sources, diagnostics, and errors |
 | `ripht::Engine` | Transitional, fallible access to the process-wide embedded PHP engine |
+| `ripht::run` and `ripht::ExecutionError` | Buffered PHP execution with a typed concurrent-entry failure |
 | `ripht::Command` and `ripht::command` | Parse PHP CLI arguments, prepare a typed command, and execute it through a configured engine |
 | `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
 | `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
-| `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, and SAPI configuration |
+| `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, SAPI configuration, and native registration |
 | `ripht::advanced::app` | Caller-defined Composer lookup and structural entrypoint rules |
 | `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
 | `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
@@ -244,7 +247,7 @@ owning crates.
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
 | `ripht::advanced::serve` | Request resolution, static responses, worker pools, host lifecycle, managed services, and service endpoints |
 | `ripht::advanced::serve::worker` | Ordinary PHP worker bootstrap |
-| `ripht::internals::php::native` | Opt-in native function metadata, callback arguments, owned PHP values, and panic-contained invocation |
+| `ripht::internals::php::native` | Compatibility path to native registration internals; ordinary native hosts use `ripht::advanced::execution::native` |
 | `ripht::internals::process_events` | Checkpoint-private capability and event modules used by Consumer until the stable Process Events API lands |
 
 Use a leaf crate when you need to assemble or replace the facade itself:
@@ -261,7 +264,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 
 ### Register native PHP functions
 
-Enable `native-functions` and import `ripht::internals::php::native`. `Function`
+Enable `native-functions` and import `ripht::advanced::execution::native`. `Function`
 and `ArgInfo` declare process-lifetime registration metadata.
 `native::invoke` contains handler and return-write panics, gives the callback a
 scoped `Call<'_>`, and writes an owned `PhpValue`. Handler errors and primary
@@ -280,7 +283,7 @@ developers building a replacement facade or adapter:
 
 | Example | What it demonstrates | Command |
 |---|---|---|
-| [`ripht/native_function`](crates/ripht/examples/native_function.rs) | Native registration through the facade's opt-in internals tier | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
+| [`ripht/native_function`](crates/ripht/examples/native_function.rs) | Native registration through the facade's advanced execution tier | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 | [`native_function`](crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
 | [`native_bridge`](crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
 

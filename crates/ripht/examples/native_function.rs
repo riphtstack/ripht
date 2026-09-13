@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 use ripht::Engine;
 use ripht::advanced::execution::SapiConfig;
+use ripht::advanced::execution::native::{
+    self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
+};
 use ripht::execution::WebRequest;
-use ripht::internals::php::native::{self, ArgInfo, Function, NativeType, PhpValue, ReturnValue};
 
 unsafe extern "C" fn zif_ripht_content_hash(
     execute_data: *mut c_void,

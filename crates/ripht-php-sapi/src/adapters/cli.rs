@@ -59,6 +59,7 @@ pub(crate) enum CliCommandMode {
     LintStdin,
     Info,
     Modules,
+    ModuleInfo(Vec<u8>),
 }
 
 impl Default for CliRequest {
@@ -236,6 +237,12 @@ impl CliRequest {
     #[must_use]
     pub fn build_modules(self) -> CliCommand {
         self.command(CliCommandMode::Modules, false)
+    }
+
+    /// Builds a `php --ri <name>` command using PHP's native module info printer.
+    #[must_use]
+    pub fn build_module_info(self, name: impl Into<Vec<u8>>) -> CliCommand {
+        self.command(CliCommandMode::ModuleInfo(name.into()), false)
     }
 
     fn command(self, mode: CliCommandMode, program_argv: bool) -> CliCommand {

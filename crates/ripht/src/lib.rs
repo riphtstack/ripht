@@ -20,6 +20,9 @@ pub use ripht_php_sapi::RiphtSapi as Engine;
 #[cfg(feature = "run")]
 pub use command::Command;
 
+#[cfg(feature = "run")]
+pub use execution_error::ExecutionError;
+
 #[cfg(feature = "env")]
 pub use ripht_app::Environment;
 
@@ -85,6 +88,27 @@ pub mod execution {
 /// PHP CLI command parsing with byte-preserving operands and program arguments.
 #[cfg(feature = "run")]
 pub mod command;
+
+#[cfg(feature = "run")]
+mod execution_error;
+
+/// Execute one PHP request and collect its buffered result.
+///
+/// The engine must be configured and initialized before this call. For
+/// streaming output, lifecycle hooks, and response sinks, use the engine's
+/// corresponding methods directly.
+///
+/// # Errors
+///
+/// Returns [`ExecutionError::ConcurrentEntry`] when another caller is inside
+/// PHP. Other SAPI execution failures retain their typed source error.
+#[cfg(feature = "run")]
+pub fn run(
+    engine: &Engine,
+    context: execution::ExecutionContext,
+) -> Result<execution::ExecutionResult, ExecutionError> {
+    engine.execute(context).map_err(ExecutionError::from)
+}
 
 #[cfg(feature = "runtime")]
 pub mod runtime {
@@ -155,6 +179,10 @@ pub mod advanced {
             StreamingCallback, StreamingResponseSink, TraceError, TracePatterns,
             validate_ini_directive,
         };
+
+        /// Native PHP function registration through the host's SAPI config.
+        #[cfg(feature = "native-functions")]
+        pub use ripht_php_sapi::native;
     }
 
     /// Validated runtime bundles and worker-launch values.

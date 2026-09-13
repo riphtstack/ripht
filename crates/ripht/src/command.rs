@@ -236,7 +236,7 @@ impl CommandAction {
     /// # Errors
     ///
     /// Returns a typed request or argument error, or `UnsupportedAction` for
-    /// inspection actions without a generic execution implementation.
+    /// help, version, and INI actions that require host policy.
     pub fn prepare(self, working_dir: &Path) -> Result<PreparedCommand, CommandExecutionError> {
         let request = CliRequest::new().with_working_dir(working_dir);
         match self {
@@ -264,7 +264,18 @@ impl CommandAction {
             Self::Lint { path: None } => Ok(PreparedCommand::Native(request.build_lint_stdin())),
             Self::Info => Ok(PreparedCommand::Native(request.build_info())),
             Self::Modules => Ok(PreparedCommand::Native(request.build_modules())),
-            Self::Ini { .. } | Self::Help | Self::Version | Self::Reflection { .. } => {
+            Self::Reflection { target, name } => {
+                let name = command_bytes(name)?;
+
+                if target == ReflectionTarget::ExtensionInfo {
+                    return Ok(PreparedCommand::Native(request.build_module_info(name)));
+                }
+
+                Ok(PreparedCommand::Native(
+                    request.build_inline(reflection_source(target, &name)),
+                ))
+            }
+            Self::Ini { .. } | Self::Help | Self::Version => {
                 Err(CommandExecutionError::UnsupportedAction)
             }
         }
@@ -355,6 +366,40 @@ pub fn exit_code(result: &ExecutionResult) -> u8 {
 
 fn program_bytes(arguments: Vec<OsString>) -> Result<Vec<Vec<u8>>, CommandExecutionError> {
     arguments.into_iter().map(command_bytes).collect()
+}
+
+fn reflection_source(target: ReflectionTarget, name: &[u8]) -> Vec<u8> {
+    let method = target == ReflectionTarget::Function && name.windows(2).any(|pair| pair == b"::");
+    let constructor: &[u8] = match target {
+        ReflectionTarget::Function if method => b"ReflectionMethod",
+        ReflectionTarget::Function => b"ReflectionFunction",
+        ReflectionTarget::Class => b"ReflectionClass",
+        ReflectionTarget::Extension => b"ReflectionExtension",
+        ReflectionTarget::ZendExtension => b"ReflectionZendExtension",
+        ReflectionTarget::ExtensionInfo => unreachable!("module info uses PHP's native printer"),
+    };
+    let mut source = Vec::with_capacity(256 + name.len() * 4);
+    let hex = b"0123456789ABCDEF";
+
+    source.extend_from_slice(br#"$name=""#);
+    for byte in name {
+        source.extend_from_slice(&[
+            b'\\',
+            b'x',
+            hex[(byte >> 4) as usize],
+            hex[(byte & 15) as usize],
+        ]);
+    }
+    source.extend_from_slice(br#""; try { echo new "#);
+    source.extend_from_slice(constructor);
+    if method {
+        source.extend_from_slice(br#"(...explode("::", $name, 2))"#);
+    } else {
+        source.extend_from_slice(br#"($name)"#);
+    }
+    source.extend_from_slice(br#", "\n"; } catch (Throwable $error) { echo "Exception: ", $error->getMessage(), "\n"; exit(1); }"#);
+
+    source
 }
 
 #[cfg(unix)]

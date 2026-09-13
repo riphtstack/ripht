@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <strings.h>
 #include <unistd.h>
 #include <main/php.h>
@@ -13,6 +14,7 @@
 #include <Zend/zend_call_stack.h>
 #include <Zend/zend_execute.h>
 #include <Zend/zend_extensions.h>
+#include <Zend/zend_ini.h>
 
 int ripht_sapi_execute_inline(const char *source, size_t length) {
     zend_result result = FAILURE;
@@ -151,6 +153,33 @@ int ripht_sapi_print_info(void) {
 
     zend_try {
         php_print_info(PHP_INFO_ALL & ~PHP_INFO_CREDITS);
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
+
+int ripht_sapi_print_module_info(const char *name, size_t length) {
+    zend_result result = SUCCESS;
+
+    zend_try {
+        zend_module_entry *module = zend_hash_str_find_ptr_lc(
+            &module_registry,
+            name,
+            length
+        );
+
+        if (module != NULL) {
+            php_info_print_module(module);
+        } else if (length == 4 && memcmp(name, "main", 4) == 0) {
+            display_ini_entries(NULL);
+        } else {
+            zend_printf("Extension '");
+            zend_write(name, length);
+            zend_printf("' not present.\n");
+            EG(exit_status) = 1;
+        }
     } zend_catch {
         result = FAILURE;
     } zend_end_try();

@@ -67,11 +67,11 @@ pub enum ExecutionError {
     )]
     ShutDown,
 
-    /// The call came from the wrong thread — see the crate docs' thread
-    /// model.
+    /// Another caller occupies the engine. The variant name remains for
+    /// compatibility; serialized calls may run on different threads.
     #[error(
-        "PHP call attempted off the initializing thread; non-ZTS PHP keeps request state in \
-         process globals, so dedicate one thread to PHP and route work to it"
+        "PHP call attempted while another caller is inside the engine; non-ZTS PHP \
+         permits one engine call at a time"
     )]
     WrongThread,
 
@@ -224,6 +224,12 @@ impl<'sapi> Executor<'sapi> {
                 CliCommandMode::LintStdin => ffi::ripht_sapi_lint_stdin(),
                 CliCommandMode::Info => ffi::ripht_sapi_print_info(),
                 CliCommandMode::Modules => ffi::ripht_sapi_print_modules(),
+                CliCommandMode::ModuleInfo(name) => {
+                    ffi::ripht_sapi_print_module_info(
+                        name.as_ptr().cast(),
+                        name.len(),
+                    )
+                }
             };
             drop(handoff);
 
