@@ -1,0 +1,5 @@
+[env]
+# The static PHP prefix Consumer stages for its own build. Ripht sits beside the
+# Consumer workspace, so builds, tests and examples link the same PHP Consumer ships.
+RIPHT_PHP_SAPI_PREFIX = { value = "../../Php/Consumer/libs/consumer/.ripht/php", relative = true }
+MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }
