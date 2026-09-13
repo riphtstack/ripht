@@ -28,6 +28,8 @@ pub enum FilesystemKind {
     Deleted,
     /// A path was accessed without a reported mutation.
     Accessed,
+    /// A descriptor opened for writing was closed; mutation is not guaranteed.
+    WriteClosed,
     /// The backend could not classify the operation further.
     Other,
 }
@@ -69,6 +71,9 @@ impl From<notify::Event> for FilesystemEvent {
             EventKind::Modify(notify::event::ModifyKind::Name(_)) => FilesystemKind::Renamed,
             EventKind::Modify(_) => FilesystemKind::Changed,
             EventKind::Remove(_) => FilesystemKind::Deleted,
+            EventKind::Access(notify::event::AccessKind::Close(
+                notify::event::AccessMode::Write,
+            )) => FilesystemKind::WriteClosed,
             EventKind::Access(_) => FilesystemKind::Accessed,
             EventKind::Any | EventKind::Other => FilesystemKind::Other,
         };
@@ -666,6 +671,11 @@ mod tests {
         );
         assert_eq!(access.kind, FilesystemKind::Accessed);
         assert!(access.rescan);
+
+        let write_close = FilesystemEvent::from(notify::Event::new(EventKind::Access(
+            notify::event::AccessKind::Close(notify::event::AccessMode::Write),
+        )));
+        assert_eq!(write_close.kind, FilesystemKind::WriteClosed);
     }
 
     #[test]
