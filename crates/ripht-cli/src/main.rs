@@ -19,6 +19,7 @@ use ripht::advanced::serve::{
     ServeRequest, ServeResolver, ShutdownOutcome, ShutdownRequest, WorkerCount, host_router,
     project_request, serve_router,
 };
+use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
 use ripht::runtime::{ResolvedExtensions, RuntimeProfileMetadata};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
@@ -27,10 +28,6 @@ use tracing_subscriber::EnvFilter;
 
 mod composer;
 
-const DEFAULT_RUNTIME_STORE: &str = ".ripht/runtime/default";
-const DEFAULT_ADDRESS: &str = "127.0.0.1:8080";
-const DEFAULT_DOCUMENT_ROOT: &str = "public";
-const DEFAULT_ENTRY_SCRIPT: &str = "index.php";
 const DEFAULT_PROBE_PATH: &str = "/";
 /// Largest request body this binary accepts.
 ///
@@ -55,6 +52,9 @@ const PROBE_CLEANUP_BUDGET: Duration =
 #[derive(Debug, Parser)]
 #[command(name = "ripht", version, about = "PHP-first application host")]
 struct Cli {
+    /// Configuration file; otherwise discover ripht.toml for this command.
+    #[arg(long, global = true, value_name = "PATH")]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     command: CommandKind,
 }
@@ -77,20 +77,20 @@ struct ServeArgs {
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
     /// Document root relative to the application root.
-    #[arg(long, default_value = DEFAULT_DOCUMENT_ROOT, value_name = "DIR")]
-    document_root: PathBuf,
+    #[arg(long, value_name = "DIR")]
+    document_root: Option<PathBuf>,
     /// Front-controller script relative to the document root.
-    #[arg(long, default_value = DEFAULT_ENTRY_SCRIPT, value_name = "FILE")]
-    entry_script: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    entry_script: Option<PathBuf>,
     /// Runtime store containing `current`.
-    #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
-    runtime_store: PathBuf,
+    #[arg(long)]
+    runtime_store: Option<PathBuf>,
     /// Listener address.
-    #[arg(long, default_value = DEFAULT_ADDRESS)]
-    addr: String,
+    #[arg(long)]
+    addr: Option<String>,
     /// Number of PHP worker processes.
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
-    workers: u32,
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    workers: Option<u32>,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]
     dev: bool,
@@ -115,8 +115,8 @@ enum LogFormat {
 #[derive(Debug, Args)]
 struct RuntimeArgs {
     /// Runtime store containing `current`.
-    #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
-    runtime_store: PathBuf,
+    #[arg(long)]
+    runtime_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -131,8 +131,8 @@ struct ExtArgs {
 #[derive(Debug, Args)]
 struct ExtListArgs {
     /// Runtime store containing `current`.
-    #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
-    runtime_store: PathBuf,
+    #[arg(long)]
+    runtime_store: Option<PathBuf>,
     /// Emit machine-readable output.
     #[arg(long)]
     json: bool,
@@ -141,8 +141,8 @@ struct ExtListArgs {
 #[derive(Debug, Args)]
 struct ExtCheckArgs {
     /// Runtime store containing `current`.
-    #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
-    runtime_store: PathBuf,
+    #[arg(long)]
+    runtime_store: Option<PathBuf>,
     /// Application root containing `composer.json`.
     #[arg(long, default_value = ".")]
     app: PathBuf,
@@ -171,17 +171,17 @@ struct DoctorArgs {
     #[arg(value_name = "APP", default_value = ".")]
     app: PathBuf,
     /// Document root relative to the application root.
-    #[arg(long, default_value = DEFAULT_DOCUMENT_ROOT, value_name = "DIR")]
-    document_root: PathBuf,
+    #[arg(long, value_name = "DIR")]
+    document_root: Option<PathBuf>,
     /// Front-controller script relative to the document root.
-    #[arg(long, default_value = DEFAULT_ENTRY_SCRIPT, value_name = "FILE")]
-    entry_script: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    entry_script: Option<PathBuf>,
     /// Origin-form path used for the application probe.
     #[arg(long, default_value = DEFAULT_PROBE_PATH, value_name = "PATH")]
     probe_path: String,
     /// Runtime store containing `current`.
-    #[arg(long, default_value = DEFAULT_RUNTIME_STORE)]
-    runtime_store: PathBuf,
+    #[arg(long)]
+    runtime_store: Option<PathBuf>,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]
     dev: bool,
@@ -438,11 +438,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
+    let config_file = cli.config;
     match cli.command {
         CommandKind::Serve(args) => {
             init_observability(args.log_format, args.log_level.as_deref())?;
 
-            match run_serve(args) {
+            match run_serve(args, config_file.as_deref()) {
                 Ok(()) => Ok(()),
                 Err(error) => {
                     let error_text = error.to_string().replace(['\r', '\n'], " | ");
@@ -468,10 +469,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn Error>> {
                 }
             }
         }
-        CommandKind::Runtime(args) => run_runtime(*args),
-        CommandKind::Ext(args) => run_ext(args),
-        CommandKind::Doctor(args) => run_doctor(args),
+        CommandKind::Runtime(args) => run_runtime(*args, config_file.as_deref()),
+        CommandKind::Ext(args) => run_ext(args, config_file.as_deref()),
+        CommandKind::Doctor(args) => run_doctor(args, config_file.as_deref()),
     }
+}
+
+fn resolve_config(
+    app_root: &Path,
+    config_file: Option<&Path>,
+    overrides: ConfigOverrides,
+) -> Result<RiphtConfig, Box<dyn Error>> {
+    let invocation_dir = std::env::current_dir()?;
+    Ok(ConfigBuilder::new(app_root, invocation_dir)
+        .config_file(config_file.map(Path::to_path_buf))
+        .environment(std::env::vars_os())
+        .cli(overrides)
+        .build()?)
 }
 
 fn init_observability(
@@ -526,8 +540,25 @@ fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat 
     }
 }
 
-fn run_runtime(args: RuntimeArgs) -> Result<(), Box<dyn Error>> {
-    let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
+fn run_runtime(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let config = resolve_config(
+        &std::env::current_dir()?,
+        config_file,
+        ConfigOverrides {
+            runtime_store: args.runtime_store,
+            ..ConfigOverrides::default()
+        },
+    )
+    .map_err(|error| {
+        command_error(
+            args.json,
+            "runtime",
+            "config_invalid",
+            Some("config"),
+            error.to_string(),
+        )
+    })?;
+    let bundle = RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
         command_error(
             args.json,
             "runtime",
@@ -550,18 +581,36 @@ fn run_runtime(args: RuntimeArgs) -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
-fn run_ext(args: ExtArgs) -> Result<(), Box<dyn Error>> {
+fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     match args.command {
         ExtCommand::List(args) => {
-            let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
+            let config = resolve_config(
+                &std::env::current_dir()?,
+                config_file,
+                ConfigOverrides {
+                    runtime_store: args.runtime_store,
+                    ..ConfigOverrides::default()
+                },
+            )
+            .map_err(|error| {
                 command_error(
                     args.json,
                     "ext.list",
-                    "runtime_load_failed",
-                    None,
+                    "config_invalid",
+                    Some("config"),
                     error.to_string(),
                 )
             })?;
+            let bundle =
+                RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
+                    command_error(
+                        args.json,
+                        "ext.list",
+                        "runtime_load_failed",
+                        None,
+                        error.to_string(),
+                    )
+                })?;
             if args.json {
                 emit_json_response(
                     "ext.list",
@@ -585,15 +634,6 @@ fn run_ext(args: ExtArgs) -> Result<(), Box<dyn Error>> {
             Ok(())
         }
         ExtCommand::Check(args) => {
-            let bundle = RuntimeBundle::load_current(&args.runtime_store).map_err(|error| {
-                command_error(
-                    args.json,
-                    "ext.check",
-                    "runtime_load_failed",
-                    None,
-                    error.to_string(),
-                )
-            })?;
             let app = args.app.canonicalize().map_err(|error| {
                 command_error(
                     args.json,
@@ -603,6 +643,33 @@ fn run_ext(args: ExtArgs) -> Result<(), Box<dyn Error>> {
                     error.to_string(),
                 )
             })?;
+            let config = resolve_config(
+                &app,
+                config_file,
+                ConfigOverrides {
+                    runtime_store: args.runtime_store,
+                    ..ConfigOverrides::default()
+                },
+            )
+            .map_err(|error| {
+                command_error(
+                    args.json,
+                    "ext.check",
+                    "config_invalid",
+                    Some("config"),
+                    error.to_string(),
+                )
+            })?;
+            let bundle =
+                RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
+                    command_error(
+                        args.json,
+                        "ext.check",
+                        "runtime_load_failed",
+                        None,
+                        error.to_string(),
+                    )
+                })?;
             let report = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
             render_composer_check(&report, args.json)
         }
@@ -657,17 +724,28 @@ fn validate_probe_path(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_doctor(args: DoctorArgs) -> Result<(), Box<dyn Error>> {
+fn run_doctor(args: DoctorArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let app = args
         .app
         .canonicalize()
         .map_err(|error| doctor_preflight_error(args.json, "application", error))?;
-    let bundle = RuntimeBundle::load_current(args.runtime_store)
+    let config = resolve_config(
+        &app,
+        config_file,
+        ConfigOverrides {
+            public: args.document_root,
+            entry_script: args.entry_script,
+            runtime_store: args.runtime_store,
+            ..ConfigOverrides::default()
+        },
+    )
+    .map_err(|error| doctor_preflight_error(args.json, "config", error))?;
+    let bundle = RuntimeBundle::load_current(config.runtime_store_path())
         .map_err(|error| doctor_preflight_error(args.json, "runtime", error))?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     validate_probe_path(&args.probe_path)
         .map_err(|error| doctor_preflight_error(args.json, "probe_path", error))?;
-    let resolver_config = application_resolver_config(&args.document_root, &args.entry_script)
+    let resolver_config = application_resolver_config(config.public(), config.entry_script())
         .map_err(|error| doctor_preflight_error(args.json, "resolver", error))?;
     let probe = ServeResolver::new(&app, &resolver_config)
         .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))
@@ -783,9 +861,21 @@ fn doctor_preflight_error(
     format!("runtime doctor {phase} preflight failed: {error}").into()
 }
 
-fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
+fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let app = args.app.canonicalize()?;
-    let bundle = RuntimeBundle::load_current(&args.runtime_store)?;
+    let config = resolve_config(
+        &app,
+        config_file,
+        ConfigOverrides {
+            public: args.document_root,
+            entry_script: args.entry_script,
+            runtime_store: args.runtime_store,
+            address: args.addr,
+            workers: args.workers,
+            ..ConfigOverrides::default()
+        },
+    )?;
+    let bundle = RuntimeBundle::load_current(config.runtime_store_path())?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {
         return Err(Box::new(ServeFailure {
@@ -800,13 +890,19 @@ fn run_serve(args: ServeArgs) -> Result<(), Box<dyn Error>> {
         }));
     }
 
-    let resolver_config = application_resolver_config(&args.document_root, &args.entry_script)?;
+    let resolver_config = application_resolver_config(config.public(), config.entry_script())?;
     let resolver = ServeResolver::new(&app, &resolver_config)?;
     let command = bundle.worker_command(&app)?;
-    let workers = NonZeroU32::new(args.workers).ok_or("workers must be nonzero")?;
-    let config = host_pool_config(workers)?;
+    let workers = config.workers();
+    let pool_config = host_pool_config(workers)?;
     let commands = vec![command; workers.get() as usize];
-    run_async_serve(args.addr, app, resolver, commands, config)
+    run_async_serve(
+        config.address().to_owned(),
+        app,
+        resolver,
+        commands,
+        pool_config,
+    )
 }
 fn run_async_serve(
     address: String,

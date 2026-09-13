@@ -1,0 +1,850 @@
+//! Typed application configuration and its source history.
+
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs;
+use std::io;
+use std::num::NonZeroU32;
+use std::path::{Component, Path, PathBuf};
+
+use thiserror::Error;
+use toml_edit::{Document, Item, Table, Value};
+
+/// One of the five settings accepted by `ripht.toml`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum ConfigKey {
+    /// The public directory below the selected application root.
+    Public,
+    /// The PHP front controller below the public directory.
+    FrontController,
+    /// The runtime bundle directory.
+    RuntimeStore,
+    /// The listening address.
+    Address,
+    /// The number of PHP workers.
+    Workers,
+}
+
+/// The layer that supplied a configuration setting.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigSource {
+    /// Built-in setting.
+    Default,
+    /// `ripht.toml` setting.
+    File,
+    /// Named process environment setting.
+    Environment,
+    /// Explicit command-line flag.
+    Cli,
+    /// Rust builder setting.
+    Builder,
+}
+
+/// A one-based source position in a TOML file.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SourceLocation {
+    /// One-based line number.
+    pub line: usize,
+    /// One-based column number.
+    pub column: usize,
+}
+
+/// A source without its potentially sensitive setting value.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigSourceSite {
+    /// The precedence layer.
+    pub source: ConfigSource,
+    /// The file containing a TOML setting, if applicable.
+    pub file: Option<PathBuf>,
+    /// The position of a TOML setting, if available.
+    pub location: Option<SourceLocation>,
+}
+
+impl ConfigSourceSite {
+    fn new(source: ConfigSource) -> Self {
+        Self {
+            source,
+            file: None,
+            location: None,
+        }
+    }
+
+    fn file(path: &Path, location: Option<SourceLocation>) -> Self {
+        Self {
+            source: ConfigSource::File,
+            file: Some(path.to_path_buf()),
+            location,
+        }
+    }
+}
+
+/// The winning source and every source it replaced, oldest first.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigOrigin {
+    /// The source of the effective setting.
+    pub winner: ConfigSourceSite,
+    /// Sources overridden by the winner or earlier layers.
+    pub overridden: Vec<ConfigSourceSite>,
+}
+
+impl ConfigOrigin {
+    fn default() -> Self {
+        Self {
+            winner: ConfigSourceSite::new(ConfigSource::Default),
+            overridden: Vec::new(),
+        }
+    }
+
+    fn replace(&mut self, winner: ConfigSourceSite) {
+        self.overridden
+            .push(std::mem::replace(&mut self.winner, winner));
+    }
+}
+
+/// A setting that carries provenance without exposing values in `Debug`.
+#[derive(Clone)]
+struct Setting<T> {
+    value: T,
+    origin: ConfigOrigin,
+}
+
+impl<T> Setting<T> {
+    fn new(value: T) -> Self {
+        Self {
+            value,
+            origin: ConfigOrigin::default(),
+        }
+    }
+
+    fn replace(&mut self, value: T, site: ConfigSourceSite) {
+        self.value = value;
+        self.origin.replace(site);
+    }
+}
+
+/// Explicit settings supplied by a command or a Rust builder.
+#[derive(Clone, Default)]
+pub struct ConfigOverrides {
+    /// Application-root-relative public directory.
+    pub public: Option<PathBuf>,
+    /// Application-root-relative front controller.
+    pub front_controller: Option<PathBuf>,
+    /// Public-root-relative script, used by the existing CLI flag.
+    pub entry_script: Option<PathBuf>,
+    /// Runtime bundle directory, relative to the invocation directory when not absolute.
+    pub runtime_store: Option<PathBuf>,
+    /// Listener address.
+    pub address: Option<String>,
+    /// Worker count.
+    pub workers: Option<u32>,
+}
+
+impl fmt::Debug for ConfigOverrides {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConfigOverrides")
+            .field("public", &self.public.is_some())
+            .field("front_controller", &self.front_controller.is_some())
+            .field("entry_script", &self.entry_script.is_some())
+            .field("runtime_store", &self.runtime_store.is_some())
+            .field("address", &self.address.is_some())
+            .field("workers", &self.workers.is_some())
+            .finish()
+    }
+}
+
+/// A rejected configuration document, value, or path.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The selected application root or invocation directory is unavailable.
+    #[error("configuration directory cannot be resolved: {kind:?} ({reason})")]
+    Directory {
+        /// Which directory failed.
+        kind: ConfigDirectory,
+        /// Operating system error category, without a raw path.
+        reason: io::ErrorKind,
+    },
+    /// The selected configuration file cannot be read.
+    #[error("configuration file {file:?} cannot be read ({reason})")]
+    ReadFile {
+        /// Selected file path.
+        file: PathBuf,
+        /// Operating system error category.
+        reason: io::ErrorKind,
+    },
+    /// The TOML syntax is malformed.
+    #[error("configuration file {file:?} has invalid TOML at {location:?}")]
+    MalformedFile {
+        /// Configuration file being parsed.
+        file: PathBuf,
+        /// Position reported by the parser, if available.
+        location: Option<SourceLocation>,
+    },
+    /// The file contains a section or key outside the v1 schema.
+    #[error("configuration file {file:?} has an unknown section or key at {location:?}")]
+    UnknownKey {
+        /// Configuration file being parsed.
+        file: PathBuf,
+        /// Position of the unsupported key.
+        location: Option<SourceLocation>,
+    },
+    /// The file contains a section that is not a TOML table.
+    #[error("configuration section in {file:?} must be a table at {location:?}")]
+    InvalidSection {
+        /// Configuration file being parsed.
+        file: PathBuf,
+        /// Position of the section.
+        location: Option<SourceLocation>,
+    },
+    /// A known setting has the wrong type or an invalid value.
+    #[error("invalid configuration value for {key:?} from {site:?}")]
+    InvalidValue {
+        /// The affected setting.
+        key: ConfigKey,
+        /// The source without its value.
+        site: ConfigSourceSite,
+    },
+    /// A named environment setting was supplied more than once.
+    #[error("environment setting for {key:?} was supplied more than once")]
+    DuplicateEnvironment {
+        /// The repeated setting.
+        key: ConfigKey,
+    },
+    /// The front controller does not lie inside the selected public directory.
+    #[error("front controller must be inside the public directory: {front_controller:?}")]
+    FrontControllerOutsidePublic {
+        /// Source of the selected front controller, without its value.
+        front_controller: ConfigSourceSite,
+    },
+    /// Both script representations were set in one explicit layer.
+    #[error("front controller and entry script cannot be set in the same layer")]
+    ConflictingScripts,
+    /// An absolute or non-UTF-8 runtime path cannot be serialized portably.
+    #[error("configuration setting {key:?} cannot be serialized portably")]
+    NotPortable {
+        /// The affected setting.
+        key: ConfigKey,
+    },
+}
+
+/// A directory required to resolve configuration.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigDirectory {
+    /// Selected application root.
+    Application,
+    /// Command invocation directory.
+    Invocation,
+}
+
+/// Immutable, validated configuration for one selected application root.
+#[derive(Clone)]
+pub struct RiphtConfig {
+    app_root: PathBuf,
+    public: Setting<PathBuf>,
+    front_controller: Setting<PathBuf>,
+    runtime_store: Setting<PathBuf>,
+    runtime_store_path: PathBuf,
+    address: Setting<String>,
+    workers: Setting<NonZeroU32>,
+}
+
+impl fmt::Debug for RiphtConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RiphtConfig")
+            .field("public", &self.public.origin)
+            .field("front_controller", &self.front_controller.origin)
+            .field("runtime_store", &self.runtime_store.origin)
+            .field("address", &self.address.origin)
+            .field("workers", &self.workers.origin)
+            .finish()
+    }
+}
+
+impl RiphtConfig {
+    /// Returns the canonical selected application root.
+    pub fn app_root(&self) -> &Path {
+        &self.app_root
+    }
+
+    /// Returns the public directory relative to the application root.
+    pub fn public(&self) -> &Path {
+        &self.public.value
+    }
+
+    /// Returns the front controller relative to the application root.
+    pub fn front_controller(&self) -> &Path {
+        &self.front_controller.value
+    }
+
+    /// Returns the front controller relative to the public directory.
+    pub fn entry_script(&self) -> &Path {
+        if self.public.value == Path::new(".") {
+            return &self.front_controller.value;
+        }
+        self.front_controller
+            .value
+            .strip_prefix(&self.public.value)
+            .expect("validated front controller is inside public")
+    }
+
+    /// Returns the runtime store relative to its source directory, or absolute.
+    pub fn runtime_store_path(&self) -> &Path {
+        &self.runtime_store_path
+    }
+
+    /// Returns the listener address.
+    pub fn address(&self) -> &str {
+        &self.address.value
+    }
+
+    /// Returns the nonzero worker count.
+    pub fn workers(&self) -> NonZeroU32 {
+        self.workers.value
+    }
+
+    /// Returns the winning source and overridden-source history for one setting.
+    pub fn origin(&self, key: ConfigKey) -> &ConfigOrigin {
+        match key {
+            ConfigKey::Public => &self.public.origin,
+            ConfigKey::FrontController => &self.front_controller.origin,
+            ConfigKey::RuntimeStore => &self.runtime_store.origin,
+            ConfigKey::Address => &self.address.origin,
+            ConfigKey::Workers => &self.workers.origin,
+        }
+    }
+
+    /// Serializes only portable setting values, without roots or source metadata.
+    pub fn to_toml_string(&self) -> Result<String, ConfigError> {
+        let public = portable_path(&self.public.value, ConfigKey::Public)?;
+        let front_controller =
+            portable_path(&self.front_controller.value, ConfigKey::FrontController)?;
+        let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::RuntimeStore)?;
+
+        Ok(format!(
+            "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n",
+            Value::from(public),
+            Value::from(front_controller),
+            Value::from(runtime_store),
+            Value::from(self.address.value.as_str()),
+            self.workers.value,
+        ))
+    }
+}
+
+/// Builds configuration through defaults, file, environment, CLI, and Rust overrides.
+pub struct ConfigBuilder {
+    app_root: PathBuf,
+    invocation_dir: PathBuf,
+    config_file: Option<PathBuf>,
+    environment: Vec<(OsString, OsString)>,
+    cli: ConfigOverrides,
+    builder: ConfigOverrides,
+}
+
+impl ConfigBuilder {
+    /// Selects the application root and the command invocation directory.
+    pub fn new(app_root: impl Into<PathBuf>, invocation_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            app_root: app_root.into(),
+            invocation_dir: invocation_dir.into(),
+            config_file: None,
+            environment: Vec::new(),
+            cli: ConfigOverrides::default(),
+            builder: ConfigOverrides::default(),
+        }
+    }
+
+    /// Selects a required file relative to the invocation directory; `None` discovers an optional file.
+    pub fn config_file(mut self, path: Option<PathBuf>) -> Self {
+        self.config_file = path;
+        self
+    }
+
+    /// Supplies the named process environment for deterministic resolution.
+    pub fn environment(mut self, values: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
+        self.environment = values.into_iter().collect();
+        self
+    }
+
+    /// Supplies only explicitly present command-line flags.
+    pub fn cli(mut self, overrides: ConfigOverrides) -> Self {
+        self.cli = overrides;
+        self
+    }
+
+    /// Supplies the highest-precedence Rust settings.
+    pub fn builder(mut self, overrides: ConfigOverrides) -> Self {
+        self.builder = overrides;
+        self
+    }
+
+    /// Validates every layer and produces an immutable configuration.
+    pub fn build(self) -> Result<RiphtConfig, ConfigError> {
+        let invocation_dir = resolve_directory(&self.invocation_dir, ConfigDirectory::Invocation)?;
+        let app_root = resolve_directory(
+            &resolve_from(&invocation_dir, &self.app_root),
+            ConfigDirectory::Application,
+        )?;
+        let path = self
+            .config_file
+            .as_ref()
+            .map(|path| resolve_from(&invocation_dir, path))
+            .unwrap_or_else(|| app_root.join("ripht.toml"));
+
+        let mut settings = Settings::default();
+        let has_file = match fs::symlink_metadata(&path) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound && self.config_file.is_none() => {
+                false
+            }
+            Err(error) => {
+                return Err(ConfigError::ReadFile {
+                    file: path,
+                    reason: error.kind(),
+                });
+            }
+        };
+        if has_file {
+            let contents = fs::read_to_string(&path).map_err(|error| ConfigError::ReadFile {
+                file: path.clone(),
+                reason: error.kind(),
+            })?;
+            let file = parse_file(&contents, &path)?;
+            settings.apply_file(file, &path)?;
+            settings.validate_paths()?;
+        }
+
+        settings.apply_environment(self.environment)?;
+        settings.apply_overrides(self.cli, ConfigSource::Cli)?;
+        settings.apply_overrides(self.builder, ConfigSource::Builder)?;
+        settings.validate_paths()?;
+
+        let runtime_store_path = if settings.runtime_store.value.is_absolute() {
+            settings.runtime_store.value.clone()
+        } else {
+            let base = settings
+                .runtime_store
+                .origin
+                .winner
+                .file
+                .as_ref()
+                .and_then(|file| file.parent())
+                .unwrap_or(&invocation_dir);
+            base.join(&settings.runtime_store.value)
+        };
+
+        Ok(RiphtConfig {
+            app_root,
+            public: settings.public,
+            front_controller: settings.front_controller,
+            runtime_store: settings.runtime_store,
+            runtime_store_path,
+            address: settings.address,
+            workers: settings.workers,
+        })
+    }
+}
+
+struct Settings {
+    public: Setting<PathBuf>,
+    front_controller: Setting<PathBuf>,
+    runtime_store: Setting<PathBuf>,
+    address: Setting<String>,
+    workers: Setting<NonZeroU32>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            public: Setting::new(PathBuf::from("public")),
+            front_controller: Setting::new(PathBuf::from("public/index.php")),
+            runtime_store: Setting::new(PathBuf::from(".ripht/runtime/default")),
+            address: Setting::new(String::from("127.0.0.1:8080")),
+            workers: Setting::new(NonZeroU32::MIN),
+        }
+    }
+}
+
+impl Settings {
+    fn apply_file(&mut self, file: Vec<FileSetting>, path: &Path) -> Result<(), ConfigError> {
+        for setting in file {
+            let site = ConfigSourceSite::file(path, setting.location);
+            match setting.value {
+                FileValue::Public(value) => self.set_public(value, site)?,
+                FileValue::FrontController(value) => self.set_front_controller(value, site)?,
+                FileValue::RuntimeStore(value) => self.set_runtime_store(value, site)?,
+                FileValue::Address(value) => self.set_address(value, site)?,
+                FileValue::Workers(value) => self.set_workers(value, site)?,
+            }
+        }
+
+        Ok(())
+    }
+
+    fn apply_environment(
+        &mut self,
+        environment: Vec<(OsString, OsString)>,
+    ) -> Result<(), ConfigError> {
+        let mut seen = HashSet::new();
+        for (name, value) in environment {
+            let Some(key) = environment_key(&name) else {
+                continue;
+            };
+            if !seen.insert(key) {
+                return Err(ConfigError::DuplicateEnvironment { key });
+            }
+
+            let site = ConfigSourceSite::new(ConfigSource::Environment);
+            match key {
+                ConfigKey::Public => self.set_public(PathBuf::from(value), site)?,
+                ConfigKey::FrontController => {
+                    self.set_front_controller(PathBuf::from(value), site)?
+                }
+                ConfigKey::RuntimeStore => self.set_runtime_store(PathBuf::from(value), site)?,
+                ConfigKey::Address => {
+                    self.set_address(os_string(value, ConfigKey::Address, &site)?, site)?
+                }
+                ConfigKey::Workers => {
+                    let workers = os_string(value, ConfigKey::Workers, &site)?
+                        .parse()
+                        .map_err(|_| invalid(ConfigKey::Workers, &site))?;
+                    self.set_workers(workers, site)?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn apply_overrides(
+        &mut self,
+        overrides: ConfigOverrides,
+        source: ConfigSource,
+    ) -> Result<(), ConfigError> {
+        if overrides.front_controller.is_some() && overrides.entry_script.is_some() {
+            return Err(ConfigError::ConflictingScripts);
+        }
+
+        let site = ConfigSourceSite::new(source);
+        if let Some(value) = overrides.public {
+            self.set_public(value, site.clone())?;
+        }
+        if let Some(value) = overrides.front_controller {
+            self.set_front_controller(value, site.clone())?;
+        }
+        if let Some(value) = overrides.entry_script {
+            if !valid_script_path(&value) {
+                return Err(invalid(ConfigKey::FrontController, &site));
+            }
+            self.set_front_controller(self.public.value.join(value), site.clone())?;
+        }
+        if let Some(value) = overrides.runtime_store {
+            self.set_runtime_store(value, site.clone())?;
+        }
+        if let Some(value) = overrides.address {
+            self.set_address(value, site.clone())?;
+        }
+        if let Some(value) = overrides.workers {
+            self.set_workers(value, site)?;
+        }
+
+        Ok(())
+    }
+
+    fn set_public(&mut self, value: PathBuf, site: ConfigSourceSite) -> Result<(), ConfigError> {
+        if !valid_relative_path(&value) {
+            return Err(invalid(ConfigKey::Public, &site));
+        }
+        let value = normalized_relative_path(&value);
+        if self.front_controller.origin.winner.source == ConfigSource::Default {
+            self.front_controller.value = normalized_relative_path(&value.join("index.php"));
+        }
+        self.public.replace(value, site);
+        Ok(())
+    }
+
+    fn set_front_controller(
+        &mut self,
+        value: PathBuf,
+        site: ConfigSourceSite,
+    ) -> Result<(), ConfigError> {
+        if !valid_script_path(&value) {
+            return Err(invalid(ConfigKey::FrontController, &site));
+        }
+        self.front_controller
+            .replace(normalized_relative_path(&value), site);
+        Ok(())
+    }
+
+    fn set_runtime_store(
+        &mut self,
+        value: PathBuf,
+        site: ConfigSourceSite,
+    ) -> Result<(), ConfigError> {
+        if value.as_os_str().is_empty() || value.as_os_str().as_encoded_bytes().contains(&0) {
+            return Err(invalid(ConfigKey::RuntimeStore, &site));
+        }
+        self.runtime_store.replace(value, site);
+        Ok(())
+    }
+
+    fn set_address(&mut self, value: String, site: ConfigSourceSite) -> Result<(), ConfigError> {
+        if !valid_address(&value) {
+            return Err(invalid(ConfigKey::Address, &site));
+        }
+        self.address.replace(value, site);
+        Ok(())
+    }
+
+    fn set_workers(&mut self, value: u32, site: ConfigSourceSite) -> Result<(), ConfigError> {
+        let Some(value) = NonZeroU32::new(value) else {
+            return Err(invalid(ConfigKey::Workers, &site));
+        };
+        self.workers.replace(value, site);
+        Ok(())
+    }
+
+    fn validate_paths(&self) -> Result<(), ConfigError> {
+        let script = if self.public.value == Path::new(".") {
+            Some(self.front_controller.value.as_path())
+        } else {
+            self.front_controller
+                .value
+                .strip_prefix(&self.public.value)
+                .ok()
+        };
+        if !script.is_some_and(valid_script_path) {
+            return Err(ConfigError::FrontControllerOutsidePublic {
+                front_controller: self.front_controller.origin.winner.clone(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+struct FileSetting {
+    value: FileValue,
+    location: Option<SourceLocation>,
+}
+
+enum FileValue {
+    Public(PathBuf),
+    FrontController(PathBuf),
+    RuntimeStore(PathBuf),
+    Address(String),
+    Workers(u32),
+}
+
+fn parse_file(contents: &str, path: &Path) -> Result<Vec<FileSetting>, ConfigError> {
+    let document =
+        Document::parse(contents.to_owned()).map_err(|error| ConfigError::MalformedFile {
+            file: path.to_path_buf(),
+            location: error.span().map(|span| locate(contents, span.start)),
+        })?;
+    let mut settings = Vec::new();
+    for (section, item) in document.iter() {
+        if !matches!(section, "app" | "runtime" | "serve") {
+            return Err(ConfigError::UnknownKey {
+                file: path.to_path_buf(),
+                location: key_location(document.as_table(), section, contents),
+            });
+        }
+        let table = item.as_table().ok_or_else(|| ConfigError::InvalidSection {
+            file: path.to_path_buf(),
+            location: item.span().map(|span| locate(contents, span.start)),
+        })?;
+        parse_section(section, table, contents, path, &mut settings)?;
+    }
+
+    Ok(settings)
+}
+
+fn parse_section(
+    section: &str,
+    table: &Table,
+    contents: &str,
+    path: &Path,
+    settings: &mut Vec<FileSetting>,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let location = item
+            .span()
+            .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
+            .map(|span| locate(contents, span.start));
+        let key = match (section, name) {
+            ("app", "public") => ConfigKey::Public,
+            ("app", "front_controller") => ConfigKey::FrontController,
+            ("runtime", "store") => ConfigKey::RuntimeStore,
+            ("serve", "address") => ConfigKey::Address,
+            ("serve", "workers") => ConfigKey::Workers,
+            _ => {
+                return Err(ConfigError::UnknownKey {
+                    file: path.to_path_buf(),
+                    location: key_location(table, name, contents),
+                });
+            }
+        };
+        let source = ConfigSourceSite::file(path, location);
+        let value = match key {
+            ConfigKey::Public => FileValue::Public(PathBuf::from(string_item(item, key, &source)?)),
+            ConfigKey::FrontController => {
+                FileValue::FrontController(PathBuf::from(string_item(item, key, &source)?))
+            }
+            ConfigKey::RuntimeStore => {
+                FileValue::RuntimeStore(PathBuf::from(string_item(item, key, &source)?))
+            }
+            ConfigKey::Address => FileValue::Address(string_item(item, key, &source)?.to_owned()),
+            ConfigKey::Workers => {
+                let number = item.as_integer().ok_or_else(|| invalid(key, &source))?;
+                FileValue::Workers(u32::try_from(number).map_err(|_| invalid(key, &source))?)
+            }
+        };
+        settings.push(FileSetting { value, location });
+    }
+
+    Ok(())
+}
+
+fn string_item<'a>(
+    item: &'a Item,
+    key: ConfigKey,
+    source: &ConfigSourceSite,
+) -> Result<&'a str, ConfigError> {
+    item.as_str().ok_or_else(|| invalid(key, source))
+}
+
+fn key_location(table: &Table, key: &str, contents: &str) -> Option<SourceLocation> {
+    table
+        .get_key_value(key)
+        .and_then(|(key, _)| key.span())
+        .map(|span| locate(contents, span.start))
+}
+
+fn locate(contents: &str, offset: usize) -> SourceLocation {
+    let before = &contents[..offset];
+    SourceLocation {
+        line: before.bytes().filter(|byte| *byte == b'\n').count() + 1,
+        column: before
+            .rsplit('\n')
+            .next()
+            .unwrap_or_default()
+            .chars()
+            .count()
+            + 1,
+    }
+}
+
+fn os_string(
+    value: OsString,
+    key: ConfigKey,
+    source: &ConfigSourceSite,
+) -> Result<String, ConfigError> {
+    value.into_string().map_err(|_| invalid(key, source))
+}
+
+fn environment_key(name: &OsStr) -> Option<ConfigKey> {
+    match name.to_str()? {
+        "RIPHT_APP_PUBLIC" => Some(ConfigKey::Public),
+        "RIPHT_APP_FRONT_CONTROLLER" => Some(ConfigKey::FrontController),
+        "RIPHT_RUNTIME_STORE" => Some(ConfigKey::RuntimeStore),
+        "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),
+        "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
+        _ => None,
+    }
+}
+
+fn valid_relative_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    !bytes.contains(&0)
+        && !bytes.contains(&b'\\')
+        && !windows_drive_prefix(bytes)
+        && !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+}
+
+fn valid_script_path(path: &Path) -> bool {
+    valid_relative_path(path)
+        && path
+            .components()
+            .any(|component| matches!(component, Component::Normal(_)))
+}
+
+fn normalized_relative_path(path: &Path) -> PathBuf {
+    let result = path
+        .components()
+        .filter(|component| matches!(component, Component::Normal(_)))
+        .collect::<PathBuf>();
+    if result.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        result
+    }
+}
+
+fn valid_address(address: &str) -> bool {
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    let host = if host.starts_with('[') && host.ends_with(']') {
+        &host[1..host.len() - 1]
+    } else if host.contains([':', '[', ']']) {
+        return false;
+    } else {
+        host
+    };
+
+    !host.is_empty()
+        && !host.chars().any(char::is_whitespace)
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
+}
+
+fn portable_path(path: &Path, key: ConfigKey) -> Result<&str, ConfigError> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if path.is_absolute() || bytes.contains(&b'\\') || windows_drive_prefix(bytes) {
+        return Err(ConfigError::NotPortable { key });
+    }
+    path.to_str().ok_or(ConfigError::NotPortable { key })
+}
+
+fn windows_drive_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn resolve_directory(path: &Path, kind: ConfigDirectory) -> Result<PathBuf, ConfigError> {
+    let path = path
+        .canonicalize()
+        .map_err(|error| ConfigError::Directory {
+            kind,
+            reason: error.kind(),
+        })?;
+    if !path.is_dir() {
+        return Err(ConfigError::Directory {
+            kind,
+            reason: io::ErrorKind::NotADirectory,
+        });
+    }
+
+    Ok(path)
+}
+
+fn resolve_from(base: &Path, path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    }
+}
+
+fn invalid(key: ConfigKey, source: &ConfigSourceSite) -> ConfigError {
+    ConfigError::InvalidValue {
+        key,
+        site: source.clone(),
+    }
+}

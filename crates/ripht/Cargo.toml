@@ -49,6 +49,10 @@ name = "application_plan"
 required-features = ["app"]
 
 [[example]]
+name = "configuration"
+required-features = ["app"]
+
+[[example]]
 name = "inspect_source"
 required-features = ["app", "ast"]
 

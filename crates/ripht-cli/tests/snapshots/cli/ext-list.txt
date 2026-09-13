@@ -3,6 +3,7 @@ List extensions recorded in the runtime profile
 Usage: ripht ext list [OPTIONS]
 
 Options:
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
       --json                           Emit machine-readable output
   -h, --help                           Print help

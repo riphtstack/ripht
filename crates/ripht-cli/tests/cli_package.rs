@@ -440,6 +440,91 @@ fn doctor_json_executes_the_application_probe() {
 
 #[cfg(unix)]
 #[test]
+fn doctor_uses_project_config_then_environment_then_one_run_flag() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle(&generation);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("web")).unwrap();
+    fs::write(app.join("web/app.php"), "<?php echo 'ok';").unwrap();
+    fs::write(
+        app.join("ripht.toml"),
+        "[app]\npublic = \"web\"\nfront_controller = \"web/app.php\"\n[runtime]\nstore = \"../runtime/default\"\n[serve]\naddress = \"127.0.0.1:0\"\nworkers = 1\n",
+    )
+    .unwrap();
+
+    let probe = |environment_entry: Option<&str>, flag_entry: Option<&str>, success: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_ripht"));
+        command
+            .args(["doctor", "--json", "--probe-path", "/missing"])
+            .arg(&app)
+            .env("RIPHT_SMOKE_RUNTIME_FINGERPRINT", "sha256:runtime")
+            .env("RIPHT_SMOKE_RUNTIME_PHP_VERSION", "8.5.0")
+            .env_remove("RIPHT_APP_PUBLIC")
+            .env_remove("RIPHT_APP_FRONT_CONTROLLER")
+            .env_remove("RIPHT_RUNTIME_STORE")
+            .env_remove("RIPHT_SERVE_ADDRESS")
+            .env_remove("RIPHT_SERVE_WORKERS");
+        if let Some(entry) = environment_entry {
+            command.env("RIPHT_APP_FRONT_CONTROLLER", entry);
+        }
+        if let Some(entry) = flag_entry {
+            command.args(["--entry-script", entry]);
+        }
+
+        let output = command.output().unwrap();
+        assert_eq!(
+            output.status.success(),
+            success,
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        json_report(&output, "doctor", success)
+    };
+
+    assert_eq!(
+        probe(None, None, true)["data"]["application_probe"]["status"],
+        200
+    );
+    let invalid = probe(Some("web/absent.php"), None, false);
+    assert_eq!(invalid["data"]["application_probe"]["outcome"], "failed");
+    assert_eq!(invalid["data"]["application_probe"]["phase"], "resolver");
+    assert_eq!(
+        probe(Some("web/absent.php"), Some("app.php"), true)["data"]["application_probe"]["status"],
+        200
+    );
+}
+
+#[test]
+fn unknown_config_key_fails_before_runtime_loading_without_echoing_its_value() {
+    let temp = tempdir().unwrap();
+    let config = temp.path().join("ripht.toml");
+    fs::write(
+        &config,
+        "[runtime]\nsecret = \"private-config-value-48291\"\n",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["runtime", "--json", "--config"])
+        .arg(&config)
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let report = json_report(&output, "runtime", false);
+    assert_eq!(report["error"]["code"], "config_invalid");
+    assert_eq!(report["error"]["phase"], "config");
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("private-config-value-48291"));
+}
+
+#[cfg(unix)]
+#[test]
 fn doctor_json_reports_preflight_failures_as_json() {
     let temp = tempdir().unwrap();
     let app = temp.path().join("app");
@@ -834,27 +919,27 @@ fn serve_binds_before_starting_workers() {
 
 #[cfg(unix)]
 #[test]
-fn serve_handles_sigterm_with_graceful_worker_shutdown() {
+fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
     let generation = store.join("generations/one");
     fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
+    let worker_marker = temp.path().join("worker-started.log");
+    write_bundle_with_worker_marker(&generation, Some(&worker_marker));
     std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
     fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(
+        app.join("ripht.toml"),
+        "[runtime]\nstore = '../runtime/default'\n[serve]\naddress = '127.0.0.1:0'\nworkers = 2\n",
+    )
+    .unwrap();
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_ripht"))
-        .args([
-            "serve",
-            "--runtime-store",
-            store.to_str().unwrap(),
-            "--addr",
-            "127.0.0.1:0",
-            app.to_str().unwrap(),
-        ])
+        .arg("serve")
+        .arg(&app)
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
@@ -881,6 +966,10 @@ fn serve_handles_sigterm_with_graceful_worker_shutdown() {
 
     let status = child.wait().unwrap();
     assert!(status.success(), "serve exited with {status}");
+    assert_eq!(
+        fs::read_to_string(worker_marker).unwrap().lines().count(),
+        2
+    );
 }
 
 #[cfg(unix)]

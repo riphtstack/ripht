@@ -3,6 +3,7 @@ Inspect the selected PHP runtime bundle
 Usage: ripht runtime [OPTIONS]
 
 Options:
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
       --json                           Emit machine-readable output
   -h, --help                           Print help

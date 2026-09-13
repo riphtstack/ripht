@@ -32,6 +32,15 @@ pub mod app {
     };
 }
 
+/// Typed application and host configuration with per-key provenance.
+#[cfg(feature = "app")]
+pub mod config {
+    pub use ripht_app::{
+        ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
+        ConfigSource, ConfigSourceSite, RiphtConfig, SourceLocation,
+    };
+}
+
 /// Stable immutable environment values, provenance, and diagnostics.
 #[cfg(feature = "env")]
 pub mod environment {

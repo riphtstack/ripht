@@ -2,7 +2,9 @@ use std::path::Path;
 
 use thiserror::Error;
 
-use crate::{ConsoleEntrypoint, Environment, ProjectDescriptor, ProjectRoot, WebEntrypoint};
+use crate::{
+    ConsoleEntrypoint, Environment, ProjectDescriptor, ProjectRoot, RiphtConfig, WebEntrypoint,
+};
 
 /// An immutable identity for the PHP runtime selected by a host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -117,6 +119,7 @@ pub struct ApplicationPlan {
     environment: Environment,
     runtime: RuntimeIdentity,
     source: Option<SourceIdentity>,
+    config: Option<RiphtConfig>,
 }
 
 impl ApplicationPlan {
@@ -131,6 +134,7 @@ impl ApplicationPlan {
             environment,
             runtime,
             source: None,
+            config: None,
         }
     }
 
@@ -144,6 +148,20 @@ impl ApplicationPlan {
         }
 
         self.source = Some(source);
+
+        Ok(self)
+    }
+
+    /// Attaches configuration selected for this exact canonical project root.
+    pub fn with_config(mut self, config: RiphtConfig) -> Result<Self, PlanError> {
+        if self.config.is_some() {
+            return Err(PlanError::ConfigAlreadyAttached);
+        }
+        if config.app_root() != self.descriptor.root().path() {
+            return Err(PlanError::ConfigRootMismatch);
+        }
+
+        self.config = Some(config);
 
         Ok(self)
     }
@@ -166,6 +184,11 @@ impl ApplicationPlan {
     /// Returns a source-index identity when one was explicitly attached.
     pub fn source(&self) -> Option<&SourceIdentity> {
         self.source.as_ref()
+    }
+
+    /// Returns the matching immutable configuration when explicitly attached.
+    pub fn config(&self) -> Option<&RiphtConfig> {
+        self.config.as_ref()
     }
 
     /// Requires a structurally discovered console entrypoint.
@@ -211,6 +234,12 @@ pub enum PlanError {
     /// The plan already has a source-index identity.
     #[error("application plan already has a source index identity")]
     SourceAlreadyAttached,
+    /// The configuration belongs to a different canonical project root.
+    #[error("configuration root does not match the application project root")]
+    ConfigRootMismatch,
+    /// The plan already has configuration attached.
+    #[error("application plan already has configuration")]
+    ConfigAlreadyAttached,
     /// The project has no discovered PHP console script.
     #[error("project has no discovered PHP console entrypoint")]
     MissingConsoleEntrypoint,

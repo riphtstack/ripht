@@ -6,10 +6,11 @@ Arguments:
   [APP]  Application root containing `composer.json` [default: .]
 
 Options:
-      --document-root <DIR>            Document root relative to the application root [default: public]
-      --entry-script <FILE>            Front-controller script relative to the document root [default: index.php]
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --document-root <DIR>            Document root relative to the application root
+      --entry-script <FILE>            Front-controller script relative to the document root
       --probe-path <PATH>              Origin-form path used for the application probe [default: /]
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
       --dev                            Include Composer require-dev platform requirements
       --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
       --json                           Emit machine-readable output

@@ -1,6 +1,6 @@
 PHP-first application host
 
-Usage: ripht <COMMAND>
+Usage: ripht [OPTIONS] <COMMAND>
 
 Commands:
   serve    Serve a PHP application
@@ -10,5 +10,6 @@ Commands:
   help     Print this message or the help of the given subcommand(s)
 
 Options:
-  -h, --help     Print help
-  -V, --version  Print version
+      --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
+  -h, --help           Print help
+  -V, --version        Print version

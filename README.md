@@ -382,6 +382,34 @@ requirements, starts one bounded probe worker, requests the configured path,
 and reports cleanup. `serve` uses a fixed worker pool and the same validated
 request resolver.
 
+`serve`, `doctor`, and `ext check` read an optional `ripht.toml` from the
+application root. `runtime` and `ext list` read it from the current directory.
+Use `--config PATH` to select a required file explicitly:
+
+```toml
+[app]
+public = "public"
+front_controller = "public/index.php"
+
+[runtime]
+store = ".ripht/runtime/default"
+
+[serve]
+address = "127.0.0.1:8080"
+workers = 1
+```
+
+File paths for `public` and `front_controller` are relative to the application
+root; `store` is relative to the configuration file. `RIPHT_APP_PUBLIC`,
+`RIPHT_APP_FRONT_CONTROLLER`, `RIPHT_RUNTIME_STORE`, `RIPHT_SERVE_ADDRESS`,
+and `RIPHT_SERVE_WORKERS` override the file.
+Explicit command flags override those values for one invocation. Rust callers
+can use `ripht::config::ConfigBuilder` and inspect each value's source:
+
+```bash
+cargo run -p ripht --example configuration --no-default-features --features app -- .
+```
+
 There is no runtime build, download, install, or update command yet.
 
 ## Workspace map
@@ -390,6 +418,7 @@ There is no runtime build, download, install, or update command yet.
 crates/
 ├── ripht/                    public Rust facade and examples
 ├── ripht-cli/                installed `ripht` command
+├── ripht-app/                application plans and typed configuration
 ├── ripht-runtime-manifest/   runtime identity and static-link contract
 ├── ripht-php-protocol/       dependency-light worker protocol
 ├── ripht-php-ast/            PHP parsing and immutable source indexes

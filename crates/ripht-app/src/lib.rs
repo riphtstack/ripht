@@ -3,6 +3,7 @@
 //! PHP application discovery without starting the PHP engine.
 
 mod composer;
+mod config;
 mod descriptor;
 mod entrypoint;
 mod environment;
@@ -18,6 +19,10 @@ use std::path::{Path, PathBuf};
 
 pub use composer::{
     ComposerAutoload, ComposerPath, ComposerProject, Psr0Root, Psr4Root, parse_composer,
+};
+pub use config::{
+    ConfigBuilder, ConfigDirectory, ConfigError, ConfigKey, ConfigOrigin, ConfigOverrides,
+    ConfigSource, ConfigSourceSite, RiphtConfig, SourceLocation,
 };
 pub use descriptor::ProjectDescriptor;
 pub use entrypoint::{

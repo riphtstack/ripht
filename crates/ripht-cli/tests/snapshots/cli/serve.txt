@@ -6,11 +6,12 @@ Arguments:
   [APP]  Application root containing the configured document root and entry script [default: .]
 
 Options:
-      --document-root <DIR>            Document root relative to the application root [default: public]
-      --entry-script <FILE>            Front-controller script relative to the document root [default: index.php]
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current` [default: .ripht/runtime/default]
-      --addr <ADDR>                    Listener address [default: 127.0.0.1:8080]
-      --workers <WORKERS>              Number of PHP worker processes [default: 1]
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --document-root <DIR>            Document root relative to the application root
+      --entry-script <FILE>            Front-controller script relative to the document root
+      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
+      --addr <ADDR>                    Listener address
+      --workers <WORKERS>              Number of PHP worker processes
       --dev                            Include Composer require-dev platform requirements
       --composer-bin <PATH>            Composer executable or PHAR used for the application platform check
       --log-format <LOG_FORMAT>        Log output format; auto uses compact output on a TTY and JSON otherwise [default: auto] [possible values: auto, compact, json]
