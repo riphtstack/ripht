@@ -142,8 +142,8 @@ body, PHP exit status, and diagnostics.
 
 | Feature | What enters through `ripht` | Static PHP needed to build |
 |---|---|---:|
-| default | `ast` + `env` + `run` + `runtime` | Yes |
-| `app` | Composer project metadata and structural entrypoint discovery | No |
+| default | `app` + `ast` + `env` + `run` + `runtime` | Yes |
+| `app` | Composer project discovery, immutable application plans, and environment resolution | No |
 | `ast` | Typed PHP parsing, immutable project indexes, and source queries | No |
 | `env` | Immutable OS-native environment resolution, provenance, selection, and redaction | No |
 | `run` | Embedded PHP execution | Yes |
@@ -173,6 +173,7 @@ All public examples live under `crates/ripht/examples` and import only the
 | Example | What it demonstrates | Command |
 |---|---|---|
 | [`discover_app`](crates/ripht/examples/discover_app.rs) | Composer metadata and structural entrypoint discovery without PHP | `cargo run -p ripht --example discover_app --no-default-features --features app --locked --offline` |
+| [`application_plan`](crates/ripht/examples/application_plan.rs) | Immutable project, environment, and runtime identity without PHP | `cargo run -p ripht --example application_plan --no-default-features --features app --locked --offline` |
 | [`inspect_source`](crates/ripht/examples/inspect_source.rs) | Typed source indexing and advanced caller-owned analysis policy without PHP | `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline` |
 | [`resolve_environment`](crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
 | [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
@@ -182,8 +183,11 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
 | [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::internals` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 
+`application_plan` uses an empty-byte fixture digest. Production callers must
+derive the runtime fingerprint from their selected runtime artifacts.
+
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
-`inspect_source`, `resolve_environment`, and `runtime_profile`. Each command starts its own process.
+`application_plan`, `inspect_source`, `resolve_environment`, and `runtime_profile`. Each command starts its own process.
 Within one process, do not overlap PHP requests.
 
 ## Move a response into your transport
@@ -220,7 +224,8 @@ owning crates.
 | Path | Current responsibility |
 |---|---|
 | `ripht::App` | Composer application discovery without starting PHP |
-| `ripht::app` | Project descriptors, Composer metadata, entrypoints, requirements, and discovery facts |
+| `ripht::ApplicationPlan` | Immutable project, environment, and runtime identity before PHP starts |
+| `ripht::app` | Project descriptors, entrypoints, runtime and source identities, typed plan errors, and Composer discovery facts |
 | `ripht::SourceIntelligence` | PHP parsing and immutable project indexing without starting PHP |
 | `ripht::ast` | Typed source records, queries, index snapshots, and errors |
 | `ripht::Environment` | Immutable effective environment values with assignment history and provenance |
@@ -428,9 +433,9 @@ cargo doc -p ripht --all-features --locked --offline --no-deps
 ## Status and licensing
 
 The workspace is in active migration. The facade, CLI, runtime metadata,
-source intelligence, execution, serving, and worker surfaces described here
-exist in the current source; application planning, runtime
-construction/installation, stable Process Events, and the final package
+source intelligence, application planning, execution, serving, and worker surfaces
+described here exist in the current source; runtime construction/installation,
+stable Process Events, and the final package
 surface remain roadmap work.
 
 Ripht's Rust crates declare the MIT license. This repository does not currently

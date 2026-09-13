@@ -8,6 +8,7 @@ mod entrypoint;
 mod environment;
 mod error;
 mod fingerprint;
+mod plan;
 mod project;
 mod redaction;
 mod requirement;
@@ -30,6 +31,7 @@ pub use environment::{
 };
 pub use error::DiscoveryError;
 pub use fingerprint::DiscoveryFingerprint;
+pub use plan::{ApplicationPlan, PlanError, RuntimeIdentity, SourceIdentity};
 pub use project::{
     ComposerLocation, ComposerManifestMatch, ProjectCandidate, ProjectDiscovery, ProjectRoot,
     ProjectSelection, discover_from, locate_composer_from,
@@ -76,6 +78,11 @@ impl App {
     /// Returns the immutable discovered project metadata.
     pub fn descriptor(&self) -> &ProjectDescriptor {
         &self.descriptor
+    }
+
+    /// Moves the discovered project into an immutable application plan.
+    pub fn into_plan(self, environment: Environment, runtime: RuntimeIdentity) -> ApplicationPlan {
+        ApplicationPlan::new(self.descriptor, environment, runtime)
     }
 }
 

@@ -8,6 +8,9 @@
 #[cfg(feature = "app")]
 pub use ripht_app::App;
 
+#[cfg(feature = "app")]
+pub use ripht_app::ApplicationPlan;
+
 #[cfg(feature = "ast")]
 pub use ripht_php_ast::SourceEngine as SourceIntelligence;
 
@@ -23,9 +26,9 @@ pub mod app {
 
     pub use ripht_app::{
         ComposerAutoload, ComposerPath, ComposerProject, ConsoleEntrypoint, DiscoveryError,
-        DiscoveryFingerprint, Entrypoints, ProjectCandidate, ProjectDescriptor, ProjectDiscovery,
-        ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement, RequirementScope,
-        WebEntrypoint,
+        DiscoveryFingerprint, Entrypoints, PlanError, ProjectCandidate, ProjectDescriptor,
+        ProjectDiscovery, ProjectRoot, ProjectSelection, Psr0Root, Psr4Root, Requirement,
+        RequirementScope, RuntimeIdentity, SourceIdentity, WebEntrypoint,
     };
 }
 

@@ -52,6 +52,68 @@ fn environment_types_are_available_from_the_facade() {
     let _ = accepts_advanced;
 }
 
+#[cfg(feature = "app")]
+#[test]
+fn application_plan_is_available_from_the_facade() {
+    fn accepts_plan(_: ripht::ApplicationPlan) {}
+    fn accepts_identity(_: ripht::app::RuntimeIdentity, _: ripht::app::SourceIdentity) {}
+    fn accepts_error(_: ripht::app::PlanError) {}
+
+    let _ = accepts_plan;
+    let _ = accepts_identity;
+    let _ = accepts_error;
+}
+
+#[cfg(all(
+    feature = "app",
+    feature = "ast",
+    any(target_os = "linux", target_os = "macos")
+))]
+#[test]
+fn indexed_source_identity_attaches_to_application_plan() {
+    use std::num::NonZeroUsize;
+    use std::path::Path;
+
+    use ripht::advanced::environment::EnvironmentBuilder;
+    use ripht::app::{RuntimeIdentity, SourceIdentity};
+    use ripht::{App, SourceIntelligence};
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
+    let app = App::discover(&fixture).expect("project discovery");
+    let root = app.descriptor().root().clone();
+    let engine = SourceIntelligence::builder()
+        .worker_count(NonZeroUsize::MIN)
+        .build()
+        .expect("source engine");
+    let index = engine
+        .index(
+            root.path(),
+            false,
+            Some(app.descriptor().fingerprint().as_str()),
+        )
+        .expect("source index");
+    let source = SourceIdentity::from_blake3(root, index.fingerprint(), index.generation())
+        .expect("source identity");
+    let runtime = RuntimeIdentity::new(
+        "8.5",
+        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )
+    .expect("runtime fixture");
+    let plan = app
+        .into_plan(EnvironmentBuilder::new().build(), runtime)
+        .with_source(source)
+        .expect("application plan");
+
+    assert_eq!(
+        plan.source().expect("source identity").fingerprint(),
+        format!("blake3:{}", index.fingerprint())
+    );
+    assert_eq!(
+        plan.source().expect("source identity").generation(),
+        index.generation()
+    );
+}
+
 #[cfg(feature = "runtime")]
 #[test]
 fn runtime_types_are_available_from_the_facade() {

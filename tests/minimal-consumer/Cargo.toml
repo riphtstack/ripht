@@ -9,7 +9,7 @@ publish = false
 resolver = "3"
 
 [features]
-default = ["ast", "env", "run", "runtime"]
+default = ["app", "ast", "env", "run", "runtime"]
 app = ["ripht/app"]
 ast = ["ripht/ast"]
 env = ["ripht/env"]

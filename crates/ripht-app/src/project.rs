@@ -114,7 +114,8 @@ impl ProjectDiscovery {
         &self.candidates
     }
 
-    pub(crate) fn into_project(self) -> Option<ProjectDescriptor> {
+    /// Moves the selected descriptor out without repeating discovery.
+    pub fn into_project(self) -> Option<ProjectDescriptor> {
         self.project
     }
 }
