@@ -14,7 +14,7 @@
 //! - Section 4.1: Request Meta-Variables
 //! - Section 4.1.4: `GATEWAY_INTERFACE` set to `CGI/1.1`
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -37,7 +37,7 @@ pub(crate) mod response;
 pub(crate) mod server_context;
 pub(crate) mod server_vars;
 
-pub use config::SapiConfig;
+pub use config::{IniDirectiveError, SapiConfig, validate_ini_directive};
 pub use executor::{ExecutionError, Executor};
 pub use response::{BufferedResponseSink, StreamingResponseSink};
 pub(crate) use server_vars::{ServerVars, ServerVarsCString};
@@ -54,6 +54,46 @@ pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
 
 /// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
 static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+
+struct StartupEnvironmentMask {
+    phprc: Option<OsString>,
+    scan_dir: Option<OsString>,
+}
+
+impl StartupEnvironmentMask {
+    unsafe fn new() -> Self {
+        let phprc = std::env::var_os("PHPRC");
+        let scan_dir = std::env::var_os("PHP_INI_SCAN_DIR");
+
+        // SAFETY: The caller guarantees that no other thread accesses the
+        // process environment while this mask exists.
+        unsafe {
+            std::env::remove_var("PHPRC");
+            std::env::remove_var("PHP_INI_SCAN_DIR");
+        }
+
+        Self { phprc, scan_dir }
+    }
+
+    fn restore(name: &str, value: Option<&OsString>) {
+        // SAFETY: Construction requires exclusive environment access, which
+        // remains in force until this guard is dropped.
+        unsafe {
+            if let Some(value) = value {
+                std::env::set_var(name, value);
+            } else {
+                std::env::remove_var(name);
+            }
+        }
+    }
+}
+
+impl Drop for StartupEnvironmentMask {
+    fn drop(&mut self) {
+        Self::restore("PHPRC", self.phprc.as_ref());
+        Self::restore("PHP_INI_SCAN_DIR", self.scan_dir.as_ref());
+    }
+}
 
 /// Which thread, if any, is inside the engine right now.
 ///
@@ -298,6 +338,10 @@ pub enum SapiError {
     #[error("INI value contains null byte")]
     InvalidIniValue,
 
+    /// Module-level INI directive has an invalid key or value shape.
+    #[error(transparent)]
+    InvalidIniDirective(#[from] IniDirectiveError),
+
     /// Configured `php.ini` path contains a null byte.
     #[error("INI path contains null byte")]
     InvalidIniPath,
@@ -413,10 +457,28 @@ impl RiphtSapi {
     /// the engine. The `!Send` handle marker cannot prevent a second thread
     /// from minting its own handle, so occupancy is enforced here.
     pub fn try_instance() -> Result<Self, SapiError> {
-        Self::init()
+        Self::init(false)
     }
 
-    fn init() -> Result<Self, SapiError> {
+    /// Initializes PHP without ambient `PHPRC` or `PHP_INI_SCAN_DIR` selectors.
+    ///
+    /// A configured [`SapiConfig::ini_path`] still applies. The process
+    /// environment is restored exactly after the first initialization attempt,
+    /// including a returned error or a Rust unwind. Later calls use the
+    /// already-initialized engine without changing the environment.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee exclusive access to the process environment
+    /// for the full duration of the first PHP initialization attempt. No other
+    /// thread may read or write environment variables while the mask is active.
+    /// PHP startup can terminate the process on a Zend bailout without an
+    /// installed bailout target; this method does not alter that PHP contract.
+    pub unsafe fn try_instance_with_isolated_ini() -> Result<Self, SapiError> {
+        Self::init(true)
+    }
+
+    fn init(isolate_ini: bool) -> Result<Self, SapiError> {
         if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
             return Err(SapiError::ShutDown);
         }
@@ -433,6 +495,14 @@ impl RiphtSapi {
                 .unwrap_or_default();
             let resolved = config.resolve()?;
             let resolved = RESOLVED_CONFIG.get_or_init(|| resolved);
+
+            let _environment_mask = if isolate_ini {
+                // SAFETY: The unsafe caller guarantees exclusive process
+                // environment access until this initialization returns.
+                Some(unsafe { StartupEnvironmentMask::new() })
+            } else {
+                None
+            };
 
             // SAFETY: One-time PHP engine initialization via OnceLock.
             // All pointers/callbacks are static or 'static and remain valid.
@@ -1031,6 +1101,8 @@ impl RiphtSapi {
 mod tests {
     use super::*;
 
+    use std::process::Command;
+
     struct RecursivePanicPayload;
 
     impl Drop for RecursivePanicPayload {
@@ -1049,6 +1121,55 @@ mod tests {
         assert_eq!(
             forget_panic_or_else(std::panic::catch_unwind(|| 42), || 0),
             42
+        );
+    }
+
+    #[test]
+    fn startup_environment_mask_restores_on_rust_unwind() {
+        if std::env::var_os("RIPHT_STARTUP_MASK_CHILD").is_some() {
+            let phprc = std::env::var_os("PHPRC");
+            let scan_dir = std::env::var_os("PHP_INI_SCAN_DIR");
+
+            let outcome = std::panic::catch_unwind(|| {
+                // SAFETY: This test runs alone in a dedicated child process.
+                let _mask = unsafe { StartupEnvironmentMask::new() };
+                assert!(std::env::var_os("PHPRC").is_none());
+                assert!(std::env::var_os("PHP_INI_SCAN_DIR").is_none());
+                panic!("test Rust unwind");
+            });
+
+            assert!(outcome.is_err());
+            assert_eq!(std::env::var_os("PHPRC"), phprc);
+            assert_eq!(std::env::var_os("PHP_INI_SCAN_DIR"), scan_dir);
+            return;
+        }
+
+        #[cfg(unix)]
+        let saved_phprc = {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(vec![b's', b'a', b'v', b'e', b'd', 0x80])
+        };
+        #[cfg(not(unix))]
+        let saved_phprc = OsString::from("saved-php-config");
+
+        let output = Command::new(
+            std::env::current_exe().expect("test executable"),
+        )
+        .args([
+            "--exact",
+            "sapi::tests::startup_environment_mask_restores_on_rust_unwind",
+            "--test-threads=1",
+        ])
+        .env("RIPHT_STARTUP_MASK_CHILD", "1")
+        .env("PHPRC", saved_phprc)
+        .env_remove("PHP_INI_SCAN_DIR")
+        .output()
+        .expect("child test should run");
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
     }
 

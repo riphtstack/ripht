@@ -150,9 +150,10 @@ pub mod advanced {
     pub mod execution {
         pub use ripht_php_sapi::{
             AdapterError, BufferedResponseSink, ExecutionControl, ExecutionHooks, ExecutionOptions,
-            Executor, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks, OutputAction, PhpSapiAdapter,
-            ResponseSink, SapiConfig, SapiError, SinkResult, StreamingCallback,
-            StreamingResponseSink, TraceError, TracePatterns,
+            Executor, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
+            OutputAction, PhpSapiAdapter, ResponseSink, SapiConfig, SapiError, SinkResult,
+            StreamingCallback, StreamingResponseSink, TraceError, TracePatterns,
+            validate_ini_directive,
         };
     }
 

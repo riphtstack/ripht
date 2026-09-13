@@ -10,6 +10,8 @@
 use std::ffi::{CStr, CString};
 use std::num::NonZeroU32;
 
+use thiserror::Error;
+
 use super::SapiError;
 use super::ffi::zend_function_entry;
 use super::native::Function as NativeFunction;
@@ -38,6 +40,46 @@ const DEFAULT_INI_ENTRIES: &[(&str, &str)] = &[
     ("display_errors", "1"),
     ("log_errors", "1"),
 ];
+
+/// Invalid syntax in a module-level PHP INI directive.
+#[derive(Clone, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
+pub enum IniDirectiveError {
+    /// The key is empty or contains a character outside ASCII letters,
+    /// digits, underscore, dot, and hyphen.
+    #[error("php.ini directive key {0:?} is invalid")]
+    InvalidKey(String),
+
+    /// The value contains a null byte or a line break.
+    #[error("php.ini directive {0:?} contains an invalid value")]
+    InvalidValue(String),
+}
+
+/// Checks syntax before a directive is serialized into PHP's INI entries.
+///
+/// This validates only the key and value shape. A host may apply a separate
+/// allowlist or extension policy before passing the directive to PHP.
+pub fn validate_ini_directive(
+    key: &str,
+    value: &str,
+) -> Result<(), IniDirectiveError> {
+    if key.is_empty()
+        || !key.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-')
+        })
+    {
+        return Err(IniDirectiveError::InvalidKey(key.to_owned()));
+    }
+
+    if value
+        .bytes()
+        .any(|byte| matches!(byte, b'\0' | b'\n' | b'\r'))
+    {
+        return Err(IniDirectiveError::InvalidValue(key.to_owned()));
+    }
+
+    Ok(())
+}
 
 /// SAPI identity and PHP startup configuration.
 ///
@@ -349,7 +391,6 @@ impl SapiConfig {
         if self.sapi_name.contains('\0') {
             return Err(SapiError::InvalidSapiName(self.sapi_name));
         }
-        let sapi_name = leak_null_terminated(self.sapi_name);
 
         if self
             .pretty_name
@@ -357,7 +398,6 @@ impl SapiConfig {
         {
             return Err(SapiError::InvalidPrettyName(self.pretty_name));
         }
-        let pretty_name = leak_null_terminated(self.pretty_name);
 
         if self
             .server_software
@@ -365,12 +405,7 @@ impl SapiConfig {
         {
             return Err(SapiError::InvalidServerSoftware(self.server_software));
         }
-        let server_software: &'static str = Box::leak(
-            self.server_software
-                .into_boxed_str(),
-        );
 
-        let mut ini_blob = String::new();
         for (key, value) in &self.ini_entries {
             if key.contains('\0') {
                 return Err(SapiError::InvalidIniKey);
@@ -378,18 +413,15 @@ impl SapiConfig {
             if value.contains('\0') {
                 return Err(SapiError::InvalidIniValue);
             }
-            ini_blob.push_str(key);
-            ini_blob.push('=');
-            ini_blob.push_str(value);
-            ini_blob.push('\n');
+
+            validate_ini_directive(key, value)?;
         }
-        let ini_entries = leak_null_terminated(ini_blob);
 
         let ini_path = match self.ini_path {
             Some(path) => {
                 let cstring = CString::new(path)
                     .map_err(|_| SapiError::InvalidIniPath)?;
-                Some(Box::leak(cstring.into_boxed_c_str()) as &'static CStr)
+                Some(cstring)
             }
             None => None,
         };
@@ -398,10 +430,31 @@ impl SapiConfig {
             Some(path) => {
                 let cstring = CString::new(path)
                     .map_err(|_| SapiError::InvalidExecutableLocation)?;
-                Some(Box::leak(cstring.into_boxed_c_str()) as &'static CStr)
+                Some(cstring)
             }
             None => None,
         };
+
+        let sapi_name = leak_null_terminated(self.sapi_name);
+        let pretty_name = leak_null_terminated(self.pretty_name);
+        let server_software: &'static str = Box::leak(
+            self.server_software
+                .into_boxed_str(),
+        );
+
+        let mut ini_blob = String::new();
+        for (key, value) in &self.ini_entries {
+            ini_blob.push_str(key);
+            ini_blob.push('=');
+            ini_blob.push_str(value);
+            ini_blob.push('\n');
+        }
+        let ini_entries = leak_null_terminated(ini_blob);
+
+        let ini_path = ini_path
+            .map(|path| Box::leak(path.into_boxed_c_str()) as &'static CStr);
+        let executable_location = executable_location
+            .map(|path| Box::leak(path.into_boxed_c_str()) as &'static CStr);
 
         let mut native_entries = if self.fastcgi_finish_request_compatibility {
             native_functions::entries()
@@ -464,6 +517,80 @@ mod tests {
         _execute_data: *mut c_void,
         _return_value: *mut ReturnValue,
     ) {
+    }
+
+    #[test]
+    fn directive_syntax_accepts_exact_key_alphabet_and_single_line_values() {
+        assert_eq!(
+            validate_ini_directive(
+                "opcache.jit-buffer_size_1",
+                "quoted = value; $x"
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn directive_syntax_rejects_invalid_keys_and_multiline_values() {
+        for key in ["", "x=y", "x y", "é", "x\n"] {
+            assert_eq!(
+                validate_ini_directive(key, "value"),
+                Err(IniDirectiveError::InvalidKey(key.to_owned()))
+            );
+        }
+
+        for value in ["a\0b", "a\nb", "a\rb"] {
+            assert_eq!(
+                validate_ini_directive("memory_limit", value),
+                Err(IniDirectiveError::InvalidValue("memory_limit".to_owned()))
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_directive_syntax_before_php_startup() {
+        assert!(matches!(
+            SapiConfig::new()
+                .ini_entry("bad=key", "1")
+                .resolve(),
+            Err(SapiError::InvalidIniDirective(
+                IniDirectiveError::InvalidKey(key)
+            )) if key == "bad=key"
+        ));
+        assert!(matches!(
+            SapiConfig::new()
+                .ini_entry("valid.key", "a\nb")
+                .resolve(),
+            Err(SapiError::InvalidIniDirective(
+                IniDirectiveError::InvalidValue(key)
+            )) if key == "valid.key"
+        ));
+    }
+
+    #[test]
+    fn resolve_preserves_null_error_precedence_and_messages() {
+        let key_error = SapiConfig::new()
+            .ini_entry("bad\0key", "bad\0value")
+            .resolve()
+            .err()
+            .expect("null key should fail");
+        assert!(matches!(key_error, SapiError::InvalidIniKey));
+        assert_eq!(key_error.to_string(), "INI key contains null byte");
+
+        let value_error = SapiConfig::new()
+            .ini_entry("valid.key", "bad\0value")
+            .resolve()
+            .err()
+            .expect("null value should fail");
+        assert!(matches!(value_error, SapiError::InvalidIniValue));
+        assert_eq!(value_error.to_string(), "INI value contains null byte");
+
+        let value_error = SapiConfig::new()
+            .ini_entry("bad=key", "bad\0value")
+            .resolve()
+            .err()
+            .expect("existing null value error takes precedence");
+        assert!(matches!(value_error, SapiError::InvalidIniValue));
     }
 
     #[test]
