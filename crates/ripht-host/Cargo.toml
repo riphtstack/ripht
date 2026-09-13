@@ -18,8 +18,12 @@ exclude = [
     "log/**",
 ]
 
+[features]
+watch = ["dep:blake3", "dep:notify"]
+
 [dependencies]
 axum.workspace = true
+blake3 = { workspace = true, optional = true }
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 getrandom.workspace = true
@@ -29,6 +33,7 @@ http-range.workspace = true
 httpdate.workspace = true
 http.workspace = true
 mime_guess.workspace = true
+notify = { workspace = true, optional = true }
 percent-encoding.workspace = true
 processkit.workspace = true
 ripht-php-protocol.workspace = true

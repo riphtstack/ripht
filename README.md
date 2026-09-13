@@ -11,7 +11,7 @@ your Rust application
 ├─ ripht facade
 │  ├─ Engine (transitional)
 │  ├─ stable: app · ast · environment · execution · runtime · process
-│  ├─ advanced: app · ast · environment · execution · runtime · build · process · serve
+│  ├─ advanced: app · ast · environment · execution · runtime · build · process · watch · serve
 │  └─ internals: native PHP · private Process Events
 └─ specialist leaf crate
    └─ custom adapters and lower-level contracts
@@ -151,6 +151,7 @@ retain their SAPI error types for existing callers.
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
+| `watch` | Filesystem observation, path batching, debounce, and content fingerprints | No |
 | `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
 | `build-contract` | Dependency-light static PHP build and link-plan contracts | No |
 | `serve` | Execution, runtime metadata, host, pool, and worker APIs | Yes |
@@ -160,7 +161,7 @@ retain their SAPI error types for existing callers.
 | `full` | Stable and advanced capabilities plus native function authoring | Yes |
 
 `full` deliberately excludes `private-process-events` and static-PHP final-link
-ownership. A tool can select `process` or `build-contract` without pulling in
+ownership. A tool can select `process`, `watch`, or `build-contract` without pulling in
 the embedded engine.
 
 Leave `consumer-links-static-php` disabled for ordinary applications. A binary
@@ -245,6 +246,7 @@ owning crates.
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
 | `ripht::advanced::build` | Static PHP prefix and link-plan validation |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
+| `ripht::advanced::watch` | Filesystem watchers, event batches, relative paths, and content fingerprints |
 | `ripht::advanced::serve` | Request resolution, static responses, worker pools, host lifecycle, managed services, and service endpoints |
 | `ripht::advanced::serve::worker` | Ordinary PHP worker bootstrap |
 | `ripht::internals::php::native` | Compatibility path to native registration internals; ordinary native hosts use `ripht::advanced::execution::native` |

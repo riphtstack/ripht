@@ -78,6 +78,8 @@ mod runtime;
 mod runtime_bundle;
 #[cfg(unix)]
 pub mod service_endpoint;
+#[cfg(feature = "watch")]
+pub mod watch;
 mod worker;
 mod worker_memory;
 

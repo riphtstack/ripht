@@ -1632,6 +1632,7 @@ name = "ripht-host"
 version = "0.1.0-alpha.1"
 dependencies = [
  "axum",
+ "blake3",
  "cap-fs-ext",
  "cap-std",
  "getrandom",
@@ -1643,6 +1644,7 @@ dependencies = [
  "libc",
  "mime_guess",
  "nix 0.31.3",
+ "notify",
  "percent-encoding",
  "processkit",
  "ripht-php-protocol",

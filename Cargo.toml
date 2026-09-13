@@ -55,6 +55,7 @@ mago-span = "=1.29.0"
 mago-syntax = "=1.29.0"
 mago-syntax-core = "=1.29.0"
 nix = { version = "0.31.3", default-features = false, features = ["event", "fs", "signal"] }
+notify = "8.2.0"
 percent-encoding = "2.3"
 processkit = { version = "3.3.1", default-features = false, features = ["process-control"] }
 ripht = { version = "0.1.0", path = "crates/ripht" }

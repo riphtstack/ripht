@@ -138,6 +138,18 @@ pub mod process {
 
 /// Lower-level capabilities for hosts that need to compose Ripht directly.
 pub mod advanced {
+    /// Filesystem observation, batching, and content identity.
+    #[cfg(feature = "watch")]
+    pub mod watch {
+        pub use ripht_host::watch::{
+            ContentFingerprint, FilesystemEvent, FilesystemKind, FilesystemWatcher, WatchBatch,
+            WatchBatcher, WatchChange, WatchChangeKind, WatchError, WatchMode, relative_watch_path,
+        };
+
+        #[cfg(unix)]
+        pub use ripht_host::watch::DirectoryIdentity;
+    }
+
     /// Caller-ordered environment resolution, selection, and redaction.
     #[cfg(feature = "env")]
     pub mod environment {

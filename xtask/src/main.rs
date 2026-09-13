@@ -326,7 +326,7 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
     let target = workspace.join("target");
-    let matrix: [(&str, &[&str], &[&str]); 14] = [
+    let matrix: [(&str, &[&str], &[&str]); 15] = [
         (
             "none",
             &["--no-default-features"],
@@ -402,6 +402,16 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "process",
             &["--no-default-features", "--features", "process"],
+            &[
+                "ripht-app",
+                "ripht-php-ast",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+            ],
+        ),
+        (
+            "watch",
+            &["--no-default-features", "--features", "watch"],
             &[
                 "ripht-app",
                 "ripht-php-ast",
@@ -545,6 +555,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         "run",
         "runtime",
         "process",
+        "watch",
     ] {
         if !features.iter().any(|feature| feature == required) {
             return Err(io::Error::other(format!("ripht full did not enable {required}")).into());
