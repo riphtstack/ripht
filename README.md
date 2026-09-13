@@ -183,7 +183,7 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
 | [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
-| [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::internals` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
+| [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
 
 `application_plan` uses an empty-byte fixture digest. Production callers must
 derive the runtime fingerprint from their selected runtime artifacts.
@@ -386,8 +386,9 @@ for native PHP lint, `-i` for text phpinfo, `-m` for loaded modules, and PHP's
 `-n`, `-c`, and `-d` startup options. `ripht::Command::parse` retains program
 argument bytes. A host can configure `ripht::Engine`, then call
 `CommandAction::prepare` and `PreparedCommand::execute_to_writer` to use the
-same command execution with its own output writer. PHP inspection options such
-as `--ini` and `--rf` are parsed but are not yet executed by `ripht run`.
+same command execution with its own output writer. Reflection and extension
+inspection flags (`--rf`, `--rc`, `--re`, `--rz`, and `--ri`) execute through
+Ripht; `--ini`, help, and version still need host-specific output policy.
 
 ```bash
 ripht serve --addr 127.0.0.1:8080 --workers 4 .

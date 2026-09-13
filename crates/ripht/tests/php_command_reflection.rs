@@ -2,10 +2,28 @@
 
 use std::ffi::OsString;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use ripht::Engine;
 use ripht::advanced::execution::SapiConfig;
+#[cfg(unix)]
+use ripht::command::CommandParseError;
 use ripht::command::{CommandAction, ReflectionTarget};
+
+#[cfg(unix)]
+fn stock_php() -> Option<PathBuf> {
+    let binary = PathBuf::from(std::env::var_os("RIPHT_STOCK_PHP")?);
+    let canonical = std::fs::canonicalize(&binary).expect("stock PHP binary must be readable");
+    let name = canonical
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("stock PHP binary name must be UTF-8");
+
+    assert!(name == "php" || name.starts_with("php8"));
+
+    Some(binary)
+}
 
 fn reflect(engine: &Engine, target: ReflectionTarget, name: OsString) -> (i32, Vec<u8>) {
     let command = CommandAction::Reflection { target, name }
@@ -126,5 +144,33 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
 
         assert_eq!(status, 1);
         assert!(output.windows(3).any(|window| window == [b'f', 0xff, b'o']));
+    }
+
+    #[cfg(unix)]
+    {
+        let stock = stock_php();
+
+        for option in ["--rf", "--rc", "--re", "--ri", "--rz"] {
+            let attached = format!("{option}=");
+            let parsed = ripht::Command::parse(&[attached.clone().into()]);
+
+            assert_eq!(parsed, Err(CommandParseError::MissingOperand { option }));
+
+            if let Some(stock) = &stock {
+                let output = std::process::Command::new(stock)
+                    .arg(&attached)
+                    .output()
+                    .expect("stock PHP reflection option must run");
+
+                assert_eq!(output.status.code(), Some(1));
+                assert!(
+                    output
+                        .stderr
+                        .windows(b"no argument for option -".len())
+                        .any(|window| { window == b"no argument for option -" })
+                );
+                assert!(output.stdout.starts_with(b"Usage: php "));
+            }
+        }
     }
 }

@@ -138,6 +138,29 @@ fn diagnostics_and_reflection_are_typed() {
 }
 
 #[test]
+fn attached_empty_reflection_operands_are_missing() {
+    for (option, target) in [
+        ("--rf", ReflectionTarget::Function),
+        ("--rc", ReflectionTarget::Class),
+        ("--re", ReflectionTarget::Extension),
+        ("--ri", ReflectionTarget::ExtensionInfo),
+        ("--rz", ReflectionTarget::ZendExtension),
+    ] {
+        assert_eq!(
+            Command::parse(&[format!("{option}=").into()]),
+            Err(CommandParseError::MissingOperand { option })
+        );
+        assert_eq!(
+            parse(&[option, ""]).action,
+            CommandAction::Reflection {
+                target,
+                name: "".into(),
+            }
+        );
+    }
+}
+
+#[test]
 fn command_preparation_keeps_native_modes_and_unsupported_actions_typed() {
     assert!(matches!(
         CommandAction::Info.prepare(std::path::Path::new(".")),

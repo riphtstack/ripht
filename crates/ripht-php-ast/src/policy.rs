@@ -8,6 +8,7 @@ pub struct ProjectSourcePolicy {
     extensions: BTreeSet<OsString>,
     include_hidden: bool,
     ignored_components: BTreeSet<OsString>,
+    vendor_override: Option<bool>,
 }
 
 impl ProjectSourcePolicy {
@@ -17,6 +18,7 @@ impl ProjectSourcePolicy {
             extensions: BTreeSet::new(),
             include_hidden: false,
             ignored_components: BTreeSet::new(),
+            vendor_override: None,
         }
     }
 
@@ -26,6 +28,7 @@ impl ProjectSourcePolicy {
             extensions: [OsString::from("php")].into_iter().collect(),
             include_hidden: false,
             ignored_components: COMMON_IGNORED.iter().map(OsString::from).collect(),
+            vendor_override: None,
         }
     }
 
@@ -47,14 +50,24 @@ impl ProjectSourcePolicy {
         self
     }
 
-    /// Excludes an additional file or directory name wherever it appears below the root.
+    /// Excludes a file or directory name wherever it appears below the root.
+    /// For `vendor`, this overrides the query's `include_vendor` flag.
     pub fn ignoring(mut self, component: impl Into<OsString>) -> Self {
-        self.ignored_components.insert(component.into());
+        let component = component.into();
+        if component == OsStr::new("vendor") {
+            self.vendor_override = Some(false);
+        }
+        self.ignored_components.insert(component);
         self
     }
 
     /// Removes a name from the ignored-component set.
+    /// For `vendor`, this overrides the query's `include_vendor` flag.
+    /// The last explicit `including` or `ignoring` call takes precedence.
     pub fn including(mut self, component: impl AsRef<OsStr>) -> Self {
+        if component.as_ref() == OsStr::new("vendor") {
+            self.vendor_override = Some(true);
+        }
         self.ignored_components.remove(component.as_ref());
         self
     }
@@ -74,7 +87,7 @@ impl ProjectSourcePolicy {
 
     pub(crate) fn includes_component(&self, component: &OsStr, include_vendor: bool) -> bool {
         if component == OsStr::new("vendor") {
-            return include_vendor;
+            return self.vendor_override.unwrap_or(include_vendor);
         }
 
         (self.include_hidden || !component.as_encoded_bytes().starts_with(b"."))
@@ -96,6 +109,10 @@ impl ProjectSourcePolicy {
         for component in &self.ignored_components {
             hasher.update(component.as_encoded_bytes());
             hasher.update(&[0]);
+        }
+        if let Some(include_vendor) = self.vendor_override {
+            hasher.update(b"vendor-override\0");
+            hasher.update(&[u8::from(include_vendor)]);
         }
 
         hasher.finalize().to_hex().to_string()

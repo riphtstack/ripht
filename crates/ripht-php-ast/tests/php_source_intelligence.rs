@@ -162,6 +162,66 @@ fn applies_caller_owned_path_and_framework_policy() {
 }
 
 #[test]
+fn explicit_vendor_policy_overrides_query_selection() {
+    let project = TempDir::new().expect("create project");
+    fs::create_dir_all(project.path().join("vendor/package")).expect("create vendor directory");
+    fs::write(
+        project.path().join("vendor/package/Vendor.php"),
+        "<?php final class VendorType {}",
+    )
+    .expect("write vendor source");
+
+    let cases = [
+        (ProjectSourcePolicy::common(), false, false),
+        (ProjectSourcePolicy::common(), true, true),
+        (
+            ProjectSourcePolicy::common().ignoring("vendor"),
+            true,
+            false,
+        ),
+        (
+            ProjectSourcePolicy::common().including("vendor"),
+            false,
+            true,
+        ),
+        (
+            ProjectSourcePolicy::common()
+                .ignoring("vendor")
+                .including("vendor"),
+            false,
+            true,
+        ),
+        (
+            ProjectSourcePolicy::common()
+                .including("vendor")
+                .ignoring("vendor"),
+            true,
+            false,
+        ),
+    ];
+
+    for (policy, include_vendor, expected) in cases {
+        let engine = SourceEngine::builder()
+            .worker_count(NonZeroUsize::MIN)
+            .project_policy(policy)
+            .build()
+            .expect("build configured engine");
+        let index = engine
+            .index(project.path(), include_vendor, None)
+            .expect("index project");
+
+        assert_eq!(
+            index
+                .types()
+                .iter()
+                .any(|record| record.name == "VendorType"),
+            expected,
+            "include_vendor={include_vendor}",
+        );
+    }
+}
+
+#[test]
 fn policy_and_descriptor_fingerprints_partition_project_identity() {
     let project = TempDir::new().expect("create project");
     fs::write(

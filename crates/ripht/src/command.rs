@@ -549,9 +549,16 @@ fn parse_long_option(
                 || bytes.starts_with(b"--ri=")
                 || bytes.starts_with(b"--rz=") =>
         {
+            let name = suffix(token, 5)?;
+            if name.is_empty() {
+                return Err(CommandParseError::MissingOperand {
+                    option: reflection_option(&bytes[..4]),
+                });
+            }
+
             *action = Some(CommandAction::Reflection {
                 target: reflection_target(&bytes[..4]),
-                name: suffix(token, 5)?,
+                name,
             });
         }
         b"--repeat" => {

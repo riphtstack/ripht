@@ -29,6 +29,7 @@ impl Redactor {
             .any(|part| {
                 [
                     b"key".as_slice(),
+                    b"apikey",
                     b"token",
                     b"secret",
                     b"password",

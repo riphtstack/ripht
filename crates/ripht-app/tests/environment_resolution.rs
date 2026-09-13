@@ -393,6 +393,7 @@ fn generic_redaction_preserves_safe_text_and_line_endings() {
         "safe=yes\r\nauth=<redacted>\nAuthorization: <redacted>\nhttps://<redacted>@example.test/path"
     );
     assert!(redactor.is_sensitive_key(OsStr::new("SESSION_KEY")));
+    assert!(redactor.is_sensitive_key(OsStr::new("APIKEY")));
     assert!(!redactor.is_sensitive_key(OsStr::new("MONKEY")));
 }
 
