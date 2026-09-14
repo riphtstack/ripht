@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::Engine;
+use crate::advanced::execution::TracePatterns;
 use crate::execution::{
     CliCommand, CliRequest, CliRequestError, ExecutionContext, ExecutionError, ExecutionResult,
 };
@@ -25,6 +26,18 @@ pub struct Command {
 impl Command {
     /// Parse the OS arguments following a PHP-compatible executable name.
     pub fn parse(args: &[OsString]) -> Result<Self, CommandParseError> {
+        Self::parse_options(args, false)
+    }
+
+    /// Parse a PHP command with Ripht's launch-time function trace options.
+    ///
+    /// Trace options must precede the PHP action. After a script or inline
+    /// source, they remain PHP program arguments.
+    pub fn parse_with_trace(args: &[OsString]) -> Result<Self, CommandParseError> {
+        Self::parse_options(args, true)
+    }
+
+    fn parse_options(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
         let mut startup = CommandStartup::default();
         let mut action = None;
         let mut inspection = None;
@@ -32,6 +45,20 @@ impl Command {
 
         while let Some(token) = args.get(index) {
             let bytes = token.as_encoded_bytes();
+
+            if trace_options
+                && matches!(
+                    action.as_ref(),
+                    Some(CommandAction::Script { .. } | CommandAction::Inline { .. })
+                )
+                && (bytes == b"--trace"
+                    || bytes.starts_with(b"--trace=")
+                    || bytes == b"--trace-exclude"
+                    || bytes.starts_with(b"--trace-exclude="))
+            {
+                action = action.map(|selected| with_arguments(selected, &args[index..]));
+                break;
+            }
 
             if bytes == b"--" {
                 action = Some(with_arguments(
@@ -49,6 +76,11 @@ impl Command {
             }
 
             if bytes.get(1) == Some(&b'-') {
+                if trace_options && parse_trace_option(args, &mut index, &mut startup.trace)? {
+                    index += 1;
+                    continue;
+                }
+
                 parse_long_option(args, &mut index, &mut action)?;
                 if inspection.is_none() && matches!(bytes, b"--version") {
                     inspection = action.clone();
@@ -122,12 +154,30 @@ impl Command {
             index += 1;
         }
 
-        Ok(Self {
-            action: inspection.or(action).unwrap_or(CommandAction::Stdin {
-                arguments: Vec::new(),
-            }),
-            startup,
-        })
+        let action = inspection.or(action).unwrap_or(CommandAction::Stdin {
+            arguments: Vec::new(),
+        });
+
+        if startup.trace.is_some()
+            && !matches!(
+                &action,
+                CommandAction::Script { .. }
+                    | CommandAction::Inline { .. }
+                    | CommandAction::Stdin { .. }
+            )
+        {
+            return Err(CommandParseError::UnsupportedTraceAction);
+        }
+
+        if startup
+            .trace
+            .as_ref()
+            .is_some_and(|trace| trace.include.is_empty())
+        {
+            return Err(CommandParseError::TraceRequiresInclude);
+        }
+
+        Ok(Self { action, startup })
     }
 }
 
@@ -439,6 +489,30 @@ pub struct CommandStartup {
     pub ini: IniSelection,
     /// Ordered `-d` operands, including duplicate names and their original bytes.
     pub directives: Vec<OsString>,
+    /// Optional function selection applied before one PHP command executes.
+    pub trace: Option<CommandTraceSelection>,
+}
+
+/// Launch-time function selection for one PHP command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandTraceSelection {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl CommandTraceSelection {
+    /// Convert the command selection into the engine's trace matcher input.
+    #[must_use]
+    pub fn into_patterns(self) -> TracePatterns {
+        let patterns = self
+            .include
+            .into_iter()
+            .fold(TracePatterns::new(), TracePatterns::include);
+
+        self.exclude
+            .into_iter()
+            .fold(patterns, TracePatterns::exclude)
+    }
 }
 
 /// PHP's INI file selection before startup.
@@ -480,6 +554,12 @@ pub enum CommandParseError {
     },
     /// An attached option operand cannot be represented on this platform.
     NonUnicodeOperand,
+    /// A trace option's pattern was not valid UTF-8.
+    NonUnicodeTracePattern,
+    /// Exclusions without an include pattern cannot select any function.
+    TraceRequiresInclude,
+    /// Trace selection was attached to a non-executing PHP action.
+    UnsupportedTraceAction,
 }
 
 impl fmt::Display for CommandParseError {
@@ -510,11 +590,66 @@ impl fmt::Display for CommandParseError {
                     "attached PHP option operand cannot be represented"
                 )
             }
+            Self::NonUnicodeTracePattern => write!(formatter, "trace pattern is not UTF-8"),
+            Self::TraceRequiresInclude => write!(formatter, "--trace requires an include pattern"),
+            Self::UnsupportedTraceAction => {
+                write!(formatter, "function tracing requires a PHP program")
+            }
         }
     }
 }
 
 impl Error for CommandParseError {}
+
+fn parse_trace_option(
+    args: &[OsString],
+    index: &mut usize,
+    trace: &mut Option<CommandTraceSelection>,
+) -> Result<bool, CommandParseError> {
+    let token = &args[*index];
+    let bytes = token.as_encoded_bytes();
+    let (option, pattern) = match bytes {
+        b"--trace" | b"--trace-exclude" => {
+            let option = if bytes == b"--trace" {
+                "--trace"
+            } else {
+                "--trace-exclude"
+            };
+            *index += 1;
+            let pattern = args
+                .get(*index)
+                .ok_or(CommandParseError::MissingOperand { option })?;
+
+            if pattern.as_encoded_bytes().starts_with(b"-") {
+                return Err(CommandParseError::MissingOperand { option });
+            }
+
+            (option, pattern.clone())
+        }
+        _ if bytes.starts_with(b"--trace=") => ("--trace", suffix(token, 8)?),
+        _ if bytes.starts_with(b"--trace-exclude=") => ("--trace-exclude", suffix(token, 16)?),
+        _ => return Ok(false),
+    };
+
+    let pattern = pattern
+        .to_str()
+        .ok_or(CommandParseError::NonUnicodeTracePattern)?;
+    if pattern.is_empty() {
+        return Err(CommandParseError::MissingOperand { option });
+    }
+
+    let trace = trace.get_or_insert_with(|| CommandTraceSelection {
+        include: Vec::new(),
+        exclude: Vec::new(),
+    });
+    if option == "--trace" {
+        trace.include.push(pattern.to_owned());
+    } else {
+        trace.exclude.push(pattern.to_owned());
+    }
+
+    Ok(true)
+}
 
 fn parse_long_option(
     args: &[OsString],

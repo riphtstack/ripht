@@ -14,6 +14,151 @@ fn parse(args: &[&str]) -> Command {
     Command::parse(&args).expect("supported PHP command")
 }
 
+fn parse_with_trace(args: &[&str]) -> Result<Command, CommandParseError> {
+    let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+
+    Command::parse_with_trace(&args)
+}
+
+#[test]
+fn trace_options_are_opt_in_and_keep_php_startup_order() {
+    assert!(matches!(
+        Command::parse(&["--trace=App\\*".into(), "script.php".into()]),
+        Err(CommandParseError::UnknownOption { .. })
+    ));
+
+    let command = parse_with_trace(&[
+        "-n",
+        "--trace=App\\*",
+        "-d",
+        "display_errors=1",
+        "--trace",
+        "helper",
+        "--trace-exclude=App\\Hidden::*",
+        "-cproject.ini",
+        "script.php",
+        "--trace=script-argument",
+    ])
+    .expect("trace command");
+
+    assert_eq!(
+        command.startup.ini,
+        IniSelection::Path("project.ini".into())
+    );
+    assert_eq!(
+        command.startup.directives,
+        vec![OsString::from("display_errors=1")]
+    );
+    let trace = command.startup.trace.expect("trace selection");
+    let patterns = trace.into_patterns();
+    assert_eq!(patterns.includes(), ["App\\*", "helper"]);
+    assert_eq!(patterns.excludes(), ["App\\Hidden::*"]);
+    assert_eq!(
+        command.action,
+        CommandAction::Script {
+            path: "script.php".into(),
+            arguments: vec!["--trace=script-argument".into()],
+        }
+    );
+}
+
+#[test]
+fn trace_selection_rejects_exclude_only_and_inspection() {
+    assert_eq!(
+        parse_with_trace(&["--trace-exclude=helper", "script.php"]),
+        Err(CommandParseError::TraceRequiresInclude)
+    );
+
+    for action in ["-i", "-m", "-l", "--version", "--rf=strlen"] {
+        assert_eq!(
+            parse_with_trace(&["--trace=strlen", action]),
+            Err(CommandParseError::UnsupportedTraceAction),
+            "{action}"
+        );
+    }
+
+    assert_eq!(
+        parse_with_trace(&["--trace=", "script.php"]),
+        Err(CommandParseError::MissingOperand { option: "--trace" })
+    );
+
+    for next in ["--trace-exclude=helper", "--", "-n"] {
+        assert_eq!(
+            parse_with_trace(&["--trace", next, "script.php"]),
+            Err(CommandParseError::MissingOperand { option: "--trace" }),
+            "{next}"
+        );
+    }
+
+    assert_eq!(
+        parse_with_trace(&["--trace-exclude", "--trace=helper", "script.php"]),
+        Err(CommandParseError::MissingOperand {
+            option: "--trace-exclude"
+        })
+    );
+}
+
+#[test]
+fn trace_options_after_explicit_php_action_are_program_arguments() {
+    for action in [&["-f", "script.php"][..], &["-r", "echo 1;"][..]] {
+        let args = action
+            .iter()
+            .copied()
+            .chain(["--trace=argument", "--trace-exclude=argument"])
+            .collect::<Vec<_>>();
+        let command = parse_with_trace(&args).expect("PHP arguments");
+
+        assert_eq!(command.startup.trace, None);
+        match command.action {
+            CommandAction::Script { arguments, .. } | CommandAction::Inline { arguments, .. } => {
+                assert_eq!(
+                    arguments,
+                    vec![
+                        OsString::from("--trace=argument"),
+                        OsString::from("--trace-exclude=argument")
+                    ]
+                )
+            }
+            other => panic!("expected executable action, got {other:?}"),
+        }
+    }
+
+    let stdin = parse_with_trace(&["--", "--trace=argument"]).expect("stdin argument");
+    assert_eq!(stdin.startup.trace, None);
+    assert_eq!(
+        stdin.action,
+        CommandAction::Stdin {
+            arguments: vec!["--trace=argument".into()]
+        }
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn trace_pattern_requires_utf8_but_php_argv_does_not() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let invalid = OsString::from_vec(vec![b'X', 0xff]);
+    assert_eq!(
+        Command::parse_with_trace(&["--trace".into(), invalid.clone(), "script.php".into()]),
+        Err(CommandParseError::NonUnicodeTracePattern)
+    );
+
+    let command = Command::parse_with_trace(&[
+        "--trace=strlen".into(),
+        "script.php".into(),
+        invalid.clone(),
+    ])
+    .expect("byte-preserving PHP argument");
+    assert_eq!(
+        command.action,
+        CommandAction::Script {
+            path: "script.php".into(),
+            arguments: vec![invalid],
+        }
+    );
+}
+
 #[test]
 fn bare_script_ends_option_parsing() {
     let command = parse(&["script.php", "--", "-d", "display_errors=1"]);

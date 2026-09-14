@@ -141,6 +141,282 @@ fn pair(args: &[OsString], input: Option<&[u8]>, cwd: Option<&Path>) -> (Output,
 }
 
 #[test]
+fn selected_command_trace_uses_stderr_without_changing_php_output_or_exit() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let script = directory.path().join("trace.php");
+    fs::write(
+        &script,
+        b"<?php function selected() { echo 'payload'; } function omitted() { echo \"\\0tail\"; } selected(); omitted(); fwrite(STDERR, 'script stderr'); exit(23);",
+    )
+    .expect("script");
+
+    let args = [OsString::from("run"), script.clone().into_os_string()];
+    let baseline = run_bounded(&ripht(), &args, None, None);
+    let traced = run_bounded(
+        &ripht(),
+        &[
+            "run".into(),
+            "--trace=selected".into(),
+            "--trace=omitted".into(),
+            "--trace-exclude=omitted".into(),
+            script.into_os_string(),
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(traced.status.code(), Some(23));
+    assert_eq!(traced.status.code(), baseline.status.code());
+    assert_eq!(traced.stdout, baseline.stdout);
+    assert!(traced.stderr.starts_with(&baseline.stderr));
+    let tree = &traced.stderr[baseline.stderr.len()..];
+    assert!(
+        String::from_utf8_lossy(tree)
+            .contains("\n--- Function trace (1 selected calls) ---\n#0 [fiber ")
+    );
+    assert!(String::from_utf8_lossy(tree).contains("] selected ("));
+    assert!(!String::from_utf8_lossy(tree).contains("omitted ("));
+}
+
+#[test]
+fn command_trace_flags_after_script_remain_program_arguments() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let script = directory.path().join("args.php");
+    fs::write(&script, b"<?php echo $argv[1], '|', $argv[2];").expect("script");
+
+    let traced = run_bounded(
+        &ripht(),
+        &[
+            "run".into(),
+            "--trace=strlen".into(),
+            script.into_os_string(),
+            "--trace=script-argument".into(),
+            "--trace-exclude=also-script".into(),
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(traced.status.code(), Some(0));
+    assert_eq!(
+        traced.stdout,
+        b"--trace=script-argument|--trace-exclude=also-script"
+    );
+    assert!(String::from_utf8_lossy(&traced.stderr).contains("no matching calls"));
+}
+
+#[test]
+fn malformed_command_trace_pattern_prevents_script_execution() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let marker = directory.path().join("executed");
+    let script = directory.path().join("trace.php");
+    let pattern = format!("--trace={}", "x".repeat(1024));
+    fs::write(
+        &script,
+        format!("<?php file_put_contents({marker:?}, 'ran');"),
+    )
+    .expect("script");
+
+    let result = run_bounded(
+        &ripht(),
+        &["run".into(), pattern.into(), script.into_os_string()],
+        None,
+        None,
+    );
+
+    assert!(!result.status.success());
+    assert!(!marker.exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("pattern rejected"));
+}
+
+#[test]
+fn command_trace_reports_display_omissions_and_bounds_indentation() {
+    let result = run_bounded(
+        &ripht(),
+        &[
+            "run".into(),
+            "--trace=selected".into(),
+            "-r".into(),
+            "function selected($depth) { if ($depth > 0) selected($depth - 1); } selected(230);"
+                .into(),
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(result.status.code(), Some(0));
+    assert!(result.stdout.is_empty());
+    let tree = String::from_utf8_lossy(&result.stderr);
+    assert!(tree.contains("Function trace (231 selected calls)"));
+    assert!(tree.contains("31 recorded calls omitted from display"));
+    assert!(tree.contains("… #"));
+    assert!(!tree.contains("calls omitted by tracer"));
+}
+
+#[test]
+fn command_trace_reports_tracer_drops_separately_from_display_omissions() {
+    let result = run_bounded(
+        &ripht(),
+        &[
+            "run".into(),
+            "--trace=selected".into(),
+            "-r".into(),
+            "function selected() {} for ($index = 0; $index < 4100; $index++) selected();".into(),
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(result.status.code(), Some(0));
+    let tree = String::from_utf8_lossy(&result.stderr);
+    assert!(tree.contains("Function trace (4100 selected calls)"));
+    assert!(tree.contains("recorded calls omitted from display"));
+    assert!(tree.contains("calls omitted by tracer"));
+}
+
+#[test]
+fn command_trace_groups_resumed_fiber_calls_under_their_actual_parent() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let script = directory.path().join("fibers.php");
+    fs::write(
+        &script,
+        r#"<?php
+declare(strict_types=1);
+
+namespace FiberTrace;
+
+function first_child(): void
+{
+}
+
+function second_child(): void
+{
+}
+
+function first_after(): void
+{
+}
+
+function second_after(): void
+{
+}
+
+function first_root(): void
+{
+    first_child();
+    \Fiber::suspend();
+    first_after();
+}
+
+function second_root(): void
+{
+    second_child();
+    \Fiber::suspend();
+    second_after();
+}
+
+$first = new \Fiber(first_root(...));
+$second = new \Fiber(second_root(...));
+$first->start();
+$second->start();
+$first->resume();
+$second->resume();
+"#,
+    )
+    .expect("script");
+
+    let result = run_bounded(
+        &ripht(),
+        &[
+            "run".into(),
+            "--trace=FiberTrace\\*".into(),
+            script.into_os_string(),
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(result.status.code(), Some(0));
+    let tree = String::from_utf8_lossy(&result.stderr);
+    let lines = tree.lines().collect::<Vec<_>>();
+    let line = |name: &str| {
+        lines
+            .iter()
+            .copied()
+            .find(|entry| entry.contains(name))
+            .expect("selected call in trace")
+    };
+    let first_root = line("FiberTrace\\first_root (");
+    let second_root = line("FiberTrace\\second_root (");
+    let first_after = line("FiberTrace\\first_after (");
+    let second_after = line("FiberTrace\\second_after (");
+    fn call_id(entry: &str) -> &str {
+        entry.trim_start().split_once(' ').expect("call id").0
+    }
+
+    fn fiber(entry: &str) -> &str {
+        entry
+            .split_once("fiber ")
+            .expect("fiber label")
+            .1
+            .split_once(',')
+            .expect("fiber boundary")
+            .0
+    }
+
+    assert!(first_after.contains(&format!("parent {}]", call_id(first_root))));
+    assert!(second_after.contains(&format!("parent {}]", call_id(second_root))));
+    assert_eq!(fiber(first_after), fiber(first_root));
+    assert_eq!(fiber(second_after), fiber(second_root));
+    assert_ne!(fiber(first_root), fiber(second_root));
+    assert!(tree.find("FiberTrace\\first_after (") < tree.find("FiberTrace\\second_root ("));
+}
+
+#[test]
+fn command_trace_stderr_failure_keeps_php_exit_status() {
+    let mut child = Command::new(ripht())
+        .args([
+            "run",
+            "--trace=selected",
+            "-r",
+            "function selected() {} selected(); exit(23);",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("PHP command starts");
+
+    drop(child.stderr.take());
+
+    let deadline = Instant::now() + CASE_DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for PHP") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop exact timed-out PHP child");
+            child.wait().expect("reap timed-out PHP child");
+            panic!("PHP command exceeded {CASE_DEADLINE:?} after stderr closed");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+
+    assert_eq!(status.code(), Some(23));
+}
+
+#[test]
+fn run_help_documents_pre_action_trace_flags() {
+    let result = run_bounded(&ripht(), &["run".into(), "--help".into()], None, None);
+
+    assert_eq!(result.status.code(), Some(0));
+    let help = String::from_utf8_lossy(&result.stdout);
+    assert!(help.contains("--trace PATTERN"));
+    assert!(help.contains("--trace-exclude PATTERN"));
+    assert!(help.contains("before the PHP action"));
+}
+
+#[test]
 fn script_arguments_stdin_and_wrapped_exit_match_stock_php() {
     let directory = tempfile::tempdir().expect("fixture directory");
     use std::os::unix::ffi::OsStringExt;

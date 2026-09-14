@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::ffi::OsString;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -10,8 +10,15 @@ use clap::Args;
 use ripht::Engine;
 use ripht::advanced::execution::SapiConfig;
 use ripht::command::{self, Command, CommandStartup, IniSelection};
+use ripht::execution::FunctionTrace;
+
+const MAX_DISPLAY_NODES: usize = 200;
+const MAX_DISPLAY_DEPTH: u32 = 32;
 
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Trace one command: place repeatable --trace PATTERN and --trace-exclude PATTERN before the PHP action. Example: ripht run --trace='App\\*' script.php"
+)]
 pub(super) struct RunArgs {
     /// PHP options, a script, and its arguments.
     #[arg(value_name = "PHP_ARG", num_args = 0.., allow_hyphen_values = true, trailing_var_arg = true)]
@@ -29,17 +36,41 @@ pub(super) fn execute(
         )
         .into());
     }
-    let command = Command::parse(&args.arguments)?;
-    let startup = configure(command.startup)?;
+    let command = Command::parse_with_trace(&args.arguments)?;
+    let Command {
+        action,
+        mut startup,
+    } = command;
+    let trace = startup.trace.take();
+    let trace_enabled = trace.is_some();
+    let startup = configure(startup, trace_enabled)?;
     let php = Engine::configure(startup).map(|()| Engine::instance())?;
+
+    if let Some(trace) = trace {
+        php.set_trace_patterns(&trace.into_patterns())?;
+    }
+
     let working_dir = std::env::current_dir()?;
-    let prepared = command.action.prepare(&working_dir)?;
+    let prepared = action.prepare(&working_dir)?;
     let result = prepared.execute_to_stdout(&php)?;
+
+    if trace_enabled {
+        let mut stderr = io::stderr().lock();
+
+        match result.trace() {
+            Some(trace) => {
+                let _ = render_trace(&mut stderr, trace);
+            }
+            None => {
+                let _ = writeln!(stderr, "\n--- Function trace unavailable ---");
+            }
+        }
+    }
 
     Ok(ExitCode::from(command::exit_code(&result)))
 }
 
-fn configure(startup: CommandStartup) -> Result<SapiConfig, Box<dyn Error>> {
+fn configure(startup: CommandStartup, trace_enabled: bool) -> Result<SapiConfig, Box<dyn Error>> {
     let executable = std::env::current_exe()?
         .into_os_string()
         .into_string()
@@ -52,6 +83,7 @@ fn configure(startup: CommandStartup) -> Result<SapiConfig, Box<dyn Error>> {
     let mut config = SapiConfig::new()
         .sapi_name("cli")
         .pretty_name("Command Line Interface")
+        .function_tracing(trace_enabled)
         .phpinfo_as_text(true)
         .ignore_cwd_ini(false)
         .executable_location(executable);
@@ -82,4 +114,81 @@ fn configure(startup: CommandStartup) -> Result<SapiConfig, Box<dyn Error>> {
     }
 
     Ok(config)
+}
+
+fn render_trace(writer: &mut impl Write, trace: &FunctionTrace) -> io::Result<()> {
+    writeln!(
+        writer,
+        "\n--- Function trace ({} selected calls) ---",
+        trace.calls()
+    )?;
+
+    if trace.nodes().is_empty() {
+        writeln!(writer, "  no matching calls")?;
+    }
+
+    let nodes = trace.nodes();
+    let mut children = vec![Vec::new(); nodes.len()];
+    let mut roots = Vec::new();
+
+    for (index, node) in nodes.iter().enumerate() {
+        match node.parent {
+            Some(parent) if parent < index => children[parent].push(index),
+            _ => roots.push(index),
+        }
+    }
+
+    let mut pending = roots
+        .into_iter()
+        .rev()
+        .map(|index| (index, 0))
+        .collect::<Vec<_>>();
+    let mut displayed = 0;
+
+    while displayed < MAX_DISPLAY_NODES {
+        let Some((index, depth)) = pending.pop() else {
+            break;
+        };
+        let node = &nodes[index];
+
+        for _ in 0..depth.min(MAX_DISPLAY_DEPTH) {
+            write!(writer, "  ")?;
+        }
+
+        if depth > MAX_DISPLAY_DEPTH {
+            write!(writer, "… ")?;
+        }
+
+        match node.parent {
+            Some(parent) => writeln!(
+                writer,
+                "#{index} [fiber {}, parent #{parent}] {} ({} ns)",
+                node.fiber, node.name, node.elapsed_ns
+            )?,
+            None => writeln!(
+                writer,
+                "#{index} [fiber {}, root] {} ({} ns)",
+                node.fiber, node.name, node.elapsed_ns
+            )?,
+        }
+
+        pending.extend(
+            children[index]
+                .iter()
+                .rev()
+                .map(|child| (*child, depth + 1)),
+        );
+        displayed += 1;
+    }
+
+    let omitted = nodes.len() - displayed;
+    if omitted > 0 {
+        writeln!(writer, "  {omitted} recorded calls omitted from display")?;
+    }
+
+    if trace.is_truncated() {
+        writeln!(writer, "  {} calls omitted by tracer", trace.dropped())?;
+    }
+
+    Ok(())
 }
