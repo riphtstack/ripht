@@ -61,8 +61,10 @@ pub mod environment {
 pub mod ast {
     pub use ripht_php_ast::{
         CodeNodeRecord, DeclarationQuery, DeclarationQueryPayload, DeclarationRecord,
-        InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord, ParsePayload,
-        ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
+        DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord,
+        DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource,
+        DiagnosticSpan, InvalidRootReason, NodeQuery, NodeQueryPayload, ParseErrorRecord,
+        ParsePayload, ProjectIndexPayload, ReferenceQuery, ReferenceQueryPayload, ReferenceRecord,
         SignatureParameterRecord, SourceError, SourceFactQuery, SourceFactQueryPayload,
         SourceFactRecord, SourceFileIdentityRecord, SourceFileRecord, SourceInputError,
         SourceMetadata, SpanRecord, TokenQuery, TokenQueryPayload, TokenRecord, TypeQuery,

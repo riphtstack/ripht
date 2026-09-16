@@ -1591,6 +1591,7 @@ dependencies = [
  "ripht-php-sapi",
  "ripht-php-worker",
  "ripht-runtime-manifest",
+ "serde_json",
 ]
 
 [[package]]

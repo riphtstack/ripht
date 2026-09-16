@@ -37,6 +37,9 @@ ripht-php-sapi = { workspace = true, optional = true }
 ripht-php-worker = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [[example]]
 name = "discover_app"
 required-features = ["app"]

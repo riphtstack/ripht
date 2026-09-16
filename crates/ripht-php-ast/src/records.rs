@@ -1,9 +1,431 @@
 //! Serializable records used by the typed API and compatibility JSON protocol.
 
+use std::num::NonZeroU64;
+
 use serde::Serialize;
+use thiserror::Error;
 
 /// Current version of the public source-intelligence projection schema.
 pub const SOURCE_SCHEMA_VERSION: u32 = 1;
+
+/// Severity assigned to a source diagnostic.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiagnosticSeverity {
+    /// The diagnostic reports incomplete analysis or a non-error condition.
+    Warn,
+    /// The diagnostic reports a source failure.
+    Error,
+}
+
+/// A validated one-based line and column range.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DiagnosticSpan {
+    start_line: u32,
+    start_column: u32,
+    end_line: u32,
+    end_column: u32,
+}
+
+impl DiagnosticSpan {
+    /// Creates a range whose end is not before its start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticLocationError`] when a line or column is zero, or when the end
+    /// position precedes the start position.
+    pub fn new(
+        start_line: u32,
+        start_column: u32,
+        end_line: u32,
+        end_column: u32,
+    ) -> Result<Self, DiagnosticLocationError> {
+        if start_line == 0 || end_line == 0 {
+            return Err(DiagnosticLocationError::ZeroLine);
+        }
+
+        if start_column == 0 || end_column == 0 {
+            return Err(DiagnosticLocationError::ZeroColumn);
+        }
+
+        if (end_line, end_column) < (start_line, start_column) {
+            return Err(DiagnosticLocationError::EndBeforeStart);
+        }
+
+        Ok(Self {
+            start_line,
+            start_column,
+            end_line,
+            end_column,
+        })
+    }
+
+    /// Returns the one-based starting line.
+    pub fn start_line(&self) -> u32 {
+        self.start_line
+    }
+
+    /// Returns the one-based starting column.
+    pub fn start_column(&self) -> u32 {
+        self.start_column
+    }
+
+    /// Returns the one-based ending line.
+    pub fn end_line(&self) -> u32 {
+        self.end_line
+    }
+
+    /// Returns the one-based ending column.
+    pub fn end_column(&self) -> u32 {
+        self.end_column
+    }
+}
+
+/// A diagnostic's optional file and source range.
+#[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DiagnosticLocation {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span: Option<DiagnosticSpan>,
+}
+
+impl DiagnosticLocation {
+    /// Creates a project-level location.
+    pub fn project() -> Self {
+        Self::default()
+    }
+
+    /// Creates a source range without a file name.
+    pub fn source(span: DiagnosticSpan) -> Self {
+        Self {
+            file: None,
+            span: Some(span),
+        }
+    }
+
+    /// Creates a file location without a source range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticLocationError`] when `file` is empty or contains a NUL byte.
+    pub fn file(file: impl Into<String>) -> Result<Self, DiagnosticLocationError> {
+        Self::in_file(file, None)
+    }
+
+    /// Creates a location in a file, optionally at an exact source range.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticLocationError`] when `file` is empty or contains a NUL byte.
+    pub fn in_file(
+        file: impl Into<String>,
+        span: Option<DiagnosticSpan>,
+    ) -> Result<Self, DiagnosticLocationError> {
+        let file = file.into();
+
+        if file.is_empty() {
+            return Err(DiagnosticLocationError::EmptyFile);
+        }
+
+        if file.contains('\0') {
+            return Err(DiagnosticLocationError::FileContainsNul);
+        }
+
+        Ok(Self {
+            file: Some(file),
+            span,
+        })
+    }
+
+    /// Returns the file name when this location identifies one.
+    pub fn file_name(&self) -> Option<&str> {
+        self.file.as_deref()
+    }
+
+    /// Returns the exact source range when this location identifies one.
+    pub fn span(&self) -> Option<&DiagnosticSpan> {
+        self.span.as_ref()
+    }
+}
+
+/// Why a diagnostic source location could not be constructed.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum DiagnosticLocationError {
+    /// A file location contained an empty path.
+    #[error("diagnostic file path cannot be empty")]
+    EmptyFile,
+    /// A file location contained a NUL byte.
+    #[error("diagnostic file path cannot contain NUL")]
+    FileContainsNul,
+    /// A source range used zero for a one-based line.
+    #[error("diagnostic lines must be one-based")]
+    ZeroLine,
+    /// A source range used zero for a one-based column.
+    #[error("diagnostic columns must be one-based")]
+    ZeroColumn,
+    /// A source range ended before it started.
+    #[error("diagnostic range end precedes its start")]
+    EndBeforeStart,
+}
+
+/// Source generation and content identity attached to a diagnostic.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DiagnosticSource {
+    generation: NonZeroU64,
+    fingerprint: String,
+}
+
+impl DiagnosticSource {
+    /// Creates a source identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticRecordError`] when the generation is zero or the fingerprint is empty
+    /// or contains a NUL byte.
+    pub fn new(
+        generation: u64,
+        fingerprint: impl Into<String>,
+    ) -> Result<Self, DiagnosticRecordError> {
+        let generation =
+            NonZeroU64::new(generation).ok_or(DiagnosticRecordError::ZeroGeneration)?;
+        let fingerprint = fingerprint.into();
+
+        validate_required(&fingerprint, DiagnosticRecordField::Fingerprint)?;
+
+        Ok(Self {
+            generation,
+            fingerprint,
+        })
+    }
+
+    /// Returns the source generation.
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
+    }
+
+    /// Returns the source content fingerprint.
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
+/// Analyzer identity and optional analyzer-specific identifiers.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub struct DiagnosticProvenance {
+    analyzer: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    identifier: Option<String>,
+}
+
+impl DiagnosticProvenance {
+    /// Creates analyzer provenance.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticRecordError`] when the analyzer name is empty or contains a NUL byte.
+    pub fn new(analyzer: impl Into<String>) -> Result<Self, DiagnosticRecordError> {
+        let analyzer = analyzer.into();
+
+        validate_required(&analyzer, DiagnosticRecordField::Analyzer)?;
+
+        Ok(Self {
+            analyzer,
+            rule: None,
+            identifier: None,
+        })
+    }
+
+    /// Attaches an analyzer rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticRecordError`] when the rule is empty or contains a NUL byte.
+    pub fn with_rule(mut self, rule: impl Into<String>) -> Result<Self, DiagnosticRecordError> {
+        let rule = rule.into();
+
+        validate_required(&rule, DiagnosticRecordField::Rule)?;
+
+        self.rule = Some(rule);
+
+        Ok(self)
+    }
+
+    /// Attaches an analyzer diagnostic identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticRecordError`] when the identifier is empty or contains a NUL byte.
+    pub fn with_identifier(
+        mut self,
+        identifier: impl Into<String>,
+    ) -> Result<Self, DiagnosticRecordError> {
+        let identifier = identifier.into();
+
+        validate_required(&identifier, DiagnosticRecordField::Identifier)?;
+
+        self.identifier = Some(identifier);
+
+        Ok(self)
+    }
+
+    /// Returns the analyzer name.
+    pub fn analyzer(&self) -> &str {
+        &self.analyzer
+    }
+
+    /// Returns the analyzer rule when present.
+    pub fn rule(&self) -> Option<&str> {
+        self.rule.as_deref()
+    }
+
+    /// Returns the analyzer diagnostic identifier when present.
+    pub fn identifier(&self) -> Option<&str> {
+        self.identifier.as_deref()
+    }
+}
+
+/// Analyzer-independent source diagnostic facts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct DiagnosticRecord {
+    code: String,
+    severity: DiagnosticSeverity,
+    message: String,
+    location: DiagnosticLocation,
+    source: DiagnosticSource,
+    provenance: DiagnosticProvenance,
+}
+
+impl DiagnosticRecord {
+    /// Creates a diagnostic record from validated generic facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DiagnosticRecordError`] when the code or message is empty or contains a NUL
+    /// byte.
+    pub fn new(
+        code: impl Into<String>,
+        severity: DiagnosticSeverity,
+        message: impl Into<String>,
+        location: DiagnosticLocation,
+        source: DiagnosticSource,
+        provenance: DiagnosticProvenance,
+    ) -> Result<Self, DiagnosticRecordError> {
+        let code = code.into();
+        let message = message.into();
+
+        validate_required(&code, DiagnosticRecordField::Code)?;
+        validate_required(&message, DiagnosticRecordField::Message)?;
+
+        Ok(Self {
+            code,
+            severity,
+            message,
+            location,
+            source,
+            provenance,
+        })
+    }
+
+    /// Returns the stable diagnostic code.
+    pub fn code(&self) -> &str {
+        &self.code
+    }
+
+    /// Returns the diagnostic severity.
+    pub fn severity(&self) -> DiagnosticSeverity {
+        self.severity
+    }
+
+    /// Returns the human-readable diagnostic message.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Returns the diagnostic location.
+    pub fn location(&self) -> &DiagnosticLocation {
+        &self.location
+    }
+
+    /// Returns the source generation and fingerprint.
+    pub fn source(&self) -> &DiagnosticSource {
+        &self.source
+    }
+
+    /// Returns the analyzer provenance.
+    pub fn provenance(&self) -> &DiagnosticProvenance {
+        &self.provenance
+    }
+}
+
+/// Why generic diagnostic facts could not be constructed.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum DiagnosticRecordError {
+    /// A required diagnostic string was empty.
+    #[error("diagnostic {field} cannot be empty")]
+    Empty {
+        /// Field containing the invalid value.
+        field: DiagnosticRecordField,
+    },
+    /// A diagnostic string contained a NUL byte.
+    #[error("diagnostic {field} cannot contain NUL")]
+    ContainsNul {
+        /// Field containing the invalid value.
+        field: DiagnosticRecordField,
+    },
+    /// A source generation was zero.
+    #[error("diagnostic source generation must be nonzero")]
+    ZeroGeneration,
+}
+
+/// String field reported by [`DiagnosticRecordError`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiagnosticRecordField {
+    /// Stable diagnostic code.
+    Code,
+    /// Human-readable diagnostic message.
+    Message,
+    /// Source content fingerprint.
+    Fingerprint,
+    /// Analyzer name.
+    Analyzer,
+    /// Optional analyzer rule.
+    Rule,
+    /// Optional analyzer diagnostic identifier.
+    Identifier,
+}
+
+impl std::fmt::Display for DiagnosticRecordField {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let field = match self {
+            Self::Code => "code",
+            Self::Message => "message",
+            Self::Fingerprint => "fingerprint",
+            Self::Analyzer => "analyzer",
+            Self::Rule => "rule",
+            Self::Identifier => "identifier",
+        };
+
+        formatter.write_str(field)
+    }
+}
+
+fn validate_required(
+    value: &str,
+    field: DiagnosticRecordField,
+) -> Result<(), DiagnosticRecordError> {
+    if value.is_empty() {
+        return Err(DiagnosticRecordError::Empty { field });
+    }
+
+    if value.contains('\0') {
+        return Err(DiagnosticRecordError::ContainsNul { field });
+    }
+
+    Ok(())
+}
 
 /// Version and identity metadata shared by source-intelligence payloads.
 #[derive(Clone, Debug, Serialize)]

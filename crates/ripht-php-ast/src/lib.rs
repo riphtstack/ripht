@@ -43,11 +43,13 @@ pub use policy::{ProjectSourcePolicy, SourceFactPolicy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use project::{ProjectIndex, project_php_files, project_watch_directories};
 pub use records::{
-    CodeNodeRecord, DeclarationQueryPayload, DeclarationRecord, ErrorPayload, NodeQueryPayload,
-    ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQueryPayload, ReferenceRecord,
-    SignatureParameterRecord, SourceFactQueryPayload, SourceFactRecord, SourceFileIdentityRecord,
-    SourceFileRecord, SourceMetadata, SpanRecord, TokenQueryPayload, TokenRecord, TypeQueryPayload,
-    TypeQueryWarningRecord, TypeRecord,
+    CodeNodeRecord, DeclarationQueryPayload, DeclarationRecord, DiagnosticLocation,
+    DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord, DiagnosticRecordError,
+    DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource, DiagnosticSpan, ErrorPayload,
+    NodeQueryPayload, ParseErrorRecord, ParsePayload, ProjectIndexPayload, ReferenceQueryPayload,
+    ReferenceRecord, SignatureParameterRecord, SourceFactQueryPayload, SourceFactRecord,
+    SourceFileIdentityRecord, SourceFileRecord, SourceMetadata, SpanRecord, TokenQueryPayload,
+    TokenRecord, TypeQueryPayload, TypeQueryWarningRecord, TypeRecord,
 };
 pub use request::{
     DeclarationQuery, NodeQuery, ReferenceQuery, SourceFactQuery, SourceRequest, TokenQuery,
