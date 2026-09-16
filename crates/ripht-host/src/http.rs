@@ -369,7 +369,12 @@ where
         Ok(request_id) => request_id,
         Err(error) => return runtime_error_response(error),
     };
-    let observer = AccessObserver::new(request_id, request.method().as_str(), request.uri().path());
+    let observer = AccessObserver::new(
+        request_id,
+        request.method().as_str(),
+        request.uri().path(),
+        state.runtime.fact_publisher(),
+    );
     observer.set_route(RequestRoute::Status);
     let status = state.runtime.status();
     let body = match state.status_body.as_ref() {
@@ -442,7 +447,12 @@ where
         Ok(request_id) => request_id,
         Err(error) => return runtime_error_response(error),
     };
-    let observer = AccessObserver::new(request_id, method.as_str(), &path);
+    let observer = AccessObserver::new(
+        request_id,
+        method.as_str(),
+        &path,
+        state.runtime.fact_publisher(),
+    );
     let accept_encoding = parts
         .headers
         .get_all(ACCEPT_ENCODING)

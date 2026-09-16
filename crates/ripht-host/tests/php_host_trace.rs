@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    TraceSelection, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    DynamicRequest, FactSubscriber, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload,
+    PhpResponseEvent, PoolConfig, RequestTrace, ResolverConfig, RestartPolicy, RuntimeAdapter,
+    RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
+    host_router, project_request, serve_router,
 };
 use ripht_php_sapi::{RiphtSapi, SapiConfig};
 use ripht_php_worker::{
@@ -136,18 +137,15 @@ async fn prove_real_php_trace(events: TraceEvents) -> Result<(), Box<dyn std::er
         "<?php namespace RealTrace; function selected(): string { return 'real-php'; } echo selected();",
     )?;
 
-    prove_armed_worker(root.path(), Arc::clone(&events)).await?;
+    prove_armed_worker(root.path()).await?;
     prove_unarmed_worker(root.path(), events).await?;
 
     eprintln!("php_host_trace: real routed trace and default-unarmed cases passed");
     Ok(())
 }
 
-async fn prove_armed_worker(
-    root: &std::path::Path,
-    events: TraceEvents,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = runtime(true, root).await?;
+async fn prove_armed_worker(root: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let (runtime, mut facts) = runtime(true, root).await?;
     runtime
         .set_trace_selection(TraceSelection::new(
             vec!["RealTrace\\selected".to_string()],
@@ -156,18 +154,24 @@ async fn prove_armed_worker(
         .await?;
     let (address, shutdown, server) = server(Arc::clone(&runtime)).await?;
     assert_eq!(request(address).await?, b"real-php");
-    wait_for_event_count(&events, "request.trace", 1).await?;
-    let selected_count = trace_count(&events);
-    assert_eq!(selected_count, 1);
-    assert!(last_trace_tree(&events).is_some_and(|tree| tree.contains("RealTrace\\selected")));
+    let trace = receive_request_facts(&mut facts)
+        .await?
+        .ok_or("selected request did not publish a trace")?;
+    assert!(
+        trace
+            .trace
+            .names
+            .iter()
+            .any(|name| name == "RealTrace\\selected")
+    );
 
     runtime
         .set_trace_selection(TraceSelection::new(vec![String::new()], Vec::new()))
         .await?;
     assert_eq!(request(address).await?, b"real-php");
-    assert_eq!(trace_count(&events), selected_count);
+    assert!(receive_request_facts(&mut facts).await?.is_none());
     assert_eq!(request(address).await?, b"real-php");
-    assert_eq!(trace_count(&events), selected_count);
+    assert!(receive_request_facts(&mut facts).await?.is_none());
 
     runtime
         .set_trace_selection(TraceSelection::new(
@@ -178,9 +182,9 @@ async fn prove_armed_worker(
         ))
         .await?;
     assert_eq!(request(address).await?, b"real-php");
-    assert_eq!(trace_count(&events), selected_count);
+    assert!(receive_request_facts(&mut facts).await?.is_none());
     assert_eq!(request(address).await?, b"real-php");
-    assert_eq!(trace_count(&events), selected_count);
+    assert!(receive_request_facts(&mut facts).await?.is_none());
 
     stop_server(runtime, shutdown, server).await?;
     Ok(())
@@ -190,10 +194,9 @@ async fn prove_unarmed_worker(
     root: &std::path::Path,
     events: TraceEvents,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = runtime(false, root).await?;
+    let (runtime, _facts) = runtime(false, root).await?;
     let original = runtime.status().workers[0].clone();
     let refusals = refusal_count(&events);
-    let traces = trace_count(&events);
     runtime
         .set_trace_selection(TraceSelection::new(
             vec!["RealTrace\\selected".to_string()],
@@ -204,10 +207,8 @@ async fn prove_unarmed_worker(
     assert_eq!(request(address).await?, b"real-php");
     wait_for_event_count(&events, "trace.selection_refused", refusals + 1).await?;
     assert_eq!(refusal_count(&events), refusals + 1);
-    assert_eq!(trace_count(&events), traces);
     assert_eq!(request(address).await?, b"real-php");
     assert_eq!(refusal_count(&events), refusals + 1);
-    assert_eq!(trace_count(&events), traces);
     assert_eq!(runtime.status().workers[0].pid, original.pid);
     assert_eq!(runtime.status().workers[0].generation, original.generation);
 
@@ -218,7 +219,13 @@ async fn prove_unarmed_worker(
 async fn runtime(
     tracing: bool,
     root: &std::path::Path,
-) -> Result<Arc<HostRuntime<TestInit, PhpRequestPayload>>, Box<dyn std::error::Error>> {
+) -> Result<
+    (
+        Arc<HostRuntime<TestInit, PhpRequestPayload>>,
+        FactSubscriber,
+    ),
+    Box<dyn std::error::Error>,
+> {
     let command = WorkerCommand::new(std::env::current_exe()?)?
         .arg("--worker")
         .function_tracing(tracing);
@@ -232,9 +239,10 @@ async fn runtime(
         .build()?;
     let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
 
-    Ok(Arc::new(
-        HostRuntime::start(config, vec![command], TestInit, resolver).await?,
-    ))
+    let (runtime, facts) =
+        HostRuntime::start_with_facts(config, vec![command], TestInit, resolver).await?;
+
+    Ok((Arc::new(runtime), facts))
 }
 
 async fn server(
@@ -295,10 +303,6 @@ async fn request(address: std::net::SocketAddr) -> Result<Vec<u8>, Box<dyn std::
     Ok(body)
 }
 
-fn trace_count(events: &TraceEvents) -> usize {
-    event_count(events, "request.trace")
-}
-
 fn refusal_count(events: &TraceEvents) -> usize {
     event_count(events, "trace.selection_refused")
 }
@@ -312,18 +316,35 @@ fn event_count(events: &TraceEvents, name: &str) -> usize {
         .count()
 }
 
-fn last_trace_tree(events: &TraceEvents) -> Option<String> {
-    events
-        .lock()
-        .expect("trace capture lock")
-        .iter()
-        .rev()
-        .find(|event| {
-            event
-                .get("event")
-                .is_some_and(|event| event == "request.trace")
-        })
-        .and_then(|event| event.get("tree").cloned())
+async fn receive_request_facts(
+    facts: &mut FactSubscriber,
+) -> Result<Option<RequestTrace>, Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut trace = None;
+
+        loop {
+            match facts.receive().await? {
+                HostFact::RequestTrace(next) => {
+                    if trace.replace(next).is_some() {
+                        return Err("request published more than one trace".into());
+                    }
+                }
+                HostFact::RequestCompleted(completion) => {
+                    if trace
+                        .as_ref()
+                        .is_some_and(|trace| trace.request_id != completion.request_id)
+                    {
+                        return Err("trace and completion request identities differ".into());
+                    }
+
+                    return Ok(trace);
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "timed out waiting for request facts")?
 }
 
 async fn wait_for_event_count(

@@ -48,8 +48,8 @@ use crate::worker_memory::{
     WorkerMemoryUnavailableReason,
 };
 use crate::{
-    CompletionAction, ControlSnapshot, ExitAction, Job, Lease, PoolConfig, ShutdownPhase,
-    ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
+    CompletionAction, ControlSnapshot, ExitAction, FactPublisher, HostFact, Job, Lease, PoolConfig,
+    ShutdownPhase, ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
 };
 use ripht_php_protocol::WorkerIdentity;
 
@@ -261,6 +261,7 @@ pub(super) struct Supervisor<I, P> {
     pub(super) status_tx: watch::Sender<HostStatus>,
     pub(super) ready_tx: oneshot::Sender<Result<(), RuntimeError>>,
     pub(super) capacity: Arc<AdmissionCapacity>,
+    pub(super) facts: FactPublisher,
 }
 
 struct BootstrapFailure {
@@ -283,6 +284,7 @@ struct SupervisorRuntime<I, P> {
     memory_unavailable: BTreeMap<u32, (NonZeroU64, NonZeroU32, WorkerMemoryUnavailableReason)>,
     next_memory_sample: Option<tokio::time::Instant>,
     status_tx: watch::Sender<HostStatus>,
+    facts: FactPublisher,
     capacity: Arc<AdmissionCapacity>,
     slots: BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     trace_configurators: BTreeMap<IdentityKey, WorkerTraceConfigurator>,
@@ -440,7 +442,7 @@ where
             slots.insert(slot_id, slot_tx);
         }
         drop(event_tx);
-        publish_status(&self.status_tx, &self.pool);
+        publish_status(&self.status_tx, &self.facts, &self.pool);
         let ready_dropped = self.ready_tx.send(Ok(())).is_err();
 
         let idle_since = slots
@@ -461,6 +463,7 @@ where
             memory_unavailable: BTreeMap::new(),
             next_memory_sample,
             status_tx: self.status_tx,
+            facts: self.facts,
             capacity: self.capacity,
             slots,
             trace_configurators,
@@ -503,7 +506,7 @@ where
     async fn run(mut self) {
         loop {
             self.maintain_runtime().await;
-            publish_status_if_changed(&self.status_tx, &self.pool);
+            publish_status_if_changed(&self.status_tx, &self.facts, &self.pool);
             if self.can_exit() {
                 break;
             }
@@ -1174,7 +1177,7 @@ where
             return;
         }
         let snapshot = finalize_shutdown_lifecycle(&mut self.pool, &mut self.abandoned_request_ids);
-        publish_status_if_changed(&self.status_tx, &self.pool);
+        publish_status_if_changed(&self.status_tx, &self.facts, &self.pool);
         publish_terminal_shutdown(
             snapshot,
             &mut self.completed_shutdown,
@@ -1271,10 +1274,38 @@ where
                     self.enforce_operation_capacity();
                 }
                 self.capacity.reconcile(self.pool.unavailable_workers());
-                publish_status_if_changed(&self.status_tx, &self.pool);
+                publish_status_if_changed(&self.status_tx, &self.facts, &self.pool);
                 return;
             }
         }
+        let observed_exit = match &event {
+            SlotEvent::RequestFinished {
+                identity,
+                result,
+                child_live: false,
+                ..
+            } if pool_has_identity(&self.pool, *identity) => Some((
+                *identity,
+                if result.is_ok() {
+                    WorkerExit::Recycle
+                } else {
+                    WorkerExit::Crash
+                },
+            )),
+            SlotEvent::Stopped {
+                identity,
+                exit,
+                result,
+                child_live,
+                ..
+            } if (result.is_ok() || !child_live) && pool_has_identity(&self.pool, *identity) => {
+                Some((*identity, *exit))
+            }
+            SlotEvent::Exited { identity, exit } if pool_has_identity(&self.pool, *identity) => {
+                Some((*identity, *exit))
+            }
+            _ => None,
+        };
         let spawned = match &event {
             SlotEvent::Spawned {
                 identity,
@@ -1311,6 +1342,13 @@ where
             &mut directive,
         )
         .await;
+        if let Some((identity, exit)) = observed_exit
+            && !pool_has_identity(&self.pool, identity)
+        {
+            let _outcome = self
+                .facts
+                .publish(HostFact::WorkerExited { identity, exit });
+        }
         if let Some(identity) = retired {
             self.trace_configurators.remove(&identity.into());
         }
@@ -1462,6 +1500,10 @@ where
             }
             self.idle_since.remove(&slot_id);
             if let Ok(action) = try_record_exit(&mut self.pool, identity, WorkerExit::Crash) {
+                let _outcome = self.facts.publish(HostFact::WorkerExited {
+                    identity,
+                    exit: WorkerExit::Crash,
+                });
                 apply_exit(
                     slot_id,
                     action,
@@ -1473,6 +1515,14 @@ where
             let _ = self.pool.failed_spawn_reaped(slot_id, generation);
         }
     }
+}
+
+fn pool_has_identity<P>(pool: &WorkerPool<P>, identity: WorkerIdentity) -> bool {
+    pool.status().any(|worker| {
+        worker.slot_id == identity.slot_id()
+            && worker.generation == identity.generation()
+            && worker.pid == Some(identity.pid().get())
+    })
 }
 
 fn finalize_shutdown_lifecycle<P>(
@@ -2558,14 +2608,45 @@ pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostStatus {
     }
 }
 
-fn publish_status<P>(status: &watch::Sender<HostStatus>, pool: &WorkerPool<P>) {
-    status.send_replace(host_status(pool));
+fn publish_status<P>(
+    status: &watch::Sender<HostStatus>,
+    facts: &FactPublisher,
+    pool: &WorkerPool<P>,
+) {
+    let next = host_status(pool);
+    let previous = status.borrow();
+    publish_status_facts(&previous, &next, facts);
+    drop(previous);
+    status.send_replace(next);
 }
 
-fn publish_status_if_changed<P>(status: &watch::Sender<HostStatus>, pool: &WorkerPool<P>) {
+fn publish_status_if_changed<P>(
+    status: &watch::Sender<HostStatus>,
+    facts: &FactPublisher,
+    pool: &WorkerPool<P>,
+) {
     let next = host_status(pool);
     if *status.borrow() != next {
+        let previous = status.borrow();
+        publish_status_facts(&previous, &next, facts);
+        drop(previous);
         status.send_replace(next);
+    }
+}
+
+fn publish_status_facts(previous: &HostStatus, next: &HostStatus, facts: &FactPublisher) {
+    for worker in &next.workers {
+        if previous
+            .workers
+            .iter()
+            .find(|candidate| candidate.slot_id == worker.slot_id)
+            != Some(worker)
+        {
+            let _outcome = facts.publish(HostFact::WorkerChanged(worker.clone()));
+        }
+    }
+    if previous.control.phase != next.control.phase {
+        let _outcome = facts.publish(HostFact::ShutdownChanged(next.control.phase));
     }
 }
 

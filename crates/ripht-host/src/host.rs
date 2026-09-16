@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -19,8 +19,9 @@ use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
 use crate::{
-    ControlSnapshot, PoolConfig, RequestId, ServePlan, ServeRequest, ServeResolver,
-    ShutdownRequest, WorkerCount, WorkerPool, WorkerState, WorkerStatus,
+    ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, PoolConfig, RequestId,
+    ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerPool, WorkerState,
+    WorkerStatus, fact_channel,
 };
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerResponseFrame,
@@ -496,6 +497,7 @@ pub struct HostRuntime<I, P> {
     frame_limit: usize,
     background_failures: BackgroundFailures,
     maintenance: mpsc::UnboundedSender<()>,
+    facts: FactPublisher,
     request_ids: AtomicU64,
     _init: Arc<I>,
 }
@@ -619,6 +621,27 @@ where
         init: I,
         resolver: ServeResolver,
     ) -> Result<Self, RuntimeError> {
+        let (runtime, _startup_facts) =
+            Self::start_with_facts(config, commands, init, resolver).await?;
+
+        Ok(runtime)
+    }
+
+    /// Starts every configured slot and returns a subscriber that observes
+    /// startup facts.
+    ///
+    /// Later subscriptions created with Self::subscribe_facts begin at the
+    /// call and do not replay earlier facts.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same startup failures as Self::start.
+    pub async fn start_with_facts(
+        config: PoolConfig,
+        commands: Vec<WorkerCommand>,
+        init: I,
+        resolver: ServeResolver,
+    ) -> Result<(Self, FactSubscriber), RuntimeError> {
         let command_count =
             u32::try_from(commands.len()).map_err(|_| RuntimeError::TooManyCommands)?;
         let count = NonZeroU32::new(command_count).ok_or(RuntimeError::MissingCommands)?;
@@ -647,6 +670,10 @@ where
             .ok_or(RuntimeError::TooManyCommands)?;
         let capacity = AdmissionCapacity::new(total_capacity);
         let background_failures = BackgroundFailures::new();
+        let fact_capacity =
+            NonZeroUsize::new(HOST_FACT_CAPACITY).expect("host fact capacity is nonzero");
+        let (facts, startup_facts) = fact_channel(fact_capacity)
+            .expect("the fixed host fact capacity is a supported power of two");
         let request_timeout = config.request_timeout();
         let (admission, admission_rx) = mpsc::unbounded_channel();
         let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
@@ -664,24 +691,39 @@ where
             status_tx,
             ready_tx,
             capacity: Arc::clone(&capacity),
+            facts: facts.clone(),
         }));
         ready_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)??;
 
-        Ok(Self {
-            resolver,
-            admission,
-            control,
-            status,
-            capacity,
-            request_timeout,
-            frame_limit: DEFAULT_FRAME_LIMIT,
-            background_failures,
-            maintenance,
-            request_ids: AtomicU64::new(0),
-            _init: init,
-        })
+        Ok((
+            Self {
+                resolver,
+                admission,
+                control,
+                status,
+                capacity,
+                request_timeout,
+                frame_limit: DEFAULT_FRAME_LIMIT,
+                background_failures,
+                maintenance,
+                facts,
+                request_ids: AtomicU64::new(0),
+                _init: init,
+            },
+            startup_facts,
+        ))
+    }
+
+    /// Subscribes to facts published after this call.
+    #[must_use]
+    pub fn subscribe_facts(&self) -> FactSubscriber {
+        self.facts.subscribe()
+    }
+
+    pub(crate) fn fact_publisher(&self) -> FactPublisher {
+        self.facts.clone()
     }
 
     /// Resolves a request without executing PHP or reading a static body.

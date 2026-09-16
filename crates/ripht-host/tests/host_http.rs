@@ -11,9 +11,10 @@ use std::thread;
 use std::time::Duration;
 
 use ripht_host::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    TraceSelection, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    DynamicRequest, HostFact, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent,
+    PoolConfig, RequestCompletion, RequestTrace, ResolverConfig, RestartPolicy, RuntimeAdapter,
+    RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
+    host_router, project_request, serve_router,
 };
 use ripht_php_worker::{PhpRequestFrame, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT};
 use serde::Serialize;
@@ -40,9 +41,11 @@ struct TestPayload {
 struct AccessCapture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
 
 type AccessEvents = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+type FactEvents = Arc<Mutex<Vec<HostFact>>>;
 
 static ACCESS_CAPTURE: OnceLock<AccessEvents> = OnceLock::new();
 static ACCESS_CAPTURE_INIT: OnceLock<()> = OnceLock::new();
+static FACT_EVENTS: OnceLock<FactEvents> = OnceLock::new();
 
 impl<S> Layer<S> for AccessCapture
 where
@@ -94,6 +97,34 @@ fn access_events() -> AccessEvents {
     events
 }
 
+fn fact_events() -> FactEvents {
+    FACT_EVENTS
+        .get_or_init(|| Arc::new(Mutex::new(Vec::new())))
+        .clone()
+}
+
+async fn start_runtime<I, P>(
+    config: PoolConfig,
+    commands: Vec<WorkerCommand>,
+    init: I,
+    resolver: ServeResolver,
+) -> Result<HostRuntime<I, P>, RuntimeError>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+    P: Serialize + Send + Sync + 'static,
+{
+    let (runtime, mut facts) =
+        HostRuntime::start_with_facts(config, commands, init, resolver).await?;
+    let events = fact_events();
+    tokio::spawn(async move {
+        while let Ok(fact) = facts.receive().await {
+            events.lock().expect("fact event lock").push(fact);
+        }
+    });
+
+    Ok(runtime)
+}
+
 fn unique_access_prefix(label: &str) -> String {
     static NEXT_ACCESS_PREFIX: AtomicU64 = AtomicU64::new(1);
 
@@ -104,19 +135,51 @@ fn unique_access_prefix(label: &str) -> String {
     )
 }
 
-/// Captured `ripht::trace` events, which carry no `path` to filter on.
-fn trace_events() -> Vec<BTreeMap<String, String>> {
-    access_events()
+fn trace_events() -> Vec<RequestTrace> {
+    fact_events()
         .lock()
-        .expect("access capture lock")
+        .expect("fact event lock")
         .iter()
-        .filter(|event| {
-            event
-                .get("event")
-                .is_some_and(|name| name == "request.trace")
+        .filter_map(|fact| match fact {
+            HostFact::RequestTrace(trace) => Some(trace.clone()),
+            _ => None,
         })
-        .cloned()
         .collect()
+}
+
+fn trace_contains(trace: &RequestTrace, name: &str) -> bool {
+    trace.trace.names.iter().any(|candidate| candidate == name)
+}
+
+async fn wait_for_trace_count(name: &str, expected: usize) -> Vec<RequestTrace> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let traces = trace_events()
+                .into_iter()
+                .filter(|trace| trace_contains(trace, name))
+                .collect::<Vec<_>>();
+            if traces.len() >= expected {
+                return traces;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request trace facts")
+}
+
+async fn wait_for_total_traces(expected: usize) -> Vec<RequestTrace> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let traces = trace_events();
+            if traces.len() >= expected {
+                return traces;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("request trace facts")
 }
 
 fn trace_refusal_events() -> Vec<BTreeMap<String, String>> {
@@ -133,27 +196,27 @@ fn trace_refusal_events() -> Vec<BTreeMap<String, String>> {
         .collect()
 }
 
-fn access_events_for(prefix: &str) -> Vec<BTreeMap<String, String>> {
-    access_events()
+fn completion_events_for(prefix: &str) -> Vec<RequestCompletion> {
+    fact_events()
         .lock()
-        .expect("access capture lock")
+        .expect("fact event lock")
         .iter()
-        .filter(|event| {
-            event
-                .get("path")
-                .is_some_and(|path| path.starts_with(prefix))
+        .filter_map(|fact| match fact {
+            HostFact::RequestCompleted(completion) if completion.path.starts_with(prefix) => {
+                Some(completion.clone())
+            }
+            _ => None,
         })
-        .cloned()
         .collect()
 }
 
-async fn wait_for_access_event<F>(prefix: &str, predicate: F) -> BTreeMap<String, String>
+async fn wait_for_completion<F>(prefix: &str, predicate: F) -> RequestCompletion
 where
-    F: Fn(&BTreeMap<String, String>) -> bool,
+    F: Fn(&RequestCompletion) -> bool,
 {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Some(event) = access_events_for(prefix)
+            if let Some(event) = completion_events_for(prefix)
                 .into_iter()
                 .find(|event| predicate(event))
             {
@@ -163,7 +226,7 @@ where
         }
     })
     .await
-    .expect("access event")
+    .expect("request completion fact")
 }
 
 struct TextAdapter {
@@ -712,7 +775,7 @@ async fn dynamic_http_projects_buffered_headers_lengths_and_no_body_statuses() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -784,7 +847,7 @@ async fn ordinary_response_waits_for_response_end_and_enforces_host_buffer_limit
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -850,7 +913,7 @@ async fn ordinary_response_lease_releases_at_exact_body_boundary_after_drain() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -889,7 +952,7 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(2, 2, Duration::from_secs(5)),
             vec![command(&marker), command(&marker)],
             TestInit {
@@ -932,28 +995,13 @@ async fn aggregate_response_buffer_rejects_held_body_and_recovers_after_close() 
     assert!(rejected.starts_with("HTTP/1.1 503"));
     assert!(rejected.ends_with("dynamic response unavailable\n"));
     assert!(started.elapsed() < Duration::from_secs(2));
-    let access_event = wait_for_access_event("/budget-overload", |event| {
-        event
-            .get("path")
-            .is_some_and(|path| path == "/budget-overload")
-            && event.get("status").is_some_and(|status| status == "503")
-            && event
-                .get("outcome")
-                .is_some_and(|outcome| outcome == "response_buffer_exhausted")
+    let completion = wait_for_completion("/budget-overload", |completion| {
+        completion.path == "/budget-overload"
+            && completion.status_code == 503
+            && completion.outcome == ripht_host::RequestOutcome::ResponseBufferExhausted
     })
     .await;
-    assert_eq!(
-        access_event.get("schema"),
-        Some(&"ripht.access".to_string())
-    );
-    assert_eq!(
-        access_event.get("event"),
-        Some(&"request.complete".to_string())
-    );
-    assert_eq!(
-        access_event.get("route_kind"),
-        Some(&"front_controller".to_string())
-    );
+    assert_eq!(completion.route, ripht_host::RequestRoute::FrontController);
 
     drop(held);
     wait_for_marker(&marker, "ordinary_client_closed").await;
@@ -976,7 +1024,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -1039,7 +1087,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker).function_tracing(true)],
             TestInit {
@@ -1063,11 +1111,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     let original = runtime.status().workers[0].clone();
     let prior_traces = trace_events()
         .into_iter()
-        .filter(|event| {
-            event
-                .get("tree")
-                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle"))
-        })
+        .filter(|trace| trace_contains(trace, "App\\Http\\Kernel::handle"))
         .count();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
@@ -1108,23 +1152,16 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     // Filtered by the fixture's own function name rather than counted globally:
     // the capture is process-wide and shared with every other test in the
     // binary.
-    let traces: Vec<_> = trace_events()
-        .into_iter()
-        .filter(|event| {
-            event
-                .get("tree")
-                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle"))
-        })
-        .collect();
+    let traces = wait_for_trace_count("App\\Http\\Kernel::handle", prior_traces + 2).await;
 
     assert_eq!(
         traces.len(),
         prior_traces + 2,
         "both requests must render a call tree"
     );
-    for event in &traces[prior_traces..] {
-        assert_eq!(event.get("nodes").map(String::as_str), Some("1"));
-        assert_eq!(event.get("dropped").map(String::as_str), Some("0"));
+    for trace in &traces[prior_traces..] {
+        assert_eq!(trace.trace.nodes.len(), 1);
+        assert_eq!(trace.trace.dropped, 0);
     }
 
     assert_eq!(
@@ -1139,9 +1176,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     assert_eq!(
         trace_events()
             .into_iter()
-            .filter(|event| event
-                .get("tree")
-                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle")))
+            .filter(|trace| trace_contains(trace, "App\\Http\\Kernel::handle"))
             .count(),
         prior_traces + 2,
         "an empty selection did not clear tracing"
@@ -1169,9 +1204,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     assert_eq!(
         trace_events()
             .into_iter()
-            .filter(|event| event
-                .get("tree")
-                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle")))
+            .filter(|trace| trace_contains(trace, "App\\Http\\Kernel::handle"))
             .count(),
         prior_traces + 2,
         "an older selection displaced the newer generation"
@@ -1206,12 +1239,9 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
     wait_for_worker_idle(runtime.as_ref()).await;
     assert_eq!(
-        trace_events()
-            .into_iter()
-            .filter(|event| event
-                .get("tree")
-                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle")))
-            .count(),
+        wait_for_trace_count("App\\Http\\Kernel::handle", prior_traces + 3)
+            .await
+            .len(),
         prior_traces + 3,
         "replacement worker missed the current trace selection"
     );
@@ -1238,7 +1268,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command_mode("blocked-replacement-ready", &marker).function_tracing(true)],
             TestInit {
@@ -1283,13 +1313,13 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     let prior_traces = trace_events().len();
     assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
     wait_for_worker_idle(runtime.as_ref()).await;
-    let traces = trace_events();
+    let traces = wait_for_total_traces(prior_traces + 1).await;
     assert_eq!(traces.len(), prior_traces + 1);
-    assert!(traces.last().is_some_and(|event| {
-        event
-            .get("tree")
-            .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle"))
-    }));
+    assert!(
+        traces
+            .last()
+            .is_some_and(|trace| trace_contains(trace, "App\\Http\\Kernel::handle"))
+    );
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -1303,7 +1333,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
 async fn an_oversized_selection_is_rejected_before_replacing_the_current_generation() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
-    let runtime: HostRuntime<TestInit, TestPayload> = HostRuntime::start(
+    let runtime: HostRuntime<TestInit, TestPayload> = start_runtime(
         config(1, 1, Duration::from_secs(5)),
         vec![command(&marker).function_tracing(true)],
         TestInit {
@@ -1355,7 +1385,7 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(2, 2, Duration::from_secs(5)),
             vec![
                 command_mode("no-read-once-hold", &marker).function_tracing(true),
@@ -1436,7 +1466,10 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
             .starts_with("HTTP/1.1 200")
     );
     wait_for_worker_idle(runtime.as_ref()).await;
-    assert_eq!(trace_events().len(), prior_traces + 2);
+    assert_eq!(
+        wait_for_total_traces(prior_traces + 2).await.len(),
+        prior_traces + 2
+    );
     let identities = std::fs::read_to_string(marker_events(&marker))
         .expect("worker marker")
         .lines()
@@ -1462,7 +1495,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(10)),
             vec![command_mode("hold-response-no-read", &marker).function_tracing(true)],
             TestInit {
@@ -1541,7 +1574,10 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
             .starts_with("HTTP/1.1 200")
     );
     wait_for_worker_idle(runtime.as_ref()).await;
-    assert_eq!(trace_events().len(), prior_traces + 1);
+    assert_eq!(
+        wait_for_total_traces(prior_traces + 1).await.len(),
+        prior_traces + 1
+    );
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -1561,7 +1597,7 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(2, 2, Duration::from_secs(10)),
             vec![
                 command_mode("hold-request", &marker).function_tracing(true),
@@ -1638,7 +1674,7 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
             .starts_with("HTTP/1.1 200")
     );
     wait_for_worker_idle(runtime.as_ref()).await;
-    let traces = trace_events();
+    let traces = wait_for_total_traces(prior_traces + 2).await;
     assert_eq!(traces.len(), prior_traces + 2);
     let identities = std::fs::read_to_string(marker_events(&marker))
         .expect("worker marker")
@@ -1667,7 +1703,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command_mode("unarmed-trace", &marker)],
             TestInit {
@@ -1737,7 +1773,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         let temp = TempDir::new().expect("tempdir");
         let marker = temp.path().join("pids");
         let runtime = Arc::new(
-            HostRuntime::start(
+            start_runtime(
                 config(1, 1, Duration::from_secs(5)),
                 vec![command_mode(mode, &marker)],
                 TestInit {
@@ -1802,7 +1838,7 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -1851,7 +1887,7 @@ async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(30)),
             vec![command(&marker)],
             TestInit {
@@ -1903,7 +1939,7 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -1970,7 +2006,7 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -2023,7 +2059,7 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -2107,7 +2143,7 @@ async fn slow_sse_reader_backpressures_the_worker_pipe() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(30)),
             vec![command(&marker)],
             TestInit {
@@ -2195,7 +2231,7 @@ async fn real_tcp_request_projects_listener_and_resolver_facts() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(1)),
             vec![command(&marker)],
             TestInit {
@@ -2254,7 +2290,7 @@ async fn chunked_transfer_coding_is_consumed_before_worker_projection() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(1)),
             vec![command(&marker)],
             TestInit {
@@ -2333,7 +2369,7 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(1)),
             vec![command(&marker)],
             TestInit {
@@ -2424,7 +2460,7 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(2, 2, Duration::from_secs(1)),
             vec![command(&marker), command(&marker)],
             TestInit {
@@ -2489,7 +2525,7 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 2, Duration::from_secs(1)),
             vec![command(&marker)],
             TestInit {
@@ -2519,36 +2555,33 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
         .await
         .expect("runtime shutdown");
 
-    let events = access_events_for(&prefix);
+    let _completion = wait_for_completion(&prefix, |completion| {
+        completion.path == format!("{prefix}/ordinary")
+    })
+    .await;
+    let events = completion_events_for(&prefix);
     assert_eq!(events.len(), 3, "one completion event per HTTP request");
     let request_ids = events
         .iter()
-        .map(|event| event.get("request_id").expect("request id"))
+        .map(|completion| completion.request_id.get())
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(request_ids.len(), 3);
-    assert!(events.iter().all(|event| {
-        event.get("schema") == Some(&"ripht.access".to_string())
-            && event.get("event") == Some(&"request.complete".to_string())
-            && event
-                .get("response_bytes")
-                .is_some_and(|value| value != "0")
-            && event
-                .get("path")
-                .is_some_and(|path| !path.contains("secret"))
+    assert!(events.iter().all(|completion| {
+        completion.response_bytes != 0 && !completion.path.contains("secret")
     }));
-    assert!(events.iter().any(|event| {
-        event.get("route_kind") == Some(&"static".to_string())
-            && event.get("path") == Some(&format!("{prefix}/asset.txt"))
+    assert!(events.iter().any(|completion| {
+        completion.route == ripht_host::RequestRoute::Static
+            && completion.path == format!("{prefix}/asset.txt")
     }));
-    assert!(events.iter().any(|event| {
-        event.get("route_kind") == Some(&"status".to_string())
-            && event.get("path") == Some(&format!("{prefix}/_ripht/status"))
+    assert!(events.iter().any(|completion| {
+        completion.route == ripht_host::RequestRoute::Status
+            && completion.path == format!("{prefix}/_ripht/status")
     }));
-    assert!(events.iter().any(|event| {
+    assert!(events.iter().any(|completion| {
         matches!(
-            event.get("route_kind").map(String::as_str),
-            Some("front_controller" | "script_file")
-        ) && event.get("php_success").is_some()
+            completion.route,
+            ripht_host::RequestRoute::FrontController | ripht_host::RequestRoute::ScriptFile
+        ) && completion.php.is_some()
     }));
 }
 
@@ -2566,7 +2599,7 @@ async fn a_custom_status_body_is_served_and_still_observed() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 2, Duration::from_secs(1)),
             vec![command(&marker)],
             TestInit {
@@ -2610,7 +2643,11 @@ async fn a_custom_status_body_is_served_and_still_observed() {
         "the engine's own fields are replaced, not merged: {body}"
     );
 
-    let events = access_events_for(&prefix);
+    let completion = wait_for_completion(&prefix, |completion| {
+        completion.path == format!("{prefix}/_host/status")
+    })
+    .await;
+    let events = completion_events_for(&prefix);
 
     assert_eq!(
         events.len(),
@@ -2618,14 +2655,11 @@ async fn a_custom_status_body_is_served_and_still_observed() {
         "one completion event for the status request"
     );
     assert_eq!(
-        events[0].get("route_kind"),
-        Some(&"status".to_string()),
+        completion.route,
+        ripht_host::RequestRoute::Status,
         "a host-rendered body is still observed as a status route"
     );
-    assert!(
-        events[0].contains_key("request_id"),
-        "the engine still allocates the request id"
-    );
+    assert_ne!(completion.request_id.get(), 0);
 }
 
 #[tokio::test]
@@ -2633,7 +2667,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -2708,7 +2742,7 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_millis(75)),
             vec![command(&marker)],
             TestInit {
@@ -2751,7 +2785,7 @@ async fn dropping_blocking_dispatch_aborts_project_and_reclaims_thread() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(1)),
             vec![command(&marker)],
             TestInit {
@@ -2789,7 +2823,7 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(5)),
             vec![command(&marker)],
             TestInit {
@@ -2849,7 +2883,7 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_millis(300)),
             vec![command(&marker)],
             TestInit {
@@ -2943,7 +2977,7 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");
     let runtime = Arc::new(
-        HostRuntime::start(
+        start_runtime(
             config(1, 1, Duration::from_secs(1)),
             vec![command_mode("hang-replacement", &marker)],
             TestInit {

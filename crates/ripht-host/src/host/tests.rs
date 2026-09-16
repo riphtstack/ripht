@@ -1,4 +1,4 @@
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -10,7 +10,8 @@ use super::{
     AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, Work, reserve_admission,
 };
 use crate::{
-    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerState, WorkerStatus,
+    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerState,
+    WorkerStatus, fact_channel,
 };
 use ripht_php_protocol::{WorkerIdentity, WorkerInputFrame};
 
@@ -113,6 +114,9 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         frame_limit,
         background_failures: super::BackgroundFailures::new(),
         maintenance,
+        facts: fact_channel(NonZeroUsize::MIN)
+            .expect("test fact channel")
+            .0,
         request_ids: AtomicU64::new(0),
         _init: Arc::new(()),
     };

@@ -8,14 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
+use crate::{
+    FactPublisher, HostFact, PhpAbortReason, PhpExecutionReport, PhpResponseEvent, PhpTrace,
+    RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace, RuntimeError,
+};
 use axum::body::Body;
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use tracing::Level;
-
-use crate::{
-    PhpAbortReason, PhpExecutionReport, PhpResponseEvent, PhpTrace, RequestCompletion, RequestId,
-    RequestOutcome, RequestRoute, RequestTrace, RuntimeError,
-};
 
 const MAX_LOG_PATH_BYTES: usize = 4096;
 
@@ -29,15 +27,6 @@ pub(crate) fn next_request_id(counter: &AtomicU64) -> Result<RequestId, RuntimeE
             RequestId::new(current + 1).expect("checked increment returns a nonzero request id")
         })
         .map_err(|_| RuntimeError::RequestIdExhausted)
-}
-
-fn abort_reason_name(reason: PhpAbortReason) -> &'static str {
-    match reason {
-        PhpAbortReason::ClientClosed => "client_closed",
-        PhpAbortReason::SinkFailure => "sink_failure",
-        PhpAbortReason::HostAbort => "host_abort",
-        PhpAbortReason::DeadlineExceeded => "deadline_exceeded",
-    }
 }
 
 struct AccessState {
@@ -60,6 +49,7 @@ struct AccessState {
     /// event rather than through a channel of its own.
     trace: Mutex<Option<PhpTrace>>,
     failure: Mutex<Option<RequestOutcome>>,
+    facts: FactPublisher,
     emitted: AtomicBool,
 }
 
@@ -68,7 +58,12 @@ struct AccessState {
 pub(crate) struct AccessObserver(Arc<AccessState>);
 
 impl AccessObserver {
-    pub(crate) fn new(request_id: RequestId, method: &str, path: &str) -> Self {
+    pub(crate) fn new(
+        request_id: RequestId,
+        method: &str,
+        path: &str,
+        facts: FactPublisher,
+    ) -> Self {
         Self(Arc::new(AccessState {
             request_id,
             method: method.to_string(),
@@ -86,6 +81,7 @@ impl AccessObserver {
             php: Mutex::new(None),
             trace: Mutex::new(None),
             failure: Mutex::new(None),
+            facts,
             emitted: AtomicBool::new(false),
         }))
     }
@@ -264,78 +260,19 @@ impl AccessObserver {
 
         let completion = self.completion();
 
-        // Emitted before the access event so a reader sees the tree and then the
-        // line that summarises the request it belongs to. Same subscriber, same
-        // `--log-format` profiles, same correlation id — a trace is not a
-        // separate output channel.
+        // Published before completion so one subscriber can correlate and
+        // render the tree without a second request-observation path.
         if let Some(trace) = lock(&self.0.trace).take() {
-            emit_trace(&RequestTrace::new(self.0.request_id, trace));
+            let _outcome = self
+                .0
+                .facts
+                .publish(HostFact::RequestTrace(RequestTrace::new(
+                    self.0.request_id,
+                    trace,
+                )));
         }
 
-        emit_completion(&completion);
-    }
-}
-
-fn emit_trace(request: &RequestTrace) {
-    let trace = &request.trace;
-    let rendered = render_trace(trace);
-    tracing::event!(
-        target: "ripht::trace",
-        Level::INFO,
-        schema = "ripht.trace",
-        schema_version = 1_u32,
-        event = "request.trace",
-        request_id = request.request_id.get(),
-        nodes = trace.nodes.len(),
-        distinct = trace.names.len(),
-        dropped = trace.dropped,
-        truncated = trace.dropped > 0,
-        tree = %rendered,
-    );
-}
-
-fn emit_completion(completion: &RequestCompletion) {
-    let duration_us = completion.duration_ns / 1_000;
-    match &completion.php {
-        Some(php) => tracing::event!(
-            target: "ripht::access",
-            Level::INFO,
-            schema = "ripht.access",
-            schema_version = 1_u32,
-            event = "request.complete",
-            request_id = completion.request_id.get(),
-            method = %completion.method,
-            path = %completion.path,
-            route_kind = completion.route.as_str(),
-            status = completion.status_code,
-            duration_us,
-            response_bytes = completion.response_bytes,
-            outcome = completion.outcome.as_str(),
-            php_success = php.php_success,
-            php_exit_status = php.exit_status,
-            php_finalized_early = php.finalized_early,
-            php_aborted = php.aborted,
-            php_client_closed = completion.client_closed,
-            php_timed_out = php.timed_out,
-            php_post_finish_us = php.post_finish_duration_ns.map(|value| value / 1_000),
-            php_abort_reason = php.abort_reason.map(abort_reason_name),
-            php_message_count = php.messages.len(),
-        ),
-        None => tracing::event!(
-            target: "ripht::access",
-            Level::INFO,
-            schema = "ripht.access",
-            schema_version = 1_u32,
-            event = "request.complete",
-            request_id = completion.request_id.get(),
-            method = %completion.method,
-            path = %completion.path,
-            route_kind = completion.route.as_str(),
-            status = completion.status_code,
-            duration_us,
-            response_bytes = completion.response_bytes,
-            outcome = completion.outcome.as_str(),
-        ),
+        let _outcome = self.0.facts.publish(HostFact::RequestCompleted(completion));
     }
 }
 
@@ -465,114 +402,44 @@ fn safe_path(path: &str) -> String {
     safe
 }
 
-/// Renders a call tree as indented lines.
-///
-/// One field rather than one event per node: a request can record tens of
-/// thousands of calls, and a subscriber that has to correlate that many events
-/// to rebuild a tree is doing work the emitter already did.
-///
-/// Depth-limited and node-limited on purpose. A tree that does not fit a
-/// terminal is not a diagnostic, and the elided count is reported rather than
-/// silently omitted.
-fn render_trace(trace: &PhpTrace) -> String {
-    const MAX_LINES: usize = 200;
-    const MAX_DEPTH: u32 = 8;
-
-    let mut rendered = String::new();
-    let mut shown = 0_usize;
-
-    for node in &trace.nodes {
-        if node.depth > MAX_DEPTH {
-            continue;
-        }
-        if shown >= MAX_LINES {
-            rendered.push_str(&format!("\n… {} more nodes", trace.nodes.len() - shown));
-            break;
-        }
-        if shown > 0 {
-            rendered.push('\n');
-        }
-        rendered.push_str(&format!(
-            "{:>10.3}ms {}{}",
-            node.elapsed_ns as f64 / 1_000_000.0,
-            "  ".repeat(node.depth as usize),
-            trace.name_of(node)
-        ));
-        shown += 1;
-    }
-    rendered
-}
-
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-    use std::fmt;
+    use std::num::NonZeroUsize;
     use std::sync::atomic::AtomicU64;
-    use std::sync::{Arc, Mutex};
 
     use http_body_util::BodyExt;
-    use tracing::Subscriber;
-    use tracing::field::{Field, Visit};
-    use tracing_subscriber::layer::{Context, Layer};
-    use tracing_subscriber::prelude::*;
-    use tracing_subscriber::registry::LookupSpan;
 
-    use crate::{PhpExecutionMessage, PhpMessageLevel};
+    use crate::{
+        FactReceiveError, FactSubscriber, PhpExecutionMessage, PhpMessageLevel, PhpTraceNode,
+        fact_channel,
+    };
 
     use super::*;
 
-    #[derive(Clone, Default)]
-    struct Capture(Arc<Mutex<Vec<BTreeMap<String, String>>>>);
-
-    impl<S> Layer<S> for Capture
-    where
-        S: Subscriber + for<'lookup> LookupSpan<'lookup>,
-    {
-        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
-            let mut fields = BTreeMap::new();
-            event.record(&mut FieldCapture(&mut fields));
-            self.0.lock().expect("capture lock").push(fields);
-        }
+    fn observer(
+        request_id: RequestId,
+        method: &str,
+        path: &str,
+    ) -> (AccessObserver, FactSubscriber) {
+        let (publisher, subscriber) =
+            fact_channel(NonZeroUsize::new(16).expect("test capacity")).expect("test fact channel");
+        (
+            AccessObserver::new(request_id, method, path, publisher),
+            subscriber,
+        )
     }
 
-    struct FieldCapture<'a>(&'a mut BTreeMap<String, String>);
-
-    impl Visit for FieldCapture<'_> {
-        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-            self.0
-                .insert(field.name().to_string(), format!("{value:?}"));
+    fn capture_completion(
+        observer: &AccessObserver,
+        subscriber: &mut FactSubscriber,
+    ) -> RequestCompletion {
+        observer.mark_response_finalized();
+        observer.mark_dispatch_terminal(None);
+        observer.mark_body_complete();
+        match subscriber.try_receive().expect("completion fact") {
+            HostFact::RequestCompleted(completion) => completion,
+            fact => panic!("unexpected fact: {fact:?}"),
         }
-
-        fn record_str(&mut self, field: &Field, value: &str) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_bool(&mut self, field: &Field, value: bool) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_i64(&mut self, field: &Field, value: i64) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-
-        fn record_u64(&mut self, field: &Field, value: u64) {
-            self.0.insert(field.name().to_string(), value.to_string());
-        }
-    }
-
-    fn capture_event(observer: AccessObserver) -> Vec<BTreeMap<String, String>> {
-        let capture = Capture::default();
-        let events = Arc::clone(&capture.0);
-        let subscriber = tracing_subscriber::registry().with(capture);
-        tracing::subscriber::with_default(subscriber, || {
-            observer.mark_response_finalized();
-            observer.mark_dispatch_terminal(None);
-            observer.mark_body_complete();
-        });
-        Arc::try_unwrap(events)
-            .expect("capture references released")
-            .into_inner()
-            .expect("capture lock")
     }
 
     fn request_id(value: u64) -> RequestId {
@@ -602,7 +469,7 @@ mod tests {
 
     #[test]
     fn response_buffer_exhaustion_has_a_distinct_failure_outcome() {
-        let observer = AccessObserver::new(request_id(11), "GET", "/buffered");
+        let (observer, _subscriber) = observer(request_id(11), "GET", "/buffered");
 
         observer.mark_runtime_error(&RuntimeError::ResponseBufferExhausted);
 
@@ -617,47 +484,38 @@ mod tests {
     }
 
     #[test]
-    fn static_completion_emits_one_allowlisted_event() {
-        let observer = AccessObserver::new(request_id(7), "GET", "/asset?token=secret");
+    fn static_completion_publishes_one_normalized_fact() {
+        let (observer, mut subscriber) = observer(request_id(7), "GET", "/asset?token=secret");
         observer.set_route(RequestRoute::Static);
         observer.set_status(200);
         observer.add_response_bytes(12);
-        let events = capture_event(observer.clone());
-        observer.mark_body_complete();
+        let completion = capture_completion(&observer, &mut subscriber);
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(
-            events[0].get("event"),
-            Some(&"request.complete".to_string())
-        );
-        assert_eq!(events[0].get("request_id"), Some(&"7".to_string()));
-        assert_eq!(events[0].get("path"), Some(&"/asset".to_string()));
-        assert_eq!(events[0].get("response_bytes"), Some(&"12".to_string()));
-        assert!(!events[0].contains_key("php_success"));
+        assert_eq!(completion.request_id.get(), 7);
+        assert_eq!(completion.path, "/asset");
+        assert_eq!(completion.response_bytes, 12);
+        assert!(completion.php.is_none());
+        assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Empty));
     }
 
     #[test]
     fn response_completion_waits_for_dispatch_cleanup() {
-        let observer = AccessObserver::new(request_id(9), "GET", "/asset");
+        let (observer, mut subscriber) = observer(request_id(9), "GET", "/asset");
         observer.set_route(RequestRoute::Static);
         observer.set_status(200);
-        let capture = Capture::default();
-        let events = Arc::clone(&capture.0);
-        let subscriber = tracing_subscriber::registry().with(capture);
-
-        tracing::subscriber::with_default(subscriber, || {
-            observer.mark_response_finalized();
-            observer.mark_body_complete();
-            assert!(events.lock().expect("capture lock").is_empty());
-            observer.mark_dispatch_terminal(None);
-        });
-
-        assert_eq!(events.lock().expect("capture lock").len(), 1);
+        observer.mark_response_finalized();
+        observer.mark_body_complete();
+        assert_eq!(subscriber.try_receive(), Err(FactReceiveError::Empty));
+        observer.mark_dispatch_terminal(None);
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(_))
+        ));
     }
 
     #[test]
     fn sink_failure_remains_distinct_from_client_close() {
-        let observer = AccessObserver::new(request_id(10), "GET", "/stream");
+        let (observer, mut subscriber) = observer(request_id(10), "GET", "/stream");
         observer.set_route(RequestRoute::FrontController);
         observer.observe_php_event(&PhpResponseEvent::ResponseAbort {
             reason: PhpAbortReason::SinkFailure,
@@ -679,14 +537,14 @@ mod tests {
         });
         observer.mark_php_terminal();
 
-        let events = capture_event(observer);
+        let completion = capture_completion(&observer, &mut subscriber);
 
-        assert_eq!(events[0].get("outcome"), Some(&"sink_failure".to_string()));
+        assert_eq!(completion.outcome, RequestOutcome::SinkFailure);
     }
 
     #[test]
     fn php_client_close_is_normalized_into_the_request_completion() {
-        let observer = AccessObserver::new(request_id(12), "GET", "/stream");
+        let (observer, _subscriber) = observer(request_id(12), "GET", "/stream");
         observer.set_route(RequestRoute::FrontController);
         observer.observe_php_event(&PhpResponseEvent::RequestDone {
             report: PhpExecutionReport {
@@ -713,28 +571,26 @@ mod tests {
 
     #[tokio::test]
     async fn consuming_an_end_stream_body_is_complete() {
-        let observer = AccessObserver::new(request_id(11), "HEAD", "/asset");
+        let (observer, mut subscriber) = observer(request_id(11), "HEAD", "/asset");
         observer.set_route(RequestRoute::Static);
         observer.set_status(200);
-        let capture = Capture::default();
-        let events = Arc::clone(&capture.0);
-        let subscriber = tracing_subscriber::registry().with(capture);
-
-        let _default = tracing::subscriber::set_default(subscriber);
         observer.mark_response_finalized();
         observer.mark_dispatch_terminal(None);
         let mut body = ObservedBody::new(Body::empty(), observer.clone());
         assert!(body.frame().await.is_none());
         drop(body);
 
-        let events = events.lock().expect("capture lock");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].get("outcome"), Some(&"completed".to_string()));
+        let HostFact::RequestCompleted(completion) =
+            subscriber.try_receive().expect("completion fact")
+        else {
+            panic!("unexpected fact");
+        };
+        assert_eq!(completion.outcome, RequestOutcome::Completed);
     }
 
     #[test]
     fn php_completion_preserves_report_without_message_text() {
-        let observer = AccessObserver::new(request_id(8), "GET", "/");
+        let (observer, mut subscriber) = observer(request_id(8), "GET", "/");
         observer.set_route(RequestRoute::FrontController);
         observer.observe_php_event(&PhpResponseEvent::Head {
             status: 201,
@@ -761,13 +617,58 @@ mod tests {
         });
         observer.mark_php_terminal();
         observer.set_status(201);
-        let events = capture_event(observer.clone());
+        let completion = capture_completion(&observer, &mut subscriber);
+        let php = completion.php.expect("PHP completion");
+
+        assert!(php.php_success);
+        assert_eq!(php.post_finish_duration_ns, Some(2_500));
+        assert_eq!(php.messages.len(), 1);
+    }
+
+    #[test]
+    fn request_trace_precedes_its_completion_fact() {
+        let (observer, mut subscriber) = observer(request_id(13), "GET", "/trace");
+        observer.set_route(RequestRoute::FrontController);
+        observer.set_status(200);
+        observer.observe_php_event(&PhpResponseEvent::Trace {
+            trace: PhpTrace {
+                names: vec!["App\\run".to_string()],
+                nodes: vec![PhpTraceNode {
+                    parent: None,
+                    name: 0,
+                    elapsed_ns: 10,
+                    depth: 0,
+                }],
+                dropped: 0,
+            },
+        });
+        observer.observe_php_event(&PhpResponseEvent::RequestDone {
+            report: PhpExecutionReport {
+                status_code: 200,
+                exit_status: 0,
+                php_success: true,
+                finalized_early: false,
+                aborted: false,
+                client_closed: false,
+                timed_out: false,
+                post_finish_duration_ns: None,
+                abort_reason: None,
+                messages: Vec::new(),
+            },
+            shutdown: None,
+        });
+        observer.mark_php_terminal();
+        observer.mark_response_finalized();
+        observer.mark_dispatch_terminal(None);
         observer.mark_body_complete();
 
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].get("php_success"), Some(&"true".to_string()));
-        assert_eq!(events[0].get("php_post_finish_us"), Some(&"2".to_string()));
-        assert_eq!(events[0].get("php_message_count"), Some(&"1".to_string()));
-        assert!(!events[0].values().any(|value| value.contains("secret")));
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestTrace(trace)) if trace.request_id.get() == 13
+        ));
+        assert!(matches!(
+            subscriber.try_receive(),
+            Ok(HostFact::RequestCompleted(completion)) if completion.request_id.get() == 13
+        ));
     }
 }

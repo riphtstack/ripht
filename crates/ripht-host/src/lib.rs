@@ -64,6 +64,7 @@ mod access;
 pub mod child_output;
 mod config;
 mod control;
+mod fact_delivery;
 pub mod facts;
 mod forwarded;
 mod host;
@@ -92,6 +93,10 @@ pub use config::{
 pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
     ShutdownRequestError,
+};
+pub use fact_delivery::{
+    FactChannelError, FactPublishOutcome, FactPublisher, FactReceiveError, FactSubscriber,
+    HOST_FACT_CAPACITY, HostFact, MAX_FACT_CAPACITY, fact_channel,
 };
 pub use facts::{RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace};
 pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};

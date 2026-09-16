@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::num::{NonZeroU32, NonZeroU64};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,12 +22,19 @@ use crate::host::{
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::{
-    ExitAction, Job, Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount,
-    WorkerExit, WorkerMemoryPolicy, WorkerPool, WorkerState,
+    ExitAction, FactPublisher, Job, Lease, PoolConfig, RestartPolicy, ShutdownPhase,
+    ShutdownRequest, WorkerCount, WorkerExit, WorkerMemoryPolicy, WorkerPool, WorkerState,
+    fact_channel,
 };
 use ripht_php_protocol::WorkerIdentity;
 
 struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
+
+fn test_fact_publisher() -> FactPublisher {
+    fact_channel(NonZeroUsize::MIN)
+        .expect("test fact channel")
+        .0
+}
 
 impl super::WorkerMemoryProbe for FakeMemoryProbe {
     fn observe(&mut self, _workers: &[WorkerIdentity]) -> Vec<super::WorkerMemoryObservation> {
@@ -272,6 +279,7 @@ fn deadline_runtime(
         memory_unavailable: BTreeMap::new(),
         next_memory_sample: None,
         status_tx,
+        facts: test_fact_publisher(),
         capacity: AdmissionCapacity::new(1),
         slots: BTreeMap::new(),
         trace_configurators: BTreeMap::new(),
@@ -351,9 +359,39 @@ fn unchanged_status_is_not_published() {
     .expect("fixed pool");
     let (status_tx, status) = watch::channel(host_status(&pool));
 
-    publish_status_if_changed(&status_tx, &pool);
+    publish_status_if_changed(&status_tx, &test_fact_publisher(), &pool);
 
     assert!(!status.has_changed().expect("status channel"));
+}
+
+#[test]
+fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
+    let mut pool = WorkerPool::<()>::from_fixed(test_config()).expect("fixed pool");
+    let (status_tx, _status) = watch::channel(host_status(&pool));
+    let (facts, mut subscriber) =
+        fact_channel(NonZeroUsize::new(8).expect("fact capacity")).expect("test fact channel");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(42).expect("pid"));
+
+    pool.mark_ready(identity).expect("ready worker");
+    publish_status_if_changed(&status_tx, &facts, &pool);
+    let worker = match subscriber.try_receive().expect("worker fact") {
+        crate::HostFact::WorkerChanged(worker) => worker,
+        fact => panic!("unexpected fact: {fact:?}"),
+    };
+    assert_eq!(worker.state, WorkerState::Idle);
+
+    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("graceful shutdown"))
+        .expect("shutdown");
+    publish_status_if_changed(&status_tx, &facts, &pool);
+
+    assert!(matches!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Draining
+    ));
+    assert_eq!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::ShutdownChanged(ShutdownPhase::Draining))
+    );
 }
 
 #[cfg(unix)]
@@ -393,6 +431,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         status_tx,
         ready_tx,
         capacity: AdmissionCapacity::new(2),
+        facts: test_fact_publisher(),
     };
     let task = tokio::spawn(supervisor.launch());
 
@@ -465,6 +504,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
         status_tx,
         ready_tx,
         capacity: AdmissionCapacity::new(2),
+        facts: test_fact_publisher(),
     };
     let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
 
@@ -594,6 +634,7 @@ fn runtime_with_real_children(
         memory_unavailable: BTreeMap::new(),
         next_memory_sample: None,
         status_tx,
+        facts: test_fact_publisher(),
         capacity: AdmissionCapacity::new(count.get() as usize + 1),
         slots,
         trace_configurators: BTreeMap::new(),
@@ -1549,6 +1590,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         memory_unavailable: BTreeMap::new(),
         next_memory_sample: None,
         status_tx,
+        facts: test_fact_publisher(),
         capacity: AdmissionCapacity::new(1),
         slots,
         trace_configurators: BTreeMap::new(),
@@ -1675,6 +1717,65 @@ async fn confirmed_exact_exit_resolves_prior_stop_failure() {
         pool.status().next().expect("stopped worker").state,
         WorkerState::Dead
     );
+}
+
+#[tokio::test]
+async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
+    let config = test_config();
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let (facts, mut subscriber) =
+        fact_channel(NonZeroUsize::new(8).expect("fact capacity")).expect("test fact channel");
+    runtime.facts = facts;
+
+    runtime
+        .handle_slot_event(SlotEvent::Exited {
+            identity,
+            exit: WorkerExit::Crash,
+        })
+        .await;
+    publish_status_if_changed(&runtime.status_tx, &runtime.facts, &runtime.pool);
+
+    assert_eq!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::WorkerExited {
+            identity,
+            exit: WorkerExit::Crash,
+        })
+    );
+    assert!(matches!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Dead
+    ));
+}
+
+#[test]
+fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
+    let config = test_config();
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+    pool.mark_ready(identity).expect("ready worker");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let (facts, mut subscriber) =
+        fact_channel(NonZeroUsize::new(8).expect("fact capacity")).expect("test fact channel");
+    runtime.facts = facts;
+
+    runtime.reconcile_slot_exit(0, Some(identity), Some(identity.generation()));
+    publish_status_if_changed(&runtime.status_tx, &runtime.facts, &runtime.pool);
+
+    assert_eq!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::WorkerExited {
+            identity,
+            exit: WorkerExit::Crash,
+        })
+    );
+    assert!(matches!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::WorkerChanged(worker)) if worker.state == WorkerState::Dead
+    ));
 }
 
 #[tokio::test]

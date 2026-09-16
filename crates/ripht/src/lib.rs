@@ -140,9 +140,10 @@ pub mod process {
 #[cfg(feature = "serve")]
 pub mod host {
     pub use ripht_host::{
-        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
-        PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
-        RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
+        FactReceiveError, HostFact, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
+        PhpMessageLevel, PhpShutdownState, PhpTrace, PhpTraceNode, RequestCompletion, RequestId,
+        RequestOutcome, RequestRoute, RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity,
+        WorkerState, WorkerStatus,
     };
 
     #[cfg(unix)]
@@ -266,19 +267,21 @@ pub mod advanced {
     pub mod serve {
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,
-            DeadlineError, DynamicRequest, ExitAction, ForwardedHeader, HiddenFiles, HostControl,
-            HostRouterConfig, HostRouterConfigError, HostRuntime, HostStatus, Job, Lease,
-            PhaseDeadline, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
-            PhpMessageLevel, PhpPlan, PhpRequestPayload, PhpResponseEvent, PhpShutdownState,
-            PhpTrace, PhpTraceNode, PoolBuildError, PoolConfig, PoolConfigBuilder, PoolConfigError,
-            PoolError, PrecompressedEncoding, ProxyNetwork, ProxyNetworkError, PublicRoot,
-            RequestProjectionError, ResolverBuildError, ResolverConfig, RestartPolicy,
-            RuntimeAdapter, ServeMode, ServePlan, ServeRequest, ServeResolver, SharedHostRuntime,
-            ShutdownOutcome, ShutdownPhase, ShutdownRequest, ShutdownRequestError, StaticFileError,
-            StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TraceSelection, TrustedProxies,
-            WorkerControlAction, WorkerCount, WorkerExit, WorkerIdentityFacts, WorkerMemoryPolicy,
-            WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError, WorkerRequestControl,
-            WorkerState, WorkerStatus, host_router, project_request, serve_router, static_response,
+            DeadlineError, DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome,
+            FactPublisher, FactReceiveError, FactSubscriber, ForwardedHeader, HOST_FACT_CAPACITY,
+            HiddenFiles, HostControl, HostFact, HostRouterConfig, HostRouterConfigError,
+            HostRuntime, HostStatus, Job, Lease, MAX_FACT_CAPACITY, PhaseDeadline, PhpAbortReason,
+            PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpPlan, PhpRequestPayload,
+            PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, PoolBuildError, PoolConfig,
+            PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding, ProxyNetwork,
+            ProxyNetworkError, PublicRoot, RequestProjectionError, ResolverBuildError,
+            ResolverConfig, RestartPolicy, RuntimeAdapter, ServeMode, ServePlan, ServeRequest,
+            ServeResolver, SharedHostRuntime, ShutdownOutcome, ShutdownPhase, ShutdownRequest,
+            ShutdownRequestError, StaticFileError, StaticPlan, StatusBody, SymlinkPolicy,
+            TimeoutPhase, TraceSelection, TrustedProxies, WorkerControlAction, WorkerCount,
+            WorkerExit, WorkerIdentityFacts, WorkerMemoryPolicy, WorkerMemoryPolicyError,
+            WorkerPool, WorkerProtocolError, WorkerRequestControl, WorkerState, WorkerStatus,
+            fact_channel, host_router, project_request, serve_router, static_response,
         };
 
         /// Generic child-service lifecycle.
