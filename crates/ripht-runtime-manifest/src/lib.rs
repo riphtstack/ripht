@@ -8,6 +8,7 @@
 
 mod build_contract;
 mod link_plan_gen;
+mod runtime_license;
 mod runtime_profile;
 
 pub use build_contract::{
@@ -22,6 +23,10 @@ pub use build_contract::{
     staged_link_plan_entry, validate_runtime_prefix, validate_static_runtime_contract,
 };
 pub use link_plan_gen::{GenerateError, archive_name, generate as generate_link_plan};
+pub use runtime_license::{
+    LicenseBundleError, LicenseManifestError, LicenseManifestJsonError, ProviderPin,
+    RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RuntimeLicenseEntry, RuntimeLicenseManifest,
+};
 pub use runtime_profile::{
     ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
     ExtensionNameError, ExtensionResolutionError, ExtensionSource,
