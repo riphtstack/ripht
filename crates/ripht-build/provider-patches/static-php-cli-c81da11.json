@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "provider": "static-php-cli",
+  "version": "3.0.0-alpha1+ripht.1",
+  "source": {
+    "repository": "https://github.com/crazywhalecc/static-php-cli",
+    "commit": "c81da11f88a003987c2df4cd0d367506d017dd76",
+    "composer_lock_sha256": "dfd89d492a270f5087ed4ad67a550b8fe8cb430f7f6f79dedde7de71685c2c3d"
+  },
+  "patch": {
+    "path": "static-php-cli-c81da11-license-resources.patch",
+    "sha256": "0746eddb6ae9a1e1d17dc0df51321ffb838a81cafdd864fc76143cde244c0f37"
+  },
+  "phar": {
+    "sha256": "33470fe13829cd21117b3864ab75dbb84786269cc9a601911beef7540afa33cb"
+  },
+  "micro_version": "8.4.11",
+  "targets": {
+    "linux-aarch64": {
+      "execution_targets": [
+        "aarch64-unknown-linux-gnu",
+        "aarch64-unknown-linux-musl"
+      ],
+      "micro_url": "https://dl.static-php.dev/static-php-cli/minimal/php-8.4.11-micro-linux-aarch64.tar.gz",
+      "micro_archive_sha256": "fafdc6010f1fa9fc4ea728ad0c9bcb5bf1c52309d12742ea201ff750b009c9df",
+      "micro_sha256": "137951747dfabc18cfad79d4db16b0cabc7f70997a025758483651f5abb14e27",
+      "executable_sha256": "bdd2e47cc2b005d8a87a5cd5e89b70aebfeea7cad2f48f13de7d40e9837d02f8"
+    },
+    "linux-x86_64": {
+      "execution_targets": [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl"
+      ],
+      "micro_url": "https://dl.static-php.dev/static-php-cli/minimal/php-8.4.11-micro-linux-x86_64.tar.gz",
+      "micro_archive_sha256": "94596bc556407bdf0e6d36404670b21681f54d5e795cf92319862b9add5cafa7",
+      "micro_sha256": "ba23cbad48be8a4bc1c2ca48c0bcafc238b091f05773815ff9fb7546e12c63c2",
+      "executable_sha256": "289f41fc0d70a4769f28420bef14a87a37c556a6e8a48c2dae471e093c476ba7"
+    },
+    "macos-aarch64": {
+      "execution_targets": [
+        "aarch64-apple-darwin"
+      ],
+      "micro_url": "https://dl.static-php.dev/static-php-cli/minimal/php-8.4.11-micro-macos-aarch64.tar.gz",
+      "micro_archive_sha256": "05eda391226d6a6c6f48fddd1632a06ee031490b4aecb537ff18e56c8cf8b7c2",
+      "micro_sha256": "0569e7a9c1af6dcd89247e66251b5949cb1ed6ab84ff5190e17c93eee84ef44d",
+      "executable_sha256": "6bac7b63092dc49e645b79098adfdb3a58f76e06da643e2a5a0417da776196d0"
+    },
+    "macos-x86_64": {
+      "execution_targets": [
+        "x86_64-apple-darwin"
+      ],
+      "micro_url": "https://dl.static-php.dev/static-php-cli/minimal/php-8.4.11-micro-macos-x86_64.tar.gz",
+      "micro_archive_sha256": "c5c21b645721bc62670925445bb68148d341d762ef1694fc6a5ea18cc927fe38",
+      "micro_sha256": "4aa6579f3608a368ce3868b04d1a202f11f22dfa3db39143d94d25172569fc18",
+      "executable_sha256": "91fe9c2e75e2efaac65338b2db2b4bda0abb7d2dacff317821a2215ae0ea8edd"
+    }
+  }
+}

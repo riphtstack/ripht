@@ -77,6 +77,7 @@ pub mod process;
 mod request;
 mod resolver;
 mod runtime;
+#[cfg(feature = "runtime-bundle")]
 mod runtime_bundle;
 #[cfg(unix)]
 pub mod service_endpoint;
@@ -128,9 +129,10 @@ pub use ripht_runtime_manifest::{
     ExtensionNameError, ExtensionResolutionError, ExtensionSource,
     RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
+#[cfg(feature = "runtime-bundle")]
 pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
 pub use status::{
     HostSnapshot, HostSnapshotChange, HostSnapshotRevision, HostSnapshotState,

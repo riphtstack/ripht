@@ -22,6 +22,7 @@ use ripht_php_protocol::WorkerResponseFrame;
 use serde::Deserialize;
 
 mod nginx_proxy;
+mod provider_rebuild;
 
 use nginx_proxy::NginxProxy;
 
@@ -34,9 +35,11 @@ const WARMUP_REQUESTS: u64 = 25;
 const READINESS_ATTEMPTS: usize = 200;
 const READINESS_DELAY: Duration = Duration::from_millis(25);
 const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
-const PRODUCTION_PACKAGES: [(&str, &str); 9] = [
+const DOCS_CHECK_TARGET_DIR: &str = "target/xtask-docs-check";
+const PRODUCTION_PACKAGES: [(&str, &str); 10] = [
     ("ripht", "crates/ripht/Cargo.toml"),
     ("ripht-app", "crates/ripht-app/Cargo.toml"),
+    ("ripht-build", "crates/ripht-build/Cargo.toml"),
     ("ripht-cli", "crates/ripht-cli/Cargo.toml"),
     ("ripht-php-protocol", "crates/ripht-php-protocol/Cargo.toml"),
     ("ripht-php-ast", "crates/ripht-php-ast/Cargo.toml"),
@@ -66,6 +69,8 @@ enum Task {
     FinishHttp(FinishHttp),
     /// Prove Ripht lifecycle behavior through an isolated nginx reverse proxy.
     NginxProxy(NginxProxy),
+    /// Rebuild one reviewed Static PHP CLI provider executable.
+    RebuildStaticPhpCliProvider(provider_rebuild::RebuildStaticPhpCliProvider),
     /// Exercise and benchmark the real HTTP response-sink path.
     SinkHttpLatency(SinkHttpLatency),
 }
@@ -209,6 +214,7 @@ fn run(cli: Cli) -> DynResult<()> {
         Task::CheckWorkspace => run_check_workspace(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),
+        Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
 }
@@ -240,7 +246,9 @@ fn run_check_workspace() -> DynResult<()> {
         ],
     )?;
     run_minimal_consumer_matrix(&workspace)?;
-    eprintln!("workspace ok: facade, app, AST, CLI, protocol, manifest, SAPI, worker, and host");
+    eprintln!(
+        "workspace ok: facade, app, AST, build, CLI, protocol, manifest, SAPI, worker, and host"
+    );
     Ok(())
 }
 
@@ -314,6 +322,7 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
     let status = Command::new("cargo")
         .current_dir(directory)
         .args(args)
+        .env("CARGO_TARGET_DIR", directory.join(DOCS_CHECK_TARGET_DIR))
         .env("DOCS_RS", "1")
         .status()?;
     if status.success() {
@@ -325,8 +334,8 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
-    let target = workspace.join("target");
-    let matrix: [(&str, &[&str], &[&str]); 15] = [
+    let target = workspace.join(DOCS_CHECK_TARGET_DIR);
+    let matrix: [(&str, &[&str], &[&str]); 16] = [
         (
             "none",
             &["--no-default-features"],
@@ -477,6 +486,18 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
         ),
         (
+            "build",
+            &["--no-default-features", "--features", "build"],
+            &[
+                "ripht-app",
+                "ripht-php-ast",
+                "ripht-host",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
+        ),
+        (
             "full",
             &["--no-default-features", "--features", "full"],
             &[],
@@ -499,7 +520,11 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             .into());
         }
 
-        assert_minimal_consumer_closure(workspace, &manifest, features, forbidden_packages)?;
+        let mut forbidden_packages = forbidden_packages.to_vec();
+        if !matches!(name, "build" | "full" | "runtime-bundle") {
+            forbidden_packages.push("ripht-build");
+        }
+        assert_minimal_consumer_closure(workspace, &manifest, features, &forbidden_packages)?;
     }
     assert_minimal_consumer_full_features(workspace, &manifest)?;
 
@@ -550,6 +575,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         "env",
         "serve",
         "runtime-bundle",
+        "build",
         "build-contract",
         "native-functions",
         "run",

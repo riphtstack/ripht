@@ -1,8 +1,27 @@
 use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, ExtensionInputs, ExtensionSource,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
+
+fn minimal_metadata() -> RuntimeProfileMetadata {
+    RuntimeProfileMetadata::new(
+        "sha256:runtime",
+        "4".repeat(64),
+        "8.5.0",
+        RuntimeSapi::Embed,
+        ThreadModel::Nts,
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+        ExtensionInputs::new().resolve().unwrap(),
+        RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+        RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+        RuntimeProvenance::new("test")
+            .unwrap()
+            .with_provider_version("1")
+            .unwrap(),
+    )
+    .unwrap()
+}
 
 #[test]
 fn resolution_is_canonical_and_records_all_sources() {
@@ -136,10 +155,11 @@ fn metadata_json_round_trips_without_absolute_paths() {
         .unwrap();
     let metadata = RuntimeProfileMetadata::new(
         "sha256:runtime",
+        "4".repeat(64),
         "8.5.0",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
-        RuntimeTarget::new("linux", "x86_64").unwrap(),
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
         extensions,
         artifacts,
         RuntimeArtifactDigests::new(
@@ -161,14 +181,132 @@ fn metadata_json_round_trips_without_absolute_paths() {
 }
 
 #[test]
+fn metadata_json_has_a_stable_schema_snapshot() {
+    let metadata = minimal_metadata();
+
+    assert_eq!(
+        metadata.to_json().unwrap(),
+        r#"{
+  "schema_version": 4,
+  "runtime_fingerprint": "sha256:runtime",
+  "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+  "php_version": "8.5.0",
+  "sapi": "embed",
+  "thread_model": "nts",
+  "target": {
+    "triple": "x86_64-unknown-linux-musl"
+  },
+  "extensions": [],
+  "artifacts": {
+    "prefix": "prefix",
+    "worker": "bin/worker",
+    "php": "bin/php"
+  },
+  "artifact_digests": {
+    "worker": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "php": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "provenance": {
+    "provider": "test",
+    "provider_version": "1",
+    "source_digest": null,
+    "link_plan_digest": null
+  }
+}"#,
+    );
+}
+
+#[test]
+fn profile_json_rejects_unknown_and_duplicate_top_level_fields() {
+    let json = minimal_metadata().to_json().unwrap();
+    let unknown = json.replacen(
+        "\"php_version\":",
+        "\"future_field\": true,\n  \"php_version\":",
+        1,
+    );
+    assert!(matches!(
+        RuntimeProfileMetadata::from_json(&unknown).unwrap_err(),
+        RuntimeProfileJsonError::Json(_)
+    ));
+
+    let duplicate = json.replacen(
+        "\"runtime_fingerprint\": \"sha256:runtime\",",
+        "\"runtime_fingerprint\": \"sha256:runtime\",\n  \"runtime_fingerprint\": \"sha256:runtime\",",
+        1,
+    );
+    assert!(matches!(
+        RuntimeProfileMetadata::from_json(&duplicate).unwrap_err(),
+        RuntimeProfileJsonError::Json(_)
+    ));
+}
+
+#[test]
+fn profile_schema_and_target_environment_are_explicit() {
+    for json in [
+        r#"{"schema_version":3}"#,
+        r#"{"schema_version":3,"runtime_fingerprint":false}"#,
+        r#"{"schema_version":3,"future_field":true}"#,
+    ] {
+        assert!(matches!(
+            RuntimeProfileMetadata::from_json(json).unwrap_err(),
+            RuntimeProfileJsonError::Invalid(RuntimeProfileError::UnsupportedSchemaVersion {
+                found: 3,
+                ..
+            })
+        ));
+    }
+    assert_ne!(
+        RuntimeTargetTriple::new("x86_64-unknown-linux-gnu").unwrap(),
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+    );
+    assert_eq!(
+        RuntimeTargetTriple::new("x86_64-unknown-linux-gnu")
+            .unwrap()
+            .environment(),
+        Some("gnu"),
+    );
+    assert_eq!(
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl")
+            .unwrap()
+            .environment(),
+        Some("musl"),
+    );
+}
+
+#[test]
+fn profile_requires_a_canonical_build_lock_digest() {
+    let uppercase = "A".repeat(64);
+    for digest in ["", "4", uppercase.as_str()] {
+        assert!(matches!(
+            RuntimeProfileMetadata::new(
+                "sha256:runtime",
+                digest,
+                "8.5.0",
+                RuntimeSapi::Embed,
+                ThreadModel::Nts,
+                RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+                ExtensionInputs::new().resolve().unwrap(),
+                RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+                RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+                RuntimeProvenance::new("test").unwrap(),
+            ),
+            Err(RuntimeProfileError::InvalidDigest {
+                field: "build_lock_sha256"
+            })
+        ));
+    }
+}
+
+#[test]
 fn json_rejects_absolute_artifacts() {
     let json = r#"{
-        "schema_version": 3,
+        "schema_version": 4,
         "runtime_fingerprint": "sha256:runtime",
+        "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
         "sapi": "embed",
         "thread_model": "nts",
-        "target": {"os": "linux", "arch": "x86_64"},
+        "target": {"triple": "x86_64-unknown-linux-musl"},
         "extensions": [],
         "artifacts": {"prefix": "/tmp/php", "worker": "bin/worker", "php": "bin/php"},
         "artifact_digests": {"worker": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb", "php": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb"},
@@ -182,14 +320,37 @@ fn json_rejects_absolute_artifacts() {
 }
 
 #[test]
-fn metadata_rejects_noncanonical_deserialized_extension_order() {
+fn json_rejects_noncanonical_artifact_separators() {
     let json = r#"{
-        "schema_version": 3,
+        "schema_version": 4,
         "runtime_fingerprint": "sha256:runtime",
+        "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
         "sapi": "embed",
         "thread_model": "nts",
-        "target": {"os": "linux", "arch": "x86_64"},
+        "target": {"triple": "x86_64-unknown-linux-musl"},
+        "extensions": [],
+        "artifacts": {"prefix": "prefix", "worker": "bin\\worker", "php": "bin/php"},
+        "artifact_digests": {"worker": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb", "php": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb"},
+        "provenance": {"provider": "test", "provider_version": null, "source_digest": null, "link_plan_digest": null}
+    }"#;
+
+    assert!(matches!(
+        RuntimeProfileMetadata::from_json(json),
+        Err(RuntimeProfileJsonError::Json(_))
+    ));
+}
+
+#[test]
+fn metadata_rejects_noncanonical_deserialized_extension_order() {
+    let json = r#"{
+        "schema_version": 4,
+        "runtime_fingerprint": "sha256:runtime",
+        "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
+        "php_version": "8.5.0",
+        "sapi": "embed",
+        "thread_model": "nts",
+        "target": {"triple": "x86_64-unknown-linux-musl"},
         "extensions": [
             {"name": "redis", "sources": ["explicit"]},
             {"name": "curl", "sources": ["baseline"]}
@@ -210,12 +371,13 @@ fn metadata_rejects_noncanonical_deserialized_extension_order() {
 #[test]
 fn direct_metadata_deserialization_validates_nested_invariants() {
     let json = r#"{
-        "schema_version": 3,
+        "schema_version": 4,
         "runtime_fingerprint": "sha256:runtime",
+        "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
         "sapi": "embed",
         "thread_model": "nts",
-        "target": {"os": "linux", "arch": "x86_64"},
+        "target": {"triple": "x86_64-unknown-linux-musl"},
         "extensions": [
             {"name": "curl", "sources": ["baseline"]}
         ],

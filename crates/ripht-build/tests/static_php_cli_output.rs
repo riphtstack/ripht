@@ -1,0 +1,679 @@
+use std::fs;
+use std::path::Path;
+
+use ripht_build::{
+    BuildSapi, PackageSourcePolicy, ResolvedArtifactKind, ResolvedArtifactRepresentation,
+    RuntimeRecipe, StaticPhpCliOutputReadError, read_static_php_cli_output,
+};
+use ripht_runtime_manifest::{ExtensionInputs, RuntimeTargetTriple};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+fn target_environment() -> &'static str {
+    if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "gnu") {
+        "gnu"
+    } else {
+        ""
+    }
+}
+
+fn host() -> (&'static str, &'static str) {
+    match (
+        std::env::consts::ARCH,
+        std::env::consts::OS,
+        target_environment(),
+    ) {
+        ("aarch64", "macos", _) => ("aarch64-apple-darwin", "macos-aarch64"),
+        ("x86_64", "macos", _) => ("x86_64-apple-darwin", "macos-x86_64"),
+        ("aarch64", "linux", "musl") => ("aarch64-unknown-linux-musl", "linux-aarch64"),
+        ("x86_64", "linux", "musl") => ("x86_64-unknown-linux-musl", "linux-x86_64"),
+        ("aarch64", "linux", _) => ("aarch64-unknown-linux-gnu", "linux-aarch64"),
+        ("x86_64", "linux", _) => ("x86_64-unknown-linux-gnu", "linux-x86_64"),
+        _ => panic!("unsupported test target"),
+    }
+}
+
+fn zlib_extensions() -> ripht_runtime_manifest::ResolvedExtensions {
+    ExtensionInputs {
+        baseline: vec!["zlib".to_string()],
+        ..ExtensionInputs::new()
+    }
+    .resolve()
+    .unwrap()
+}
+
+fn recipe(policy: PackageSourcePolicy) -> RuntimeRecipe {
+    RuntimeRecipe::builder(
+        "8.5.10",
+        RuntimeTargetTriple::new(host().0).unwrap(),
+        zlib_extensions(),
+    )
+    .sapi(BuildSapi::Embed)
+    .package_source_policy(policy)
+    .build()
+    .unwrap()
+}
+
+fn fixture(root: &Path, duplicate: bool) {
+    fixture_for_platform(root, duplicate, host().1);
+}
+
+fn fixture_for_platform(root: &Path, duplicate: bool, platform: &str) {
+    fs::create_dir_all(root.join("buildroot")).unwrap();
+    fs::create_dir_all(root.join("downloads")).unwrap();
+    let mut packages = vec![
+        json!({"name":"php", "type":"target", "artifact":"php-src"}),
+        json!({"name":"zlib", "type":"library", "artifact":"zlib"}),
+        json!({"name":"ext-zlib", "type":"php-extension", "artifact":null}),
+    ];
+    if duplicate {
+        packages.push(json!({"name":"zlib-again", "type":"library", "artifact":"zlib"}));
+    }
+    fs::write(
+        root.join("buildroot/build-manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "schema-version": 1,
+            "spc-version": "3.0.0-alpha1",
+            "target": {"platform": platform},
+            "packages": packages,
+            "targets": {"php": {
+                "version":"8.5.10",
+                "thread-safety":"nts",
+                "sapis":["embed"],
+                "extensions": {
+                    "all":["zlib"],
+                    "static":["zlib"],
+                    "shared":[]
+                }
+            }}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("downloads/php.tar.xz"), b"php source").unwrap();
+    fs::write(root.join("downloads/zlib.tar.gz"), b"zlib source").unwrap();
+    fs::write(root.join("downloads/zlib.txz"), b"zlib binary").unwrap();
+
+    let mut binary = Map::new();
+    binary.insert(
+        platform.to_string(),
+        json!({
+            "cache_type":"archive",
+            "filename":"zlib.txz",
+            "version":"1.3.2",
+            "config":{"repo":"static-php/package-bin"},
+            "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\GitHubRelease"
+        }),
+    );
+    fs::write(
+        root.join("downloads/.cache.json"),
+        serde_json::to_vec_pretty(&json!({
+            "php-src": {
+                "source": {
+                    "cache_type":"archive",
+                    "filename":"php.tar.xz",
+                    "version":"8.5.10",
+                    "config":{"domain":"https://www.php.net"},
+                    "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\PhpRelease"
+                },
+                "binary": []
+            },
+            "zlib": {
+                "source": {
+                    "cache_type":"archive",
+                    "filename":"zlib.tar.gz",
+                    "version":"1.3.2",
+                    "config":{"repo":"madler/zlib"},
+                    "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\GitHubRelease"
+                },
+                "binary": Value::Object(binary)
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+fn use_directory_backed_zlib_source(root: &Path) {
+    let cache_path = root.join("downloads/.cache.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache["zlib"]["source"] = json!({
+        "cache_type":"directory",
+        "dirname":"zlib-src",
+        "version":"1.3.2",
+        "config":{"repo":"madler/zlib"},
+        "downloader":"StaticPHP\\Artifact\\Downloader\\Type\\GitHubRelease"
+    });
+    fs::write(cache_path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
+    fs::create_dir_all(root.join("downloads/zlib-src/subdirectory")).unwrap();
+    fs::write(
+        root.join("downloads/zlib-src/subdirectory/source.c"),
+        b"zlib source",
+    )
+    .unwrap();
+}
+
+#[test]
+fn linux_gnu_provider_output_validates_a_musl_runtime_recipe() {
+    let workspace = tempdir().unwrap();
+    fixture_for_platform(workspace.path(), false, "linux-x86_64");
+    let recipe = RuntimeRecipe::builder(
+        "8.5.10",
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+        zlib_extensions(),
+    )
+    .sapi(BuildSapi::Embed)
+    .package_source_policy(PackageSourcePolicy::SourceOnly)
+    .build()
+    .unwrap();
+
+    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+
+    assert_eq!(output.target().triple(), "x86_64-unknown-linux-musl");
+}
+
+#[test]
+fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+
+    let output =
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap();
+
+    assert_eq!(output.provider_version(), "3.0.0-alpha1");
+    assert_eq!(output.php_version(), "8.5.10");
+    assert_eq!(
+        output
+            .resolved_extensions()
+            .iter()
+            .map(|extension| (extension.name(), extension.sources()))
+            .collect::<Vec<_>>(),
+        vec![(
+            "zlib",
+            &[ripht_runtime_manifest::ExtensionSource::Baseline][..]
+        )]
+    );
+    assert_eq!(output.artifacts().len(), 2);
+    assert_eq!(output.artifacts()[0].name(), "php-src");
+    assert_eq!(output.artifacts()[0].kind(), ResolvedArtifactKind::Source);
+    assert_eq!(output.artifacts()[1].name(), "zlib");
+    assert_eq!(output.artifacts()[1].kind(), ResolvedArtifactKind::Binary);
+    assert_eq!(
+        output.artifacts()[1].location(),
+        "https://github.com/static-php/package-bin"
+    );
+}
+
+#[test]
+fn source_only_policy_ignores_a_cached_binary() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+
+    let output =
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+            .unwrap();
+
+    assert_eq!(output.artifacts()[1].kind(), ResolvedArtifactKind::Source);
+    assert_eq!(
+        output.artifacts()[1].location(),
+        "https://github.com/madler/zlib"
+    );
+}
+
+#[test]
+fn directory_backed_output_records_stable_tree_and_replay_archive_identities() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    use_directory_backed_zlib_source(workspace.path());
+    let recipe = recipe(PackageSourcePolicy::SourceOnly);
+
+    let first = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    fs::write(
+        workspace
+            .path()
+            .join("downloads/zlib-src/subdirectory/source.c"),
+        b"zlib source",
+    )
+    .unwrap();
+    let second = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let first = first
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "zlib")
+        .unwrap();
+    let second = second
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "zlib")
+        .unwrap();
+
+    assert_eq!(
+        first.representation(),
+        ResolvedArtifactRepresentation::Directory
+    );
+    assert_eq!(first.sha256(), second.sha256());
+    assert_eq!(first.replay_sha256(), second.replay_sha256());
+    assert_eq!(first.sha256().len(), 64);
+    assert_eq!(first.replay_sha256().unwrap().len(), 64);
+}
+
+#[test]
+fn source_override_restores_declared_provenance_after_local_staging() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let source = b"zlib source";
+    let recipe = RuntimeRecipe::builder(
+        "8.5.10",
+        RuntimeTargetTriple::new(host().0).unwrap(),
+        zlib_extensions(),
+    )
+    .sapi(BuildSapi::Embed)
+    .package_source_policy(PackageSourcePolicy::SourceOnly)
+    .source_override(
+        "zlib",
+        "https://example.com/reviewed-zlib.tar.gz",
+        format!("{:x}", Sha256::digest(source)),
+    )
+    .unwrap()
+    .build()
+    .unwrap();
+
+    let output = read_static_php_cli_output(&recipe, workspace.path()).unwrap();
+    let zlib = output
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "zlib")
+        .unwrap();
+    assert_eq!(zlib.location(), "https://example.com/reviewed-zlib.tar.gz");
+
+    fs::write(workspace.path().join("downloads/zlib.tar.gz"), b"other").unwrap();
+    assert!(matches!(
+        read_static_php_cli_output(&recipe, workspace.path()).unwrap_err(),
+        StaticPhpCliOutputReadError::SourceOverrideDigestMismatch { .. }
+    ));
+}
+
+#[test]
+fn output_rejects_target_duplicates_and_missing_cache_entries() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["target"]["platform"] = Value::String("foreign-target".to_string());
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::TargetMismatch { .. }
+    ));
+
+    fixture(workspace.path(), true);
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::DuplicateArtifact { .. }
+    ));
+
+    fixture(workspace.path(), false);
+    let cache_path = workspace.path().join("downloads/.cache.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    cache.as_object_mut().unwrap().remove("zlib");
+    fs::write(cache_path, serde_json::to_vec_pretty(&cache).unwrap()).unwrap();
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::MissingCacheEntry { .. }
+    ));
+}
+
+#[test]
+fn output_requires_every_recipe_selection() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let recipe = RuntimeRecipe::builder(
+        "8.5.10",
+        RuntimeTargetTriple::new(host().0).unwrap(),
+        zlib_extensions(),
+    )
+    .sapi(BuildSapi::Embed)
+    .package("brotli")
+    .build()
+    .unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe, workspace.path()).unwrap_err(),
+        StaticPhpCliOutputReadError::MissingRecipeSelection {
+            kind: "package",
+            ..
+        }
+    ));
+}
+
+#[test]
+fn output_requires_the_static_php_target_contract() {
+    let workspace = tempdir().unwrap();
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+
+    for (pointer, replacement) in [
+        ("/targets/php/version", json!("8.5.9")),
+        ("/targets/php/thread-safety", json!("zts")),
+        ("/targets/php/sapis", json!(["cli"])),
+        ("/targets/php/extensions/static", json!([])),
+        ("/targets/php/extensions/shared", json!(["zlib"])),
+        ("/targets/php/extensions/all", json!(["zlib", "curl"])),
+        ("/packages/2/type", json!("library")),
+    ] {
+        fixture(workspace.path(), false);
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        *manifest.pointer_mut(pointer).unwrap() = replacement;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            read_static_php_cli_output(
+                &recipe(PackageSourcePolicy::PreferBinary),
+                workspace.path()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn output_accepts_and_records_implicit_static_dependencies() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["targets"]["php"]["extensions"]["all"] = json!(["curl", "zlib"]);
+    manifest["targets"]["php"]["extensions"]["static"] = json!(["curl", "zlib"]);
+    manifest["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"ext-curl", "type":"php-extension", "artifact":null}));
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let selected_recipe = RuntimeRecipe::builder(
+        "8.5.10",
+        RuntimeTargetTriple::new(host().0).unwrap(),
+        ExtensionInputs {
+            baseline: vec!["zlib".into()],
+            composer_required: vec!["ext-zlib".into()],
+            explicit_additions: vec![],
+        }
+        .resolve()
+        .unwrap(),
+    )
+    .sapi(BuildSapi::Embed)
+    .package_source_policy(PackageSourcePolicy::PreferBinary)
+    .build()
+    .unwrap();
+
+    let output = read_static_php_cli_output(&selected_recipe, workspace.path()).unwrap();
+
+    assert_eq!(
+        output
+            .resolved_extensions()
+            .iter()
+            .map(|extension| (extension.name(), extension.sources()))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                "curl",
+                &[ripht_runtime_manifest::ExtensionSource::Baseline][..]
+            ),
+            (
+                "zlib",
+                &[
+                    ripht_runtime_manifest::ExtensionSource::Baseline,
+                    ripht_runtime_manifest::ExtensionSource::Composer,
+                ][..]
+            ),
+        ]
+    );
+}
+
+#[test]
+fn output_rejects_a_missing_requested_static_extension() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let manifest_path = workspace.path().join("buildroot/build-manifest.json");
+    let mut manifest: Value = serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["targets"]["php"]["extensions"]["all"] = json!([]);
+    manifest["targets"]["php"]["extensions"]["static"] = json!([]);
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::MissingRecipeExtension { extension }
+            if extension == "zlib"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_rejects_symlinked_resolved_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let archive = workspace.path().join("downloads/php.tar.xz");
+    fs::remove_file(&archive).unwrap();
+    symlink("zlib.tar.gz", &archive).unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::UnsafePath { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_rejects_hard_linked_resolved_bytes() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let archive = workspace.path().join("downloads/php.tar.xz");
+    fs::hard_link(&archive, workspace.path().join("downloads/alias.tar.xz")).unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::UnsafePath { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_rejects_a_symlinked_downloads_directory() {
+    use std::os::unix::fs::symlink;
+
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    let relocated = workspace.path().join("relocated-downloads");
+    fs::rename(workspace.path().join("downloads"), &relocated).unwrap();
+    symlink("relocated-downloads", workspace.path().join("downloads")).unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::PreferBinary), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::UnsafePath { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_normalizes_a_relative_in_tree_file_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let linked = tempdir().unwrap();
+    fixture(linked.path(), false);
+    use_directory_backed_zlib_source(linked.path());
+    fs::create_dir(linked.path().join("downloads/zlib-src/zstd")).unwrap();
+    fs::write(
+        linked.path().join("downloads/zlib-src/zstd/LICENSE"),
+        b"zstd license",
+    )
+    .unwrap();
+    fs::create_dir_all(
+        linked
+            .path()
+            .join("downloads/zlib-src/zstd/tests/cli-tests/bin"),
+    )
+    .unwrap();
+    fs::write(
+        linked
+            .path()
+            .join("downloads/zlib-src/zstd/tests/cli-tests/bin/zstd"),
+        b"zstd test executable",
+    )
+    .unwrap();
+    symlink(
+        "zstd/LICENSE",
+        linked.path().join("downloads/zlib-src/LICENSE-zstd"),
+    )
+    .unwrap();
+    for name in ["unzstd", "zstdcat"] {
+        symlink(
+            "zstd",
+            linked
+                .path()
+                .join("downloads/zlib-src/zstd/tests/cli-tests/bin")
+                .join(name),
+        )
+        .unwrap();
+    }
+
+    let materialized = tempdir().unwrap();
+    fixture(materialized.path(), false);
+    use_directory_backed_zlib_source(materialized.path());
+    fs::create_dir(materialized.path().join("downloads/zlib-src/zstd")).unwrap();
+    fs::write(
+        materialized.path().join("downloads/zlib-src/zstd/LICENSE"),
+        b"zstd license",
+    )
+    .unwrap();
+    fs::create_dir_all(
+        materialized
+            .path()
+            .join("downloads/zlib-src/zstd/tests/cli-tests/bin"),
+    )
+    .unwrap();
+    for name in ["zstd", "unzstd", "zstdcat"] {
+        fs::write(
+            materialized
+                .path()
+                .join("downloads/zlib-src/zstd/tests/cli-tests/bin")
+                .join(name),
+            b"zstd test executable",
+        )
+        .unwrap();
+    }
+    fs::write(
+        materialized.path().join("downloads/zlib-src/LICENSE-zstd"),
+        b"zstd license",
+    )
+    .unwrap();
+
+    let linked =
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), linked.path())
+            .unwrap();
+    let materialized = read_static_php_cli_output(
+        &recipe(PackageSourcePolicy::SourceOnly),
+        materialized.path(),
+    )
+    .unwrap();
+    let linked = linked
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "zlib")
+        .unwrap();
+    let materialized = materialized
+        .artifacts()
+        .iter()
+        .find(|artifact| artifact.name() == "zlib")
+        .unwrap();
+
+    assert_eq!(linked.sha256(), materialized.sha256());
+    assert_eq!(linked.replay_sha256(), materialized.replay_sha256());
+}
+
+#[cfg(unix)]
+#[test]
+fn output_rejects_symlink_escape_absolute_cycle_and_directory_targets() {
+    use std::os::unix::fs::symlink;
+
+    for (name, target) in [
+        ("escape", "../outside"),
+        ("absolute", "/etc/passwd"),
+        ("directory", "subdirectory"),
+    ] {
+        let workspace = tempdir().unwrap();
+        fixture(workspace.path(), false);
+        use_directory_backed_zlib_source(workspace.path());
+        fs::write(workspace.path().join("downloads/outside"), b"outside").unwrap();
+        symlink(target, workspace.path().join("downloads/zlib-src/alias")).unwrap();
+
+        assert!(
+            read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path(),)
+                .is_err(),
+            "{name}"
+        );
+    }
+
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    use_directory_backed_zlib_source(workspace.path());
+    symlink("second", workspace.path().join("downloads/zlib-src/first")).unwrap();
+    symlink("first", workspace.path().join("downloads/zlib-src/second")).unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::UnsafePath { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn output_rejects_a_hardlink_in_a_directory_backed_source() {
+    let workspace = tempdir().unwrap();
+    fixture(workspace.path(), false);
+    use_directory_backed_zlib_source(workspace.path());
+    let source = workspace
+        .path()
+        .join("downloads/zlib-src/subdirectory/source.c");
+    fs::hard_link(
+        &source,
+        workspace
+            .path()
+            .join("downloads/zlib-src/subdirectory/alias.c"),
+    )
+    .unwrap();
+
+    assert!(matches!(
+        read_static_php_cli_output(&recipe(PackageSourcePolicy::SourceOnly), workspace.path())
+            .unwrap_err(),
+        StaticPhpCliOutputReadError::UnsafePath { .. }
+    ));
+}

@@ -1,30 +1,57 @@
 //! Loading and validating one immutable PHP runtime bundle.
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions, PermissionsExt};
 
 use crate::{
     RuntimeError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeSapi, ThreadModel,
     WorkerCommand,
 };
+use ripht_build::{
+    RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
+    RuntimePublicationInputsError, RuntimeRecipe, RuntimeRecipeJsonError,
+    validate_runtime_publication_inputs,
+};
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
-    REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES, staged_link_plan, validate_runtime_prefix,
+    LicenseBundleError, LicenseManifestJsonError, REQUIRED_PHP_HEADERS as REQUIRED_PREFIX_FILES,
+    RuntimeLicenseManifest, ValidatedLinkPlan, inspect_link_plan_from_bytes,
+    validate_runtime_prefix,
 };
 use sha2::{Digest, Sha256};
 
 const RUNTIME_METADATA_FILE: &str = "ripht-runtime.json";
+const RUNTIME_RECIPE_FILE: &str = "ripht-recipe.json";
+const RUNTIME_BUILD_LOCK_FILE: &str = "ripht-build-lock.json";
+const RUNTIME_LICENSES_FILE: &str = "ripht-licenses.json";
+const RUNTIME_NOTICES_DIRECTORY: &str = "notices";
 const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_CONFIG: &str = "bin/php-config";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
+
+fn compatible_runtime_target_triple() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        ("aarch64", "linux") => "aarch64-unknown-linux-musl",
+        ("x86_64", "linux") => "x86_64-unknown-linux-musl",
+        _ => unreachable!("ripht-host only supports macOS and Linux on aarch64 or x86_64"),
+    }
+}
+
 /// A validated, immutable PHP runtime generation.
 #[derive(Clone, Debug)]
 pub struct RuntimeBundle {
     root: PathBuf,
     metadata: RuntimeProfileMetadata,
-    php_executable: PathBuf,
 }
 
 impl RuntimeBundle {
@@ -38,24 +65,19 @@ impl RuntimeBundle {
         if !root.is_dir() {
             return Err(RuntimeBundleError::NotDirectory(root));
         }
+        let directory = open_capability_directory(&root)?;
 
-        let metadata_path = root.join(RUNTIME_METADATA_FILE);
-        reject_symlink_components(&root, &metadata_path, RUNTIME_METADATA_FILE)?;
-        let metadata = RuntimeProfileMetadata::from_json(
-            &fs::read_to_string(&metadata_path).map_err(|source| RuntimeBundleError::Io {
-                path: metadata_path,
-                source,
-            })?,
-        )
+        let metadata = RuntimeProfileMetadata::from_json(&read_manifest(
+            &root,
+            &directory,
+            RUNTIME_METADATA_FILE,
+        )?)
         .map_err(RuntimeBundleError::Metadata)?;
 
-        let php_executable = root.join(metadata.artifacts().php().as_str());
-        let bundle = Self {
-            root,
-            metadata,
-            php_executable,
-        };
-        bundle.validate_artifacts()?;
+        let build_lock = validate_generation_manifests(&root, &directory, &metadata)?;
+
+        let bundle = Self { root, metadata };
+        bundle.validate_artifacts(&directory, &build_lock)?;
         Ok(bundle)
     }
 
@@ -107,9 +129,14 @@ impl RuntimeBundle {
         &self.metadata
     }
 
-    /// Returns the validated PHP executable path.
-    pub fn php_executable(&self) -> &Path {
-        &self.php_executable
+    /// Creates a PHP command after revalidating this runtime generation.
+    pub fn php_command(&self) -> Result<tokio::process::Command, RuntimeBundleError> {
+        let current = self.revalidate()?;
+        let php = current
+            .root
+            .join(current.metadata.artifacts().php().as_str());
+
+        Ok(tokio::process::Command::new(php))
     }
 
     /// Creates a worker command bound to this profile and application directory.
@@ -117,11 +144,13 @@ impl RuntimeBundle {
         &self,
         application_root: impl Into<PathBuf>,
     ) -> Result<WorkerCommand, RuntimeBundleError> {
+        let current = self.revalidate()?;
+
         // Set unconditionally. Workers spawn with a cleared environment, so
         // this is the only signal a re-executed binary gets that it was started
         // to serve rather than to run a command line — and which provider built
         // the generation says nothing about that.
-        let command = WorkerCommand::from_runtime_bundle(self)
+        let command = WorkerCommand::from_runtime_bundle(&current)
             .map(|command| command.current_dir(application_root.into()))
             .map_err(RuntimeBundleError::Runtime)?
             .env(WORKER_ENV, WORKER_TOKEN);
@@ -129,43 +158,69 @@ impl RuntimeBundle {
         Ok(command)
     }
 
-    fn validate_artifacts(&self) -> Result<(), RuntimeBundleError> {
+    fn revalidate(&self) -> Result<Self, RuntimeBundleError> {
+        let current = Self::load(&self.root)?;
+        if current.metadata != self.metadata {
+            return Err(RuntimeBundleError::GenerationChanged(self.root.clone()));
+        }
+
+        Ok(current)
+    }
+
+    fn validate_artifacts(
+        &self,
+        directory: &Dir,
+        build_lock: &RuntimeBuildLock,
+    ) -> Result<(), RuntimeBundleError> {
         if self.metadata.sapi() != RuntimeSapi::Embed {
             return Err(RuntimeBundleError::UnsupportedSapi);
         }
         if self.metadata.thread_model() != ThreadModel::Nts {
             return Err(RuntimeBundleError::UnsupportedThreadModel);
         }
-        let expected_target = (std::env::consts::OS, std::env::consts::ARCH);
-        let actual_target = (self.metadata.target().os(), self.metadata.target().arch());
-        if actual_target != expected_target {
+        let expected_target = compatible_runtime_target_triple();
+        if self.metadata.target().triple() != expected_target {
             return Err(RuntimeBundleError::TargetMismatch {
-                expected_os: expected_target.0,
-                expected_arch: expected_target.1,
-                actual_os: actual_target.0.to_owned(),
-                actual_arch: actual_target.1.to_owned(),
+                expected: expected_target,
+                actual: self.metadata.target().triple().to_string(),
             });
         }
 
         let prefix = self.root.join(self.metadata.artifacts().prefix().as_str());
         let worker = self.root.join(self.metadata.artifacts().worker().as_str());
-        let php_executable = &self.php_executable;
+        let php_executable = self.root.join(self.metadata.artifacts().php().as_str());
         ensure_beneath(&self.root, &prefix)?;
         ensure_beneath(&self.root, &worker)?;
-        ensure_beneath(&self.root, php_executable)?;
-        require_file(&self.root, &worker, "worker")?;
-        if !is_executable(&worker)? {
+        ensure_beneath(&self.root, &php_executable)?;
+        let worker_file = read_verified_file(
+            &self.root,
+            directory,
+            self.metadata.artifacts().worker().as_str(),
+            "worker",
+        )?;
+        if !worker_file.executable {
             return Err(RuntimeBundleError::NotExecutable(worker));
         }
-        require_file(&self.root, php_executable, "php")?;
-        if !is_executable(php_executable)? {
-            return Err(RuntimeBundleError::NotExecutable(php_executable.clone()));
+        let php_file = read_verified_file(
+            &self.root,
+            directory,
+            self.metadata.artifacts().php().as_str(),
+            "php",
+        )?;
+        if !php_file.executable {
+            return Err(RuntimeBundleError::NotExecutable(php_executable));
         }
 
-        validate_digest("worker", &worker, self.metadata.artifact_digests().worker())?;
-        validate_digest(
+        validate_digest_bytes(
+            "worker",
+            &worker,
+            &worker_file.bytes,
+            self.metadata.artifact_digests().worker(),
+        )?;
+        validate_digest_bytes(
             "php",
-            php_executable,
+            &php_executable,
+            &php_file.bytes,
             self.metadata.artifact_digests().php(),
         )?;
 
@@ -192,13 +247,36 @@ impl RuntimeBundle {
         // A staged plan is optional only on macOS, where the manifest crate can
         // derive it from php-config. Linux validation below requires one. Any
         // staged plan is an attestation whose recorded digest must match.
-        let staged_plan = staged_link_plan(&prefix);
+        let link_plan_relative =
+            Path::new(self.metadata.artifacts().prefix().as_str()).join("lib/ripht-link-plan.json");
+        let link_plan_path = self.root.join(&link_plan_relative);
+        let staged_plan =
+            read_optional_verified_file(&self.root, directory, &link_plan_relative, "link plan")?;
         match (
-            staged_plan.as_deref(),
+            staged_plan.as_ref(),
             self.metadata.provenance().link_plan_digest(),
         ) {
-            (Some(link_plan_path), Some(expected_link_plan)) => {
-                validate_digest("link plan", link_plan_path, expected_link_plan)?;
+            (Some(link_plan), Some(expected_link_plan)) => {
+                validate_digest_bytes(
+                    "link plan",
+                    &link_plan_path,
+                    &link_plan.bytes,
+                    expected_link_plan,
+                )?;
+                let target = self.metadata.target();
+                let validated = inspect_link_plan_from_bytes(
+                    target.os().expect("the supported runtime target has an OS"),
+                    target.arch(),
+                    target.environment().unwrap_or_default(),
+                    &prefix,
+                    &link_plan.bytes,
+                    &link_plan_path.display().to_string(),
+                )
+                .map_err(|detail| RuntimeBundleError::InvalidLinkPlan {
+                    path: link_plan_path.clone(),
+                    detail,
+                })?;
+                validate_link_plan_source(&validated, &self.metadata, build_lock)?;
             }
             (Some(_), None) => {
                 return Err(RuntimeBundleError::MissingLinkPlanDigest);
@@ -217,18 +295,12 @@ impl RuntimeBundle {
             confine_file_if_present(&self.root, &prefix.join(PHP_CONFIG), "php-config")?;
         }
 
-        let target_env = if cfg!(target_env = "musl") {
-            "musl"
-        } else if cfg!(target_env = "gnu") {
-            "gnu"
-        } else {
-            ""
-        };
+        let target = self.metadata.target();
         validate_runtime_prefix(
             &prefix,
-            std::env::consts::OS,
-            std::env::consts::ARCH,
-            target_env,
+            target.os().expect("the supported runtime target has an OS"),
+            target.arch(),
+            target.environment().unwrap_or_default(),
         )
         .map_err(|detail| RuntimeBundleError::InvalidLinkPlan {
             path: prefix.clone(),
@@ -239,15 +311,98 @@ impl RuntimeBundle {
     }
 }
 
-fn validate_digest(
-    label: &'static str,
-    path: &Path,
+fn validate_generation_manifests(
+    root: &Path,
+    directory: &Dir,
+    metadata: &RuntimeProfileMetadata,
+) -> Result<RuntimeBuildLock, RuntimeBundleError> {
+    let recipe = RuntimeRecipe::from_json(&read_manifest(root, directory, RUNTIME_RECIPE_FILE)?)
+        .map_err(RuntimeBundleError::Recipe)?;
+    let build_lock =
+        RuntimeBuildLock::from_json(&read_manifest(root, directory, RUNTIME_BUILD_LOCK_FILE)?)
+            .map_err(RuntimeBundleError::BuildLock)?;
+    let licenses =
+        RuntimeLicenseManifest::from_json(&read_manifest(root, directory, RUNTIME_LICENSES_FILE)?)
+            .map_err(RuntimeBundleError::Licenses)?;
+
+    build_lock
+        .validate_runtime_profile(&recipe, metadata)
+        .map_err(RuntimeBundleError::BuildIdentity)?;
+    validate_runtime_publication_inputs(&build_lock, &licenses)
+        .map_err(RuntimeBundleError::PublicationIdentity)?;
+
+    let notices = root.join(RUNTIME_NOTICES_DIRECTORY);
+    reject_symlink_components(root, &notices, RUNTIME_NOTICES_DIRECTORY)?;
+    licenses
+        .validate_bundle(metadata, &notices)
+        .map_err(RuntimeBundleError::LicenseBundle)?;
+
+    Ok(build_lock)
+}
+
+fn validate_link_plan_source(
+    link_plan: &ValidatedLinkPlan,
+    metadata: &RuntimeProfileMetadata,
+    build_lock: &RuntimeBuildLock,
+) -> Result<(), RuntimeBundleError> {
+    let source = link_plan.source_inputs();
+    validate_link_plan_source_field(
+        "php_version",
+        source.map(|source| source.php_version()),
+        metadata.php_version(),
+    )?;
+    validate_link_plan_source_field(
+        "build_lock_sha256",
+        source.and_then(|source| source.build_lock_sha256()),
+        metadata.build_lock_sha256(),
+    )?;
+    validate_link_plan_source_field(
+        "staticphp_builder_sha256",
+        source.and_then(|source| source.staticphp_builder_sha256()),
+        build_lock.provider().executable_sha256(),
+    )?;
+    validate_link_plan_source_field(
+        "swoole_coroutine_context",
+        source.and_then(|source| source.swoole_coroutine_context()),
+        "boost asm",
+    )
+}
+
+fn validate_link_plan_source_field(
+    field: &'static str,
+    actual: Option<&str>,
     expected: &str,
 ) -> Result<(), RuntimeBundleError> {
-    let actual = sha256_file(path).map_err(|source| RuntimeBundleError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    if actual == Some(expected) {
+        return Ok(());
+    }
+
+    Err(RuntimeBundleError::LinkPlanSourceMismatch {
+        field,
+        expected: expected.to_string(),
+        actual: actual.map(str::to_string),
+    })
+}
+
+fn read_manifest(
+    root: &Path,
+    directory: &Dir,
+    name: &'static str,
+) -> Result<String, RuntimeBundleError> {
+    let file = read_verified_file(root, directory, name, name)?;
+    String::from_utf8(file.bytes).map_err(|error| RuntimeBundleError::InvalidUtf8 {
+        path: root.join(name),
+        error,
+    })
+}
+
+fn validate_digest_bytes(
+    label: &'static str,
+    path: &Path,
+    bytes: &[u8],
+    expected: &str,
+) -> Result<(), RuntimeBundleError> {
+    let actual = format!("{:x}", Sha256::digest(bytes));
     if actual != expected {
         return Err(RuntimeBundleError::DigestMismatch {
             label,
@@ -259,9 +414,195 @@ fn validate_digest(
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> std::io::Result<String> {
-    let bytes = fs::read(path)?;
-    Ok(format!("{:x}", Sha256::digest(bytes)))
+struct VerifiedFile {
+    bytes: Vec<u8>,
+    executable: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileSnapshot {
+    device: u64,
+    inode: u64,
+    length: u64,
+    links: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+}
+
+fn read_optional_verified_file(
+    root: &Path,
+    directory: &Dir,
+    relative: impl AsRef<Path>,
+    label: &'static str,
+) -> Result<Option<VerifiedFile>, RuntimeBundleError> {
+    match read_verified_file(root, directory, relative, label) {
+        Ok(file) => Ok(Some(file)),
+        Err(RuntimeBundleError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn read_verified_file(
+    root: &Path,
+    root_directory: &Dir,
+    relative: impl AsRef<Path>,
+    label: &'static str,
+) -> Result<VerifiedFile, RuntimeBundleError> {
+    let relative = relative.as_ref();
+    let path = root.join(relative);
+    let mut components = relative.components().peekable();
+    let mut directory = root_directory
+        .try_clone()
+        .map_err(|source| RuntimeBundleError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+    let mut name = None;
+
+    while let Some(component) = components.next() {
+        let Component::Normal(component) = component else {
+            return Err(RuntimeBundleError::ArtifactEscapes {
+                path,
+                resolved: root.join(relative),
+            });
+        };
+        if components.peek().is_some() {
+            directory = directory.open_dir_nofollow(component).map_err(|source| {
+                RuntimeBundleError::Io {
+                    path: root.join(relative),
+                    source,
+                }
+            })?;
+        } else {
+            name = Some(OsString::from(component));
+        }
+    }
+
+    let name = name.ok_or_else(|| RuntimeBundleError::ArtifactEscapes {
+        path: path.clone(),
+        resolved: path.clone(),
+    })?;
+    let before = directory
+        .symlink_metadata(&name)
+        .map_err(|source| RuntimeBundleError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    if before.file_type().is_symlink() {
+        return Err(RuntimeBundleError::SymlinkArtifact { label, path });
+    }
+    if !before.is_file() {
+        return Err(RuntimeBundleError::NotFile { label, path });
+    }
+    if before.nlink() != 1 {
+        return Err(RuntimeBundleError::UnsafeFileIdentity { label, path });
+    }
+
+    let expected = cap_snapshot(&before);
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let mut file =
+        directory
+            .open_with(&name, &options)
+            .map_err(|source| RuntimeBundleError::Io {
+                path: path.clone(),
+                source,
+            })?;
+    let opened = file.metadata().map_err(|source| RuntimeBundleError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let executable = metadata_is_executable(&opened);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|source| RuntimeBundleError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let current = directory
+        .symlink_metadata(&name)
+        .map_err(|source| RuntimeBundleError::Io {
+            path: path.clone(),
+            source,
+        })?;
+    let opened_after = file.metadata().map_err(|source| RuntimeBundleError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    if opened_after.nlink() != 1
+        || current.file_type().is_symlink()
+        || !current.is_file()
+        || current.nlink() != 1
+        || cap_snapshot(&opened_after) != expected
+        || cap_snapshot(&current) != expected
+    {
+        return Err(RuntimeBundleError::UnsafeFileIdentity { label, path });
+    }
+
+    Ok(VerifiedFile { bytes, executable })
+}
+
+fn open_capability_directory(path: &Path) -> Result<Dir, RuntimeBundleError> {
+    let mut directory = Dir::open_ambient_dir(
+        if path.is_absolute() {
+            Path::new("/")
+        } else {
+            Path::new(".")
+        },
+        ambient_authority(),
+    )
+    .map_err(|source| RuntimeBundleError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(name) => {
+                directory =
+                    directory
+                        .open_dir_nofollow(name)
+                        .map_err(|source| RuntimeBundleError::Io {
+                            path: path.to_path_buf(),
+                            source,
+                        })?;
+            }
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(RuntimeBundleError::ArtifactEscapes {
+                    path: path.to_path_buf(),
+                    resolved: path.to_path_buf(),
+                });
+            }
+        }
+    }
+
+    Ok(directory)
+}
+
+fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
+    FileSnapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        links: metadata.nlink(),
+        modified_seconds: metadata.mtime(),
+        modified_nanoseconds: metadata.mtime_nsec(),
+    }
+}
+
+#[cfg(unix)]
+fn metadata_is_executable(metadata: &CapMetadata) -> bool {
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn metadata_is_executable(_metadata: &CapMetadata) -> bool {
+    true
 }
 
 fn ensure_beneath(root: &Path, path: &Path) -> Result<(), RuntimeBundleError> {
@@ -368,27 +709,6 @@ fn reject_symlink_components(
     Ok(())
 }
 
-fn is_executable(path: &Path) -> Result<bool, RuntimeBundleError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(path)
-            .map_err(|source| RuntimeBundleError::Io {
-                path: path.to_path_buf(),
-                source,
-            })?
-            .permissions()
-            .mode();
-        Ok(mode & 0o111 != 0)
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        Ok(true)
-    }
-}
-
 /// Failure while loading or validating a runtime generation.
 #[derive(Debug)]
 pub enum RuntimeBundleError {
@@ -399,10 +719,38 @@ pub enum RuntimeBundleError {
         /// Filesystem error.
         source: std::io::Error,
     },
+    /// A manifest contained bytes that are not valid UTF-8.
+    InvalidUtf8 {
+        /// Manifest path.
+        path: PathBuf,
+        /// UTF-8 decoding failure.
+        error: std::string::FromUtf8Error,
+    },
     /// The supplied path is not a directory.
     NotDirectory(PathBuf),
     /// Runtime metadata was malformed or violated its schema.
     Metadata(RuntimeProfileJsonError),
+    /// The runtime construction recipe was malformed or violated its schema.
+    Recipe(RuntimeRecipeJsonError),
+    /// The resolved runtime build lock was malformed or violated its schema.
+    BuildLock(RuntimeBuildLockJsonError),
+    /// The runtime license manifest was malformed or violated its schema.
+    Licenses(LicenseManifestJsonError),
+    /// The recipe, build lock, and runtime profile identify different builds.
+    BuildIdentity(RuntimeBuildLockProfileError),
+    /// The build lock and license manifest identify different provider inputs.
+    PublicationIdentity(RuntimePublicationInputsError),
+    /// The runtime's notice directory does not match its license manifest.
+    LicenseBundle(LicenseBundleError),
+    /// A staged link plan does not identify the runtime inputs it accompanies.
+    LinkPlanSourceMismatch {
+        /// Link-plan source field that did not match.
+        field: &'static str,
+        /// Value required by the runtime generation.
+        expected: String,
+        /// Value declared by the link plan, if any.
+        actual: Option<String>,
+    },
     /// A required artifact is not a regular file.
     NotFile {
         /// Human-readable artifact label.
@@ -415,6 +763,13 @@ pub enum RuntimeBundleError {
         /// Human-readable artifact label.
         label: &'static str,
         /// Symlink path.
+        path: PathBuf,
+    },
+    /// A required file is a hard link or changed while its bytes were read.
+    UnsafeFileIdentity {
+        /// Human-readable file label.
+        label: &'static str,
+        /// Unsafe file path.
         path: PathBuf,
     },
     /// A staged artifact does not match its declared SHA-256 identity.
@@ -453,6 +808,8 @@ pub enum RuntimeBundleError {
     CurrentEscapesStore(PathBuf),
     /// The store's current link does not target exactly one generation.
     InvalidCurrentLayout(PathBuf),
+    /// The generation's runtime profile changed after this bundle was loaded.
+    GenerationChanged(PathBuf),
     /// A bundle artifact resolves outside the generation directory.
     ArtifactEscapes {
         /// Metadata-relative path that resolved outside the bundle.
@@ -460,16 +817,12 @@ pub enum RuntimeBundleError {
         /// Canonical path reached through the artifact reference.
         resolved: PathBuf,
     },
-    /// The bundle targets a different operating system or architecture.
+    /// The bundle targets a different compilation target.
     TargetMismatch {
-        /// Current host operating system.
-        expected_os: &'static str,
-        /// Current host architecture.
-        expected_arch: &'static str,
-        /// Bundle operating system.
-        actual_os: String,
-        /// Bundle architecture.
-        actual_arch: String,
+        /// Current host compilation target.
+        expected: &'static str,
+        /// Bundle compilation target.
+        actual: String,
     },
     /// The bundle does not contain the embedded PHP SAPI required by Ripht.
     UnsupportedSapi,
@@ -483,12 +836,39 @@ impl fmt::Display for RuntimeBundleError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, source } => write!(formatter, "{}: {source}", path.display()),
+            Self::InvalidUtf8 { path, error } => {
+                write!(formatter, "{} is not valid UTF-8: {error}", path.display())
+            }
             Self::NotDirectory(path) => write!(
                 formatter,
                 "runtime bundle is not a directory: {}",
                 path.display()
             ),
             Self::Metadata(error) => write!(formatter, "invalid {RUNTIME_METADATA_FILE}: {error}"),
+            Self::Recipe(error) => write!(formatter, "invalid {RUNTIME_RECIPE_FILE}: {error}"),
+            Self::BuildLock(error) => {
+                write!(formatter, "invalid {RUNTIME_BUILD_LOCK_FILE}: {error}")
+            }
+            Self::Licenses(error) => {
+                write!(formatter, "invalid {RUNTIME_LICENSES_FILE}: {error}")
+            }
+            Self::BuildIdentity(error) => {
+                write!(formatter, "runtime construction identity mismatch: {error}")
+            }
+            Self::PublicationIdentity(error) => {
+                write!(formatter, "runtime publication identity mismatch: {error}")
+            }
+            Self::LicenseBundle(error) => {
+                write!(formatter, "invalid runtime license notices: {error}")
+            }
+            Self::LinkPlanSourceMismatch {
+                field,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "link plan source {field} must be {expected:?}, found {actual:?}"
+            ),
             Self::NotFile { label, path } => write!(
                 formatter,
                 "runtime {label} is not a file: {}",
@@ -497,6 +877,11 @@ impl fmt::Display for RuntimeBundleError {
             Self::SymlinkArtifact { label, path } => write!(
                 formatter,
                 "runtime {label} must not be a symlink: {}",
+                path.display()
+            ),
+            Self::UnsafeFileIdentity { label, path } => write!(
+                formatter,
+                "runtime {label} is hard linked or changed while open: {}",
                 path.display()
             ),
             Self::DigestMismatch {
@@ -551,21 +936,23 @@ impl fmt::Display for RuntimeBundleError {
                 "runtime current target must be generations/<id>: {}",
                 path.display()
             ),
+            Self::GenerationChanged(path) => write!(
+                formatter,
+                "runtime generation changed after validation: {}",
+                path.display()
+            ),
             Self::ArtifactEscapes { path, resolved } => write!(
                 formatter,
                 "runtime artifact escapes its bundle: {} -> {}",
                 path.display(),
                 resolved.display()
             ),
-            Self::TargetMismatch {
-                expected_os,
-                expected_arch,
-                actual_os,
-                actual_arch,
-            } => write!(
-                formatter,
-                "runtime bundle targets {actual_os}/{actual_arch}, host is {expected_os}/{expected_arch}"
-            ),
+            Self::TargetMismatch { expected, actual } => {
+                write!(
+                    formatter,
+                    "runtime bundle targets {actual}, host is {expected}"
+                )
+            }
             Self::UnsupportedSapi => {
                 formatter.write_str("runtime bundle must use the embedded PHP SAPI")
             }
@@ -581,7 +968,14 @@ impl Error for RuntimeBundleError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Io { source, .. } => Some(source),
+            Self::InvalidUtf8 { error, .. } => Some(error),
             Self::Metadata(error) => Some(error),
+            Self::Recipe(error) => Some(error),
+            Self::BuildLock(error) => Some(error),
+            Self::Licenses(error) => Some(error),
+            Self::BuildIdentity(error) => Some(error),
+            Self::PublicationIdentity(error) => Some(error),
+            Self::LicenseBundle(error) => Some(error),
             Self::Runtime(error) => Some(error),
             _ => None,
         }

@@ -65,6 +65,7 @@ const JIT_ARCHIVE_MEMBER: &str = "zend_jit.o";
 const STDEXT_ARCHIVE_MEMBER: &str = "swoole_stdext.o";
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LinkPlan {
     schema_version: u32,
     target: LinkPlanTarget,
@@ -86,6 +87,7 @@ struct LinkPlan {
 /// Optional because prefixes produced before this field existed remain
 /// loadable. It becomes required when every producer emits it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct LinkPlanSourceInputs {
     /// Resolved PHP version, e.g. `8.5.9` — not the requested `8.5`.
     php_version: String,
@@ -97,6 +99,15 @@ pub struct LinkPlanSourceInputs {
     /// Digest over the source files the build pipeline patches, taken after
     /// patching. A patch that stops matching changes this value.
     patched_files_sha256: String,
+    /// Digest of the canonical runtime build lock, when the producer records it.
+    #[serde(default)]
+    build_lock_sha256: Option<String>,
+    /// Digest of the provider executable, when the producer records it.
+    #[serde(default)]
+    staticphp_builder_sha256: Option<String>,
+    /// Swoole coroutine context implementation recorded by the producer.
+    #[serde(default)]
+    swoole_coroutine_context: Option<String>,
 }
 
 /// Cargo target recorded by a validated schema-5 link plan.
@@ -193,6 +204,21 @@ impl LinkPlanSourceInputs {
     /// Returns the SHA-256 digest of the patched PHP source inputs.
     pub fn patched_files_sha256(&self) -> &str {
         &self.patched_files_sha256
+    }
+
+    /// Returns the optional canonical runtime build-lock digest.
+    pub fn build_lock_sha256(&self) -> Option<&str> {
+        self.build_lock_sha256.as_deref()
+    }
+
+    /// Returns the optional Static PHP CLI executable digest.
+    pub fn staticphp_builder_sha256(&self) -> Option<&str> {
+        self.staticphp_builder_sha256.as_deref()
+    }
+
+    /// Returns the optional Swoole coroutine context implementation.
+    pub fn swoole_coroutine_context(&self) -> Option<&str> {
+        self.swoole_coroutine_context.as_deref()
     }
 }
 
@@ -712,7 +738,19 @@ pub fn inspect_link_plan_from_bytes(
         && (source.php_version.trim().is_empty()
             || source.php_tarball.trim().is_empty()
             || source.php_tarball_hash.trim().is_empty()
-            || !is_sha256(&source.patched_files_sha256))
+            || !is_sha256(&source.patched_files_sha256)
+            || source
+                .build_lock_sha256
+                .as_deref()
+                .is_some_and(|digest| !is_sha256(digest))
+            || source
+                .staticphp_builder_sha256
+                .as_deref()
+                .is_some_and(|digest| !is_sha256(digest))
+            || source
+                .swoole_coroutine_context
+                .as_deref()
+                .is_some_and(|context| context != "boost asm"))
     {
         return Err("link plan declares invalid source identity".to_string());
     }

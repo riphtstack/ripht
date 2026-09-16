@@ -1,0 +1,385 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ripht_build::{
+    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RuntimeRecipe, StaticPhpCliLicenseError, ingest_static_php_cli_licenses,
+};
+use ripht_runtime_manifest::{
+    ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
+
+struct Fixture {
+    root: TempDir,
+    build_lock: RuntimeBuildLock,
+    profile: RuntimeProfileMetadata,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let target = RuntimeTargetTriple::new(host_target()).unwrap();
+        let recipe = RuntimeRecipe::builder(
+            "8.5.10",
+            target.clone(),
+            ExtensionInputs::new().resolve().unwrap(),
+        )
+        .sapi(BuildSapi::Embed)
+        .package_source_policy(PackageSourcePolicy::SourceOnly)
+        .build()
+        .unwrap();
+        let provider = ProviderPin::new(
+            "static-php-cli",
+            PROVIDER_VERSION,
+            target.clone(),
+            "1".repeat(64),
+        )
+        .unwrap();
+        let build_lock = RuntimeBuildLock::new(
+            &recipe,
+            provider,
+            vec![artifact("php-src", '2'), artifact("zlib", '3')],
+        )
+        .unwrap();
+        let profile = RuntimeProfileMetadata::new(
+            "sha256:runtime",
+            build_lock.sha256().unwrap(),
+            "8.5.10",
+            RuntimeSapi::Embed,
+            ThreadModel::Nts,
+            target,
+            ExtensionInputs::new().resolve().unwrap(),
+            RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+            RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
+            RuntimeProvenance::new("static-php-cli")
+                .unwrap()
+                .with_provider_version(PROVIDER_VERSION)
+                .unwrap(),
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("provider")).unwrap();
+
+        Self {
+            root,
+            build_lock,
+            profile,
+        }
+    }
+
+    fn provider(&self) -> PathBuf {
+        self.root.path().canonicalize().unwrap().join("provider")
+    }
+
+    fn destination(&self) -> PathBuf {
+        self.root.path().canonicalize().unwrap().join("notices")
+    }
+
+    fn write_valid_export(&self) {
+        write_summary(
+            &self.provider(),
+            json!({
+                "php-src": {"license": "PHP-3.01", "dumped-at": null},
+                "zlib": {"license": "Zlib", "dumped-at": {"ignored": true}}
+            }),
+        );
+        fs::write(
+            self.provider().join("php-src_LICENSE.txt"),
+            b"PHP license\n",
+        )
+        .unwrap();
+        fs::write(self.provider().join("zlib_LICENSE.txt"), b"zlib license\n").unwrap();
+    }
+}
+
+fn host_target() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        ("aarch64", "linux") => "aarch64-unknown-linux-gnu",
+        ("x86_64", "linux") => "x86_64-unknown-linux-gnu",
+        _ => panic!("unsupported test target"),
+    }
+}
+
+fn artifact(name: &str, digest: char) -> ResolvedArtifact {
+    ResolvedArtifact::new(
+        name,
+        ResolvedArtifactKind::Source,
+        format!("https://example.com/{name}.tar.gz"),
+        digest.to_string().repeat(64),
+    )
+    .unwrap()
+}
+
+fn write_summary(root: &Path, artifacts: Value) {
+    fs::write(
+        root.join("SUMMARY.json"),
+        serde_json::to_vec_pretty(&json!({
+            "artifacts": artifacts,
+            "summary": {
+                "last-updated": "stale and intentionally ignored",
+                "total-artifacts": 999,
+                "license-types": {"wrong": ["stale"]}
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn import_binds_sorted_artifacts_and_copies_only_verified_notices() {
+    let fixture = Fixture::new();
+    fixture.write_valid_export();
+
+    let manifest = ingest_static_php_cli_licenses(
+        &fixture.build_lock,
+        &fixture.profile,
+        &fixture.provider(),
+        &fixture.destination(),
+    )
+    .unwrap();
+
+    assert_eq!(manifest.provider(), fixture.build_lock.provider());
+    assert_eq!(manifest.artifacts().len(), 2);
+    assert_eq!(manifest.artifacts()[0].artifact(), "php-src");
+    assert_eq!(manifest.artifacts()[0].license(), "PHP-3.01");
+    assert_eq!(manifest.artifacts()[1].artifact(), "zlib");
+    assert_eq!(
+        fs::read_dir(fixture.destination()).unwrap().count(),
+        manifest.artifacts().len()
+    );
+    manifest
+        .validate_bundle(&fixture.profile, &fixture.destination())
+        .unwrap();
+}
+
+#[test]
+fn import_rejects_missing_unexpected_and_duplicate_summary_artifacts() {
+    let missing = Fixture::new();
+    write_summary(
+        &missing.provider(),
+        json!({"php-src": {"license": "PHP-3.01"}}),
+    );
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &missing.build_lock,
+            &missing.profile,
+            &missing.provider(),
+            &missing.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::MissingArtifact { artifact } if artifact == "zlib"
+    ));
+
+    let unexpected = Fixture::new();
+    write_summary(
+        &unexpected.provider(),
+        json!({
+            "php-src": {"license": "PHP-3.01"},
+            "sqlite": {"license": "Public Domain"},
+            "zlib": {"license": "Zlib"}
+        }),
+    );
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &unexpected.build_lock,
+            &unexpected.profile,
+            &unexpected.provider(),
+            &unexpected.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::UnexpectedArtifact { artifact } if artifact == "sqlite"
+    ));
+
+    let duplicate = Fixture::new();
+    fs::write(
+        duplicate.provider().join("SUMMARY.json"),
+        r#"{"artifacts":{"php-src":{"license":"PHP-3.01"},"php-src":{"license":"PHP-3.01"},"zlib":{"license":"Zlib"}},"summary":{}}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &duplicate.build_lock,
+            &duplicate.profile,
+            &duplicate.provider(),
+            &duplicate.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::DuplicateArtifact { artifact } if artifact == "php-src"
+    ));
+}
+
+#[test]
+fn import_rejects_empty_stale_and_multiple_notice_files() {
+    let missing = Fixture::new();
+    missing.write_valid_export();
+    fs::remove_file(missing.provider().join("zlib_LICENSE.txt")).unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &missing.build_lock,
+            &missing.profile,
+            &missing.provider(),
+            &missing.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::MissingNotice { .. }
+    ));
+
+    let empty = Fixture::new();
+    empty.write_valid_export();
+    fs::write(empty.provider().join("zlib_LICENSE.txt"), b"").unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &empty.build_lock,
+            &empty.profile,
+            &empty.provider(),
+            &empty.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::EmptyNotice { .. }
+    ));
+
+    let stale = Fixture::new();
+    stale.write_valid_export();
+    fs::write(stale.provider().join("sqlite_LICENSE.txt"), b"stale").unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &stale.build_lock,
+            &stale.profile,
+            &stale.provider(),
+            &stale.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::UnexpectedProviderFile { .. }
+    ));
+
+    let multiple = Fixture::new();
+    multiple.write_valid_export();
+    fs::remove_file(multiple.provider().join("zlib_LICENSE.txt")).unwrap();
+    fs::write(
+        multiple.provider().join("zlib_LICENSE_0.txt"),
+        b"first license",
+    )
+    .unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &multiple.build_lock,
+            &multiple.profile,
+            &multiple.provider(),
+            &multiple.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::MultipleNoticesUnsupported { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn import_rejects_symlinked_notices() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = Fixture::new();
+    fixture.write_valid_export();
+    let notice = fixture.provider().join("zlib_LICENSE.txt");
+    fs::remove_file(&notice).unwrap();
+    symlink("php-src_LICENSE.txt", &notice).unwrap();
+
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &fixture.build_lock,
+            &fixture.profile,
+            &fixture.provider(),
+            &fixture.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn import_rejects_hard_linked_summary_and_notices() {
+    let summary = Fixture::new();
+    summary.write_valid_export();
+    let summary_path = summary.provider().join("SUMMARY.json");
+    let summary_alias = summary.root.path().join("summary-alias.json");
+    fs::hard_link(&summary_path, &summary_alias).unwrap();
+
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &summary.build_lock,
+            &summary.profile,
+            &summary.provider(),
+            &summary.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+    ));
+
+    let notice = Fixture::new();
+    notice.write_valid_export();
+    let notice_path = notice.provider().join("zlib_LICENSE.txt");
+    let notice_alias = notice.root.path().join("notice-alias.txt");
+    fs::hard_link(&notice_path, &notice_alias).unwrap();
+
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &notice.build_lock,
+            &notice.profile,
+            &notice.provider(),
+            &notice.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+    ));
+}
+
+#[test]
+fn import_rejects_foreign_profile_and_existing_destination() {
+    let fixture = Fixture::new();
+    fixture.write_valid_export();
+    let foreign_profile = RuntimeProfileMetadata::new(
+        "sha256:runtime",
+        "f".repeat(64),
+        "8.5.10",
+        RuntimeSapi::Embed,
+        ThreadModel::Nts,
+        RuntimeTargetTriple::new(host_target()).unwrap(),
+        ExtensionInputs::new().resolve().unwrap(),
+        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
+        RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
+        RuntimeProvenance::new("static-php-cli")
+            .unwrap()
+            .with_provider_version(PROVIDER_VERSION)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &fixture.build_lock,
+            &foreign_profile,
+            &fixture.provider(),
+            &fixture.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::BuildLockMismatch { .. }
+    ));
+
+    fs::create_dir(fixture.destination()).unwrap();
+    assert!(matches!(
+        ingest_static_php_cli_licenses(
+            &fixture.build_lock,
+            &fixture.profile,
+            &fixture.provider(),
+            &fixture.destination(),
+        )
+        .unwrap_err(),
+        StaticPhpCliLicenseError::DestinationExists { .. }
+    ));
+}

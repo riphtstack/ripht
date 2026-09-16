@@ -11,9 +11,10 @@ use std::fmt;
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 /// Schema version for [`RuntimeProfileMetadata`].
-pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 3;
+pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 4;
 
 /// The source that caused an extension to be present in a runtime profile.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -99,6 +100,7 @@ pub struct ResolvedExtension {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ResolvedExtensionWire {
     name: String,
     sources: Vec<ExtensionSource>,
@@ -401,57 +403,102 @@ pub enum ThreadModel {
     Nts,
 }
 
-/// Target identity for a runtime profile.
+/// Exact Rust-style target triple for a runtime or provider executable.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
-pub struct RuntimeTarget {
-    os: String,
-    arch: String,
+pub struct RuntimeTargetTriple {
+    triple: String,
 }
 
 #[derive(Deserialize)]
-struct RuntimeTargetWire {
-    os: String,
-    arch: String,
+#[serde(deny_unknown_fields)]
+struct RuntimeTargetTripleWire {
+    triple: String,
 }
 
-impl<'de> Deserialize<'de> for RuntimeTarget {
+impl<'de> Deserialize<'de> for RuntimeTargetTriple {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        let wire = RuntimeTargetWire::deserialize(deserializer)?;
-        Self::new(wire.os, wire.arch).map_err(de::Error::custom)
+        let wire = RuntimeTargetTripleWire::deserialize(deserializer)?;
+        Self::new(wire.triple).map_err(de::Error::custom)
     }
 }
 
-impl RuntimeTarget {
-    /// Creates a target identity from nonempty platform strings.
-    pub fn new(
-        os: impl Into<String>,
-        arch: impl Into<String>,
-    ) -> Result<Self, RuntimeProfileError> {
-        let os = os.into();
-        let arch = arch.into();
-        validate_nonempty("target.os", &os)?;
-        validate_nonempty("target.arch", &arch)?;
-        Ok(Self { os, arch })
+impl RuntimeTargetTriple {
+    /// Creates a target identity from one exact Rust-style triple.
+    pub fn new(triple: impl Into<String>) -> Result<Self, RuntimeTargetTripleError> {
+        let target = Self {
+            triple: triple.into(),
+        };
+        target.validate()?;
+        Ok(target)
     }
 
-    /// Returns the target operating-system identifier.
-    pub fn os(&self) -> &str {
-        &self.os
+    /// Returns the exact target triple.
+    pub fn triple(&self) -> &str {
+        &self.triple
     }
 
-    /// Returns the target architecture identifier.
+    /// Returns the target architecture component.
     pub fn arch(&self) -> &str {
-        &self.arch
+        self.triple.split('-').next().unwrap_or_default()
     }
 
-    fn validate(&self) -> Result<(), RuntimeProfileError> {
-        validate_nonempty("target.os", &self.os)?;
-        validate_nonempty("target.arch", &self.arch)
+    /// Returns Ripht's canonical target operating-system identifier.
+    pub fn os(&self) -> Option<&'static str> {
+        let components = self.triple.split('-');
+        if components.clone().any(|component| component == "darwin") {
+            Some("macos")
+        } else if components.clone().any(|component| component == "linux") {
+            Some("linux")
+        } else {
+            None
+        }
+    }
+
+    /// Returns the target environment component when one is explicit.
+    pub fn environment(&self) -> Option<&str> {
+        self.triple
+            .split('-')
+            .next_back()
+            .filter(|component| matches!(*component, "gnu" | "musl"))
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), RuntimeTargetTripleError> {
+        let mut components = self.triple.split('-');
+        if self.triple.trim() != self.triple
+            || self.triple.contains('\0')
+            || components.clone().count() < 3
+            || components.any(str::is_empty)
+            || !self.triple.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'_' | b'.')
+            })
+        {
+            return Err(RuntimeTargetTripleError {
+                triple: self.triple.clone(),
+            });
+        }
+        Ok(())
     }
 }
+
+/// Invalid or noncanonical Rust-style target triple.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimeTargetTripleError {
+    /// Rejected target triple.
+    pub triple: String,
+}
+
+impl fmt::Display for RuntimeTargetTripleError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "invalid target triple {:?}", self.triple)
+    }
+}
+
+impl Error for RuntimeTargetTripleError {}
 
 /// A safe relative reference to an artifact within a runtime bundle.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -460,9 +507,9 @@ pub struct ArtifactReference(String);
 impl ArtifactReference {
     /// Creates an artifact reference, rejecting absolute and traversal paths.
     pub fn new(reference: impl Into<String>) -> Result<Self, ArtifactReferenceError> {
-        let reference = reference.into();
+        let reference = reference.into().replace('\\', "/");
         validate_artifact_reference(&reference)?;
-        Ok(Self(reference.replace('\\', "/")))
+        Ok(Self(reference))
     }
 
     /// Returns the normalized bundle-relative reference.
@@ -477,7 +524,8 @@ impl<'de> Deserialize<'de> for ArtifactReference {
         D: Deserializer<'de>,
     {
         let reference = String::deserialize(deserializer)?;
-        Self::new(reference).map_err(de::Error::custom)
+        validate_artifact_reference(&reference).map_err(de::Error::custom)?;
+        Ok(Self(reference))
     }
 }
 
@@ -490,20 +538,21 @@ fn validate_artifact_reference(reference: &str) -> Result<(), ArtifactReferenceE
         return Err(ArtifactReferenceError::ContainsNul);
     }
 
-    if reference.starts_with('/')
-        || reference.starts_with('\\')
-        || reference.starts_with("//")
-        || reference.starts_with("\\\\")
-        || is_windows_drive_path(reference)
-    {
+    if reference.contains('\\') {
+        return Err(ArtifactReferenceError::NonCanonical);
+    }
+
+    if reference.starts_with('/') || is_windows_drive_path(reference) {
         return Err(ArtifactReferenceError::Absolute);
     }
 
-    if reference
-        .split(['/', '\\'])
-        .any(|component| component == "..")
-    {
-        return Err(ArtifactReferenceError::Traversal);
+    for component in reference.split('/') {
+        if component == ".." {
+            return Err(ArtifactReferenceError::Traversal);
+        }
+        if component.is_empty() || component == "." {
+            return Err(ArtifactReferenceError::NonCanonical);
+        }
     }
 
     Ok(())
@@ -525,6 +574,8 @@ pub enum ArtifactReferenceError {
     Absolute,
     /// The reference attempts to escape the runtime bundle.
     Traversal,
+    /// The reference contains an empty or current-directory component.
+    NonCanonical,
 }
 
 impl fmt::Display for ArtifactReferenceError {
@@ -534,6 +585,9 @@ impl fmt::Display for ArtifactReferenceError {
             Self::ContainsNul => "artifact reference contains a NUL byte",
             Self::Absolute => "artifact reference must not be absolute",
             Self::Traversal => "artifact reference must not contain parent traversal",
+            Self::NonCanonical => {
+                "artifact reference must not contain empty or current-directory components"
+            }
         })
     }
 }
@@ -542,6 +596,7 @@ impl Error for ArtifactReferenceError {}
 
 /// Runtime artifacts addressed relative to one runtime bundle.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeArtifacts {
     prefix: ArtifactReference,
     worker: ArtifactReference,
@@ -550,6 +605,7 @@ pub struct RuntimeArtifacts {
 
 /// SHA-256 identities for the executable artifacts in one runtime bundle.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RuntimeArtifactDigests {
     worker: String,
     php: String,
@@ -636,6 +692,7 @@ pub struct RuntimeProvenance {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RuntimeProvenanceWire {
     provider: String,
     provider_version: Option<String>,
@@ -746,10 +803,11 @@ impl RuntimeProvenance {
 pub struct RuntimeProfileMetadata {
     schema_version: u32,
     runtime_fingerprint: String,
+    build_lock_sha256: String,
     php_version: String,
     sapi: RuntimeSapi,
     thread_model: ThreadModel,
-    target: RuntimeTarget,
+    target: RuntimeTargetTriple,
     extensions: ResolvedExtensions,
     artifacts: RuntimeArtifacts,
     artifact_digests: RuntimeArtifactDigests,
@@ -757,28 +815,16 @@ pub struct RuntimeProfileMetadata {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RuntimeProfileMetadataWire {
     schema_version: u32,
     runtime_fingerprint: String,
+    build_lock_sha256: String,
     php_version: String,
     sapi: RuntimeSapi,
     thread_model: ThreadModel,
-    target: RuntimeTarget,
+    target: RuntimeTargetTriple,
     extensions: ResolvedExtensions,
-    artifacts: RuntimeArtifacts,
-    artifact_digests: RuntimeArtifactDigests,
-    provenance: RuntimeProvenance,
-}
-
-#[derive(Deserialize)]
-struct RuntimeProfileMetadataJsonWire {
-    schema_version: u32,
-    runtime_fingerprint: String,
-    php_version: String,
-    sapi: RuntimeSapi,
-    thread_model: ThreadModel,
-    target: RuntimeTarget,
-    extensions: Vec<ResolvedExtensionWire>,
     artifacts: RuntimeArtifacts,
     artifact_digests: RuntimeArtifactDigests,
     provenance: RuntimeProvenance,
@@ -799,10 +845,11 @@ impl RuntimeProfileMetadata {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime_fingerprint: impl Into<String>,
+        build_lock_sha256: impl Into<String>,
         php_version: impl Into<String>,
         sapi: RuntimeSapi,
         thread_model: ThreadModel,
-        target: RuntimeTarget,
+        target: RuntimeTargetTriple,
         extensions: ResolvedExtensions,
         artifacts: RuntimeArtifacts,
         artifact_digests: RuntimeArtifactDigests,
@@ -811,6 +858,7 @@ impl RuntimeProfileMetadata {
         let metadata = Self {
             schema_version: RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
             runtime_fingerprint: runtime_fingerprint.into(),
+            build_lock_sha256: build_lock_sha256.into(),
             php_version: php_version.into(),
             sapi,
             thread_model,
@@ -834,6 +882,7 @@ impl RuntimeProfileMetadata {
         }
 
         validate_nonempty("runtime_fingerprint", &self.runtime_fingerprint)?;
+        validate_sha256("build_lock_sha256", &self.build_lock_sha256)?;
         validate_nonempty("php_version", &self.php_version)?;
         self.target.validate()?;
         self.extensions.validate()?;
@@ -852,14 +901,76 @@ impl RuntimeProfileMetadata {
 
     /// Deserializes and validates runtime metadata JSON.
     pub fn from_json(input: &str) -> Result<Self, RuntimeProfileJsonError> {
-        let wire: RuntimeProfileMetadataJsonWire =
-            serde_json::from_str(input).map_err(RuntimeProfileJsonError::Json)?;
-        Self::from_json_wire(wire).map_err(RuntimeProfileJsonError::Invalid)
+        let mut envelope =
+            SchemaJsonObject::from_json(input).map_err(RuntimeProfileJsonError::Json)?;
+        if envelope.schema_version != RUNTIME_PROFILE_METADATA_SCHEMA_VERSION {
+            return Err(RuntimeProfileJsonError::Invalid(
+                RuntimeProfileError::UnsupportedSchemaVersion {
+                    expected: RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
+                    found: envelope.schema_version,
+                },
+            ));
+        }
+        envelope
+            .reject_unknown(&[
+                "runtime_fingerprint",
+                "build_lock_sha256",
+                "php_version",
+                "sapi",
+                "thread_model",
+                "target",
+                "extensions",
+                "artifacts",
+                "artifact_digests",
+                "provenance",
+            ])
+            .map_err(RuntimeProfileJsonError::Json)?;
+        let extensions: Vec<ResolvedExtensionWire> =
+            parse_required_profile_json(envelope.take("extensions"), "extensions")?;
+        let wire = RuntimeProfileMetadataWire {
+            schema_version: envelope.schema_version,
+            runtime_fingerprint: parse_required_profile_json(
+                envelope.take("runtime_fingerprint"),
+                "runtime_fingerprint",
+            )?,
+            build_lock_sha256: parse_required_profile_json(
+                envelope.take("build_lock_sha256"),
+                "build_lock_sha256",
+            )?,
+            php_version: parse_required_profile_json(envelope.take("php_version"), "php_version")?,
+            sapi: parse_required_profile_json(envelope.take("sapi"), "sapi")?,
+            thread_model: parse_required_profile_json(
+                envelope.take("thread_model"),
+                "thread_model",
+            )?,
+            target: parse_required_profile_json(envelope.take("target"), "target")?,
+            extensions: ResolvedExtensions(
+                extensions
+                    .into_iter()
+                    .map(|extension| ResolvedExtension {
+                        name: extension.name,
+                        sources: extension.sources,
+                    })
+                    .collect(),
+            ),
+            artifacts: parse_required_profile_json(envelope.take("artifacts"), "artifacts")?,
+            artifact_digests: parse_required_profile_json(
+                envelope.take("artifact_digests"),
+                "artifact_digests",
+            )?,
+            provenance: parse_required_profile_json(envelope.take("provenance"), "provenance")?,
+        };
+        Self::from_wire(wire).map_err(RuntimeProfileJsonError::Invalid)
     }
 
     /// Returns the runtime fingerprint.
     pub fn runtime_fingerprint(&self) -> &str {
         &self.runtime_fingerprint
+    }
+
+    /// Returns the canonical runtime-build-lock digest.
+    pub fn build_lock_sha256(&self) -> &str {
+        &self.build_lock_sha256
     }
 
     /// Returns the PHP version identity.
@@ -878,7 +989,7 @@ impl RuntimeProfileMetadata {
     }
 
     /// Returns the target identity.
-    pub fn target(&self) -> &RuntimeTarget {
+    pub fn target(&self) -> &RuntimeTargetTriple {
         &self.target
     }
 
@@ -906,6 +1017,7 @@ impl RuntimeProfileMetadata {
         let metadata = Self {
             schema_version: wire.schema_version,
             runtime_fingerprint: wire.runtime_fingerprint,
+            build_lock_sha256: wire.build_lock_sha256,
             php_version: wire.php_version,
             sapi: wire.sapi,
             thread_model: wire.thread_model,
@@ -918,29 +1030,99 @@ impl RuntimeProfileMetadata {
         metadata.validate()?;
         Ok(metadata)
     }
+}
 
-    fn from_json_wire(wire: RuntimeProfileMetadataJsonWire) -> Result<Self, RuntimeProfileError> {
-        Self::from_wire(RuntimeProfileMetadataWire {
-            schema_version: wire.schema_version,
-            runtime_fingerprint: wire.runtime_fingerprint,
-            php_version: wire.php_version,
-            sapi: wire.sapi,
-            thread_model: wire.thread_model,
-            target: wire.target,
-            extensions: ResolvedExtensions(
-                wire.extensions
-                    .into_iter()
-                    .map(|extension| ResolvedExtension {
-                        name: extension.name,
-                        sources: extension.sources,
-                    })
-                    .collect(),
-            ),
-            artifacts: wire.artifacts,
-            artifact_digests: wire.artifact_digests,
-            provenance: wire.provenance,
-        })
+pub(crate) struct SchemaJsonObject {
+    pub(crate) schema_version: u32,
+    fields: BTreeMap<String, Box<RawValue>>,
+}
+
+impl SchemaJsonObject {
+    pub(crate) fn from_json(input: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(input)
     }
+
+    pub(crate) fn take(&mut self, field: &str) -> Option<Box<RawValue>> {
+        self.fields.remove(field)
+    }
+
+    pub(crate) fn reject_unknown(&self, fields: &[&str]) -> Result<(), serde_json::Error> {
+        if let Some(field) = self
+            .fields
+            .keys()
+            .find(|field| !fields.contains(&field.as_str()))
+        {
+            return Err(<serde_json::Error as de::Error>::custom(format!(
+                "unknown field `{field}`"
+            )));
+        }
+
+        Ok(())
+    }
+}
+
+impl<'de> Deserialize<'de> for SchemaJsonObject {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SchemaJsonObjectVisitor;
+
+        impl<'de> de::Visitor<'de> for SchemaJsonObjectVisitor {
+            type Value = SchemaJsonObject;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object with one schema_version field")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: de::MapAccess<'de>,
+            {
+                let mut schema_version = None;
+                let mut fields = BTreeMap::new();
+                while let Some((field, value)) = map.next_entry::<String, Box<RawValue>>()? {
+                    if field == "schema_version" {
+                        if schema_version.is_some() {
+                            return Err(de::Error::duplicate_field("schema_version"));
+                        }
+                        schema_version =
+                            Some(serde_json::from_str(value.get()).map_err(de::Error::custom)?);
+                    } else if fields.insert(field.clone(), value).is_some() {
+                        return Err(de::Error::custom(format!("duplicate field `{field}`")));
+                    }
+                }
+
+                Ok(SchemaJsonObject {
+                    schema_version: schema_version
+                        .ok_or_else(|| de::Error::missing_field("schema_version"))?,
+                    fields,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(SchemaJsonObjectVisitor)
+    }
+}
+
+fn required_profile_field<T>(
+    value: Option<T>,
+    field: &'static str,
+) -> Result<T, RuntimeProfileJsonError> {
+    value.ok_or(RuntimeProfileJsonError::Invalid(
+        RuntimeProfileError::MissingField { field },
+    ))
+}
+
+fn parse_required_profile_json<T>(
+    value: Option<Box<RawValue>>,
+    field: &'static str,
+) -> Result<T, RuntimeProfileJsonError>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let value = required_profile_field(value, field)?;
+    serde_json::from_str(value.get()).map_err(RuntimeProfileJsonError::Json)
 }
 
 fn validate_nonempty(field: &'static str, value: &str) -> Result<(), RuntimeProfileError> {
@@ -970,6 +1152,13 @@ fn validate_sha256(field: &'static str, value: &str) -> Result<(), RuntimeProfil
 /// Error returned when runtime profile metadata is invalid.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum RuntimeProfileError {
+    /// A required current-schema field is missing.
+    MissingField {
+        /// Missing field name.
+        field: &'static str,
+    },
+    /// The runtime target triple is invalid.
+    InvalidTarget(RuntimeTargetTripleError),
     /// A required metadata field is empty.
     EmptyField {
         /// Metadata field name.
@@ -1032,6 +1221,10 @@ pub enum RuntimeProfileError {
 impl fmt::Display for RuntimeProfileError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::MissingField { field } => {
+                write!(formatter, "missing required runtime profile field {field}")
+            }
+            Self::InvalidTarget(error) => error.fmt(formatter),
             Self::EmptyField { field } => write!(formatter, "{field} must not be empty"),
             Self::ContainsNul { field } => write!(formatter, "{field} must not contain NUL"),
             Self::InvalidDigest { field } => {
@@ -1070,6 +1263,7 @@ impl fmt::Display for RuntimeProfileError {
 impl Error for RuntimeProfileError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::InvalidTarget(error) => Some(error),
             Self::ExtensionResolution(error) => Some(error),
             Self::InvalidArtifactReference(error) => Some(error),
             _ => None,
@@ -1080,6 +1274,12 @@ impl Error for RuntimeProfileError {
 impl From<ExtensionResolutionError> for RuntimeProfileError {
     fn from(error: ExtensionResolutionError) -> Self {
         Self::ExtensionResolution(error)
+    }
+}
+
+impl From<RuntimeTargetTripleError> for RuntimeProfileError {
+    fn from(error: RuntimeTargetTripleError) -> Self {
+        Self::InvalidTarget(error)
     }
 }
 

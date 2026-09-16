@@ -19,6 +19,7 @@ exclude = [
 ]
 
 [features]
+runtime-bundle = ["dep:ripht-build"]
 watch = ["dep:blake3", "dep:notify"]
 
 [dependencies]
@@ -37,6 +38,7 @@ notify = { workspace = true, optional = true }
 percent-encoding.workspace = true
 processkit.workspace = true
 ripht-php-protocol.workspace = true
+ripht-build = { workspace = true, optional = true }
 ripht-runtime-manifest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -89,3 +91,13 @@ harness = false
 name = "php_host_trace"
 path = "tests/php_host_trace.rs"
 harness = false
+
+[[test]]
+name = "runtime_bundle"
+path = "tests/runtime_bundle.rs"
+required-features = ["runtime-bundle"]
+
+[[test]]
+name = "runtime_build"
+path = "tests/runtime_build.rs"
+required-features = ["runtime-bundle"]

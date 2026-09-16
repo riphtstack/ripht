@@ -1,11 +1,22 @@
 use std::fs;
 
 use ripht_runtime_manifest::{
-    LicenseBundleError, LicenseManifestError, ProviderPin, RuntimeLicenseEntry,
-    RuntimeLicenseManifest, RuntimeTarget,
+    ArtifactReferenceError, ExtensionInputs, LicenseBundleError, LicenseManifestCreateError,
+    LicenseManifestError, LicenseManifestProfileError, ProviderPin, RuntimeArtifactDigests,
+    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+fn tempdir() -> TempDir {
+    let root = if cfg!(target_os = "macos") {
+        "/private/tmp"
+    } else {
+        "/tmp"
+    };
+    tempfile::Builder::new().tempdir_in(root).unwrap()
+}
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -15,7 +26,7 @@ fn provider() -> ProviderPin {
     ProviderPin::new(
         "static-php-cli",
         "3.0.0-alpha.1+ripht.1",
-        RuntimeTarget::new("macos", "aarch64").unwrap(),
+        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
         "1".repeat(64),
     )
     .unwrap()
@@ -25,11 +36,32 @@ fn entry(name: &str, contents: &[u8]) -> RuntimeLicenseEntry {
     RuntimeLicenseEntry::new(name, "MIT", format!("{name}_LICENSE.txt"), digest(contents)).unwrap()
 }
 
-fn fixture() -> (TempDir, RuntimeLicenseManifest) {
-    let root = TempDir::new().unwrap();
+fn profile(fingerprint: &str) -> RuntimeProfileMetadata {
+    RuntimeProfileMetadata::new(
+        fingerprint,
+        "4".repeat(64),
+        "8.5.10",
+        RuntimeSapi::Embed,
+        ThreadModel::Nts,
+        RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
+        ExtensionInputs::new().resolve().unwrap(),
+        RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+        RuntimeArtifactDigests::new("2".repeat(64), "3".repeat(64)).unwrap(),
+        RuntimeProvenance::new("static-php-cli")
+            .unwrap()
+            .with_provider_version("3.0.0-alpha.1+ripht.1")
+            .unwrap(),
+    )
+    .unwrap()
+}
+
+fn fixture() -> (TempDir, RuntimeProfileMetadata, RuntimeLicenseManifest) {
+    let root = tempdir();
     fs::write(root.path().join("alpha_LICENSE.txt"), b"alpha notice").unwrap();
     fs::write(root.path().join("zeta_LICENSE.txt"), b"zeta notice").unwrap();
+    let profile = profile("sha256:runtime-alpha");
     let manifest = RuntimeLicenseManifest::new(
+        &profile,
         provider(),
         vec![
             entry("zeta", b"zeta notice"),
@@ -37,41 +69,42 @@ fn fixture() -> (TempDir, RuntimeLicenseManifest) {
         ],
     )
     .unwrap();
-    (root, manifest)
+    (root, profile, manifest)
 }
 
 #[test]
 fn manifest_is_canonical_and_round_trips() {
-    let (_, manifest) = fixture();
+    let (_, profile, manifest) = fixture();
     assert_eq!(manifest.artifacts()[0].artifact(), "alpha");
     assert_eq!(manifest.artifacts()[1].artifact(), "zeta");
     let json = manifest.to_json().unwrap();
     assert_eq!(RuntimeLicenseManifest::from_json(&json).unwrap(), manifest);
-    assert!(json.find("alpha").unwrap() < json.find("zeta").unwrap());
+    let profile_sha256 = digest(profile.to_json().unwrap().as_bytes());
+    let expected = format!(
+        "{{\n  \"schema_version\": 2,\n  \"runtime_profile_sha256\": \"{profile_sha256}\",\n  \"provider\": {{\n    \"provider\": \"static-php-cli\",\n    \"version\": \"3.0.0-alpha.1+ripht.1\",\n    \"execution_target\": {{\n      \"triple\": \"aarch64-apple-darwin\"\n    }},\n    \"executable_sha256\": \"{}\"\n  }},\n  \"artifacts\": [\n    {{\n      \"artifact\": \"alpha\",\n      \"license\": \"MIT\",\n      \"notice\": \"alpha_LICENSE.txt\",\n      \"notice_sha256\": \"{}\"\n    }},\n    {{\n      \"artifact\": \"zeta\",\n      \"license\": \"MIT\",\n      \"notice\": \"zeta_LICENSE.txt\",\n      \"notice_sha256\": \"{}\"\n    }}\n  ]\n}}",
+        "1".repeat(64),
+        digest(b"alpha notice"),
+        digest(b"zeta notice"),
+    );
+    assert_eq!(json, expected);
 }
 
 #[test]
-fn provider_and_manifest_reject_unstable_identity() {
-    let error = ProviderPin::new(
-        "static-php-cli",
-        "",
-        RuntimeTarget::new("linux", "x86_64").unwrap(),
-        "not-a-digest",
-    )
-    .unwrap_err();
-    assert!(matches!(error, LicenseManifestError::EmptyField { .. }));
-
+fn manifest_rejects_duplicate_identities() {
+    let profile = profile("sha256:runtime-alpha");
     let duplicate = RuntimeLicenseManifest::new(
+        &profile,
         provider(),
         vec![entry("alpha", b"one"), entry("alpha", b"two")],
     )
     .unwrap_err();
     assert!(matches!(
         duplicate,
-        LicenseManifestError::DuplicateArtifact { .. }
+        LicenseManifestCreateError::Manifest(LicenseManifestError::DuplicateArtifact { .. })
     ));
 
     let duplicate_notice = RuntimeLicenseManifest::new(
+        &profile,
         provider(),
         vec![
             RuntimeLicenseEntry::new("alpha", "MIT", "NOTICE.txt", "1".repeat(64)).unwrap(),
@@ -81,8 +114,155 @@ fn provider_and_manifest_reject_unstable_identity() {
     .unwrap_err();
     assert!(matches!(
         duplicate_notice,
-        LicenseManifestError::DuplicateNotice { .. }
+        LicenseManifestCreateError::Manifest(LicenseManifestError::DuplicateNotice { .. })
     ));
+}
+
+#[test]
+fn provider_pin_validates_each_identity_component() {
+    let target = RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap();
+    assert_eq!(target.triple(), "x86_64-unknown-linux-musl");
+
+    for (provider, version, digest) in [
+        ("", "3.0.0", "1".repeat(64)),
+        ("static-php-cli", "", "1".repeat(64)),
+        ("static-php-cli", "3.0.0", "short".into()),
+        ("static-php-cli", "3.0.0", "A".repeat(64)),
+        ("static-php-cli\0", "3.0.0", "1".repeat(64)),
+        (" static-php-cli", "3.0.0", "1".repeat(64)),
+        ("static-php-cli", "3.0.0 ", "1".repeat(64)),
+    ] {
+        assert!(ProviderPin::new(provider, version, target.clone(), digest).is_err());
+    }
+
+    for triple in [
+        "linux-x86_64",
+        "x86_64-UNKNOWN-linux-musl",
+        "x86_64 unknown linux musl",
+        "-unknown-linux-musl",
+        "x86_64-unknown-linux-musl-",
+        "x86_64--linux-musl",
+    ] {
+        assert!(matches!(
+            RuntimeTargetTriple::new(triple),
+            Err(ripht_runtime_manifest::RuntimeTargetTripleError { .. })
+        ));
+    }
+}
+
+#[test]
+fn manifest_is_bound_to_one_runtime_profile() {
+    let (_, original_profile, manifest) = fixture();
+    let different_profile = profile("sha256:runtime-beta");
+
+    manifest
+        .validate_runtime_profile(&original_profile)
+        .unwrap();
+    assert!(matches!(
+        manifest
+            .validate_runtime_profile(&different_profile)
+            .unwrap_err(),
+        LicenseManifestProfileError::DigestMismatch { .. }
+    ));
+}
+
+#[test]
+fn manifest_rejects_unknown_json_fields_at_every_layer() {
+    let (_, _, manifest) = fixture();
+    let original = serde_json::to_value(&manifest).unwrap();
+
+    for path in ["manifest", "provider", "execution_target", "artifact"] {
+        let mut value = original.clone();
+        match path {
+            "manifest" => &mut value,
+            "provider" => &mut value["provider"],
+            "execution_target" => &mut value["provider"]["execution_target"],
+            "artifact" => &mut value["artifacts"][0],
+            _ => unreachable!(),
+        }
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown".into(), true.into());
+
+        let error = RuntimeLicenseManifest::from_json(&value.to_string()).unwrap_err();
+        assert!(
+            error.to_string().contains("unknown field"),
+            "accepted {path}"
+        );
+    }
+}
+
+#[test]
+fn manifest_rejects_duplicate_json_fields_at_every_layer() {
+    let (_, _, manifest) = fixture();
+    let json = manifest.to_json().unwrap();
+    let duplicates = [
+        json.replacen(
+            "\"schema_version\": 2",
+            "\"schema_version\": 2,\n  \"schema_version\": 2",
+            1,
+        ),
+        json.replacen(
+            "\"provider\": \"static-php-cli\"",
+            "\"provider\": \"static-php-cli\",\n    \"provider\": \"static-php-cli\"",
+            1,
+        ),
+        json.replacen(
+            "\"triple\": \"aarch64-apple-darwin\"",
+            "\"triple\": \"aarch64-apple-darwin\",\n      \"triple\": \"aarch64-apple-darwin\"",
+            1,
+        ),
+        json.replacen(
+            "\"artifact\": \"alpha\"",
+            "\"artifact\": \"alpha\",\n      \"artifact\": \"alpha\"",
+            1,
+        ),
+    ];
+
+    for duplicate in duplicates {
+        assert!(matches!(
+            RuntimeLicenseManifest::from_json(&duplicate).unwrap_err(),
+            ripht_runtime_manifest::LicenseManifestJsonError::Json(_)
+        ));
+    }
+}
+
+#[test]
+fn prior_schema_is_reported_before_required_current_fields() {
+    for json in [
+        r#"{"schema_version":1}"#,
+        r#"{"schema_version":1,"runtime_profile_sha256":false}"#,
+        r#"{"schema_version":1,"future_field":true}"#,
+    ] {
+        assert!(matches!(
+            RuntimeLicenseManifest::from_json(json).unwrap_err(),
+            ripht_runtime_manifest::LicenseManifestJsonError::Invalid(
+                LicenseManifestError::UnsupportedSchemaVersion {
+                    expected: 2,
+                    found: 1
+                }
+            )
+        ));
+    }
+}
+
+#[test]
+fn semantic_json_failures_are_typed_as_invalid() {
+    let (_, _, manifest) = fixture();
+    let original = serde_json::to_value(&manifest).unwrap();
+
+    for (pointer, replacement) in [
+        ("/runtime_profile_sha256", "A".repeat(64)),
+        ("/provider/execution_target/triple", "not a triple".into()),
+        ("/artifacts/0/notice", "../LICENSE".into()),
+    ] {
+        let mut value = original.clone();
+        *value.pointer_mut(pointer).unwrap() = replacement.into();
+        assert!(matches!(
+            RuntimeLicenseManifest::from_json(&value.to_string()).unwrap_err(),
+            ripht_runtime_manifest::LicenseManifestJsonError::Invalid(_)
+        ));
+    }
 }
 
 #[test]
@@ -98,8 +278,39 @@ fn manifest_refuses_unsafe_notice_references() {
 }
 
 #[test]
+fn manifest_refuses_noncanonical_notice_references() {
+    for reference in [
+        "./LICENSE",
+        "dir//LICENSE",
+        "dir/./LICENSE",
+        "dir/LICENSE/",
+        r"dir\\LICENSE",
+    ] {
+        let error =
+            RuntimeLicenseEntry::new("alpha", "MIT", reference, "1".repeat(64)).unwrap_err();
+        assert!(matches!(
+            error,
+            LicenseManifestError::InvalidNotice(ArtifactReferenceError::NonCanonical)
+        ));
+    }
+
+    let entry = RuntimeLicenseEntry::new("alpha", "MIT", "dir\\LICENSE", "1".repeat(64)).unwrap();
+    assert_eq!(entry.notice().as_str(), "dir/LICENSE");
+
+    let (_, _, manifest) = fixture();
+    let mut value = serde_json::to_value(manifest).unwrap();
+    value["artifacts"][0]["notice"] = "dir\\LICENSE".into();
+    assert!(matches!(
+        RuntimeLicenseManifest::from_json(&value.to_string()).unwrap_err(),
+        ripht_runtime_manifest::LicenseManifestJsonError::Invalid(
+            LicenseManifestError::InvalidNotice(ArtifactReferenceError::NonCanonical)
+        )
+    ));
+}
+
+#[test]
 fn serialized_entries_must_already_be_canonical() {
-    let (_, manifest) = fixture();
+    let (_, _, manifest) = fixture();
     let mut value = serde_json::to_value(&manifest).unwrap();
     value["artifacts"].as_array_mut().unwrap().reverse();
 
@@ -108,38 +319,107 @@ fn serialized_entries_must_already_be_canonical() {
 }
 
 #[test]
+fn serialized_digests_must_be_lowercase_sha256() {
+    let (_, _, manifest) = fixture();
+
+    for pointer in [
+        "/runtime_profile_sha256",
+        "/provider/executable_sha256",
+        "/artifacts/0/notice_sha256",
+    ] {
+        let mut value = serde_json::to_value(&manifest).unwrap();
+        *value.pointer_mut(pointer).unwrap() = "A".repeat(64).into();
+        let error = RuntimeLicenseManifest::from_json(&value.to_string()).unwrap_err();
+        assert!(error.to_string().contains("lowercase SHA-256"));
+    }
+}
+
+#[test]
 fn complete_notice_bundle_passes() {
-    let (root, manifest) = fixture();
-    manifest.validate_bundle(root.path()).unwrap();
+    let (root, profile, manifest) = fixture();
+    manifest.validate_bundle(&profile, root.path()).unwrap();
+}
+
+#[test]
+fn notice_bundle_rejects_a_different_runtime_profile() {
+    let (root, _, manifest) = fixture();
+    let different_profile = profile("sha256:runtime-beta");
+
+    assert!(matches!(
+        manifest
+            .validate_bundle(&different_profile, root.path())
+            .unwrap_err(),
+        LicenseBundleError::RuntimeProfile(LicenseManifestProfileError::DigestMismatch { .. })
+    ));
+}
+
+#[test]
+fn nested_notice_bundle_passes() {
+    let root = tempdir();
+    fs::create_dir(root.path().join("licenses")).unwrap();
+    fs::write(root.path().join("licenses/alpha.txt"), b"alpha notice").unwrap();
+    let profile = profile("sha256:runtime-alpha");
+    let manifest = RuntimeLicenseManifest::new(
+        &profile,
+        provider(),
+        vec![
+            RuntimeLicenseEntry::new(
+                "alpha",
+                "MIT",
+                "licenses/alpha.txt",
+                digest(b"alpha notice"),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    manifest.validate_bundle(&profile, root.path()).unwrap();
+}
+
+#[test]
+fn missing_or_nondirectory_notice_root_fails() {
+    let parent = tempdir();
+    let file = parent.path().join("notices.txt");
+    fs::write(&file, b"not a directory").unwrap();
+    let missing = parent.path().join("missing");
+    let (_, profile, manifest) = fixture();
+
+    for path in [file.as_path(), missing.as_path(), std::path::Path::new("")] {
+        assert!(matches!(
+            manifest.validate_bundle(&profile, path).unwrap_err(),
+            LicenseBundleError::UnsafeRoot { .. }
+        ));
+    }
 }
 
 #[test]
 fn missing_empty_extra_and_tampered_notices_fail() {
-    let (root, manifest) = fixture();
+    let (root, profile, manifest) = fixture();
 
     fs::remove_file(root.path().join("alpha_LICENSE.txt")).unwrap();
     assert!(matches!(
-        manifest.validate_bundle(root.path()).unwrap_err(),
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
         LicenseBundleError::MissingNotice { .. }
     ));
 
     fs::write(root.path().join("alpha_LICENSE.txt"), b"").unwrap();
     assert!(matches!(
-        manifest.validate_bundle(root.path()).unwrap_err(),
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
         LicenseBundleError::EmptyNotice { .. }
     ));
 
     fs::write(root.path().join("alpha_LICENSE.txt"), b"alpha notice").unwrap();
     fs::write(root.path().join("stale_LICENSE.txt"), b"stale").unwrap();
     assert!(matches!(
-        manifest.validate_bundle(root.path()).unwrap_err(),
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
         LicenseBundleError::ExtraNotice { .. }
     ));
 
     fs::remove_file(root.path().join("stale_LICENSE.txt")).unwrap();
     fs::write(root.path().join("alpha_LICENSE.txt"), b"tampered").unwrap();
     assert!(matches!(
-        manifest.validate_bundle(root.path()).unwrap_err(),
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
         LicenseBundleError::DigestMismatch { .. }
     ));
 }
@@ -149,14 +429,15 @@ fn missing_empty_extra_and_tampered_notices_fail() {
 fn symlinked_notice_fails() {
     use std::os::unix::fs::symlink;
 
-    let (root, manifest) = fixture();
-    let outside = root.path().join("outside.txt");
+    let (root, profile, manifest) = fixture();
+    let outside_root = tempdir();
+    let outside = outside_root.path().join("outside.txt");
     fs::write(&outside, b"alpha notice").unwrap();
     fs::remove_file(root.path().join("alpha_LICENSE.txt")).unwrap();
     symlink(outside, root.path().join("alpha_LICENSE.txt")).unwrap();
 
     assert!(matches!(
-        manifest.validate_bundle(root.path()).unwrap_err(),
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
         LicenseBundleError::UnsafeNotice { .. }
     ));
 }
@@ -166,13 +447,128 @@ fn symlinked_notice_fails() {
 fn symlinked_notice_root_fails() {
     use std::os::unix::fs::symlink;
 
-    let (root, manifest) = fixture();
-    let parent = TempDir::new().unwrap();
+    let (root, profile, manifest) = fixture();
+    let parent = tempdir();
     let linked = parent.path().join("notices");
     symlink(root.path(), &linked).unwrap();
 
     assert!(matches!(
-        manifest.validate_bundle(&linked).unwrap_err(),
+        manifest.validate_bundle(&profile, &linked).unwrap_err(),
         LicenseBundleError::UnsafeRoot { .. }
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_of_notice_root_fails() {
+    use std::os::unix::fs::symlink;
+
+    let (root, profile, manifest) = fixture();
+    let parent = tempdir();
+    let linked_parent = parent.path().join("generation");
+    symlink(root.path().parent().unwrap(), &linked_parent).unwrap();
+    let linked_root = linked_parent.join(root.path().file_name().unwrap());
+
+    assert!(matches!(
+        manifest
+            .validate_bundle(&profile, &linked_root)
+            .unwrap_err(),
+        LicenseBundleError::UnsafeRoot { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_notice_directory_fails() {
+    use std::os::unix::fs::symlink;
+
+    let root = tempdir();
+    let outside = tempdir();
+    fs::write(outside.path().join("alpha.txt"), b"alpha notice").unwrap();
+    symlink(outside.path(), root.path().join("licenses")).unwrap();
+    let profile = profile("sha256:runtime-alpha");
+    let manifest = RuntimeLicenseManifest::new(
+        &profile,
+        provider(),
+        vec![
+            RuntimeLicenseEntry::new(
+                "alpha",
+                "MIT",
+                "licenses/alpha.txt",
+                digest(b"alpha notice"),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+
+    assert!(matches!(
+        manifest.validate_bundle(&profile, root.path()).unwrap_err(),
+        LicenseBundleError::UnsafeNotice { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_symlink_replacement_never_validates() {
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let parent = tempdir();
+    let root = parent.path().join("notices");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("alpha_LICENSE.txt"), b"invalid notice").unwrap();
+    fs::write(root.join("zeta_LICENSE.txt"), b"zeta notice").unwrap();
+    let outside = parent.path().join("outside.txt");
+    fs::write(&outside, b"alpha notice").unwrap();
+    let profile = profile("sha256:runtime-alpha");
+    let manifest = RuntimeLicenseManifest::new(
+        &profile,
+        provider(),
+        vec![
+            entry("alpha", b"alpha notice"),
+            entry("zeta", b"zeta notice"),
+        ],
+    )
+    .unwrap();
+    let running = Arc::new(AtomicBool::new(true));
+    let writer_running = Arc::clone(&running);
+    let successful_symlinks = Arc::new(AtomicUsize::new(0));
+    let writer_successful_symlinks = Arc::clone(&successful_symlinks);
+    let started = Arc::new(Barrier::new(2));
+    let writer_started = Arc::clone(&started);
+    let notice = root.join("alpha_LICENSE.txt");
+    let writer = thread::spawn(move || {
+        loop {
+            let _ = fs::remove_file(&notice);
+            if symlink(&outside, &notice).is_ok() {
+                writer_successful_symlinks.fetch_add(1, Ordering::Relaxed);
+                break;
+            }
+        }
+        writer_started.wait();
+        while writer_running.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(&notice);
+            let _ = fs::write(&notice, b"invalid notice");
+            let _ = fs::remove_file(&notice);
+            if symlink(&outside, &notice).is_ok() {
+                writer_successful_symlinks.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let _ = fs::remove_file(&notice);
+        fs::write(notice, b"invalid notice").unwrap();
+    });
+
+    started.wait();
+    let mut unexpected_success = false;
+    for _ in 0..1_000 {
+        unexpected_success |= manifest.validate_bundle(&profile, &root).is_ok();
+    }
+
+    running.store(false, Ordering::Relaxed);
+    writer.join().unwrap();
+    assert!(!unexpected_success);
+    assert!(successful_symlinks.load(Ordering::Relaxed) > 0);
 }

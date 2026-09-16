@@ -1,0 +1,1788 @@
+use std::ffi::{OsStr, OsString};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::{
+    Dir, Metadata as CapMetadata, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
+};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
+
+use crate::{RuntimeBuildLock, RuntimeBuildLockError};
+
+const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 1;
+const CURRENT_POINTER: &str = "current";
+const GENERATIONS_DIRECTORY: &str = "generations";
+const LOCK_FILE: &str = ".publication.lock";
+const STAGING_DIRECTORY: &str = "staging";
+const TRANSACTIONS_DIRECTORY: &str = "transactions";
+
+static UNIQUE_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// The policy for replacing a runtime generation that is already active.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimeActivationMode {
+    /// Activate only when no different generation is current.
+    Initialize,
+
+    /// Replace the current pointer while retaining every immutable generation.
+    ReplaceCurrent,
+}
+
+/// A validated content identity for an immutable runtime generation.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RuntimeGenerationId(String);
+
+impl RuntimeGenerationId {
+    /// Parses a lowercase SHA-256 generation identity.
+    pub fn parse(value: impl Into<String>) -> Result<Self, RuntimeGenerationIdError> {
+        let value = value.into();
+
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        {
+            return Err(RuntimeGenerationIdError { value });
+        }
+
+        Ok(Self(value))
+    }
+
+    /// Returns the lowercase SHA-256 identity.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RuntimeGenerationId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// An invalid runtime generation identity.
+#[derive(Debug, Error)]
+#[error("runtime generation identity must be one lowercase SHA-256 value, got `{value}`")]
+pub struct RuntimeGenerationIdError {
+    value: String,
+}
+
+/// The result of atomically publishing and activating a generation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RuntimePublicationOutcome {
+    /// The generation selected by the caller-supplied validator.
+    pub generation: RuntimeGenerationId,
+
+    /// The generation that was current before publication, when one existed.
+    pub previous: Option<RuntimeGenerationId>,
+
+    /// Whether the immutable generation directory was newly published or reused.
+    pub disposition: RuntimePublicationDisposition,
+}
+
+/// Whether publication created or reused the immutable generation directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RuntimePublicationDisposition {
+    /// The validated stage became a new immutable generation.
+    Published,
+
+    /// An already validated generation with the same content identity was reused.
+    Reused,
+}
+
+/// A mismatch between the resolved build lock and its runtime license manifest.
+#[derive(Debug, Error)]
+pub enum RuntimePublicationInputsError {
+    /// The resolved build lock is invalid.
+    #[error("invalid runtime build lock: {0}")]
+    BuildLock(#[from] RuntimeBuildLockError),
+
+    /// The runtime license manifest is invalid.
+    #[error("invalid runtime license manifest: {0}")]
+    LicenseManifest(#[from] LicenseManifestError),
+
+    /// The license manifest names a different provider executable.
+    #[error("runtime license manifest provider does not match the runtime build lock")]
+    ProviderMismatch,
+
+    /// A resolved provider artifact has no license entry.
+    #[error("resolved artifact `{artifact}` has no runtime license entry")]
+    MissingLicenseArtifact {
+        /// The resolved artifact missing from the license manifest.
+        artifact: String,
+    },
+
+    /// A license entry does not correspond to a resolved provider artifact.
+    #[error("runtime license entry `{artifact}` has no resolved artifact")]
+    UnexpectedLicenseArtifact {
+        /// The license artifact missing from the resolved build lock.
+        artifact: String,
+    },
+}
+
+/// Validates the publication identity shared by a build lock and license manifest.
+///
+/// Call this before profile and notice-bundle validation. It rejects a provider
+/// substitution and requires an exact artifact-name bijection between both inputs.
+pub fn validate_runtime_publication_inputs(
+    build_lock: &RuntimeBuildLock,
+    license_manifest: &RuntimeLicenseManifest,
+) -> Result<(), RuntimePublicationInputsError> {
+    build_lock.validate()?;
+    license_manifest.validate()?;
+
+    if build_lock.provider() != license_manifest.provider() {
+        return Err(RuntimePublicationInputsError::ProviderMismatch);
+    }
+
+    let mut resolved = build_lock
+        .artifacts()
+        .iter()
+        .map(|artifact| artifact.name());
+    let mut licensed = license_manifest
+        .artifacts()
+        .iter()
+        .map(|artifact| artifact.artifact());
+    let mut resolved_name = resolved.next();
+    let mut licensed_name = licensed.next();
+
+    loop {
+        match (resolved_name, licensed_name) {
+            (Some(left), Some(right)) if left == right => {
+                resolved_name = resolved.next();
+                licensed_name = licensed.next();
+            }
+            (Some(left), Some(right)) if left < right => {
+                return Err(RuntimePublicationInputsError::MissingLicenseArtifact {
+                    artifact: left.to_owned(),
+                });
+            }
+            (Some(_), Some(right)) => {
+                return Err(RuntimePublicationInputsError::UnexpectedLicenseArtifact {
+                    artifact: right.to_owned(),
+                });
+            }
+            (Some(left), None) => {
+                return Err(RuntimePublicationInputsError::MissingLicenseArtifact {
+                    artifact: left.to_owned(),
+                });
+            }
+            (None, Some(right)) => {
+                return Err(RuntimePublicationInputsError::UnexpectedLicenseArtifact {
+                    artifact: right.to_owned(),
+                });
+            }
+            (None, None) => return Ok(()),
+        }
+    }
+}
+
+/// Storage failures that do not originate in generation validation.
+#[derive(Debug, Error)]
+pub enum RuntimePublicationStoreError {
+    /// Another process holds the publication lock for this store.
+    #[error("another runtime publisher holds the lock for {root}")]
+    PublisherBusy {
+        /// The generation store whose publication lock is held.
+        root: PathBuf,
+    },
+
+    /// A different current generation exists and replacement was not authorized.
+    #[error("runtime generation {current} is already current in {root}")]
+    CurrentGenerationExists {
+        /// The generation store whose current pointer cannot be replaced.
+        root: PathBuf,
+
+        /// The already active generation.
+        current: RuntimeGenerationId,
+    },
+
+    /// A managed path has a type or target that publication never creates.
+    #[error("unsafe runtime publication path {path}: {reason}")]
+    UnsafePath {
+        /// The path that fails the publication layout contract.
+        path: PathBuf,
+
+        /// The violated path invariant.
+        reason: String,
+    },
+
+    /// A transaction cannot be resumed without guessing at the intended state.
+    #[error("runtime publication transaction {path} was retained: {reason}")]
+    TransactionRetained {
+        /// The retained transaction directory.
+        path: PathBuf,
+
+        /// The ambiguity or integrity failure that prevents recovery.
+        reason: String,
+    },
+
+    /// Runtime generation switching needs relative symbolic links.
+    #[error("runtime generation publication requires Unix symbolic-link support")]
+    UnsupportedPlatform,
+
+    /// A filesystem operation failed.
+    #[error("failed to {operation} {path}: {source}")]
+    Io {
+        /// The filesystem operation that failed.
+        operation: &'static str,
+
+        /// The path supplied to the filesystem operation.
+        path: PathBuf,
+
+        /// The operating-system error.
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// A publication failure, preserving the caller's validation error type.
+#[derive(Debug, Error)]
+pub enum RuntimePublicationError<E> {
+    /// Publication storage or recovery failed.
+    #[error(transparent)]
+    Store(#[from] RuntimePublicationStoreError),
+
+    /// The caller-supplied validator rejected a stage or generation.
+    #[error("runtime generation validation failed for {path}: {source}")]
+    Validation {
+        /// The runtime tree supplied to the validator.
+        path: PathBuf,
+
+        /// The caller's exact validation failure.
+        source: E,
+    },
+}
+
+/// A content-addressed runtime generation store.
+pub struct RuntimeGenerationStore {
+    directory: Dir,
+    root: PathBuf,
+}
+
+impl fmt::Debug for RuntimeGenerationStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeGenerationStore")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RuntimeGenerationStore {
+    /// Opens or creates a generation store without following a symlink at its root.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, RuntimePublicationStoreError> {
+        let root = root.as_ref();
+
+        match fs::symlink_metadata(root) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(unsafe_path(
+                    root,
+                    "store root must be a non-symlink directory",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(root)
+                    .map_err(|source| io_error("create directory", root, source))?;
+            }
+            Err(source) => return Err(io_error("inspect", root, source)),
+        }
+
+        let directory = open_ambient_directory(root)?;
+        let root = root
+            .canonicalize()
+            .map_err(|source| io_error("resolve", root, source))?;
+        let metadata =
+            fs::symlink_metadata(&root).map_err(|source| io_error("inspect", &root, source))?;
+
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(unsafe_path(
+                &root,
+                "resolved store root must be a non-symlink directory",
+            ));
+        }
+
+        let opened = directory
+            .dir_metadata()
+            .map_err(|source| io_error("inspect opened store root", &root, source))?;
+        if !same_identity(&cap_snapshot(&opened), &std_snapshot(&metadata)) {
+            return Err(unsafe_path(&root, "store root changed while resolving"));
+        }
+
+        Ok(Self { directory, root })
+    }
+
+    /// Returns the resolved generation-store root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Acquires exclusive publication authority and recovers durable transactions.
+    ///
+    /// The validator must return the content identity of the complete runtime tree.
+    /// Recovery compares that result with the transaction identity before activation.
+    pub fn try_publisher<V, E>(
+        &self,
+        validator: V,
+    ) -> Result<RuntimeGenerationPublisher<V>, RuntimePublicationError<E>>
+    where
+        V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
+    {
+        ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
+        ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
+        ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
+
+        let (lock, lock_identity) = open_lock_file(&self.root, &self.directory)?;
+
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(RuntimePublicationStoreError::PublisherBusy {
+                    root: self.root.clone(),
+                }
+                .into());
+            }
+            Err(fs::TryLockError::Error(source)) => {
+                return Err(
+                    io_error("lock publication store", &self.root.join(LOCK_FILE), source).into(),
+                );
+            }
+        }
+
+        let mut publisher = RuntimeGenerationPublisher {
+            directory: self
+                .directory
+                .try_clone()
+                .map_err(|source| io_error("clone publication root", &self.root, source))?,
+            root: self.root.clone(),
+            validator,
+            _lock: lock,
+            lock_identity,
+            owner: UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed),
+        };
+
+        publisher.verify_lock_binding()?;
+        publisher.recover()?;
+        let _ = publisher.current_generation()?;
+        publisher.remove_orphan_stages()?;
+
+        Ok(publisher)
+    }
+}
+
+/// Exclusive publication authority for one runtime generation store.
+pub struct RuntimeGenerationPublisher<V> {
+    directory: Dir,
+    root: PathBuf,
+    validator: V,
+    _lock: File,
+    lock_identity: FileSnapshot,
+    owner: u64,
+}
+
+impl<V> fmt::Debug for RuntimeGenerationPublisher<V> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RuntimeGenerationPublisher")
+            .field("root", &self.root)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<V> RuntimeGenerationPublisher<V> {
+    /// Creates a uniquely owned staging directory on the store filesystem.
+    pub fn create_stage(&self) -> Result<RuntimeGenerationStage, RuntimePublicationStoreError> {
+        let staging = self.root.join(STAGING_DIRECTORY);
+        let staging_directory =
+            open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
+
+        for _ in 0..128 {
+            let sequence = UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".stage-{}-{}-{sequence}", std::process::id(), self.owner,);
+            let path = staging.join(&name);
+
+            match staging_directory.create_dir(&name) {
+                Ok(()) => {
+                    sync_cap_directory(&staging_directory, &staging)?;
+                    let directory = open_child_directory(&staging_directory, name.as_ref(), &path)?;
+
+                    return Ok(RuntimeGenerationStage {
+                        directory,
+                        parent: staging_directory.try_clone().map_err(|source| {
+                            io_error("clone staging directory", &staging, source)
+                        })?,
+                        name: name.into(),
+                        path,
+                        owner: self.owner,
+                        owned: true,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => return Err(io_error("create staging directory", &path, source)),
+            }
+        }
+
+        Err(unsafe_path(
+            &staging,
+            "could not allocate a unique staging directory",
+        ))
+    }
+}
+
+impl<V, E> RuntimeGenerationPublisher<V>
+where
+    V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
+{
+    /// Returns the current generation after revalidating its complete runtime tree.
+    pub fn current(&mut self) -> Result<Option<RuntimeGenerationId>, RuntimePublicationError<E>> {
+        self.current_generation()
+    }
+
+    /// Validates, durably publishes, and atomically activates a runtime stage.
+    pub fn publish(
+        &mut self,
+        mut stage: RuntimeGenerationStage,
+        mode: RuntimeActivationMode,
+    ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
+        self.verify_lock_binding()?;
+        self.verify_stage_ownership(&stage)?;
+        validate_tree_shape(stage.path())?;
+
+        let generation = self.validate(stage.path())?;
+        let previous = self.current_generation()?;
+
+        if let Some(current) = &previous
+            && current != &generation
+            && mode == RuntimeActivationMode::Initialize
+        {
+            return Err(RuntimePublicationStoreError::CurrentGenerationExists {
+                root: self.root.clone(),
+                current: current.clone(),
+            }
+            .into());
+        }
+
+        if previous.as_ref() == Some(&generation) {
+            return Ok(RuntimePublicationOutcome {
+                generation,
+                previous,
+                disposition: RuntimePublicationDisposition::Reused,
+            });
+        }
+
+        sync_tree(stage.path())?;
+
+        let generation_path = self.generation_path(&generation);
+        let generation_exists = path_exists(&generation_path)?;
+        let disposition = if generation_exists {
+            ensure_directory(
+                &generation_path,
+                "generation must be a non-symlink directory",
+            )?;
+            validate_tree_shape(&generation_path)?;
+            validate_tree_frozen(&generation_path)?;
+
+            let actual = self.validate(&generation_path)?;
+
+            if actual != generation {
+                return Err(unsafe_path(
+                    &generation_path,
+                    "generation directory content does not match its identity",
+                )
+                .into());
+            }
+
+            RuntimePublicationDisposition::Reused
+        } else {
+            RuntimePublicationDisposition::Published
+        };
+
+        let mut transaction = self.begin_transaction()?;
+        let intent = PublicationIntent {
+            schema_version: PUBLICATION_INTENT_SCHEMA_VERSION,
+            generation: generation.as_str().to_owned(),
+            previous: previous.as_ref().map(|value| value.as_str().to_owned()),
+            replace_current: mode == RuntimeActivationMode::ReplaceCurrent,
+        };
+
+        let intent_binding = transaction.record(&intent)?;
+
+        if generation_exists {
+            drop(stage);
+        } else {
+            let transaction_stage = transaction.path().join("stage");
+            stage.verify_binding()?;
+            stage
+                .parent
+                .rename(&stage.name, &transaction.directory, "stage")
+                .map_err(|source| {
+                    io_error(
+                        "move stage into publication transaction",
+                        &transaction_stage,
+                        source,
+                    )
+                })?;
+            stage.disarm();
+            sync_cap_directory(&transaction.directory, transaction.path())?;
+            sync_cap_directory(
+                &stage.parent,
+                stage.path.parent().expect("managed stage has a parent"),
+            )?;
+        }
+
+        transaction.retain();
+        self.resume_transaction(&transaction, &intent, &intent_binding)?;
+
+        Ok(RuntimePublicationOutcome {
+            generation,
+            previous,
+            disposition,
+        })
+    }
+
+    fn recover(&mut self) -> Result<(), RuntimePublicationError<E>> {
+        self.verify_lock_binding()?;
+        let transactions = self.root.join(TRANSACTIONS_DIRECTORY);
+        let transactions_directory = open_child_directory(
+            &self.directory,
+            TRANSACTIONS_DIRECTORY.as_ref(),
+            &transactions,
+        )?;
+        let mut names = read_directory_names(&transactions_directory, &transactions)?;
+        names.sort();
+
+        for name in names {
+            let path = transactions.join(&name);
+            let directory = open_child_directory(&transactions_directory, &name, &path)?;
+            let transaction = PublicationTransaction {
+                directory,
+                parent: transactions_directory.try_clone().map_err(|source| {
+                    io_error("clone transactions directory", &transactions, source)
+                })?,
+                name,
+                path,
+                retained: true,
+            };
+
+            let (intent, intent_binding) =
+                match read_intent(&transaction.directory, transaction.path()) {
+                    Ok(intent) => intent,
+                    Err(error) => {
+                        return Err(RuntimePublicationStoreError::TransactionRetained {
+                            path: transaction.path.clone(),
+                            reason: error.to_string(),
+                        }
+                        .into());
+                    }
+                };
+
+            let generation =
+                RuntimeGenerationId::parse(intent.generation.clone()).map_err(|error| {
+                    RuntimePublicationStoreError::TransactionRetained {
+                        path: transaction.path.clone(),
+                        reason: error.to_string(),
+                    }
+                })?;
+            let generation_path = self.generation_path(&generation);
+            let stage_path = transaction.path.join("stage");
+
+            if !path_exists(&generation_path)? && !path_exists(&stage_path)? {
+                transaction.remove("discard incomplete publication transaction")?;
+
+                continue;
+            }
+
+            self.resume_transaction(&transaction, &intent, &intent_binding)?;
+        }
+
+        Ok(())
+    }
+
+    fn resume_transaction(
+        &mut self,
+        transaction: &PublicationTransaction,
+        intent: &PublicationIntent,
+        intent_binding: &PublicationIntentBinding,
+    ) -> Result<(), RuntimePublicationError<E>> {
+        self.verify_lock_binding()?;
+        transaction.verify_binding()?;
+        intent_binding.verify(&transaction.directory)?;
+
+        let generation =
+            RuntimeGenerationId::parse(intent.generation.clone()).map_err(|error| {
+                RuntimePublicationStoreError::TransactionRetained {
+                    path: transaction.path.clone(),
+                    reason: error.to_string(),
+                }
+            })?;
+        let previous = intent
+            .previous
+            .as_ref()
+            .map(|value| RuntimeGenerationId::parse(value.clone()))
+            .transpose()
+            .map_err(|error| RuntimePublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: error.to_string(),
+            })?;
+
+        if !intent.replace_current && previous.is_some() {
+            return Err(RuntimePublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: "non-replacing transaction declares a previous generation".to_owned(),
+            }
+            .into());
+        }
+
+        let generations = self.root.join(GENERATIONS_DIRECTORY);
+        let generations_directory = open_child_directory(
+            &self.directory,
+            GENERATIONS_DIRECTORY.as_ref(),
+            &generations,
+        )?;
+        let generation_path = self.generation_path(&generation);
+        let stage = transaction.path.join("stage");
+
+        if path_exists(&generation_path)? {
+            ensure_directory(
+                &generation_path,
+                "generation must be a non-symlink directory",
+            )?;
+            freeze_child_tree(
+                &generations_directory,
+                generation.as_str().as_ref(),
+                &generation_path,
+            )?;
+            validate_tree_shape(&generation_path)?;
+            validate_tree_frozen(&generation_path)?;
+
+            let actual = self.validate(&generation_path)?;
+
+            if actual != generation {
+                return Err(RuntimePublicationStoreError::TransactionRetained {
+                    path: transaction.path.clone(),
+                    reason: "published generation content does not match the transaction identity"
+                        .to_owned(),
+                }
+                .into());
+            }
+        } else {
+            ensure_directory(&stage, "transaction stage must be a non-symlink directory")?;
+            validate_tree_shape(&stage)?;
+
+            let actual = self.validate(&stage)?;
+
+            if actual != generation {
+                return Err(RuntimePublicationStoreError::TransactionRetained {
+                    path: transaction.path.clone(),
+                    reason: "transaction stage content does not match the transaction identity"
+                        .to_owned(),
+                }
+                .into());
+            }
+
+            sync_tree(&stage)?;
+            transaction
+                .directory
+                .rename("stage", &generations_directory, generation.as_str())
+                .map_err(|source| {
+                    io_error("publish runtime generation", &generation_path, source)
+                })?;
+            sync_cap_directory(&generations_directory, &generations)?;
+            sync_cap_directory(&transaction.directory, transaction.path())?;
+
+            freeze_child_tree(
+                &generations_directory,
+                generation.as_str().as_ref(),
+                &generation_path,
+            )?;
+            validate_tree_shape(&generation_path)?;
+            validate_tree_frozen(&generation_path)?;
+
+            let actual = self.validate(&generation_path)?;
+
+            if actual != generation {
+                return Err(RuntimePublicationStoreError::TransactionRetained {
+                    path: transaction.path.clone(),
+                    reason: "frozen generation content does not match the transaction identity"
+                        .to_owned(),
+                }
+                .into());
+            }
+        }
+
+        intent_binding.verify(&transaction.directory)?;
+
+        match self.current_generation()? {
+            Some(current) if current == generation => {}
+            current if current == previous => self.switch_current(transaction, &generation)?,
+            current => {
+                return Err(RuntimePublicationStoreError::TransactionRetained {
+                    path: transaction.path.clone(),
+                    reason: format!(
+                        "expected current generation {:?}, found {:?}",
+                        previous.as_ref().map(RuntimeGenerationId::as_str),
+                        current.as_ref().map(RuntimeGenerationId::as_str),
+                    ),
+                }
+                .into());
+            }
+        }
+
+        intent_binding.verify(&transaction.directory)?;
+        transaction.remove("finalize publication transaction")?;
+
+        Ok(())
+    }
+
+    fn current_generation(
+        &mut self,
+    ) -> Result<Option<RuntimeGenerationId>, RuntimePublicationError<E>> {
+        self.verify_lock_binding()?;
+        let current = self.root.join(CURRENT_POINTER);
+
+        if !cap_path_exists(&self.directory, CURRENT_POINTER.as_ref(), &current)? {
+            return Ok(None);
+        }
+
+        let metadata = self
+            .directory
+            .symlink_metadata(CURRENT_POINTER)
+            .map_err(|source| io_error("inspect current pointer", &current, source))?;
+
+        if !metadata.file_type().is_symlink() {
+            return Err(unsafe_path(&current, "current pointer must be a symbolic link").into());
+        }
+
+        let target = self
+            .directory
+            .read_link(CURRENT_POINTER)
+            .map_err(|source| unsafe_path(&current, source.to_string()))?;
+        let generation = parse_current_target(&current, &target)?;
+        let generation_path = self.generation_path(&generation);
+
+        ensure_directory(
+            &generation_path,
+            "current generation must be a non-symlink directory",
+        )?;
+        validate_tree_shape(&generation_path)?;
+        validate_tree_frozen(&generation_path)?;
+
+        let actual = self.validate(&generation_path)?;
+
+        if actual != generation {
+            return Err(unsafe_path(
+                &generation_path,
+                "current generation content does not match its identity",
+            )
+            .into());
+        }
+
+        Ok(Some(generation))
+    }
+
+    fn validate(&mut self, path: &Path) -> Result<RuntimeGenerationId, RuntimePublicationError<E>> {
+        self.verify_root_binding()?;
+        let result =
+            (self.validator)(path).map_err(|source| RuntimePublicationError::Validation {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        self.verify_root_binding()?;
+
+        Ok(result)
+    }
+
+    fn switch_current(
+        &self,
+        transaction: &PublicationTransaction,
+        generation: &RuntimeGenerationId,
+    ) -> Result<(), RuntimePublicationStoreError> {
+        transaction.verify_binding()?;
+
+        let pending = transaction.path.join(CURRENT_POINTER);
+
+        if cap_path_exists(&transaction.directory, CURRENT_POINTER.as_ref(), &pending)? {
+            return Err(unsafe_path(
+                &pending,
+                "transaction current pointer must not already exist",
+            ));
+        }
+
+        create_relative_pointer(
+            &transaction.directory,
+            CURRENT_POINTER.as_ref(),
+            &pending,
+            &Path::new(GENERATIONS_DIRECTORY).join(generation.as_str()),
+        )?;
+        sync_cap_directory(&transaction.directory, transaction.path())?;
+
+        let current = self.root.join(CURRENT_POINTER);
+
+        transaction
+            .directory
+            .rename(CURRENT_POINTER, &self.directory, CURRENT_POINTER)
+            .map_err(|source| io_error("switch current generation", &current, source))?;
+        sync_cap_directory(&self.directory, &self.root)
+    }
+
+    fn begin_transaction(&self) -> Result<PublicationTransaction, RuntimePublicationStoreError> {
+        let transactions = self.root.join(TRANSACTIONS_DIRECTORY);
+        let transactions_directory = open_child_directory(
+            &self.directory,
+            TRANSACTIONS_DIRECTORY.as_ref(),
+            &transactions,
+        )?;
+
+        for _ in 0..128 {
+            let sequence = UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".txn-{}-{sequence}", std::process::id());
+            let path = transactions.join(&name);
+
+            match transactions_directory.create_dir(&name) {
+                Ok(()) => {
+                    sync_cap_directory(&transactions_directory, &transactions)?;
+                    let directory =
+                        open_child_directory(&transactions_directory, name.as_ref(), &path)?;
+
+                    return Ok(PublicationTransaction {
+                        directory,
+                        parent: transactions_directory.try_clone().map_err(|source| {
+                            io_error("clone transactions directory", &transactions, source)
+                        })?,
+                        name: name.into(),
+                        path,
+                        retained: false,
+                    });
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(source) => {
+                    return Err(io_error("create publication transaction", &path, source));
+                }
+            }
+        }
+
+        Err(unsafe_path(
+            &transactions,
+            "could not allocate a unique transaction directory",
+        ))
+    }
+
+    fn generation_path(&self, generation: &RuntimeGenerationId) -> PathBuf {
+        self.root
+            .join(GENERATIONS_DIRECTORY)
+            .join(generation.as_str())
+    }
+
+    fn verify_stage_ownership(
+        &self,
+        stage: &RuntimeGenerationStage,
+    ) -> Result<(), RuntimePublicationStoreError> {
+        let expected_parent = self.root.join(STAGING_DIRECTORY);
+
+        if stage.owner != self.owner
+            || stage.path.parent() != Some(expected_parent.as_path())
+            || !stage
+                .path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.starts_with(".stage-"))
+        {
+            return Err(unsafe_path(
+                stage.path(),
+                "stage was not created by this runtime generation store",
+            ));
+        }
+
+        stage.verify_binding()
+    }
+
+    fn verify_lock_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+        self.verify_root_binding()?;
+        verify_opened_file(
+            &self.directory,
+            LOCK_FILE.as_ref(),
+            &self.root.join(LOCK_FILE),
+            &self._lock,
+            &self.lock_identity,
+            "publication lock",
+        )
+    }
+
+    fn verify_root_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+        let current = fs::symlink_metadata(&self.root)
+            .map_err(|source| io_error("inspect publication root", &self.root, source))?;
+        let opened = self
+            .directory
+            .dir_metadata()
+            .map_err(|source| io_error("inspect opened publication root", &self.root, source))?;
+
+        if current.file_type().is_symlink()
+            || !current.is_dir()
+            || !same_identity(&std_snapshot(&current), &cap_snapshot(&opened))
+        {
+            return Err(unsafe_path(
+                &self.root,
+                "publication root changed while in use",
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn remove_orphan_stages(&self) -> Result<(), RuntimePublicationStoreError> {
+        let staging = self.root.join(STAGING_DIRECTORY);
+        let staging_directory =
+            open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
+        let names = read_directory_names(&staging_directory, &staging)?;
+
+        for name in names {
+            let path = staging.join(&name);
+            let orphan = open_child_directory(&staging_directory, &name, &path)?;
+            verify_opened_directory(
+                &staging_directory,
+                &name,
+                &path,
+                &orphan,
+                "orphan runtime stage",
+            )?;
+            staging_directory
+                .remove_dir_all(&name)
+                .map_err(|source| io_error("remove orphan runtime stage", &path, source))?;
+        }
+
+        sync_cap_directory(&staging_directory, &staging)
+    }
+}
+
+/// A store-owned runtime staging directory.
+#[derive(Debug)]
+pub struct RuntimeGenerationStage {
+    directory: Dir,
+    parent: Dir,
+    name: OsString,
+    path: PathBuf,
+    owner: u64,
+    owned: bool,
+}
+
+impl RuntimeGenerationStage {
+    /// Returns the directory where the caller writes the complete runtime tree.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.owned = false;
+    }
+
+    fn verify_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+        verify_opened_directory(
+            &self.parent,
+            &self.name,
+            &self.path,
+            &self.directory,
+            "runtime generation stage",
+        )
+    }
+}
+
+impl Drop for RuntimeGenerationStage {
+    fn drop(&mut self) {
+        if self.owned && self.verify_binding().is_ok() {
+            let _ = self.parent.remove_dir_all(&self.name);
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublicationIntent {
+    schema_version: u32,
+    generation: String,
+    previous: Option<String>,
+    replace_current: bool,
+}
+
+struct PublicationTransaction {
+    directory: Dir,
+    parent: Dir,
+    name: OsString,
+    path: PathBuf,
+    retained: bool,
+}
+
+impl PublicationTransaction {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn record(
+        &self,
+        intent: &PublicationIntent,
+    ) -> Result<PublicationIntentBinding, RuntimePublicationStoreError> {
+        let path = self.path.join("intent.json");
+        let contents = serde_json::to_vec_pretty(intent).map_err(|source| {
+            RuntimePublicationStoreError::Io {
+                operation: "serialize publication intent",
+                path: path.clone(),
+                source: io::Error::new(io::ErrorKind::InvalidData, source),
+            }
+        })?;
+
+        let mut options = CapOpenOptions::new();
+        options
+            .create_new(true)
+            .write(true)
+            .follow(FollowSymlinks::No);
+        let mut file = self
+            .directory
+            .open_with("intent.json", &options)
+            .map(cap_std::fs::File::into_std)
+            .map_err(|source| io_error("create publication intent", &path, source))?;
+
+        file.write_all(&contents)
+            .map_err(|source| io_error("write publication intent", &path, source))?;
+        file.sync_all()
+            .map_err(|source| io_error("sync publication intent", &path, source))?;
+        let identity = verify_new_file(
+            &self.directory,
+            "intent.json".as_ref(),
+            &path,
+            &file,
+            "publication intent",
+        )?;
+        sync_cap_directory(&self.directory, &self.path)?;
+
+        Ok(PublicationIntentBinding {
+            file,
+            identity,
+            path,
+        })
+    }
+
+    fn retain(&mut self) {
+        self.retained = true;
+    }
+
+    fn verify_binding(&self) -> Result<(), RuntimePublicationStoreError> {
+        verify_opened_directory(
+            &self.parent,
+            &self.name,
+            &self.path,
+            &self.directory,
+            "publication transaction",
+        )
+    }
+
+    fn remove(&self, operation: &'static str) -> Result<(), RuntimePublicationStoreError> {
+        self.verify_binding()?;
+        self.parent
+            .remove_dir_all(&self.name)
+            .map_err(|source| io_error(operation, &self.path, source))?;
+        sync_cap_directory(
+            &self.parent,
+            self.path.parent().unwrap_or(self.path.as_path()),
+        )
+    }
+}
+
+impl Drop for PublicationTransaction {
+    fn drop(&mut self) {
+        if !self.retained {
+            let unchanged = self.verify_binding().is_ok();
+
+            if unchanged {
+                let _ = self.parent.remove_dir_all(&self.name);
+            }
+        }
+    }
+}
+
+fn read_intent(
+    directory: &Dir,
+    path: &Path,
+) -> Result<(PublicationIntent, PublicationIntentBinding), RuntimePublicationStoreError> {
+    let intent_path = path.join("intent.json");
+    let (mut file, identity) = open_verified_file(
+        directory,
+        "intent.json".as_ref(),
+        &intent_path,
+        "publication intent",
+    )?;
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .map_err(|source| io_error("read publication intent", &intent_path, source))?;
+    verify_opened_file(
+        directory,
+        "intent.json".as_ref(),
+        &intent_path,
+        &file,
+        &identity,
+        "publication intent",
+    )?;
+    let intent = serde_json::from_slice::<PublicationIntent>(&contents).map_err(|source| {
+        RuntimePublicationStoreError::Io {
+            operation: "parse publication intent",
+            path: intent_path.clone(),
+            source: io::Error::new(io::ErrorKind::InvalidData, source),
+        }
+    })?;
+
+    if intent.schema_version != PUBLICATION_INTENT_SCHEMA_VERSION {
+        return Err(unsafe_path(path, "unsupported publication intent schema"));
+    }
+
+    Ok((
+        intent,
+        PublicationIntentBinding {
+            file,
+            identity,
+            path: intent_path,
+        },
+    ))
+}
+
+struct PublicationIntentBinding {
+    file: File,
+    identity: FileSnapshot,
+    path: PathBuf,
+}
+
+impl PublicationIntentBinding {
+    fn verify(&self, directory: &Dir) -> Result<(), RuntimePublicationStoreError> {
+        verify_opened_file(
+            directory,
+            "intent.json".as_ref(),
+            &self.path,
+            &self.file,
+            &self.identity,
+            "publication intent",
+        )
+    }
+}
+
+fn parse_current_target(
+    pointer: &Path,
+    target: &Path,
+) -> Result<RuntimeGenerationId, RuntimePublicationStoreError> {
+    let components = target.components().collect::<Vec<_>>();
+
+    if components.len() != 2 || components[0] != Component::Normal(GENERATIONS_DIRECTORY.as_ref()) {
+        return Err(unsafe_path(
+            pointer,
+            "current pointer must target generations/<sha256>",
+        ));
+    }
+
+    let value = match components[1] {
+        Component::Normal(value) => value.to_str(),
+        _ => None,
+    }
+    .ok_or_else(|| unsafe_path(pointer, "current generation identity must be UTF-8"))?;
+
+    RuntimeGenerationId::parse(value.to_owned())
+        .map_err(|error| unsafe_path(pointer, error.to_string()))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FileSnapshot {
+    device: u64,
+    inode: u64,
+    length: u64,
+    links: u64,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+}
+
+#[cfg(unix)]
+fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
+    FileSnapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        links: metadata.nlink(),
+        modified_seconds: metadata.mtime(),
+        modified_nanoseconds: metadata.mtime_nsec(),
+    }
+}
+
+#[cfg(unix)]
+fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
+    FileSnapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        links: metadata.nlink(),
+        modified_seconds: metadata.mtime(),
+        modified_nanoseconds: metadata.mtime_nsec(),
+    }
+}
+
+#[cfg(not(unix))]
+fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
+    FileSnapshot {
+        device: 0,
+        inode: 0,
+        length: metadata.len(),
+        links: 1,
+        modified_seconds: 0,
+        modified_nanoseconds: 0,
+    }
+}
+
+#[cfg(not(unix))]
+fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
+    FileSnapshot {
+        device: 0,
+        inode: 0,
+        length: metadata.len(),
+        links: 1,
+        modified_seconds: 0,
+        modified_nanoseconds: 0,
+    }
+}
+
+fn same_identity(left: &FileSnapshot, right: &FileSnapshot) -> bool {
+    left.device == right.device && left.inode == right.inode
+}
+
+fn open_ambient_directory(path: &Path) -> Result<Dir, RuntimePublicationStoreError> {
+    let before =
+        fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
+
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+    }
+
+    let directory = Dir::open_ambient_dir(path, ambient_authority())
+        .map_err(|source| io_error("open directory", path, source))?;
+    let opened = directory
+        .dir_metadata()
+        .map_err(|source| io_error("inspect opened directory", path, source))?;
+    let after =
+        fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
+
+    if after.file_type().is_symlink()
+        || !after.is_dir()
+        || !same_identity(&std_snapshot(&before), &cap_snapshot(&opened))
+        || !same_identity(&cap_snapshot(&opened), &std_snapshot(&after))
+    {
+        return Err(unsafe_path(path, "directory changed while opening"));
+    }
+
+    Ok(directory)
+}
+
+fn open_child_directory(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+) -> Result<Dir, RuntimePublicationStoreError> {
+    let before = parent
+        .symlink_metadata(name)
+        .map_err(|source| io_error("inspect directory", path, source))?;
+
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(unsafe_path(path, "directory must not be a symbolic link"));
+    }
+
+    let directory = parent
+        .open_dir_nofollow(name)
+        .map_err(|source| io_error("open directory", path, source))?;
+    verify_opened_directory(parent, name, path, &directory, "directory")?;
+
+    Ok(directory)
+}
+
+fn verify_opened_directory(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    directory: &Dir,
+    label: &str,
+) -> Result<(), RuntimePublicationStoreError> {
+    let opened = directory
+        .dir_metadata()
+        .map_err(|source| io_error("inspect opened directory", path, source))?;
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|source| io_error("inspect directory", path, source))?;
+
+    if current.file_type().is_symlink()
+        || !current.is_dir()
+        || !same_identity(&cap_snapshot(&opened), &cap_snapshot(&current))
+    {
+        return Err(unsafe_path(path, format!("{label} changed while opening")));
+    }
+
+    Ok(())
+}
+
+fn open_verified_file(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+    label: &str,
+) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+    let before = directory
+        .symlink_metadata(name)
+        .map_err(|source| io_error("inspect file", path, source))?;
+
+    if before.file_type().is_symlink() || !before.is_file() || before.nlink() != 1 {
+        return Err(unsafe_path(
+            path,
+            format!("{label} must be one non-symlink regular file"),
+        ));
+    }
+
+    let mut options = CapOpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let file = directory
+        .open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
+        .map_err(|source| io_error("open file", path, source))?;
+    let identity = cap_snapshot(&before);
+
+    verify_opened_file(directory, name, path, &file, &identity, label)?;
+
+    Ok((file, identity))
+}
+
+fn verify_new_file(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+    file: &File,
+    label: &str,
+) -> Result<FileSnapshot, RuntimePublicationStoreError> {
+    let metadata = file
+        .metadata()
+        .map_err(|source| io_error("inspect opened file", path, source))?;
+    let identity = std_snapshot(&metadata);
+
+    verify_opened_file(directory, name, path, file, &identity, label)?;
+
+    Ok(identity)
+}
+
+fn verify_opened_file(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+    file: &File,
+    expected: &FileSnapshot,
+    label: &str,
+) -> Result<(), RuntimePublicationStoreError> {
+    let opened = file
+        .metadata()
+        .map_err(|source| io_error("inspect opened file", path, source))?;
+    let current = directory
+        .symlink_metadata(name)
+        .map_err(|source| io_error("inspect file", path, source))?;
+
+    if !opened.is_file()
+        || current.file_type().is_symlink()
+        || !current.is_file()
+        || current.nlink() != 1
+        || std_snapshot(&opened) != *expected
+        || cap_snapshot(&current) != *expected
+    {
+        return Err(unsafe_path(path, format!("{label} changed while open")));
+    }
+
+    Ok(())
+}
+
+fn ensure_managed_directory(
+    root: &Path,
+    directory: &Dir,
+    name: &str,
+) -> Result<(), RuntimePublicationStoreError> {
+    let path = root.join(name);
+
+    match directory.symlink_metadata(name) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => Err(
+            unsafe_path(&path, "managed path must be a non-symlink directory"),
+        ),
+        Ok(_) => {
+            let _ = open_child_directory(directory, name.as_ref(), &path)?;
+
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            directory
+                .create_dir(name)
+                .map_err(|source| io_error("create directory", &path, source))?;
+            sync_cap_directory(directory, root)
+        }
+        Err(source) => Err(io_error("inspect", &path, source)),
+    }
+}
+
+fn ensure_directory(path: &Path, reason: &str) -> Result<(), RuntimePublicationStoreError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
+
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(unsafe_path(path, reason));
+    }
+
+    Ok(())
+}
+
+fn validate_tree_shape(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    ensure_directory(path, "runtime tree root must be a non-symlink directory")?;
+
+    let mut entries = read_directory_paths(path)?;
+    entries.sort();
+
+    for entry in entries {
+        let metadata = fs::symlink_metadata(&entry)
+            .map_err(|source| io_error("inspect runtime tree entry", &entry, source))?;
+
+        if metadata.file_type().is_symlink() {
+            return Err(unsafe_path(
+                &entry,
+                "runtime tree must not contain symbolic links",
+            ));
+        }
+
+        if metadata.is_dir() {
+            validate_tree_shape(&entry)?;
+        } else if metadata.is_file() {
+            #[cfg(unix)]
+            if metadata.nlink() != 1 {
+                return Err(unsafe_path(
+                    &entry,
+                    "runtime tree files must not have external hard links",
+                ));
+            }
+        } else {
+            return Err(unsafe_path(
+                &entry,
+                "runtime tree entries must be regular files or directories",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn freeze_child_tree(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+) -> Result<(), RuntimePublicationStoreError> {
+    let directory = open_child_directory(parent, name, path)?;
+
+    freeze_directory(&directory, path)
+}
+
+#[cfg(unix)]
+fn freeze_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    let mut names = read_directory_names(directory, path)?;
+    names.sort();
+
+    for name in names {
+        let entry_path = path.join(&name);
+        let metadata = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect runtime tree entry", &entry_path, source))?;
+
+        if metadata.file_type().is_symlink() {
+            return Err(unsafe_path(
+                &entry_path,
+                "runtime tree must not contain symbolic links",
+            ));
+        }
+
+        if metadata.is_dir() {
+            let child = open_child_directory(directory, &name, &entry_path)?;
+            freeze_directory(&child, &entry_path)?;
+        } else if metadata.is_file() && metadata.nlink() == 1 {
+            let (file, identity) =
+                open_verified_file(directory, &name, &entry_path, "runtime tree file")?;
+            let mode = file
+                .metadata()
+                .map_err(|source| io_error("inspect runtime tree file", &entry_path, source))?
+                .permissions()
+                .mode();
+            file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+                .map_err(|source| io_error("freeze runtime tree file", &entry_path, source))?;
+            file.sync_all()
+                .map_err(|source| io_error("sync runtime tree file", &entry_path, source))?;
+
+            let frozen = file.metadata().map_err(|source| {
+                io_error("inspect frozen runtime tree file", &entry_path, source)
+            })?;
+            let current = directory.symlink_metadata(&name).map_err(|source| {
+                io_error("inspect frozen runtime tree file", &entry_path, source)
+            })?;
+
+            if !same_identity(&identity, &std_snapshot(&frozen))
+                || !same_identity(&identity, &cap_snapshot(&current))
+                || frozen.permissions().mode() & 0o222 != 0
+            {
+                return Err(unsafe_path(
+                    &entry_path,
+                    "runtime tree file changed while freezing",
+                ));
+            }
+        } else {
+            return Err(unsafe_path(
+                &entry_path,
+                "runtime tree entries must be single-link regular files or directories",
+            ));
+        }
+    }
+
+    let file = directory
+        .try_clone()
+        .map(Dir::into_std_file)
+        .map_err(|source| io_error("open runtime tree directory", path, source))?;
+    let mode = file
+        .metadata()
+        .map_err(|source| io_error("inspect runtime tree directory", path, source))?
+        .permissions()
+        .mode();
+    file.set_permissions(fs::Permissions::from_mode(mode & !0o222))
+        .map_err(|source| io_error("freeze runtime tree directory", path, source))?;
+    file.sync_all()
+        .map_err(|source| io_error("sync runtime tree directory", path, source))
+}
+
+#[cfg(not(unix))]
+fn freeze_child_tree(
+    _parent: &Dir,
+    _name: &OsStr,
+    _path: &Path,
+) -> Result<(), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+fn validate_tree_frozen(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|source| io_error("inspect frozen runtime tree", path, source))?;
+
+    if metadata.file_type().is_symlink()
+        || metadata.permissions().mode() & 0o222 != 0
+        || (!metadata.is_dir() && !metadata.is_file())
+    {
+        return Err(unsafe_path(path, "runtime generation must be read-only"));
+    }
+
+    if metadata.is_dir() {
+        for entry in read_directory_paths(path)? {
+            validate_tree_frozen(&entry)?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_tree_frozen(_path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+}
+
+fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    validate_tree_shape(path)?;
+
+    let mut entries = read_directory_paths(path)?;
+    entries.sort();
+
+    for entry in entries {
+        let metadata = fs::symlink_metadata(&entry)
+            .map_err(|source| io_error("inspect runtime tree entry", &entry, source))?;
+
+        if metadata.is_dir() {
+            sync_tree(&entry)?;
+        } else {
+            sync_file(&entry)?;
+        }
+    }
+
+    sync_directory(path)
+}
+
+fn open_lock_file(
+    root: &Path,
+    directory: &Dir,
+) -> Result<(File, FileSnapshot), RuntimePublicationStoreError> {
+    let path = root.join(LOCK_FILE);
+    let mut create = CapOpenOptions::new();
+    create
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .follow(FollowSymlinks::No);
+
+    match directory.open_with(LOCK_FILE, &create) {
+        Ok(file) => {
+            let file = file.into_std();
+            file.sync_all()
+                .map_err(|source| io_error("sync publication lock", &path, source))?;
+            let identity = verify_new_file(
+                directory,
+                LOCK_FILE.as_ref(),
+                &path,
+                &file,
+                "publication lock",
+            )?;
+            sync_cap_directory(directory, root)?;
+
+            Ok((file, identity))
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let before = directory
+                .symlink_metadata(LOCK_FILE)
+                .map_err(|source| io_error("inspect publication lock", &path, source))?;
+
+            if before.file_type().is_symlink() || !before.is_file() || before.nlink() != 1 {
+                return Err(unsafe_path(
+                    &path,
+                    "publication lock must be one regular file",
+                ));
+            }
+
+            let mut open = CapOpenOptions::new();
+            open.read(true).write(true).follow(FollowSymlinks::No);
+            let file = directory
+                .open_with(LOCK_FILE, &open)
+                .map(cap_std::fs::File::into_std)
+                .map_err(|source| io_error("open publication lock", &path, source))?;
+            let identity = cap_snapshot(&before);
+            verify_opened_file(
+                directory,
+                LOCK_FILE.as_ref(),
+                &path,
+                &file,
+                &identity,
+                "publication lock",
+            )?;
+
+            Ok((file, identity))
+        }
+        Err(source) => Err(io_error("create publication lock", &path, source)),
+    }
+}
+
+fn sync_file(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|source| io_error("sync file", path, source))
+}
+
+fn sync_directory(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    File::open(path)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| io_error("sync directory", path, source))
+}
+
+fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    directory
+        .try_clone()
+        .map(Dir::into_std_file)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| io_error("sync directory", path, source))
+}
+
+fn read_directory_paths(path: &Path) -> Result<Vec<PathBuf>, RuntimePublicationStoreError> {
+    fs::read_dir(path)
+        .map_err(|source| io_error("read directory", path, source))?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.path())
+                .map_err(|source| io_error("read directory entry", path, source))
+        })
+        .collect()
+}
+
+fn read_directory_names(
+    directory: &Dir,
+    path: &Path,
+) -> Result<Vec<OsString>, RuntimePublicationStoreError> {
+    directory
+        .entries()
+        .map_err(|source| io_error("read directory", path, source))?
+        .map(|entry| {
+            entry
+                .map(|entry| entry.file_name())
+                .map_err(|source| io_error("read directory entry", path, source))
+        })
+        .collect()
+}
+
+fn path_exists(path: &Path) -> Result<bool, RuntimePublicationStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(io_error("inspect", path, source)),
+    }
+}
+
+fn cap_path_exists(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+) -> Result<bool, RuntimePublicationStoreError> {
+    match directory.symlink_metadata(name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(io_error("inspect", path, source)),
+    }
+}
+
+#[cfg(unix)]
+fn create_relative_pointer(
+    directory: &Dir,
+    name: &OsStr,
+    path: &Path,
+    target: &Path,
+) -> Result<(), RuntimePublicationStoreError> {
+    directory
+        .symlink(target, name)
+        .map_err(|source| io_error("create current pointer", path, source))
+}
+
+#[cfg(not(unix))]
+fn create_relative_pointer(
+    _directory: &Dir,
+    _name: &OsStr,
+    _path: &Path,
+    _target: &Path,
+) -> Result<(), RuntimePublicationStoreError> {
+    Err(RuntimePublicationStoreError::UnsupportedPlatform)
+}
+
+fn unsafe_path(path: &Path, reason: impl Into<String>) -> RuntimePublicationStoreError {
+    RuntimePublicationStoreError::UnsafePath {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
+fn io_error(
+    operation: &'static str,
+    path: &Path,
+    source: io::Error,
+) -> RuntimePublicationStoreError {
+    RuntimePublicationStoreError::Io {
+        operation,
+        path: path.to_path_buf(),
+        source,
+    }
+}

@@ -1353,11 +1353,7 @@ fn profile_message(profile: &RuntimeProfileMetadata) -> String {
             profile.sapi(),
             profile.thread_model()
         ),
-        format!(
-            "target: {}/{}",
-            profile.target().os(),
-            profile.target().arch()
-        ),
+        format!("target: {}", profile.target().triple()),
         format!("provider: {}", profile.provenance().provider()),
         format!("fingerprint: {}", profile.runtime_fingerprint()),
         format!(

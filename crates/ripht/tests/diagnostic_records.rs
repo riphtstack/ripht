@@ -1,3 +1,5 @@
+#![cfg(feature = "ast")]
+
 use ripht::ast::{
     DiagnosticLocation, DiagnosticLocationError, DiagnosticProvenance, DiagnosticRecord,
     DiagnosticRecordError, DiagnosticRecordField, DiagnosticSeverity, DiagnosticSource,

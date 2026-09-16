@@ -24,13 +24,15 @@ pub use build_contract::{
 };
 pub use link_plan_gen::{GenerateError, archive_name, generate as generate_link_plan};
 pub use runtime_license::{
-    LicenseBundleError, LicenseManifestError, LicenseManifestJsonError, ProviderPin,
-    RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RuntimeLicenseEntry, RuntimeLicenseManifest,
+    LicenseBundleError, LicenseManifestCreateError, LicenseManifestError, LicenseManifestJsonError,
+    LicenseManifestProfileError, ProviderPin, RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION,
+    RuntimeLicenseEntry, RuntimeLicenseManifest,
 };
 pub use runtime_profile::{
     ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
     ExtensionNameError, ExtensionResolutionError, ExtensionSource,
     RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+    RuntimeTargetTripleError, ThreadModel,
 };

@@ -337,6 +337,7 @@ impl WorkerCommand {
     ///
     /// The bundle owns path and digest validation; callers cannot substitute
     /// an arbitrary worker path while retaining the profile identity.
+    #[cfg(feature = "runtime-bundle")]
     pub fn from_runtime_bundle(bundle: &crate::RuntimeBundle) -> Result<Self, RuntimeError> {
         let profile = bundle.metadata();
         let program = bundle.root().join(profile.artifacts().worker().as_str());

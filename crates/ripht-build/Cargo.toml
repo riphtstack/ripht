@@ -1,0 +1,29 @@
+[package]
+name = "ripht-build"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Reproducible PHP runtime construction for Ripht"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+documentation = "https://docs.rs/ripht-build"
+keywords = ["php", "runtime", "build", "ripht"]
+categories = ["development-tools::build-utils"]
+
+[dependencies]
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+flate2.workspace = true
+libc.workspace = true
+processkit.workspace = true
+ripht-runtime-manifest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

@@ -1,0 +1,62 @@
+diff --git a/box.json b/box.json
+index f6ca710..2a3a449 100644
+--- a/box.json
++++ b/box.json
+@@ -18,5 +18,6 @@
+         "spc.registry.yml"
+     ],
+     "git-commit-short": "git_commit_short",
+-    "output": "spc.phar"
++    "output": "spc.phar",
++    "timestamp": "2026-09-08T12:47:59+02:00"
+ }
+diff --git a/src/StaticPHP/ConsoleApplication.php b/src/StaticPHP/ConsoleApplication.php
+index a82cbd6..0e92977 100644
+--- a/src/StaticPHP/ConsoleApplication.php
++++ b/src/StaticPHP/ConsoleApplication.php
+@@ -39,7 +39,7 @@ use Symfony\Component\Console\Output\OutputInterface;
+ 
+ class ConsoleApplication extends Application
+ {
+-    public const string VERSION = '3.0.0-alpha1';
++    public const string VERSION = '3.0.0-alpha1+ripht.1';
+ 
+     private static array $additional_commands = [];
+ 
+diff --git a/src/StaticPHP/Util/FileSystem.php b/src/StaticPHP/Util/FileSystem.php
+index 27cbf5c..a9acd53 100644
+--- a/src/StaticPHP/Util/FileSystem.php
++++ b/src/StaticPHP/Util/FileSystem.php
+@@ -403,6 +403,10 @@ class FileSystem
+      */
+     public static function isRelativePath(string $path): bool
+     {
++        if (str_starts_with($path, 'phar://')) {
++            return false;
++        }
++
+         if (DIRECTORY_SEPARATOR === '\\') {
+             return !(strlen($path) > 2 && ctype_alpha($path[0]) && $path[1] === ':');
+         }
+diff --git a/tests/StaticPHP/Util/FileSystemTest.php b/tests/StaticPHP/Util/FileSystemTest.php
+new file mode 100644
+index 0000000..6a228e5
+--- /dev/null
++++ b/tests/StaticPHP/Util/FileSystemTest.php
+@@ -0,0 +1,16 @@
++<?php
++
++declare(strict_types=1);
++
++namespace Tests\StaticPHP\Util;
++
++use PHPUnit\Framework\TestCase;
++use StaticPHP\Util\FileSystem;
++
++final class FileSystemTest extends TestCase
++{
++    public function testPharStreamPathIsAbsolute(): void
++    {
++        self::assertFalse(FileSystem::isRelativePath('phar:///tmp/spc.phar/src/globals/licenses/zlib.txt'));
++    }
++}

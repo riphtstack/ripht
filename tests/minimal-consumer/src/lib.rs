@@ -101,6 +101,39 @@ pub fn runtime_error_source(
     std::error::Error::source(error)
 }
 
+#[cfg(feature = "build")]
+/// Accepts reproducible runtime inputs and resolved provider identity.
+pub fn accepts_runtime_build(
+    _: ripht::build::RuntimeRecipe,
+    _: ripht::build::RuntimeBuildLock,
+    _: ripht::build::ResolvedArtifactRepresentation,
+    _: ripht::advanced::build::RuntimeGenerationStore,
+    _: ripht::advanced::build::StaticPhpCliProvider,
+    _: ripht::advanced::build::StaticPhpCliPlatformInputs,
+    _: fn(
+        ripht::advanced::build::StaticPhpCliPrefix,
+        &std::path::Path,
+    ) -> Result<
+        ripht::advanced::build::StaticPhpCliPrefixActivation,
+        ripht::advanced::build::StaticPhpCliPrefixActivationError,
+    >,
+) {
+    let _ = (
+        ripht::build::RUNTIME_RECIPE_SCHEMA_VERSION,
+        ripht::build::RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+    );
+}
+
+#[cfg(feature = "build")]
+/// Accepts the reviewed provider bootstrap without a direct process dependency.
+pub fn accepts_provider_bootstrap(
+    _: ripht::advanced::build::StaticPhpCliBootstrapCancellation,
+    _: ripht::advanced::build::StaticPhpCliBootstrapExecution,
+    _: ripht::advanced::build::StaticPhpCliBootstrapInputs,
+    _: ripht::advanced::build::StaticPhpCliBootstrapTools,
+) {
+}
+
 #[cfg(feature = "build-contract")]
 /// Accepts the dependency-light static PHP build contract.
 pub fn accepts_build_contract(

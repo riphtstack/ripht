@@ -7,9 +7,14 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use ripht::advanced::build::REQUIRED_PHP_HEADERS;
+use ripht::build::{
+    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
+    RuntimeRecipe,
+};
 use ripht::runtime::{
-    ExtensionInputs, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
-    RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+    ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
+    RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
+    RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -99,26 +104,53 @@ fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Value {
     report
 }
 
-fn metadata(link_plan_digest: &str, worker_digest: &str) -> RuntimeProfileMetadata {
+fn metadata(
+    build_lock_sha256: &str,
+    link_plan_digest: &str,
+    worker_digest: &str,
+    php_digest: &str,
+    provider: &ProviderPin,
+) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         "sha256:runtime",
+        build_lock_sha256,
         "8.5.0",
         RuntimeSapi::Embed,
         ThreadModel::Nts,
-        RuntimeTarget::new(std::env::consts::OS, std::env::consts::ARCH).unwrap(),
+        RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new(
-            worker_digest,
-            "6d0e055a2039a08c4f88966ba92b1002ae4639a2b2892b8b4e44531f365e29eb",
-        )
-        .unwrap(),
-        RuntimeProvenance::new("test")
+        RuntimeArtifactDigests::new(worker_digest, php_digest).unwrap(),
+        RuntimeProvenance::new(provider.provider())
+            .unwrap()
+            .with_provider_version(provider.version())
             .unwrap()
             .with_link_plan_digest(link_plan_digest)
             .unwrap(),
     )
     .unwrap()
+}
+
+fn compatible_runtime_target_triple() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS) {
+        ("aarch64", "macos") => "aarch64-apple-darwin",
+        ("x86_64", "macos") => "x86_64-apple-darwin",
+        ("aarch64", "linux") => "aarch64-unknown-linux-musl",
+        ("x86_64", "linux") => "x86_64-unknown-linux-musl",
+        _ => panic!("unsupported test target"),
+    }
+}
+
+fn provider_execution_target_triple() -> &'static str {
+    match (std::env::consts::ARCH, std::env::consts::OS, target_env()) {
+        ("aarch64", "macos", _) => "aarch64-apple-darwin",
+        ("x86_64", "macos", _) => "x86_64-apple-darwin",
+        ("aarch64", "linux", "musl") => "aarch64-unknown-linux-musl",
+        ("x86_64", "linux", "musl") => "x86_64-unknown-linux-musl",
+        ("aarch64", "linux", _) => "aarch64-unknown-linux-gnu",
+        ("x86_64", "linux", _) => "x86_64-unknown-linux-gnu",
+        _ => panic!("unsupported test target"),
+    }
 }
 
 fn target_env() -> &'static str {
@@ -226,15 +258,49 @@ fn write_bundle_with_worker_markers(
     let archive = static_php_archive();
     fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
+    let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
+    let recipe = RuntimeRecipe::builder(
+        "8.5.0",
+        runtime_target.clone(),
+        ExtensionInputs::new().resolve().unwrap(),
+    )
+    .sapi(BuildSapi::Cli)
+    .sapi(BuildSapi::Embed)
+    .package_source_policy(PackageSourcePolicy::PreferBinary)
+    .build()
+    .unwrap();
+    let provider = ProviderPin::new(
+        "test-provider",
+        "1.0.0",
+        RuntimeTargetTriple::new(provider_execution_target_triple()).unwrap(),
+        "1".repeat(64),
+    )
+    .unwrap();
+    let build_lock = RuntimeBuildLock::new(
+        &recipe,
+        provider.clone(),
+        vec![
+            ResolvedArtifact::new(
+                "php",
+                ResolvedArtifactKind::Source,
+                "https://example.com/php.tar.gz",
+                "2".repeat(64),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let build_lock_sha256 = build_lock.sha256().unwrap();
     let directives = link_directives();
+    let link_plan_path = root.join("prefix/lib/ripht-link-plan.json");
     fs::write(
-        root.join("prefix/lib/ripht-link-plan.json"),
+        &link_plan_path,
         serde_json::json!({
             "schema_version": 5,
             "target": {
-                "os": std::env::consts::OS,
-                "arch": std::env::consts::ARCH,
-                "env": target_env()
+                "os": runtime_target.os().unwrap(),
+                "arch": runtime_target.arch(),
+                "env": runtime_target.environment().unwrap_or_default()
             },
             "archives": [{
                 "path": "lib/libphp.a",
@@ -242,15 +308,21 @@ fn write_bundle_with_worker_markers(
             }],
             "directives": directives,
             "directives_sha256": directives_sha256(&directives),
-            "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+            "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
+            "source_inputs": {
+                "php_version": "8.5.0",
+                "php_tarball": "php-8.5.0.tar.xz",
+                "php_tarball_hash": "fixture-upstream-digest",
+                "patched_files_sha256": "3".repeat(64),
+                "build_lock_sha256": &build_lock_sha256,
+                "staticphp_builder_sha256": provider.executable_sha256(),
+                "swoole_coroutine_context": "boost asm"
+            }
         })
         .to_string(),
     )
     .unwrap();
-    let link_plan_digest = format!(
-        "{:x}",
-        Sha256::digest(fs::read(root.join("prefix/lib/ripht-link-plan.json")).unwrap())
-    );
+    let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
     let smoke_binary = env!("CARGO_BIN_EXE_ripht-cli-test-worker").replace('\'', "'\\''");
     let marker_line = worker_marker.map_or_else(String::new, |marker| {
         let marker = marker.to_string_lossy().replace('\'', "'\\''");
@@ -293,13 +365,45 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
         "{:x}",
         Sha256::digest(fs::read(root.join("worker")).unwrap())
     );
-    fs::write(
-        root.join("ripht-runtime.json"),
-        metadata(&link_plan_digest, &worker_digest)
-            .to_json()
+    let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join("php")).unwrap()));
+    let runtime = metadata(
+        &build_lock_sha256,
+        &link_plan_digest,
+        &worker_digest,
+        &php_digest,
+        &provider,
+    );
+    let notice = b"PHP fixture license\n";
+    let notice_name = "php_LICENSE.txt";
+    let licenses = RuntimeLicenseManifest::new(
+        &runtime,
+        provider,
+        vec![
+            RuntimeLicenseEntry::new(
+                "php",
+                "PHP-3.01",
+                notice_name,
+                format!("{:x}", Sha256::digest(notice)),
+            )
             .unwrap(),
+        ],
     )
     .unwrap();
+
+    fs::write(root.join("ripht-recipe.json"), recipe.to_json().unwrap()).unwrap();
+    fs::write(
+        root.join("ripht-build-lock.json"),
+        build_lock.to_json().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("ripht-runtime.json"), runtime.to_json().unwrap()).unwrap();
+    fs::write(
+        root.join("ripht-licenses.json"),
+        licenses.to_json().unwrap(),
+    )
+    .unwrap();
+    fs::create_dir(root.join("notices")).unwrap();
+    fs::write(root.join("notices").join(notice_name), notice).unwrap();
 }
 
 #[cfg(unix)]

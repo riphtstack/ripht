@@ -150,6 +150,7 @@ retain their SAPI error types for existing callers.
 | `env` | Immutable OS-native environment resolution, provenance, selection, and redaction | No |
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
+| `build` | Runtime recipes and resolved build locks; advanced provider execution and atomic publication | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
 | `watch` | Filesystem observation, path batching, debounce, and content fingerprints | No |
 | `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
@@ -180,6 +181,7 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`inspect_source`](crates/ripht/examples/inspect_source.rs) | Typed source indexing and advanced caller-owned analysis policy without PHP | `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline` |
 | [`resolve_environment`](crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
 | [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
+| [`runtime_recipe`](crates/ripht/examples/runtime_recipe.rs) | Provider-neutral runtime recipe and immutable build lock without PHP | `cargo run -p ripht --example runtime_recipe --no-default-features --features build --locked --offline` |
 | [`execute_php`](crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
 | [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
@@ -190,7 +192,8 @@ All public examples live under `crates/ripht/examples` and import only the
 derive the runtime fingerprint from their selected runtime artifacts.
 
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
-`application_plan`, `inspect_source`, `resolve_environment`, and `runtime_profile`. Each command starts its own process.
+`application_plan`, `inspect_source`, `resolve_environment`, `runtime_profile`, and
+`runtime_recipe`. Each command starts its own process.
 Within one process, do not overlap PHP requests.
 
 ## Move a response into your transport
@@ -244,7 +247,8 @@ owning crates.
 | `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
 | `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
-| `ripht::advanced::build` | Static PHP prefix and link-plan validation |
+| `ripht::build` | Provider-neutral recipes, resolved build locks, and generation identities |
+| `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, and atomic generation publication |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
 | `ripht::advanced::watch` | Filesystem watchers, event batches, relative paths, and content fingerprints |
 | `ripht::advanced::serve` | Request resolution, static responses, worker pools, host lifecycle, managed services, and service endpoints |
@@ -257,6 +261,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | Leaf crate | Use it directly for |
 |---|---|
 | `ripht-app` | Application tooling that needs Composer discovery or immutable environment resolution without the facade or PHP engine |
+| `ripht-build` | Custom provider tooling that needs recipes, locks, provider execution, license ingestion, prefix materialization, or generation publication without the facade |
 | `ripht-php-ast` | PHP tooling that needs byte-safe Mago projections, immutable indexes, or custom source-policy adapters without the facade |
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
@@ -336,8 +341,11 @@ the staged `lib/ripht-link-plan.json`. The contract also checks the required
 headers, archive digests, target identity, compiled JIT support, and the Swoole
 static extension.
 
-Ripht does not currently build or download PHP. A runtime provider supplies the
-prefix or immutable runtime bundle.
+The `build` feature defines provider-neutral recipes and immutable build locks.
+`ripht::advanced::build` runs the reviewed Static PHP CLI provider, validates its
+resolved inputs and PHP contract, exports the complete license bundle,
+materializes the static prefix, and atomically publishes a generation. Provider
+downloads remain explicit, digest-pinned build inputs.
 
 ## Inspect and serve a runtime bundle
 
@@ -355,13 +363,18 @@ The CLI consumes a provider-built runtime store. Commands use
 ├── current ──▶ generations/<name>
 └── generations/
     └── <name>/
+        ├── ripht-recipe.json
+        ├── ripht-build-lock.json
         ├── ripht-runtime.json
+        ├── ripht-licenses.json
+        ├── notices/...
         └── artifacts named by the metadata
 ```
 
 `current` must be a relative link to one generation inside the store. Ripht
-validates the OS, architecture, embed SAPI, NTS thread model, artifact digests,
-executables, and static prefix before use.
+validates the recipe, resolved build lock, provider identity, license notices,
+OS, architecture, embed SAPI, NTS thread model, artifact digests, executables,
+and static prefix before use.
 
 ```bash
 ripht runtime
@@ -429,7 +442,9 @@ can use `ripht::config::ConfigBuilder` and inspect each value's source:
 cargo run -p ripht --example configuration --no-default-features --features app -- .
 ```
 
-There is no runtime build, download, install, or update command yet.
+There is no installed runtime build, download, install, or update CLI command
+yet. Provider tools use the Rust build facade; the installed CLI consumes a
+published runtime store.
 
 ## Workspace map
 
@@ -438,6 +453,7 @@ crates/
 ├── ripht/                    public Rust facade and examples
 ├── ripht-cli/                installed `ripht` command
 ├── ripht-app/                application plans and typed configuration
+├── ripht-build/              reproducible runtime construction and publication
 ├── ripht-runtime-manifest/   runtime identity and static-link contract
 ├── ripht-php-protocol/       dependency-light worker protocol
 ├── ripht-php-ast/            PHP parsing and immutable source indexes
@@ -480,10 +496,10 @@ cargo doc -p ripht --all-features --locked --offline --no-deps
 
 ## Status and licensing
 
-The workspace is in active migration. The facade, CLI, runtime metadata,
-source intelligence, application planning, execution, serving, and worker surfaces
-described here exist in the current source; runtime construction/installation,
-stable Process Events, and the final package
+The workspace is in active migration. The facade, CLI, runtime construction,
+runtime metadata, source intelligence, application planning, execution,
+serving, and worker surfaces described here exist in the current source.
+Installed runtime management, stable Process Events, and the final package
 surface remain roadmap work.
 
 Ripht's Rust crates declare the MIT license. This repository does not currently

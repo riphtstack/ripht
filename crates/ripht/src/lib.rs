@@ -118,10 +118,26 @@ pub mod runtime {
 
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
-        ExtensionNameError, ExtensionResolutionError, ExtensionSource,
+        ExtensionNameError, ExtensionResolutionError, ExtensionSource, LicenseBundleError,
+        LicenseManifestCreateError, LicenseManifestError, LicenseManifestJsonError,
+        LicenseManifestProfileError, ProviderPin, RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION,
         RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
-        RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-        RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTarget, ThreadModel,
+        RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest,
+        RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
+        RuntimeSapi, RuntimeTargetTriple, RuntimeTargetTripleError, ThreadModel,
+    };
+}
+
+/// Provider-neutral inputs and immutable records for reproducible static PHP runtime construction.
+#[cfg(feature = "build")]
+pub mod build {
+    pub use ripht_build::{
+        BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+        RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
+        ResolvedArtifactRepresentation, RuntimeBuildLock, RuntimeBuildLockCreateError,
+        RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
+        RuntimeBuildLockRecipeError, RuntimeGenerationId, RuntimeGenerationIdError, RuntimeRecipe,
+        RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError, SourceOverride,
     };
 }
 
@@ -227,8 +243,35 @@ pub mod advanced {
     }
 
     /// Static PHP build and link contracts.
-    #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
+    #[cfg(any(
+        feature = "build",
+        feature = "build-contract",
+        feature = "runtime-bundle"
+    ))]
     pub mod build {
+        #[cfg(feature = "build")]
+        pub use ripht_build::{
+            ProviderCommandPlan, ProviderExecutableDisposition, ProviderExecutableError,
+            ProviderExecutablePublication, ProviderOutputError, ProviderPlanError,
+            ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeActivationMode,
+            RuntimeGenerationPublisher, RuntimeGenerationStage, RuntimeGenerationStore,
+            RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
+            RuntimePublicationOutcome, RuntimePublicationStoreError,
+            StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
+            StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs,
+            StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan,
+            StaticPhpCliCommandFailure, StaticPhpCliLicenseError, StaticPhpCliOutput,
+            StaticPhpCliOutputReadError, StaticPhpCliPlatformInputs, StaticPhpCliPrefix,
+            StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError,
+            StaticPhpCliPrefixBackup, StaticPhpCliPrefixError, StaticPhpCliProvider,
+            activate_static_php_cli_prefix, bootstrap_reviewed_static_php_cli_provider,
+            ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
+            read_static_php_cli_output, reuse_reviewed_static_php_cli_provider,
+            reviewed_static_php_cli_provider, static_php_cli_execution_target,
+            validate_runtime_publication_inputs,
+        };
+
+        #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{
             CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
             LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanArchive, LinkPlanInput, LinkPlanOutput,

@@ -91,8 +91,13 @@ impl ComposerReport {
 }
 
 struct ComposerInvocation {
-    program: PathBuf,
+    program: ComposerProgram,
     args: Vec<String>,
+}
+
+enum ComposerProgram {
+    RuntimePhp,
+    Executable(PathBuf),
 }
 
 struct CapturedOutput {
@@ -131,7 +136,7 @@ pub(crate) fn check(
         };
     }
 
-    let mut invocation = match resolve_composer(app, composer_bin, bundle.php_executable()) {
+    let mut invocation = match resolve_composer(app, composer_bin) {
         Ok(invocation) => invocation,
         Err((failure_code, error)) => {
             return ComposerReport {
@@ -159,7 +164,7 @@ pub(crate) fn check(
         .enable_io()
         .enable_time()
         .build()
-        .and_then(|runtime| runtime.block_on(run_composer(invocation, app, dev)))
+        .and_then(|runtime| runtime.block_on(run_composer(invocation, bundle, app, dev)))
         .map_err(|error| error.to_string());
 
     match result {
@@ -183,21 +188,27 @@ pub(crate) fn check(
 
 async fn run_composer(
     invocation: ComposerInvocation,
+    bundle: &RuntimeBundle,
     app: &Path,
     dev: bool,
 ) -> Result<ComposerReport, std::io::Error> {
-    run_composer_with_timeout(invocation, app, dev, COMPOSER_TIMEOUT).await
+    let command = match invocation.program {
+        ComposerProgram::RuntimePhp => bundle.php_command().map_err(std::io::Error::other)?,
+        ComposerProgram::Executable(program) => Command::new(program),
+    };
+
+    run_composer_with_timeout(command, invocation.args, app, dev, COMPOSER_TIMEOUT).await
 }
 
 async fn run_composer_with_timeout(
-    invocation: ComposerInvocation,
+    mut command: Command,
+    args: Vec<String>,
     app: &Path,
     dev: bool,
     timeout: Duration,
 ) -> Result<ComposerReport, std::io::Error> {
-    let mut command = Command::new(invocation.program);
     command
-        .args(invocation.args)
+        .args(args)
         .current_dir(app)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -338,7 +349,6 @@ async fn capture_bounded<R: AsyncRead + Unpin>(
 fn resolve_composer(
     app: &Path,
     explicit: Option<&Path>,
-    php: &Path,
 ) -> Result<ComposerInvocation, (ComposerFailureCode, String)> {
     if let Some(path) = explicit {
         let cwd = env::current_dir().map_err(|error| {
@@ -347,14 +357,14 @@ fn resolve_composer(
                 format!("failed to resolve Composer path: {error}"),
             )
         })?;
-        return invocation_for_path(absolute_path(&cwd, path), php)
+        return invocation_for_path(absolute_path(&cwd, path))
             .map_err(|error| (error.code(), error.to_string()));
     }
 
     let local = app.join("composer.phar");
     if local.is_file() {
         return Ok(ComposerInvocation {
-            program: php.to_path_buf(),
+            program: ComposerProgram::RuntimePhp,
             args: vec![local.to_string_lossy().into_owned()],
         });
     }
@@ -371,13 +381,10 @@ fn resolve_composer(
                     .to_string(),
             )
         })?;
-    invocation_for_path(path, php).map_err(|error| (error.code(), error.to_string()))
+    invocation_for_path(path).map_err(|error| (error.code(), error.to_string()))
 }
 
-fn invocation_for_path(
-    path: PathBuf,
-    php: &Path,
-) -> Result<ComposerInvocation, ComposerResolutionFailure> {
+fn invocation_for_path(path: PathBuf) -> Result<ComposerInvocation, ComposerResolutionFailure> {
     if !path.is_file() {
         return Err(ComposerResolutionFailure::PathInvalid(format!(
             "Composer executable is not a file: {}",
@@ -392,12 +399,12 @@ fn invocation_for_path(
     })?;
     if is_executable_file(&path) {
         Ok(ComposerInvocation {
-            program: path,
+            program: ComposerProgram::Executable(path),
             args: Vec::new(),
         })
     } else {
         Ok(ComposerInvocation {
-            program: php.to_path_buf(),
+            program: ComposerProgram::RuntimePhp,
             args: vec![path.to_string_lossy().into_owned()],
         })
     }
@@ -497,10 +504,8 @@ mod tests {
     #[test]
     fn timed_out_composer_reports_the_typed_timeout_code() {
         let app = tempfile::tempdir().unwrap();
-        let invocation = ComposerInvocation {
-            program: PathBuf::from("sh"),
-            args: vec!["-c".to_string(), "sleep 60".to_string()],
-        };
+        let command = Command::new("sh");
+        let args = vec!["-c".to_string(), "sleep 60".to_string()];
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -509,7 +514,8 @@ mod tests {
 
         let report = runtime
             .block_on(run_composer_with_timeout(
-                invocation,
+                command,
+                args,
                 app.path(),
                 false,
                 Duration::from_millis(20),

@@ -19,18 +19,20 @@ ast = ["dep:ripht-php-ast"]
 env = ["dep:ripht-app"]
 run = ["dep:ripht-php-sapi"]
 runtime = ["dep:ripht-runtime-manifest"]
+build = ["runtime", "dep:ripht-build"]
 process = ["dep:ripht-host"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
 serve = ["run", "runtime", "process", "dep:ripht-php-worker"]
-runtime-bundle = ["runtime", "dep:ripht-host"]
+runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "ripht-php-sapi/serde"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
-full = ["app", "ast", "env", "serve", "runtime-bundle", "build-contract", "native-functions", "watch"]
+full = ["app", "ast", "env", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "watch"]
 
 [dependencies]
 ripht-app = { workspace = true, optional = true }
+ripht-build = { workspace = true, optional = true }
 ripht-host = { workspace = true, optional = true }
 ripht-php-ast = { workspace = true, optional = true }
 ripht-php-sapi = { workspace = true, optional = true }
@@ -75,6 +77,10 @@ required-features = ["run"]
 [[example]]
 name = "runtime_profile"
 required-features = ["runtime"]
+
+[[example]]
+name = "runtime_recipe"
+required-features = ["build"]
 
 [[example]]
 name = "pool_policy"
