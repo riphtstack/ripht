@@ -15,10 +15,12 @@ use std::time::Duration;
 use serde::Serialize;
 use tokio::sync::{Mutex, mpsc, oneshot};
 
-use super::Work;
 use super::supervisor::{OperationId, SpawnIntent};
+use super::{TraceConfiguration, Work};
 use crate::access::AccessObserver;
-use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
+use crate::runtime::{
+    ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
+};
 use crate::{Job, Lease, WorkerExit};
 use ripht_php_protocol::WorkerIdentity;
 
@@ -28,13 +30,17 @@ use ripht_php_protocol::WorkerIdentity;
 const FAILED_SPAWN_RETRY_DELAY: Duration = Duration::from_millis(100);
 const CHILD_WAIT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const STOP_RETRY_DELAY: Duration = Duration::from_millis(100);
+pub(super) const TRACE_CONFIGURATION_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(super) enum SlotCommand<P> {
     Run {
         expected: WorkerIdentity,
         lease: Lease<Work<P>>,
     },
-    Spawn(SpawnIntent),
+    Spawn {
+        intent: SpawnIntent,
+        trace_configuration: Option<TraceConfiguration>,
+    },
     Stop {
         operation: OperationId,
         expected: WorkerIdentity,
@@ -62,6 +68,8 @@ pub(super) enum SlotEvent<P> {
     Spawned {
         operation: OperationId,
         identity: WorkerIdentity,
+        trace_generation: Option<u64>,
+        trace_configurator: WorkerTraceConfigurator,
     },
     SpawnFailed {
         operation: OperationId,
@@ -291,7 +299,10 @@ where
     ) -> SlotFlow {
         match command {
             SlotCommand::Run { expected, lease } => self.run_request(expected, lease, child).await,
-            SlotCommand::Spawn(intent) => self.spawn(intent, child).await,
+            SlotCommand::Spawn {
+                intent,
+                trace_configuration,
+            } => self.spawn(intent, trace_configuration, child).await,
             SlotCommand::Stop {
                 operation,
                 expected,
@@ -404,7 +415,12 @@ where
         flow
     }
 
-    async fn spawn(&mut self, intent: SpawnIntent, child: &mut Option<OwnedChild>) -> SlotFlow {
+    async fn spawn(
+        &mut self,
+        intent: SpawnIntent,
+        trace_configuration: Option<TraceConfiguration>,
+        child: &mut Option<OwnedChild>,
+    ) -> SlotFlow {
         if child.is_some() {
             return self
                 .send(SlotEvent::SpawnRejected {
@@ -425,12 +441,45 @@ where
         )
         .await
         {
-            Ok(spawned) => {
+            Ok(mut spawned) => {
                 let identity = spawned.identity();
+
+                let trace_generation = trace_configuration
+                    .as_ref()
+                    .map(|configuration| configuration.generation);
+                if let Some(configuration) = trace_configuration {
+                    let bytes = match configuration.encoded_for(identity) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            return self
+                                .fail_configured_spawn(intent, spawned, error, child)
+                                .await;
+                        }
+                    };
+                    if let Err(error) = tokio::time::timeout(
+                        TRACE_CONFIGURATION_TIMEOUT,
+                        spawned.configure_trace(configuration.generation, bytes),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(RuntimeError::TraceSelectionDelivery {
+                            generation: configuration.generation,
+                            failed_slots: vec![identity.slot_id()],
+                        })
+                    }) {
+                        return self
+                            .fail_configured_spawn(intent, spawned, error, child)
+                            .await;
+                    }
+                }
+
+                let trace_configurator = spawned.trace_configurator();
                 *child = Some(OwnedChild::Ready(spawned));
                 self.send(SlotEvent::Spawned {
                     operation: intent.operation,
                     identity,
+                    trace_generation,
+                    trace_configurator,
                 })
                 .await
             }
@@ -456,6 +505,31 @@ where
                 .await
             }
         }
+    }
+
+    async fn fail_configured_spawn(
+        &mut self,
+        intent: SpawnIntent,
+        mut spawned: ChildWorker,
+        error: RuntimeError,
+        child: &mut Option<OwnedChild>,
+    ) -> SlotFlow {
+        let identity = spawned.identity();
+        let _ = spawned.stop(Duration::ZERO).await;
+        let child_retained = spawned.is_live();
+        if child_retained {
+            *child = Some(OwnedChild::Ready(spawned));
+        }
+
+        self.send(SlotEvent::SpawnFailed {
+            operation: intent.operation,
+            slot_id: self.slot_id,
+            generation: intent.generation,
+            error,
+            child_retained,
+            retained: child_retained.then_some(identity),
+        })
+        .await
     }
 
     async fn stop(

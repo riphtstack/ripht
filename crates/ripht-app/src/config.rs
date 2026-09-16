@@ -11,7 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use toml_edit::{Document, Item, Table, Value};
 
-/// One of the five settings accepted by `ripht.toml`.
+/// One setting accepted by `ripht.toml`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum ConfigKey {
     /// The public directory below the selected application root.
@@ -24,6 +24,10 @@ pub enum ConfigKey {
     Address,
     /// The number of PHP workers.
     Workers,
+    /// Ordered function patterns included in request traces.
+    TraceInclude,
+    /// Ordered function patterns excluded from request traces.
+    TraceExclude,
 }
 
 /// The layer that supplied a configuration setting.
@@ -138,6 +142,10 @@ pub struct ConfigOverrides {
     pub address: Option<String>,
     /// Worker count.
     pub workers: Option<u32>,
+    /// Ordered function patterns included in request traces.
+    pub trace_include: Option<Vec<String>>,
+    /// Ordered function patterns excluded from request traces.
+    pub trace_exclude: Option<Vec<String>>,
 }
 
 impl fmt::Debug for ConfigOverrides {
@@ -150,6 +158,8 @@ impl fmt::Debug for ConfigOverrides {
             .field("runtime_store", &self.runtime_store.is_some())
             .field("address", &self.address.is_some())
             .field("workers", &self.workers.is_some())
+            .field("trace_include", &self.trace_include.is_some())
+            .field("trace_exclude", &self.trace_exclude.is_some())
             .finish()
     }
 }
@@ -247,6 +257,8 @@ pub struct RiphtConfig {
     runtime_store_path: PathBuf,
     address: Setting<String>,
     workers: Setting<NonZeroU32>,
+    trace_include: Setting<Vec<String>>,
+    trace_exclude: Setting<Vec<String>>,
 }
 
 impl fmt::Debug for RiphtConfig {
@@ -258,6 +270,8 @@ impl fmt::Debug for RiphtConfig {
             .field("runtime_store", &self.runtime_store.origin)
             .field("address", &self.address.origin)
             .field("workers", &self.workers.origin)
+            .field("trace_include", &self.trace_include.origin)
+            .field("trace_exclude", &self.trace_exclude.origin)
             .finish()
     }
 }
@@ -304,6 +318,16 @@ impl RiphtConfig {
         self.workers.value
     }
 
+    /// Returns the ordered function patterns included in request traces.
+    pub fn trace_includes(&self) -> &[String] {
+        &self.trace_include.value
+    }
+
+    /// Returns the ordered function patterns excluded from request traces.
+    pub fn trace_excludes(&self) -> &[String] {
+        &self.trace_exclude.value
+    }
+
     /// Returns the winning source and overridden-source history for one setting.
     pub fn origin(&self, key: ConfigKey) -> &ConfigOrigin {
         match key {
@@ -312,6 +336,8 @@ impl RiphtConfig {
             ConfigKey::RuntimeStore => &self.runtime_store.origin,
             ConfigKey::Address => &self.address.origin,
             ConfigKey::Workers => &self.workers.origin,
+            ConfigKey::TraceInclude => &self.trace_include.origin,
+            ConfigKey::TraceExclude => &self.trace_exclude.origin,
         }
     }
 
@@ -321,14 +347,18 @@ impl RiphtConfig {
         let front_controller =
             portable_path(&self.front_controller.value, ConfigKey::FrontController)?;
         let runtime_store = portable_path(&self.runtime_store.value, ConfigKey::RuntimeStore)?;
+        let trace_include = toml_string_array(&self.trace_include.value);
+        let trace_exclude = toml_string_array(&self.trace_exclude.value);
 
         Ok(format!(
-            "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n",
+            "[app]\npublic = {}\nfront_controller = {}\n\n[runtime]\nstore = {}\n\n[serve]\naddress = {}\nworkers = {}\n\n[serve.trace]\ninclude = {}\nexclude = {}\n",
             Value::from(public),
             Value::from(front_controller),
             Value::from(runtime_store),
             Value::from(self.address.value.as_str()),
             self.workers.value,
+            trace_include,
+            trace_exclude,
         ))
     }
 }
@@ -443,6 +473,8 @@ impl ConfigBuilder {
             runtime_store_path,
             address: settings.address,
             workers: settings.workers,
+            trace_include: settings.trace_include,
+            trace_exclude: settings.trace_exclude,
         })
     }
 }
@@ -453,6 +485,8 @@ struct Settings {
     runtime_store: Setting<PathBuf>,
     address: Setting<String>,
     workers: Setting<NonZeroU32>,
+    trace_include: Setting<Vec<String>>,
+    trace_exclude: Setting<Vec<String>>,
 }
 
 impl Default for Settings {
@@ -463,6 +497,8 @@ impl Default for Settings {
             runtime_store: Setting::new(PathBuf::from(".ripht/runtime/default")),
             address: Setting::new(String::from("127.0.0.1:8080")),
             workers: Setting::new(NonZeroU32::MIN),
+            trace_include: Setting::new(Vec::new()),
+            trace_exclude: Setting::new(Vec::new()),
         }
     }
 }
@@ -477,6 +513,8 @@ impl Settings {
                 FileValue::RuntimeStore(value) => self.set_runtime_store(value, site)?,
                 FileValue::Address(value) => self.set_address(value, site)?,
                 FileValue::Workers(value) => self.set_workers(value, site)?,
+                FileValue::TraceInclude(value) => self.set_trace_include(value, site)?,
+                FileValue::TraceExclude(value) => self.set_trace_exclude(value, site)?,
             }
         }
 
@@ -511,6 +549,14 @@ impl Settings {
                         .parse()
                         .map_err(|_| invalid(ConfigKey::Workers, &site))?;
                     self.set_workers(workers, site)?;
+                }
+                ConfigKey::TraceInclude => {
+                    let patterns = environment_patterns(value, key, &site)?;
+                    self.set_trace_include(patterns, site)?;
+                }
+                ConfigKey::TraceExclude => {
+                    let patterns = environment_patterns(value, key, &site)?;
+                    self.set_trace_exclude(patterns, site)?;
                 }
             }
         }
@@ -547,7 +593,13 @@ impl Settings {
             self.set_address(value, site.clone())?;
         }
         if let Some(value) = overrides.workers {
-            self.set_workers(value, site)?;
+            self.set_workers(value, site.clone())?;
+        }
+        if let Some(value) = overrides.trace_include {
+            self.set_trace_include(value, site.clone())?;
+        }
+        if let Some(value) = overrides.trace_exclude {
+            self.set_trace_exclude(value, site)?;
         }
 
         Ok(())
@@ -606,6 +658,30 @@ impl Settings {
         Ok(())
     }
 
+    fn set_trace_include(
+        &mut self,
+        value: Vec<String>,
+        site: ConfigSourceSite,
+    ) -> Result<(), ConfigError> {
+        if !valid_trace_patterns(&value) {
+            return Err(invalid(ConfigKey::TraceInclude, &site));
+        }
+        self.trace_include.replace(value, site);
+        Ok(())
+    }
+
+    fn set_trace_exclude(
+        &mut self,
+        value: Vec<String>,
+        site: ConfigSourceSite,
+    ) -> Result<(), ConfigError> {
+        if !valid_trace_patterns(&value) {
+            return Err(invalid(ConfigKey::TraceExclude, &site));
+        }
+        self.trace_exclude.replace(value, site);
+        Ok(())
+    }
+
     fn validate_paths(&self) -> Result<(), ConfigError> {
         let script = if self.public.value == Path::new(".") {
             Some(self.front_controller.value.as_path())
@@ -636,6 +712,8 @@ enum FileValue {
     RuntimeStore(PathBuf),
     Address(String),
     Workers(u32),
+    TraceInclude(Vec<String>),
+    TraceExclude(Vec<String>),
 }
 
 fn parse_file(contents: &str, path: &Path) -> Result<Vec<FileSetting>, ConfigError> {
@@ -674,6 +752,15 @@ fn parse_section(
             .span()
             .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
             .map(|span| locate(contents, span.start));
+        if section == "serve" && name == "trace" {
+            let trace = item.as_table().ok_or_else(|| ConfigError::InvalidSection {
+                file: path.to_path_buf(),
+                location,
+            })?;
+            parse_trace_section(trace, contents, path, settings)?;
+            continue;
+        }
+
         let key = match (section, name) {
             ("app", "public") => ConfigKey::Public,
             ("app", "front_controller") => ConfigKey::FrontController,
@@ -701,11 +788,65 @@ fn parse_section(
                 let number = item.as_integer().ok_or_else(|| invalid(key, &source))?;
                 FileValue::Workers(u32::try_from(number).map_err(|_| invalid(key, &source))?)
             }
+            ConfigKey::TraceInclude | ConfigKey::TraceExclude => {
+                unreachable!("trace patterns are parsed from the nested trace table")
+            }
         };
         settings.push(FileSetting { value, location });
     }
 
     Ok(())
+}
+
+fn parse_trace_section(
+    table: &Table,
+    contents: &str,
+    path: &Path,
+    settings: &mut Vec<FileSetting>,
+) -> Result<(), ConfigError> {
+    for (name, item) in table.iter() {
+        let location = item
+            .span()
+            .or_else(|| table.get_key_value(name).and_then(|(key, _)| key.span()))
+            .map(|span| locate(contents, span.start));
+        let key = match name {
+            "include" => ConfigKey::TraceInclude,
+            "exclude" => ConfigKey::TraceExclude,
+            _ => {
+                return Err(ConfigError::UnknownKey {
+                    file: path.to_path_buf(),
+                    location: key_location(table, name, contents),
+                });
+            }
+        };
+        let source = ConfigSourceSite::file(path, location);
+        let value = string_array_item(item, key, &source)?;
+        let value = match key {
+            ConfigKey::TraceInclude => FileValue::TraceInclude(value),
+            ConfigKey::TraceExclude => FileValue::TraceExclude(value),
+            _ => unreachable!("trace table accepts only trace pattern keys"),
+        };
+        settings.push(FileSetting { value, location });
+    }
+
+    Ok(())
+}
+
+fn string_array_item(
+    item: &Item,
+    key: ConfigKey,
+    source: &ConfigSourceSite,
+) -> Result<Vec<String>, ConfigError> {
+    item.as_array()
+        .ok_or_else(|| invalid(key, source))?
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| invalid(key, source))
+        })
+        .collect()
 }
 
 fn string_item<'a>(
@@ -752,8 +893,31 @@ fn environment_key(name: &OsStr) -> Option<ConfigKey> {
         "RIPHT_RUNTIME_STORE" => Some(ConfigKey::RuntimeStore),
         "RIPHT_SERVE_ADDRESS" => Some(ConfigKey::Address),
         "RIPHT_SERVE_WORKERS" => Some(ConfigKey::Workers),
+        "RIPHT_SERVE_TRACE_INCLUDE" => Some(ConfigKey::TraceInclude),
+        "RIPHT_SERVE_TRACE_EXCLUDE" => Some(ConfigKey::TraceExclude),
         _ => None,
     }
+}
+
+fn environment_patterns(
+    value: OsString,
+    key: ConfigKey,
+    source: &ConfigSourceSite,
+) -> Result<Vec<String>, ConfigError> {
+    let value = os_string(value, key, source)?;
+    serde_json::from_str(&value).map_err(|_| invalid(key, source))
+}
+
+fn valid_trace_patterns(patterns: &[String]) -> bool {
+    patterns
+        .iter()
+        .all(|pattern| !pattern.is_empty() && !pattern.contains('\0'))
+}
+
+fn toml_string_array(patterns: &[String]) -> toml_edit::Array {
+    let mut values = toml_edit::Array::new();
+    values.extend(patterns.iter().map(String::as_str));
+    values
 }
 
 fn valid_relative_path(path: &Path) -> bool {

@@ -51,12 +51,18 @@ use serde::{Deserialize, Serialize};
 mod private_php_worker {
 
     use super::DemoInit;
-    use ripht_php_sapi::RiphtSapi;
+    use ripht_php_sapi::{RiphtSapi, SapiConfig};
     use ripht_php_worker::{
         PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
+        trace_observer_requested,
     };
 
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
+        RiphtSapi::configure(
+            SapiConfig::new()
+                .sapi_name("embed")
+                .function_tracing(trace_observer_requested()),
+        )?;
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
         PhpWorker::new(|_init: DemoInit| {

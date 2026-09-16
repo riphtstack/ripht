@@ -28,14 +28,18 @@ use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use super::slot::{
-    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, finish_slot, run_slot,
+    OwnedChild, SharedChild, SlotCommand, SlotEvent, SlotExit, TRACE_CONFIGURATION_TIMEOUT,
+    finish_slot, run_slot,
 };
 use super::{
-    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
+    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome,
+    TraceConfiguration, TraceSelection, Work,
 };
 use crate::access::AccessObserver;
-use crate::pool::FailedSpawnOwnership;
-use crate::runtime::{ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand};
+use crate::pool::{ConfigurationFailureAction, FailedSpawnOwnership};
+use crate::runtime::{
+    ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
+};
 #[cfg(test)]
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::worker_memory::{
@@ -79,6 +83,10 @@ impl StopSendError {
 }
 
 pub(super) enum ControlCommand {
+    ConfigureTrace {
+        selection: TraceSelection,
+        result: oneshot::Sender<Result<u64, RuntimeError>>,
+    },
     RequestShutdown {
         request: ShutdownRequest,
         result: oneshot::Sender<Result<ControlSnapshot, RuntimeError>>,
@@ -277,6 +285,7 @@ struct SupervisorRuntime<I, P> {
     status_tx: watch::Sender<HostStatus>,
     capacity: Arc<AdmissionCapacity>,
     slots: BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
+    trace_configurators: BTreeMap<IdentityKey, WorkerTraceConfigurator>,
     slot_tasks: JoinSet<SlotExit>,
     slot_owners: BTreeMap<u32, SharedChild>,
     task_slots: HashMap<tokio::task::Id, u32>,
@@ -293,6 +302,7 @@ struct SupervisorRuntime<I, P> {
     shutdown_waiters: Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
     completed_shutdown: Option<ShutdownCompletion>,
     abandoned_request_ids: Vec<u64>,
+    trace_configuration: Option<TraceConfiguration>,
     admission_open: bool,
     maintenance_open: bool,
     control_open: bool,
@@ -404,6 +414,7 @@ where
         let mut slot_tasks = JoinSet::new();
         let mut slot_owners = BTreeMap::new();
         let mut task_slots = HashMap::new();
+        let mut trace_configurators = BTreeMap::new();
         for (slot_id, child) in children {
             let (slot_tx, slot_rx) = mpsc::channel(1);
             let Some(command) = self.commands.get(&slot_id).cloned() else {
@@ -413,6 +424,7 @@ where
                 return;
             };
 
+            trace_configurators.insert(child.identity().into(), child.trace_configurator());
             let owner = Arc::new(Mutex::new(Some(OwnedChild::Ready(child))));
             let task = slot_tasks.spawn(run_slot(
                 slot_id,
@@ -451,6 +463,7 @@ where
             status_tx: self.status_tx,
             capacity: self.capacity,
             slots,
+            trace_configurators,
             slot_tasks,
             slot_owners,
             task_slots,
@@ -467,6 +480,7 @@ where
             shutdown_waiters: Vec::new(),
             completed_shutdown: None,
             abandoned_request_ids: Vec::new(),
+            trace_configuration: None,
             admission_open: true,
             maintenance_open: true,
             control_open: true,
@@ -519,7 +533,7 @@ where
 
         tokio::select! {
             biased;
-            command = self.control_rx.recv(), if self.control_open => self.handle_control(command),
+            command = self.control_rx.recv(), if self.control_open => self.handle_control(command).await,
             event = self.event_rx.recv(), if self.event_open => self.handle_event_message(event).await,
             joined = self.slot_tasks.join_next_with_id(), if !self.slot_tasks.is_empty() => {
                 self.handle_joined_slot(joined).await;
@@ -589,8 +603,12 @@ where
         started.checked_add(timeout)
     }
 
-    fn handle_control(&mut self, command: Option<ControlCommand>) {
+    async fn handle_control(&mut self, command: Option<ControlCommand>) {
         match command {
+            Some(ControlCommand::ConfigureTrace { selection, result }) => {
+                let configured = self.configure_trace(selection).await;
+                let _ = result.send(configured);
+            }
             Some(ControlCommand::RequestShutdown { request, result }) => {
                 let snapshot = self.transition_shutdown(request);
                 let _ = result.send(snapshot);
@@ -603,6 +621,128 @@ where
                 }
             }
             None => self.control_open = false,
+        }
+    }
+
+    async fn configure_trace(&mut self, selection: TraceSelection) -> Result<u64, RuntimeError> {
+        let generation = self.trace_configuration.as_ref().map_or(Ok(1), |current| {
+            current
+                .generation
+                .checked_add(1)
+                .ok_or(RuntimeError::TraceSelectionGenerationExhausted)
+        })?;
+        let configuration = TraceConfiguration::new(generation, selection)?;
+
+        let deliveries = self
+            .pool
+            .status()
+            .filter(|status| {
+                matches!(
+                    status.state,
+                    WorkerState::Idle | WorkerState::Leased | WorkerState::Draining
+                )
+            })
+            .filter_map(|status| {
+                NonZeroU32::new(status.pid?).map(|pid| {
+                    (
+                        WorkerIdentity::new(status.slot_id, status.generation, pid),
+                        status.state,
+                    )
+                })
+            })
+            .map(|(identity, _state)| {
+                configuration
+                    .encoded_for(identity)
+                    .map(|bytes| (identity, bytes))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // From this point the desired generation is valid and durable even if
+        // one live worker disappears during fanout. Replacements replay it;
+        // the result below names every slot that did not confirm delivery.
+        self.trace_configuration = Some(configuration);
+
+        let mut failed = Vec::new();
+        let mut deliveries_in_progress = JoinSet::new();
+        for (identity, bytes) in deliveries {
+            let Some(configurator) = self.trace_configurators.get(&identity.into()).cloned() else {
+                failed.push(identity);
+                continue;
+            };
+            deliveries_in_progress.spawn(async move {
+                let result = tokio::time::timeout(
+                    TRACE_CONFIGURATION_TIMEOUT,
+                    configurator.configure(identity, generation, bytes),
+                )
+                .await
+                .unwrap_or_else(|_| {
+                    Err(RuntimeError::TraceSelectionDelivery {
+                        generation,
+                        failed_slots: vec![identity.slot_id()],
+                    })
+                });
+
+                (identity, result)
+            });
+        }
+        while let Some(delivery) = deliveries_in_progress.join_next().await {
+            match delivery {
+                Ok((_identity, Ok(()))) => {}
+                Ok((identity, Err(_))) => failed.push(identity),
+                Err(_) => failed.extend(
+                    self.pool
+                        .status()
+                        .filter_map(|status| {
+                            NonZeroU32::new(status.pid?).map(|pid| {
+                                WorkerIdentity::new(status.slot_id, status.generation, pid)
+                            })
+                        })
+                        .filter(|identity| {
+                            self.trace_configurators.contains_key(&(*identity).into())
+                        }),
+                ),
+            }
+        }
+
+        failed.sort_unstable_by_key(|identity| identity.slot_id());
+        failed.dedup_by_key(|identity| identity.slot_id());
+        self.quarantine_trace_delivery_failures(&failed).await;
+        let failed_slots = failed
+            .iter()
+            .map(|identity| identity.slot_id())
+            .collect::<Vec<_>>();
+        if !failed_slots.is_empty() {
+            return Err(RuntimeError::TraceSelectionDelivery {
+                generation,
+                failed_slots,
+            });
+        }
+
+        Ok(generation)
+    }
+
+    async fn quarantine_trace_delivery_failures(&mut self, failed: &[WorkerIdentity]) {
+        for identity in failed {
+            let Ok(action) = self.pool.trace_configuration_failed(*identity) else {
+                continue;
+            };
+            if action == ConfigurationFailureAction::Deferred {
+                continue;
+            }
+            let Some(operation) = self.operations.next() else {
+                self.enforce_operation_capacity();
+                continue;
+            };
+            let intent = StopIntent {
+                operation,
+                expected: *identity,
+                grace: Duration::ZERO,
+                exit: WorkerExit::Recycle,
+            };
+            if let Err(error) = send_stop(intent, &self.slots, &mut self.stopping).await {
+                let _ = self.pool.stop_failed(*identity);
+                error.record(intent, &mut self.stop_failures);
+            }
         }
     }
 
@@ -664,6 +804,7 @@ where
             &self.slots,
             &self.stopping,
             &mut self.pending_spawns,
+            self.trace_configuration.as_ref(),
         );
         self.observe_worker_memory().await;
         schedule(
@@ -1053,8 +1194,103 @@ where
     }
 
     async fn handle_slot_event(&mut self, event: SlotEvent<P>) {
+        if let SlotEvent::Spawned {
+            identity,
+            trace_generation,
+            trace_configurator,
+            ..
+        } = &event
+            && let Some(configuration) = self.trace_configuration.as_ref()
+            && *trace_generation != Some(configuration.generation)
+        {
+            let synchronized = async {
+                let bytes = configuration.encoded_for(*identity)?;
+                tokio::time::timeout(
+                    TRACE_CONFIGURATION_TIMEOUT,
+                    trace_configurator.configure(*identity, configuration.generation, bytes),
+                )
+                .await
+                .map_err(|_| RuntimeError::TraceSelectionDelivery {
+                    generation: configuration.generation,
+                    failed_slots: vec![identity.slot_id()],
+                })?
+            }
+            .await;
+
+            if let Err(error) = synchronized {
+                let selection_generation = configuration.generation;
+                tracing::warn!(
+                    target: "ripht::trace",
+                    event = "trace.selection_spawn_sync_failed",
+                    slot_id = identity.slot_id(),
+                    worker_generation = identity.generation().get(),
+                    pid = identity.pid().get(),
+                    selection_generation,
+                    error = %error,
+                );
+                let spawn_operation = match &event {
+                    SlotEvent::Spawned { operation, .. } => *operation,
+                    _ => unreachable!("spawn sync applies only to spawned events"),
+                };
+                handle_spawn_failed(
+                    SpawnFailedEvent {
+                        operation: spawn_operation,
+                        slot_id: identity.slot_id(),
+                        generation: identity.generation(),
+                        error,
+                        child_retained: true,
+                        retained: Some(*identity),
+                    },
+                    &mut self.pool,
+                    &mut self.pending_spawns,
+                    &mut self.stop_failures,
+                );
+                if let Some(operation) = self.operations.next() {
+                    let intent = StopIntent {
+                        operation,
+                        expected: *identity,
+                        grace: Duration::ZERO,
+                        exit: WorkerExit::Recycle,
+                    };
+                    if !matches!(
+                        tokio::time::timeout(
+                            TRACE_CONFIGURATION_TIMEOUT,
+                            send_stop(intent, &self.slots, &mut self.stopping),
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        // Closing the sole supervisor sender makes the slot
+                        // actor leave its command loop. `finish_slot` then
+                        // stops and reaps the exact child before the actor can
+                        // join and the supervisor can create a replacement.
+                        self.slots.remove(&identity.slot_id());
+                    }
+                } else {
+                    self.slots.remove(&identity.slot_id());
+                    self.enforce_operation_capacity();
+                }
+                self.capacity.reconcile(self.pool.unavailable_workers());
+                publish_status_if_changed(&self.status_tx, &self.pool);
+                return;
+            }
+        }
         let spawned = match &event {
-            SlotEvent::Spawned { identity, .. } => Some(*identity),
+            SlotEvent::Spawned {
+                identity,
+                trace_configurator,
+                ..
+            } => Some((*identity, trace_configurator.clone())),
+            _ => None,
+        };
+        let retired = match &event {
+            SlotEvent::RequestFinished {
+                identity,
+                child_live: false,
+                ..
+            }
+            | SlotEvent::Stopped { identity, .. }
+            | SlotEvent::Exited { identity, .. } => Some(*identity),
             _ => None,
         };
         let mut accepted_spawn = None;
@@ -1075,8 +1311,17 @@ where
             &mut directive,
         )
         .await;
-        if spawned == accepted_spawn
+        if let Some(identity) = retired {
+            self.trace_configurators.remove(&identity.into());
+        }
+        if spawned.as_ref().map(|(identity, _)| *identity) == accepted_spawn
             && let Some(identity) = accepted_spawn
+            && let Some((_, configurator)) = spawned
+        {
+            self.trace_configurators
+                .insert(identity.into(), configurator);
+        }
+        if let Some(identity) = accepted_spawn
             && let Some(sampler) = self.memory_sampler.as_mut()
         {
             let _ = sampler.register(&[identity]);
@@ -1088,6 +1333,8 @@ where
     }
 
     fn handle_slot_exit(&mut self, mut exit: SlotExit) {
+        self.trace_configurators
+            .retain(|identity, _| identity.slot_id != exit.slot_id);
         if let Some(message) = exit.actor_failure.take() {
             if let Some(operation) = self.operations.next() {
                 self.stop_failures.record(
@@ -1352,6 +1599,8 @@ async fn apply_slot_event<P: Serialize + Send + Sync + 'static>(
         SlotEvent::Spawned {
             operation,
             identity,
+            trace_generation: _,
+            trace_configurator: _,
         } => {
             if handle_spawned(
                 operation,
@@ -1678,6 +1927,12 @@ async fn handle_request_finished<P>(
                 observer.mark_dispatch_terminal(None);
             }
             let _ = completion.send(Ok(()));
+            if !child_live {
+                if let Ok(exit) = try_record_exit(pool, identity, WorkerExit::Recycle) {
+                    apply_exit(identity.slot_id(), exit, pending_spawns, operations);
+                }
+                return;
+            }
             if matches!(
                 action,
                 CompletionAction::Recycle | CompletionAction::Retire | CompletionAction::Stop
@@ -2000,6 +2255,7 @@ fn flush_pending_spawns<P>(
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     stopping: &BTreeMap<IdentityKey, StopIntent>,
     pending: &mut BTreeMap<u32, SpawnIntent>,
+    trace_configuration: Option<&TraceConfiguration>,
 ) {
     let attempts = pending.values().copied().collect::<Vec<_>>();
     for intent in attempts {
@@ -2012,7 +2268,10 @@ fn flush_pending_spawns<P>(
             let _ = pool.start_failed(slot_id, intent.generation, FailedSpawnOwnership::Reaped);
             continue;
         };
-        match slot.try_send(SlotCommand::Spawn(intent)) {
+        match slot.try_send(SlotCommand::Spawn {
+            intent,
+            trace_configuration: trace_configuration.cloned(),
+        }) {
             Ok(()) => {
                 if let Some(pending) = pending.get_mut(&slot_id)
                     && pending.operation == intent.operation

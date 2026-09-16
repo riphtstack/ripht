@@ -35,7 +35,9 @@ use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use ripht_php_sapi::{ResponseHeader, ResponseSink, RiphtSapi, SinkResult, TracePatterns};
+use ripht_php_sapi::{
+    ResponseHeader, ResponseSink, RiphtSapi, SinkResult, TraceError, TracePatterns,
+};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
@@ -63,6 +65,18 @@ pub use ripht_php_protocol::WORKER_ENV;
 /// Versioned so a host and a worker from different builds refuse each other at
 /// the environment rather than midway through a handshake.
 pub use ripht_php_protocol::WORKER_TOKEN;
+
+/// Reports whether the host requested trace-observer registration for this
+/// worker process.
+///
+/// A bootstrap must consult this before its first [`RiphtSapi::instance`]
+/// call and pass the result to
+/// [`ripht_php_sapi::SapiConfig::function_tracing`].
+#[must_use]
+pub fn trace_observer_requested() -> bool {
+    std::env::var_os(ripht_php_protocol::WORKER_TRACE_ENV)
+        .is_some_and(|value| value == ripht_php_protocol::WORKER_TRACE_TOKEN)
+}
 
 /// Private descriptor carrying PHP application stdout into the worker.
 ///
@@ -253,22 +267,28 @@ where
             // Ending the worker over any of them answers its whole queue
             // `WorkerUnavailable`, and the host resends the same selection to
             // the replacement, so the second worker dies the same way. The
-            // previous selection stays in force instead.
+            // rejected selection is cleared and tracing is disarmed. This
+            // matches the SAPI's all-or-nothing pattern contract without
+            // pretending that the refused generation took effect.
             //
-            // The protocol carries no frame for a worker to tell a host that a
-            // selection was refused, and that gap is real. It is not a reason
-            // to stay silent: stderr remains a dedicated diagnostic stream, so
-            // a refusal written there reaches the host without entering the
-            // application stdout or response-frame channels. An operator
-            // watching traces that never appear can then find out why instead
-            // of inferring it.
-            if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)?
-                && let Err(refused) = apply_trace_selection(&engine.sapi, selection)
-            {
-                eprintln!(
-                    "[ripht-worker] trace selection refused, previous selection still in \
-                     force: {refused}"
-                );
+            // The refusal frame belongs to this request boundary but not its
+            // response lifecycle. The host validates and consumes it before
+            // forwarding response frames, so the request and worker continue.
+            if let Some(selection) = input.take_trace_selection().map_err(WorkerError::Input)? {
+                let generation = selection.generation;
+
+                if let Err(error) = apply_trace_selection(&engine.sapi, selection) {
+                    write_frame(
+                        &mut output,
+                        &ripht_php_protocol::WorkerResponseFrame::TraceSelectionRefused {
+                            request_id: request.request_id(),
+                            identity: request.identity(),
+                            generation,
+                            refusal: trace_selection_refusal(error),
+                        },
+                    )
+                    .map_err(|error| WorkerError::Response(error.into()))?;
+                }
             }
 
             let request_id = request.request_id();
@@ -358,7 +378,30 @@ fn apply_trace_selection(
         patterns = patterns.exclude(pattern);
     }
 
-    sapi.set_trace_patterns(&patterns)
+    match sapi.set_trace_patterns(&patterns) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            // The public SAPI clears a refused pattern set. Disarm as well so
+            // this worker emits no empty trace for the rejected generation.
+            let _ = sapi.clear_trace_patterns();
+            Err(error)
+        }
+    }
+}
+
+fn trace_selection_refusal(error: TraceError) -> ripht_php_protocol::TraceSelectionRefusal {
+    use ripht_php_protocol::TraceSelectionRefusal;
+
+    match error {
+        TraceError::NotRegistered => TraceSelectionRefusal::ObserverNotRegistered,
+        TraceError::InvalidPattern(pattern) => TraceSelectionRefusal::InvalidPattern { pattern },
+        TraceError::TooManyPatterns { max } => TraceSelectionRefusal::TooManyPatterns {
+            maximum: u32::try_from(max).unwrap_or(u32::MAX),
+        },
+        error => TraceSelectionRefusal::EngineUnavailable {
+            detail: error.to_string(),
+        },
+    }
 }
 
 /// A request the worker could not turn into an execution is answered, not fatal.
@@ -545,6 +588,59 @@ mod tests {
         unsafe {
             std::env::remove_var(WORKER_ENV);
         }
+    }
+
+    #[test]
+    fn only_the_exact_trace_token_requests_observer_registration() {
+        // The value is a constant capability request in the host's hermetic
+        // worker environment. It may remain present after this read: exposing
+        // it to PHP grants no authority, and avoiding process-environment
+        // mutation keeps this safe if a consumer starts helper threads before
+        // its engine bootstrap.
+        // SAFETY: single-threaded test, and no other test reads this private
+        // worker-only variable.
+        unsafe {
+            std::env::remove_var(ripht_php_protocol::WORKER_TRACE_ENV);
+        }
+        assert!(!trace_observer_requested());
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(ripht_php_protocol::WORKER_TRACE_ENV, "yes");
+        }
+        assert!(!trace_observer_requested());
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::set_var(
+                ripht_php_protocol::WORKER_TRACE_ENV,
+                ripht_php_protocol::WORKER_TRACE_TOKEN,
+            );
+        }
+        assert!(trace_observer_requested());
+
+        // SAFETY: as above.
+        unsafe {
+            std::env::remove_var(ripht_php_protocol::WORKER_TRACE_ENV);
+        }
+    }
+
+    #[test]
+    fn trace_refusals_keep_stable_wire_classes() {
+        assert_eq!(
+            trace_selection_refusal(TraceError::NotRegistered),
+            ripht_php_protocol::TraceSelectionRefusal::ObserverNotRegistered
+        );
+        assert_eq!(
+            trace_selection_refusal(TraceError::InvalidPattern("bad".to_string())),
+            ripht_php_protocol::TraceSelectionRefusal::InvalidPattern {
+                pattern: "bad".to_string(),
+            }
+        );
+        assert_eq!(
+            trace_selection_refusal(TraceError::TooManyPatterns { max: 64 }),
+            ripht_php_protocol::TraceSelectionRefusal::TooManyPatterns { maximum: 64 }
+        );
     }
 
     /// Each class maps to the status a host would send for it.

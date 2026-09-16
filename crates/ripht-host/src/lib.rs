@@ -96,7 +96,7 @@ pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedPro
 pub use host::{
     HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
     PhpMessageLevel, PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter,
-    SharedHostRuntime, ShutdownOutcome,
+    SharedHostRuntime, ShutdownOutcome, TraceSelection,
 };
 pub use http::{
     DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,

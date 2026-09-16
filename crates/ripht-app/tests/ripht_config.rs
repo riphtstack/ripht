@@ -32,6 +32,8 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
     );
     assert_eq!(defaults.address(), "127.0.0.1:8080");
     assert_eq!(defaults.workers().get(), 1);
+    assert!(defaults.trace_includes().is_empty());
+    assert!(defaults.trace_excludes().is_empty());
     assert_eq!(
         defaults.origin(ConfigKey::Public).winner.source,
         ConfigSource::Default
@@ -59,6 +61,128 @@ fn defaults_and_file_discovery_keep_path_bases_distinct() {
             column: 10
         })
     );
+}
+
+#[test]
+fn trace_patterns_preserve_order_and_all_five_sources() {
+    let root = tempfile::tempdir().expect("root");
+    fs::write(
+        root.path().join("ripht.toml"),
+        "[serve.trace]\ninclude = ['File\\\\First', 'File\\\\Second']\nexclude = ['File\\\\Hidden']\n",
+    )
+    .expect("config");
+
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .environment([
+            pair(
+                "RIPHT_SERVE_TRACE_INCLUDE",
+                r#"["Environment\\First","Environment\\Second"]"#,
+            ),
+            pair("RIPHT_SERVE_TRACE_EXCLUDE", r#"["Environment\\Hidden"]"#),
+        ])
+        .cli(ConfigOverrides {
+            trace_include: Some(vec!["Cli\\First".to_string(), "Cli\\Second".to_string()]),
+            trace_exclude: Some(vec!["Cli\\Hidden".to_string()]),
+            ..ConfigOverrides::default()
+        })
+        .builder(ConfigOverrides {
+            trace_include: Some(vec![
+                "Builder\\First".to_string(),
+                "Builder\\Second".to_string(),
+            ]),
+            trace_exclude: Some(vec!["Builder\\Hidden".to_string()]),
+            ..ConfigOverrides::default()
+        })
+        .build()
+        .expect("trace precedence");
+
+    assert_eq!(
+        config.trace_includes(),
+        ["Builder\\First", "Builder\\Second"]
+    );
+    assert_eq!(config.trace_excludes(), ["Builder\\Hidden"]);
+    for key in [ConfigKey::TraceInclude, ConfigKey::TraceExclude] {
+        assert_eq!(config.origin(key).winner.source, ConfigSource::Builder);
+        assert_eq!(
+            config
+                .origin(key)
+                .overridden
+                .iter()
+                .map(|site| site.source)
+                .collect::<Vec<_>>(),
+            [
+                ConfigSource::Default,
+                ConfigSource::File,
+                ConfigSource::Environment,
+                ConfigSource::Cli,
+            ]
+        );
+    }
+}
+
+#[test]
+fn explicit_empty_trace_lists_clear_lower_precedence_patterns() {
+    let root = tempfile::tempdir().expect("root");
+    fs::write(
+        root.path().join("ripht.toml"),
+        "[serve.trace]\ninclude = ['App\\\\*']\nexclude = ['App\\\\Hidden::*']\n",
+    )
+    .expect("config");
+
+    let config = ConfigBuilder::new(root.path(), root.path())
+        .builder(ConfigOverrides {
+            trace_include: Some(Vec::new()),
+            trace_exclude: Some(Vec::new()),
+            ..ConfigOverrides::default()
+        })
+        .build()
+        .expect("clear trace selection");
+
+    assert!(config.trace_includes().is_empty());
+    assert!(config.trace_excludes().is_empty());
+    assert_eq!(
+        config.origin(ConfigKey::TraceInclude).winner.source,
+        ConfigSource::Builder
+    );
+    assert_eq!(
+        config.origin(ConfigKey::TraceExclude).winner.source,
+        ConfigSource::Builder
+    );
+}
+
+#[test]
+fn malformed_trace_patterns_fail_without_exposing_values() {
+    let root = tempfile::tempdir().expect("root");
+    let config_path = root.path().join("ripht.toml");
+    fs::write(&config_path, "[serve.trace]\ninclude = ['valid', 7]\n").expect("config");
+
+    let error = ConfigBuilder::new(root.path(), root.path())
+        .build()
+        .expect_err("mixed trace array must fail");
+    assert!(matches!(
+        error,
+        ConfigError::InvalidValue {
+            key: ConfigKey::TraceInclude,
+            ..
+        }
+    ));
+
+    fs::remove_file(config_path).expect("remove config");
+    let error = ConfigBuilder::new(root.path(), root.path())
+        .environment([pair(
+            "RIPHT_SERVE_TRACE_EXCLUDE",
+            r#"["private-pattern",7]"#,
+        )])
+        .build()
+        .expect_err("mixed environment array must fail");
+    assert!(matches!(
+        error,
+        ConfigError::InvalidValue {
+            key: ConfigKey::TraceExclude,
+            ..
+        }
+    ));
+    assert!(!format!("{error:?} {error}").contains("private-pattern"));
 }
 
 #[test]
@@ -347,6 +471,11 @@ fn serialization_omits_local_roots_and_provenance() {
     let invocation = tempfile::tempdir().expect("invocation");
     let config = ConfigBuilder::new(root.path(), invocation.path())
         .environment([pair("RIPHT_SERVE_ADDRESS", "localhost:9090")])
+        .builder(ConfigOverrides {
+            trace_include: Some(vec!["App\\*".to_string(), "Domain\\Service::*".to_string()]),
+            trace_exclude: Some(vec!["App\\Hidden::*".to_string()]),
+            ..ConfigOverrides::default()
+        })
         .build()
         .expect("config");
     let serialized = config.to_toml_string().expect("portable TOML");
@@ -356,12 +485,15 @@ fn serialization_omits_local_roots_and_provenance() {
     assert!(!serialized.contains(&root.path().display().to_string()));
     assert!(!serialized.contains(&invocation.path().display().to_string()));
     assert!(!format!("{config:?}").contains("localhost:9090"));
+    assert!(!format!("{config:?}").contains("Domain\\Service"));
 
     fs::write(root.path().join("ripht.toml"), &serialized).expect("round-trip TOML");
     let reloaded = ConfigBuilder::new(root.path(), invocation.path())
         .build()
         .expect("serialized config is valid");
     assert_eq!(reloaded.address(), "localhost:9090");
+    assert_eq!(reloaded.trace_includes(), ["App\\*", "Domain\\Service::*"]);
+    assert_eq!(reloaded.trace_excludes(), ["App\\Hidden::*"]);
 
     let absolute = ConfigBuilder::new(root.path(), invocation.path())
         .builder(ConfigOverrides {

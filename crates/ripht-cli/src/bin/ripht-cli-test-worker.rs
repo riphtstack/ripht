@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::num::NonZeroU32;
+use std::path::Path;
 use std::time::Duration;
 
 use ripht_php_protocol::{
@@ -36,13 +37,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     while let Some(frame) = read_frame::<WorkerInputFrame<PhpRequestFrame>>(&mut input)? {
-        let WorkerInputFrame::Request {
-            request_id,
-            payload,
-            ..
-        } = frame
-        else {
-            continue;
+        let (request_id, payload) = match frame {
+            WorkerInputFrame::Configure {
+                generation,
+                include,
+                exclude,
+                ..
+            } => {
+                record_trace_selection(generation, &include, &exclude)?;
+                continue;
+            }
+            WorkerInputFrame::Request {
+                request_id,
+                payload,
+                ..
+            } => (request_id, payload),
+            _ => continue,
         };
         let path = payload.request_uri();
 
@@ -93,6 +103,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         output.flush()?;
     }
+
+    Ok(())
+}
+
+fn record_trace_selection(
+    generation: u64,
+    include: &[String],
+    exclude: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(marker) = std::env::var_os("RIPHT_TEST_TRACE_CONFIG_MARKER") else {
+        return Ok(());
+    };
+    let marker = Path::new(&marker);
+    let record = serde_json::json!({
+        "generation": generation,
+        "include": include,
+        "exclude": exclude,
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(marker)?;
+
+    serde_json::to_writer(&mut file, &record)?;
+    file.write_all(b"\n")?;
+    file.flush()?;
 
     Ok(())
 }

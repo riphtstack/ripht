@@ -16,7 +16,7 @@ use ripht_host::{
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionControl, ExecutionOptions, ExecutionReport, ResponseHeader, ResponseSink,
-    RiphtSapi, SinkResult,
+    RiphtSapi, SapiConfig, SinkResult,
 };
 use ripht_php_worker::{
     PhpRequestFrame, PhpWorker, ShutdownRelay, WorkerAbortReason, WorkerControlAction,
@@ -725,6 +725,11 @@ where
 }
 
 fn worker() -> Result<(), Box<dyn std::error::Error>> {
+    RiphtSapi::configure(
+        SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(ripht_php_worker::trace_observer_requested()),
+    )?;
     // The same loop the engine ships, so this exercises what production runs
     // rather than a second implementation that happens to agree with it.
     PhpWorker::new(|_init: TestInit| {

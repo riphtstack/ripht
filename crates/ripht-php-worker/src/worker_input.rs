@@ -47,6 +47,8 @@ struct RequestRegistry {
 /// A trace selection handed from the input reader to the engine thread.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceSelection {
+    /// Monotonic host generation that selected these patterns.
+    pub generation: u64,
     /// Patterns selecting functions to observe.
     pub include: Vec<String>,
     /// Patterns overriding `include`.
@@ -290,7 +292,11 @@ fn apply_frame<T>(
                 .is_none_or(|seen| generation > seen)
             {
                 registry.trace_generation = Some(generation);
-                registry.pending_trace = Some(TraceSelection { include, exclude });
+                registry.pending_trace = Some(TraceSelection {
+                    generation,
+                    include,
+                    exclude,
+                });
             }
             Ok(())
         }

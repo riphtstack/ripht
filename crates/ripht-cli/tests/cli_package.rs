@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
@@ -13,6 +13,59 @@ use ripht::runtime::{
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
+
+#[cfg(unix)]
+struct ExactChild {
+    child: Option<std::process::Child>,
+}
+
+#[cfg(unix)]
+impl ExactChild {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn child_mut(&mut self) -> &mut std::process::Child {
+        self.child.as_mut().expect("live child")
+    }
+
+    fn terminate(&mut self, grace: Duration) -> std::io::Result<std::process::ExitStatus> {
+        let child = self.child_mut();
+        if let Some(status) = child.try_wait()? {
+            self.child = None;
+            return Ok(status);
+        }
+
+        let pid = child.id().to_string();
+        let _ = Command::new("kill").args(["-TERM", &pid]).status();
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            if let Some(status) = self.child_mut().try_wait()? {
+                self.child = None;
+                return Ok(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        self.child_mut().kill()?;
+        let status = self.child_mut().wait()?;
+        self.child = None;
+
+        Ok(status)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ExactChild {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            let _ = self.terminate(Duration::from_secs(2));
+        }
+    }
+}
 
 fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Value {
     assert!(
@@ -138,10 +191,23 @@ fn static_php_archive() -> Vec<u8> {
 }
 
 fn write_bundle(root: &Path) {
-    write_bundle_with_worker_marker(root, None);
+    write_bundle_with_worker_markers(root, None, None, None);
 }
 
 fn write_bundle_with_worker_marker(root: &Path, worker_marker: Option<&Path>) {
+    write_bundle_with_worker_markers(root, worker_marker, None, None);
+}
+
+fn write_bundle_with_trace_markers(root: &Path, observer_marker: &Path, config_marker: &Path) {
+    write_bundle_with_worker_markers(root, None, Some(observer_marker), Some(config_marker));
+}
+
+fn write_bundle_with_worker_markers(
+    root: &Path,
+    worker_marker: Option<&Path>,
+    trace_marker: Option<&Path>,
+    trace_config_marker: Option<&Path>,
+) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -190,10 +256,18 @@ fn write_bundle_with_worker_marker(root: &Path, worker_marker: Option<&Path>) {
         let marker = marker.to_string_lossy().replace('\'', "'\\''");
         format!("echo worker-started >> '{marker}'\n")
     });
+    let trace_line = trace_marker.map_or_else(String::new, |marker| {
+        let marker = marker.to_string_lossy().replace('\'', "'\\''");
+        format!("printf '%s\\n' \"${{RIPHT_WORKER_FUNCTION_TRACING-unset}}\" >> '{marker}'\n")
+    });
+    let trace_config = trace_config_marker.map_or_else(String::new, |marker| {
+        let marker = marker.to_string_lossy().replace('\'', "'\\''");
+        format!("RIPHT_TEST_TRACE_CONFIG_MARKER='{marker}' ")
+    });
     fs::write(
         root.join("worker"),
         format!(
-            "#!/bin/sh\n{marker_line}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.0 exec '{smoke_binary}' --worker normal\n"
+            "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.0 exec '{smoke_binary}' --worker normal\n"
         ),
     )
     .unwrap();
@@ -915,6 +989,101 @@ fn serve_binds_before_starting_workers() {
 
     assert!(!output.status.success());
     assert!(!worker_marker.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    let observer_marker = temp.path().join("trace-observer.log");
+    let config_marker = temp.path().join("trace-config.jsonl");
+    write_bundle_with_trace_markers(&generation, &observer_marker, &config_marker);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+
+    let app = temp.path().join("app");
+    fs::create_dir_all(app.join("public")).unwrap();
+    fs::write(app.join("public/index.php"), "<?php echo 'ok';").unwrap();
+    fs::write(
+        app.join("ripht.toml"),
+        "[runtime]\nstore = '../runtime/default'\n[serve]\naddress = '127.0.0.1:0'\nworkers = 1\n[serve.trace]\ninclude = ['File\\\\First', 'File\\\\Second']\nexclude = ['File\\\\Hidden']\n",
+    )
+    .unwrap();
+
+    let child = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args([
+            "serve",
+            "--trace",
+            "Cli\\First",
+            "--trace",
+            "Cli\\Second",
+            "--trace-exclude",
+            "Cli\\Hidden\\First",
+            "--trace-exclude",
+            "Cli\\Hidden\\Second",
+        ])
+        .arg(&app)
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = ExactChild::new(child);
+    let stderr = child.child_mut().stderr.take().unwrap();
+    let (ready_tx, ready_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if event["event"] == "server.ready"
+                && let Some(address) = event["address"].as_str()
+            {
+                let _ = ready_tx.send(address.to_string());
+                return;
+            }
+        }
+    });
+
+    let address = ready_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("serve did not become ready");
+    let mut request = std::net::TcpStream::connect(address).unwrap();
+    request
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    request
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = Vec::new();
+    request.read_to_end(&mut response).unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+    assert!(response.ends_with(b"ok"));
+
+    assert!(child.terminate(Duration::from_secs(2)).unwrap().success());
+
+    assert_eq!(
+        fs::read_to_string(observer_marker)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["enabled"]
+    );
+    let records = fs::read_to_string(config_marker).unwrap();
+    let records = records
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0]["generation"], 1);
+    assert_eq!(
+        records[0]["include"],
+        serde_json::json!(["Cli\\First", "Cli\\Second"])
+    );
+    assert_eq!(
+        records[0]["exclude"],
+        serde_json::json!(["Cli\\Hidden\\First", "Cli\\Hidden\\Second"])
+    );
 }
 
 #[cfg(unix)]

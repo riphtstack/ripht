@@ -31,7 +31,7 @@ use thiserror::Error;
 pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,
-    is_worker_process,
+    is_worker_process, trace_observer_requested,
 };
 pub use worker_input::{
     CompletedRequest, TraceSelection, WorkerExecution, WorkerInput, WorkerInputError,

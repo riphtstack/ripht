@@ -16,7 +16,8 @@ use super::{
 use crate::access::ObserverLease;
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
 use crate::host::{
-    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome, Work,
+    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome,
+    TraceConfiguration, TraceSelection, Work,
 };
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
@@ -67,6 +68,188 @@ fn memory_policy() -> WorkerMemoryPolicy {
     .expect("memory policy")
 }
 
+#[cfg(unix)]
+fn trace_test_worker(slot_id: u32) -> ChildWorker {
+    use std::process::Stdio;
+
+    let command = WorkerCommand::new(std::path::PathBuf::from("/bin/sleep"))
+        .expect("absolute command")
+        .arg("30");
+    let mut process = tokio::process::Command::new("/bin/sleep");
+    process
+        .arg("30")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    ChildWorker::from_test_child(
+        process.spawn().expect("sleep process"),
+        slot_id,
+        NonZeroU64::MIN,
+        &command,
+    )
+    .expect("trace test worker")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn trace_fanout_attempts_later_slots_and_retains_a_valid_desired_generation() {
+    let count = NonZeroU32::new(3).expect("workers");
+    let config = PoolConfig::builder(WorkerCount::Fixed(count))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::MIN)
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config");
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let mut workers = (0..3).map(trace_test_worker).collect::<Vec<_>>();
+    for worker in &workers {
+        pool.mark_ready(worker.identity()).expect("ready worker");
+    }
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    for worker in [&workers[0], &workers[2]] {
+        runtime
+            .trace_configurators
+            .insert(worker.identity().into(), worker.trace_configurator());
+    }
+
+    let error = runtime
+        .configure_trace(TraceSelection::new(vec!["App\\*".to_string()], Vec::new()))
+        .await
+        .expect_err("middle slot is closed");
+    assert!(matches!(
+        error,
+        RuntimeError::TraceSelectionDelivery {
+            generation: 1,
+            ref failed_slots,
+        } if failed_slots == &[1]
+    ));
+    assert_eq!(
+        workers[0].trace_configurator().pending_generation().await,
+        Some(1)
+    );
+    assert_eq!(
+        workers[2].trace_configurator().pending_generation().await,
+        Some(1)
+    );
+
+    let desired = runtime
+        .trace_configuration
+        .as_ref()
+        .expect("valid desired generation");
+    assert_eq!(desired.generation, 1);
+    assert!(
+        desired
+            .encoded_for(WorkerIdentity::new(
+                1,
+                NonZeroU64::new(2).expect("replacement generation"),
+                NonZeroU32::new(20).expect("replacement pid"),
+            ))
+            .is_ok()
+    );
+    for worker in &mut workers {
+        worker.stop(Duration::ZERO).await.expect("stop worker");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_final_trace_sync_removes_a_starting_worker_from_service() {
+    let config = test_config();
+    let pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let mut worker = trace_test_worker(0);
+    let identity = worker.identity();
+    let trace_configurator = worker.trace_configurator();
+    worker
+        .stop(Duration::ZERO)
+        .await
+        .expect("close trace writer");
+    let operation = OperationId(1);
+    runtime.pending_spawns.insert(
+        0,
+        SpawnIntent {
+            operation,
+            slot_id: 0,
+            generation: NonZeroU64::MIN,
+            dispatched: true,
+        },
+    );
+    runtime.trace_configuration = Some(
+        TraceConfiguration::new(
+            2,
+            TraceSelection::new(vec!["App\\*".to_string()], Vec::new()),
+        )
+        .expect("trace configuration"),
+    );
+    let (closed, receiver) = mpsc::channel(1);
+    drop(receiver);
+    runtime.slots.insert(0, closed);
+
+    runtime
+        .handle_slot_event(SlotEvent::Spawned {
+            operation,
+            identity,
+            trace_generation: Some(1),
+            trace_configurator,
+        })
+        .await;
+
+    let status = runtime.pool.status().next().expect("worker status");
+    assert_eq!(status.state, WorkerState::Unavailable);
+    assert_eq!(status.pid, Some(identity.pid().get()));
+    assert!(!runtime.pending_spawns.contains_key(&0));
+    assert!(!runtime.slots.contains_key(&0));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn draining_worker_receives_trace_selection_before_leasing_queued_work() {
+    let config = test_config();
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let mut worker = trace_test_worker(0);
+    let identity = worker.identity();
+    pool.mark_ready(identity).expect("ready worker");
+    pool.admit(Job {
+        request_id: 7,
+        payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(1)),
+    })
+    .expect("queued work");
+    pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+        .expect("draining pool");
+    assert_eq!(
+        pool.status().next().expect("worker status").state,
+        WorkerState::Draining
+    );
+
+    let (mut runtime, _senders) = deadline_runtime(config, pool);
+    let configurator = worker.trace_configurator();
+    runtime
+        .trace_configurators
+        .insert(identity.into(), configurator.clone());
+
+    assert_eq!(
+        runtime
+            .configure_trace(TraceSelection::new(vec!["App\\*".to_string()], Vec::new()))
+            .await
+            .expect("trace selection"),
+        1
+    );
+    let lease = runtime
+        .pool
+        .lease_next(0)
+        .expect("lease queued work")
+        .expect("queued work");
+    assert_eq!(lease.worker, identity);
+    assert_eq!(lease.job.request_id, 7);
+    assert_eq!(configurator.pending_generation().await, Some(1));
+    worker.stop(Duration::ZERO).await.expect("stop worker");
+}
+
 fn deadline_runtime(
     config: PoolConfig,
     pool: WorkerPool<Work<()>>,
@@ -91,6 +274,7 @@ fn deadline_runtime(
         status_tx,
         capacity: AdmissionCapacity::new(1),
         slots: BTreeMap::new(),
+        trace_configurators: BTreeMap::new(),
         slot_tasks: JoinSet::new(),
         slot_owners: BTreeMap::new(),
         task_slots: HashMap::new(),
@@ -107,6 +291,7 @@ fn deadline_runtime(
         shutdown_waiters: Vec::new(),
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
+        trace_configuration: None,
         admission_open: true,
         maintenance_open: true,
         control_open: true,
@@ -411,6 +596,7 @@ fn runtime_with_real_children(
         status_tx,
         capacity: AdmissionCapacity::new(count.get() as usize + 1),
         slots,
+        trace_configurators: BTreeMap::new(),
         slot_tasks,
         slot_owners,
         task_slots,
@@ -429,6 +615,7 @@ fn runtime_with_real_children(
         shutdown_waiters: Vec::new(),
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
+        trace_configuration: None,
         admission_open: true,
         maintenance_open: true,
         control_open: true,
@@ -1364,6 +1551,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         status_tx,
         capacity: AdmissionCapacity::new(1),
         slots,
+        trace_configurators: BTreeMap::new(),
         slot_tasks: JoinSet::new(),
         slot_owners: BTreeMap::new(),
         task_slots: HashMap::new(),
@@ -1380,6 +1568,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         shutdown_waiters: Vec::new(),
         completed_shutdown: None,
         abandoned_request_ids: Vec::new(),
+        trace_configuration: None,
         admission_open: true,
         maintenance_open: true,
         control_open: true,
@@ -1662,15 +1851,18 @@ async fn full_spawn_channel_remains_pending_until_capacity_returns() {
     };
     let mut pending = BTreeMap::from([(0, intent)]);
 
-    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending);
+    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending, None);
     assert!(!pending.get(&0).expect("pending spawn").dispatched);
     receiver.recv().await.expect("filled command");
-    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending);
+    flush_pending_spawns(&mut pool, &slots, &BTreeMap::new(), &mut pending, None);
 
     assert!(pending.get(&0).expect("in-flight spawn").dispatched);
     assert!(matches!(
         receiver.recv().await,
-        Some(SlotCommand::Spawn(actual)) if actual.operation == intent.operation && actual.generation == generation
+        Some(SlotCommand::Spawn {
+            intent: actual,
+            trace_configuration: None,
+        }) if actual.operation == intent.operation && actual.generation == generation
     ));
 }
 

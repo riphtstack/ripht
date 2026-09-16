@@ -36,6 +36,7 @@ pub(crate) struct ResponseSequence {
     /// open with traces until the request deadline, long after the client has
     /// the response.
     traced: bool,
+    trace_refused: bool,
 }
 
 impl ResponseSequence {
@@ -46,14 +47,15 @@ impl ResponseSequence {
             worker,
             phase: ResponsePhase::AwaitingHead,
             traced: false,
+            trace_refused: false,
         }
     }
 
     /// Validates and applies the next response frame, returning the phase it
     /// leaves the sequence in.
     ///
-    /// A trace returns the phase unchanged; every other accepted frame advances
-    /// it.
+    /// A trace or trace-selection refusal returns the phase unchanged; every
+    /// other accepted frame advances it.
     ///
     /// # Errors
     ///
@@ -82,6 +84,12 @@ impl ResponseSequence {
         }
 
         self.phase = match (self.phase, frame) {
+            (ResponsePhase::AwaitingHead, WorkerResponseFrame::TraceSelectionRefused { .. })
+                if !self.trace_refused =>
+            {
+                self.trace_refused = true;
+                ResponsePhase::AwaitingHead
+            }
             (ResponsePhase::AwaitingHead, WorkerResponseFrame::Head { .. }) => {
                 ResponsePhase::Streaming
             }
@@ -134,7 +142,7 @@ impl ResponseSequence {
 
 fn expected_frame(phase: ResponsePhase) -> &'static str {
     match phase {
-        ResponsePhase::AwaitingHead => "head",
+        ResponsePhase::AwaitingHead => "trace_selection_refused_or_head",
         ResponsePhase::Streaming => "body_flush_response_end_or_abort",
         ResponsePhase::ResponseEnded | ResponsePhase::ResponseAborted => "trace_or_request_done",
         ResponsePhase::Complete => "no_more_frames",
@@ -144,7 +152,7 @@ fn expected_frame(phase: ResponsePhase) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ripht_php_protocol::{WireTraceNode, WorkerExecutionReport};
+    use ripht_php_protocol::{TraceSelectionRefusal, WireTraceNode, WorkerExecutionReport};
     use std::num::{NonZeroU32, NonZeroU64};
 
     fn identity() -> WorkerIdentity {
@@ -163,6 +171,36 @@ mod tests {
             headers: Vec::new(),
             shutdown: None,
         }
+    }
+
+    fn trace_refusal(request_id: u64) -> WorkerResponseFrame {
+        WorkerResponseFrame::TraceSelectionRefused {
+            request_id,
+            identity: identity(),
+            generation: 3,
+            refusal: TraceSelectionRefusal::ObserverNotRegistered,
+        }
+    }
+
+    #[test]
+    fn one_trace_refusal_is_accepted_only_before_the_response_head() {
+        let mut sequence = ResponseSequence::new(7, identity());
+
+        assert_eq!(
+            sequence.accept(&trace_refusal(7)).expect("typed refusal"),
+            ResponsePhase::AwaitingHead
+        );
+        assert!(matches!(
+            sequence.accept(&trace_refusal(7)),
+            Err(ProtocolError::FrameOrder { .. })
+        ));
+
+        let mut after_head = ResponseSequence::new(7, identity());
+        after_head.accept(&head(7)).expect("response head");
+        assert!(matches!(
+            after_head.accept(&trace_refusal(7)),
+            Err(ProtocolError::FrameOrder { .. })
+        ));
     }
 
     #[test]

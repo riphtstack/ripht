@@ -14,7 +14,6 @@ use std::time::Duration;
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 
-#[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,7 +28,7 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 #[cfg(test)]
 use tokio::sync::Semaphore;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
 use crate::http::AcceptedSocketFacts;
@@ -37,9 +36,9 @@ use crate::process::{ProcessSignal, ProcessTopology};
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WORKER_APPLICATION_STDOUT_FD, WorkerControlAction,
-    WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady, WorkerResponseFrame,
-    WorkerRuntimeIdentity,
+    DEFAULT_FRAME_LIMIT, ProtocolError, TraceSelectionRefusal, WORKER_APPLICATION_STDOUT_FD,
+    WorkerControlAction, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    WorkerResponseFrame, WorkerRuntimeIdentity,
 };
 
 /// Concrete command used to spawn an application worker.
@@ -379,6 +378,28 @@ impl WorkerCommand {
         self
     }
 
+    /// Requests function-observer registration before the worker starts PHP.
+    ///
+    /// The worker bootstrap must honor
+    /// `ripht_php_worker::trace_observer_requested` while constructing its
+    /// `ripht_php_sapi::SapiConfig`. A worker that does not honor the request
+    /// stays serviceable and reports a typed refusal when it receives a trace
+    /// selection.
+    pub fn function_tracing(mut self, enabled: bool) -> Self {
+        if enabled {
+            insert_environment(
+                &mut self.env,
+                ripht_php_protocol::WORKER_TRACE_ENV.into(),
+                ripht_php_protocol::WORKER_TRACE_TOKEN.into(),
+            );
+        } else {
+            self.env
+                .remove(std::ffi::OsStr::new(ripht_php_protocol::WORKER_TRACE_ENV));
+        }
+
+        self
+    }
+
     /// Replaces the complete explicit worker environment.
     pub fn replace_envs<I, K, V>(mut self, values: I) -> Self
     where
@@ -620,6 +641,7 @@ pub(crate) struct ChildWorker {
     live: bool,
     process_faults: ProcessFaults,
     descendants: WorkerDescendants,
+    trace_state: Arc<Mutex<Option<u64>>>,
 }
 
 /// Widens `kill_on_drop` from the direct child to the tree it started.
@@ -638,6 +660,46 @@ impl Drop for ChildWorker {
 #[derive(Clone)]
 struct WorkerInputWriter {
     commands: mpsc::Sender<WorkerInputCommand>,
+}
+
+/// Exact-worker handle for writing trace configuration while PHP is busy.
+///
+/// The shared generation lock orders each configuration frame against the
+/// next request frame on the same input writer. A generation belongs to at
+/// most one request boundary: `ChildWorker::execute` takes it only after its
+/// request frame has been written.
+#[derive(Clone)]
+pub(crate) struct WorkerTraceConfigurator {
+    identity: WorkerIdentity,
+    input: WorkerInputWriter,
+    pending_generation: Arc<Mutex<Option<u64>>>,
+}
+
+impl WorkerTraceConfigurator {
+    pub(crate) async fn configure(
+        &self,
+        expected: WorkerIdentity,
+        generation: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        if self.identity != expected {
+            return Err(RuntimeError::TraceSelectionDelivery {
+                generation,
+                failed_slots: vec![expected.slot_id()],
+            });
+        }
+
+        let mut pending = self.pending_generation.lock().await;
+        self.input.configure(bytes).await?;
+        *pending = Some(generation);
+
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pending_generation(&self) -> Option<u64> {
+        *self.pending_generation.lock().await
+    }
 }
 
 const WORKER_INPUT_CAPACITY: usize = 8;
@@ -690,6 +752,17 @@ impl WorkerInputWriter {
             result,
         })
         .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
+    async fn configure(&self, bytes: Vec<u8>) -> Result<(), RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::Configure { bytes, result })
+            .await?;
 
         response
             .await
@@ -758,6 +831,10 @@ enum WorkerInputCommand {
         bytes: Vec<u8>,
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
+    Configure {
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
     Deactivate {
         request_id: u64,
         identity: WorkerIdentity,
@@ -806,6 +883,14 @@ async fn run_worker_input(mut stdin: ChildStdin, mut commands: mpsc::Receiver<Wo
                     continue;
                 }
 
+                if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
+                    let _ = result.send(Err(error));
+                    return;
+                }
+
+                let _ = result.send(Ok(()));
+            }
+            WorkerInputCommand::Configure { bytes, result } => {
                 if let Err(error) = write_encoded_frame(&mut stdin, &bytes).await {
                     let _ = result.send(Err(error));
                     return;
@@ -933,6 +1018,7 @@ impl ChildWorker {
         let stdin = child.stdin.take().ok_or(RuntimeError::MissingStdin)?;
         let stdout = child.stdout.take().ok_or(RuntimeError::MissingStdout)?;
         let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let trace_state = Arc::new(Mutex::new(None));
         let mut descendants = WorkerDescendants::default();
         descendants.read(pid);
 
@@ -945,6 +1031,7 @@ impl ChildWorker {
             live: true,
             process_faults: command.process_faults.clone(),
             descendants,
+            trace_state,
         })
     }
 
@@ -1047,6 +1134,7 @@ impl ChildWorker {
         };
 
         let (input, input_owner) = WorkerInputWriter::spawn(stdin);
+        let trace_state = Arc::new(Mutex::new(None));
         // Read the tree only once the handshake has landed. A worker that forks
         // during its own startup — a PHP application that brings up its own
         // process manager, say — has already done so by the time it reports
@@ -1064,12 +1152,21 @@ impl ChildWorker {
             live: true,
             process_faults: command.process_faults.clone(),
             descendants,
+            trace_state,
         })
     }
 
     /// Returns the exact live child identity.
     pub(crate) fn identity(&self) -> WorkerIdentity {
         self.identity
+    }
+
+    pub(crate) fn trace_configurator(&self) -> WorkerTraceConfigurator {
+        WorkerTraceConfigurator {
+            identity: self.identity,
+            input: self.input.clone(),
+            pending_generation: Arc::clone(&self.trace_state),
+        }
     }
 
     /// Reports whether this exact child still requires termination or reaping.
@@ -1086,6 +1183,17 @@ impl ChildWorker {
     /// Re-reads this worker's process tree without stalling the reactor.
     pub(crate) async fn read_descendants(&mut self) {
         read_descendants(&mut self.descendants, self.identity.pid()).await;
+    }
+
+    /// Sends one worker-scoped trace selection to this exact generation.
+    pub(crate) async fn configure_trace(
+        &mut self,
+        generation: u64,
+        bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        self.trace_configurator()
+            .configure(self.identity, generation, bytes)
+            .await
     }
 
     /// Re-reads this worker's process tree on the calling thread.
@@ -1113,9 +1221,13 @@ impl ChildWorker {
         let request =
             WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
         let exchange = async {
-            self.input
-                .start_request(request_id, self.identity, &request)
-                .await?;
+            let expected_trace_generation = {
+                let mut pending = self.trace_state.lock().await;
+                self.input
+                    .start_request(request_id, self.identity, &request)
+                    .await?;
+                pending.take()
+            };
             if let Some(control) = control {
                 control
                     .send(WorkerRequestControl {
@@ -1131,12 +1243,30 @@ impl ChildWorker {
                 sequence
                     .accept(&frame)
                     .map_err(RuntimeError::from_wire_protocol)?;
+
+                if let WorkerResponseFrame::TraceSelectionRefused {
+                    request_id: refusal_request,
+                    identity,
+                    generation,
+                    refusal,
+                } = &frame
+                {
+                    validate_trace_refusal(
+                        request_id,
+                        self.identity,
+                        *refusal_request,
+                        *identity,
+                        expected_trace_generation,
+                        *generation,
+                        refusal,
+                    )?;
+                    continue;
+                }
                 frames
                     .send(frame)
                     .await
                     .map_err(|_| RuntimeError::ResponseReceiverClosed)?;
             }
-
             Ok::<_, RuntimeError>(())
         };
 
@@ -1152,9 +1282,26 @@ impl ChildWorker {
         };
         match result {
             Ok(()) => {
-                self.input.deactivate(request_id, self.identity).await?;
-
-                Ok(())
+                let deactivated = tokio::time::timeout_at(
+                    deadline,
+                    self.input.deactivate(request_id, self.identity),
+                )
+                .await
+                .map_err(|_| RuntimeError::RequestTimeout)
+                .and_then(|result| result);
+                match deactivated {
+                    Ok(()) => Ok(()),
+                    Err(operation) => match self.kill_and_reap().await {
+                        // The response is already terminal. Retiring the exact
+                        // child makes it safe to preserve that completed
+                        // response even when input cleanup could not finish.
+                        Ok(()) => Ok(()),
+                        Err(cleanup) => Err(RuntimeError::Cleanup {
+                            operation: Box::new(operation),
+                            cleanup: Box::new(cleanup),
+                        }),
+                    },
+                }
             }
             Err(operation) => match self.kill_and_reap().await {
                 Ok(()) => Err(operation),
@@ -1405,6 +1552,15 @@ pub enum RuntimeError {
     NoQueuedRequest,
     /// Host request identifiers are exhausted.
     RequestIdExhausted,
+    /// Trace-selection generations cannot advance without wrapping.
+    TraceSelectionGenerationExhausted,
+    /// One or more live workers did not confirm the desired trace selection.
+    TraceSelectionDelivery {
+        /// Desired generation retained while failed workers are replaced.
+        generation: u64,
+        /// Every live slot that did not confirm delivery.
+        failed_slots: Vec<u32>,
+    },
     /// Startup failed and one or more previously started children could not be reaped.
     StartupCleanup {
         /// Original slot startup failure.
@@ -1507,6 +1663,19 @@ impl std::fmt::Display for RuntimeError {
             Self::RequestIdExhausted => {
                 formatter.write_str("host request identifiers are exhausted")
             }
+            Self::TraceSelectionGenerationExhausted => {
+                formatter.write_str("trace-selection generations are exhausted")
+            }
+            Self::TraceSelectionDelivery {
+                generation,
+                failed_slots,
+            } => {
+                write!(
+                    formatter,
+                    "trace-selection generation {generation} was not confirmed by worker slots \
+                     {failed_slots:?}"
+                )
+            }
             Self::StartupCleanup { startup, cleanup } => write!(
                 formatter,
                 "worker startup failed ({startup}) and cleanup failed ({cleanup})"
@@ -1590,6 +1759,56 @@ fn describe_runtime_mismatch(
         expected.extensions().join(", "),
         actual.extensions().join(", ")
     )
+}
+
+fn validate_trace_refusal(
+    expected_request: u64,
+    expected_identity: WorkerIdentity,
+    actual_request: u64,
+    actual_identity: WorkerIdentity,
+    expected_generation: Option<u64>,
+    selection_generation: u64,
+    refusal: &TraceSelectionRefusal,
+) -> Result<(), RuntimeError> {
+    if actual_request != expected_request {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::RequestIdentity {
+                expected: expected_request,
+                actual: actual_request,
+            },
+        ));
+    }
+
+    if actual_identity != expected_identity {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::WorkerIdentity {
+                expected: expected_identity,
+                actual: actual_identity,
+            },
+        ));
+    }
+
+    if expected_generation != Some(selection_generation) {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::TraceSelectionGeneration {
+                expected: expected_generation.unwrap_or_default(),
+                actual: selection_generation,
+            },
+        ));
+    }
+
+    tracing::warn!(
+        target: "ripht::trace",
+        event = "trace.selection_refused",
+        request_id = expected_request,
+        slot_id = expected_identity.slot_id(),
+        generation = expected_identity.generation().get(),
+        pid = expected_identity.pid().get(),
+        selection_generation,
+        refusal = ?refusal,
+    );
+
+    Ok(())
 }
 
 impl std::error::Error for RuntimeError {
@@ -1680,6 +1899,32 @@ fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
     Ok(bytes)
 }
 
+pub(crate) fn encode_trace_configuration(
+    generation: u64,
+    identity: WorkerIdentity,
+    include: &[String],
+    exclude: &[String],
+) -> Result<Vec<u8>, RuntimeError> {
+    let bytes = serde_json::to_vec(&WorkerInputFrame::<()>::Configure {
+        generation,
+        identity,
+        include: include.to_vec(),
+        exclude: exclude.to_vec(),
+    })
+    .map_err(ProtocolError::from)
+    .map_err(RuntimeError::from_wire_protocol)?;
+    if bytes.len() > ripht_php_protocol::TRACE_CONFIGURATION_FRAME_LIMIT {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length: bytes.len(),
+                limit: ripht_php_protocol::TRACE_CONFIGURATION_FRAME_LIMIT,
+            },
+        ));
+    }
+
+    Ok(bytes)
+}
+
 async fn write_encoded_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     bytes: &[u8],
@@ -1754,6 +1999,26 @@ mod tests {
         );
         assert!(!format!("{command:?}").contains(secret));
         assert!(!format!("{command:?}").contains("replacement"));
+    }
+
+    #[test]
+    fn function_tracing_uses_the_exact_private_bootstrap_token() {
+        let command = WorkerCommand::new(PathBuf::from("/bin/true"))
+            .expect("command")
+            .function_tracing(true);
+        assert_eq!(
+            command
+                .environment()
+                .get(std::ffi::OsStr::new(ripht_php_protocol::WORKER_TRACE_ENV)),
+            Some(&OsString::from(ripht_php_protocol::WORKER_TRACE_TOKEN))
+        );
+
+        let command = command.function_tracing(false);
+        assert!(
+            !command
+                .environment()
+                .contains_key(std::ffi::OsStr::new(ripht_php_protocol::WORKER_TRACE_ENV))
+        );
     }
 
     fn descriptor_flags(descriptor: RawFd) -> std::ffi::c_int {
@@ -1908,6 +2173,45 @@ mod tests {
         );
         assert!(extensions_differ.contains("extensions differ"));
         assert!(extensions_differ.contains("swoole"));
+    }
+
+    #[test]
+    fn trace_refusal_requires_the_current_selection_generation() {
+        let identity = WorkerIdentity::new(
+            2,
+            NonZeroU64::new(3).expect("generation"),
+            NonZeroU32::new(4).expect("pid"),
+        );
+
+        assert!(
+            validate_trace_refusal(
+                5,
+                identity,
+                5,
+                identity,
+                Some(7),
+                7,
+                &TraceSelectionRefusal::ObserverNotRegistered,
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            validate_trace_refusal(
+                5,
+                identity,
+                5,
+                identity,
+                Some(8),
+                7,
+                &TraceSelectionRefusal::ObserverNotRegistered,
+            ),
+            Err(RuntimeError::Protocol(
+                ProtocolError::TraceSelectionGeneration {
+                    expected: 8,
+                    actual: 7,
+                }
+            ))
+        ));
     }
 
     #[test]
@@ -2246,6 +2550,7 @@ mod tests {
                 live: true,
                 process_faults: faults.0.clone(),
                 descendants: WorkerDescendants::default(),
+                trace_state: Arc::new(Mutex::new(None)),
             },
             release,
         )
@@ -2337,6 +2642,7 @@ mod tests {
             live: true,
             process_faults: ProcessFaults::default(),
             descendants: WorkerDescendants::default(),
+            trace_state: Arc::new(Mutex::new(None)),
         }
     }
 

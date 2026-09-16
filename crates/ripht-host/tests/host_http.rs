@@ -13,9 +13,9 @@ use std::time::Duration;
 use ripht_host::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
     ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
-    WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+    TraceSelection, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
 };
-use ripht_php_worker::PhpRequestFrame;
+use ripht_php_worker::{PhpRequestFrame, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT};
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -114,6 +114,20 @@ fn trace_events() -> Vec<BTreeMap<String, String>> {
             event
                 .get("event")
                 .is_some_and(|name| name == "request.trace")
+        })
+        .cloned()
+        .collect()
+}
+
+fn trace_refusal_events() -> Vec<BTreeMap<String, String>> {
+    access_events()
+        .lock()
+        .expect("access capture lock")
+        .iter()
+        .filter(|event| {
+            event
+                .get("event")
+                .is_some_and(|name| name == "trace.selection_refused")
         })
         .cloned()
         .collect()
@@ -655,7 +669,12 @@ where
 }
 
 fn marker_contains(marker: &Path, event: &str) -> bool {
-    std::fs::read_to_string(marker).is_ok_and(|contents| contents.lines().any(|line| line == event))
+    std::fs::read_to_string(marker_events(marker))
+        .is_ok_and(|contents| contents.lines().any(|line| line == event))
+}
+
+fn marker_events(marker: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.events", marker.display()))
 }
 
 async fn wait_for_marker(marker: &Path, event: &str) {
@@ -666,6 +685,26 @@ async fn wait_for_marker(marker: &Path, event: &str) {
     })
     .await
     .expect("worker marker event");
+}
+
+async fn wait_for_marker_count(marker: &Path, event: &str, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let count = std::fs::read_to_string(marker_events(marker)).map_or(0, |contents| {
+                contents.lines().filter(|line| *line == event).count()
+            });
+            if count >= expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("worker marker count");
+}
+
+fn signal_marker(marker: &Path, suffix: &str) {
+    std::fs::write(format!("{}.{}", marker.display(), suffix), b"ready").expect("worker signal");
 }
 
 #[tokio::test]
@@ -1002,7 +1041,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     let runtime = Arc::new(
         HostRuntime::start(
             config(1, 1, Duration::from_secs(5)),
-            vec![command(&marker)],
+            vec![command(&marker).function_tracing(true)],
             TestInit {
                 application: "http",
             },
@@ -1011,7 +1050,25 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
         .await
         .expect("runtime"),
     );
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["App\\Http\\Kernel::handle".to_string()],
+                Vec::new(),
+            ))
+            .await
+            .expect("trace selection"),
+        1
+    );
     let original = runtime.status().workers[0].clone();
+    let prior_traces = trace_events()
+        .into_iter()
+        .filter(|event| {
+            event
+                .get("tree")
+                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle"))
+        })
+        .count();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
     let traced = request(address, "/trace").await;
@@ -1060,11 +1117,104 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
         })
         .collect();
 
-    assert_eq!(traces.len(), 2, "both requests must render a call tree");
-    for event in &traces {
+    assert_eq!(
+        traces.len(),
+        prior_traces + 2,
+        "both requests must render a call tree"
+    );
+    for event in &traces[prior_traces..] {
         assert_eq!(event.get("nodes").map(String::as_str), Some("1"));
         assert_eq!(event.get("dropped").map(String::as_str), Some("0"));
     }
+
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::default())
+            .await
+            .expect("clear trace selection"),
+        2
+    );
+    assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(
+        trace_events()
+            .into_iter()
+            .filter(|event| event
+                .get("tree")
+                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle")))
+            .count(),
+        prior_traces + 2,
+        "an empty selection did not clear tracing"
+    );
+
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(vec!["App\\*".to_string()], Vec::new(),))
+            .await
+            .expect("broad trace selection"),
+        3
+    );
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["App\\*".to_string()],
+                vec!["App\\Http\\Kernel::handle".to_string()],
+            ))
+            .await
+            .expect("newer trace selection"),
+        4
+    );
+    assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(
+        trace_events()
+            .into_iter()
+            .filter(|event| event
+                .get("tree")
+                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle")))
+            .count(),
+        prior_traces + 2,
+        "an older selection displaced the newer generation"
+    );
+
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["App\\Http\\Kernel::handle".to_string()],
+                Vec::new(),
+            ))
+            .await
+            .expect("replacement trace selection"),
+        5
+    );
+    assert!(request(address, "/crash").await.starts_with("HTTP/1.1 502"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let status = runtime.status();
+            if status.workers[0].generation != original.generation
+                && status.workers[0].state == ripht_host::WorkerState::Idle
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement worker ready");
+    let replacement = runtime.status().workers[0].clone();
+    assert_ne!(replacement.pid, original.pid);
+    assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(
+        trace_events()
+            .into_iter()
+            .filter(|event| event
+                .get("tree")
+                .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle")))
+            .count(),
+        prior_traces + 3,
+        "replacement worker missed the current trace selection"
+    );
 
     assert!(
         request(address, "/follow-up")
@@ -1079,6 +1229,572 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting() {
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command_mode("blocked-replacement-ready", &marker).function_tracing(true)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["Previous\\*".to_string()],
+                Vec::new(),
+            ))
+            .await
+            .expect("initial selection"),
+        1
+    );
+    assert!(request(address, "/crash").await.starts_with("HTTP/1.1 502"));
+    wait_for_marker(&marker, "replacement_waiting").await;
+
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["App\\Http\\Kernel::handle".to_string()],
+                Vec::new(),
+            ))
+            .await
+            .expect("selection while worker starts"),
+        2
+    );
+    signal_marker(&marker, "ready");
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let replacement = runtime.status().workers[0].clone();
+    assert_ne!(replacement.pid, original.pid);
+
+    let prior_traces = trace_events().len();
+    assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let traces = trace_events();
+    assert_eq!(traces.len(), prior_traces + 1);
+    assert!(traces.last().is_some_and(|event| {
+        event
+            .get("tree")
+            .is_some_and(|tree| tree.contains("App\\Http\\Kernel::handle"))
+    }));
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn an_oversized_selection_is_rejected_before_replacing_the_current_generation() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime: HostRuntime<TestInit, TestPayload> = HostRuntime::start(
+        config(1, 1, Duration::from_secs(5)),
+        vec![command(&marker).function_tracing(true)],
+        TestInit {
+            application: "http",
+        },
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let original = runtime.status().workers[0].clone();
+
+    let error = runtime
+        .set_trace_selection(TraceSelection::new(
+            vec!["X".repeat(TRACE_CONFIGURATION_FRAME_LIMIT)],
+            Vec::new(),
+        ))
+        .await
+        .expect_err("oversized selection");
+    assert!(matches!(
+        error,
+        RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+            limit: TRACE_CONFIGURATION_FRAME_LIMIT,
+            ..
+        })
+    ));
+    assert_eq!(
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["App\\Http\\Kernel::handle".to_string()],
+                Vec::new(),
+            ))
+            .await
+            .expect("first valid selection"),
+        1,
+        "a refused frame must not consume or replace the desired generation"
+    );
+    assert_eq!(runtime.status().workers[0].pid, original.pid);
+
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(2, 2, Duration::from_secs(5)),
+            vec![
+                command_mode("no-read-once-hold", &marker).function_tracing(true),
+                command_mode("hold-request", &marker).function_tracing(true),
+            ],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers.clone();
+
+    let mut delivery_failed = false;
+    for index in 0..64 {
+        let selection = TraceSelection::new(
+            vec![
+                "App\\Http\\Kernel::handle".to_string(),
+                format!("Trace\\Fill\\{index}\\{}", "X".repeat(48 * 1024)),
+            ],
+            Vec::new(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.set_trace_selection(selection),
+        )
+        .await
+        .expect("trace setter must remain bounded");
+        match result {
+            Err(RuntimeError::TraceSelectionDelivery {
+                generation: _,
+                failed_slots,
+            }) => {
+                assert_eq!(failed_slots, vec![0]);
+                delivery_failed = true;
+                break;
+            }
+            other => {
+                other.expect("trace selection before pipe fills");
+            }
+        }
+    }
+    assert!(delivery_failed, "worker input pipe must fill");
+    let status = runtime.status();
+    assert_ne!(status.workers[0].state, ripht_host::WorkerState::Idle);
+    assert_eq!(status.workers[1].pid, original[1].pid);
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let worker = runtime.status().workers[0].clone();
+            if worker.state == ripht_host::WorkerState::Idle && worker.pid != original[0].pid {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("replacement with durable selection");
+
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let prior_traces = trace_events().len();
+    let traced_one = tokio::spawn(request(address, "/trace-hold"));
+    let traced_two = tokio::spawn(request(address, "/trace-hold"));
+    wait_for_marker_count(&marker, "trace_entered", 2).await;
+    signal_marker(&marker, "trace_release");
+    assert!(
+        traced_one
+            .await
+            .expect("first trace request")
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        traced_two
+            .await
+            .expect("second trace request")
+            .starts_with("HTTP/1.1 200")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(trace_events().len(), prior_traces + 2);
+    let identities = std::fs::read_to_string(marker_events(&marker))
+        .expect("worker marker")
+        .lines()
+        .filter(|line| line.starts_with("trace_identity:"))
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(identities.len(), 2);
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.shutdown(ShutdownRequest::forced(Some("test".to_string()))),
+    )
+    .await
+    .expect("bounded shutdown")
+    .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(10)),
+            vec![command_mode("hold-response-no-read", &marker).function_tracing(true)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let held = tokio::spawn(request(address, "/hold"));
+    wait_for_marker_count(&marker, "hold_entered", 1).await;
+
+    let mut delivery_failed = false;
+    for index in 0..64 {
+        let selection = TraceSelection::new(
+            vec![
+                "App\\Http\\Kernel::handle".to_string(),
+                format!("Trace\\Fill\\{index}\\{}", "X".repeat(48 * 1024)),
+            ],
+            Vec::new(),
+        );
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.set_trace_selection(selection),
+        )
+        .await
+        .expect("trace setter must remain bounded");
+        match result {
+            Err(RuntimeError::TraceSelectionDelivery { failed_slots, .. }) => {
+                assert_eq!(failed_slots, vec![0]);
+                delivery_failed = true;
+                break;
+            }
+            other => {
+                other.expect("trace selection before pipe fills");
+            }
+        }
+    }
+    assert!(delivery_failed, "leased worker input pipe must fill");
+    assert_eq!(
+        runtime.status().workers[0].state,
+        ripht_host::WorkerState::Leased
+    );
+
+    signal_marker(&marker, "release");
+    wait_for_marker_count(&marker, "response_sent", 1).await;
+    let response = tokio::time::timeout(Duration::from_secs(12), held)
+        .await
+        .expect("request deadline bounds blocked input cleanup")
+        .expect("held request task");
+    assert!(response.starts_with("HTTP/1.1 200"));
+    assert!(response.ends_with("/hold"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let worker = runtime.status().workers[0].clone();
+            if worker.state == ripht_host::WorkerState::Idle && worker.pid != original.pid {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deferred recycle and replacement");
+
+    let prior_traces = trace_events().len();
+    let traced = tokio::spawn(request(address, "/trace-hold"));
+    wait_for_marker_count(&marker, "trace_entered", 1).await;
+    signal_marker(&marker, "trace_release");
+    assert!(
+        traced
+            .await
+            .expect("trace request task")
+            .starts_with("HTTP/1.1 200")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(trace_events().len(), prior_traces + 1);
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        runtime.shutdown(ShutdownRequest::forced(Some("test".to_string()))),
+    )
+    .await
+    .expect("bounded shutdown")
+    .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests() {
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(2, 2, Duration::from_secs(10)),
+            vec![
+                command_mode("hold-request", &marker).function_tracing(true),
+                command_mode("hold-request", &marker).function_tracing(true),
+            ],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+    let original = runtime
+        .status()
+        .workers
+        .iter()
+        .map(|worker| (worker.slot_id, worker.generation, worker.pid))
+        .collect::<Vec<_>>();
+
+    let held_one = tokio::spawn(request(address, "/hold"));
+    let held_two = tokio::spawn(request(address, "/hold"));
+    wait_for_marker_count(&marker, "hold_entered", 2).await;
+
+    let configuring = {
+        let runtime = Arc::clone(&runtime);
+        tokio::spawn(async move {
+            runtime
+                .set_trace_selection(TraceSelection::new(
+                    vec!["App\\Http\\Kernel::handle".to_string()],
+                    Vec::new(),
+                ))
+                .await
+        })
+    };
+    assert_eq!(
+        configuring
+            .await
+            .expect("configuration task")
+            .expect("selection fanout"),
+        1
+    );
+    let configured = runtime
+        .status()
+        .workers
+        .iter()
+        .map(|worker| (worker.slot_id, worker.generation, worker.pid))
+        .collect::<Vec<_>>();
+    assert_eq!(configured, original);
+
+    let prior_traces = trace_events().len();
+    let traced_one = tokio::spawn(request(address, "/trace-hold"));
+    let traced_two = tokio::spawn(request(address, "/trace-hold"));
+    signal_marker(&marker, "release");
+
+    for held in [held_one, held_two] {
+        let response = held.await.expect("held request task");
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.ends_with("/hold"));
+    }
+    wait_for_marker_count(&marker, "trace_entered", 2).await;
+    signal_marker(&marker, "trace_release");
+    assert!(
+        traced_one
+            .await
+            .expect("first trace request")
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(
+        traced_two
+            .await
+            .expect("second trace request")
+            .starts_with("HTTP/1.1 200")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+    let traces = trace_events();
+    assert_eq!(traces.len(), prior_traces + 2);
+    let identities = std::fs::read_to_string(marker_events(&marker))
+        .expect("worker marker")
+        .lines()
+        .filter(|line| line.starts_with("trace_identity:"))
+        .map(str::to_string)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        identities.len(),
+        2,
+        "both leased workers must apply generation 1"
+    );
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
+    access_events();
+
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime = Arc::new(
+        HostRuntime::start(
+            config(1, 1, Duration::from_secs(5)),
+            vec![command_mode("unarmed-trace", &marker)],
+            TestInit {
+                application: "http",
+            },
+            resolver(&temp),
+        )
+        .await
+        .expect("runtime"),
+    );
+    let original = runtime.status().workers[0].clone();
+    let prior_refusals = trace_refusal_events().len();
+    let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+    runtime
+        .set_trace_selection(TraceSelection::new(
+            vec!["App\\Http\\Kernel::handle".to_string()],
+            Vec::new(),
+        ))
+        .await
+        .expect("trace selection");
+    assert!(
+        request(address, "/ordinary")
+            .await
+            .starts_with("HTTP/1.1 201")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+
+    let after = runtime.status().workers[0].clone();
+    assert_eq!(after.pid, original.pid, "refusal replaced the worker");
+    assert_eq!(after.generation, original.generation);
+    let refusals = trace_refusal_events();
+    assert_eq!(refusals.len(), prior_refusals + 1);
+    let refusal = refusals.last().expect("refusal event");
+    assert_eq!(
+        refusal.get("selection_generation").map(String::as_str),
+        Some("1")
+    );
+    assert!(
+        refusal
+            .get("refusal")
+            .is_some_and(|reason| reason.contains("ObserverNotRegistered"))
+    );
+
+    assert!(
+        request(address, "/follow-up")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    wait_for_worker_idle(runtime.as_ref()).await;
+    assert_eq!(runtime.status().workers[0].pid, original.pid);
+
+    shutdown.send(()).expect("server shutdown");
+    task.await.expect("server task").expect("server");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
+async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
+    for (mode, first_refuses) in [
+        ("repeat-trace-refusal", true),
+        ("late-trace-refusal", false),
+    ] {
+        let temp = TempDir::new().expect("tempdir");
+        let marker = temp.path().join("pids");
+        let runtime = Arc::new(
+            HostRuntime::start(
+                config(1, 1, Duration::from_secs(5)),
+                vec![command_mode(mode, &marker)],
+                TestInit {
+                    application: "http",
+                },
+                resolver(&temp),
+            )
+            .await
+            .expect("runtime"),
+        );
+        let original = runtime.status().workers[0].clone();
+        let prior_refusals = trace_refusal_events().len();
+        let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
+
+        runtime
+            .set_trace_selection(TraceSelection::new(
+                vec!["App\\Http\\Kernel::handle".to_string()],
+                Vec::new(),
+            ))
+            .await
+            .expect("trace selection");
+        assert!(
+            request(address, "/ordinary")
+                .await
+                .starts_with("HTTP/1.1 201")
+        );
+        wait_for_worker_idle(runtime.as_ref()).await;
+        assert_eq!(
+            trace_refusal_events().len(),
+            prior_refusals + usize::from(first_refuses)
+        );
+
+        assert!(
+            request(address, "/follow-up")
+                .await
+                .starts_with("HTTP/1.1 502"),
+            "{mode} accepted a refusal after its one request boundary"
+        );
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let worker = &runtime.status().workers[0];
+                if worker.state == ripht_host::WorkerState::Idle && worker.pid != original.pid {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement after stale refusal");
+
+        shutdown.send(()).expect("server shutdown");
+        task.await.expect("server task").expect("server");
+        runtime
+            .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+            .await
+            .expect("runtime shutdown");
+    }
 }
 
 #[tokio::test]

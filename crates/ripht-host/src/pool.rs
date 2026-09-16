@@ -55,6 +55,7 @@ struct WorkerSlot {
     requests_in_generation: u32,
     active_request: Option<u64>,
     memory_recycle_pending: Option<PendingMemoryAction>,
+    configuration_recycle_pending: bool,
     memory_recycle_streak: u8,
     memory_recycle_triggered: bool,
 }
@@ -69,6 +70,12 @@ enum PendingMemoryAction {
 pub(crate) enum MemoryAction {
     Recycle,
     Retire,
+    Deferred,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigurationFailureAction {
+    Recycle,
     Deferred,
 }
 
@@ -275,6 +282,7 @@ impl<T> WorkerPool<T> {
                 requests_in_generation: 0,
                 active_request: None,
                 memory_recycle_pending: None,
+                configuration_recycle_pending: false,
                 memory_recycle_streak: 0,
                 memory_recycle_triggered: false,
             })
@@ -361,6 +369,7 @@ impl<T> WorkerPool<T> {
         slot.status.pid = Some(identity.pid().get());
         slot.status.state = WorkerState::Idle;
         slot.memory_recycle_pending = None;
+        slot.configuration_recycle_pending = false;
         slot.memory_recycle_triggered = false;
 
         Ok(())
@@ -426,7 +435,11 @@ impl<T> WorkerPool<T> {
         slot.status.request_count = slot.status.request_count.saturating_add(1);
         slot.requests_in_generation = slot.requests_in_generation.saturating_add(1);
 
-        let action = if let Some(action) = slot.memory_recycle_pending.take() {
+        let action = if slot.configuration_recycle_pending {
+            slot.configuration_recycle_pending = false;
+            slot.status.state = WorkerState::Stopping;
+            CompletionAction::Recycle
+        } else if let Some(action) = slot.memory_recycle_pending.take() {
             slot.status.state = WorkerState::Stopping;
             match action {
                 PendingMemoryAction::Recycle => CompletionAction::Recycle,
@@ -593,6 +606,7 @@ impl<T> WorkerPool<T> {
         slot.active_request = None;
         slot.requests_in_generation = 0;
         slot.memory_recycle_pending = None;
+        slot.configuration_recycle_pending = false;
         let preserve_memory_streak = slot.memory_recycle_triggered
             && matches!(exit, WorkerExit::Recycle | WorkerExit::Retired);
         slot.memory_recycle_triggered = false;
@@ -742,6 +756,34 @@ impl<T> WorkerPool<T> {
             WorkerState::Leased => {
                 slot.memory_recycle_pending = Some(action);
                 Ok(MemoryAction::Deferred)
+            }
+            _ => Err(PoolError::InvalidState),
+        }
+    }
+
+    pub(crate) fn trace_configuration_failed(
+        &mut self,
+        worker: WorkerIdentity,
+    ) -> Result<ConfigurationFailureAction, PoolError> {
+        let slot = self.slot_mut(worker.slot_id())?;
+
+        if slot.status.generation != worker.generation()
+            || slot.status.pid != Some(worker.pid().get())
+        {
+            return Err(PoolError::InvalidWorkerIdentity);
+        }
+
+        match slot.status.state {
+            WorkerState::Idle | WorkerState::Draining => {
+                slot.status.state = WorkerState::Stopping;
+                Ok(ConfigurationFailureAction::Recycle)
+            }
+            WorkerState::Leased => {
+                slot.configuration_recycle_pending = true;
+                Ok(ConfigurationFailureAction::Deferred)
+            }
+            WorkerState::Stopping | WorkerState::Unavailable => {
+                Ok(ConfigurationFailureAction::Deferred)
             }
             _ => Err(PoolError::InvalidState),
         }

@@ -16,8 +16,8 @@ use ripht::advanced::runtime::{RuntimeBundle, RuntimeError, WorkerCommand};
 use ripht::advanced::serve::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
     PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter, ServePlan,
-    ServeRequest, ServeResolver, ShutdownOutcome, ShutdownRequest, WorkerCount, host_router,
-    project_request, serve_router,
+    ServeRequest, ServeResolver, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCount,
+    host_router, project_request, serve_router,
 };
 use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
 use ripht::runtime::{ResolvedExtensions, RuntimeProfileMetadata};
@@ -75,6 +75,9 @@ enum CommandKind {
 }
 
 #[derive(Debug, Args)]
+#[command(
+    after_help = "Trace precedence: any --trace flags replace the resolved lower-precedence include list, and any --trace-exclude flags replace the resolved lower-precedence exclude list. Omitting either flag preserves that list. Use include = [] or exclude = [] in ripht.toml, [] in RIPHT_SERVE_TRACE_INCLUDE or RIPHT_SERVE_TRACE_EXCLUDE, or an empty builder list to clear one list."
+)]
 struct ServeArgs {
     /// Application root containing the configured document root and entry script.
     #[arg(value_name = "APP", default_value = ".")]
@@ -94,6 +97,12 @@ struct ServeArgs {
     /// Number of PHP worker processes.
     #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
     workers: Option<u32>,
+    /// Function pattern to include in request traces; repeat for more patterns.
+    #[arg(long = "trace", value_name = "PATTERN")]
+    trace: Vec<String>,
+    /// Function pattern to exclude from request traces; repeat for more patterns.
+    #[arg(long = "trace-exclude", value_name = "PATTERN")]
+    trace_exclude: Vec<String>,
     /// Include Composer require-dev platform requirements.
     #[arg(long)]
     dev: bool,
@@ -871,6 +880,8 @@ fn doctor_preflight_error(
 
 fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     let app = args.app.canonicalize()?;
+    let trace_include = (!args.trace.is_empty()).then_some(args.trace);
+    let trace_exclude = (!args.trace_exclude.is_empty()).then_some(args.trace_exclude);
     let config = resolve_config(
         &app,
         config_file,
@@ -880,6 +891,8 @@ fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn 
             runtime_store: args.runtime_store,
             address: args.addr,
             workers: args.workers,
+            trace_include,
+            trace_exclude,
             ..ConfigOverrides::default()
         },
     )?;
@@ -900,7 +913,18 @@ fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn 
 
     let resolver_config = application_resolver_config(config.public(), config.entry_script())?;
     let resolver = ServeResolver::new(&app, &resolver_config)?;
-    let command = bundle.worker_command(&app)?;
+    let trace_selection =
+        if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
+            None
+        } else {
+            Some(TraceSelection::new(
+                config.trace_includes().to_vec(),
+                config.trace_excludes().to_vec(),
+            ))
+        };
+    let command = bundle
+        .worker_command(&app)?
+        .function_tracing(trace_selection.is_some());
     let workers = config.workers();
     let pool_config = host_pool_config(workers)?;
     let commands = vec![command; workers.get() as usize];
@@ -910,14 +934,17 @@ fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn 
         resolver,
         commands,
         pool_config,
+        trace_selection,
     )
 }
+
 fn run_async_serve(
     address: String,
     app: PathBuf,
     resolver: ServeResolver,
     commands: Vec<WorkerCommand>,
     config: PoolConfig,
+    trace_selection: Option<TraceSelection>,
 ) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -927,6 +954,9 @@ fn run_async_serve(
         let local_address = listener.local_addr()?;
         let worker_count = commands.len();
         let host = Arc::new(HostRuntime::start(config, commands, host_init(&app), resolver).await?);
+        if let Some(selection) = trace_selection {
+            host.set_trace_selection(selection).await?;
+        }
         let router = host_router(
             Arc::clone(&host),
             || PhpAdapter,

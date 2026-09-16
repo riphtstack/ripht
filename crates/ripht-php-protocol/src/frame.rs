@@ -6,8 +6,9 @@
 //! that many bytes of **JSON**, flushed per frame. Frames larger than
 //! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Enum frames carry a
 //! serde tag: `{"kind": "<snake_case variant>", ...}` — input kinds are
-//! `request` and `control`; response kinds are `head`, `body`, `flush`,
-//! `response_end`, `response_abort`, and `request_done`.
+//! `configure`, `request`, and `control`; response kinds are
+//! `trace_selection_refused`, `head`, `body`, `flush`, `response_end`,
+//! `response_abort`, `trace`, and `request_done`.
 //!
 //! Two encoding facts trip non-Rust implementations:
 //!
@@ -25,11 +26,15 @@
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
 //! worker → host   WorkerReady { protocol, identity, runtime }             (private response fd)
+//! host → worker   WorkerInputFrame::Configure { generation, identity,
+//!                                               include, exclude }*
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
 //!                                             deadline_remaining_ns, payload }
+//! worker → host   WorkerResponseFrame::TraceSelectionRefused { .. }?       (private response fd)
 //! worker → host   WorkerResponseFrame::Head { status, headers, .. }        (private response fd)
 //!                 WorkerResponseFrame::Body { bytes, .. }*
 //!                 WorkerResponseFrame::ResponseEnd { .. }
+//!                 WorkerResponseFrame::Trace { .. }?
 //!                 WorkerResponseFrame::RequestDone { report, .. }
 //! ```
 //!
@@ -37,9 +42,9 @@
 //! refuse a mismatched `WorkerInit.protocol` too); identity
 //! (slot + generation + pid) rides every response frame and is validated
 //! against the lease. The host's response-sequence validator
-//! enforces Head → Body* → ResponseEnd → RequestDone ordering
-//! (`Flush` may interleave with `Body`; `ResponseAbort` replaces the tail
-//! on failure).
+//! enforces optional refusal → Head → Body* → ResponseEnd → optional Trace →
+//! RequestDone ordering (`Flush` may interleave with `Body`;
+//! `ResponseAbort` replaces the response tail on failure).
 //!
 //! # Shutdown
 //!
@@ -58,15 +63,21 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
+/// Maximum encoded host-to-worker trace configuration.
+pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
 /// Default maximum body retained for an ordinary buffered response.
 pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
 /// Versioned value carried by [`WORKER_ENV`].
-pub const WORKER_TOKEN: &str = "worker-v5";
+pub const WORKER_TOKEN: &str = "worker-v6";
+/// Private environment switch requesting worker trace-observer registration.
+pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
+/// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
+pub const WORKER_TRACE_TOKEN: &str = "enabled";
 /// Private descriptor carrying application stdout into a worker.
 pub const WORKER_APPLICATION_STDOUT_FD: i32 = 3;
 
@@ -730,10 +741,48 @@ pub struct WireTraceNode {
     pub depth: u32,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+/// Stable reason a worker cleared and disarmed a refused trace selection.
+pub enum TraceSelectionRefusal {
+    /// The PHP engine started without registering the function observer.
+    ObserverNotRegistered,
+    /// One selection pattern was rejected by the engine.
+    InvalidPattern {
+        /// Rejected pattern.
+        pattern: String,
+    },
+    /// One pattern list exceeded the engine's fixed capacity.
+    TooManyPatterns {
+        /// Maximum patterns accepted per list.
+        maximum: u32,
+    },
+    /// The engine could not accept the selection for another typed reason.
+    EngineUnavailable {
+        /// Diagnostic detail from the engine boundary.
+        detail: String,
+    },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 /// Worker-to-parent response frame.
 pub enum WorkerResponseFrame {
+    /// Reports that the worker cleared and disarmed a refused trace selection.
+    ///
+    /// This belongs to the first request boundary that attempted the pending
+    /// selection. It precedes that request's response frames and does not
+    /// change the response lifecycle.
+    TraceSelectionRefused {
+        /// Request whose boundary attempted the selection.
+        request_id: u64,
+        /// Worker generation refusing the selection.
+        identity: WorkerIdentity,
+        /// Selection generation that was refused.
+        generation: u64,
+        /// Stable refusal classification.
+        refusal: TraceSelectionRefusal,
+    },
     /// Carries the request's function-call tree.
     ///
     /// Ordered after the response frames and before `RequestDone`, so a host
@@ -815,7 +864,8 @@ impl WorkerResponseFrame {
     /// Returns the request identifier carried by the frame.
     pub fn request_id(&self) -> u64 {
         match self {
-            Self::Head { request_id, .. }
+            Self::TraceSelectionRefused { request_id, .. }
+            | Self::Head { request_id, .. }
             | Self::Body { request_id, .. }
             | Self::Flush { request_id, .. }
             | Self::ResponseEnd { request_id, .. }
@@ -828,7 +878,8 @@ impl WorkerResponseFrame {
     /// Returns the exact worker identity carried by the frame.
     pub fn identity(&self) -> WorkerIdentity {
         match self {
-            Self::Head { identity, .. }
+            Self::TraceSelectionRefused { identity, .. }
+            | Self::Head { identity, .. }
             | Self::Body { identity, .. }
             | Self::Flush { identity, .. }
             | Self::ResponseEnd { identity, .. }
@@ -841,6 +892,7 @@ impl WorkerResponseFrame {
     /// Returns the stable wire name for the frame kind.
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::TraceSelectionRefused { .. } => "trace_selection_refused",
             Self::Head { .. } => "head",
             Self::Body { .. } => "body",
             Self::Flush { .. } => "flush",
@@ -887,6 +939,13 @@ pub enum ProtocolError {
         /// Request carried by the frame.
         actual: u64,
     },
+    /// A trace-selection result belongs to a different selection generation.
+    TraceSelectionGeneration {
+        /// Most recent selection sent to the worker.
+        expected: u64,
+        /// Selection generation carried by the result.
+        actual: u64,
+    },
     /// A response frame violated lifecycle ordering.
     FrameOrder {
         /// Frame kind valid at the current phase.
@@ -920,6 +979,10 @@ impl fmt::Display for ProtocolError {
             Self::RequestIdentity { expected, actual } => write!(
                 formatter,
                 "response request {actual} does not match active request {expected}"
+            ),
+            Self::TraceSelectionGeneration { expected, actual } => write!(
+                formatter,
+                "trace-selection generation {actual} does not match current generation {expected}"
             ),
             Self::FrameOrder { expected, actual } => {
                 write!(
@@ -1167,6 +1230,30 @@ mod trace_frame_tests {
         let encoded = serde_json::to_vec(&configure).expect("encode");
         let decoded: WorkerInputFrame<String> = serde_json::from_slice(&encoded).expect("decode");
         assert_eq!(decoded.request_id(), None);
+    }
+
+    #[test]
+    fn trace_selection_refusal_round_trips_with_request_identity() {
+        let refusal = WorkerResponseFrame::TraceSelectionRefused {
+            request_id: 41,
+            identity: identity(),
+            generation: 7,
+            refusal: TraceSelectionRefusal::ObserverNotRegistered,
+        };
+        let encoded = serde_json::to_vec(&refusal).expect("encode");
+        let decoded: WorkerResponseFrame = serde_json::from_slice(&encoded).expect("decode");
+
+        assert_eq!(decoded.request_id(), 41);
+        assert_eq!(decoded.identity(), identity());
+        assert_eq!(decoded.kind(), "trace_selection_refused");
+        assert!(matches!(
+            decoded,
+            WorkerResponseFrame::TraceSelectionRefused {
+                generation: 7,
+                refusal: TraceSelectionRefusal::ObserverNotRegistered,
+                ..
+            }
+        ));
     }
 }
 

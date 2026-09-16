@@ -778,7 +778,8 @@ where
             // admits a trace only once the response is terminal, and this loop
             // has already returned by then. The frame still reaches the observer
             // through `dispatch.emit` above, on the drain that follows.
-            WorkerResponseFrame::Trace { .. } => {}
+            WorkerResponseFrame::TraceSelectionRefused { .. }
+            | WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } => {
                 let next = body.len().checked_add(bytes.len());
                 if next.is_none_or(|next| next > response_buffer_limit) {
@@ -905,7 +906,8 @@ async fn pump_streaming_response<A>(
         match frame {
             // As in the buffered path: unreachable here, kept for
             // exhaustiveness, observed on the drain that follows.
-            WorkerResponseFrame::Trace { .. } => {}
+            WorkerResponseFrame::TraceSelectionRefused { .. }
+            | WorkerResponseFrame::Trace { .. } => {}
             WorkerResponseFrame::Body { bytes, .. } if !client_closed => {
                 if body_tx.send(Ok(Bytes::from(bytes))).await.is_err() {
                     client_closed = true;

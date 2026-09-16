@@ -260,7 +260,7 @@ pub mod advanced {
             RequestProjectionError, ResolverBuildError, ResolverConfig, RestartPolicy,
             RuntimeAdapter, ServeMode, ServePlan, ServeRequest, ServeResolver, SharedHostRuntime,
             ShutdownOutcome, ShutdownPhase, ShutdownRequest, ShutdownRequestError, StaticFileError,
-            StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TrustedProxies,
+            StaticPlan, StatusBody, SymlinkPolicy, TimeoutPhase, TraceSelection, TrustedProxies,
             WorkerControlAction, WorkerCount, WorkerExit, WorkerIdentityFacts, WorkerMemoryPolicy,
             WorkerMemoryPolicyError, WorkerPool, WorkerProtocolError, WorkerRequestControl,
             WorkerState, WorkerStatus, host_router, project_request, serve_router, static_response,
@@ -305,7 +305,7 @@ pub mod advanced {
             pub use ripht_php_worker::{
                 DEFAULT_RESPONSE_BUFFER_LIMIT, PhpWorker, ShutdownRelay, WORKER_ENV, WORKER_TOKEN,
                 WorkerEngine, WorkerError, WorkerInputError, WorkerResponseError,
-                is_worker_process,
+                is_worker_process, trace_observer_requested,
             };
         }
     }

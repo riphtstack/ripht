@@ -1,0 +1,343 @@
+#![cfg(unix)]
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ripht_host::{
+    DynamicRequest, HostRouterConfig, HostRuntime, PhpRequestPayload, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeResolver, ShutdownRequest,
+    TraceSelection, WorkerCommand, WorkerCount, host_router, project_request, serve_router,
+};
+use ripht_php_sapi::{RiphtSapi, SapiConfig};
+use ripht_php_worker::{
+    PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
+    trace_observer_requested,
+};
+use serde::{Deserialize, Serialize};
+use tempfile::tempdir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::oneshot;
+use tracing::Subscriber;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, Layer};
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::registry::LookupSpan;
+
+type TraceEvents = Arc<Mutex<Vec<BTreeMap<String, String>>>>;
+
+#[derive(Clone, Deserialize, Serialize)]
+struct TestInit;
+
+struct PhpAdapter {
+    status: Option<u16>,
+    body: Vec<u8>,
+}
+
+impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
+    type Payload = PhpRequestPayload;
+    type Response = (http::StatusCode, Vec<u8>);
+
+    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+        project_request(request).map_err(Into::into)
+    }
+
+    fn emit(&mut self, frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        match frame {
+            PhpResponseEvent::Head { status, .. } => self.status = Some(*status),
+            PhpResponseEvent::Body { bytes } => self.body.extend_from_slice(bytes),
+            _ => {}
+        }
+
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        let status = http::StatusCode::from_u16(self.status.unwrap_or(500))
+            .map_err(|error| RuntimeError::Io(std::io::Error::other(error)))?;
+
+        Ok((status, self.body))
+    }
+}
+
+#[derive(Clone)]
+struct TraceCapture(TraceEvents);
+
+impl<S> Layer<S> for TraceCapture
+where
+    S: Subscriber + for<'lookup> LookupSpan<'lookup>,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+        if event.metadata().target() != "ripht::trace" {
+            return;
+        }
+        let mut fields = BTreeMap::new();
+        event.record(&mut FieldCapture(&mut fields));
+        self.0.lock().expect("trace capture lock").push(fields);
+    }
+}
+
+struct FieldCapture<'a>(&'a mut BTreeMap<String, String>);
+
+impl Visit for FieldCapture<'_> {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.insert(field.name().to_string(), value.to_string());
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if std::env::args().nth(1).as_deref() == Some("--worker") {
+        return worker();
+    }
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::registry().with(TraceCapture(Arc::clone(&events))),
+    )?;
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(prove_real_php_trace(events))
+}
+
+fn worker() -> Result<(), Box<dyn std::error::Error>> {
+    RiphtSapi::configure(
+        SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(trace_observer_requested()),
+    )?;
+    PhpWorker::new(|_init: TestInit| {
+        Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine {
+            sapi: RiphtSapi::instance(),
+            runtime: WorkerRuntimeIdentity::try_new("fixture:php-trace", "fixture", Vec::new())?,
+        })
+    })
+    .serve()?;
+
+    Ok(())
+}
+
+async fn prove_real_php_trace(events: TraceEvents) -> Result<(), Box<dyn std::error::Error>> {
+    let root = tempdir()?;
+    let public = root.path().join("public");
+    std::fs::create_dir(&public)?;
+    std::fs::write(
+        public.join("index.php"),
+        "<?php namespace RealTrace; function selected(): string { return 'real-php'; } echo selected();",
+    )?;
+
+    prove_armed_worker(root.path(), Arc::clone(&events)).await?;
+    prove_unarmed_worker(root.path(), events).await?;
+
+    eprintln!("php_host_trace: real routed trace and default-unarmed cases passed");
+    Ok(())
+}
+
+async fn prove_armed_worker(
+    root: &std::path::Path,
+    events: TraceEvents,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = runtime(true, root).await?;
+    runtime
+        .set_trace_selection(TraceSelection::new(
+            vec!["RealTrace\\selected".to_string()],
+            Vec::new(),
+        ))
+        .await?;
+    let (address, shutdown, server) = server(Arc::clone(&runtime)).await?;
+    assert_eq!(request(address).await?, b"real-php");
+    wait_for_event_count(&events, "request.trace", 1).await?;
+    let selected_count = trace_count(&events);
+    assert_eq!(selected_count, 1);
+    assert!(last_trace_tree(&events).is_some_and(|tree| tree.contains("RealTrace\\selected")));
+
+    runtime
+        .set_trace_selection(TraceSelection::new(vec![String::new()], Vec::new()))
+        .await?;
+    assert_eq!(request(address).await?, b"real-php");
+    assert_eq!(trace_count(&events), selected_count);
+    assert_eq!(request(address).await?, b"real-php");
+    assert_eq!(trace_count(&events), selected_count);
+
+    runtime
+        .set_trace_selection(TraceSelection::new(
+            (0..33)
+                .map(|index| format!("RealTrace\\f{index}"))
+                .collect(),
+            Vec::new(),
+        ))
+        .await?;
+    assert_eq!(request(address).await?, b"real-php");
+    assert_eq!(trace_count(&events), selected_count);
+    assert_eq!(request(address).await?, b"real-php");
+    assert_eq!(trace_count(&events), selected_count);
+
+    stop_server(runtime, shutdown, server).await?;
+    Ok(())
+}
+
+async fn prove_unarmed_worker(
+    root: &std::path::Path,
+    events: TraceEvents,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = runtime(false, root).await?;
+    let original = runtime.status().workers[0].clone();
+    let refusals = refusal_count(&events);
+    let traces = trace_count(&events);
+    runtime
+        .set_trace_selection(TraceSelection::new(
+            vec!["RealTrace\\selected".to_string()],
+            Vec::new(),
+        ))
+        .await?;
+    let (address, shutdown, server) = server(Arc::clone(&runtime)).await?;
+    assert_eq!(request(address).await?, b"real-php");
+    wait_for_event_count(&events, "trace.selection_refused", refusals + 1).await?;
+    assert_eq!(refusal_count(&events), refusals + 1);
+    assert_eq!(trace_count(&events), traces);
+    assert_eq!(request(address).await?, b"real-php");
+    assert_eq!(refusal_count(&events), refusals + 1);
+    assert_eq!(trace_count(&events), traces);
+    assert_eq!(runtime.status().workers[0].pid, original.pid);
+    assert_eq!(runtime.status().workers[0].generation, original.generation);
+
+    stop_server(runtime, shutdown, server).await?;
+    Ok(())
+}
+
+async fn runtime(
+    tracing: bool,
+    root: &std::path::Path,
+) -> Result<Arc<HostRuntime<TestInit, PhpRequestPayload>>, Box<dyn std::error::Error>> {
+    let command = WorkerCommand::new(std::env::current_exe()?)?
+        .arg("--worker")
+        .function_tracing(tracing);
+    let config = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(100).expect("request budget"))
+        .request_timeout(Duration::from_secs(5))
+        .startup_timeout(Duration::from_secs(5))
+        .shutdown_grace(Duration::from_millis(50))
+        .restart(RestartPolicy::OnCrash)
+        .build()?;
+    let resolver = ServeResolver::new(root, &ResolverConfig::default())?;
+
+    Ok(Arc::new(
+        HostRuntime::start(config, vec![command], TestInit, resolver).await?,
+    ))
+}
+
+async fn server(
+    runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
+) -> Result<
+    (
+        std::net::SocketAddr,
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), RuntimeError>>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let router = host_router(
+        runtime,
+        || PhpAdapter {
+            status: None,
+            body: Vec::new(),
+        },
+        HostRouterConfig::new(NonZeroUsize::new(1024).expect("body limit")),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (shutdown, signal) = oneshot::channel();
+    let server = tokio::spawn(serve_router(listener, router, async move {
+        let _ = signal.await;
+    }));
+
+    Ok((address, shutdown, server))
+}
+
+async fn stop_server(
+    runtime: Arc<HostRuntime<TestInit, PhpRequestPayload>>,
+    shutdown: oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<Result<(), RuntimeError>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = shutdown.send(());
+    server.await??;
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await?;
+
+    Ok(())
+}
+
+async fn request(address: std::net::SocketAddr) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut stream = tokio::net::TcpStream::connect(address).await?;
+    stream
+        .write_all(b"GET /index.php HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await?;
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await?;
+    let body = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|index| response[index + 4..].to_vec())
+        .ok_or("HTTP response has no body separator")?;
+
+    Ok(body)
+}
+
+fn trace_count(events: &TraceEvents) -> usize {
+    event_count(events, "request.trace")
+}
+
+fn refusal_count(events: &TraceEvents) -> usize {
+    event_count(events, "trace.selection_refused")
+}
+
+fn event_count(events: &TraceEvents, name: &str) -> usize {
+    events
+        .lock()
+        .expect("trace capture lock")
+        .iter()
+        .filter(|event| event.get("event").is_some_and(|event| event == name))
+        .count()
+}
+
+fn last_trace_tree(events: &TraceEvents) -> Option<String> {
+    events
+        .lock()
+        .expect("trace capture lock")
+        .iter()
+        .rev()
+        .find(|event| {
+            event
+                .get("event")
+                .is_some_and(|event| event == "request.trace")
+        })
+        .and_then(|event| event.get("tree").cloned())
+}
+
+async fn wait_for_event_count(
+    events: &TraceEvents,
+    name: &str,
+    count: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while event_count(events, name) < count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| format!("timed out waiting for {name} event {count}"))?;
+
+    Ok(())
+}

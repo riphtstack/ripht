@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -15,13 +15,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::access::{AccessObserver, ObserverLease, RequestId, next_request_id};
-use crate::runtime::{RuntimeError, WorkerCommand, WorkerRequestControl};
+use crate::runtime::{
+    RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
+};
 use crate::{
     ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
     WorkerCount, WorkerPool, WorkerState, WorkerStatus,
 };
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerResponseFrame,
+    DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerResponseFrame,
     validate_worker_request_size_with_limit,
 };
 
@@ -113,6 +115,75 @@ pub struct PhpTrace {
     pub dropped: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Function patterns selected across one host's worker pool.
+///
+/// An empty include and exclude list clears tracing. The host assigns the
+/// monotonic generation used by the private worker protocol.
+pub struct TraceSelection {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl TraceSelection {
+    /// Creates a selection from ordered include and exclude patterns.
+    pub fn new(include: Vec<String>, exclude: Vec<String>) -> Self {
+        Self { include, exclude }
+    }
+
+    /// Patterns selecting functions to observe.
+    #[must_use]
+    pub fn includes(&self) -> &[String] {
+        &self.include
+    }
+
+    /// Patterns overriding the include list.
+    #[must_use]
+    pub fn excludes(&self) -> &[String] {
+        &self.exclude
+    }
+
+    /// Reports whether applying this selection clears tracing.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TraceConfiguration {
+    pub(super) generation: u64,
+    pub(super) selection: TraceSelection,
+}
+
+impl TraceConfiguration {
+    pub(super) fn new(generation: u64, selection: TraceSelection) -> Result<Self, RuntimeError> {
+        let configuration = Self {
+            generation,
+            selection,
+        };
+        // The largest representable identity gives every real worker an equal
+        // or smaller frame. Validation therefore happens before this desired
+        // generation can replace the current one.
+        configuration.encoded_for(WorkerIdentity::new(
+            u32::MAX,
+            NonZeroU64::MAX,
+            NonZeroU32::MAX,
+        ))?;
+
+        Ok(configuration)
+    }
+
+    pub(super) fn encoded_for(&self, identity: WorkerIdentity) -> Result<Vec<u8>, RuntimeError> {
+        encode_trace_configuration(
+            self.generation,
+            identity,
+            self.selection.includes(),
+            self.selection.excludes(),
+        )
+    }
+}
+
 impl PhpTrace {
     /// The name of a node, or `"<unknown>"` if its index is out of range.
     #[must_use]
@@ -197,6 +268,9 @@ pub enum PhpResponseEvent {
 impl PhpResponseEvent {
     fn from_frame(frame: &WorkerResponseFrame) -> Self {
         match frame {
+            WorkerResponseFrame::TraceSelectionRefused { .. } => {
+                unreachable!("trace-selection refusals are consumed by the worker transport")
+            }
             WorkerResponseFrame::Head {
                 status,
                 headers,
@@ -627,6 +701,33 @@ where
 
         self.dispatch_reserved(request_id, reservation, request, adapter)
             .await
+    }
+
+    /// Replaces the trace selection applied at every worker's next request.
+    ///
+    /// The returned generation is monotonic for this host. A newly spawned or
+    /// recycled worker receives the latest selection before it can serve. A
+    /// successful delivery confirms that the complete frame was written to
+    /// every live worker's input pipe. PHP applies the frame before the next
+    /// request frame that follows it and reports a typed refusal at that
+    /// request boundary when its observer was not armed.
+    ///
+    /// Selection validation failures preserve the preceding generation. A
+    /// delivery failure leaves the new generation durable, removes every
+    /// unconfirmed worker from service, and applies that generation to each
+    /// replacement before it becomes available.
+    pub async fn set_trace_selection(
+        &self,
+        selection: TraceSelection,
+    ) -> Result<u64, RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.control
+            .send(ControlCommand::ConfigureTrace { selection, result })
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?;
+
+        response.await.map_err(|_| RuntimeError::SupervisorClosed)?
     }
 
     pub(crate) fn next_request_id(&self) -> Result<RequestId, RuntimeError> {

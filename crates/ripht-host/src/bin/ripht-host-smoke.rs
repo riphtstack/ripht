@@ -2,9 +2,9 @@ use std::io::Write;
 use std::num::NonZeroU32;
 
 use ripht_php_protocol::{
-    PROTOCOL_VERSION, PhpRequestFrame, WireTraceNode, WorkerAbortReason, WorkerControlAction,
-    WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
+    PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal, WireTraceNode, WorkerAbortReason,
+    WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame,
+    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -12,8 +12,12 @@ fn marker_event(marker: Option<&String>, event: &str) -> std::io::Result<()> {
     let Some(marker) = marker else {
         return Ok(());
     };
-    let mut output = std::fs::OpenOptions::new().append(true).open(marker)?;
-    writeln!(output, "{event}")
+    let events = format!("{marker}.events");
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(events)?;
+    output.write_all(format!("{event}\n").as_bytes())
 }
 
 fn wait_for_signal(
@@ -102,6 +106,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Vec::new(),
     )?;
 
+    if mode == "blocked-replacement-ready" && spawn_count > 1 {
+        marker_event(marker.as_ref(), "replacement_waiting")?;
+        wait_for_signal(marker.as_ref(), "ready")?;
+    }
+
     write_frame(
         &mut output,
         &WorkerReady {
@@ -111,7 +120,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    if mode == "no-read-request" {
+    if mode == "no-read-request"
+        || (matches!(mode.as_str(), "no-read-once" | "no-read-once-hold") && spawn_count == 1)
+    {
         std::thread::sleep(std::time::Duration::from_secs(60));
     }
 
@@ -119,15 +130,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(42);
     }
 
+    let mut trace_generation = None;
+    let mut trace_patterns = None;
+    let mut trace_refusal = None;
+    let mut request_count = 0_u64;
+
     while let Some(frame) = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)? {
-        let WorkerInputFrame::Request {
-            request_id,
-            payload,
-            ..
-        } = frame
-        else {
-            continue;
+        let (request_id, payload) = match frame {
+            WorkerInputFrame::Configure {
+                generation,
+                include,
+                exclude,
+                ..
+            } => {
+                if trace_generation.is_none_or(|seen| generation > seen) {
+                    trace_generation = Some(generation);
+
+                    if matches!(
+                        mode.as_str(),
+                        "unarmed-trace" | "repeat-trace-refusal" | "late-trace-refusal"
+                    ) {
+                        trace_refusal = Some(generation);
+                    } else {
+                        trace_patterns = Some((include, exclude));
+                    }
+                }
+                continue;
+            }
+            WorkerInputFrame::Request {
+                request_id,
+                payload,
+                ..
+            } => (request_id, payload),
+            WorkerInputFrame::Control { .. } => continue,
         };
+
+        request_count += 1;
+        let refusal_generation = match mode.as_str() {
+            "repeat-trace-refusal" => trace_refusal,
+            "late-trace-refusal" if request_count == 1 => None,
+            _ => trace_refusal.take(),
+        };
+        if let Some(generation) = refusal_generation {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::TraceSelectionRefused {
+                    request_id,
+                    identity,
+                    generation,
+                    refusal: TraceSelectionRefusal::ObserverNotRegistered,
+                },
+            )?;
+        }
+
         let path = match &payload {
             SmokePayload::Path(payload) => payload.path.as_str(),
             SmokePayload::Php(payload) => payload.request_uri(),
@@ -140,8 +195,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
 
-        if mode == "hold-request" && path == "/hold" {
+        if matches!(
+            mode.as_str(),
+            "hold-request" | "no-read-once-hold" | "hold-response-no-read"
+        ) && path == "/hold"
+        {
+            marker_event(marker.as_ref(), "hold_entered")?;
             wait_for_signal(marker.as_ref(), "release")?;
+        }
+        if matches!(
+            mode.as_str(),
+            "hold-request" | "no-read-once-hold" | "hold-response-no-read"
+        ) && path == "/trace-hold"
+        {
+            marker_event(marker.as_ref(), "trace_entered")?;
+            wait_for_signal(marker.as_ref(), "trace_release")?;
         }
 
         let received_control = if path == "/await-control" {
@@ -211,7 +279,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // response frame and the completion report. Both terminal frames are
         // covered, because the worker emits a trace whenever the response is
         // finished *or* aborted.
-        if path == "/trace" || path == "/trace-abort" {
+        let trace_selected = trace_patterns.as_ref().is_some_and(|(include, exclude)| {
+            include
+                .iter()
+                .any(|pattern| pattern == "App\\Http\\Kernel::handle" || pattern == "App\\*")
+                && !exclude
+                    .iter()
+                    .any(|pattern| pattern == "App\\Http\\Kernel::handle" || pattern == "App\\*")
+        });
+
+        if matches!(path, "/trace" | "/trace-abort" | "/trace-hold") && trace_selected {
+            marker_event(
+                marker.as_ref(),
+                &format!(
+                    "trace_identity:{}:{}:{}",
+                    identity.slot_id(),
+                    identity.generation(),
+                    identity.pid()
+                ),
+            )?;
             let aborted = path == "/trace-abort";
             let mut report = WorkerExecutionReport::success(if aborted { 500 } else { 200 });
 
@@ -755,6 +841,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 shutdown: None,
             },
         )?;
+        if mode == "hold-response-no-read" && path == "/hold" {
+            marker_event(marker.as_ref(), "response_sent")?;
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
     }
 
     if mode == "ignore-eof" {
