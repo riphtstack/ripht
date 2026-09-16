@@ -64,6 +64,7 @@ mod access;
 pub mod child_output;
 mod config;
 mod control;
+pub mod facts;
 mod forwarded;
 mod host;
 mod http;
@@ -92,6 +93,7 @@ pub use control::{
     ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest,
     ShutdownRequestError,
 };
+pub use facts::{RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace};
 pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
 pub use host::{
     HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
@@ -112,7 +114,7 @@ pub use resolver::{
     PhpPlan, PublicRoot, ResolverBuildError, ServePlan, ServeRequest, ServeResolver, StaticPlan,
 };
 pub use ripht_php_protocol::{
-    ConnectionMetadata, ProtocolError as WorkerProtocolError, WorkerControlAction,
+    ConnectionMetadata, ProtocolError as WorkerProtocolError, WorkerControlAction, WorkerIdentity,
     WorkerIdentity as WorkerIdentityFacts, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 pub use ripht_runtime_manifest::{

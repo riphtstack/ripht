@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 /// Immutable view of host shutdown state.
 pub struct ControlSnapshot {
@@ -28,8 +30,10 @@ impl ControlSnapshot {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Host shutdown progression.
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
 pub enum ShutdownPhase {
     /// The host accepts new work.
     Running,
@@ -41,6 +45,20 @@ pub enum ShutdownPhase {
     Forced,
     /// All work and workers have stopped.
     Stopped,
+}
+
+impl ShutdownPhase {
+    /// Returns the stable lowercase phase name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Draining => "draining",
+            Self::Cancelling => "cancelling",
+            Self::Forced => "forced",
+            Self::Stopped => "stopped",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

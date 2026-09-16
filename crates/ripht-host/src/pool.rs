@@ -8,14 +8,18 @@ use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{PoolConfig, RestartPolicy, WorkerCount};
 use crate::control::{ControlError, ControlSnapshot, HostControl, ShutdownPhase, ShutdownRequest};
 use ripht_php_protocol::WorkerIdentity;
 
 const MAX_MEMORY_RECYCLES: u8 = 3;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Observable state of one fixed worker slot.
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
 pub enum WorkerState {
     /// A generation is spawning or handshaking.
     Starting,
@@ -33,8 +37,25 @@ pub enum WorkerState {
     Dead,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+impl WorkerState {
+    /// Returns the stable lowercase state name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Leased => "leased",
+            Self::Draining => "draining",
+            Self::Stopping => "stopping",
+            Self::Unavailable => "unavailable",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Status snapshot for one fixed worker slot.
+#[non_exhaustive]
 pub struct WorkerStatus {
     /// Stable zero-based slot identifier.
     pub slot_id: u32,
@@ -200,9 +221,10 @@ pub enum ExitAction {
     Stop,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 /// Reason a worker process exited.
 #[non_exhaustive]
+#[serde(rename_all = "snake_case")]
 pub enum WorkerExit {
     /// The worker exited normally without a recycle request.
     Clean,

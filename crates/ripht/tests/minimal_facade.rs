@@ -144,6 +144,14 @@ fn serving_and_worker_types_are_available_from_the_facade() {
             .function_tracing(ripht::advanced::serve::worker::trace_observer_requested())
     }
     fn accepts_host(_: ripht::advanced::serve::HostStatus) {}
+    fn accepts_host_facts(
+        _: ripht::host::RequestCompletion,
+        _: ripht::host::RequestTrace,
+        _: ripht::host::WorkerStatus,
+        _: ripht::host::WorkerIdentity,
+        _: ripht::host::ShutdownPhase,
+    ) {
+    }
     fn accepts_process(
         _: ripht::process::ProcessIdentity,
         _: ripht::process::ProcessSample,
@@ -176,6 +184,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     }
 
     let _ = accepts_host;
+    let _ = accepts_host_facts;
     let _ = worker_sapi_config;
     let _ = accepts_process;
     let _ = accepts_service;

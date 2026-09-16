@@ -136,6 +136,21 @@ pub mod process {
     pub use ripht_host::process::ProcessSignalOutcome;
 }
 
+/// Stable immutable facts observed by a PHP host.
+#[cfg(feature = "serve")]
+pub mod host {
+    pub use ripht_host::{
+        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
+        PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
+        RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
+    };
+
+    #[cfg(unix)]
+    pub use ripht_host::managed_service::{
+        ManagedServiceExit, ManagedServiceOutcome, ManagedServiceReadiness, ManagedServiceRefusal,
+    };
+}
+
 /// Lower-level capabilities for hosts that need to compose Ripht directly.
 pub mod advanced {
     /// Filesystem observation, batching, and content identity.

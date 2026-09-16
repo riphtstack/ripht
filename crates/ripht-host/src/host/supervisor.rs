@@ -780,10 +780,10 @@ where
         } else {
             self.pool
                 .admit_reserved(Job {
-                    request_id: command.request_id,
+                    request_id: command.request_id.get(),
                     payload: command.work,
                 })
-                .map(|()| command.request_id)
+                .map(|()| command.request_id.get())
                 .map_err(RuntimeError::from)
         };
         let _ = command.admitted.send(result);

@@ -39,12 +39,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::io::ReaderStream;
 
-use crate::access::{AccessObserver, ObservedBody, RouteKind};
+use crate::access::{AccessObserver, ObservedBody};
 use crate::host::OwnedDispatch;
 use crate::runtime::NoDelayTcpListener;
 use crate::{
-    AdmissionError, HostStatus, PhpPlan, RuntimeAdapter, RuntimeError, ServePlan, ServeRequest,
-    SharedHostRuntime, StaticPlan, SymlinkPolicy,
+    AdmissionError, HostStatus, PhpPlan, RequestRoute, RuntimeAdapter, RuntimeError, ServePlan,
+    ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
 };
 use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
 
@@ -153,7 +153,7 @@ impl HostRouterConfig {
     /// Replaces the status document with one the host renders itself.
     ///
     /// The route stays the engine's: it allocates the request id, observes the
-    /// request as [`RouteKind::Status`], and answers without taking an
+    /// request as [`RequestRoute::Status`], and answers without taking an
     /// admission permit or dispatching to a worker, so status still reports
     /// while the pool is saturated. Only the body is the host's.
     ///
@@ -370,19 +370,19 @@ where
         Err(error) => return runtime_error_response(error),
     };
     let observer = AccessObserver::new(request_id, request.method().as_str(), request.uri().path());
-    observer.set_route(RouteKind::Status);
+    observer.set_route(RequestRoute::Status);
     let status = state.runtime.status();
     let body = match state.status_body.as_ref() {
         Some(render) => render(&status),
         None => serde_json::json!({
-            "phase": format!("{:?}", status.control.phase).to_ascii_lowercase(),
+            "phase": status.control.phase.as_str(),
             "queued": status.queued,
             "background_failures": status.background_failures,
             "workers": status.workers.iter().map(|worker| serde_json::json!({
                 "slot_id": worker.slot_id,
                 "generation": worker.generation.get(),
                 "pid": worker.pid,
-                "state": format!("{:?}", worker.state).to_ascii_lowercase(),
+                "state": worker.state.as_str(),
                 "request_count": worker.request_count,
                 "last_request_id": worker.last_request_id,
             })).collect::<Vec<_>>(),
@@ -458,7 +458,7 @@ where
     let is_head = method == Method::HEAD;
 
     if parts.headers.contains_key(TRAILER) {
-        observer.set_route(RouteKind::RequestError);
+        observer.set_route(RequestRoute::RequestError);
         observer.mark_rejected();
         observer.mark_dispatch_terminal(None);
         return finalize_response(
@@ -470,15 +470,15 @@ where
 
     let plan = state.runtime.resolve(&serve_request);
     let route_kind = match &plan {
-        ServePlan::StaticFile(_) => RouteKind::Static,
-        ServePlan::PhpFrontController(_) => RouteKind::FrontController,
-        ServePlan::PhpScriptFile(_) => RouteKind::ScriptFile,
-        ServePlan::Redirect { .. } => RouteKind::Redirect,
-        ServePlan::NotFound => RouteKind::NotFound,
-        ServePlan::MethodNotAllowed { .. } => RouteKind::MethodNotAllowed,
-        ServePlan::NotAcceptable => RouteKind::NotAcceptable,
-        ServePlan::BadRequest(_) => RouteKind::BadRequest,
-        ServePlan::Forbidden(_) => RouteKind::Forbidden,
+        ServePlan::StaticFile(_) => RequestRoute::Static,
+        ServePlan::PhpFrontController(_) => RequestRoute::FrontController,
+        ServePlan::PhpScriptFile(_) => RequestRoute::ScriptFile,
+        ServePlan::Redirect { .. } => RequestRoute::Redirect,
+        ServePlan::NotFound => RequestRoute::NotFound,
+        ServePlan::MethodNotAllowed { .. } => RequestRoute::MethodNotAllowed,
+        ServePlan::NotAcceptable => RequestRoute::NotAcceptable,
+        ServePlan::BadRequest(_) => RequestRoute::BadRequest,
+        ServePlan::Forbidden(_) => RequestRoute::Forbidden,
     };
     let response = match plan {
         ServePlan::StaticFile(plan) => {

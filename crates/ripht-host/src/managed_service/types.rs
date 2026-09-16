@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::process::failure_conduit::FailureReceiver;
@@ -136,7 +137,7 @@ impl ManagedServicePhase {
 }
 
 /// A typed startup refusal from the child service.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManagedServiceRefusal {
     /// Human-readable refusal detail.
     pub message: String,
@@ -145,7 +146,9 @@ pub struct ManagedServiceRefusal {
 }
 
 /// Startup readiness observed by the actor.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case", tag = "kind", content = "value")]
 pub enum ManagedServiceReadiness {
     /// No startup result has arrived.
     Pending,
@@ -167,7 +170,7 @@ pub enum ManagedServiceHealth {
 }
 
 /// Reaped operating-system exit facts.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ManagedServiceExit {
     /// Normal exit code, when the platform supplied one.
     pub code: Option<i32>,
@@ -176,7 +179,9 @@ pub struct ManagedServiceExit {
 }
 
 /// Terminal meaning assigned by the single lifecycle owner.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case", tag = "kind")]
 pub enum ManagedServiceOutcome {
     /// A requested stop completed.
     Stopped {

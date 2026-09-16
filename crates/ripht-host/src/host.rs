@@ -14,13 +14,13 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::access::{AccessObserver, ObserverLease, RequestId, next_request_id};
+use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
 use crate::{
-    ControlSnapshot, PoolConfig, ServePlan, ServeRequest, ServeResolver, ShutdownRequest,
-    WorkerCount, WorkerPool, WorkerState, WorkerStatus,
+    ControlSnapshot, PoolConfig, RequestId, ServePlan, ServeRequest, ServeResolver,
+    ShutdownRequest, WorkerCount, WorkerPool, WorkerState, WorkerStatus,
 };
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerResponseFrame,
@@ -46,6 +46,7 @@ pub struct PhpShutdownState {
 
 /// PHP request abort classification.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub enum PhpAbortReason {
     /// The client closed the response.
     ClientClosed,
@@ -59,6 +60,7 @@ pub enum PhpAbortReason {
 
 /// PHP execution message severity.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub enum PhpMessageLevel {
     /// Emergency condition.
     Emergency,
