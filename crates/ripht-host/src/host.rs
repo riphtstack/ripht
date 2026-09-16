@@ -18,10 +18,12 @@ use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
+use crate::status::{HostSnapshotPublication, latest_snapshot, snapshot_after};
 use crate::{
-    ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, PoolConfig, RequestId,
+    ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
+    HostSnapshotChange, HostSnapshotRevision, HostSnapshotUnavailable, PoolConfig, RequestId,
     ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerPool, WorkerState,
-    WorkerStatus, fact_channel,
+    fact_channel,
 };
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, ProtocolError, WorkerIdentity, WorkerResponseFrame,
@@ -461,19 +463,6 @@ pub trait RuntimeAdapter<Request>: Sized {
     fn finish(self) -> Result<Self::Response, RuntimeError>;
 }
 
-/// Immutable host, queue, and exact-worker status.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HostStatus {
-    /// Current shutdown control state.
-    pub control: ControlSnapshot,
-    /// Fixed worker slots in slot order.
-    pub workers: Vec<WorkerStatus>,
-    /// Number of admitted requests awaiting a lease.
-    pub queued: usize,
-    /// Detached response-completion failures observed by the host.
-    pub background_failures: u64,
-}
-
 /// Completed shutdown state and requests not dispatched before termination.
 #[derive(Clone, Debug)]
 pub struct ShutdownOutcome {
@@ -491,7 +480,7 @@ pub struct HostRuntime<I, P> {
     resolver: ServeResolver,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
     control: mpsc::Sender<ControlCommand>,
-    status: watch::Receiver<HostStatus>,
+    status: watch::Receiver<HostSnapshotPublication>,
     capacity: Arc<AdmissionCapacity>,
     request_timeout: Duration,
     frame_limit: usize,
@@ -503,19 +492,45 @@ pub struct HostRuntime<I, P> {
 }
 
 #[derive(Clone)]
-pub(crate) struct BackgroundFailures(Arc<AtomicU64>);
+pub(crate) struct BackgroundFailures {
+    count: Arc<AtomicU64>,
+    maintenance: mpsc::UnboundedSender<()>,
+}
 
 impl BackgroundFailures {
-    fn new() -> Self {
-        Self(Arc::new(AtomicU64::new(0)))
+    const SEALED: u64 = 1 << 63;
+    const COUNT_MASK: u64 = Self::SEALED - 1;
+
+    fn new(maintenance: mpsc::UnboundedSender<()>) -> Self {
+        Self {
+            count: Arc::new(AtomicU64::new(0)),
+            maintenance,
+        }
     }
 
-    pub(crate) fn record(&self) {
-        self.0.fetch_add(1, Ordering::SeqCst);
+    /// Records a failure before the terminal snapshot seals the aggregate.
+    ///
+    /// A late failure still belongs to its request-completion fact, but it
+    /// cannot revise a snapshot that already declared itself terminal.
+    pub(crate) fn record(&self) -> bool {
+        let recorded = self
+            .count
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & Self::SEALED == 0).then(|| state.saturating_add(1).min(Self::COUNT_MASK))
+            })
+            .is_ok();
+        if recorded {
+            let _ = self.maintenance.send(());
+        }
+        recorded
     }
 
-    fn count(&self) -> u64 {
-        self.0.load(Ordering::SeqCst)
+    pub(crate) fn count(&self) -> u64 {
+        self.count.load(Ordering::SeqCst) & Self::COUNT_MASK
+    }
+
+    pub(crate) fn seal(&self) {
+        let _ = self.count.fetch_or(Self::SEALED, Ordering::SeqCst);
     }
 }
 
@@ -663,13 +678,13 @@ where
             .map(|(slot, command)| (slot as u32, command))
             .collect::<BTreeMap<_, _>>();
         let init = Arc::new(init);
-        let initial_status = host_status(&pool);
-        let (status_tx, status) = watch::channel(initial_status);
+        let (status_tx, status) = watch::channel(HostSnapshotPublication::Unavailable(
+            HostSnapshotUnavailable::Incomplete,
+        ));
         let total_capacity = (count.get() as usize)
             .checked_add(config.queue().get() as usize)
             .ok_or(RuntimeError::TooManyCommands)?;
         let capacity = AdmissionCapacity::new(total_capacity);
-        let background_failures = BackgroundFailures::new();
         let fact_capacity =
             NonZeroUsize::new(HOST_FACT_CAPACITY).expect("host fact capacity is nonzero");
         let (facts, startup_facts) = fact_channel(fact_capacity)
@@ -677,6 +692,7 @@ where
         let request_timeout = config.request_timeout();
         let (admission, admission_rx) = mpsc::unbounded_channel();
         let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
+        let background_failures = BackgroundFailures::new(maintenance.clone());
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
 
@@ -692,6 +708,7 @@ where
             ready_tx,
             capacity: Arc::clone(&capacity),
             facts: facts.clone(),
+            background_failures: background_failures.clone(),
         }));
         ready_rx
             .await
@@ -779,13 +796,14 @@ where
     }
 
     pub(crate) fn try_reserve(&self) -> Result<AdmissionReservation, RuntimeError> {
-        if !self.status.borrow().control.admits_work() {
+        let snapshot = self
+            .snapshot()
+            .map_err(|_| RuntimeError::SupervisorClosed)?;
+        if !snapshot.admits_work() {
             return Err(RuntimeError::Admission(crate::AdmissionError::Draining));
         }
-        if self
-            .status
-            .borrow()
-            .workers
+        if snapshot
+            .workers()
             .iter()
             .all(|worker| matches!(worker.state, WorkerState::Dead | WorkerState::Unavailable))
         {
@@ -906,11 +924,29 @@ where
         })
     }
 
-    /// Returns a point-in-time host and worker snapshot without waiting on work.
-    pub fn status(&self) -> HostStatus {
-        let mut status = self.status.borrow().clone();
-        status.background_failures = self.background_failures.count();
-        status
+    /// Returns the latest complete immutable snapshot without waiting on work.
+    ///
+    /// A committed terminal snapshot remains available after the supervisor
+    /// exits. A nonterminal cached value is refused once its producer closes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed reason when no complete current snapshot is available.
+    pub fn snapshot(&self) -> Result<Arc<HostSnapshot>, HostSnapshotUnavailable> {
+        latest_snapshot(&self.status)
+    }
+
+    /// Reports whether the latest complete snapshot is newer than `revision`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostSnapshotUnavailable::Stale`] when `revision` is ahead of
+    /// this host, or the same unavailability reported by [`Self::snapshot`].
+    pub fn snapshot_after(
+        &self,
+        revision: HostSnapshotRevision,
+    ) -> Result<HostSnapshotChange, HostSnapshotUnavailable> {
+        snapshot_after(&self.status, revision)
     }
 
     /// Begins or tightens shutdown without waiting for worker termination.
@@ -1153,7 +1189,7 @@ impl ShutdownCompletion {
 mod slot;
 mod supervisor;
 
-use supervisor::{ControlCommand, Supervisor, host_status, run_supervisor};
+use supervisor::{ControlCommand, Supervisor, run_supervisor};
 
 #[cfg(test)]
 mod tests;

@@ -195,7 +195,7 @@ async fn prove_unarmed_worker(
     events: TraceEvents,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (runtime, _facts) = runtime(false, root).await?;
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let refusals = refusal_count(&events);
     runtime
         .set_trace_selection(TraceSelection::new(
@@ -209,8 +209,14 @@ async fn prove_unarmed_worker(
     assert_eq!(refusal_count(&events), refusals + 1);
     assert_eq!(request(address).await?, b"real-php");
     assert_eq!(refusal_count(&events), refusals + 1);
-    assert_eq!(runtime.status().workers[0].pid, original.pid);
-    assert_eq!(runtime.status().workers[0].generation, original.generation);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].pid,
+        original.pid
+    );
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].generation,
+        original.generation
+    );
 
     stop_server(runtime, shutdown, server).await?;
     Ok(())

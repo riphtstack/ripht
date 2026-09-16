@@ -80,6 +80,7 @@ mod runtime;
 mod runtime_bundle;
 #[cfg(unix)]
 pub mod service_endpoint;
+mod status;
 #[cfg(feature = "watch")]
 pub mod watch;
 mod worker;
@@ -101,9 +102,9 @@ pub use fact_delivery::{
 pub use facts::{RequestCompletion, RequestId, RequestOutcome, RequestRoute, RequestTrace};
 pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
 pub use host::{
-    HostRuntime, HostStatus, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
-    PhpMessageLevel, PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter,
-    SharedHostRuntime, ShutdownOutcome, TraceSelection,
+    HostRuntime, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel,
+    PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter, SharedHostRuntime,
+    ShutdownOutcome, TraceSelection,
 };
 pub use http::{
     DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
@@ -131,6 +132,10 @@ pub use ripht_runtime_manifest::{
 };
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
 pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
+pub use status::{
+    HostSnapshot, HostSnapshotChange, HostSnapshotRevision, HostSnapshotState,
+    HostSnapshotUnavailable,
+};
 
 /// Compiles every README code block as a doctest so the published
 /// quick-start can never drift from the real API. `no_run` blocks

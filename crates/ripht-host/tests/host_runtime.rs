@@ -336,7 +336,10 @@ async fn dispatches_concurrently_across_exact_slots() {
         "parallel dispatch took {:?}",
         started.elapsed()
     );
-    assert_eq!(runtime.status().workers.len(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers().len(),
+        2
+    );
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -392,7 +395,10 @@ async fn forced_shutdown_and_status_remain_responsive_during_work() {
     wait_for_all_leased(&runtime).await;
 
     let started = tokio::time::Instant::now();
-    assert_eq!(runtime.status().workers.len(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers().len(),
+        2
+    );
     stop(&runtime).await;
     assert!(started.elapsed() < Duration::from_millis(500));
     assert!(first.await.expect("first task").is_err());
@@ -454,11 +460,15 @@ async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
     assert!(outcome.abandoned_request_ids.is_empty());
-    assert_eq!(runtime.status().control.phase, ShutdownPhase::Stopped);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").phase(),
+        ShutdownPhase::Stopped
+    );
     assert!(
         runtime
-            .status()
-            .workers
+            .snapshot()
+            .expect("host snapshot")
+            .workers()
             .iter()
             .all(|worker| worker.pid.is_none())
     );
@@ -540,7 +550,12 @@ async fn dropped_dispatch_reaps_before_replacement() {
     task.abort();
     let _ = task.await;
     wait_for_generation_or_dead(&runtime, 2).await;
-    assert_eq!(runtime.status().workers[0].generation.get(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get(),
+        2
+    );
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -590,7 +605,12 @@ async fn idle_crash_is_observed_and_restarted() {
     .expect("runtime");
 
     wait_for_generation_or_dead(&runtime, 2).await;
-    assert_eq!(runtime.status().workers[0].generation.get(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get(),
+        2
+    );
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -612,7 +632,12 @@ async fn configured_idle_timeout_recycles_without_polling() {
     .expect("runtime");
 
     wait_for_generation_or_dead(&runtime, 2).await;
-    assert!(runtime.status().workers[0].generation.get() >= 2);
+    assert!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get()
+            >= 2
+    );
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -643,7 +668,12 @@ async fn repeated_worker_rss_breaches_retire_the_slot() {
     .expect("runtime");
 
     wait_for_state(&runtime, WorkerState::Dead).await;
-    assert!(runtime.status().workers[0].generation.get() >= 3);
+    assert!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get()
+            >= 3
+    );
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -678,13 +708,26 @@ async fn active_worker_rss_breach_waits_for_request_done() {
 
     wait_for_state(&runtime, WorkerState::Leased).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(runtime.status().workers[0].state, WorkerState::Leased);
-    assert_eq!(runtime.status().workers[0].generation.get(), 1);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].state,
+        WorkerState::Leased
+    );
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get(),
+        1
+    );
 
     std::fs::write(format!("{}.release", marker.display()), "release").expect("release signal");
     assert!(request.await.expect("request task").is_ok());
     wait_for_generation_or_dead(&runtime, 2).await;
-    assert_eq!(runtime.status().workers[0].generation.get(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get(),
+        2
+    );
 
     stop(&runtime).await;
     assert_all_reaped(&marker);
@@ -712,7 +755,12 @@ async fn queued_cancellation_is_pruned_without_touching_worker() {
     queued.abort();
     let _ = queued.await;
     wait_for_queue(&runtime, 0).await;
-    assert_eq!(runtime.status().workers[0].generation.get(), 1);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get(),
+        1
+    );
     stop(&runtime).await;
     assert!(active.await.expect("active task").is_err());
     assert_all_reaped(&marker);
@@ -743,7 +791,12 @@ async fn queued_deadline_expires_without_leasing_replacement() {
     ));
     assert!(active.await.expect("active task").is_err());
     wait_for_generation_or_dead(&runtime, 2).await;
-    assert_eq!(runtime.status().workers[0].generation.get(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0]
+            .generation
+            .get(),
+        2
+    );
     stop(&runtime).await;
     assert_all_reaped(&marker);
 }
@@ -823,7 +876,7 @@ fn spawn_dispatch(
 async fn wait_for_state(runtime: &HostRuntime<TestInit, TestRequest>, state: WorkerState) {
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if runtime.status().workers[0].state == state {
+            if runtime.snapshot().expect("host snapshot").workers()[0].state == state {
                 break;
             }
 
@@ -838,8 +891,9 @@ async fn wait_for_all_leased(runtime: &HostRuntime<TestInit, TestRequest>) {
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             if runtime
-                .status()
-                .workers
+                .snapshot()
+                .expect("host snapshot")
+                .workers()
                 .iter()
                 .all(|worker| worker.state == WorkerState::Leased)
             {
@@ -856,7 +910,7 @@ async fn wait_for_all_leased(runtime: &HostRuntime<TestInit, TestRequest>) {
 async fn wait_for_queue(runtime: &HostRuntime<TestInit, TestRequest>, queued: usize) {
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            if runtime.status().queued == queued {
+            if runtime.snapshot().expect("host snapshot").queued() == queued {
                 break;
             }
 
@@ -873,7 +927,8 @@ async fn wait_for_generation_or_dead(
 ) {
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            let worker = &runtime.status().workers[0];
+            let snapshot = runtime.snapshot().expect("host snapshot");
+            let worker = &snapshot.workers()[0];
             if worker.generation.get() >= generation || worker.state == WorkerState::Dead {
                 break;
             }

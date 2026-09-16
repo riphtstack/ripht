@@ -43,7 +43,7 @@ use crate::access::{AccessObserver, ObservedBody};
 use crate::host::OwnedDispatch;
 use crate::runtime::NoDelayTcpListener;
 use crate::{
-    AdmissionError, HostStatus, PhpPlan, RequestRoute, RuntimeAdapter, RuntimeError, ServePlan,
+    AdmissionError, HostSnapshot, PhpPlan, RequestRoute, RuntimeAdapter, RuntimeError, ServePlan,
     ServeRequest, SharedHostRuntime, StaticPlan, SymlinkPolicy,
 };
 use ripht_php_protocol::{DEFAULT_RESPONSE_BUFFER_LIMIT, WorkerControlAction, WorkerResponseFrame};
@@ -60,7 +60,7 @@ const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 /// The engine owns the route and the engine's own default document. A host
 /// whose status shape is a product contract — one other implementations of the
 /// same product must match — supplies its own renderer instead.
-pub type StatusBody = Arc<dyn Fn(&HostStatus) -> serde_json::Value + Send + Sync>;
+pub type StatusBody = Arc<dyn Fn(&HostSnapshot) -> serde_json::Value + Send + Sync>;
 
 /// Validated production router policy.
 #[derive(Clone)]
@@ -166,7 +166,7 @@ impl HostRouterConfig {
     #[must_use]
     pub fn with_status_body(
         mut self,
-        body: impl Fn(&HostStatus) -> serde_json::Value + Send + Sync + 'static,
+        body: impl Fn(&HostSnapshot) -> serde_json::Value + Send + Sync + 'static,
     ) -> Self {
         self.status_body = Some(Arc::new(body));
 
@@ -376,27 +376,41 @@ where
         state.runtime.fact_publisher(),
     );
     observer.set_route(RequestRoute::Status);
-    let status = state.runtime.status();
-    let body = match state.status_body.as_ref() {
-        Some(render) => render(&status),
-        None => serde_json::json!({
-            "phase": status.control.phase.as_str(),
-            "queued": status.queued,
-            "background_failures": status.background_failures,
-            "workers": status.workers.iter().map(|worker| serde_json::json!({
-                "slot_id": worker.slot_id,
-                "generation": worker.generation.get(),
-                "pid": worker.pid,
-                "state": worker.state.as_str(),
-                "request_count": worker.request_count,
-                "last_request_id": worker.last_request_id,
-            })).collect::<Vec<_>>(),
-        }),
-    }
-    .to_string();
-    observer.mark_dispatch_terminal(None);
+    let (response_status, body) = match state.runtime.snapshot() {
+        Ok(snapshot) => {
+            let body = match state.status_body.as_ref() {
+                Some(render) => render(&snapshot),
+                None => serde_json::json!({
+                    "phase": snapshot.phase().as_str(),
+                    "queued": snapshot.queued(),
+                    "background_failures": snapshot.background_failures(),
+                    "workers": snapshot.workers().iter().map(|worker| serde_json::json!({
+                        "slot_id": worker.slot_id,
+                        "generation": worker.generation.get(),
+                        "pid": worker.pid,
+                        "state": worker.state.as_str(),
+                        "request_count": worker.request_count,
+                        "last_request_id": worker.last_request_id,
+                    })).collect::<Vec<_>>(),
+                }),
+            };
+            observer.mark_dispatch_terminal(None);
+            (StatusCode::OK, body.to_string())
+        }
+        Err(_) => {
+            let error = RuntimeError::SupervisorClosed;
+            observer.mark_dispatch_terminal(Some(&error));
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({"error": "host status unavailable"}).to_string(),
+            )
+        }
+    };
     let length = body.len();
-    let mut response = Response::new(Body::from(body));
+    let mut response = Response::builder()
+        .status(response_status)
+        .body(Body::from(body))
+        .expect("status response is valid");
     response.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),

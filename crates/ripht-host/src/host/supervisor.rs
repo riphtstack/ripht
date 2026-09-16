@@ -32,7 +32,7 @@ use super::slot::{
     finish_slot, run_slot,
 };
 use super::{
-    AdmissionCapacity, AdmissionCommand, HostStatus, ShutdownCompletion, ShutdownOutcome,
+    AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
     TraceConfiguration, TraceSelection, Work,
 };
 use crate::access::AccessObserver;
@@ -40,6 +40,7 @@ use crate::pool::{ConfigurationFailureAction, FailedSpawnOwnership};
 use crate::runtime::{
     ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
 };
+use crate::status::HostSnapshotPublication;
 #[cfg(test)]
 use crate::worker_memory::WorkerMemoryProbe;
 use crate::worker_memory::{
@@ -48,8 +49,9 @@ use crate::worker_memory::{
     WorkerMemoryUnavailableReason,
 };
 use crate::{
-    CompletionAction, ControlSnapshot, ExitAction, FactPublisher, HostFact, Job, Lease, PoolConfig,
-    ShutdownPhase, ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
+    CompletionAction, ControlSnapshot, ExitAction, FactPublisher, HostFact, HostSnapshot,
+    HostSnapshotRevision, HostSnapshotUnavailable, Job, Lease, PoolConfig, ShutdownPhase,
+    ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
 };
 use ripht_php_protocol::WorkerIdentity;
 
@@ -258,10 +260,11 @@ pub(super) struct Supervisor<I, P> {
     pub(super) admission_rx: mpsc::UnboundedReceiver<AdmissionCommand<P>>,
     pub(super) maintenance_rx: mpsc::UnboundedReceiver<()>,
     pub(super) control_rx: mpsc::Receiver<ControlCommand>,
-    pub(super) status_tx: watch::Sender<HostStatus>,
+    pub(super) status_tx: watch::Sender<HostSnapshotPublication>,
     pub(super) ready_tx: oneshot::Sender<Result<(), RuntimeError>>,
     pub(super) capacity: Arc<AdmissionCapacity>,
     pub(super) facts: FactPublisher,
+    pub(super) background_failures: BackgroundFailures,
 }
 
 struct BootstrapFailure {
@@ -283,8 +286,9 @@ struct SupervisorRuntime<I, P> {
     memory_sampler: Option<MemorySampler>,
     memory_unavailable: BTreeMap<u32, (NonZeroU64, NonZeroU32, WorkerMemoryUnavailableReason)>,
     next_memory_sample: Option<tokio::time::Instant>,
-    status_tx: watch::Sender<HostStatus>,
+    status_tx: watch::Sender<HostSnapshotPublication>,
     facts: FactPublisher,
+    background_failures: BackgroundFailures,
     capacity: Arc<AdmissionCapacity>,
     slots: BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     trace_configurators: BTreeMap<IdentityKey, WorkerTraceConfigurator>,
@@ -442,7 +446,12 @@ where
             slots.insert(slot_id, slot_tx);
         }
         drop(event_tx);
-        publish_status(&self.status_tx, &self.facts, &self.pool);
+        publish_status_if_changed(
+            &self.status_tx,
+            &self.facts,
+            &self.pool,
+            &self.background_failures,
+        );
         let ready_dropped = self.ready_tx.send(Ok(())).is_err();
 
         let idle_since = slots
@@ -464,6 +473,7 @@ where
             next_memory_sample,
             status_tx: self.status_tx,
             facts: self.facts,
+            background_failures: self.background_failures,
             capacity: self.capacity,
             slots,
             trace_configurators,
@@ -506,7 +516,12 @@ where
     async fn run(mut self) {
         loop {
             self.maintain_runtime().await;
-            publish_status_if_changed(&self.status_tx, &self.facts, &self.pool);
+            publish_status_if_changed(
+                &self.status_tx,
+                &self.facts,
+                &self.pool,
+                &self.background_failures,
+            );
             if self.can_exit() {
                 break;
             }
@@ -614,6 +629,14 @@ where
             }
             Some(ControlCommand::RequestShutdown { request, result }) => {
                 let snapshot = self.transition_shutdown(request);
+                if snapshot.is_ok() {
+                    publish_status_if_changed(
+                        &self.status_tx,
+                        &self.facts,
+                        &self.pool,
+                        &self.background_failures,
+                    );
+                }
                 let _ = result.send(snapshot);
             }
             Some(ControlCommand::WaitStopped(waiter)) => {
@@ -1176,8 +1199,14 @@ where
         {
             return;
         }
+        self.background_failures.seal();
         let snapshot = finalize_shutdown_lifecycle(&mut self.pool, &mut self.abandoned_request_ids);
-        publish_status_if_changed(&self.status_tx, &self.facts, &self.pool);
+        publish_status_if_changed(
+            &self.status_tx,
+            &self.facts,
+            &self.pool,
+            &self.background_failures,
+        );
         publish_terminal_shutdown(
             snapshot,
             &mut self.completed_shutdown,
@@ -1274,7 +1303,12 @@ where
                     self.enforce_operation_capacity();
                 }
                 self.capacity.reconcile(self.pool.unavailable_workers());
-                publish_status_if_changed(&self.status_tx, &self.facts, &self.pool);
+                publish_status_if_changed(
+                    &self.status_tx,
+                    &self.facts,
+                    &self.pool,
+                    &self.background_failures,
+                );
                 return;
             }
         }
@@ -2599,54 +2633,96 @@ impl BootstrapCleanupBackoff {
     }
 }
 
-pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostStatus {
-    HostStatus {
-        control: pool.control_snapshot(),
-        workers: pool.status().cloned().collect(),
-        queued: pool.queued(),
-        background_failures: 0,
-    }
-}
-
-fn publish_status<P>(
-    status: &watch::Sender<HostStatus>,
-    facts: &FactPublisher,
-    pool: &WorkerPool<P>,
-) {
-    let next = host_status(pool);
-    let previous = status.borrow();
-    publish_status_facts(&previous, &next, facts);
-    drop(previous);
-    status.send_replace(next);
-}
-
 fn publish_status_if_changed<P>(
-    status: &watch::Sender<HostStatus>,
+    status: &watch::Sender<HostSnapshotPublication>,
     facts: &FactPublisher,
     pool: &WorkerPool<P>,
+    background_failures: &BackgroundFailures,
 ) {
-    let next = host_status(pool);
-    if *status.borrow() != next {
-        let previous = status.borrow();
-        publish_status_facts(&previous, &next, facts);
-        drop(previous);
-        status.send_replace(next);
+    let previous = status.borrow().clone();
+    if matches!(
+        &previous,
+        HostSnapshotPublication::Snapshot(snapshot) if snapshot.state().is_terminal()
+    ) {
+        return;
     }
+    let current_revision = previous.revision().unwrap_or(HostSnapshotRevision::INITIAL);
+    let candidate = host_snapshot(pool, background_failures.count(), current_revision);
+    if matches!(
+        &previous,
+        HostSnapshotPublication::Snapshot(snapshot) if snapshot.same_facts(&candidate)
+    ) {
+        return;
+    }
+
+    let revision = match &previous {
+        HostSnapshotPublication::Snapshot(snapshot) => match snapshot.revision().next() {
+            Some(revision) => revision,
+            None => {
+                status.send_replace(HostSnapshotPublication::Unavailable(
+                    HostSnapshotUnavailable::RevisionExhausted,
+                ));
+                return;
+            }
+        },
+        HostSnapshotPublication::Unavailable(HostSnapshotUnavailable::RevisionExhausted) => {
+            return;
+        }
+        HostSnapshotPublication::Unavailable(_) => HostSnapshotRevision::INITIAL,
+    };
+    let next = Arc::new(host_snapshot(pool, background_failures.count(), revision));
+    publish_status_facts(
+        match &previous {
+            HostSnapshotPublication::Snapshot(snapshot) => Some(snapshot.as_ref()),
+            HostSnapshotPublication::Unavailable(_) => None,
+        },
+        &next,
+        facts,
+    );
+    status.send_replace(HostSnapshotPublication::Snapshot(next));
 }
 
-fn publish_status_facts(previous: &HostStatus, next: &HostStatus, facts: &FactPublisher) {
-    for worker in &next.workers {
-        if previous
-            .workers
-            .iter()
-            .find(|candidate| candidate.slot_id == worker.slot_id)
-            != Some(worker)
+fn host_snapshot<P>(
+    pool: &WorkerPool<P>,
+    background_failures: u64,
+    revision: HostSnapshotRevision,
+) -> HostSnapshot {
+    HostSnapshot::new(
+        revision,
+        pool.control_snapshot().phase,
+        pool.status().cloned().collect(),
+        pool.queued(),
+        background_failures,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn host_status<P>(pool: &WorkerPool<P>) -> HostSnapshotPublication {
+    HostSnapshotPublication::Snapshot(Arc::new(host_snapshot(
+        pool,
+        0,
+        HostSnapshotRevision::INITIAL,
+    )))
+}
+
+fn publish_status_facts(
+    previous: Option<&HostSnapshot>,
+    next: &HostSnapshot,
+    facts: &FactPublisher,
+) {
+    for worker in next.workers() {
+        if previous.and_then(|snapshot| {
+            snapshot
+                .workers()
+                .iter()
+                .find(|candidate| candidate.slot_id == worker.slot_id)
+        }) != Some(worker)
         {
             let _outcome = facts.publish(HostFact::WorkerChanged(worker.clone()));
         }
     }
-    if previous.control.phase != next.control.phase {
-        let _outcome = facts.publish(HostFact::ShutdownChanged(next.control.phase));
+    if previous.is_some_and(|snapshot| snapshot.phase() != next.phase()) {
+        let _outcome = facts.publish(HostFact::ShutdownChanged(next.phase()));
     }
 }
 

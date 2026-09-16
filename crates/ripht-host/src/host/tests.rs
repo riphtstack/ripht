@@ -9,9 +9,10 @@ use tokio::sync::{mpsc, watch};
 use super::{
     AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, Work, reserve_admission,
 };
+use crate::status::HostSnapshotPublication;
 use crate::{
-    HostControl, HostStatus, ResolverConfig, RuntimeError, ServeResolver, WorkerState,
-    WorkerStatus, fact_channel,
+    HostSnapshot, HostSnapshotRevision, ResolverConfig, RuntimeError, ServeResolver, ShutdownPhase,
+    WorkerState, WorkerStatus, fact_channel,
 };
 use ripht_php_protocol::{WorkerIdentity, WorkerInputFrame};
 
@@ -34,10 +35,8 @@ impl RuntimeAdapter<()> for PayloadAdapter {
     }
 }
 
-fn assert_status_unchanged(actual: &HostStatus, expected: &HostStatus) {
-    assert_eq!(actual.control, expected.control);
-    assert_eq!(actual.workers, expected.workers);
-    assert_eq!(actual.queued, expected.queued);
+fn assert_status_unchanged(actual: &HostSnapshotPublication, expected: &HostSnapshotPublication) {
+    assert_eq!(actual, expected);
 }
 
 #[test]
@@ -85,15 +84,17 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         request_count: 3,
         last_request_id: Some(11),
     };
-    let initial_status = HostStatus {
-        control: HostControl::running(0).snapshot(),
-        workers: vec![worker],
-        queued: 0,
-        background_failures: 0,
-    };
+    let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
+        HostSnapshotRevision::INITIAL,
+        ShutdownPhase::Running,
+        vec![worker],
+        0,
+        0,
+    )));
     let (status_tx, status) = watch::channel(initial_status.clone());
     let (admission, mut admission_rx) = mpsc::unbounded_channel();
     let (maintenance, _maintenance_rx) = mpsc::unbounded_channel();
+    let background_failures = super::BackgroundFailures::new(maintenance.clone());
     let (control, _control_rx) = mpsc::channel(1);
     let capacity = AdmissionCapacity::new(1);
     let frame_limit = serde_json::to_vec(&WorkerInputFrame::request(
@@ -112,7 +113,7 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
         capacity: Arc::clone(&capacity),
         request_timeout: Duration::from_secs(1),
         frame_limit,
-        background_failures: super::BackgroundFailures::new(),
+        background_failures,
         maintenance,
         facts: fact_channel(NonZeroUsize::MIN)
             .expect("test fact channel")

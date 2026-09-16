@@ -140,10 +140,10 @@ pub mod process {
 #[cfg(feature = "serve")]
 pub mod host {
     pub use ripht_host::{
-        FactReceiveError, HostFact, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport,
-        PhpMessageLevel, PhpShutdownState, PhpTrace, PhpTraceNode, RequestCompletion, RequestId,
-        RequestOutcome, RequestRoute, RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity,
-        WorkerState, WorkerStatus,
+        FactReceiveError, HostFact, HostSnapshot, HostSnapshotRevision, HostSnapshotState,
+        PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
+        PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
+        RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
     };
 
     #[cfg(unix)]
@@ -270,9 +270,10 @@ pub mod advanced {
             DeadlineError, DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome,
             FactPublisher, FactReceiveError, FactSubscriber, ForwardedHeader, HOST_FACT_CAPACITY,
             HiddenFiles, HostControl, HostFact, HostRouterConfig, HostRouterConfigError,
-            HostRuntime, HostStatus, Job, Lease, MAX_FACT_CAPACITY, PhaseDeadline, PhpAbortReason,
-            PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpPlan, PhpRequestPayload,
-            PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, PoolBuildError, PoolConfig,
+            HostRuntime, HostSnapshotChange, HostSnapshotUnavailable, Job, Lease,
+            MAX_FACT_CAPACITY, PhaseDeadline, PhpAbortReason, PhpExecutionMessage,
+            PhpExecutionReport, PhpMessageLevel, PhpPlan, PhpRequestPayload, PhpResponseEvent,
+            PhpShutdownState, PhpTrace, PhpTraceNode, PoolBuildError, PoolConfig,
             PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding, ProxyNetwork,
             ProxyNetworkError, PublicRoot, RequestProjectionError, ResolverBuildError,
             ResolverConfig, RestartPolicy, RuntimeAdapter, ServeMode, ServePlan, ServeRequest,

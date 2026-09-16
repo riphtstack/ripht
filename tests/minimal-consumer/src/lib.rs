@@ -132,8 +132,16 @@ pub fn accepts_bundle_support(
 }
 
 #[cfg(feature = "serve")]
-/// Accepts a host status through the serving module.
-pub fn accepts_host(_: ripht::advanced::serve::HostStatus) {}
+/// Accepts a host snapshot through the stable host module.
+pub fn accepts_host(_: ripht::host::HostSnapshot) {}
+
+#[cfg(feature = "serve")]
+/// Accepts the host snapshot query outcomes through the serving module.
+pub fn accepts_host_query(
+    _: ripht::advanced::serve::HostSnapshotChange,
+    _: ripht::advanced::serve::HostSnapshotUnavailable,
+) {
+}
 
 #[cfg(feature = "serve")]
 /// Accepts the complete host support type graph.

@@ -723,7 +723,9 @@ where
     P: Serialize + Send + Sync + 'static,
 {
     tokio::time::timeout(Duration::from_secs(10), async {
-        while runtime.status().workers[0].state != ripht_host::WorkerState::Idle {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Idle
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -1035,7 +1037,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
     let head = request_method(address, "HEAD", "/sse-head-flush").await;
@@ -1052,7 +1054,7 @@ async fn held_semantic_streams_ignore_flush_without_permitting_no_body_bytes() {
         assert!(response.ends_with("\r\n\r\n"));
     }
     wait_for_worker_idle(runtime.as_ref()).await;
-    let held = runtime.status().workers[0].clone();
+    let held = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_eq!(held.generation, original.generation);
     assert_eq!(held.pid, original.pid);
 
@@ -1108,7 +1110,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
             .expect("trace selection"),
         1
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let prior_traces = trace_events()
         .into_iter()
         .filter(|trace| trace_contains(trace, "App\\Http\\Kernel::handle"))
@@ -1126,7 +1128,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     );
     wait_for_worker_idle(runtime.as_ref()).await;
 
-    let after_trace = runtime.status().workers[0].clone();
+    let after_trace = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_eq!(after_trace.pid, original.pid, "worker was replaced");
     assert_eq!(after_trace.generation, original.generation);
 
@@ -1140,7 +1142,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     );
     wait_for_worker_idle(runtime.as_ref()).await;
 
-    let after_abort = runtime.status().workers[0].clone();
+    let after_abort = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_eq!(
         after_abort.pid, original.pid,
         "worker was replaced on abort"
@@ -1223,9 +1225,9 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     assert!(request(address, "/crash").await.starts_with("HTTP/1.1 502"));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let status = runtime.status();
-            if status.workers[0].generation != original.generation
-                && status.workers[0].state == ripht_host::WorkerState::Idle
+            let status = runtime.snapshot().expect("host snapshot");
+            if status.workers()[0].generation != original.generation
+                && status.workers()[0].state == ripht_host::WorkerState::Idle
             {
                 break;
             }
@@ -1234,7 +1236,7 @@ async fn a_traced_request_is_observed_without_replacing_the_worker() {
     })
     .await
     .expect("replacement worker ready");
-    let replacement = runtime.status().workers[0].clone();
+    let replacement = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_ne!(replacement.pid, original.pid);
     assert!(request(address, "/trace").await.starts_with("HTTP/1.1 200"));
     wait_for_worker_idle(runtime.as_ref()).await;
@@ -1279,7 +1281,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
     assert_eq!(
@@ -1307,7 +1309,7 @@ async fn a_spawned_worker_receives_the_selection_updated_while_it_was_starting()
     );
     signal_marker(&marker, "ready");
     wait_for_worker_idle(runtime.as_ref()).await;
-    let replacement = runtime.status().workers[0].clone();
+    let replacement = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_ne!(replacement.pid, original.pid);
 
     let prior_traces = trace_events().len();
@@ -1343,7 +1345,7 @@ async fn an_oversized_selection_is_rejected_before_replacing_the_current_generat
     )
     .await
     .expect("runtime");
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
 
     let error = runtime
         .set_trace_selection(TraceSelection::new(
@@ -1370,7 +1372,10 @@ async fn an_oversized_selection_is_rejected_before_replacing_the_current_generat
         1,
         "a refused frame must not consume or replace the desired generation"
     );
-    assert_eq!(runtime.status().workers[0].pid, original.pid);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].pid,
+        original.pid
+    );
 
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
@@ -1399,7 +1404,11 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers.clone();
+    let original = runtime
+        .snapshot()
+        .expect("host snapshot")
+        .workers()
+        .to_vec();
 
     let mut delivery_failed = false;
     for index in 0..64 {
@@ -1431,13 +1440,13 @@ async fn a_nonreading_worker_is_replaced_with_the_durable_trace_generation() {
         }
     }
     assert!(delivery_failed, "worker input pipe must fill");
-    let status = runtime.status();
-    assert_ne!(status.workers[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(status.workers[1].pid, original[1].pid);
+    let status = runtime.snapshot().expect("host snapshot");
+    assert_ne!(status.workers()[0].state, ripht_host::WorkerState::Idle);
+    assert_eq!(status.workers()[1].pid, original[1].pid);
 
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let worker = runtime.status().workers[0].clone();
+            let worker = runtime.snapshot().expect("host snapshot").workers()[0].clone();
             if worker.state == ripht_host::WorkerState::Idle && worker.pid != original[0].pid {
                 break;
             }
@@ -1506,7 +1515,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let held = tokio::spawn(request(address, "/hold"));
     wait_for_marker_count(&marker, "hold_entered", 1).await;
@@ -1539,7 +1548,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     }
     assert!(delivery_failed, "leased worker input pipe must fill");
     assert_eq!(
-        runtime.status().workers[0].state,
+        runtime.snapshot().expect("host snapshot").workers()[0].state,
         ripht_host::WorkerState::Leased
     );
 
@@ -1553,7 +1562,7 @@ async fn a_leased_nonreader_is_recycled_after_its_request_boundary() {
     assert!(response.ends_with("/hold"));
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let worker = runtime.status().workers[0].clone();
+            let worker = runtime.snapshot().expect("host snapshot").workers()[0].clone();
             if worker.state == ripht_host::WorkerState::Idle && worker.pid != original.pid {
                 break;
             }
@@ -1613,8 +1622,9 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let original = runtime
-        .status()
-        .workers
+        .snapshot()
+        .expect("host snapshot")
+        .workers()
         .iter()
         .map(|worker| (worker.slot_id, worker.generation, worker.pid))
         .collect::<Vec<_>>();
@@ -1642,8 +1652,9 @@ async fn a_selection_fans_out_to_two_leased_workers_before_their_next_requests()
         1
     );
     let configured = runtime
-        .status()
-        .workers
+        .snapshot()
+        .expect("host snapshot")
+        .workers()
         .iter()
         .map(|worker| (worker.slot_id, worker.generation, worker.pid))
         .collect::<Vec<_>>();
@@ -1714,7 +1725,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let prior_refusals = trace_refusal_events().len();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
@@ -1732,7 +1743,7 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
     );
     wait_for_worker_idle(runtime.as_ref()).await;
 
-    let after = runtime.status().workers[0].clone();
+    let after = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_eq!(after.pid, original.pid, "refusal replaced the worker");
     assert_eq!(after.generation, original.generation);
     let refusals = trace_refusal_events();
@@ -1754,7 +1765,10 @@ async fn an_unarmed_worker_reports_trace_refusal_without_replacement() {
             .starts_with("HTTP/1.1 200")
     );
     wait_for_worker_idle(runtime.as_ref()).await;
-    assert_eq!(runtime.status().workers[0].pid, original.pid);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers()[0].pid,
+        original.pid
+    );
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -1784,7 +1798,7 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
             .await
             .expect("runtime"),
         );
-        let original = runtime.status().workers[0].clone();
+        let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
         let prior_refusals = trace_refusal_events().len();
         let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
@@ -1814,7 +1828,8 @@ async fn a_refusal_generation_is_valid_only_at_its_first_request_boundary() {
         );
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let worker = &runtime.status().workers[0];
+                let snapshot = runtime.snapshot().expect("host snapshot");
+                let worker = &snapshot.workers()[0];
                 if worker.state == ripht_host::WorkerState::Idle && worker.pid != original.pid {
                     break;
                 }
@@ -1858,7 +1873,12 @@ async fn detached_projection_failures_are_observable_and_recoverable() {
         let response = request(address, path).await;
         assert!(response.starts_with("HTTP/1.1 200"));
         tokio::time::timeout(Duration::from_secs(10), async {
-            while runtime.status().background_failures != expected {
+            while runtime
+                .snapshot()
+                .expect("host snapshot")
+                .background_failures()
+                != expected
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -1898,7 +1918,7 @@ async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
@@ -1913,11 +1933,11 @@ async fn large_ordinary_disconnect_controls_pending_request_done_cleanup() {
 
     wait_for_marker(&marker, "ordinary_client_closed").await;
     wait_for_worker_idle(runtime.as_ref()).await;
-    let recovered = runtime.status();
-    assert_eq!(recovered.workers[0].generation, original.generation);
-    assert_eq!(recovered.workers[0].pid, original.pid);
+    let recovered = runtime.snapshot().expect("host snapshot");
+    assert_eq!(recovered.workers()[0].generation, original.generation);
+    assert_eq!(recovered.workers()[0].pid, original.pid);
     assert_eq!(
-        recovered.workers[0].request_count,
+        recovered.workers()[0].request_count,
         original.request_count + 1
     );
     assert!(
@@ -1986,10 +2006,10 @@ async fn sse_flush_order_is_incremental_and_response_end_precedes_request_done()
         .expect("request task");
     assert!(completed.starts_with("HTTP/1.1 200"));
     assert_eq!(
-        runtime.status().workers[0].state,
+        runtime.snapshot().expect("host snapshot").workers()[0].state,
         ripht_host::WorkerState::Leased
     );
-    assert_eq!(runtime.status().queued, 0);
+    assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
     std::fs::write(format!("{}.done", marker.display()), "done").expect("done signal");
     wait_for_worker_idle(runtime.as_ref()).await;
 
@@ -2017,7 +2037,7 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
         .await
         .expect("runtime"),
     );
-    let original = runtime.status().workers[0].clone();
+    let original = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
     let mut stream = tokio::net::TcpStream::connect(address)
         .await
@@ -2032,12 +2052,12 @@ async fn quiet_sse_disconnect_controls_cleanup_and_restores_exact_capacity() {
     wait_for_marker(&marker, "client_closed").await;
     wait_for_marker(&marker, "report_client_closed").await;
     wait_for_worker_idle(runtime.as_ref()).await;
-    let recovered = runtime.status();
-    assert_eq!(recovered.queued, 0);
-    assert_eq!(recovered.workers[0].generation, original.generation);
-    assert_eq!(recovered.workers[0].pid, original.pid);
+    let recovered = runtime.snapshot().expect("host snapshot");
+    assert_eq!(recovered.queued(), 0);
+    assert_eq!(recovered.workers()[0].generation, original.generation);
+    assert_eq!(recovered.workers()[0].pid, original.pid);
     assert_eq!(
-        recovered.workers[0].request_count,
+        recovered.workers()[0].request_count,
         original.request_count + 1
     );
     assert!(
@@ -2072,11 +2092,11 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
 
-    let before_abort = runtime.status().workers[0].clone();
+    let before_abort = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     let response = request(address, "/response-abort").await;
     assert!(response.starts_with("HTTP/1.1 502"));
     wait_for_worker_idle(runtime.as_ref()).await;
-    let after_abort = runtime.status().workers[0].clone();
+    let after_abort = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert_eq!(after_abort.generation, before_abort.generation);
     assert_eq!(after_abort.pid, before_abort.pid);
     assert!(
@@ -2085,31 +2105,39 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
             .starts_with("HTTP/1.1 200")
     );
 
-    let before_malformed = runtime.status().workers[0].generation;
+    let before_malformed = runtime.snapshot().expect("host snapshot").workers()[0].generation;
     let response = request(address, "/malformed").await;
     assert!(response.starts_with("HTTP/1.1 502"));
     wait_for_worker_idle(runtime.as_ref()).await;
-    assert!(runtime.status().workers[0].generation > before_malformed);
+    assert!(runtime.snapshot().expect("host snapshot").workers()[0].generation > before_malformed);
     assert!(
         request(address, "/follow-up")
             .await
             .starts_with("HTTP/1.1 200")
     );
 
-    let before_host_abort = runtime.status().workers[0].clone();
-    let failures_before_host_abort = runtime.status().background_failures;
+    let before_host_abort = runtime.snapshot().expect("host snapshot").workers()[0].clone();
+    let failures_before_host_abort = runtime
+        .snapshot()
+        .expect("host snapshot")
+        .background_failures();
     let response = request(address, "/posthead-host-abort").await;
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(!response.ends_with("0\r\n\r\n"));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while runtime.status().background_failures == failures_before_host_abort {
+        while runtime
+            .snapshot()
+            .expect("host snapshot")
+            .background_failures()
+            == failures_before_host_abort
+        {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("post-head cleanup failure observation");
     wait_for_worker_idle(runtime.as_ref()).await;
-    let after_host_abort = runtime.status().workers[0].clone();
+    let after_host_abort = runtime.snapshot().expect("host snapshot").workers()[0].clone();
     assert!(after_host_abort.generation > before_host_abort.generation);
     assert_ne!(after_host_abort.pid, before_host_abort.pid);
     assert!(
@@ -2118,12 +2146,16 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
             .starts_with("HTTP/1.1 200")
     );
 
-    let before_posthead_malformed = runtime.status().workers[0].generation;
+    let before_posthead_malformed =
+        runtime.snapshot().expect("host snapshot").workers()[0].generation;
     let response = request(address, "/posthead-malformed").await;
     assert!(response.starts_with("HTTP/1.1 200"));
     assert!(!response.ends_with("0\r\n\r\n"));
     wait_for_worker_idle(runtime.as_ref()).await;
-    assert!(runtime.status().workers[0].generation > before_posthead_malformed);
+    assert!(
+        runtime.snapshot().expect("host snapshot").workers()[0].generation
+            > before_posthead_malformed
+    );
     assert!(
         request(address, "/follow-up")
             .await
@@ -2381,8 +2413,8 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
         .expect("runtime"),
     );
     let (address, shutdown, task) = server(Arc::clone(&runtime)).await;
-    let initial = runtime.status();
-    let initial_worker = &initial.workers[0];
+    let initial = runtime.snapshot().expect("host snapshot");
+    let initial_worker = &initial.workers()[0];
 
     let declared = raw_request(
         address,
@@ -2421,19 +2453,19 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     assert!(actual.ends_with("request trailers are not supported\n"));
     assert_has_date(&actual);
 
-    let after_rejections = runtime.status();
-    assert_eq!(after_rejections.queued, 0);
+    let after_rejections = runtime.snapshot().expect("host snapshot");
+    assert_eq!(after_rejections.queued(), 0);
     assert_eq!(
-        after_rejections.workers[0].generation,
+        after_rejections.workers()[0].generation,
         initial_worker.generation
     );
-    assert_eq!(after_rejections.workers[0].pid, initial_worker.pid);
+    assert_eq!(after_rejections.workers()[0].pid, initial_worker.pid);
     assert_eq!(
-        after_rejections.workers[0].state,
+        after_rejections.workers()[0].state,
         ripht_host::WorkerState::Idle
     );
     assert_eq!(
-        after_rejections.workers[0].request_count,
+        after_rejections.workers()[0].request_count,
         initial_worker.request_count
     );
 
@@ -2441,11 +2473,14 @@ async fn dynamic_request_trailers_are_rejected_before_worker_use() {
     assert!(follow_up.starts_with("HTTP/1.1 200"));
     assert!(follow_up.ends_with("generation-1:/after-trailers"));
     assert_has_date(&follow_up);
-    let final_status = runtime.status();
-    assert_eq!(final_status.queued, 0);
-    assert_eq!(final_status.workers[0].generation.get(), 1);
-    assert_eq!(final_status.workers[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(final_status.workers[0].request_count, 1);
+    let final_status = runtime.snapshot().expect("host snapshot");
+    assert_eq!(final_status.queued(), 0);
+    assert_eq!(final_status.workers()[0].generation.get(), 1);
+    assert_eq!(
+        final_status.workers()[0].state,
+        ripht_host::WorkerState::Idle
+    );
+    assert_eq!(final_status.workers()[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2507,7 +2542,10 @@ async fn production_router_serves_static_and_dynamic_requests_concurrently() {
     assert!(second.starts_with("HTTP/1.1 200"));
     assert_has_date(&first);
     assert_has_date(&second);
-    assert_eq!(runtime.status().workers.len(), 2);
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").workers().len(),
+        2
+    );
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2616,7 +2654,7 @@ async fn a_custom_status_body_is_served_and_still_observed() {
         .with_status_body(|status| {
             serde_json::json!({
                 "contract": 2,
-                "worker_slots": status.workers.len(),
+                "worker_slots": status.workers().len(),
             })
         });
     let (address, shutdown, task) = server_with_config(Arc::clone(&runtime), router_config).await;
@@ -2684,7 +2722,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(rejected.starts_with("HTTP/1.1 413"));
     assert!(rejected.ends_with("request body too large\n"));
     assert_has_date(&rejected);
-    assert_eq!(runtime.status().queued, 0);
+    assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 0);
     let head_rejected = request_body(address, "HEAD", "/upload", &oversized).await;
     assert!(head_rejected.starts_with("HTTP/1.1 413"));
     assert!(head_rejected.contains("content-length: 23"));
@@ -2692,7 +2730,9 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let active = tokio::spawn(request(address, "/hang"));
 
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_host::WorkerState::Leased {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Leased
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -2700,7 +2740,7 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     .expect("active request");
     let queued = tokio::spawn(request(address, "/queued"));
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().queued != 1 {
+        while runtime.snapshot().expect("host snapshot").queued() != 1 {
             tokio::task::yield_now().await;
         }
     })
@@ -2711,12 +2751,16 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     assert!(overloaded.starts_with("HTTP/1.1 503"));
     assert!(overloaded.contains("content-length: 29"));
     assert_has_date(&overloaded);
-    assert_eq!(runtime.status().queued, 1);
+    assert_eq!(runtime.snapshot().expect("host snapshot").queued(), 1);
 
     runtime
         .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
         .expect("request shutdown");
+    assert_eq!(
+        runtime.snapshot().expect("host snapshot").phase(),
+        ripht_host::ShutdownPhase::Forced
+    );
     let draining = request(address, "/after-drain").await;
     assert!(draining.starts_with("HTTP/1.1 503"));
     let head_draining = request_method(address, "HEAD", "/after-drain").await;
@@ -2728,10 +2772,10 @@ async fn production_router_maps_overload_and_drain_to_service_unavailable() {
     let queued_response = queued.await.expect("queued task");
     assert!(active_response.starts_with("HTTP/1.1 503"));
     assert!(queued_response.starts_with("HTTP/1.1 503"));
-    let status = runtime.status();
-    assert_eq!(status.control.phase, ripht_host::ShutdownPhase::Stopped);
-    assert_eq!(status.queued, 0);
-    assert!(status.workers.iter().all(|worker| worker.pid.is_none()));
+    let status = runtime.snapshot().expect("host snapshot");
+    assert_eq!(status.phase(), ripht_host::ShutdownPhase::Stopped);
+    assert_eq!(status.queued(), 0);
+    assert!(status.workers().iter().all(|worker| worker.pid.is_none()));
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2761,7 +2805,9 @@ async fn production_router_distinguishes_worker_failure_and_timeout() {
     assert_has_date(&timeout);
 
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_host::WorkerState::Idle {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Idle
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -2807,11 +2853,11 @@ async fn dropping_blocking_dispatch_aborts_project_and_reclaims_thread() {
         .await
         .expect("capacity restored after blocker drop");
     assert_eq!(response, "generation-1:/after-blocker-drop");
-    let status = runtime.status();
-    assert_eq!(status.queued, 0);
-    assert_eq!(status.workers[0].generation.get(), 1);
-    assert_eq!(status.workers[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(status.workers[0].request_count, 1);
+    let status = runtime.snapshot().expect("host snapshot");
+    assert_eq!(status.queued(), 0);
+    assert_eq!(status.workers()[0].generation.get(), 1);
+    assert_eq!(status.workers()[0].state, ripht_host::WorkerState::Idle);
+    assert_eq!(status.workers()[0].request_count, 1);
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2838,7 +2884,9 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     entered.await.expect("blocker reserved capacity");
     blocker.continue_project();
     tokio::time::timeout(Duration::from_secs(1), async {
-        while runtime.status().workers[0].state != ripht_host::WorkerState::Leased {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Leased
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -2852,7 +2900,8 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
     assert_eq!(error, BlockingDispatchError::TimedOut);
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            let worker = &runtime.status().workers[0];
+            let snapshot = runtime.snapshot().expect("host snapshot");
+            let worker = &snapshot.workers()[0];
             if worker.generation.get() == 2 && worker.state == ripht_host::WorkerState::Idle {
                 break;
             }
@@ -2867,11 +2916,11 @@ async fn blocking_dispatch_timeout_cancels_async_dispatch_before_join() {
         .await
         .expect("capacity restored after blocker cancellation");
     assert_eq!(response, "generation-2:/after-blocker-cancel");
-    let status = runtime.status();
-    assert_eq!(status.queued, 0);
-    assert_eq!(status.workers[0].generation.get(), 2);
-    assert_eq!(status.workers[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(status.workers[0].request_count, 1);
+    let status = runtime.snapshot().expect("host snapshot");
+    assert_eq!(status.queued(), 0);
+    assert_eq!(status.workers()[0].generation.get(), 2);
+    assert_eq!(status.workers()[0].state, ripht_host::WorkerState::Idle);
+    assert_eq!(status.workers()[0].request_count, 1);
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await
@@ -2899,11 +2948,11 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     let (blocker_entered_rx, mut blocker) =
         BlockingDispatch::start(Arc::clone(&runtime), "/reservation-blocker");
     blocker_entered_rx.await.expect("blocker reserved capacity");
-    let initial = runtime.status();
-    assert_eq!(initial.queued, 0);
-    assert_eq!(initial.workers[0].generation.get(), 1);
-    assert_eq!(initial.workers[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(initial.workers[0].request_count, 0);
+    let initial = runtime.snapshot().expect("host snapshot");
+    assert_eq!(initial.queued(), 0);
+    assert_eq!(initial.workers()[0].generation.get(), 1);
+    assert_eq!(initial.workers()[0].state, ripht_host::WorkerState::Idle);
+    assert_eq!(initial.workers()[0].request_count, 0);
 
     let (body_started, body_started_rx) = oneshot::channel();
     let slow = tokio::spawn(slow_body_request(
@@ -2924,14 +2973,14 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     assert!(response.starts_with("HTTP/1.1 408"));
     assert!(response.ends_with("request body timed out\n"));
     assert_has_date(&response);
-    let after_timeout = runtime.status();
-    assert_eq!(after_timeout.queued, 0);
-    assert_eq!(after_timeout.workers[0].generation.get(), 1);
+    let after_timeout = runtime.snapshot().expect("host snapshot");
+    assert_eq!(after_timeout.queued(), 0);
+    assert_eq!(after_timeout.workers()[0].generation.get(), 1);
     assert_eq!(
-        after_timeout.workers[0].state,
+        after_timeout.workers()[0].state,
         ripht_host::WorkerState::Idle
     );
-    assert_eq!(after_timeout.workers[0].request_count, 0);
+    assert_eq!(after_timeout.workers()[0].request_count, 0);
 
     let follow_up_response = request(address, "/after-body-timeout").await;
     assert!(follow_up_response.starts_with("HTTP/1.1 200"));
@@ -2939,10 +2988,10 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
     assert_has_date(&follow_up_response);
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
-            let status = runtime.status();
-            if status.queued == 0
-                && status.workers[0].state == ripht_host::WorkerState::Idle
-                && status.workers[0].request_count == 1
+            let status = runtime.snapshot().expect("host snapshot");
+            if status.queued() == 0
+                && status.workers()[0].state == ripht_host::WorkerState::Idle
+                && status.workers()[0].request_count == 1
             {
                 break;
             }
@@ -2958,11 +3007,14 @@ async fn body_timeout_releases_capacity_for_follow_up_dynamic_request() {
         .await
         .expect("blocking dispatch completion");
     assert!(matches!(blocker_result, Err(RuntimeError::RequestTimeout)));
-    let final_status = runtime.status();
-    assert_eq!(final_status.queued, 0);
-    assert_eq!(final_status.workers[0].generation.get(), 1);
-    assert_eq!(final_status.workers[0].state, ripht_host::WorkerState::Idle);
-    assert_eq!(final_status.workers[0].request_count, 1);
+    let final_status = runtime.snapshot().expect("host snapshot");
+    assert_eq!(final_status.queued(), 0);
+    assert_eq!(final_status.workers()[0].generation.get(), 1);
+    assert_eq!(
+        final_status.workers()[0].state,
+        ripht_host::WorkerState::Idle
+    );
+    assert_eq!(final_status.workers()[0].request_count, 1);
 
     shutdown.send(()).expect("server shutdown");
     task.await.expect("server task").expect("server");
@@ -2993,7 +3045,9 @@ async fn production_router_maps_unavailable_worker_to_service_unavailable() {
     let crash = request(address, "/crash").await;
     assert!(crash.starts_with("HTTP/1.1 502"));
     tokio::time::timeout(Duration::from_secs(10), async {
-        while runtime.status().workers[0].state != ripht_host::WorkerState::Dead {
+        while runtime.snapshot().expect("host snapshot").workers()[0].state
+            != ripht_host::WorkerState::Dead
+        {
             tokio::task::yield_now().await;
         }
     })
