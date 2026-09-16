@@ -972,11 +972,14 @@ impl RiphtSapi {
             return Err(crate::TraceError::NotRegistered);
         }
 
-        // SAFETY: engine-thread-only process-global state, checked above. Each
-        // `CString` outlives its call; the shim parses into its own storage and
-        // retains no pointer.
+        let validation = patterns.validate();
+        // SAFETY: engine-thread-only process-global state, checked above.
+        unsafe { ffi::ripht_tracer_clear_patterns() };
+        validation?;
+
+        // SAFETY: each `CString` outlives its call; the shim parses into its
+        // own storage and retains no pointer.
         unsafe {
-            ffi::ripht_tracer_clear_patterns();
             for (kind, list) in
                 [(0, patterns.includes()), (1, patterns.excludes())]
             {

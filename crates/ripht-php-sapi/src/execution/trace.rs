@@ -45,6 +45,9 @@ pub const MAX_TRACE_NODES: u32 = limits::MAX_TRACE_NODES;
 /// is a different problem from a pattern the engine could not parse.
 pub const MAX_TRACE_PATTERNS: usize = 32;
 
+/// Bytes available to one parsed pattern segment, including its terminator.
+const TRACE_PATTERN_SEGMENT_CAPACITY: usize = 160;
+
 /// Restores the default name-table ceiling when dropped.
 ///
 /// The ceiling is process-global even when serialized PHP work changes carrier
@@ -575,6 +578,57 @@ impl TracePatterns {
     pub fn excludes(&self) -> &[String] {
         &self.exclude
     }
+
+    /// Validates this selection without requiring a running PHP engine.
+    ///
+    /// This applies the same grammar and per-list bounds as the engine matcher,
+    /// so a host can refuse invalid configuration before starting a worker.
+    pub fn validate(&self) -> Result<(), TraceError> {
+        validate_pattern_list(&self.include)?;
+        validate_pattern_list(&self.exclude)
+    }
+}
+
+fn validate_pattern_list(patterns: &[String]) -> Result<(), TraceError> {
+    for (index, pattern) in patterns.iter().enumerate() {
+        validate_pattern(pattern)?;
+        if index >= MAX_TRACE_PATTERNS {
+            return Err(TraceError::TooManyPatterns {
+                max: MAX_TRACE_PATTERNS,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_pattern(pattern: &str) -> Result<(), TraceError> {
+    if pattern.is_empty() || pattern.contains('\0') {
+        return Err(TraceError::InvalidPattern(pattern.to_owned()));
+    }
+
+    if let Some((scope, method)) = pattern.split_once("::") {
+        validate_pattern_segment(scope, pattern)?;
+        validate_pattern_segment(method, pattern)
+    } else {
+        validate_pattern_segment(pattern, pattern)
+    }
+}
+
+fn validate_pattern_segment(
+    segment: &str,
+    pattern: &str,
+) -> Result<(), TraceError> {
+    if segment.is_empty() {
+        return Ok(());
+    }
+
+    let parsed = segment
+        .strip_suffix('*')
+        .unwrap_or(segment);
+    if parsed.len() >= TRACE_PATTERN_SEGMENT_CAPACITY {
+        return Err(TraceError::InvalidPattern(pattern.to_owned()));
+    }
+    Ok(())
 }
 
 /// Why a tracing call was refused.
@@ -644,6 +698,117 @@ mod tests {
 
         assert_eq!(patterns.includes(), ["App\\*", "Illuminate\\Database\\*"]);
         assert_eq!(patterns.excludes(), ["Illuminate\\Support\\Str::*"]);
+    }
+
+    #[test]
+    fn pattern_lists_enforce_their_limits_independently() {
+        let mut full = TracePatterns::new();
+        for index in 0..MAX_TRACE_PATTERNS {
+            full = full
+                .include(format!("Include{index}"))
+                .exclude(format!("Exclude{index}"));
+        }
+        full.validate()
+            .expect("each list accepts exactly its own capacity");
+
+        let include_error = full
+            .clone()
+            .include("IncludeOverflow")
+            .validate()
+            .expect_err("a thirty-third include must be refused");
+        assert!(matches!(
+            include_error,
+            TraceError::TooManyPatterns {
+                max: MAX_TRACE_PATTERNS
+            }
+        ));
+
+        let exclude_error = full
+            .clone()
+            .exclude("ExcludeOverflow")
+            .validate()
+            .expect_err("a thirty-third exclude must be refused");
+        assert!(matches!(
+            exclude_error,
+            TraceError::TooManyPatterns {
+                max: MAX_TRACE_PATTERNS
+            }
+        ));
+
+        let malformed_error = full
+            .include("")
+            .validate()
+            .expect_err("the engine parses a pattern before checking capacity");
+        assert!(
+            matches!(malformed_error, TraceError::InvalidPattern(text) if text.is_empty())
+        );
+    }
+
+    #[test]
+    fn pattern_validation_matches_segment_boundaries() {
+        TracePatterns::new()
+            .include("x".repeat(159))
+            .include(format!("{}*", "x".repeat(159)))
+            .include(format!("Scope::{}", "x".repeat(159)))
+            .validate()
+            .expect("a parsed 159-byte segment fits");
+
+        for pattern in [
+            "x".repeat(160),
+            format!("{}*", "x".repeat(160)),
+            format!("Scope::{}", "x".repeat(160)),
+            format!("{}**", "x".repeat(159)),
+            format!("{}*{}", "x".repeat(79), "x".repeat(80)),
+        ] {
+            let error = TracePatterns::new()
+                .include(pattern.clone())
+                .validate()
+                .expect_err("a parsed 160-byte segment must be refused");
+            assert!(
+                matches!(error, TraceError::InvalidPattern(text) if text == pattern)
+            );
+        }
+    }
+
+    #[test]
+    fn pattern_validation_accepts_optional_halves_and_literal_stars() {
+        TracePatterns::new()
+            .include("::")
+            .include("Scope::")
+            .include("::method")
+            .include("Scope::method*")
+            .include("Scope::*middle*")
+            .include("Scope::method::tail")
+            .include("**")
+            .validate()
+            .expect("optional halves and interior stars follow engine grammar");
+    }
+
+    #[test]
+    fn pattern_validation_rejects_empty_nul_and_unicode_byte_overflow() {
+        for pattern in [String::new(), "Scope\0::method".to_owned()] {
+            let error = TracePatterns::new()
+                .include(pattern.clone())
+                .validate()
+                .expect_err("empty and NUL patterns must be refused");
+            assert!(
+                matches!(error, TraceError::InvalidPattern(text) if text == pattern)
+            );
+        }
+
+        TracePatterns::new()
+            .include("路".repeat(53))
+            .validate()
+            .expect("fifty-three three-byte characters occupy 159 bytes");
+
+        let pattern = "路".repeat(54);
+        let error = TracePatterns::new()
+            .include(pattern.clone())
+            .validate()
+            .expect_err("the segment limit is bytes, not characters");
+        assert!(
+            matches!(error, TraceError::InvalidPattern(text) if text == pattern)
+        );
     }
 
     #[test]
@@ -804,4 +969,14 @@ fn the_pattern_ceiling_matches_the_engine() {
     let engine = unsafe { ffi::ripht_tracer_max_patterns() };
 
     assert_eq!(engine as usize, MAX_TRACE_PATTERNS);
+}
+
+/// Rust's mirror of the segment capacity matches the C parser.
+#[test]
+fn the_pattern_segment_capacity_matches_the_engine() {
+    // SAFETY: reads a compile-time constant from the shim, touching no
+    // engine state and no request-scoped memory.
+    let engine = unsafe { ffi::ripht_tracer_pattern_segment_capacity() };
+
+    assert_eq!(engine as usize, TRACE_PATTERN_SEGMENT_CAPACITY);
 }

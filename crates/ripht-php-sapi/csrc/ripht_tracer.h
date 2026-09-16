@@ -63,6 +63,9 @@ int ripht_tracer_registered(void);
  * ceiling needs to say so, and the number is the only useful thing to say. */
 #define RIPHT_TRACE_MAX_PATTERNS 32
 
+/* Bytes available to either parsed pattern segment, including its terminator. */
+#define RIPHT_TRACE_SEGMENT_CAPACITY 160
+
 /* Outcomes of `ripht_tracer_add_pattern`. Malformed and full are distinct
  * because they are different problems with different fixes, and reporting a
  * full table as a malformed pattern blames a pattern that is fine. */
@@ -165,6 +168,7 @@ void ripht_tracer_set_name_limit(uint32_t limit);
 /* Capacity self-check, so Rust's mirror of the pattern ceiling cannot drift
  * from the one the matcher actually enforces. */
 uint32_t ripht_tracer_max_patterns(void);
+uint32_t ripht_tracer_pattern_segment_capacity(void);
 
 /* Layout self-check, so a Rust unit test can assert its mirror of
  * `ripht_trace_node` agrees without booting PHP. */

@@ -686,6 +686,11 @@ unsafe extern "C" {
     #[allow(dead_code)]
     pub fn ripht_tracer_max_patterns() -> u32;
 
+    /// The bytes available to one parsed pattern segment, including its
+    /// terminator, for the Rust mirror to assert against.
+    #[allow(dead_code)]
+    pub fn ripht_tracer_pattern_segment_capacity() -> u32;
+
     /// Layout self-checks, so the Rust mirrors can be asserted without PHP.
     /// Test-only by design; nothing in the hot path consults them.
     #[allow(dead_code)]

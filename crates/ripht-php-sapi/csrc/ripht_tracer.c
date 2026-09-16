@@ -34,7 +34,7 @@
 #include "ripht_tracer.h"
 
 #define RT_MAX_PATTERNS RIPHT_TRACE_MAX_PATTERNS
-#define RT_SEGMENT_CAP 160
+#define RT_SEGMENT_CAP RIPHT_TRACE_SEGMENT_CAPACITY
 #define RT_NAME_SLOTS 8192
 /* Bytes reserved per interned name. A realistic one --
  * `Illuminate\Database\Query\Builder::where` -- is around 40, so a smaller
@@ -941,6 +941,10 @@ void ripht_tracer_set_name_limit(uint32_t limit) {
 
 uint32_t ripht_tracer_max_patterns(void) {
     return RIPHT_TRACE_MAX_PATTERNS;
+}
+
+uint32_t ripht_tracer_pattern_segment_capacity(void) {
+    return RIPHT_TRACE_SEGMENT_CAPACITY;
 }
 
 size_t ripht_tracer_node_size(void) {
