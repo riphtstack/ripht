@@ -136,6 +136,20 @@ fn runtime_types_are_available_from_the_facade() {
     let _ = accepts_error;
 }
 
+#[cfg(feature = "terminal")]
+#[test]
+fn terminal_types_are_available_from_the_facade() {
+    fn accepts_event(_: ripht::terminal::TerminalEvent) {}
+    fn accepts_facts(_: ripht::terminal::TerminalFacts) {}
+    fn accepts_key(_: ripht::terminal::TerminalKeyEvent) {}
+    fn accepts_mouse(_: ripht::terminal::TerminalMouseEvent) {}
+
+    let _ = accepts_event;
+    let _ = accepts_facts;
+    let _ = accepts_key;
+    let _ = accepts_mouse;
+}
+
 #[cfg(feature = "serve")]
 #[test]
 fn serving_and_worker_types_are_available_from_the_facade() {

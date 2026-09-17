@@ -154,6 +154,21 @@ pub mod process {
     pub use ripht_host::process::ProcessSignalOutcome;
 }
 
+/// Backend-neutral terminal facts, events, and restoration.
+#[cfg(feature = "terminal")]
+pub mod terminal {
+    pub use ripht_terminal::{
+        ColorCapability, EventFeedError, EventReceiver, EventSender, PublishOutcome, ReceiveError,
+        TerminalEvent, TerminalFacts, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
+        TerminalKeyEventState, TerminalKeyModifiers, TerminalMediaKey, TerminalModifierKey,
+        TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalNamedKey,
+        TerminalSignal, TerminalSize, event_feed, measure_color, read_event,
+    };
+
+    #[cfg(any(unix, windows))]
+    pub use ripht_terminal::{RawMode, inspect_terminal};
+}
+
 /// Stable immutable facts observed by a PHP host.
 #[cfg(feature = "serve")]
 pub mod host {

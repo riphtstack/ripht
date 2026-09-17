@@ -4,6 +4,7 @@ members = [
     "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
+    "crates/ripht-terminal",
     "crates/ripht-php-ast",
     "xtask",
     "crates/ripht-php-sapi",
@@ -19,6 +20,7 @@ default-members = [
     "crates/ripht-app",
     "crates/ripht-cli",
     "crates/ripht-host",
+    "crates/ripht-terminal",
     "crates/ripht-php-ast",
     "crates/ripht-php-sapi",
     "crates/ripht-php-worker",
@@ -42,6 +44,8 @@ cargo_metadata = "0.23"
 command-group = { version = "5.0.1", features = ["with-tokio"] }
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = "3.5"
+crossterm = { version = "0.29.0", default-features = false, features = ["bracketed-paste", "events", "windows"] }
+crossterm_winapi = "0.9.1"
 flate2 = "1.1.2"
 getrandom = "0.4"
 http = "1.4"
@@ -64,6 +68,7 @@ processkit = { version = "3.3.1", default-features = false, features = ["process
 ripht = { version = "0.1.0", path = "crates/ripht" }
 ripht-app = { version = "0.1.0", path = "crates/ripht-app" }
 ripht-host = { version = "0.1.0-alpha.1", path = "crates/ripht-host" }
+ripht-terminal = { version = "0.1.0", path = "crates/ripht-terminal" }
 ripht-php-ast = { version = "0.1.0", path = "crates/ripht-php-ast" }
 ripht-php-sapi = { version = "0.2.0-beta.1", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
 ripht-php-worker = { version = "0.1.0", path = "crates/ripht-php-worker" }
@@ -82,6 +87,7 @@ sysinfo = { version = "0.39.6", default-features = false, features = ["system"] 
 tempfile = "3.27"
 tar = "0.4"
 thiserror = "2"
+terminal_size = "0.4.4"
 toml_edit = "0.23.10"
 tokio = "1.48"
 tokio-stream = "0.1"
