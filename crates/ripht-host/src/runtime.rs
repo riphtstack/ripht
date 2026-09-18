@@ -1553,6 +1553,8 @@ pub enum RuntimeError {
     NoQueuedRequest,
     /// Host request identifiers are exhausted.
     RequestIdExhausted,
+    /// Host snapshot runtime identities cannot advance without wrapping.
+    HostSnapshotIdentityExhausted,
     /// Trace-selection generations cannot advance without wrapping.
     TraceSelectionGenerationExhausted,
     /// One or more live workers did not confirm the desired trace selection.
@@ -1663,6 +1665,9 @@ impl std::fmt::Display for RuntimeError {
             Self::NoQueuedRequest => formatter.write_str("no queued request is available"),
             Self::RequestIdExhausted => {
                 formatter.write_str("host request identifiers are exhausted")
+            }
+            Self::HostSnapshotIdentityExhausted => {
+                formatter.write_str("host snapshot runtime identities are exhausted")
             }
             Self::TraceSelectionGenerationExhausted => {
                 formatter.write_str("trace-selection generations are exhausted")

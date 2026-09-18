@@ -4,6 +4,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -22,20 +24,145 @@ use crate::directory_sync::open_syncable_directory;
 use crate::{ReviewedStaticPhpCliProvider, StaticPhpCliProvider};
 
 const MAX_MICRO_EXECUTABLE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TOOL_EXECUTABLE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_PROVIDER_CACHE_ENTRIES: usize = 4_096;
+const MAX_PROVIDER_QUARANTINE_ENTRIES: usize = 4;
+const MAX_QUARANTINE_NAME_ATTEMPTS: usize = 1_024;
 const MICRO_ARCHIVE_MEMBER: &str = "micro.sfx";
 const OUTPUT_BUFFER_LINES: usize = 512;
+static CACHE_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone)]
+struct ValidatedTool {
+    executable: Arc<StagedToolExecutable>,
+}
+
+impl std::fmt::Debug for ValidatedTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ValidatedTool")
+            .field("tool", &self.executable.tool)
+            .field("source_path", &self.executable.source_path)
+            .field("sha256", &self.executable.sha256)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for ValidatedTool {
+    fn eq(&self, other: &Self) -> bool {
+        self.executable.source_path == other.executable.source_path
+            && self.executable.sha256 == other.executable.sha256
+    }
+}
+
+impl Eq for ValidatedTool {}
+
+impl ValidatedTool {
+    fn execution_path(&self) -> Result<PathBuf, StaticPhpCliBootstrapError> {
+        self.executable.execution_path()
+    }
+
+    fn lookup_directory(&self) -> Result<&Path, StaticPhpCliBootstrapError> {
+        validate_open_tool(&self.executable)?;
+        self.executable
+            .path
+            .parent()
+            .ok_or_else(|| StaticPhpCliBootstrapError::ToolChanged {
+                tool: self.executable.tool,
+                path: self.executable.path.clone(),
+            })
+    }
+
+    fn validate(&self) -> Result<(), StaticPhpCliBootstrapError> {
+        validate_open_tool(&self.executable)
+    }
+}
+
+struct StagedToolExecutable {
+    directory: Option<tempfile::TempDir>,
+    source_path: PathBuf,
+    path: PathBuf,
+    file: File,
+    sha256: String,
+    tool: &'static str,
+}
+
+impl StagedToolExecutable {
+    #[cfg(target_os = "linux")]
+    fn execution_path(&self) -> Result<PathBuf, StaticPhpCliBootstrapError> {
+        validate_open_tool(self)?;
+        use std::os::fd::AsRawFd;
+
+        let path = Path::new("/proc/self/fd").join(self.file.as_raw_fd().to_string());
+        let descriptor =
+            File::open(&path).map_err(|source| StaticPhpCliBootstrapError::ToolUnavailable {
+                tool: self.tool,
+                path: path.clone(),
+                source,
+            })?;
+        let descriptor_identity = file_identity(&descriptor).map_err(|source| {
+            StaticPhpCliBootstrapError::ToolUnavailable {
+                tool: self.tool,
+                path: path.clone(),
+                source,
+            }
+        })?;
+        let retained_identity = file_identity(&self.file).map_err(|source| {
+            StaticPhpCliBootstrapError::ToolUnavailable {
+                tool: self.tool,
+                path: self.path.clone(),
+                source,
+            }
+        })?;
+        if descriptor_identity != retained_identity {
+            return Err(StaticPhpCliBootstrapError::ToolChanged {
+                tool: self.tool,
+                path,
+            });
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn execution_path(&self) -> Result<PathBuf, StaticPhpCliBootstrapError> {
+        validate_open_tool(self)?;
+        Ok(self.path.clone())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn execution_path(&self) -> Result<PathBuf, StaticPhpCliBootstrapError> {
+        Err(StaticPhpCliBootstrapError::ToolExecutionUnsupported {
+            operating_system: std::env::consts::OS,
+        })
+    }
+}
+
+impl Drop for StagedToolExecutable {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(directory) = &self.directory {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700));
+        }
+
+        if let Some(directory) = self.directory.take() {
+            let _ = directory.close();
+        }
+    }
+}
 
 /// Exact local executables used to reconstruct a reviewed provider.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StaticPhpCliBootstrapTools {
-    git: PathBuf,
-    patch: PathBuf,
-    composer: PathBuf,
-    php: PathBuf,
+    git: ValidatedTool,
+    patch: ValidatedTool,
+    composer: ValidatedTool,
+    php: ValidatedTool,
 }
 
 impl StaticPhpCliBootstrapTools {
-    /// Validates and captures every construction tool by canonical path.
+    /// Validates and content-binds every construction tool.
     ///
     /// # Errors
     ///
@@ -53,6 +180,87 @@ impl StaticPhpCliBootstrapTools {
             composer: validate_tool("composer", composer.as_ref())?,
             php: validate_tool("php", php.as_ref())?,
         })
+    }
+}
+
+/// Exact local executables used to acquire and reconstruct a reviewed provider.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewedProviderAcquisitionTools {
+    bootstrap: StaticPhpCliBootstrapTools,
+    git_remote_https: ValidatedTool,
+    curl: ValidatedTool,
+}
+
+impl ReviewedProviderAcquisitionTools {
+    /// Validates and content-binds every acquisition and construction tool.
+    pub fn new(
+        git: impl AsRef<Path>,
+        git_remote_https: impl AsRef<Path>,
+        patch: impl AsRef<Path>,
+        composer: impl AsRef<Path>,
+        php: impl AsRef<Path>,
+        curl: impl AsRef<Path>,
+    ) -> Result<Self, StaticPhpCliBootstrapError> {
+        Ok(Self {
+            bootstrap: StaticPhpCliBootstrapTools::new(git, patch, composer, php)?,
+            git_remote_https: validate_tool("git-remote-https", git_remote_https.as_ref())?,
+            curl: validate_tool("curl", curl.as_ref())?,
+        })
+    }
+
+    /// Returns the validated local construction tools.
+    pub fn bootstrap_tools(&self) -> &StaticPhpCliBootstrapTools {
+        &self.bootstrap
+    }
+}
+
+/// A directory that caches exact reviewed provider executables.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewedProviderCache {
+    root: PathBuf,
+}
+
+impl ReviewedProviderCache {
+    /// Creates or opens a cache root without accepting a symbolic-link root.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, StaticPhpCliBootstrapError> {
+        let root = absolute_path(root.as_ref())?;
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                return Err(StaticPhpCliBootstrapError::InvalidProviderCache { path: root });
+            }
+            Ok(_) => {}
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&root).map_err(|source| {
+                    io_error("create reviewed provider cache", Some(&root), source)
+                })?;
+            }
+            Err(source) => {
+                return Err(io_error(
+                    "inspect reviewed provider cache",
+                    Some(&root),
+                    source,
+                ));
+            }
+        }
+        let metadata = fs::symlink_metadata(&root)
+            .map_err(|source| io_error("inspect reviewed provider cache", Some(&root), source))?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(StaticPhpCliBootstrapError::InvalidProviderCache { path: root });
+        }
+        let root = fs::canonicalize(&root)
+            .map_err(|source| io_error("resolve reviewed provider cache", Some(&root), source))?;
+        Ok(Self { root })
+    }
+
+    /// Returns the canonical cache root.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Returns the path reserved for one exact provider executable digest.
+    pub fn provider_path(&self, reviewed: &ReviewedStaticPhpCliProvider) -> PathBuf {
+        self.root
+            .join(format!("provider-{}", reviewed.pin().executable_sha256()))
     }
 }
 
@@ -127,11 +335,6 @@ pub struct StaticPhpCliBootstrapCancellation {
 }
 
 impl StaticPhpCliBootstrapCancellation {
-    /// Creates an independent cancellation authority.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Cancels the active command tree and prevents later commands from starting.
     pub fn cancel(&self) {
         self.inner.cancel();
@@ -157,10 +360,15 @@ impl StaticPhpCliBootstrapExecution {
     ) -> Result<Self, StaticPhpCliBootstrapError> {
         validate_timeout(command_timeout)?;
         validate_timeout(overall_timeout)?;
-        if command_timeout > overall_timeout || output_limit_bytes == 0 {
+        if command_timeout > overall_timeout
+            || shutdown_grace.is_zero()
+            || Instant::now().checked_add(shutdown_grace).is_none()
+            || output_limit_bytes == 0
+        {
             return Err(StaticPhpCliBootstrapError::InvalidExecutionPolicy {
                 command_timeout,
                 overall_timeout,
+                shutdown_grace,
                 output_limit_bytes,
             });
         }
@@ -306,6 +514,588 @@ pub fn reuse_reviewed_static_php_cli_provider(
     })
 }
 
+/// Acquires, reconstructs, and caches one catalog-reviewed provider executable.
+///
+/// A valid digest-keyed cache entry performs no network work. Invalid entries and staging
+/// directories left by interrupted acquisitions are moved to unique quarantine names while the
+/// provider-specific cache lock is held.
+///
+/// # Errors
+///
+/// Returns a typed error for an unsafe cache, concurrent acquisition, command failure, timeout,
+/// cancellation, digest mismatch, or failed atomic publication.
+pub async fn acquire_reviewed_static_php_cli_provider(
+    reviewed: &ReviewedStaticPhpCliProvider,
+    cache: &ReviewedProviderCache,
+    tools: &ReviewedProviderAcquisitionTools,
+    execution: &StaticPhpCliBootstrapExecution,
+) -> Result<StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapError> {
+    validate_reviewed_acquisition_urls(reviewed)?;
+    let deadline = Instant::now()
+        .checked_add(execution.overall_timeout)
+        .ok_or_else(|| execution_policy_error(execution))?;
+    let budget = OperationBudget {
+        deadline,
+        timeout: execution.overall_timeout,
+    };
+    let bound = bind_provider_cache(cache, reviewed, &budget)?;
+    recover_interrupted_acquisitions(&bound, reviewed, &budget)?;
+
+    let output = cache.provider_path(reviewed);
+    match bound.directory.symlink_metadata(
+        output
+            .file_name()
+            .expect("provider cache output always has a file name"),
+    ) {
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(io_error(
+                "inspect cached reviewed provider",
+                Some(&output),
+                source,
+            ));
+        }
+        Ok(metadata) if metadata.is_file() && !metadata.is_symlink() => {
+            match reuse_reviewed_static_php_cli_provider(reviewed, &output) {
+                Ok(output) => return Ok(output),
+                Err(_) => quarantine_cache_entry(&bound, output.file_name().unwrap(), &budget)?,
+            }
+        }
+        Ok(_) => quarantine_cache_entry(&bound, output.file_name().unwrap(), &budget)?,
+    }
+
+    let stage_prefix = acquisition_stage_prefix(reviewed);
+    let staging = tempfile::Builder::new()
+        .prefix(&stage_prefix)
+        .tempdir_in(&bound.path)
+        .map_err(|source| {
+            io_error(
+                "create reviewed provider acquisition directory",
+                Some(&bound.path),
+                source,
+            )
+        })?;
+    revalidate_provider_cache(&bound)?;
+    let source = staging.path().join("source");
+    let micro_archive = staging.path().join("micro.tar.gz");
+    acquire_reviewed_source(reviewed, tools, execution, deadline, &source).await?;
+    acquire_reviewed_micro(
+        reviewed,
+        tools,
+        execution,
+        deadline,
+        &micro_archive,
+        &budget,
+    )
+    .await?;
+    revalidate_provider_cache(&bound)?;
+
+    let remaining = remaining_execution(execution, deadline)?;
+    let inputs = StaticPhpCliBootstrapInputs::new(&source, &micro_archive, &output)?;
+    let built = bootstrap_reviewed_static_php_cli_provider(
+        reviewed,
+        tools.bootstrap_tools(),
+        &inputs,
+        &remaining,
+        ProviderExecutablePublication::Create,
+    )
+    .await?;
+    revalidate_provider_cache(&bound)?;
+    Ok(built)
+}
+
+struct BoundProviderCache {
+    path: PathBuf,
+    directory: Dir,
+    identity: FileIdentity,
+    quarantine_prefix: String,
+    _lock: File,
+    lock_identity: FileIdentity,
+    lock_name: OsString,
+}
+
+fn bind_provider_cache(
+    cache: &ReviewedProviderCache,
+    reviewed: &ReviewedStaticPhpCliProvider,
+    budget: &OperationBudget,
+) -> Result<BoundProviderCache, StaticPhpCliBootstrapError> {
+    budget.check()?;
+    let metadata = fs::symlink_metadata(&cache.root)
+        .map_err(|source| io_error("inspect reviewed provider cache", Some(&cache.root), source))?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(StaticPhpCliBootstrapError::InvalidProviderCache {
+            path: cache.root.clone(),
+        });
+    }
+    let directory = Dir::open_ambient_dir(&cache.root, ambient_authority())
+        .map_err(|source| io_error("open reviewed provider cache", Some(&cache.root), source))?;
+    let identity = file_identity(&directory.as_filelike_view::<File>())
+        .map_err(|source| io_error("inspect reviewed provider cache", Some(&cache.root), source))?;
+    sync_directory(&directory, &cache.root)?;
+    let lock_name = OsString::from(format!(
+        ".provider-{}.acquire.lock",
+        reviewed.pin().executable_sha256()
+    ));
+    let quarantine_prefix = format!(".quarantine-{}-", reviewed.pin().executable_sha256());
+    let lock =
+        acquire_publication_lock(&directory, &cache.root, &lock_name, budget).map_err(|error| {
+            match error {
+                StaticPhpCliBootstrapError::PublicationBusy { path } => {
+                    StaticPhpCliBootstrapError::AcquisitionBusy { path }
+                }
+                error => error,
+            }
+        })?;
+    let lock_identity = file_identity(&lock).map_err(|source| {
+        io_error(
+            "inspect reviewed provider acquisition lock",
+            Some(&cache.root.join(&lock_name)),
+            source,
+        )
+    })?;
+    Ok(BoundProviderCache {
+        path: cache.root.clone(),
+        directory,
+        identity,
+        quarantine_prefix,
+        _lock: lock,
+        lock_identity,
+        lock_name,
+    })
+}
+
+fn revalidate_provider_cache(cache: &BoundProviderCache) -> Result<(), StaticPhpCliBootstrapError> {
+    let current = open_syncable_directory(&cache.path)
+        .and_then(|file| file_identity(&file))
+        .map_err(|source| {
+            io_error(
+                "revalidate reviewed provider cache",
+                Some(&cache.path),
+                source,
+            )
+        })?;
+    if current != cache.identity {
+        return Err(StaticPhpCliBootstrapError::ProviderCacheReplaced {
+            path: cache.path.clone(),
+        });
+    }
+    let lock_path = cache.path.join(&cache.lock_name);
+    let lock = open_regular_single_link(&cache.directory, Path::new(&cache.lock_name))?;
+    let lock_identity = file_identity(&lock).map_err(|source| {
+        io_error(
+            "revalidate reviewed provider acquisition lock",
+            Some(&lock_path),
+            source,
+        )
+    })?;
+    if lock_identity != cache.lock_identity {
+        return Err(StaticPhpCliBootstrapError::AcquisitionLockReplaced { path: lock_path });
+    }
+    Ok(())
+}
+
+fn acquisition_stage_prefix(reviewed: &ReviewedStaticPhpCliProvider) -> String {
+    format!(".acquire-{}-", reviewed.pin().executable_sha256())
+}
+
+fn recover_interrupted_acquisitions(
+    cache: &BoundProviderCache,
+    reviewed: &ReviewedStaticPhpCliProvider,
+    budget: &OperationBudget,
+) -> Result<(), StaticPhpCliBootstrapError> {
+    budget.check()?;
+    let prefix = acquisition_stage_prefix(reviewed);
+    let mut names = read_cache_names(cache, budget)?;
+    names.sort();
+    for name in names {
+        if name.to_string_lossy().starts_with(&prefix) {
+            quarantine_cache_entry(cache, &name, budget)?;
+        }
+    }
+    retire_quarantine_entries(cache, budget)
+}
+
+fn quarantine_cache_entry(
+    cache: &BoundProviderCache,
+    name: &OsStr,
+    budget: &OperationBudget,
+) -> Result<(), StaticPhpCliBootstrapError> {
+    budget.check()?;
+    revalidate_provider_cache(cache)?;
+    let mut quarantine = None;
+    for _ in 0..MAX_QUARANTINE_NAME_ATTEMPTS {
+        budget.check()?;
+        let generation = CACHE_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let candidate = OsString::from(format!(
+            "{}{}-{generation}",
+            cache.quarantine_prefix,
+            std::process::id()
+        ));
+        match cache.directory.symlink_metadata(&candidate) {
+            Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+                quarantine = Some(candidate);
+                break;
+            }
+            Ok(_) => continue,
+            Err(source) => {
+                return Err(io_error(
+                    "inspect reviewed provider quarantine name",
+                    Some(&cache.path.join(&candidate)),
+                    source,
+                ));
+            }
+        }
+    }
+    let quarantine = quarantine.ok_or_else(|| StaticPhpCliBootstrapError::QuarantineNameLimit {
+        path: cache.path.clone(),
+        attempts: MAX_QUARANTINE_NAME_ATTEMPTS,
+    })?;
+    cache.directory.create_dir(&quarantine).map_err(|source| {
+        io_error(
+            "create reviewed provider quarantine directory",
+            Some(&cache.path.join(&quarantine)),
+            source,
+        )
+    })?;
+    let quarantine_directory =
+        cache
+            .directory
+            .open_dir_nofollow(&quarantine)
+            .map_err(|source| {
+                io_error(
+                    "bind reviewed provider quarantine directory",
+                    Some(&cache.path.join(&quarantine)),
+                    source,
+                )
+            })?;
+    #[cfg(unix)]
+    quarantine_directory
+        .as_filelike_view::<File>()
+        .set_permissions({
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::Permissions::from_mode(0o700)
+        })
+        .map_err(|source| {
+            io_error(
+                "protect reviewed provider quarantine directory",
+                Some(&cache.path.join(&quarantine)),
+                source,
+            )
+        })?;
+    if let Err(source) = cache.directory.rename(name, &quarantine_directory, "entry") {
+        let _ = quarantine_directory.remove_open_dir_all();
+        return Err(io_error(
+            "quarantine reviewed provider cache entry",
+            Some(&cache.path.join(name)),
+            source,
+        ));
+    }
+    sync_directory(&quarantine_directory, &cache.path.join(&quarantine))?;
+    sync_directory(&cache.directory, &cache.path)?;
+    revalidate_provider_cache(cache)?;
+    retire_quarantine_entries(cache, budget)
+}
+
+fn retire_quarantine_entries(
+    cache: &BoundProviderCache,
+    budget: &OperationBudget,
+) -> Result<(), StaticPhpCliBootstrapError> {
+    budget.check()?;
+    revalidate_provider_cache(cache)?;
+    let mut names = read_cache_names(cache, budget)?
+        .into_iter()
+        .filter(|name| name.to_string_lossy().starts_with(&cache.quarantine_prefix))
+        .collect::<Vec<_>>();
+    names.sort();
+    let mut remaining = names.len();
+    for name in names {
+        if remaining <= MAX_PROVIDER_QUARANTINE_ENTRIES {
+            break;
+        }
+        if retire_quarantine_entry_with(cache, &name, budget, || {})? {
+            remaining -= 1;
+        }
+    }
+    revalidate_provider_cache(cache)
+}
+
+fn read_cache_names(
+    cache: &BoundProviderCache,
+    budget: &OperationBudget,
+) -> Result<Vec<OsString>, StaticPhpCliBootstrapError> {
+    let mut names = Vec::new();
+    let entries = cache
+        .directory
+        .entries()
+        .map_err(|source| io_error("read reviewed provider cache", Some(&cache.path), source))?;
+    for entry in entries {
+        budget.check()?;
+        if names.len() == MAX_PROVIDER_CACHE_ENTRIES {
+            return Err(StaticPhpCliBootstrapError::ProviderCacheEntryLimit {
+                path: cache.path.clone(),
+                limit: MAX_PROVIDER_CACHE_ENTRIES,
+            });
+        }
+        names.push(
+            entry
+                .map_err(|source| {
+                    io_error(
+                        "read reviewed provider cache entry",
+                        Some(&cache.path),
+                        source,
+                    )
+                })?
+                .file_name(),
+        );
+    }
+    Ok(names)
+}
+
+fn retire_quarantine_entry_with<F>(
+    cache: &BoundProviderCache,
+    name: &OsStr,
+    budget: &OperationBudget,
+    before_remove: F,
+) -> Result<bool, StaticPhpCliBootstrapError>
+where
+    F: FnOnce(),
+{
+    budget.check()?;
+    revalidate_provider_cache(cache)?;
+    let path = cache.path.join(name);
+    let before = match cache.directory.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(source) => {
+            return Err(io_error(
+                "inspect reviewed provider quarantine entry",
+                Some(&path),
+                source,
+            ));
+        }
+    };
+    let identity = FileIdentity {
+        device: before.dev(),
+        inode: before.ino(),
+    };
+    let directory = if before.is_dir() && !before.is_symlink() {
+        let directory = cache.directory.open_dir_nofollow(name).map_err(|source| {
+            io_error(
+                "bind reviewed provider quarantine directory",
+                Some(&path),
+                source,
+            )
+        })?;
+        let opened = file_identity(&directory.as_filelike_view::<File>()).map_err(|source| {
+            io_error(
+                "inspect reviewed provider quarantine directory",
+                Some(&path),
+                source,
+            )
+        })?;
+        if opened != identity {
+            return Ok(false);
+        }
+        directory
+    } else {
+        return Ok(false);
+    };
+
+    before_remove();
+    budget.check()?;
+    revalidate_provider_cache(cache)?;
+    let current = match cache.directory.symlink_metadata(name) {
+        Ok(metadata) => metadata,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(source) => {
+            return Err(io_error(
+                "reinspect reviewed provider quarantine entry",
+                Some(&path),
+                source,
+            ));
+        }
+    };
+    let current_identity = FileIdentity {
+        device: current.dev(),
+        inode: current.ino(),
+    };
+    if current_identity != identity
+        || current.is_dir() != before.is_dir()
+        || current.is_symlink() != before.is_symlink()
+    {
+        return Ok(false);
+    }
+
+    directory.remove_open_dir_all().map_err(|source| {
+        io_error(
+            "retire reviewed provider quarantine directory",
+            Some(&path),
+            source,
+        )
+    })?;
+    sync_directory(&cache.directory, &cache.path)?;
+    revalidate_provider_cache(cache)?;
+    Ok(true)
+}
+
+async fn acquire_reviewed_source(
+    reviewed: &ReviewedStaticPhpCliProvider,
+    tools: &ReviewedProviderAcquisitionTools,
+    execution: &StaticPhpCliBootstrapExecution,
+    deadline: Instant,
+    destination: &Path,
+) -> Result<(), StaticPhpCliBootstrapError> {
+    let runner = JobRunner::new();
+    let _ = run_bound_command(
+        &runner,
+        Command::new(tools.bootstrap.git.execution_path()?)
+            .args(["init", "--quiet"])
+            .arg(destination),
+        "initialize reviewed provider source",
+        execution,
+        deadline,
+        &[&tools.bootstrap.git],
+    )
+    .await?;
+    let git_helper_directory = tools.git_remote_https.lookup_directory()?.to_path_buf();
+    let _ = run_bound_command(
+        &runner,
+        Command::new(tools.bootstrap.git.execution_path()?)
+            .env("GIT_EXEC_PATH", &git_helper_directory)
+            .arg("-C")
+            .arg(destination)
+            .args([
+                "-c",
+                "protocol.file.allow=never",
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+            ])
+            .arg(reviewed.source_repository())
+            .arg(reviewed.source_commit()),
+        "fetch reviewed provider commit",
+        execution,
+        deadline,
+        &[&tools.bootstrap.git, &tools.git_remote_https],
+    )
+    .await?;
+    let _ = run_bound_command(
+        &runner,
+        Command::new(tools.bootstrap.git.execution_path()?)
+            .arg("-C")
+            .arg(destination)
+            .args(["checkout", "--quiet", "--detach", "FETCH_HEAD"]),
+        "check out acquired provider commit",
+        execution,
+        deadline,
+        &[&tools.bootstrap.git],
+    )
+    .await?;
+    let head = run_bound_command(
+        &runner,
+        Command::new(tools.bootstrap.git.execution_path()?)
+            .arg("-C")
+            .arg(destination)
+            .args(["rev-parse", "HEAD"]),
+        "verify acquired provider commit",
+        execution,
+        deadline,
+        &[&tools.bootstrap.git],
+    )
+    .await?;
+    let found = head.stdout().trim();
+    if found != reviewed.source_commit() {
+        return Err(StaticPhpCliBootstrapError::SourceCommitMismatch {
+            expected: reviewed.source_commit().to_string(),
+            found: found.to_string(),
+        });
+    }
+    Ok(())
+}
+
+async fn acquire_reviewed_micro(
+    reviewed: &ReviewedStaticPhpCliProvider,
+    tools: &ReviewedProviderAcquisitionTools,
+    execution: &StaticPhpCliBootstrapExecution,
+    deadline: Instant,
+    destination: &Path,
+    budget: &OperationBudget,
+) -> Result<(), StaticPhpCliBootstrapError> {
+    let _ = run_bound_command(
+        &JobRunner::new(),
+        Command::new(tools.curl.execution_path()?)
+            .args([
+                "--fail",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.2",
+                "--silent",
+                "--show-error",
+                "--max-filesize",
+                "268435456",
+                "--output",
+            ])
+            .arg(destination)
+            .arg("--")
+            .arg(reviewed.micro_url()),
+        "download reviewed micro archive",
+        execution,
+        deadline,
+        &[&tools.curl],
+    )
+    .await?;
+    validate_file_digest_with_budget(
+        "micro archive",
+        destination,
+        reviewed.micro_archive_sha256(),
+        budget,
+    )
+}
+
+fn validate_reviewed_acquisition_urls(
+    reviewed: &ReviewedStaticPhpCliProvider,
+) -> Result<(), StaticPhpCliBootstrapError> {
+    for (input, value) in [
+        ("provider source repository", reviewed.source_repository()),
+        ("provider micro archive", reviewed.micro_url()),
+    ] {
+        if !value.starts_with("https://") {
+            return Err(StaticPhpCliBootstrapError::UnsafeAcquisitionUrl {
+                input,
+                value: value.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn remaining_execution(
+    execution: &StaticPhpCliBootstrapExecution,
+    deadline: Instant,
+) -> Result<StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapError> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(StaticPhpCliBootstrapError::OverallTimeout {
+            timeout: execution.overall_timeout,
+        });
+    }
+    let mut remaining_execution = StaticPhpCliBootstrapExecution::new(
+        execution.command_timeout.min(remaining),
+        remaining,
+        execution.shutdown_grace,
+        execution.output_limit_bytes,
+    )?;
+    remaining_execution
+        .cancellation
+        .clone_from(&execution.cancellation);
+    Ok(remaining_execution)
+}
+
 #[derive(Clone, Copy)]
 struct BootstrapContract<'a> {
     source_commit: &'a str,
@@ -375,9 +1165,9 @@ async fn bootstrap(
     write_durable_file(&patch, contract.patch, &budget)?;
 
     let commit = format!("{}^{{commit}}", contract.source_commit);
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(&tools.git)
+        Command::new(tools.git.execution_path()?)
             .arg("-C")
             .arg(&inputs.source_repository)
             .args(["cat-file", "-e"])
@@ -385,22 +1175,24 @@ async fn bootstrap(
         "resolve reviewed provider commit",
         execution,
         deadline,
+        &[&tools.git],
     )
     .await?;
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(&tools.git)
+        Command::new(tools.git.execution_path()?)
             .args(["clone", "--quiet", "--no-checkout", "--no-hardlinks"])
             .arg(&inputs.source_repository)
             .arg(&source),
         "clone reviewed provider source",
         execution,
         deadline,
+        &[&tools.git],
     )
     .await?;
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(&tools.git)
+        Command::new(tools.git.execution_path()?)
             .arg("-C")
             .arg(&source)
             .args(["checkout", "--quiet", "--detach"])
@@ -408,6 +1200,7 @@ async fn bootstrap(
         "check out reviewed provider commit",
         execution,
         deadline,
+        &[&tools.git],
     )
     .await?;
     validate_file_digest_with_budget(
@@ -416,9 +1209,9 @@ async fn bootstrap(
         contract.composer_lock_sha256,
         &budget,
     )?;
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(&tools.patch)
+        Command::new(tools.patch.execution_path()?)
             .arg("-d")
             .arg(&source)
             .args(["-p1", "-i"])
@@ -426,39 +1219,48 @@ async fn bootstrap(
         "apply reviewed provider patch",
         execution,
         deadline,
+        &[&tools.patch],
     )
     .await?;
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(&tools.composer).current_dir(&source).args([
-            "install",
-            "--no-interaction",
-            "--no-progress",
-            "--prefer-dist",
-        ]),
+        Command::new(tools.php.execution_path()?)
+            .arg(tools.composer.execution_path()?)
+            .current_dir(&source)
+            .args([
+                "install",
+                "--no-interaction",
+                "--no-progress",
+                "--prefer-dist",
+            ]),
         "install provider dependencies",
         execution,
         deadline,
+        &[&tools.php, &tools.composer],
     )
     .await?;
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(source.join("vendor/bin/phpunit"))
+        Command::new(tools.php.execution_path()?)
+            .arg(source.join("vendor/bin/phpunit"))
             .arg(source.join("tests/StaticPHP/Util/FileSystemTest.php"))
             .arg("--no-coverage"),
         "run provider license-resource proof",
         execution,
         deadline,
+        &[&tools.php],
     )
     .await?;
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(source.join("vendor/bin/box"))
+        Command::new(tools.php.execution_path()?)
+            .arg(source.join("vendor/bin/box"))
             .current_dir(&source)
             .args(["compile", "--sort-compiled-files"]),
         "compile provider PHAR",
         execution,
         deadline,
+        &[&tools.php],
     )
     .await?;
     validate_file_digest_with_budget(
@@ -490,9 +1292,9 @@ async fn bootstrap(
         })?;
     budget.check()?;
     let pending_path = publication_stage.path().join("provider");
-    let _ = run_command(
+    let _ = run_bound_command(
         runner,
-        Command::new(&tools.php)
+        Command::new(tools.php.execution_path()?)
             .arg(source.join("bin/spc"))
             .arg("micro:combine")
             .arg(source.join("spc.phar"))
@@ -504,6 +1306,7 @@ async fn bootstrap(
         "combine provider executable",
         execution,
         deadline,
+        &[&tools.php],
     )
     .await?;
 
@@ -1068,7 +1871,29 @@ async fn run_command(
     }
 }
 
-fn validate_tool(tool: &'static str, path: &Path) -> Result<PathBuf, StaticPhpCliBootstrapError> {
+async fn run_bound_command(
+    runner: &dyn ProcessRunner,
+    command: Command,
+    step: &'static str,
+    execution: &StaticPhpCliBootstrapExecution,
+    deadline: Instant,
+    tools: &[&ValidatedTool],
+) -> Result<ProcessResult<String>, StaticPhpCliBootstrapError> {
+    for tool in tools {
+        tool.validate()?;
+    }
+    let result = run_command(runner, command, step, execution, deadline).await;
+    let validation = tools.iter().try_for_each(|tool| tool.validate());
+    match (result, validation) {
+        (Ok(result), Ok(())) => Ok(result),
+        (_, Err(error)) | (Err(error), Ok(())) => Err(error),
+    }
+}
+
+fn validate_tool(
+    tool: &'static str,
+    path: &Path,
+) -> Result<ValidatedTool, StaticPhpCliBootstrapError> {
     if !path.is_absolute() {
         return Err(StaticPhpCliBootstrapError::ToolPathNotAbsolute {
             tool,
@@ -1081,16 +1906,233 @@ fn validate_tool(tool: &'static str, path: &Path) -> Result<PathBuf, StaticPhpCl
             path: path.to_path_buf(),
             source,
         })?;
-    let metadata =
-        fs::metadata(&path).map_err(|source| StaticPhpCliBootstrapError::ToolUnavailable {
+    let mut source_file = open_bound_input_with_links(&path).map_err(|_| {
+        StaticPhpCliBootstrapError::UnsafeToolFile {
             tool,
             path: path.clone(),
-            source,
-        })?;
+        }
+    })?;
+    let metadata =
+        source_file
+            .metadata()
+            .map_err(|source| StaticPhpCliBootstrapError::ToolUnavailable {
+                tool,
+                path: path.clone(),
+                source,
+            })?;
     if !metadata.is_file() || !metadata_is_executable(&metadata) {
         return Err(StaticPhpCliBootstrapError::ToolNotExecutable { tool, path });
     }
-    Ok(path)
+    if metadata.len() > MAX_TOOL_EXECUTABLE_BYTES {
+        return Err(StaticPhpCliBootstrapError::ToolTooLarge {
+            tool,
+            path,
+            limit: MAX_TOOL_EXECUTABLE_BYTES,
+        });
+    }
+
+    if cfg!(target_os = "macos") {
+        let sha256 = digest_open_tool(&mut source_file, &path)?;
+        let executable = StagedToolExecutable {
+            directory: None,
+            source_path: path.clone(),
+            path,
+            file: source_file,
+            sha256,
+            tool,
+        };
+        validate_open_tool(&executable)?;
+        return Ok(ValidatedTool {
+            executable: Arc::new(executable),
+        });
+    }
+
+    let directory = tempfile::Builder::new()
+        .prefix("ripht-bootstrap-tool-")
+        .tempdir()
+        .map_err(|source| io_error("create private tool staging directory", None, source))?;
+    #[cfg(unix)]
+    fs::set_permissions(directory.path(), {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::Permissions::from_mode(0o700)
+    })
+    .map_err(|source| {
+        io_error(
+            "protect private tool staging directory",
+            Some(directory.path()),
+            source,
+        )
+    })?;
+    let staged_path = directory.path().join(tool);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        options.mode(0o500);
+    }
+    let mut staged_file = options
+        .open(&staged_path)
+        .map_err(|source| io_error("create private staged tool", Some(&staged_path), source))?;
+    let mut digest = Sha256::new();
+    let mut copied = 0_u64;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = source_file
+            .read(&mut buffer)
+            .map_err(|source| io_error("read tool executable", Some(&path), source))?;
+        if count == 0 {
+            break;
+        }
+        copied = copied.saturating_add(count as u64);
+        if copied > MAX_TOOL_EXECUTABLE_BYTES {
+            return Err(StaticPhpCliBootstrapError::ToolTooLarge {
+                tool,
+                path,
+                limit: MAX_TOOL_EXECUTABLE_BYTES,
+            });
+        }
+        digest.update(&buffer[..count]);
+        staged_file
+            .write_all(&buffer[..count])
+            .map_err(|source| io_error("write private staged tool", Some(&staged_path), source))?;
+    }
+    staged_file
+        .sync_all()
+        .map_err(|source| io_error("sync private staged tool", Some(&staged_path), source))?;
+    #[cfg(unix)]
+    staged_file
+        .set_permissions({
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::Permissions::from_mode(0o500)
+        })
+        .map_err(|source| io_error("protect private staged tool", Some(&staged_path), source))?;
+    drop(staged_file);
+
+    let sha256 = format!("{:x}", digest.finalize());
+    validate_open_file_digest("tool source", &mut source_file, &sha256).map_err(|_| {
+        StaticPhpCliBootstrapError::ToolChanged {
+            tool,
+            path: path.clone(),
+        }
+    })?;
+    let file =
+        open_bound_input(&staged_path).map_err(|_| StaticPhpCliBootstrapError::ToolChanged {
+            tool,
+            path: staged_path.clone(),
+        })?;
+    #[cfg(target_os = "linux")]
+    make_tool_inheritable(&file).map_err(|source| {
+        io_error(
+            "make private staged tool inheritable",
+            Some(&staged_path),
+            source,
+        )
+    })?;
+    #[cfg(unix)]
+    fs::set_permissions(directory.path(), {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::Permissions::from_mode(0o500)
+    })
+    .map_err(|source| {
+        io_error(
+            "seal private tool staging directory",
+            Some(directory.path()),
+            source,
+        )
+    })?;
+    let executable = StagedToolExecutable {
+        directory: Some(directory),
+        source_path: path,
+        path: staged_path,
+        file,
+        sha256,
+        tool,
+    };
+    validate_open_tool(&executable)?;
+    Ok(ValidatedTool {
+        executable: Arc::new(executable),
+    })
+}
+
+fn digest_open_tool(file: &mut File, path: &Path) -> Result<String, StaticPhpCliBootstrapError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| io_error("rewind system tool", Some(path), source))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|source| io_error("read system tool", Some(path), source))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(target_os = "linux")]
+fn make_tool_inheritable(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let descriptor = file.as_raw_fd();
+    // SAFETY: `descriptor` belongs to the live borrowed `File`; F_GETFD does not modify memory.
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor remains owned by `file`; only close-on-exec is cleared.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn validate_open_tool(tool: &StagedToolExecutable) -> Result<(), StaticPhpCliBootstrapError> {
+    let metadata =
+        tool.file
+            .metadata()
+            .map_err(|source| StaticPhpCliBootstrapError::ToolUnavailable {
+                tool: tool.tool,
+                path: tool.path.clone(),
+                source,
+            })?;
+    if !metadata.is_file() || !metadata_is_executable(&metadata) || link_count(&metadata) != 1 {
+        return Err(StaticPhpCliBootstrapError::ToolChanged {
+            tool: tool.tool,
+            path: tool.path.clone(),
+        });
+    }
+    let current =
+        open_bound_input(&tool.path).map_err(|_| StaticPhpCliBootstrapError::ToolChanged {
+            tool: tool.tool,
+            path: tool.path.clone(),
+        })?;
+    let current_identity = file_identity(&current)
+        .map_err(|source| io_error("inspect private staged tool", Some(&tool.path), source))?;
+    let retained_identity = file_identity(&tool.file)
+        .map_err(|source| io_error("inspect retained staged tool", Some(&tool.path), source))?;
+    if current_identity != retained_identity {
+        return Err(StaticPhpCliBootstrapError::ToolChanged {
+            tool: tool.tool,
+            path: tool.path.clone(),
+        });
+    }
+    let mut retained = tool
+        .file
+        .try_clone()
+        .map_err(|source| io_error("clone retained staged tool", Some(&tool.path), source))?;
+    validate_open_file_digest("staged tool", &mut retained, &tool.sha256).map_err(|_| {
+        StaticPhpCliBootstrapError::ToolChanged {
+            tool: tool.tool,
+            path: tool.path.clone(),
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -1164,6 +2206,7 @@ fn execution_policy_error(
     StaticPhpCliBootstrapError::InvalidExecutionPolicy {
         command_timeout: execution.command_timeout,
         overall_timeout: execution.overall_timeout,
+        shutdown_grace: execution.shutdown_grace,
         output_limit_bytes: execution.output_limit_bytes,
     }
 }
@@ -1222,6 +2265,17 @@ fn copy_with_budget(
 }
 
 fn open_bound_input(path: &Path) -> Result<File, StaticPhpCliBootstrapError> {
+    open_bound_regular_file(path, true)
+}
+
+fn open_bound_input_with_links(path: &Path) -> Result<File, StaticPhpCliBootstrapError> {
+    open_bound_regular_file(path, false)
+}
+
+fn open_bound_regular_file(
+    path: &Path,
+    require_single_link: bool,
+) -> Result<File, StaticPhpCliBootstrapError> {
     let parent = path
         .parent()
         .ok_or_else(|| StaticPhpCliBootstrapError::InvalidOutputPath {
@@ -1237,7 +2291,7 @@ fn open_bound_input(path: &Path) -> Result<File, StaticPhpCliBootstrapError> {
     let before = directory
         .symlink_metadata(name)
         .map_err(|source| io_error("inspect construction input", Some(path), source))?;
-    if !before.is_file() || before.is_symlink() || before.nlink() != 1 {
+    if !before.is_file() || before.is_symlink() || require_single_link && before.nlink() != 1 {
         return Err(StaticPhpCliBootstrapError::UnsafeConstructionInput {
             path: path.to_path_buf(),
         });
@@ -1257,7 +2311,7 @@ fn open_bound_input(path: &Path) -> Result<File, StaticPhpCliBootstrapError> {
         .symlink_metadata(name)
         .map_err(|source| io_error("reinspect construction input", Some(path), source))?;
     if !opened.is_file()
-        || link_count(&opened) != 1
+        || require_single_link && link_count(&opened) != 1
         || before.dev() != after.dev()
         || before.ino() != after.ino()
         || file_identity(&file)
@@ -1652,6 +2706,46 @@ pub enum StaticPhpCliCommandFailure {
 /// Failure to reconstruct, publish, or reuse a reviewed provider executable.
 #[derive(Debug, Error)]
 pub enum StaticPhpCliBootstrapError {
+    /// The provider cache root is a symbolic link or not a directory.
+    #[error("reviewed provider cache is not a stable directory: {}", path.display())]
+    InvalidProviderCache {
+        /// Rejected cache root.
+        path: PathBuf,
+    },
+    /// The cache root changed after Ripht opened it.
+    #[error("reviewed provider cache changed during acquisition: {}", path.display())]
+    ProviderCacheReplaced {
+        /// Changed cache root.
+        path: PathBuf,
+    },
+    /// Another acquisition is active for the same reviewed provider.
+    #[error("reviewed provider acquisition is already active: {}", path.display())]
+    AcquisitionBusy {
+        /// Provider-specific cache lock.
+        path: PathBuf,
+    },
+    /// The provider-specific cache lock changed while held.
+    #[error("reviewed provider acquisition lock changed while held: {}", path.display())]
+    AcquisitionLockReplaced {
+        /// Changed lock path.
+        path: PathBuf,
+    },
+    /// A reviewed acquisition URL is not HTTPS.
+    #[error("{input} URL must use HTTPS: {value:?}")]
+    UnsafeAcquisitionUrl {
+        /// Catalog input being validated.
+        input: &'static str,
+        /// Rejected catalog value.
+        value: String,
+    },
+    /// The acquired repository did not resolve to the reviewed commit.
+    #[error("acquired provider commit mismatch: expected {expected}, found {found}")]
+    SourceCommitMismatch {
+        /// Reviewed commit.
+        expected: String,
+        /// Acquired checkout commit.
+        found: String,
+    },
     /// A tool path was not absolute.
     #[error("{tool} path must be absolute: {path}")]
     ToolPathNotAbsolute {
@@ -1676,6 +2770,32 @@ pub enum StaticPhpCliBootstrapError {
         /// Tool name.
         tool: &'static str,
         /// Resolved path.
+        path: PathBuf,
+    },
+    /// A supplied tool is not one stable regular file.
+    #[error("{tool} tool is not one stable regular file: {}", path.display())]
+    UnsafeToolFile {
+        /// Tool name.
+        tool: &'static str,
+        /// Rejected path.
+        path: PathBuf,
+    },
+    /// A supplied tool exceeds the staging bound.
+    #[error("{tool} tool exceeds the {limit}-byte staging limit: {}", path.display())]
+    ToolTooLarge {
+        /// Tool name.
+        tool: &'static str,
+        /// Rejected path.
+        path: PathBuf,
+        /// Maximum accepted size.
+        limit: u64,
+    },
+    /// A privately staged tool changed after validation.
+    #[error("{tool} tool changed after validation: {}", path.display())]
+    ToolChanged {
+        /// Tool name.
+        tool: &'static str,
+        /// Changed private path.
         path: PathBuf,
     },
     /// A construction input is unavailable.
@@ -1710,15 +2830,42 @@ pub enum StaticPhpCliBootstrapError {
     },
     /// Execution deadlines or output bounds are inconsistent.
     #[error(
-        "invalid execution policy: command {command_timeout:?}, overall {overall_timeout:?}, output {output_limit_bytes} bytes"
+        "invalid execution policy: command {command_timeout:?}, overall {overall_timeout:?}, shutdown grace {shutdown_grace:?}, output {output_limit_bytes} bytes"
     )]
     InvalidExecutionPolicy {
         /// Per-command timeout.
         command_timeout: Duration,
         /// Overall timeout.
         overall_timeout: Duration,
+        /// TERM-to-KILL grace period.
+        shutdown_grace: Duration,
         /// Output byte limit.
         output_limit_bytes: usize,
+    },
+    /// This platform cannot execute a retained bootstrap-tool identity.
+    #[error("descriptor-bound bootstrap tool execution is unsupported on {operating_system}")]
+    ToolExecutionUnsupported {
+        /// Compiled operating system.
+        operating_system: &'static str,
+    },
+    /// The reviewed-provider cache contains too many entries to inspect safely.
+    #[error("reviewed provider cache {} exceeds its {limit}-entry limit", path.display())]
+    ProviderCacheEntryLimit {
+        /// Cache root.
+        path: PathBuf,
+        /// Maximum inspected entry count.
+        limit: usize,
+    },
+    /// Unique quarantine-name generation exhausted its bounded attempts.
+    #[error(
+        "reviewed provider cache {} exhausted {attempts} quarantine-name attempts",
+        path.display()
+    )]
+    QuarantineNameLimit {
+        /// Cache root.
+        path: PathBuf,
+        /// Maximum attempted names.
+        attempts: usize,
     },
     /// The complete reconstruction exhausted its budget.
     #[error("provider reconstruction exceeded its {timeout:?} phase budget")]
@@ -1860,6 +3007,18 @@ mod tests {
 
     use super::*;
 
+    fn reviewed_fixture(bytes: &[u8]) -> ReviewedStaticPhpCliProvider {
+        ReviewedStaticPhpCliProvider::fixture(
+            ProviderPin::new(
+                "static-php-cli",
+                "fixture",
+                crate::static_php_cli_execution_target().unwrap(),
+                digest(bytes),
+            )
+            .unwrap(),
+        )
+    }
+
     fn digest(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
@@ -1869,6 +3028,402 @@ mod tests {
             deadline: Instant::now() + duration,
             timeout: duration,
         }
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, bytes: &[u8]) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::write(path, bytes).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validated_tool_binds_and_executes_native_bytes() {
+        let source = if Path::new("/usr/bin/true").is_file() {
+            Path::new("/usr/bin/true")
+        } else {
+            Path::new("/bin/true")
+        };
+        let tool = validate_tool("true", source).unwrap();
+        let staged = tool.execution_path().unwrap();
+
+        #[cfg(target_os = "macos")]
+        assert_eq!(staged, fs::canonicalize(source).unwrap());
+        #[cfg(not(target_os = "macos"))]
+        assert_ne!(staged, fs::canonicalize(source).unwrap());
+        assert!(
+            std::process::Command::new(staged)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validated_tool_accepts_a_hard_linked_system_shape() {
+        let root = tempdir().unwrap();
+        let source = root.path().join("tool");
+        write_executable(&source, b"#!/bin/sh\nprintf trusted");
+        fs::hard_link(&source, root.path().join("system-alias")).unwrap();
+
+        #[cfg(target_os = "macos")]
+        assert!(validate_tool("fixture", &source).is_err());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let tool = validate_tool("fixture", &source).unwrap();
+            let output = std::process::Command::new(tool.execution_path().unwrap())
+                .output()
+                .unwrap();
+
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"trusted");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_source_tool_path_cannot_change_executed_bytes() {
+        let root = tempdir().unwrap();
+        let source = root.path().join("tool");
+        write_executable(&source, b"#!/bin/sh\nprintf trusted");
+        let tool = validate_tool("fixture", &source).unwrap();
+        fs::remove_file(&source).unwrap();
+        write_executable(&source, b"#!/bin/sh\nprintf foreign");
+
+        #[cfg(target_os = "macos")]
+        assert!(tool.execution_path().is_err());
+        #[cfg(not(target_os = "macos"))]
+        {
+            let output = std::process::Command::new(tool.execution_path().unwrap())
+                .output()
+                .unwrap();
+
+            assert!(output.status.success());
+            assert_eq!(output.stdout, b"trusted");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_private_staged_tool_path_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let source = root.path().join("tool");
+        write_executable(&source, b"#!/bin/sh\nprintf trusted");
+        let tool = validate_tool("fixture", &source).unwrap();
+        let staged = tool.executable.path.clone();
+        fs::set_permissions(staged.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&staged, staged.with_extension("retired")).unwrap();
+        write_executable(&staged, b"#!/bin/sh\nprintf foreign");
+
+        let error = tool.execution_path().unwrap_err();
+
+        assert!(matches!(
+            error,
+            StaticPhpCliBootstrapError::ToolChanged { .. }
+        ));
+    }
+
+    #[test]
+    fn execution_policy_rejects_unbounded_shutdown_grace() {
+        let zero = StaticPhpCliBootstrapExecution::new(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::ZERO,
+            4096,
+        );
+        let overflow = StaticPhpCliBootstrapExecution::new(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::MAX,
+            4096,
+        );
+
+        assert!(matches!(
+            zero.unwrap_err(),
+            StaticPhpCliBootstrapError::InvalidExecutionPolicy {
+                shutdown_grace: Duration::ZERO,
+                ..
+            }
+        ));
+        assert!(matches!(
+            overflow.unwrap_err(),
+            StaticPhpCliBootstrapError::InvalidExecutionPolicy {
+                shutdown_grace: Duration::MAX,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn provider_cache_scan_rejects_excess_entries() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"entry limit fixture");
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+        for index in 0..MAX_PROVIDER_CACHE_ENTRIES {
+            fs::write(cache.root().join(format!("foreign-{index}")), b"").unwrap();
+        }
+
+        let error =
+            read_cache_names(&bound, &operation_budget(Duration::from_secs(5))).unwrap_err();
+
+        assert!(matches!(
+            error,
+            StaticPhpCliBootstrapError::ProviderCacheEntryLimit {
+                limit: MAX_PROVIDER_CACHE_ENTRIES,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn valid_cache_entry_skips_acquisition_commands() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let bytes = b"reviewed provider cache entry";
+        let reviewed = reviewed_fixture(bytes);
+        let output = cache.provider_path(&reviewed);
+        fs::write(&output, bytes).unwrap();
+        fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
+        let unavailable = if Path::new("/usr/bin/true").is_file() {
+            Path::new("/usr/bin/true")
+        } else {
+            Path::new("/bin/true")
+        };
+        let tools = ReviewedProviderAcquisitionTools::new(
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+            unavailable,
+        )
+        .unwrap();
+        let execution = StaticPhpCliBootstrapExecution::new(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_millis(100),
+            4096,
+        )
+        .unwrap();
+
+        let acquired =
+            acquire_reviewed_static_php_cli_provider(&reviewed, &cache, &tools, &execution)
+                .await
+                .unwrap();
+
+        assert_eq!(acquired.path(), output);
+        assert_eq!(
+            acquired.disposition(),
+            ProviderExecutableDisposition::Reused
+        );
+    }
+
+    #[test]
+    fn provider_cache_lock_excludes_a_concurrent_acquisition() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"lock fixture");
+        let first =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+        let contender_cache = cache.clone();
+        let contender_reviewed = reviewed.clone();
+        let contender = std::thread::spawn(move || {
+            bind_provider_cache(
+                &contender_cache,
+                &contender_reviewed,
+                &operation_budget(Duration::from_secs(5)),
+            )
+            .err()
+            .expect("concurrent acquisition must not acquire the held lock")
+        });
+
+        let error = contender.join().unwrap();
+        drop(first);
+
+        assert!(matches!(
+            error,
+            StaticPhpCliBootstrapError::AcquisitionBusy { .. }
+        ));
+    }
+
+    #[test]
+    fn provider_cache_rejects_a_replaced_acquisition_lock() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"replaced lock fixture");
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+        let lock = cache.root().join(&bound.lock_name);
+        fs::rename(&lock, cache.root().join("retired-lock")).unwrap();
+        fs::write(&lock, b"replacement").unwrap();
+
+        let error = revalidate_provider_cache(&bound).unwrap_err();
+
+        assert!(matches!(
+            error,
+            StaticPhpCliBootstrapError::AcquisitionLockReplaced { .. }
+        ));
+    }
+
+    #[test]
+    fn interrupted_acquisition_is_quarantined_under_the_cache_lock() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"recovery fixture");
+        let stage_name = format!("{}abandoned", acquisition_stage_prefix(&reviewed));
+        fs::create_dir(cache.root().join(&stage_name)).unwrap();
+        fs::write(cache.root().join(&stage_name).join("partial"), b"partial").unwrap();
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+
+        recover_interrupted_acquisitions(
+            &bound,
+            &reviewed,
+            &operation_budget(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        let names = fs::read_dir(cache.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!names.iter().any(|name| name == &stage_name));
+        assert!(
+            names
+                .iter()
+                .any(|name| name.starts_with(&bound.quarantine_prefix))
+        );
+    }
+
+    #[test]
+    fn repeated_interrupted_acquisitions_keep_quarantine_growth_bounded() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"bounded recovery fixture");
+        let stage_prefix = acquisition_stage_prefix(&reviewed);
+        for generation in 0..(MAX_PROVIDER_QUARANTINE_ENTRIES + 8) {
+            let stage = cache.root().join(format!("{stage_prefix}{generation}"));
+            fs::create_dir(&stage).unwrap();
+            fs::write(stage.join("partial"), b"partial").unwrap();
+        }
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+
+        recover_interrupted_acquisitions(
+            &bound,
+            &reviewed,
+            &operation_budget(Duration::from_secs(5)),
+        )
+        .unwrap();
+
+        let names = fs::read_dir(cache.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect::<Vec<_>>();
+        assert!(!names.iter().any(|name| name.starts_with(&stage_prefix)));
+        assert!(
+            names
+                .iter()
+                .filter(|name| name.starts_with(&bound.quarantine_prefix))
+                .count()
+                <= MAX_PROVIDER_QUARANTINE_ENTRIES
+        );
+    }
+
+    #[test]
+    fn repeated_invalid_cache_entries_keep_quarantine_growth_bounded() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"bounded invalidation fixture");
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+        let name = OsStr::new("invalid-provider");
+        for generation in 0..(MAX_PROVIDER_QUARANTINE_ENTRIES + 8) {
+            fs::write(cache.root().join(name), generation.to_string()).unwrap();
+            quarantine_cache_entry(&bound, name, &operation_budget(Duration::from_secs(5)))
+                .unwrap();
+        }
+
+        let quarantine_count = fs::read_dir(cache.root())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&bound.quarantine_prefix))
+            .count();
+        assert!(quarantine_count <= MAX_PROVIDER_QUARANTINE_ENTRIES);
+    }
+
+    #[test]
+    fn quarantine_retirement_is_scoped_to_the_held_provider_lock() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"owned quarantine fixture");
+        let foreign = reviewed_fixture(b"foreign quarantine fixture");
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+        for generation in 0..(MAX_PROVIDER_QUARANTINE_ENTRIES + 2) {
+            let owned = cache
+                .root()
+                .join(format!("{}{generation}", bound.quarantine_prefix));
+            fs::create_dir(&owned).unwrap();
+            fs::write(owned.join("entry"), b"owned").unwrap();
+        }
+        let foreign_name = format!(".quarantine-{}-foreign", foreign.pin().executable_sha256());
+        fs::write(cache.root().join(&foreign_name), b"foreign").unwrap();
+
+        retire_quarantine_entries(&bound, &operation_budget(Duration::from_secs(5))).unwrap();
+
+        assert_eq!(
+            fs::read(cache.root().join(foreign_name)).unwrap(),
+            b"foreign"
+        );
+    }
+
+    #[test]
+    fn quarantine_retirement_does_not_delete_a_foreign_replacement() {
+        let root = tempdir().unwrap();
+        let cache = ReviewedProviderCache::open(root.path()).unwrap();
+        let reviewed = reviewed_fixture(b"foreign replacement fixture");
+        let bound =
+            bind_provider_cache(&cache, &reviewed, &operation_budget(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("failed to bind provider cache: {error}"));
+        let name = OsString::from(format!("{}fixture", bound.quarantine_prefix));
+        let quarantined = cache.root().join(&name);
+        fs::create_dir(&quarantined).unwrap();
+        fs::write(quarantined.join("owned"), b"owned").unwrap();
+        let moved = cache.root().join("foreign-moved-original");
+
+        let retired = retire_quarantine_entry_with(
+            &bound,
+            &name,
+            &operation_budget(Duration::from_secs(5)),
+            || {
+                fs::rename(&quarantined, &moved).unwrap();
+                fs::create_dir(&quarantined).unwrap();
+                fs::write(quarantined.join("foreign"), b"foreign").unwrap();
+            },
+        )
+        .unwrap();
+
+        assert!(!retired);
+        assert_eq!(fs::read(quarantined.join("foreign")).unwrap(), b"foreign");
+        assert_eq!(fs::read(moved.join("owned")).unwrap(), b"owned");
     }
 
     fn write_micro_archive(path: &Path, entries: &[(&str, tar::EntryType, &[u8])]) {

@@ -134,10 +134,14 @@ pub mod build {
     pub use ripht_build::{
         BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
         RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
-        ResolvedArtifactRepresentation, RuntimeBuildLock, RuntimeBuildLockCreateError,
-        RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-        RuntimeBuildLockRecipeError, RuntimeGenerationId, RuntimeGenerationIdError, RuntimeRecipe,
-        RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError, SourceOverride,
+        ResolvedArtifactRepresentation, ReviewedProviderAcquisitionTools, ReviewedProviderCache,
+        ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeBuildLock,
+        RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
+        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeGenerationId,
+        RuntimeGenerationIdError, RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError,
+        RuntimeRecipeJsonError, SourceOverride, StaticPhpCliBootstrapError,
+        StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapOutput,
+        acquire_reviewed_static_php_cli_provider, reviewed_static_php_cli_provider,
     };
 }
 
@@ -173,7 +177,7 @@ pub mod terminal {
 #[cfg(feature = "serve")]
 pub mod host {
     pub use ripht_host::{
-        FactReceiveError, HostFact, HostSnapshot, HostSnapshotRevision, HostSnapshotState,
+        FactReceiveError, HostFact, HostSnapshot, HostSnapshotCursor, HostSnapshotState,
         PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
         PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
         RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
@@ -266,25 +270,33 @@ pub mod advanced {
     pub mod build {
         #[cfg(feature = "build")]
         pub use ripht_build::{
+            CapturedBuildTool, ProviderCommandCancellation, ProviderCommandExecution,
+            ProviderCommandExecutionError, ProviderCommandOutcome, ProviderCommandOutput,
             ProviderCommandPlan, ProviderExecutableDisposition, ProviderExecutableError,
             ProviderExecutablePublication, ProviderOutputError, ProviderPlanError,
-            ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeActivationMode,
-            RuntimeGenerationPublisher, RuntimeGenerationStage, RuntimeGenerationStore,
-            RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
-            RuntimePublicationOutcome, RuntimePublicationStoreError,
-            StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
-            StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs,
-            StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools, StaticPhpCliBuildPlan,
-            StaticPhpCliCommandFailure, StaticPhpCliLicenseError, StaticPhpCliOutput,
-            StaticPhpCliOutputReadError, StaticPhpCliPlatformInputs, StaticPhpCliPrefix,
-            StaticPhpCliPrefixActivation, StaticPhpCliPrefixActivationError,
-            StaticPhpCliPrefixBackup, StaticPhpCliPrefixError, StaticPhpCliProvider,
-            activate_static_php_cli_prefix, bootstrap_reviewed_static_php_cli_provider,
+            ReviewedProviderAcquisitionTools, ReviewedProviderCache, ReviewedProviderError,
+            ReviewedStaticPhpCliProvider, RuntimeActivationMode, RuntimeGenerationPublisher,
+            RuntimeGenerationStage, RuntimeGenerationStore, RuntimePublicationDisposition,
+            RuntimePublicationError, RuntimePublicationInputsError, RuntimePublicationOutcome,
+            RuntimePublicationStoreError, StaticPhpCliBootstrapCancellation,
+            StaticPhpCliBootstrapError, StaticPhpCliBootstrapExecution,
+            StaticPhpCliBootstrapInputs, StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools,
+            StaticPhpCliBuildPlan, StaticPhpCliCommandFailure, StaticPhpCliLicenseError,
+            StaticPhpCliOutput, StaticPhpCliOutputReadError, StaticPhpCliPlatformCommandFailure,
+            StaticPhpCliPlatformError, StaticPhpCliPlatformExecution, StaticPhpCliPlatformInputs,
+            StaticPhpCliPlatformTools, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
+            StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
+            StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, StaticPhpCliProvider,
+            acquire_reviewed_static_php_cli_provider, activate_static_php_cli_prefix,
+            bootstrap_reviewed_static_php_cli_provider, collect_static_php_cli_platform_inputs,
             ingest_static_php_cli_licenses, materialize_static_php_cli_prefix,
-            read_static_php_cli_output, reuse_reviewed_static_php_cli_provider,
-            reviewed_static_php_cli_provider, static_php_cli_execution_target,
-            validate_runtime_publication_inputs,
+            materialize_static_php_cli_prefix_with_execution, read_static_php_cli_output,
+            reuse_reviewed_static_php_cli_provider, reviewed_static_php_cli_provider,
+            static_php_cli_execution_target, validate_runtime_publication_inputs,
         };
+
+        #[cfg(all(feature = "build", target_os = "macos"))]
+        pub use ripht_build::resolve_macos_developer_tool;
 
         #[cfg(any(feature = "build-contract", feature = "runtime-bundle"))]
         pub use ripht_runtime_manifest::{

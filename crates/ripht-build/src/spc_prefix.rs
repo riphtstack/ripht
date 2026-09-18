@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+#[cfg(target_os = "linux")]
+use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -16,20 +18,28 @@ use cap_std::fs::OpenOptionsExt as CapOpenOptionsExt;
 use cap_std::fs::{
     Dir, Metadata as CapMetadata, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
 };
+use processkit::{Command, JobRunner, OutputBufferPolicy, ProcessRunner};
 use ripht_runtime_manifest::{
     LINK_PLAN, inspect_link_plan_from_bytes, validate_static_runtime_contract,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
     RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockRecipeError, RuntimeRecipe,
-    directory_sync::open_syncable_directory,
+    directory_sync,
 };
 
 static PREFIX_PATH_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+const STATIC_PHP_CLI_PREFIX_IDENTITY_SCHEMA_VERSION: u32 = 1;
+const MAX_PREFIX_TREE_DEPTH: usize = 256;
+const MAX_PREFIX_TREE_ENTRIES: usize = 250_000;
+const MAX_PREFIX_METADATA_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+const DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 
 const PATCHED_PHP_SOURCES: [&str; 12] = [
     "configure.ac",
@@ -57,12 +67,75 @@ pub enum StaticPhpCliPlatformInputs {
         sdk_sha256: String,
         /// Compiler-rt archive selected by the reviewed compiler.
         compiler_rt: PathBuf,
+        /// Exact compiler-rt archive content digest.
+        compiler_rt_sha256: String,
     },
     /// Linux compiler identity. An SDK identity is not applicable.
     Linux {
-        /// Exact compiler identity digest, or an empty string when unavailable.
+        /// Exact compiler identity digest.
         compiler_sha256: String,
     },
+}
+
+/// Deadline, cleanup, and output bounds for the staged PHP runtime probe.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StaticPhpCliProbeExecution {
+    timeout: Duration,
+    shutdown_grace: Duration,
+    output_limit_bytes: usize,
+}
+
+impl StaticPhpCliProbeExecution {
+    /// Creates a bounded runtime-probe policy.
+    pub fn new(
+        timeout: Duration,
+        shutdown_grace: Duration,
+        output_limit_bytes: usize,
+    ) -> Result<Self, StaticPhpCliPrefixError> {
+        if timeout.is_zero()
+            || timeout > Duration::from_secs(i64::MAX as u64)
+            || shutdown_grace.is_zero()
+            || shutdown_grace > Duration::from_secs(i64::MAX as u64)
+            || output_limit_bytes == 0
+        {
+            return Err(StaticPhpCliPrefixError::InvalidProbeExecution {
+                timeout,
+                shutdown_grace,
+                output_limit_bytes,
+            });
+        }
+
+        Ok(Self {
+            timeout,
+            shutdown_grace,
+            output_limit_bytes,
+        })
+    }
+
+    /// Returns the runtime-probe deadline.
+    pub fn timeout(self) -> Duration {
+        self.timeout
+    }
+
+    /// Returns the TERM-to-KILL grace period.
+    pub fn shutdown_grace(self) -> Duration {
+        self.shutdown_grace
+    }
+
+    /// Returns the maximum retained stdout and stderr bytes.
+    pub fn output_limit_bytes(self) -> usize {
+        self.output_limit_bytes
+    }
+}
+
+impl Default for StaticPhpCliProbeExecution {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_RUNTIME_PROBE_TIMEOUT,
+            shutdown_grace: DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE,
+            output_limit_bytes: DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES,
+        }
+    }
 }
 
 /// Identity of a materialized and validated static PHP prefix.
@@ -70,6 +143,22 @@ pub enum StaticPhpCliPlatformInputs {
 pub struct StaticPhpCliPrefix {
     path: PathBuf,
     identity: PrefixDirectoryIdentity,
+    recipe_sha256: String,
+    build_lock_sha256: String,
+    tree_sha256: String,
+    php_sha256: String,
+    link_plan_sha256: String,
+    directives_sha256: String,
+    patched_files_sha256: String,
+}
+
+/// Portable content identity of a validated static PHP prefix.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticPhpCliPrefixIdentity {
+    schema_version: u32,
+    recipe_sha256: String,
+    build_lock_sha256: String,
     tree_sha256: String,
     php_sha256: String,
     link_plan_sha256: String,
@@ -89,16 +178,41 @@ struct SourceSnapshot {
     inode: u64,
     length: u64,
     links: u64,
+    mode: u32,
     modified_seconds: i64,
     modified_nanoseconds: i64,
-}
-
-struct ResolvedSourceFile {
-    bytes: Vec<u8>,
-    mode: u32,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
 }
 
 impl StaticPhpCliPrefix {
+    /// Reopens and fully validates an existing static PHP prefix.
+    pub fn open(
+        recipe: &RuntimeRecipe,
+        build_lock: &RuntimeBuildLock,
+        path: impl AsRef<Path>,
+        expected: &StaticPhpCliPrefixIdentity,
+    ) -> Result<Self, StaticPhpCliPrefixError> {
+        Self::open_with_execution(
+            recipe,
+            build_lock,
+            path,
+            expected,
+            &StaticPhpCliProbeExecution::default(),
+        )
+    }
+
+    /// Reopens and validates a prefix with caller-supplied runtime-probe bounds.
+    pub fn open_with_execution(
+        recipe: &RuntimeRecipe,
+        build_lock: &RuntimeBuildLock,
+        path: impl AsRef<Path>,
+        expected: &StaticPhpCliPrefixIdentity,
+        execution: &StaticPhpCliProbeExecution,
+    ) -> Result<Self, StaticPhpCliPrefixError> {
+        open_static_php_cli_prefix(recipe, build_lock, path.as_ref(), expected, execution)
+    }
+
     /// Returns the new prefix path.
     pub fn path(&self) -> &Path {
         &self.path
@@ -123,6 +237,163 @@ impl StaticPhpCliPrefix {
     pub fn patched_files_sha256(&self) -> &str {
         &self.patched_files_sha256
     }
+
+    /// Returns the portable identity needed to reopen this exact prefix.
+    pub fn identity(&self) -> StaticPhpCliPrefixIdentity {
+        StaticPhpCliPrefixIdentity {
+            schema_version: STATIC_PHP_CLI_PREFIX_IDENTITY_SCHEMA_VERSION,
+            recipe_sha256: self.recipe_sha256.clone(),
+            build_lock_sha256: self.build_lock_sha256.clone(),
+            tree_sha256: self.tree_sha256.clone(),
+            php_sha256: self.php_sha256.clone(),
+            link_plan_sha256: self.link_plan_sha256.clone(),
+            directives_sha256: self.directives_sha256.clone(),
+            patched_files_sha256: self.patched_files_sha256.clone(),
+        }
+    }
+}
+
+impl StaticPhpCliPrefixIdentity {
+    /// Returns the portable identity schema version.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// Returns the canonical runtime recipe digest.
+    pub fn recipe_sha256(&self) -> &str {
+        &self.recipe_sha256
+    }
+
+    /// Returns the canonical resolved build-lock digest.
+    pub fn build_lock_sha256(&self) -> &str {
+        &self.build_lock_sha256
+    }
+
+    /// Returns the complete prefix-tree digest.
+    pub fn tree_sha256(&self) -> &str {
+        &self.tree_sha256
+    }
+
+    /// Returns the installed PHP executable digest.
+    pub fn php_sha256(&self) -> &str {
+        &self.php_sha256
+    }
+
+    /// Returns the complete schema-5 link-plan digest.
+    pub fn link_plan_sha256(&self) -> &str {
+        &self.link_plan_sha256
+    }
+
+    /// Returns the digest of the ordered linker directives.
+    pub fn directives_sha256(&self) -> &str {
+        &self.directives_sha256
+    }
+
+    /// Returns the digest of the PHP files targeted by provider patches.
+    pub fn patched_files_sha256(&self) -> &str {
+        &self.patched_files_sha256
+    }
+}
+
+fn open_static_php_cli_prefix(
+    recipe: &RuntimeRecipe,
+    build_lock: &RuntimeBuildLock,
+    path: &Path,
+    expected: &StaticPhpCliPrefixIdentity,
+    execution: &StaticPhpCliProbeExecution,
+) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
+    recipe.validate()?;
+    build_lock.validate_recipe(recipe)?;
+
+    let recipe_sha256 = recipe.sha256()?;
+    let build_lock_sha256 = build_lock.sha256()?;
+    if expected.schema_version != STATIC_PHP_CLI_PREFIX_IDENTITY_SCHEMA_VERSION
+        || expected.recipe_sha256 != recipe_sha256
+        || expected.build_lock_sha256 != build_lock_sha256
+    {
+        return Err(StaticPhpCliPrefixError::IdentityMismatch {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let (identity, tree_sha256) = capture_prefix_tree(path)
+        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+    if tree_sha256 != expected.tree_sha256 {
+        return Err(StaticPhpCliPrefixError::IdentityMismatch {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let plan_path = path.join("lib").join(LINK_PLAN);
+    let plan = read_verified(&plan_path)?;
+    let inspected = inspect_link_plan_from_bytes(
+        recipe.target().os().unwrap_or_default(),
+        recipe.target().arch(),
+        recipe.target().environment().unwrap_or_default(),
+        path,
+        &plan,
+        "selected static PHP prefix",
+    )
+    .map_err(StaticPhpCliPrefixError::InvalidLinkPlan)?;
+    let source = inspected.source_inputs().ok_or_else(|| {
+        StaticPhpCliPrefixError::InvalidLinkPlan(
+            "selected static PHP prefix omitted source identity".to_string(),
+        )
+    })?;
+    if source.php_version() != recipe.php_version()
+        || source.build_lock_sha256() != Some(build_lock_sha256.as_str())
+        || source.staticphp_builder_sha256() != Some(build_lock.provider().executable_sha256())
+    {
+        return Err(StaticPhpCliPrefixError::IdentityMismatch {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let php_sha256 = sha256_file(&path.join("bin/php"))?;
+    let link_plan_sha256 = inspected.sha256().to_string();
+    let directives_sha256 = inspected.directives_sha256().to_string();
+    let patched_files_sha256 = source.patched_files_sha256().to_string();
+    if php_sha256 != expected.php_sha256
+        || link_plan_sha256 != expected.link_plan_sha256
+        || directives_sha256 != expected.directives_sha256
+        || patched_files_sha256 != expected.patched_files_sha256
+    {
+        return Err(StaticPhpCliPrefixError::IdentityMismatch {
+            path: path.to_path_buf(),
+        });
+    }
+
+    validate_static_runtime_contract(path)
+        .map_err(StaticPhpCliPrefixError::InvalidRuntimeContract)?;
+    let php_version = installed_php_version(path)?;
+    if php_version != recipe.php_version() {
+        return Err(StaticPhpCliPrefixError::PhpVersionMismatch {
+            expected: recipe.php_version().to_string(),
+            found: php_version,
+        });
+    }
+    validate_runtime_executable(recipe, path, Some(&php_sha256), execution)?;
+    validate_configuration_layout(recipe, path)?;
+
+    let (final_identity, final_tree_sha256) = capture_prefix_tree(path)
+        .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
+    if final_identity != identity || final_tree_sha256 != tree_sha256 {
+        return Err(StaticPhpCliPrefixError::IdentityMismatch {
+            path: path.to_path_buf(),
+        });
+    }
+
+    Ok(StaticPhpCliPrefix {
+        path: path.to_path_buf(),
+        identity,
+        recipe_sha256,
+        build_lock_sha256,
+        tree_sha256,
+        php_sha256,
+        link_plan_sha256,
+        directives_sha256,
+        patched_files_sha256,
+    })
 }
 
 /// Materializes an SPC buildroot into a new validated static PHP prefix.
@@ -136,6 +407,25 @@ pub fn materialize_static_php_cli_prefix(
     workspace: &Path,
     destination: &Path,
     platform: &StaticPhpCliPlatformInputs,
+) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
+    materialize_static_php_cli_prefix_with_execution(
+        recipe,
+        build_lock,
+        workspace,
+        destination,
+        platform,
+        &StaticPhpCliProbeExecution::default(),
+    )
+}
+
+/// Materializes an SPC buildroot with caller-supplied runtime-probe bounds.
+pub fn materialize_static_php_cli_prefix_with_execution(
+    recipe: &RuntimeRecipe,
+    build_lock: &RuntimeBuildLock,
+    workspace: &Path,
+    destination: &Path,
+    platform: &StaticPhpCliPlatformInputs,
+    execution: &StaticPhpCliProbeExecution,
 ) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
     recipe.validate()?;
     build_lock.validate_recipe(recipe)?;
@@ -178,11 +468,17 @@ pub fn materialize_static_php_cli_prefix(
     copy_archives(&buildroot.join("lib"), &prefix.join("lib"))?;
     copy_optional_pkgconfig(&buildroot, prefix)?;
 
-    if let StaticPhpCliPlatformInputs::MacOs { compiler_rt, .. } = platform {
-        copy_regular(
+    if let StaticPhpCliPlatformInputs::MacOs {
+        compiler_rt,
+        compiler_rt_sha256,
+        ..
+    } = platform
+    {
+        copy_regular_with_digest(
             compiler_rt,
             &prefix.join("lib/libclang_rt.osx.a"),
-            Some(0o644),
+            0o644,
+            compiler_rt_sha256,
         )?;
     }
 
@@ -205,7 +501,7 @@ pub fn materialize_static_php_cli_prefix(
             found: php_version,
         });
     }
-    validate_runtime_executable(recipe, prefix)?;
+    validate_runtime_executable(recipe, prefix, None, execution)?;
     validate_configuration_layout(recipe, prefix)?;
 
     let php_source = build_lock
@@ -217,6 +513,7 @@ pub fn materialize_static_php_cli_prefix(
     let directives_sha256 = digest_lines(&directives);
     let archives = link_plan_archives(prefix)?;
     let build_lock_sha256 = build_lock.sha256()?;
+    let recipe_sha256 = recipe.sha256()?;
     let swoole_coroutine_context = swoole_coroutine_context(recipe, prefix)?;
     let (compiler_sha256, sdk_sha256) = platform_identity(platform);
     let plan = serde_json::to_vec_pretty(&json!({
@@ -272,7 +569,7 @@ pub fn materialize_static_php_cli_prefix(
     let php_sha256 = sha256_file(&prefix.join("bin/php"))?;
     let link_plan_sha256 = inspected.sha256().to_string();
 
-    sync_tree(prefix)?;
+    directory_sync::sync_tree(prefix).map_err(directory_sync_error)?;
     let (identity, tree_sha256) = capture_prefix_tree(prefix)
         .map_err(|error| StaticPhpCliPrefixError::InvalidActivationIdentity(error.to_string()))?;
     publish_materialized_prefix(
@@ -287,6 +584,8 @@ pub fn materialize_static_php_cli_prefix(
     Ok(StaticPhpCliPrefix {
         path: destination.to_path_buf(),
         identity,
+        recipe_sha256,
+        build_lock_sha256,
         tree_sha256,
         php_sha256,
         link_plan_sha256,
@@ -319,6 +618,34 @@ impl StaticPhpCliPrefixActivation {
     /// Returns the previous prefix retained for explicit retirement.
     pub fn previous(&self) -> Option<&StaticPhpCliPrefixBackup> {
         self.previous.as_ref()
+    }
+
+    /// Revalidates the selected path, complete tree, PHP executable, and link plan.
+    pub fn validate_selected(&self) -> Result<(), StaticPhpCliPrefixActivationError> {
+        let prefix = self
+            .prefix
+            .as_ref()
+            .expect("a live activation retains its prefix");
+        let rollback = self
+            .rollback
+            .as_ref()
+            .expect("a live activation retains its rollback capability");
+
+        verify_cap_directory_binding(
+            &rollback.destination_parent,
+            &rollback.destination_name,
+            &rollback.destination_path,
+            &rollback.directory,
+            rollback.identity,
+        )?;
+        let tree_sha256 = sync_cap_tree(&rollback.directory, &rollback.destination_path)?;
+        if tree_sha256 != prefix.tree_sha256 {
+            return Err(activation_unsafe(
+                &rollback.destination_path,
+                "selected prefix tree changed after activation",
+            ));
+        }
+        verify_prefix_content(prefix)
     }
 
     /// Commits the activation and retires the previous prefix.
@@ -437,8 +764,8 @@ impl StaticPhpCliPrefixBackup {
             &self.directory,
             self.identity,
         )?;
-        self.parent
-            .remove_dir_all(&retired_name)
+        self.directory
+            .remove_open_dir_all()
             .map_err(|source| activation_io("retire previous prefix", &retired_path, source))?;
         sync_cap_directory(
             &self.parent,
@@ -952,7 +1279,8 @@ fn sync_cap_tree(
         .map_err(|source| activation_io("inspect prefix root", path, source))?;
     digest.update(b"d");
     digest.update(root.mode().to_be_bytes());
-    digest_cap_tree(directory, path, &mut digest)?;
+    let mut budget = PrefixTraversalBudget::new();
+    digest_cap_tree(directory, path, &mut digest, 0, &mut budget)?;
 
     Ok(format!("{:x}", digest.finalize()))
 }
@@ -961,11 +1289,24 @@ fn digest_cap_tree(
     directory: &Dir,
     path: &Path,
     digest: &mut Sha256,
+    depth: usize,
+    budget: &mut PrefixTraversalBudget,
 ) -> Result<(), StaticPhpCliPrefixActivationError> {
+    if depth > MAX_PREFIX_TREE_DEPTH {
+        return Err(activation_unsafe(
+            path,
+            "prefix tree exceeds the depth limit",
+        ));
+    }
+    let directory_before = directory
+        .dir_metadata()
+        .map(|metadata| cap_source_snapshot(&metadata))
+        .map_err(|source| activation_io("inspect prefix directory", path, source))?;
     let mut entries = directory
         .entries()
         .map_err(|source| activation_io("read prefix directory", path, source))?
         .map(|entry| {
+            budget.take_activation(path)?;
             entry
                 .map(|entry| entry.file_name())
                 .map_err(|source| activation_io("read prefix directory entry", path, source))
@@ -993,20 +1334,20 @@ fn digest_cap_tree(
 
         if metadata.is_dir() {
             digest.update(b"d");
+            let expected = cap_source_snapshot(&metadata);
             let child = open_bound_directory(directory, &name, &entry_path, None)?;
-            digest_cap_tree(&child, &entry_path, digest)?;
-            verify_cap_directory_binding(
-                directory,
-                &name,
-                &entry_path,
-                &child,
-                cap_directory_identity(&child, &entry_path)?,
-            )?;
+            verify_cap_directory_snapshot(directory, &name, &entry_path, &child, expected)?;
+            digest_cap_tree(&child, &entry_path, digest, depth + 1, budget)?;
+            verify_cap_directory_snapshot(directory, &name, &entry_path, &child, expected)?;
         } else if metadata.is_file() && metadata.nlink() == 1 {
             digest.update(b"f");
             digest.update(metadata.len().to_be_bytes());
+            let expected = cap_source_snapshot(&metadata);
             let mut options = CapOpenOptions::new();
-            options.read(true).follow(FollowSymlinks::No);
+            options
+                .read(true)
+                .follow(FollowSymlinks::No)
+                .custom_flags(libc::O_NONBLOCK);
             let file = directory
                 .open_with(&name, &options)
                 .map(cap_std::fs::File::into_std)
@@ -1021,7 +1362,8 @@ fn digest_cap_tree(
                 || current.file_type().is_symlink()
                 || !current.is_file()
                 || current.nlink() != 1
-                || std_file_identity(&opened) != cap_file_identity(&current)
+                || source_snapshot(&opened) != expected
+                || cap_source_snapshot(&current) != expected
             {
                 return Err(activation_unsafe(
                     &entry_path,
@@ -1041,6 +1383,23 @@ fn digest_cap_tree(
             }
             file.sync_all()
                 .map_err(|source| activation_io("sync prefix file", &entry_path, source))?;
+            let opened = file.metadata().map_err(|source| {
+                activation_io("reinspect opened prefix file", &entry_path, source)
+            })?;
+            let current = directory
+                .symlink_metadata(&name)
+                .map_err(|source| activation_io("reinspect prefix file", &entry_path, source))?;
+            if current.file_type().is_symlink()
+                || !current.is_file()
+                || current.nlink() != 1
+                || source_snapshot(&opened) != expected
+                || cap_source_snapshot(&current) != expected
+            {
+                return Err(activation_unsafe(
+                    &entry_path,
+                    "prefix file changed while reading",
+                ));
+            }
         } else {
             return Err(activation_unsafe(
                 &entry_path,
@@ -1050,6 +1409,16 @@ fn digest_cap_tree(
     }
 
     digest.update(b"e");
+    let directory_after = directory
+        .dir_metadata()
+        .map(|metadata| cap_source_snapshot(&metadata))
+        .map_err(|source| activation_io("reinspect prefix directory", path, source))?;
+    if directory_after != directory_before {
+        return Err(activation_unsafe(
+            path,
+            "prefix directory changed while reading",
+        ));
+    }
     sync_cap_directory(directory, path)
 }
 
@@ -1060,8 +1429,36 @@ fn capture_prefix_tree(
     let directory = open_bound_directory(&parent, &name, path, None)?;
     let identity = cap_directory_identity(&directory, path)?;
     let digest = sync_cap_tree(&directory, path)?;
+    verify_cap_directory_binding(&parent, &name, path, &directory, identity)?;
 
     Ok((identity, digest))
+}
+
+fn verify_cap_directory_snapshot(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    directory: &Dir,
+    expected: SourceSnapshot,
+) -> Result<(), StaticPhpCliPrefixActivationError> {
+    let opened = directory
+        .dir_metadata()
+        .map_err(|source| activation_io("inspect opened prefix directory", path, source))?;
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|source| activation_io("inspect prefix directory", path, source))?;
+    if current.file_type().is_symlink()
+        || !current.is_dir()
+        || cap_source_snapshot(&opened) != expected
+        || cap_source_snapshot(&current) != expected
+    {
+        return Err(activation_unsafe(
+            path,
+            "prefix directory changed while reading",
+        ));
+    }
+
+    Ok(())
 }
 
 fn acquire_materialization_lock(destination: &Path) -> Result<File, StaticPhpCliPrefixError> {
@@ -1384,46 +1781,20 @@ fn cap_directory_identity_from_metadata(metadata: &CapMetadata) -> PrefixDirecto
     }
 }
 
-fn std_file_identity(metadata: &Metadata) -> PrefixDirectoryIdentity {
-    std_directory_identity(metadata)
-}
-
-fn cap_file_identity(metadata: &CapMetadata) -> PrefixDirectoryIdentity {
-    cap_directory_identity_from_metadata(metadata)
-}
-
 fn sync_cap_directory(
     directory: &Dir,
     path: &Path,
 ) -> Result<(), StaticPhpCliPrefixActivationError> {
-    let expected = cap_directory_identity(directory, path)?;
-    let opened = open_syncable_directory(path)
-        .map_err(|source| activation_io("open prefix directory for sync", path, source))?;
-    let opened_identity = opened
-        .metadata()
-        .map(|metadata| std_directory_identity(&metadata))
-        .map_err(|source| activation_io("inspect prefix directory for sync", path, source))?;
-    if opened_identity != expected {
-        return Err(activation_unsafe(
+    directory_sync::sync_directory(directory, path).map_err(|error| match error {
+        directory_sync::DirectorySyncError::Unsafe { path, reason } => {
+            activation_unsafe(&path, reason)
+        }
+        directory_sync::DirectorySyncError::Io {
+            operation,
             path,
-            "prefix directory changed before sync",
-        ));
-    }
-    opened
-        .sync_all()
-        .map_err(|source| activation_io("sync prefix directory", path, source))?;
-
-    let current = open_syncable_directory(path)
-        .and_then(|directory| directory.metadata())
-        .map(|metadata| std_directory_identity(&metadata))
-        .map_err(|source| activation_io("revalidate prefix directory after sync", path, source))?;
-    if current != expected {
-        return Err(activation_unsafe(
-            path,
-            "prefix directory changed after sync",
-        ));
-    }
-    Ok(())
+            source,
+        } => activation_io(operation, &path, source),
+    })
 }
 
 fn activation_unsafe(path: &Path, reason: impl Into<String>) -> StaticPhpCliPrefixActivationError {
@@ -1471,13 +1842,27 @@ fn validate_target(
         });
     }
 
-    let (compiler, sdk) = platform_identity(platform);
-    validate_optional_sha256("compiler_sha256", compiler)?;
-    validate_optional_sha256("sdk_sha256", sdk)?;
-    if matches!(platform, StaticPhpCliPlatformInputs::MacOs { .. })
-        && (compiler.is_empty() || sdk.is_empty())
-    {
-        return Err(StaticPhpCliPrefixError::MissingPlatformIdentity);
+    match platform {
+        StaticPhpCliPlatformInputs::MacOs {
+            compiler_sha256,
+            sdk_sha256,
+            compiler_rt_sha256,
+            ..
+        } => {
+            if compiler_sha256.is_empty() || sdk_sha256.is_empty() || compiler_rt_sha256.is_empty()
+            {
+                return Err(StaticPhpCliPrefixError::MissingPlatformIdentity);
+            }
+            validate_sha256("compiler_sha256", compiler_sha256)?;
+            validate_sha256("sdk_sha256", sdk_sha256)?;
+            validate_sha256("compiler_rt_sha256", compiler_rt_sha256)?;
+        }
+        StaticPhpCliPlatformInputs::Linux { compiler_sha256 } => {
+            if compiler_sha256.is_empty() {
+                return Err(StaticPhpCliPrefixError::MissingPlatformIdentity);
+            }
+            validate_sha256("compiler_sha256", compiler_sha256)?;
+        }
     }
     Ok(())
 }
@@ -1521,7 +1906,8 @@ fn require_directory(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
 
 fn copy_archives(source: &Path, destination: &Path) -> Result<(), StaticPhpCliPrefixError> {
     let (source_directory, source_snapshot) = open_source_directory(source)?;
-    let entries = read_cap_names(&source_directory, source)?
+    let mut budget = PrefixTraversalBudget::new();
+    let entries = read_cap_names(&source_directory, source, 0, &mut budget)?
         .into_iter()
         .filter(|name| {
             Path::new(name)
@@ -1535,9 +1921,14 @@ fn copy_archives(source: &Path, destination: &Path) -> Result<(), StaticPhpCliPr
 
     for name in entries {
         let relative = PathBuf::from(&name);
-        let resolved =
-            read_resolved_source_file(&source_directory, source, &relative, &mut BTreeSet::new())?;
-        write_new(&destination.join(name), &resolved.bytes, 0o644)?;
+        copy_resolved_source_file(
+            &source_directory,
+            source,
+            &relative,
+            &destination.join(name),
+            Some(0o644),
+            &mut BTreeSet::new(),
+        )?;
         verify_ambient_source_directory(source, &source_directory, &source_snapshot)?;
     }
     verify_ambient_source_directory(source, &source_directory, &source_snapshot)?;
@@ -1556,12 +1947,15 @@ fn copy_optional_pkgconfig(buildroot: &Path, prefix: &Path) -> Result<(), Static
 fn copy_tree(source: &Path, destination: &Path) -> Result<(), StaticPhpCliPrefixError> {
     let (source_directory, source_snapshot) = open_source_directory(source)?;
     fs::create_dir(destination)?;
+    let mut budget = PrefixTraversalBudget::new();
     copy_cap_tree(
         &source_directory,
         &source_directory,
         source,
         Path::new(""),
         destination,
+        0,
+        &mut budget,
     )?;
     verify_ambient_source_directory(source, &source_directory, &source_snapshot)?;
     Ok(())
@@ -1573,8 +1967,15 @@ fn copy_cap_tree(
     root: &Path,
     relative: &Path,
     destination: &Path,
+    depth: usize,
+    budget: &mut PrefixTraversalBudget,
 ) -> Result<(), StaticPhpCliPrefixError> {
-    for name in read_cap_names(directory, &root.join(relative))? {
+    if depth > MAX_PREFIX_TREE_DEPTH {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: root.join(relative),
+        });
+    }
+    for name in read_cap_names(directory, &root.join(relative), depth, budget)? {
         let child_relative = relative.join(&name);
         let child = root.join(&child_relative);
         let target = destination.join(&name);
@@ -1592,6 +1993,8 @@ fn copy_cap_tree(
                 root,
                 &child_relative,
                 &target,
+                depth + 1,
+                budget,
             )?;
             verify_source_child_directory(
                 directory,
@@ -1601,13 +2004,14 @@ fn copy_cap_tree(
                 &child_snapshot,
             )?;
         } else if metadata.is_file() || metadata.file_type().is_symlink() {
-            let resolved = read_resolved_source_file(
+            copy_resolved_source_file(
                 root_directory,
                 root,
                 &child_relative,
+                &target,
+                None,
                 &mut BTreeSet::new(),
             )?;
-            write_new(&target, &resolved.bytes, resolved.mode)?;
         } else {
             return Err(StaticPhpCliPrefixError::UnsafeInput { path: child });
         }
@@ -1615,52 +2019,70 @@ fn copy_cap_tree(
     Ok(())
 }
 
-fn read_resolved_source_file(
+fn copy_resolved_source_file(
     root_directory: &Dir,
     root: &Path,
     relative: &Path,
+    destination: &Path,
+    mode: Option<u32>,
     resolving: &mut BTreeSet<PathBuf>,
-) -> Result<ResolvedSourceFile, StaticPhpCliPrefixError> {
-    let mut components = relative.components();
-    read_resolved_source_components(
-        root_directory,
+) -> Result<(), StaticPhpCliPrefixError> {
+    let context = ResolvedSourceCopy {
         root_directory,
         root,
+        destination,
+        mode,
+    };
+    let mut components = relative.components();
+    copy_resolved_source_components(
+        &context,
+        root_directory,
         Path::new(""),
         &mut components,
         resolving,
     )
 }
 
-fn read_resolved_source_components<'a>(
-    root_directory: &Dir,
+struct ResolvedSourceCopy<'a> {
+    root_directory: &'a Dir,
+    root: &'a Path,
+    destination: &'a Path,
+    mode: Option<u32>,
+}
+
+fn copy_resolved_source_components<'a>(
+    context: &ResolvedSourceCopy<'_>,
     directory: &Dir,
-    root: &Path,
     directory_relative: &Path,
     components: &mut impl Iterator<Item = Component<'a>>,
     resolving: &mut BTreeSet<PathBuf>,
-) -> Result<ResolvedSourceFile, StaticPhpCliPrefixError> {
+) -> Result<(), StaticPhpCliPrefixError> {
     let Some(Component::Normal(name)) = components.next() else {
         return Err(StaticPhpCliPrefixError::UnsafeInput {
-            path: root.join(directory_relative),
+            path: context.root.join(directory_relative),
         });
     };
     let remaining = components.collect::<Vec<_>>();
     let child_relative = directory_relative.join(name);
-    let child = root.join(&child_relative);
+    let child = context.root.join(&child_relative);
     let metadata = directory
         .symlink_metadata(name)
         .map_err(|source| io_error(&child, source))?;
 
     if remaining.is_empty() {
         if metadata.is_file() && !metadata.file_type().is_symlink() {
-            return read_source_regular_file(directory, name, &child);
+            return copy_source_regular_file(
+                directory,
+                name,
+                &child,
+                context.destination,
+                context.mode,
+            );
         }
         if metadata.file_type().is_symlink() {
-            return read_resolved_source_symlink(
-                root_directory,
+            return copy_resolved_source_symlink(
+                context,
                 directory,
-                root,
                 directory_relative,
                 name,
                 &child_relative,
@@ -1675,54 +2097,68 @@ fn read_resolved_source_components<'a>(
 
     let (child_directory, child_snapshot) = open_source_child_directory(directory, name, &child)?;
     let mut remaining = remaining.into_iter();
-    let resolved = read_resolved_source_components(
-        root_directory,
+    copy_resolved_source_components(
+        context,
         &child_directory,
-        root,
         &child_relative,
         &mut remaining,
         resolving,
     )?;
     verify_source_child_directory(directory, name, &child, &child_directory, &child_snapshot)?;
-    Ok(resolved)
+    Ok(())
 }
 
-fn read_resolved_source_symlink(
-    root_directory: &Dir,
+fn copy_resolved_source_symlink(
+    context: &ResolvedSourceCopy<'_>,
     directory: &Dir,
-    root: &Path,
     directory_relative: &Path,
     name: &OsStr,
     link_relative: &Path,
     resolving: &mut BTreeSet<PathBuf>,
-) -> Result<ResolvedSourceFile, StaticPhpCliPrefixError> {
-    let link = root.join(link_relative);
+) -> Result<(), StaticPhpCliPrefixError> {
+    let link = context.root.join(link_relative);
+    if resolving.len() >= MAX_PREFIX_TREE_DEPTH {
+        return Err(StaticPhpCliPrefixError::UnsafeInput { path: link });
+    }
     if !resolving.insert(link_relative.to_path_buf()) {
         return Err(StaticPhpCliPrefixError::UnsafeInput { path: link });
     }
     let (target, snapshot) = read_verified_source_link(directory, name, &link)?;
     let resolved = normalize_source_link_target(directory_relative, &target)
         .ok_or_else(|| StaticPhpCliPrefixError::UnsafeInput { path: link.clone() })
-        .and_then(|target| read_resolved_source_file(root_directory, root, &target, resolving));
+        .and_then(|target| {
+            copy_resolved_source_file(
+                context.root_directory,
+                context.root,
+                &target,
+                context.destination,
+                context.mode,
+                resolving,
+            )
+        });
     verify_source_link_unchanged(directory, name, &link, &snapshot)?;
     resolving.remove(link_relative);
     resolved
 }
 
-fn read_source_regular_file(
+fn copy_source_regular_file(
     directory: &Dir,
     name: &OsStr,
     path: &Path,
-) -> Result<ResolvedSourceFile, StaticPhpCliPrefixError> {
-    read_source_regular_file_with(directory, name, path, || {})
+    destination: &Path,
+    mode: Option<u32>,
+) -> Result<(), StaticPhpCliPrefixError> {
+    copy_source_regular_file_with(directory, name, path, destination, mode, || {})
 }
 
-fn read_source_regular_file_with(
+fn copy_source_regular_file_with(
     directory: &Dir,
     name: &OsStr,
     path: &Path,
-    after_read: impl FnOnce(),
-) -> Result<ResolvedSourceFile, StaticPhpCliPrefixError> {
+    destination: &Path,
+    mode: Option<u32>,
+    after_copy: impl FnOnce(),
+) -> Result<(), StaticPhpCliPrefixError> {
     let before = directory
         .symlink_metadata(name)
         .map_err(|source| io_error(path, source))?;
@@ -1733,7 +2169,10 @@ fn read_source_regular_file_with(
     }
     let snapshot = cap_source_snapshot(&before);
     let mut options = CapOpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK);
     let mut file = directory
         .open_with(name, &options)
         .map(cap_std::fs::File::into_std)
@@ -1744,10 +2183,12 @@ fn read_source_regular_file_with(
             path: path.to_path_buf(),
         });
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|source| io_error(path, source))?;
-    after_read();
+    stream_to_new_file(
+        &mut file,
+        destination,
+        mode.unwrap_or(opened.mode() & 0o777),
+    )?;
+    after_copy();
     let current = directory
         .symlink_metadata(name)
         .map_err(|source| io_error(path, source))?;
@@ -1761,10 +2202,7 @@ fn read_source_regular_file_with(
         });
     }
 
-    Ok(ResolvedSourceFile {
-        bytes,
-        mode: opened.mode() & 0o777,
-    })
+    Ok(())
 }
 
 fn read_verified_source_link(
@@ -1920,11 +2358,22 @@ fn verify_source_child_directory(
     Ok(())
 }
 
-fn read_cap_names(directory: &Dir, path: &Path) -> Result<Vec<OsString>, StaticPhpCliPrefixError> {
+fn read_cap_names(
+    directory: &Dir,
+    path: &Path,
+    depth: usize,
+    budget: &mut PrefixTraversalBudget,
+) -> Result<Vec<OsString>, StaticPhpCliPrefixError> {
+    if depth > MAX_PREFIX_TREE_DEPTH {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        });
+    }
     let mut names = directory
         .entries()
         .map_err(|source| io_error(path, source))?
         .map(|entry| {
+            budget.take_prefix(path)?;
             entry
                 .map(|entry| entry.file_name())
                 .map_err(|source| io_error(path, source))
@@ -1934,14 +2383,50 @@ fn read_cap_names(directory: &Dir, path: &Path) -> Result<Vec<OsString>, StaticP
     Ok(names)
 }
 
+struct PrefixTraversalBudget {
+    remaining_entries: usize,
+}
+
+impl PrefixTraversalBudget {
+    fn new() -> Self {
+        Self {
+            remaining_entries: MAX_PREFIX_TREE_ENTRIES,
+        }
+    }
+
+    fn take_prefix(&mut self, path: &Path) -> Result<(), StaticPhpCliPrefixError> {
+        if self.remaining_entries == 0 {
+            return Err(StaticPhpCliPrefixError::UnsafeInput {
+                path: path.to_path_buf(),
+            });
+        }
+        self.remaining_entries -= 1;
+        Ok(())
+    }
+
+    fn take_activation(&mut self, path: &Path) -> Result<(), StaticPhpCliPrefixActivationError> {
+        if self.remaining_entries == 0 {
+            return Err(activation_unsafe(
+                path,
+                "prefix tree exceeds the entry limit",
+            ));
+        }
+        self.remaining_entries -= 1;
+        Ok(())
+    }
+}
+
 fn source_snapshot(metadata: &Metadata) -> SourceSnapshot {
     SourceSnapshot {
         device: metadata.dev(),
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        mode: metadata.mode(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
     }
 }
 
@@ -1951,8 +2436,11 @@ fn cap_source_snapshot(metadata: &CapMetadata) -> SourceSnapshot {
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        mode: metadata.mode(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
     }
 }
 
@@ -1961,49 +2449,166 @@ fn copy_regular(
     destination: &Path,
     mode: Option<u32>,
 ) -> Result<(), StaticPhpCliPrefixError> {
-    let (bytes, metadata) = read_verified_with_metadata(source)?;
-    if metadata.nlink() != 1 {
-        return Err(StaticPhpCliPrefixError::UnsafeInput {
+    let (parent, name, mut file, _, expected) = open_verified_regular_file(source)?;
+    stream_to_new_file(&mut file, destination, mode.unwrap_or(0o644))?;
+    verify_regular_file_unchanged(&parent, &name, source, &file, &expected)
+}
+
+fn copy_regular_with_digest(
+    source: &Path,
+    destination: &Path,
+    mode: u32,
+    expected_sha256: &str,
+) -> Result<(), StaticPhpCliPrefixError> {
+    let (parent, name, mut file, _, expected) = open_verified_regular_file(source)?;
+    let digest = digest_open_file(&mut file, source)?;
+    if digest != expected_sha256 {
+        return Err(StaticPhpCliPrefixError::PlatformInputMismatch {
             path: source.to_path_buf(),
         });
     }
-    write_new(destination, &bytes, mode.unwrap_or(0o644))
+    file.rewind().map_err(|error| io_error(source, error))?;
+    stream_to_new_file(&mut file, destination, mode)?;
+    verify_regular_file_unchanged(&parent, &name, source, &file, &expected)?;
+
+    Ok(())
 }
 
 fn read_verified(path: &Path) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
-    read_verified_with_metadata(path).map(|(bytes, _)| bytes)
+    read_verified_with_limit(path, MAX_PREFIX_METADATA_BYTES)
 }
 
-fn read_verified_with_metadata(
+fn read_verified_with_limit(
     path: &Path,
-) -> Result<(Vec<u8>, Metadata), StaticPhpCliPrefixError> {
-    let before = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
-    if !before.is_file() || before.file_type().is_symlink() || before.nlink() != 1 {
-        return Err(StaticPhpCliPrefixError::UnsafeInput {
-            path: path.to_path_buf(),
-        });
-    }
-    let mut file = File::open(path).map_err(|error| io_error(path, error))?;
-    let opened = file.metadata().map_err(|error| io_error(path, error))?;
-    if before.dev() != opened.dev() || before.ino() != opened.ino() {
+    byte_limit: u64,
+) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
+    let (parent, name, mut file, metadata, expected) = open_verified_regular_file(path)?;
+    if metadata.len() > byte_limit {
         return Err(StaticPhpCliPrefixError::UnsafeInput {
             path: path.to_path_buf(),
         });
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    Read::by_ref(&mut file)
+        .take(byte_limit.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|error| io_error(path, error))?;
-    let after = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
-    if opened.dev() != after.dev()
-        || opened.ino() != after.ino()
-        || opened.len() != after.len()
-        || opened.modified().ok() != after.modified().ok()
+    if bytes.len() as u64 > byte_limit {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        });
+    }
+    verify_regular_file_unchanged(&parent, &name, path, &file, &expected)?;
+    Ok(bytes)
+}
+
+fn open_verified_regular_file(
+    path: &Path,
+) -> Result<(Dir, OsString, File, Metadata, SourceSnapshot), StaticPhpCliPrefixError> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        })?
+        .to_os_string();
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        })?;
+    let parent = open_bound_root(parent_path)?;
+    let before = parent
+        .symlink_metadata(&name)
+        .map_err(|error| io_error(path, error))?;
+    if !before.is_file() || before.file_type().is_symlink() || before.nlink() != 1 {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        });
+    }
+    let expected = cap_source_snapshot(&before);
+    let mut options = CapOpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK);
+    let file = parent
+        .open_with(&name, &options)
+        .map(cap_std::fs::File::into_std)
+        .map_err(|error| io_error(path, error))?;
+    let opened = file.metadata().map_err(|error| io_error(path, error))?;
+    if source_snapshot(&opened) != expected {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok((parent, name, file, opened, expected))
+}
+
+fn verify_regular_file_unchanged(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    file: &File,
+    expected: &SourceSnapshot,
+) -> Result<(), StaticPhpCliPrefixError> {
+    let after = parent
+        .symlink_metadata(name)
+        .map_err(|error| io_error(path, error))?;
+    let opened_after = file.metadata().map_err(|error| io_error(path, error))?;
+    if after.file_type().is_symlink()
+        || !after.is_file()
+        || after.nlink() != 1
+        || source_snapshot(&opened_after) != *expected
+        || cap_source_snapshot(&after) != *expected
     {
         return Err(StaticPhpCliPrefixError::UnsafeInput {
             path: path.to_path_buf(),
         });
     }
-    Ok((bytes, opened))
+    Ok(())
+}
+
+fn stream_to_new_file(
+    source: &mut File,
+    destination: &Path,
+    mode: u32,
+) -> Result<(), StaticPhpCliPrefixError> {
+    let mut destination_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(destination)
+        .map_err(|error| io_error(destination, error))?;
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = source
+            .read(&mut buffer)
+            .map_err(|error| io_error(destination, error))?;
+        if count == 0 {
+            break;
+        }
+        destination_file
+            .write_all(&buffer[..count])
+            .map_err(|error| io_error(destination, error))?;
+    }
+    destination_file
+        .sync_all()
+        .map_err(|error| io_error(destination, error))
+}
+
+fn digest_open_file(file: &mut File, path: &Path) -> Result<String, StaticPhpCliPrefixError> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .map_err(|error| io_error(path, error))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StaticPhpCliPrefixError> {
@@ -2019,14 +2624,20 @@ fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StaticPhpCliPre
 }
 
 fn read_sorted(root: &Path) -> Result<Vec<PathBuf>, StaticPhpCliPrefixError> {
-    let mut paths = fs::read_dir(root)
-        .map_err(|error| io_error(root, error))?
-        .map(|entry| {
+    let directory = open_bound_root(root)?;
+    let mut paths = Vec::new();
+    for entry in directory.entries().map_err(|error| io_error(root, error))? {
+        if paths.len() == MAX_PREFIX_TREE_ENTRIES {
+            return Err(StaticPhpCliPrefixError::UnsafeInput {
+                path: root.to_path_buf(),
+            });
+        }
+        paths.push(
             entry
-                .map(|entry| entry.path())
-                .map_err(|error| io_error(root, error))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+                .map(|entry| root.join(entry.file_name()))
+                .map_err(|error| io_error(root, error))?,
+        );
+    }
     paths.sort();
     Ok(paths)
 }
@@ -2115,22 +2726,20 @@ struct RuntimeProbe {
 fn validate_runtime_executable(
     recipe: &RuntimeRecipe,
     prefix: &Path,
+    expected_sha256: Option<&str>,
+    execution: &StaticPhpCliProbeExecution,
 ) -> Result<(), StaticPhpCliPrefixError> {
-    let output = Command::new(prefix.join("bin/php"))
-        .env_clear()
-        .args([
+    let executable = PrivateExecutable::capture(&prefix.join("bin/php"), expected_sha256)?;
+    let output = run_private_executable(
+        &executable,
+        &[
             "-n",
             "-r",
             "echo json_encode(['php_version' => PHP_VERSION, 'sapi' => PHP_SAPI, 'zts' => PHP_ZTS, 'extensions' => get_loaded_extensions()], JSON_THROW_ON_ERROR);",
-        ])
-        .output()
-        .map_err(|source| StaticPhpCliPrefixError::RuntimeProbeIo { source })?;
-    if !output.status.success() {
-        return Err(StaticPhpCliPrefixError::InvalidRuntimeProbe {
-            detail: format!("PHP runtime probe exited with {}", output.status),
-        });
-    }
-    let probe: RuntimeProbe = serde_json::from_slice(&output.stdout).map_err(|source| {
+        ],
+        execution,
+    )?;
+    let probe: RuntimeProbe = serde_json::from_slice(&output).map_err(|source| {
         StaticPhpCliPrefixError::InvalidRuntimeProbe {
             detail: source.to_string(),
         }
@@ -2169,28 +2778,63 @@ fn validate_runtime_executable(
     Ok(())
 }
 
+fn run_private_executable(
+    executable: &PrivateExecutable,
+    arguments: &[&str],
+    execution: &StaticPhpCliProbeExecution,
+) -> Result<Vec<u8>, StaticPhpCliPrefixError> {
+    executable.validate()?;
+    let result = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|source| StaticPhpCliPrefixError::RuntimeProbeIo { source })?;
+                runtime.block_on(async {
+                    let command = Command::new(executable.execution_path()?)
+                        .env_clear()
+                        .args(arguments)
+                        .timeout(execution.timeout)
+                        .timeout_grace(execution.shutdown_grace)
+                        .output_buffer(
+                            OutputBufferPolicy::unbounded()
+                                .with_max_bytes(execution.output_limit_bytes),
+                        );
+                    JobRunner::new()
+                        .output_bytes(&command)
+                        .await
+                        .map_err(StaticPhpCliPrefixError::RuntimeProbeExecution)
+                })
+            })
+            .join()
+    })
+    .map_err(|_| StaticPhpCliPrefixError::RuntimeProbeThreadPanicked)??;
+    executable.validate()?;
+    if result.truncated() {
+        return Err(StaticPhpCliPrefixError::RuntimeProbeOutputTooLarge {
+            limit: execution.output_limit_bytes,
+        });
+    }
+    if !result.is_success() {
+        return Err(StaticPhpCliPrefixError::InvalidRuntimeProbe {
+            detail: format!("PHP runtime probe ended with {}", result.outcome().name()),
+        });
+    }
+    Ok(result.stdout().clone())
+}
+
 fn validate_configuration_layout(
     recipe: &RuntimeRecipe,
     prefix: &Path,
 ) -> Result<(), StaticPhpCliPrefixError> {
-    let output = Command::new(prefix.join("bin/php-config"))
-        .env_clear()
-        .arg("--configure-options")
-        .output()
-        .map_err(|source| StaticPhpCliPrefixError::RuntimeProbeIo { source })?;
-    if !output.status.success() {
-        return Err(StaticPhpCliPrefixError::InvalidPhpConfig {
-            detail: format!(
-                "php-config --configure-options exited with {}",
-                output.status
-            ),
-        });
-    }
-    let options = std::str::from_utf8(&output.stdout).map_err(|source| {
+    let path = prefix.join("bin/php-config");
+    let script = String::from_utf8(read_verified(&path)?).map_err(|source| {
         StaticPhpCliPrefixError::InvalidPhpConfig {
             detail: source.to_string(),
         }
     })?;
+    let options = php_config_literal(&script, "configure_options")?;
     for (flag, expected) in [
         (
             "--with-config-file-path=",
@@ -2211,6 +2855,300 @@ fn validate_configuration_layout(
         }
     }
     Ok(())
+}
+
+fn php_config_literal<'a>(
+    script: &'a str,
+    variable: &str,
+) -> Result<&'a str, StaticPhpCliPrefixError> {
+    let prefix = format!("{variable}=\"");
+    let values = script
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix)?.strip_suffix('"'))
+        .collect::<Vec<_>>();
+    if values.len() != 1 {
+        return Err(StaticPhpCliPrefixError::InvalidPhpConfig {
+            detail: format!("expected one literal {variable} assignment"),
+        });
+    }
+
+    Ok(values[0])
+}
+
+struct PrivateExecutable {
+    directory: Option<tempfile::TempDir>,
+    directory_identity: PrefixDirectoryIdentity,
+    path: PathBuf,
+    file: File,
+    snapshot: SourceSnapshot,
+    sha256: String,
+}
+
+impl PrivateExecutable {
+    fn capture(
+        source: &Path,
+        expected_sha256: Option<&str>,
+    ) -> Result<Self, StaticPhpCliPrefixError> {
+        let directory = tempfile::Builder::new()
+            .prefix("ripht-php-probe-")
+            .tempdir()
+            .map_err(|source| StaticPhpCliPrefixError::RuntimeProbeIo { source })?;
+        let path = directory.path().join("php");
+        let sha256 = copy_verified_executable(source, &path)?;
+        if expected_sha256.is_some_and(|expected| expected != sha256) {
+            return Err(StaticPhpCliPrefixError::IdentityMismatch {
+                path: source.to_path_buf(),
+            });
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).map_err(|source| {
+            StaticPhpCliPrefixError::Io {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+            .map_err(|source| StaticPhpCliPrefixError::Io {
+                path: path.clone(),
+                source,
+            })?;
+        let snapshot =
+            source_snapshot(
+                &file
+                    .metadata()
+                    .map_err(|source| StaticPhpCliPrefixError::Io {
+                        path: path.clone(),
+                        source,
+                    })?,
+            );
+        if sha256_file(&path)? != sha256 {
+            return Err(StaticPhpCliPrefixError::IdentityMismatch { path });
+        }
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o500)).map_err(
+            |source| StaticPhpCliPrefixError::Io {
+                path: directory.path().to_path_buf(),
+                source,
+            },
+        )?;
+        let directory_metadata = fs::symlink_metadata(directory.path()).map_err(|source| {
+            StaticPhpCliPrefixError::Io {
+                path: directory.path().to_path_buf(),
+                source,
+            }
+        })?;
+        let directory_identity = std_directory_identity(&directory_metadata);
+
+        Ok(Self {
+            directory: Some(directory),
+            directory_identity,
+            path,
+            file,
+            snapshot,
+            sha256,
+        })
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn directory_path(&self) -> &Path {
+        self.directory
+            .as_ref()
+            .expect("private executable directory remains present")
+            .path()
+    }
+
+    fn execution_path(&self) -> Result<PathBuf, StaticPhpCliPrefixError> {
+        self.validate()?;
+
+        #[cfg(target_os = "linux")]
+        {
+            Ok(PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                self.file.as_raw_fd()
+            )))
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            Ok(self.path.clone())
+        }
+    }
+
+    fn validate(&self) -> Result<(), StaticPhpCliPrefixError> {
+        let directory_metadata = fs::symlink_metadata(self.directory_path()).map_err(|source| {
+            StaticPhpCliPrefixError::Io {
+                path: self.directory_path().to_path_buf(),
+                source,
+            }
+        })?;
+        if directory_metadata.file_type().is_symlink()
+            || !directory_metadata.is_dir()
+            || std_directory_identity(&directory_metadata) != self.directory_identity
+            || directory_metadata.mode() & 0o777 != 0o500
+        {
+            return Err(StaticPhpCliPrefixError::IdentityMismatch {
+                path: self.directory_path().to_path_buf(),
+            });
+        }
+        let path_metadata =
+            fs::symlink_metadata(&self.path).map_err(|source| StaticPhpCliPrefixError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        let open_metadata = self
+            .file
+            .metadata()
+            .map_err(|source| StaticPhpCliPrefixError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        if path_metadata.file_type().is_symlink()
+            || source_snapshot(&path_metadata) != self.snapshot
+            || source_snapshot(&open_metadata) != self.snapshot
+        {
+            return Err(StaticPhpCliPrefixError::IdentityMismatch {
+                path: self.path.clone(),
+            });
+        }
+        let mut file = self
+            .file
+            .try_clone()
+            .map_err(|source| StaticPhpCliPrefixError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        file.rewind()
+            .map_err(|source| StaticPhpCliPrefixError::Io {
+                path: self.path.clone(),
+                source,
+            })?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let count = file
+                .read(&mut buffer)
+                .map_err(|source| StaticPhpCliPrefixError::Io {
+                    path: self.path.clone(),
+                    source,
+                })?;
+            if count == 0 {
+                break;
+            }
+            hasher.update(&buffer[..count]);
+        }
+        if format!("{:x}", hasher.finalize()) != self.sha256 {
+            return Err(StaticPhpCliPrefixError::IdentityMismatch {
+                path: self.path.clone(),
+            });
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for PrivateExecutable {
+    fn drop(&mut self) {
+        let Some(directory) = self.directory.take() else {
+            return;
+        };
+        let unchanged = fs::symlink_metadata(directory.path()).is_ok_and(|metadata| {
+            !metadata.file_type().is_symlink()
+                && metadata.is_dir()
+                && std_directory_identity(&metadata) == self.directory_identity
+        });
+        if unchanged {
+            let _ = fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700));
+            drop(directory);
+        } else {
+            let _ = directory.keep();
+        }
+    }
+}
+
+fn copy_verified_executable(
+    source: &Path,
+    destination: &Path,
+) -> Result<String, StaticPhpCliPrefixError> {
+    let name = source
+        .file_name()
+        .ok_or_else(|| StaticPhpCliPrefixError::UnsafeInput {
+            path: source.to_path_buf(),
+        })?;
+    let parent_path = source
+        .parent()
+        .ok_or_else(|| StaticPhpCliPrefixError::UnsafeInput {
+            path: source.to_path_buf(),
+        })?;
+    let parent = open_bound_root(parent_path)?;
+    let before = parent
+        .symlink_metadata(name)
+        .map_err(|error| io_error(source, error))?;
+    if before.file_type().is_symlink() || !before.is_file() || before.nlink() != 1 {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: source.to_path_buf(),
+        });
+    }
+    let expected = cap_source_snapshot(&before);
+    let mut options = CapOpenOptions::new();
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK);
+    let mut input = parent
+        .open_with(name, &options)
+        .map(cap_std::fs::File::into_std)
+        .map_err(|error| io_error(source, error))?;
+    if source_snapshot(&input.metadata().map_err(|error| io_error(source, error))?) != expected {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: source.to_path_buf(),
+        });
+    }
+
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o500)
+        .open(destination)
+        .map_err(|error| io_error(destination, error))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 64 * 1024];
+    loop {
+        let read = input
+            .read(&mut buffer)
+            .map_err(|error| io_error(source, error))?;
+        if read == 0 {
+            break;
+        }
+        output
+            .write_all(&buffer[..read])
+            .map_err(|error| io_error(destination, error))?;
+        digest.update(&buffer[..read]);
+    }
+    output
+        .sync_all()
+        .map_err(|error| io_error(destination, error))?;
+
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|error| io_error(source, error))?;
+    let opened = input.metadata().map_err(|error| io_error(source, error))?;
+    if current.file_type().is_symlink()
+        || !current.is_file()
+        || current.nlink() != 1
+        || cap_source_snapshot(&current) != expected
+        || source_snapshot(&opened) != expected
+    {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: source.to_path_buf(),
+        });
+    }
+
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn swoole_coroutine_context(
@@ -2365,7 +3303,10 @@ fn link_plan_archives(prefix: &Path) -> Result<Vec<serde_json::Value>, StaticPhp
 }
 
 fn sha256_file(path: &Path) -> Result<String, StaticPhpCliPrefixError> {
-    Ok(format!("{:x}", Sha256::digest(read_verified(path)?)))
+    let (parent, name, mut file, _, expected) = open_verified_regular_file(path)?;
+    let digest = digest_open_file(&mut file, path)?;
+    verify_regular_file_unchanged(&parent, &name, path, &file, &expected)?;
+    Ok(digest)
 }
 
 fn digest_lines(lines: &[String]) -> String {
@@ -2377,15 +3318,11 @@ fn digest_lines(lines: &[String]) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn validate_optional_sha256(
-    field: &'static str,
-    value: &str,
-) -> Result<(), StaticPhpCliPrefixError> {
-    if value.is_empty()
-        || (value.len() == 64
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+fn validate_sha256(field: &'static str, value: &str) -> Result<(), StaticPhpCliPrefixError> {
+    if value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     {
         Ok(())
     } else {
@@ -2393,19 +3330,47 @@ fn validate_optional_sha256(
     }
 }
 
-fn sync_tree(root: &Path) -> Result<(), StaticPhpCliPrefixError> {
-    for path in read_sorted(root)? {
-        if path.is_dir() {
-            sync_tree(&path)?;
-        }
-    }
-    sync_directory(root)
+fn sync_directory(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
+    let directory = open_bound_root(path)?;
+    directory_sync::sync_directory(&directory, path).map_err(directory_sync_error)
 }
 
-fn sync_directory(path: &Path) -> Result<(), StaticPhpCliPrefixError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|error| io_error(path, error))
+fn open_bound_root(path: &Path) -> Result<Dir, StaticPhpCliPrefixError> {
+    let before = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        });
+    }
+
+    let directory = Dir::open_ambient_dir(path, ambient_authority())
+        .map_err(|source| io_error(path, source))?;
+    let opened = directory
+        .dir_metadata()
+        .map_err(|source| io_error(path, source))?;
+    let after = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if after.file_type().is_symlink()
+        || !after.is_dir()
+        || std_directory_identity(&before) != cap_directory_identity_from_metadata(&opened)
+        || std_directory_identity(&after) != cap_directory_identity_from_metadata(&opened)
+    {
+        return Err(StaticPhpCliPrefixError::UnsafeInput {
+            path: path.to_path_buf(),
+        });
+    }
+
+    Ok(directory)
+}
+
+fn directory_sync_error(error: directory_sync::DirectorySyncError) -> StaticPhpCliPrefixError {
+    match error {
+        directory_sync::DirectorySyncError::Unsafe { path, .. } => {
+            StaticPhpCliPrefixError::UnsafeInput { path }
+        }
+        directory_sync::DirectorySyncError::Io { path, source, .. } => {
+            StaticPhpCliPrefixError::Io { path, source }
+        }
+    }
 }
 
 fn io_error(path: &Path, source: io::Error) -> StaticPhpCliPrefixError {
@@ -2478,6 +3443,9 @@ pub enum StaticPhpCliPrefixError {
     /// The build-lock identity cannot be serialized.
     #[error(transparent)]
     BuildLockJson(#[from] RuntimeBuildLockJsonError),
+    /// The runtime-recipe identity cannot be serialized.
+    #[error(transparent)]
+    RecipeJson(#[from] crate::RuntimeRecipeJsonError),
     /// JSON serialization failed.
     #[error("serialize static PHP link plan: {0}")]
     Json(#[from] serde_json::Error),
@@ -2529,11 +3497,17 @@ pub enum StaticPhpCliPrefixError {
         /// Rejected target triple.
         target: String,
     },
-    /// macOS inputs omit the compiler or SDK identity.
-    #[error("macOS static PHP prefixes require compiler and SDK digests")]
+    /// Platform inputs omit a required content identity.
+    #[error("static PHP platform inputs require nonempty content digests")]
     MissingPlatformIdentity,
+    /// A platform input no longer matches its captured content identity.
+    #[error("static PHP platform input changed: {}", path.display())]
+    PlatformInputMismatch {
+        /// Rejected input path.
+        path: PathBuf,
+    },
     /// A toolchain digest is malformed.
-    #[error("{field} must be empty or a lowercase SHA-256 digest")]
+    #[error("{field} must be a lowercase SHA-256 digest")]
     InvalidDigest {
         /// Invalid field.
         field: &'static str,
@@ -2575,12 +3549,36 @@ pub enum StaticPhpCliPrefixError {
     /// The installed runtime violates the static prefix contract.
     #[error("materialized static PHP prefix is invalid: {0}")]
     InvalidRuntimeContract(String),
+    /// Runtime-probe bounds are zero or cannot be represented by the process runner.
+    #[error(
+        "invalid runtime-probe execution policy: timeout={timeout:?}, shutdown_grace={shutdown_grace:?}, output_limit_bytes={output_limit_bytes}"
+    )]
+    InvalidProbeExecution {
+        /// Maximum runtime-probe duration.
+        timeout: Duration,
+        /// TERM-to-KILL grace period.
+        shutdown_grace: Duration,
+        /// Maximum retained output bytes.
+        output_limit_bytes: usize,
+    },
     /// The staged PHP executable could not be invoked for structural proof.
     #[error("failed to execute staged PHP runtime probe: {source}")]
     RuntimeProbeIo {
         /// Process-spawn or output-read failure.
         #[source]
         source: io::Error,
+    },
+    /// The bounded process runner could not complete the staged PHP probe.
+    #[error("staged PHP runtime probe failed: {0}")]
+    RuntimeProbeExecution(#[source] processkit::Error),
+    /// The runtime-probe worker thread panicked.
+    #[error("staged PHP runtime probe worker panicked")]
+    RuntimeProbeThreadPanicked,
+    /// The runtime probe emitted more bytes than the configured bound.
+    #[error("staged PHP runtime probe exceeded the {limit}-byte output limit")]
+    RuntimeProbeOutputTooLarge {
+        /// Maximum retained output bytes.
+        limit: usize,
     },
     /// The staged PHP executable reported a mismatched runtime identity.
     #[error("invalid staged PHP runtime: {detail}")]
@@ -2597,6 +3595,12 @@ pub enum StaticPhpCliPrefixError {
     /// The materialized tree cannot be bound to an activation identity.
     #[error("cannot bind materialized prefix activation identity: {0}")]
     InvalidActivationIdentity(String),
+    /// An existing prefix does not match its recorded identity.
+    #[error("static PHP prefix identity does not match {}", path.display())]
+    IdentityMismatch {
+        /// Rejected prefix path.
+        path: PathBuf,
+    },
     /// Publication failed and the exact materialized directory could not be restored.
     #[error(
         "static PHP prefix publication failed at {} ({cause}); rollback failed: {rollback}",
@@ -2623,7 +3627,7 @@ impl From<io::Error> for StaticPhpCliPrefixError {
 
 #[cfg(test)]
 mod activation_tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
 
@@ -2638,12 +3642,126 @@ mod activation_tests {
         StaticPhpCliPrefix {
             path: path.to_path_buf(),
             identity,
+            recipe_sha256: String::new(),
+            build_lock_sha256: String::new(),
             tree_sha256,
             php_sha256: sha256_file(&path.join("bin/php")).unwrap(),
             link_plan_sha256: sha256_file(&path.join("lib").join(LINK_PLAN)).unwrap(),
             directives_sha256: String::new(),
             patched_files_sha256: String::new(),
         }
+    }
+
+    #[test]
+    fn private_probe_executes_captured_bytes_after_source_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("php");
+        fs::write(&source, b"#!/bin/sh\nprintf trusted").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o500)).unwrap();
+        let executable = PrivateExecutable::capture(&source, None).unwrap();
+        fs::remove_file(&source).unwrap();
+        fs::write(&source, b"#!/bin/sh\nprintf foreign").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let output = std::process::Command::new(executable.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"trusted");
+    }
+
+    #[test]
+    fn private_probe_rejects_staged_executable_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("php");
+        fs::write(&source, b"#!/bin/sh\nprintf trusted").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o500)).unwrap();
+        let executable = PrivateExecutable::capture(&source, None).unwrap();
+        fs::set_permissions(executable.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(executable.path(), b"#!/bin/sh\nprintf foreign").unwrap();
+
+        assert!(matches!(
+            executable.validate(),
+            Err(StaticPhpCliPrefixError::IdentityMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn private_probe_rejects_a_replaced_staging_directory_without_deleting_it() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("php");
+        fs::write(&source, b"#!/bin/sh\nprintf trusted").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o500)).unwrap();
+        let executable = PrivateExecutable::capture(&source, None).unwrap();
+        let staged = executable.directory_path().to_path_buf();
+        let displaced = root.path().join("displaced");
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&staged, &displaced).unwrap();
+        fs::create_dir(&staged).unwrap();
+        fs::write(staged.join("sentinel"), b"foreign").unwrap();
+
+        assert!(matches!(
+            executable.validate(),
+            Err(StaticPhpCliPrefixError::IdentityMismatch { .. })
+        ));
+        drop(executable);
+        assert_eq!(fs::read(staged.join("sentinel")).unwrap(), b"foreign");
+    }
+
+    #[test]
+    fn runtime_probe_policy_rejects_zero_and_unbounded_durations() {
+        assert!(matches!(
+            StaticPhpCliProbeExecution::new(Duration::ZERO, Duration::from_secs(1), 1),
+            Err(StaticPhpCliPrefixError::InvalidProbeExecution { .. })
+        ));
+        assert!(matches!(
+            StaticPhpCliProbeExecution::new(Duration::from_secs(1), Duration::MAX, 1,),
+            Err(StaticPhpCliPrefixError::InvalidProbeExecution { .. })
+        ));
+    }
+
+    #[test]
+    fn private_probe_enforces_deadline_and_output_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let sleeper = root.path().join("sleeper");
+        fs::write(&sleeper, b"#!/bin/sh\nsleep 10").unwrap();
+        fs::set_permissions(&sleeper, fs::Permissions::from_mode(0o500)).unwrap();
+        let sleeper = PrivateExecutable::capture(&sleeper, None).unwrap();
+        let bounded = StaticPhpCliProbeExecution::new(
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+            64,
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+
+        assert!(matches!(
+            run_private_executable(&sleeper, &[], &bounded),
+            Err(StaticPhpCliPrefixError::InvalidRuntimeProbe { .. })
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let noisy = root.path().join("noisy");
+        fs::write(
+            &noisy,
+            b"#!/bin/sh\ni=0; while [ $i -lt 4096 ]; do printf x; i=$((i + 1)); done",
+        )
+        .unwrap();
+        fs::set_permissions(&noisy, fs::Permissions::from_mode(0o500)).unwrap();
+        let noisy = PrivateExecutable::capture(&noisy, None).unwrap();
+        let output_bounded =
+            StaticPhpCliProbeExecution::new(Duration::from_secs(2), Duration::from_millis(50), 64)
+                .unwrap();
+
+        let result = run_private_executable(&noisy, &[], &output_bounded);
+        assert!(
+            matches!(
+                result,
+                Err(StaticPhpCliPrefixError::RuntimeProbeOutputTooLarge { limit: 64 })
+            ),
+            "unexpected noisy-probe result: {result:?}"
+        );
     }
 
     #[test]
@@ -2662,6 +3780,22 @@ mod activation_tests {
             error,
             StaticPhpCliPrefixActivationError::UnsafePath { .. }
         ));
+    }
+
+    #[test]
+    fn selected_validation_rejects_an_added_file() {
+        let root = tempfile::tempdir().unwrap();
+        let stage = root.path().join("stage");
+        let selected = root.path().join("selected");
+        let prefix = prefix_at(&stage);
+        let activation = activate_static_php_cli_prefix(prefix, &selected).unwrap();
+        fs::write(selected.join("unexpected"), b"replacement").unwrap();
+
+        assert!(matches!(
+            activation.validate_selected(),
+            Err(StaticPhpCliPrefixActivationError::UnsafePath { .. })
+        ));
+        activation.abort().unwrap();
     }
 
     #[test]
@@ -2692,18 +3826,57 @@ mod activation_tests {
     fn source_target_change_after_read_is_rejected() {
         let root = tempfile::tempdir().unwrap();
         let target = root.path().join("target");
+        let destination = root.path().join("destination");
         fs::write(&target, b"first").unwrap();
         let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
 
-        let result =
-            read_source_regular_file_with(&directory, OsStr::new("target"), &target, || {
-                fs::write(&target, b"replacement").unwrap()
-            });
+        let result = copy_source_regular_file_with(
+            &directory,
+            OsStr::new("target"),
+            &target,
+            &destination,
+            None,
+            || fs::write(&target, b"replacement").unwrap(),
+        );
 
         assert!(matches!(
             result,
             Err(StaticPhpCliPrefixError::UnsafeInput { .. })
         ));
+    }
+
+    #[test]
+    fn metadata_reader_rejects_more_bytes_than_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata = root.path().join("metadata.json");
+        fs::write(&metadata, b"12345").unwrap();
+
+        assert!(matches!(
+            read_verified_with_limit(&metadata, 4),
+            Err(StaticPhpCliPrefixError::UnsafeInput { .. })
+        ));
+    }
+
+    #[test]
+    fn large_binary_copy_streams_past_the_metadata_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.a");
+        let destination = root.path().join("destination.a");
+        File::create(&source)
+            .unwrap()
+            .set_len(MAX_PREFIX_METADATA_BYTES + 1)
+            .unwrap();
+
+        copy_regular(&source, &destination, Some(0o644)).unwrap();
+
+        assert_eq!(
+            fs::metadata(&destination).unwrap().len(),
+            MAX_PREFIX_METADATA_BYTES + 1
+        );
+        assert_eq!(
+            sha256_file(&source).unwrap(),
+            sha256_file(&destination).unwrap()
+        );
     }
 
     #[test]

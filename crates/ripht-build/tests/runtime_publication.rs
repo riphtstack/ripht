@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -72,6 +72,20 @@ fn make_tree_writable(path: &Path) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+fn make_tree_read_only(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path)? {
+            make_tree_read_only(&entry?.path())?;
+        }
+    }
+
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(permissions.mode() & !0o222);
+    fs::set_permissions(path, permissions)
 }
 
 fn publisher(root: &Path) -> TestPublisher {
@@ -224,6 +238,7 @@ fn stage_drop_does_not_delete_a_replacement_directory() {
         fs::read(stage_path.join("replacement")).unwrap(),
         b"preserve"
     );
+    assert!(!displaced.exists());
 }
 
 #[test]
@@ -438,10 +453,131 @@ fn current_generation_cannot_gain_a_symlink_after_publication() {
         .try_publisher(validator)
         .unwrap_err();
 
+    assert!(
+        matches!(
+            error,
+            RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn current_pointer_replacement_during_validation_is_refused() {
+    let root = TestDirectory::new("current-pointer-replacement");
+    let mut initial = publisher(root.path());
+    let stage = initial.create_stage().unwrap();
+    write_generation(stage.path(), ALPHA);
+    initial
+        .publish(stage, RuntimeActivationMode::Initialize)
+        .unwrap();
+    drop(initial);
+
+    let current = root.path().join("current");
+    let replace_current = current.clone();
+    let validator = move |path: &Path| {
+        let target = fs::read_link(&replace_current)?;
+        fs::remove_file(&replace_current)?;
+        std::os::unix::fs::symlink(target, &replace_current)?;
+
+        validate_generation(path)
+    };
+    let error = RuntimeGenerationStore::open(root.path())
+        .unwrap()
+        .try_publisher(validator)
+        .unwrap_err();
+
     assert!(matches!(
         error,
         RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
     ));
+}
+
+#[test]
+fn current_generation_directory_replacement_during_validation_is_refused() {
+    let root = TestDirectory::new("current-generation-replacement");
+    let mut initial = publisher(root.path());
+    let stage = initial.create_stage().unwrap();
+    write_generation(stage.path(), ALPHA);
+    initial
+        .publish(stage, RuntimeActivationMode::Initialize)
+        .unwrap();
+    drop(initial);
+
+    let generations = root.path().join("generations");
+    let generation = generations.join(ALPHA);
+    let displaced = generations.join("displaced-generation");
+    let replacement = generations.join("replacement-generation");
+    write_generation(&replacement, ALPHA);
+    make_tree_read_only(&replacement).unwrap();
+
+    let replace_generation = generation.clone();
+    let move_original_to = displaced.clone();
+    let move_replacement_from = replacement.clone();
+    let validator = move |path: &Path| {
+        fs::rename(&replace_generation, &move_original_to)?;
+        fs::rename(&move_replacement_from, &replace_generation)?;
+
+        validate_generation(path)
+    };
+    let error = RuntimeGenerationStore::open(root.path())
+        .unwrap()
+        .try_publisher(validator)
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn runtime_tree_beyond_depth_limit_is_refused() {
+    let root = TestDirectory::new("tree-depth-limit");
+    let mut publisher = publisher(root.path());
+    let stage = publisher.create_stage().unwrap();
+    let mut directory = stage.path().to_path_buf();
+
+    fs::write(stage.path().join("identity"), ALPHA).unwrap();
+
+    for _ in 0..129 {
+        directory.push("n");
+        fs::create_dir(&directory).unwrap();
+    }
+
+    assert!(matches!(
+        publisher
+            .publish(stage, RuntimeActivationMode::Initialize)
+            .unwrap_err(),
+        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+    ));
+    assert!(!root.path().join("current").exists());
+}
+
+#[test]
+fn runtime_tree_beyond_entry_limit_is_refused() {
+    let root = TestDirectory::new("tree-entry-limit");
+    let mut publisher = publisher(root.path());
+    let stage = publisher.create_stage().unwrap();
+    let directory = stage.path().join("wide");
+
+    fs::write(stage.path().join("identity"), ALPHA).unwrap();
+    fs::create_dir(&directory).unwrap();
+
+    for index in 0..16_384 {
+        File::create(directory.join(index.to_string())).unwrap();
+    }
+
+    assert!(matches!(
+        publisher
+            .publish(stage, RuntimeActivationMode::Initialize)
+            .unwrap_err(),
+        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+    ));
+    assert!(!root.path().join("current").exists());
 }
 
 #[test]
@@ -635,6 +771,38 @@ fn active_lock_and_intent_replacement_is_refused() {
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(!intent_root.path().join("current").exists());
+}
+
+#[test]
+fn oversized_publication_intent_is_refused_without_activation() {
+    let root = TestDirectory::new("oversized-intent");
+    let store = root.path().to_path_buf();
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let mut publisher = RuntimeGenerationStore::open(root.path())
+        .unwrap()
+        .try_publisher(move |path: &Path| {
+            let call = observed.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 3 {
+                let transaction = fs::read_dir(store.join("transactions"))?
+                    .next()
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "transaction"))??
+                    .path();
+                fs::write(transaction.join("intent.json"), vec![b'x'; 65 * 1024])?;
+            }
+            validate_generation(path)
+        })
+        .unwrap();
+    let stage = publisher.create_stage().unwrap();
+    write_generation(stage.path(), ALPHA);
+
+    assert!(matches!(
+        publisher
+            .publish(stage, RuntimeActivationMode::Initialize)
+            .unwrap_err(),
+        RuntimePublicationError::Store(RuntimePublicationStoreError::UnsafePath { .. })
+    ));
+    assert!(!root.path().join("current").exists());
 }
 
 #[test]

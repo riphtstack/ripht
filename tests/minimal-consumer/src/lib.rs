@@ -118,6 +118,12 @@ pub fn accepts_runtime_build(
         ripht::advanced::build::StaticPhpCliPrefixActivationError,
     >,
 ) {
+    let _: fn(
+        &ripht::runtime::RuntimeTargetTriple,
+    ) -> Result<
+        ripht::build::ReviewedStaticPhpCliProvider,
+        ripht::build::ReviewedProviderError,
+    > = ripht::build::reviewed_static_php_cli_provider;
     let _ = (
         ripht::build::RUNTIME_RECIPE_SCHEMA_VERSION,
         ripht::build::RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
@@ -166,7 +172,11 @@ pub fn accepts_bundle_support(
 
 #[cfg(feature = "serve")]
 /// Accepts a host snapshot through the stable host module.
-pub fn accepts_host(_: ripht::host::HostSnapshot) {}
+pub fn accepts_host(
+    _: ripht::host::HostSnapshot,
+    _: ripht::host::HostSnapshotCursor,
+) {
+}
 
 #[cfg(feature = "serve")]
 /// Accepts the host snapshot query outcomes through the serving module.

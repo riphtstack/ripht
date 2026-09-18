@@ -7,6 +7,7 @@
 
 mod build_lock;
 mod directory_sync;
+mod platform;
 mod provider;
 mod provider_bootstrap;
 mod provider_catalog;
@@ -22,16 +23,25 @@ pub use build_lock::{
     RuntimeBuildLockError, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
     RuntimeBuildLockRecipeError,
 };
+#[cfg(target_os = "macos")]
+pub use platform::resolve_macos_developer_tool;
+pub use platform::{
+    CapturedBuildTool, StaticPhpCliPlatformCommandFailure, StaticPhpCliPlatformError,
+    StaticPhpCliPlatformExecution, StaticPhpCliPlatformTools,
+    collect_static_php_cli_platform_inputs,
+};
 pub use provider::{
-    ProviderCommandPlan, ProviderExecutableError, ProviderOutputError, ProviderPlanError,
-    StaticPhpCliBuildPlan, StaticPhpCliOutput, StaticPhpCliProvider,
-    static_php_cli_execution_target,
+    ProviderCommandCancellation, ProviderCommandExecution, ProviderCommandExecutionError,
+    ProviderCommandOutcome, ProviderCommandOutput, ProviderCommandPlan, ProviderExecutableError,
+    ProviderOutputError, ProviderPlanError, StaticPhpCliBuildPlan, StaticPhpCliOutput,
+    StaticPhpCliProvider, static_php_cli_execution_target,
 };
 pub use provider_bootstrap::{
-    ProviderExecutableDisposition, ProviderExecutablePublication,
-    StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError, StaticPhpCliBootstrapExecution,
-    StaticPhpCliBootstrapInputs, StaticPhpCliBootstrapOutput, StaticPhpCliBootstrapTools,
-    StaticPhpCliCommandFailure, bootstrap_reviewed_static_php_cli_provider,
+    ProviderExecutableDisposition, ProviderExecutablePublication, ReviewedProviderAcquisitionTools,
+    ReviewedProviderCache, StaticPhpCliBootstrapCancellation, StaticPhpCliBootstrapError,
+    StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapInputs, StaticPhpCliBootstrapOutput,
+    StaticPhpCliBootstrapTools, StaticPhpCliCommandFailure,
+    acquire_reviewed_static_php_cli_provider, bootstrap_reviewed_static_php_cli_provider,
     reuse_reviewed_static_php_cli_provider,
 };
 pub use provider_catalog::{
@@ -53,5 +63,6 @@ pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
 pub use spc_prefix::{
     StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixActivation,
     StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
-    activate_static_php_cli_prefix, materialize_static_php_cli_prefix,
+    StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
+    materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
 };

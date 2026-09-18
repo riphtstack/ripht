@@ -1,13 +1,50 @@
-use std::fs::{File, OpenOptions};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions as StdOpenOptions};
 use std::io;
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
+use cap_std::ambient_authority;
+use cap_std::fs::OpenOptionsExt as _;
+use cap_std::fs::{Dir, Metadata, MetadataExt as _, OpenOptions};
+use thiserror::Error;
+
+const MAX_TREE_DEPTH: usize = 256;
+const MAX_TREE_ENTRIES: usize = 250_000;
+
+#[derive(Debug, Error)]
+pub(crate) enum DirectorySyncError {
+    #[error("unsafe directory tree entry {path}: {reason}")]
+    Unsafe { path: PathBuf, reason: &'static str },
+
+    #[error("failed to {operation} {path}: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Snapshot {
+    device: u64,
+    inode: u64,
+    length: u64,
+    links: u64,
+    mode: u32,
+    modified_seconds: i64,
+    modified_nanoseconds: i64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
+}
 
 pub(crate) fn open_syncable_directory(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
-        OpenOptions::new()
+        StdOpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
             .open(path)
@@ -19,46 +56,428 @@ pub(crate) fn open_syncable_directory(path: &Path) -> io::Result<File> {
     }
 }
 
+pub(crate) fn sync_directory(directory: &Dir, path: &Path) -> Result<(), DirectorySyncError> {
+    let expected = snapshot(
+        &directory
+            .dir_metadata()
+            .map_err(|source| io_error("inspect opened directory", path, source))?,
+    );
+    let name = path
+        .file_name()
+        .ok_or_else(|| unsafe_entry(path, "directory must have a normal final component"))?;
+    let parent_path = path
+        .parent()
+        .ok_or_else(|| unsafe_entry(path, "directory must have a parent"))?;
+    let parent = Dir::open_ambient_dir(parent_path, ambient_authority())
+        .map_err(|source| io_error("open parent directory", parent_path, source))?;
+    verify_directory(&parent, name, path, expected)?;
+
+    let syncable = open_syncable_directory(path)
+        .map_err(|source| io_error("open syncable directory", path, source))?;
+    let opened = syncable
+        .metadata()
+        .map_err(|source| io_error("inspect syncable directory", path, source))?;
+    if !opened.is_dir() || snapshot_std(&opened) != expected {
+        return Err(unsafe_entry(
+            path,
+            "directory changed while opening it for synchronization",
+        ));
+    }
+    syncable
+        .sync_all()
+        .map_err(|source| io_error("sync directory", path, source))?;
+    let synchronized = syncable
+        .metadata()
+        .map_err(|source| io_error("reinspect synchronized directory", path, source))?;
+    if !synchronized.is_dir() || snapshot_std(&synchronized) != expected {
+        return Err(unsafe_entry(path, "directory changed while synchronizing"));
+    }
+    verify_directory(&parent, name, path, expected)
+}
+
+pub(crate) fn sync_tree(path: &Path) -> Result<(), DirectorySyncError> {
+    walk_tree(path, true, false)
+}
+
+pub(crate) fn validate_tree(path: &Path) -> Result<(), DirectorySyncError> {
+    walk_tree(path, false, false)
+}
+
+#[cfg(unix)]
+pub(crate) fn validate_read_only_tree(path: &Path) -> Result<(), DirectorySyncError> {
+    walk_tree(path, false, true)
+}
+
+fn walk_tree(
+    path: &Path,
+    synchronize: bool,
+    require_read_only: bool,
+) -> Result<(), DirectorySyncError> {
+    walk_tree_with_limits(
+        path,
+        synchronize,
+        require_read_only,
+        MAX_TREE_ENTRIES,
+        MAX_TREE_DEPTH,
+    )
+}
+
+fn walk_tree_with_limits(
+    path: &Path,
+    synchronize: bool,
+    require_read_only: bool,
+    max_entries: usize,
+    max_depth: usize,
+) -> Result<(), DirectorySyncError> {
+    let before =
+        fs::symlink_metadata(path).map_err(|source| io_error("inspect directory", path, source))?;
+    if before.file_type().is_symlink() || !before.is_dir() {
+        return Err(unsafe_entry(path, "root must be a non-symlink directory"));
+    }
+
+    let directory = Dir::open_ambient_dir(path, ambient_authority())
+        .map_err(|source| io_error("open directory", path, source))?;
+    let expected = snapshot(
+        &directory
+            .dir_metadata()
+            .map_err(|source| io_error("inspect opened directory", path, source))?,
+    );
+    #[cfg(unix)]
+    if require_read_only && before.mode() & 0o222 != 0 {
+        return Err(unsafe_entry(path, "directory must be read-only"));
+    }
+    let after = fs::symlink_metadata(path)
+        .map_err(|source| io_error("reinspect directory", path, source))?;
+    if after.file_type().is_symlink()
+        || !after.is_dir()
+        || snapshot_std(&before) != expected
+        || snapshot_std(&after) != expected
+    {
+        return Err(unsafe_entry(path, "root changed while opening"));
+    }
+
+    let mut budget = TreeBudget {
+        remaining_entries: max_entries,
+        max_depth,
+    };
+    walk_open_tree(
+        &directory,
+        path,
+        synchronize,
+        require_read_only,
+        0,
+        &mut budget,
+    )?;
+
+    let current = fs::symlink_metadata(path)
+        .map_err(|source| io_error("reinspect directory", path, source))?;
+    if current.file_type().is_symlink() || snapshot_std(&current) != expected {
+        return Err(unsafe_entry(path, "root changed while synchronizing"));
+    }
+
+    Ok(())
+}
+
+fn walk_open_tree(
+    directory: &Dir,
+    path: &Path,
+    synchronize: bool,
+    require_read_only: bool,
+    depth: usize,
+    budget: &mut TreeBudget,
+) -> Result<(), DirectorySyncError> {
+    if depth > budget.max_depth {
+        return Err(unsafe_entry(path, "directory tree exceeds the depth limit"));
+    }
+    let mut names = Vec::new();
+    for entry in directory
+        .entries()
+        .map_err(|source| io_error("read directory", path, source))?
+    {
+        if budget.remaining_entries == 0 {
+            return Err(unsafe_entry(path, "directory tree exceeds the entry limit"));
+        }
+        budget.remaining_entries -= 1;
+        names.push(
+            entry
+                .map_err(|source| io_error("read directory entry", path, source))?
+                .file_name(),
+        );
+    }
+    names.sort();
+
+    for name in names {
+        let child_path = path.join(&name);
+        let before = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect entry", &child_path, source))?;
+        if before.file_type().is_symlink() {
+            return Err(unsafe_entry(&child_path, "symbolic links are not allowed"));
+        }
+        #[cfg(unix)]
+        if require_read_only && before.mode() & 0o222 != 0 {
+            return Err(unsafe_entry(&child_path, "entry must be read-only"));
+        }
+
+        if before.is_dir() {
+            let child = directory
+                .open_dir_nofollow(&name)
+                .map_err(|source| io_error("open directory", &child_path, source))?;
+            let expected = snapshot(
+                &child
+                    .dir_metadata()
+                    .map_err(|source| io_error("inspect opened directory", &child_path, source))?,
+            );
+            verify_directory(directory, &name, &child_path, expected)?;
+            walk_open_tree(
+                &child,
+                &child_path,
+                synchronize,
+                require_read_only,
+                depth + 1,
+                budget,
+            )?;
+            verify_directory(directory, &name, &child_path, expected)?;
+        } else if before.is_file() && before.nlink() == 1 {
+            let expected = snapshot(&before);
+            let mut options = OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            #[cfg(unix)]
+            options.custom_flags(libc::O_NONBLOCK);
+            let file = directory
+                .open_with(&name, &options)
+                .map(cap_std::fs::File::into_std)
+                .map_err(|source| io_error("open file", &child_path, source))?;
+            verify_file(directory, &name, &child_path, &file, expected)?;
+            if synchronize {
+                file.sync_all()
+                    .map_err(|source| io_error("sync file", &child_path, source))?;
+            }
+            verify_file(directory, &name, &child_path, &file, expected)?;
+        } else {
+            return Err(unsafe_entry(
+                &child_path,
+                "entry must be a directory or single-link regular file",
+            ));
+        }
+    }
+
+    if synchronize {
+        sync_directory(directory, path)
+    } else {
+        Ok(())
+    }
+}
+
+struct TreeBudget {
+    remaining_entries: usize,
+    max_depth: usize,
+}
+
+fn verify_directory(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    expected: Snapshot,
+) -> Result<(), DirectorySyncError> {
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|source| io_error("reinspect directory", path, source))?;
+    if current.file_type().is_symlink() || !current.is_dir() || snapshot(&current) != expected {
+        return Err(unsafe_entry(path, "directory changed while synchronizing"));
+    }
+
+    Ok(())
+}
+
+fn verify_file(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    file: &File,
+    expected: Snapshot,
+) -> Result<(), DirectorySyncError> {
+    let opened = file
+        .metadata()
+        .map_err(|source| io_error("inspect opened file", path, source))?;
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|source| io_error("reinspect file", path, source))?;
+    if !opened.is_file()
+        || current.file_type().is_symlink()
+        || !current.is_file()
+        || current.nlink() != 1
+        || snapshot_std(&opened) != expected
+        || snapshot(&current) != expected
+    {
+        return Err(unsafe_entry(path, "file changed while synchronizing"));
+    }
+
+    Ok(())
+}
+
+#[cfg(unix)]
+fn snapshot(metadata: &Metadata) -> Snapshot {
+    Snapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        links: metadata.nlink(),
+        mode: metadata.mode(),
+        modified_seconds: metadata.mtime(),
+        modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
+    }
+}
+
+#[cfg(unix)]
+fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
+    Snapshot {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        length: metadata.len(),
+        links: metadata.nlink(),
+        mode: metadata.mode(),
+        modified_seconds: metadata.mtime(),
+        modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
+    }
+}
+
+#[cfg(not(unix))]
+fn snapshot(metadata: &Metadata) -> Snapshot {
+    Snapshot {
+        device: 0,
+        inode: 0,
+        length: metadata.len(),
+        links: 1,
+        mode: 0,
+        modified_seconds: 0,
+        modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
+    }
+}
+
+#[cfg(not(unix))]
+fn snapshot_std(metadata: &fs::Metadata) -> Snapshot {
+    Snapshot {
+        device: 0,
+        inode: 0,
+        length: metadata.len(),
+        links: 1,
+        mode: 0,
+        modified_seconds: 0,
+        modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
+    }
+}
+
+fn unsafe_entry(path: &Path, reason: &'static str) -> DirectorySyncError {
+    DirectorySyncError::Unsafe {
+        path: path.to_path_buf(),
+        reason,
+    }
+}
+
+fn io_error(operation: &'static str, path: &Path, source: io::Error) -> DirectorySyncError {
+    DirectorySyncError::Io {
+        operation,
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
-    use std::sync::mpsc;
-    use std::time::Duration;
 
     use tempfile::tempdir;
 
     use super::*;
 
     #[test]
-    fn open_directory_rejects_a_symlink() {
+    fn synchronization_rejects_a_symlink() {
         let root = tempdir().unwrap();
-        let directory = root.path().join("directory");
-        std::fs::create_dir(&directory).unwrap();
-        let alias = root.path().join("alias");
-        symlink(&directory, &alias).unwrap();
+        fs::write(root.path().join("file"), b"safe").unwrap();
+        symlink("file", root.path().join("alias")).unwrap();
 
-        assert!(open_syncable_directory(&alias).is_err());
+        assert!(matches!(
+            sync_tree(root.path()),
+            Err(DirectorySyncError::Unsafe { .. })
+        ));
     }
 
     #[test]
-    fn open_directory_rejects_a_fifo_without_blocking() {
+    fn synchronization_flushes_a_directory_tree() {
+        let root = tempdir().unwrap();
+        fs::create_dir(root.path().join("nested")).unwrap();
+        fs::write(root.path().join("nested/file"), b"safe").unwrap();
+
+        sync_tree(root.path()).unwrap();
+    }
+
+    #[test]
+    fn synchronization_rejects_a_hard_link() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("file"), b"safe").unwrap();
+        fs::hard_link(root.path().join("file"), root.path().join("alias")).unwrap();
+
+        assert!(matches!(
+            sync_tree(root.path()),
+            Err(DirectorySyncError::Unsafe { .. })
+        ));
+    }
+
+    #[test]
+    fn synchronization_rejects_a_fifo_without_blocking() {
         let root = tempdir().unwrap();
         let fifo = root.path().join("fifo");
         let fifo_name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
         // SAFETY: `fifo_name` is a live, NUL-terminated path and the mode is valid.
-        let created = unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) };
-        assert_eq!(created, 0);
+        assert_eq!(unsafe { libc::mkfifo(fifo_name.as_ptr(), 0o600) }, 0);
 
-        let (sender, receiver) = mpsc::channel();
-        let thread =
-            std::thread::spawn(move || sender.send(open_syncable_directory(&fifo)).unwrap());
-        let result = receiver
-            .recv_timeout(Duration::from_secs(1))
-            .expect("a directory-only open must not block on a FIFO");
+        assert!(matches!(
+            sync_tree(root.path()),
+            Err(DirectorySyncError::Unsafe { .. })
+        ));
+    }
 
-        assert!(result.is_err());
-        thread.join().unwrap();
+    #[test]
+    fn traversal_rejects_more_entries_than_the_budget() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("one"), b"one").unwrap();
+        fs::write(root.path().join("two"), b"two").unwrap();
+
+        let error = walk_tree_with_limits(root.path(), false, false, 1, 8).unwrap_err();
+
+        assert!(matches!(
+            error,
+            DirectorySyncError::Unsafe {
+                reason: "directory tree exceeds the entry limit",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn traversal_rejects_more_levels_than_the_budget() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("one/two")).unwrap();
+
+        let error = walk_tree_with_limits(root.path(), false, false, 8, 1).unwrap_err();
+
+        assert!(matches!(
+            error,
+            DirectorySyncError::Unsafe {
+                reason: "directory tree exceeds the depth limit",
+                ..
+            }
+        ));
     }
 }

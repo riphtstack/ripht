@@ -18,10 +18,10 @@ use crate::access::{AccessObserver, ObserverLease, next_request_id};
 use crate::runtime::{
     RuntimeError, WorkerCommand, WorkerRequestControl, encode_trace_configuration,
 };
-use crate::status::{HostSnapshotPublication, latest_snapshot, snapshot_after};
+use crate::status::{HostSnapshotOrigin, HostSnapshotPublication, latest_snapshot, snapshot_after};
 use crate::{
     ControlSnapshot, FactPublisher, FactSubscriber, HOST_FACT_CAPACITY, HostSnapshot,
-    HostSnapshotChange, HostSnapshotRevision, HostSnapshotUnavailable, PoolConfig, RequestId,
+    HostSnapshotChange, HostSnapshotCursor, HostSnapshotUnavailable, PoolConfig, RequestId,
     ServePlan, ServeRequest, ServeResolver, ShutdownRequest, WorkerCount, WorkerPool, WorkerState,
     fact_channel,
 };
@@ -485,7 +485,7 @@ pub struct HostRuntime<I, P> {
     request_timeout: Duration,
     frame_limit: usize,
     background_failures: BackgroundFailures,
-    maintenance: mpsc::UnboundedSender<()>,
+    maintenance: MaintenanceWake,
     facts: FactPublisher,
     request_ids: AtomicU64,
     _init: Arc<I>,
@@ -494,14 +494,14 @@ pub struct HostRuntime<I, P> {
 #[derive(Clone)]
 pub(crate) struct BackgroundFailures {
     count: Arc<AtomicU64>,
-    maintenance: mpsc::UnboundedSender<()>,
+    maintenance: MaintenanceWake,
 }
 
 impl BackgroundFailures {
     const SEALED: u64 = 1 << 63;
     const COUNT_MASK: u64 = Self::SEALED - 1;
 
-    fn new(maintenance: mpsc::UnboundedSender<()>) -> Self {
+    fn new(maintenance: MaintenanceWake) -> Self {
         Self {
             count: Arc::new(AtomicU64::new(0)),
             maintenance,
@@ -520,7 +520,7 @@ impl BackgroundFailures {
             })
             .is_ok();
         if recorded {
-            let _ = self.maintenance.send(());
+            self.maintenance.notify();
         }
         recorded
     }
@@ -531,6 +531,26 @@ impl BackgroundFailures {
 
     pub(crate) fn seal(&self) {
         let _ = self.count.fetch_or(Self::SEALED, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct MaintenanceWake {
+    sender: mpsc::Sender<()>,
+}
+
+impl MaintenanceWake {
+    fn channel() -> (Self, mpsc::Receiver<()>) {
+        let (sender, receiver) = mpsc::channel(1);
+
+        (Self { sender }, receiver)
+    }
+
+    pub(crate) fn notify(&self) {
+        match self.sender.try_send(()) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+            Err(mpsc::error::TrySendError::Closed(())) => {}
+        }
     }
 }
 
@@ -678,6 +698,8 @@ where
             .map(|(slot, command)| (slot as u32, command))
             .collect::<BTreeMap<_, _>>();
         let init = Arc::new(init);
+        let snapshot_origin =
+            HostSnapshotOrigin::allocate().ok_or(RuntimeError::HostSnapshotIdentityExhausted)?;
         let (status_tx, status) = watch::channel(HostSnapshotPublication::Unavailable(
             HostSnapshotUnavailable::Incomplete,
         ));
@@ -691,7 +713,7 @@ where
             .expect("the fixed host fact capacity is a supported power of two");
         let request_timeout = config.request_timeout();
         let (admission, admission_rx) = mpsc::unbounded_channel();
-        let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
+        let (maintenance, maintenance_rx) = MaintenanceWake::channel();
         let background_failures = BackgroundFailures::new(maintenance.clone());
         let (control, control_rx) = mpsc::channel(8);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -709,6 +731,7 @@ where
             capacity: Arc::clone(&capacity),
             facts: facts.clone(),
             background_failures: background_failures.clone(),
+            snapshot_origin,
         }));
         ready_rx
             .await
@@ -936,17 +959,18 @@ where
         latest_snapshot(&self.status)
     }
 
-    /// Reports whether the latest complete snapshot is newer than `revision`.
+    /// Reports whether the latest complete snapshot is newer than `cursor`.
     ///
     /// # Errors
     ///
-    /// Returns [`HostSnapshotUnavailable::Stale`] when `revision` is ahead of
-    /// this host, or the same unavailability reported by [`Self::snapshot`].
+    /// Returns [`HostSnapshotUnavailable::ForeignCursor`] when the cursor came
+    /// from another host, [`HostSnapshotUnavailable::Stale`] when it is ahead,
+    /// or the same unavailability reported by [`Self::snapshot`].
     pub fn snapshot_after(
         &self,
-        revision: HostSnapshotRevision,
+        cursor: &HostSnapshotCursor,
     ) -> Result<HostSnapshotChange, HostSnapshotUnavailable> {
-        snapshot_after(&self.status, revision)
+        snapshot_after(&self.status, cursor)
     }
 
     /// Begins or tightens shutdown without waiting for worker termination.
@@ -1019,12 +1043,12 @@ fn reserve_admission(
 
 struct CancellationGuard {
     sender: watch::Sender<bool>,
-    maintenance: mpsc::UnboundedSender<()>,
+    maintenance: MaintenanceWake,
     armed: bool,
 }
 
 impl CancellationGuard {
-    fn new(sender: watch::Sender<bool>, maintenance: mpsc::UnboundedSender<()>) -> Self {
+    fn new(sender: watch::Sender<bool>, maintenance: MaintenanceWake) -> Self {
         Self {
             sender,
             maintenance,
@@ -1034,7 +1058,7 @@ impl CancellationGuard {
 
     fn cancel(&mut self) {
         let _ = self.sender.send(true);
-        let _ = self.maintenance.send(());
+        self.maintenance.notify();
         self.armed = false;
     }
 
@@ -1047,7 +1071,7 @@ impl Drop for CancellationGuard {
     fn drop(&mut self) {
         if self.armed {
             let _ = self.sender.send(true);
-            let _ = self.maintenance.send(());
+            self.maintenance.notify();
         }
     }
 }

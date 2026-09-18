@@ -5,12 +5,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
+use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
 use ripht_runtime_manifest::{ProviderPin, ResolvedExtensions, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -23,15 +24,20 @@ use crate::{
 
 const STATIC_PHP_CLI_PROVIDER: &str = "static-php-cli";
 
-/// A provider command represented as an executable, arguments, and environment entries.
+/// A provider command bound to validated executable bytes, arguments, and environment entries.
 ///
-/// Arguments remain distinct operating-system strings. Consumers can pass them directly to
-/// [`std::process::Command`] without a shell or command-line interpolation.
+/// Arguments remain distinct operating-system strings and execution never invokes a shell. Linux
+/// executes through a procfs path that names Ripht's retained descriptor. The same stable path is
+/// supplied as `argv[0]`, allowing a self-reading provider and its PHP subprocesses to reopen the
+/// exact file for the complete command tree. macOS revalidates the private staged pathname against
+/// the retained descriptor immediately before processkit launches it and fails if either changed.
 #[derive(Clone, Debug)]
 pub struct ProviderCommandPlan {
     executable: PathBuf,
     _executable_lease: Arc<StagedProviderExecutable>,
-    _source_lease: Option<Arc<StagedSourceArchives>>,
+    source_lease: Option<Arc<StagedSourceArchives>>,
+    craft_manifest: Option<Arc<StagedCraftManifest>>,
+    working_directory: Arc<BoundWorkingDirectory>,
     provider: ProviderPin,
     current_directory: PathBuf,
     arguments: Vec<OsString>,
@@ -71,20 +77,215 @@ impl ProviderCommandPlan {
         &self.environment
     }
 
-    /// Revalidates the staged provider and returns a shell-free command.
+    /// Executes the provider file bound to this plan.
     ///
     /// # Errors
     ///
-    /// Returns an error if the staged executable no longer matches the
-    /// provider identity captured by this plan.
-    pub fn validated_command(&self) -> Result<Command, ProviderExecutableError> {
-        validate_executable(&self.executable, &self.provider)?;
-        let mut command = Command::new(&self.executable);
-        command
-            .current_dir(&self.current_directory)
-            .args(&self.arguments)
-            .envs(&self.environment);
-        Ok(command)
+    /// Returns an error if the open executable no longer matches the provider identity, macOS can
+    /// no longer prove the private path names that open file, Linux cannot expose the retained
+    /// descriptor through procfs, or the bounded process runner fails.
+    pub async fn execute(
+        &self,
+        execution: &ProviderCommandExecution,
+    ) -> Result<ProviderCommandOutput, ProviderCommandExecutionError> {
+        self.validate_execution_inputs()?;
+        let executable = self._executable_lease.execution_path(&self.provider)?;
+        let working_directory = self.working_directory.execution_path()?;
+        let arguments = self.execution_arguments()?;
+        let mut command = provider_process_command(executable)
+            .current_dir(working_directory)
+            .args(arguments.iter())
+            .envs(self.environment.iter())
+            .timeout(execution.timeout)
+            .timeout_grace(execution.shutdown_grace)
+            .output_buffer(
+                OutputBufferPolicy::unbounded().with_max_bytes(execution.output_limit_bytes),
+            );
+        if let Some(cancellation) = &execution.cancellation {
+            command = command.cancel_on(cancellation.inner.clone());
+        }
+        let result = JobRunner::new().output_bytes(&command).await;
+        self.validate_execution_inputs()?;
+        let result = result.map_err(ProviderCommandExecutionError::Execution)?;
+        Ok(ProviderCommandOutput {
+            stdout: result.stdout().clone(),
+            stderr: result.stderr().to_string(),
+            outcome: ProviderCommandOutcome::from_processkit(result.outcome()),
+            truncated: result.truncated(),
+        })
+    }
+
+    fn validate_execution_inputs(&self) -> Result<(), ProviderCommandExecutionError> {
+        self._executable_lease.validate_open(&self.provider)?;
+        self.working_directory.validate()?;
+        if let Some(craft_manifest) = &self.craft_manifest {
+            craft_manifest.validate()?;
+        }
+        if let Some(source_lease) = &self.source_lease {
+            source_lease.validate()?;
+        }
+        Ok(())
+    }
+
+    fn execution_arguments(&self) -> Result<Vec<OsString>, ProviderCommandExecutionError> {
+        let mut arguments = self.arguments.clone();
+        if let Some(craft_manifest) = &self.craft_manifest {
+            let Some(craft_path) = arguments.last_mut() else {
+                return Err(ProviderCommandExecutionError::CraftManifestChanged {
+                    path: craft_manifest.path.clone(),
+                    source: io::Error::other("craft command has no manifest argument"),
+                });
+            };
+            *craft_path = craft_manifest.execution_path()?.into_os_string();
+        }
+        Ok(arguments)
+    }
+}
+
+fn provider_process_command(executable: PathBuf) -> Command {
+    let command = Command::new(&executable);
+    #[cfg(target_os = "linux")]
+    let command = command.arg0(executable);
+    command
+}
+
+/// Deadlines, cleanup, output, and cancellation policy for one provider command.
+#[derive(Clone, Debug)]
+pub struct ProviderCommandExecution {
+    timeout: Duration,
+    shutdown_grace: Duration,
+    output_limit_bytes: usize,
+    cancellation: Option<ProviderCommandCancellation>,
+}
+
+impl ProviderCommandExecution {
+    /// Creates a bounded provider-command execution policy.
+    pub fn new(
+        timeout: Duration,
+        shutdown_grace: Duration,
+        output_limit_bytes: usize,
+    ) -> Result<Self, ProviderCommandExecutionError> {
+        if timeout.is_zero()
+            || timeout > Duration::from_secs(i64::MAX as u64)
+            || shutdown_grace.is_zero()
+            || shutdown_grace > Duration::from_secs(i64::MAX as u64)
+            || output_limit_bytes == 0
+        {
+            return Err(ProviderCommandExecutionError::InvalidPolicy {
+                timeout,
+                shutdown_grace,
+                output_limit_bytes,
+            });
+        }
+        Ok(Self {
+            timeout,
+            shutdown_grace,
+            output_limit_bytes,
+            cancellation: None,
+        })
+    }
+
+    /// Cancels the command tree when `cancellation` fires.
+    #[must_use]
+    pub fn cancel_on(mut self, cancellation: ProviderCommandCancellation) -> Self {
+        self.cancellation = Some(cancellation);
+        self
+    }
+
+    /// Returns the command deadline.
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Returns the TERM-to-KILL grace period.
+    pub fn shutdown_grace(&self) -> Duration {
+        self.shutdown_grace
+    }
+
+    /// Returns the maximum retained output size.
+    pub fn output_limit_bytes(&self) -> usize {
+        self.output_limit_bytes
+    }
+}
+
+/// Cancellation authority for one provider command tree.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderCommandCancellation {
+    inner: processkit::CancellationToken,
+}
+
+impl ProviderCommandCancellation {
+    /// Requests cancellation of the command and its descendants.
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    /// Returns whether cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+/// Stable outcome of one bounded provider command.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProviderCommandOutcome {
+    /// The provider exited with this code.
+    Exited(i32),
+    /// The provider was terminated by a signal.
+    Signalled(Option<i32>),
+    /// The provider exceeded its command deadline.
+    TimedOut,
+    /// The provider exceeded an output-inactivity deadline.
+    InactivityTimedOut,
+    /// Processkit reported an outcome added after this Ripht version.
+    Unknown,
+}
+
+impl ProviderCommandOutcome {
+    fn from_processkit(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Exited(code) => Self::Exited(code),
+            Outcome::Signalled(signal) => Self::Signalled(signal),
+            Outcome::TimedOut => Self::TimedOut,
+            Outcome::InactivityTimedOut => Self::InactivityTimedOut,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Captured, bounded output from one provider command.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProviderCommandOutput {
+    stdout: Vec<u8>,
+    stderr: String,
+    outcome: ProviderCommandOutcome,
+    truncated: bool,
+}
+
+impl ProviderCommandOutput {
+    /// Returns raw provider stdout.
+    pub fn stdout(&self) -> &[u8] {
+        &self.stdout
+    }
+
+    /// Returns provider stderr.
+    pub fn stderr(&self) -> &str {
+        &self.stderr
+    }
+
+    /// Returns how the command ended.
+    pub fn outcome(&self) -> ProviderCommandOutcome {
+        self.outcome
+    }
+
+    /// Returns whether the configured buffer discarded output.
+    pub fn truncated(&self) -> bool {
+        self.truncated
+    }
+
+    /// Returns whether the provider exited successfully.
+    pub fn is_success(&self) -> bool {
+        self.outcome == ProviderCommandOutcome::Exited(0)
     }
 }
 
@@ -98,7 +299,7 @@ pub struct StaticPhpCliBuildPlan {
 }
 
 impl StaticPhpCliBuildPlan {
-    /// Returns the deterministic `craft.yml` contents to stage before execution.
+    /// Returns the exact `craft.yml` contents staged for execution.
     pub fn craft(&self) -> &str {
         &self.craft
     }
@@ -197,11 +398,337 @@ impl Eq for StaticPhpCliProvider {}
 struct StagedProviderExecutable {
     directory: Option<tempfile::TempDir>,
     path: PathBuf,
+    file: File,
+}
+
+impl StagedProviderExecutable {
+    #[cfg(target_os = "linux")]
+    fn execution_path(&self, _pin: &ProviderPin) -> Result<PathBuf, ProviderCommandExecutionError> {
+        use std::os::fd::AsRawFd;
+
+        let path = Path::new("/proc")
+            .join(std::process::id().to_string())
+            .join("fd")
+            .join(self.file.as_raw_fd().to_string());
+        let descriptor_metadata = fs::metadata(&path).map_err(|source| {
+            ProviderCommandExecutionError::DescriptorExecutionUnavailable {
+                path: path.clone(),
+                source,
+            }
+        })?;
+        if !descriptor_metadata.is_file() {
+            return Err(ProviderCommandExecutionError::DescriptorIdentityMismatch { path });
+        }
+        Ok(path)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn execution_path(&self, pin: &ProviderPin) -> Result<PathBuf, ProviderCommandExecutionError> {
+        let (current, _) = validate_executable(&self.path, pin)?;
+        let open_metadata = self
+            .file
+            .metadata()
+            .map_err(|source| ProviderExecutableError::Io {
+                operation: "inspect open descriptor",
+                path: self.path.clone(),
+                source,
+            })?;
+        let current_metadata =
+            current
+                .metadata()
+                .map_err(|source| ProviderExecutableError::Io {
+                    operation: "inspect immediate execution path",
+                    path: self.path.clone(),
+                    source,
+                })?;
+        if !same_file(&open_metadata, &current_metadata) {
+            return Err(ProviderCommandExecutionError::PathIdentityMismatch {
+                path: self.path.clone(),
+            });
+        }
+        Ok(self.path.clone())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    fn execution_path(&self, _pin: &ProviderPin) -> Result<PathBuf, ProviderCommandExecutionError> {
+        Err(
+            ProviderCommandExecutionError::DescriptorExecutionUnsupported {
+                operating_system: std::env::consts::OS,
+            },
+        )
+    }
+
+    fn validate_open(&self, pin: &ProviderPin) -> Result<(), ProviderExecutableError> {
+        let metadata = self
+            .file
+            .metadata()
+            .map_err(|source| ProviderExecutableError::Io {
+                operation: "inspect open descriptor",
+                path: self.path.clone(),
+                source,
+            })?;
+        if !metadata.is_file() {
+            return Err(ProviderExecutableError::NotRegularFile {
+                path: self.path.clone(),
+            });
+        }
+        if !is_executable(&metadata) {
+            return Err(ProviderExecutableError::NotExecutable {
+                path: self.path.clone(),
+            });
+        }
+        let found = open_file_sha256(&self.file, &self.path)?;
+        if found != pin.executable_sha256() {
+            return Err(ProviderExecutableError::DigestMismatch {
+                path: self.path.clone(),
+                expected: pin.executable_sha256().to_string(),
+                found,
+            });
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
 struct StagedSourceArchives {
     directory: Option<tempfile::TempDir>,
+    directory_file: File,
+    path: PathBuf,
+    files: BTreeMap<String, StagedSourceFile>,
+}
+
+#[derive(Debug)]
+struct StagedSourceFile {
+    path: PathBuf,
+    file: File,
+    sha256: String,
+}
+
+#[derive(Debug)]
+struct BoundWorkingDirectory {
+    path: PathBuf,
+    file: File,
+}
+
+impl BoundWorkingDirectory {
+    fn open(path: PathBuf) -> Result<Self, ProviderPlanError> {
+        let requested = path;
+        let path =
+            fs::canonicalize(&requested).map_err(|source| ProviderPlanError::WorkingDirectory {
+                path: requested,
+                source,
+            })?;
+        let file = File::open(&path).map_err(|source| ProviderPlanError::WorkingDirectory {
+            path: path.clone(),
+            source,
+        })?;
+        let bound = Self { path, file };
+        bound
+            .validate_identity()
+            .map_err(|source| ProviderPlanError::WorkingDirectory {
+                path: bound.path.clone(),
+                source,
+            })?;
+        Ok(bound)
+    }
+
+    fn validate(&self) -> Result<(), ProviderCommandExecutionError> {
+        self.validate_identity().map_err(|source| {
+            ProviderCommandExecutionError::WorkingDirectoryChanged {
+                path: self.path.clone(),
+                source,
+            }
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn execution_path(&self) -> Result<PathBuf, ProviderCommandExecutionError> {
+        use std::os::fd::AsRawFd;
+
+        let path = Path::new("/proc/self/fd").join(self.file.as_raw_fd().to_string());
+        let descriptor = fs::metadata(&path).map_err(|source| {
+            ProviderCommandExecutionError::WorkingDirectoryChanged {
+                path: self.path.clone(),
+                source,
+            }
+        })?;
+        let retained = self.file.metadata().map_err(|source| {
+            ProviderCommandExecutionError::WorkingDirectoryChanged {
+                path: self.path.clone(),
+                source,
+            }
+        })?;
+        if !descriptor.is_dir() || !same_file(&descriptor, &retained) {
+            return Err(ProviderCommandExecutionError::WorkingDirectoryChanged {
+                path: self.path.clone(),
+                source: io::Error::other(
+                    "descriptor path no longer names the bound working directory",
+                ),
+            });
+        }
+        Ok(path)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn execution_path(&self) -> Result<PathBuf, ProviderCommandExecutionError> {
+        self.validate()?;
+        Ok(self.path.clone())
+    }
+
+    fn validate_identity(&self) -> io::Result<()> {
+        let opened = self.file.metadata()?;
+        let current = fs::symlink_metadata(&self.path)?;
+        if !opened.is_dir()
+            || current.file_type().is_symlink()
+            || !current.is_dir()
+            || !same_file(&opened, &current)
+        {
+            return Err(io::Error::other(
+                "path no longer names the bound working directory",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+struct StagedCraftManifest {
+    path: PathBuf,
+    file: File,
+    sha256: String,
+    execution_directory: Option<tempfile::TempDir>,
+    execution_directory_file: File,
+    execution_path: PathBuf,
+    execution_file: File,
+}
+
+impl StagedCraftManifest {
+    fn validate(&self) -> Result<(), ProviderCommandExecutionError> {
+        self.validate_identity().map_err(|source| {
+            ProviderCommandExecutionError::CraftManifestChanged {
+                path: self.path.clone(),
+                source,
+            }
+        })
+    }
+
+    fn validate_identity(&self) -> io::Result<()> {
+        validate_staged_file(&self.path, &self.file, &self.sha256)?;
+        validate_private_directory(
+            &self.execution_directory_file,
+            self.execution_path
+                .parent()
+                .expect("private craft manifest has a parent"),
+        )?;
+        validate_staged_file(&self.execution_path, &self.execution_file, &self.sha256)
+    }
+
+    fn execution_path(&self) -> Result<PathBuf, ProviderCommandExecutionError> {
+        self.validate()?;
+        Ok(private_child_path(
+            &self.execution_directory_file,
+            &self.execution_path,
+        ))
+    }
+}
+
+impl StagedSourceArchives {
+    fn locations(&self) -> Result<BTreeMap<String, String>, ProviderPlanError> {
+        self.files
+            .iter()
+            .map(|(name, file)| {
+                file_url(&private_child_path(&self.directory_file, &file.path))
+                    .map(|location| (name.clone(), location))
+            })
+            .collect()
+    }
+
+    fn validate(&self) -> Result<(), ProviderCommandExecutionError> {
+        validate_private_directory(&self.directory_file, &self.path).map_err(|source| {
+            ProviderCommandExecutionError::SourceArchiveChanged {
+                path: self.path.clone(),
+                source,
+            }
+        })?;
+        for file in self.files.values() {
+            validate_staged_file(&file.path, &file.file, &file.sha256).map_err(|source| {
+                ProviderCommandExecutionError::SourceArchiveChanged {
+                    path: file.path.clone(),
+                    source,
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
+fn validate_staged_file(path: &Path, file: &File, expected_sha256: &str) -> io::Result<()> {
+    let opened = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if !opened.is_file()
+        || current.file_type().is_symlink()
+        || !current.is_file()
+        || !same_file(&opened, &current)
+        || !has_single_link(&opened)
+        || !has_single_link(&current)
+    {
+        return Err(io::Error::other("path no longer names the staged file"));
+    }
+    if open_regular_file_sha256(file)? != expected_sha256 {
+        return Err(io::Error::other("staged file bytes changed"));
+    }
+    Ok(())
+}
+
+fn validate_private_directory(directory: &File, path: &Path) -> io::Result<()> {
+    let opened = directory.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    if !opened.is_dir()
+        || current.file_type().is_symlink()
+        || !current.is_dir()
+        || !same_file(&opened, &current)
+    {
+        return Err(io::Error::other(
+            "path no longer names the private staging directory",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn make_inheritable(file: &File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let descriptor = file.as_raw_fd();
+    // SAFETY: `descriptor` belongs to the live borrowed `File`; F_GETFD does not modify memory.
+    let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+    if flags == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the descriptor stays owned by `file`; this only clears its close-on-exec flag.
+    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_inheritable(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn private_child_path(directory: &File, child: &Path) -> PathBuf {
+    use std::os::fd::AsRawFd;
+
+    Path::new("/proc/self/fd")
+        .join(directory.as_raw_fd().to_string())
+        .join(child.file_name().expect("private child has a file name"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn private_child_path(_directory: &File, child: &Path) -> PathBuf {
+    child.to_path_buf()
 }
 
 impl Drop for StagedProviderExecutable {
@@ -229,6 +756,21 @@ impl Drop for StagedSourceArchives {
         }
 
         if let Some(directory) = self.directory.take() {
+            let _ = directory.close();
+        }
+    }
+}
+
+impl Drop for StagedCraftManifest {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(directory) = &self.execution_directory {
+            use std::os::unix::fs::PermissionsExt;
+
+            let _ = fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700));
+        }
+
+        if let Some(directory) = self.execution_directory.take() {
             let _ = directory.close();
         }
     }
@@ -304,9 +846,9 @@ impl StaticPhpCliProvider {
         output: impl Into<PathBuf>,
     ) -> Result<ProviderCommandPlan, ProviderPlanError> {
         self.validate()?;
-        let working_directory = canonical_working_directory(working_directory.into())?;
-        let output = absolute_from(&working_directory, output.into());
-        self.command_plan(
+        let working_directory = Arc::new(BoundWorkingDirectory::open(working_directory.into())?);
+        let output = absolute_from(&working_directory.path, output.into());
+        self.command_plan_bound(
             working_directory,
             vec![
                 OsString::from("dev:dump-capabilities"),
@@ -314,6 +856,7 @@ impl StaticPhpCliProvider {
                 OsString::from("--quiet"),
                 output.into_os_string(),
             ],
+            None,
             None,
         )
     }
@@ -335,9 +878,9 @@ impl StaticPhpCliProvider {
             .map(|artifact| artifact.name())
             .collect::<Vec<_>>()
             .join(",");
-        let working_directory = canonical_working_directory(working_directory.into())?;
-        let output_directory = absolute_from(&working_directory, output_directory.into());
-        self.command_plan(
+        let working_directory = Arc::new(BoundWorkingDirectory::open(working_directory.into())?);
+        let output_directory = absolute_from(&working_directory.path, output_directory.into());
+        self.command_plan_bound(
             working_directory,
             vec![
                 OsString::from("dump-license"),
@@ -346,6 +889,7 @@ impl StaticPhpCliProvider {
                 OsString::from("--dump-dir"),
                 output_directory.into_os_string(),
             ],
+            None,
             None,
         )
     }
@@ -440,14 +984,15 @@ impl StaticPhpCliProvider {
         source_lease: Option<Arc<StagedSourceArchives>>,
         source_locations: BTreeMap<String, String>,
     ) -> Result<StaticPhpCliBuildPlan, ProviderPlanError> {
-        let working_directory = canonical_working_directory(working_directory.into())?;
-        let craft_path = craft_path.into();
-        let craft_path = if craft_path.is_absolute() {
-            craft_path
-        } else {
-            working_directory.join(craft_path)
-        };
-        let command = self.command_plan(
+        let working_directory = Arc::new(BoundWorkingDirectory::open(working_directory.into())?);
+        let craft = render_craft(recipe, &source_locations);
+        let craft_manifest = Arc::new(stage_craft_manifest(
+            &working_directory,
+            craft_path.into(),
+            craft.as_bytes(),
+        )?);
+        let craft_path = craft_manifest.path.clone();
+        let command = self.command_plan_bound(
             working_directory,
             vec![
                 OsString::from("craft"),
@@ -455,9 +1000,10 @@ impl StaticPhpCliProvider {
                 craft_path.as_os_str().to_owned(),
             ],
             source_lease,
+            Some(Arc::clone(&craft_manifest)),
         )?;
         Ok(StaticPhpCliBuildPlan {
-            craft: render_craft(recipe, &source_locations),
+            craft,
             craft_path,
             command,
             source_locations,
@@ -540,8 +1086,18 @@ impl StaticPhpCliProvider {
         arguments: Vec<OsString>,
         source_lease: Option<Arc<StagedSourceArchives>>,
     ) -> Result<ProviderCommandPlan, ProviderPlanError> {
-        let working_directory = canonical_working_directory(working_directory)?;
-        let buildroot = working_directory.join("buildroot");
+        let working_directory = Arc::new(BoundWorkingDirectory::open(working_directory)?);
+        self.command_plan_bound(working_directory, arguments, source_lease, None)
+    }
+
+    fn command_plan_bound(
+        &self,
+        working_directory: Arc<BoundWorkingDirectory>,
+        arguments: Vec<OsString>,
+        source_lease: Option<Arc<StagedSourceArchives>>,
+        craft_manifest: Option<Arc<StagedCraftManifest>>,
+    ) -> Result<ProviderCommandPlan, ProviderPlanError> {
+        let buildroot = working_directory.path.join("buildroot");
         let runtime_target = runtime_target_for_execution(self.execution_target.triple())
             .ok_or_else(|| ProviderPlanError::UnsupportedBuildTarget {
                 found: self.execution_target.triple().to_string(),
@@ -566,9 +1122,11 @@ impl StaticPhpCliProvider {
         Ok(ProviderCommandPlan {
             executable: self.executable.path.clone(),
             _executable_lease: Arc::clone(&self.executable),
-            _source_lease: source_lease,
+            source_lease,
+            craft_manifest,
             provider: self.pin.clone(),
-            current_directory: working_directory,
+            current_directory: working_directory.path.clone(),
+            working_directory,
             arguments,
             environment,
         })
@@ -611,10 +1169,6 @@ fn replay_artifact_matches(expected: &ResolvedArtifact, found: &ResolvedArtifact
     }
 }
 
-fn canonical_working_directory(path: PathBuf) -> Result<PathBuf, ProviderPlanError> {
-    fs::canonicalize(&path).map_err(|source| ProviderPlanError::WorkingDirectory { path, source })
-}
-
 const fn runtime_target_for_execution(execution_target: &str) -> Option<&'static str> {
     match execution_target.as_bytes() {
         b"aarch64-apple-darwin" => Some("aarch64-apple-darwin"),
@@ -648,6 +1202,248 @@ fn absolute_from(parent: &Path, path: PathBuf) -> PathBuf {
     } else {
         parent.join(path)
     }
+}
+
+fn stage_craft_manifest(
+    working_directory: &BoundWorkingDirectory,
+    requested_path: PathBuf,
+    contents: &[u8],
+) -> Result<StagedCraftManifest, ProviderPlanError> {
+    working_directory.validate_identity().map_err(|source| {
+        ProviderPlanError::WorkingDirectory {
+            path: working_directory.path.clone(),
+            source,
+        }
+    })?;
+    let requested_path = if requested_path.is_absolute() {
+        requested_path
+    } else {
+        working_directory.path.join(requested_path)
+    };
+    let file_name = requested_path
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| ProviderPlanError::CraftManifestIo {
+            operation: "resolve craft manifest name",
+            path: requested_path.clone(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "craft manifest path has no file name",
+            ),
+        })?;
+    let parent = requested_path
+        .parent()
+        .unwrap_or(working_directory.path.as_path());
+    fs::create_dir_all(parent).map_err(|source| ProviderPlanError::CraftManifestIo {
+        operation: "create craft manifest parent directory",
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let parent = fs::canonicalize(parent).map_err(|source| ProviderPlanError::CraftManifestIo {
+        operation: "resolve craft manifest parent directory",
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    working_directory.validate_identity().map_err(|source| {
+        ProviderPlanError::WorkingDirectory {
+            path: working_directory.path.clone(),
+            source,
+        }
+    })?;
+
+    let path = parent.join(file_name);
+    let mut staged = tempfile::Builder::new()
+        .prefix(".ripht-craft-")
+        .tempfile_in(&parent)
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "create staged craft manifest",
+            path: parent.clone(),
+            source,
+        })?;
+    io::Write::write_all(staged.as_file_mut(), contents).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "write staged craft manifest",
+            path: path.clone(),
+            source,
+        }
+    })?;
+    staged
+        .as_file()
+        .sync_all()
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "sync staged craft manifest",
+            path: path.clone(),
+            source,
+        })?;
+    let file = staged
+        .persist(&path)
+        .map_err(|error| ProviderPlanError::CraftManifestIo {
+            operation: "publish staged craft manifest",
+            path: path.clone(),
+            source: error.error,
+        })?;
+    File::open(&parent)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "sync craft manifest parent directory",
+            path: parent,
+            source,
+        })?;
+    let execution_directory = tempfile::Builder::new()
+        .prefix("ripht-provider-craft-")
+        .tempdir()
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "create private craft directory",
+            path: std::env::temp_dir(),
+            source,
+        })?;
+    let execution_path = execution_directory.path().join(file_name);
+    let mut execution_options = OpenOptions::new();
+    execution_options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        execution_options.mode(0o400);
+    }
+    let mut execution_output = execution_options.open(&execution_path).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "create private craft manifest",
+            path: execution_path.clone(),
+            source,
+        }
+    })?;
+    io::Write::write_all(&mut execution_output, contents).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "write private craft manifest",
+            path: execution_path.clone(),
+            source,
+        }
+    })?;
+    execution_output
+        .sync_all()
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "sync private craft manifest",
+            path: execution_path.clone(),
+            source,
+        })?;
+    set_private_input_permissions(&execution_path, execution_directory.path())?;
+    let execution_directory_file = File::open(execution_directory.path()).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "open private craft directory",
+            path: execution_directory.path().to_path_buf(),
+            source,
+        }
+    })?;
+    make_inheritable(&execution_directory_file).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "make private craft directory inheritable",
+            path: execution_directory.path().to_path_buf(),
+            source,
+        }
+    })?;
+    execution_directory_file
+        .sync_all()
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "sync private craft directory",
+            path: execution_directory.path().to_path_buf(),
+            source,
+        })?;
+    let execution_file =
+        File::open(&execution_path).map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "open private craft manifest",
+            path: execution_path.clone(),
+            source,
+        })?;
+    let manifest = StagedCraftManifest {
+        path,
+        file,
+        sha256: format!("{:x}", Sha256::digest(contents)),
+        execution_directory: Some(execution_directory),
+        execution_directory_file,
+        execution_path,
+        execution_file,
+    };
+    manifest
+        .validate_identity()
+        .map_err(|source| ProviderPlanError::CraftManifestIo {
+            operation: "validate staged craft manifest",
+            path: manifest.path.clone(),
+            source,
+        })?;
+    working_directory.validate_identity().map_err(|source| {
+        ProviderPlanError::WorkingDirectory {
+            path: working_directory.path.clone(),
+            source,
+        }
+    })?;
+    Ok(manifest)
+}
+
+#[cfg(unix)]
+fn set_private_input_permissions(path: &Path, directory: &Path) -> Result<(), ProviderPlanError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o400)).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "make private input read-only",
+            path: path.to_path_buf(),
+            source,
+        }
+    })?;
+    fs::set_permissions(directory, fs::Permissions::from_mode(0o500)).map_err(|source| {
+        ProviderPlanError::CraftManifestIo {
+            operation: "seal private input directory",
+            path: directory.to_path_buf(),
+            source,
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn set_private_input_permissions(_path: &Path, _directory: &Path) -> Result<(), ProviderPlanError> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn open_regular_file_sha256(file: &File) -> io::Result<String> {
+    use std::os::unix::fs::FileExt;
+
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut offset = 0_u64;
+    loop {
+        let read = file.read_at(&mut buffer, offset)?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        offset = offset
+            .checked_add(read as u64)
+            .ok_or_else(|| io::Error::other("file length overflow"))?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(not(unix))]
+fn open_regular_file_sha256(file: &File) -> io::Result<String> {
+    let mut file = file.try_clone()?;
+    file.seek(SeekFrom::Start(0))?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(unix)]
+fn has_single_link(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    metadata.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn has_single_link(_metadata: &fs::Metadata) -> bool {
+    true
 }
 
 fn validate_provider_name(value: &str) -> Result<(), ProviderPlanError> {
@@ -691,8 +1487,7 @@ fn stage_source_archives(
             path: std::env::temp_dir(),
             source,
         })?;
-    let mut locations = BTreeMap::new();
-    let mut staged_paths = Vec::new();
+    let mut staged_paths = BTreeMap::new();
     for (name, source) in recipe.source_overrides() {
         let path = archives
             .get(name)
@@ -705,24 +1500,12 @@ fn stage_source_archives(
         })?;
         let staged = directory.path().join(format!("{name}{suffix}"));
         stage_source_archive(path, &staged, name, source.sha256())?;
-        locations.insert(name.clone(), file_url(&staged)?);
-        staged_paths.push(staged);
+        staged_paths.insert(name.clone(), staged);
     }
 
-    set_source_staging_permissions(directory.path(), &staged_paths)?;
-    File::open(directory.path())
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| ProviderPlanError::SourceIo {
-            operation: "sync private source staging directory",
-            path: directory.path().to_path_buf(),
-            source,
-        })?;
-    Ok((
-        StagedSourceArchives {
-            directory: Some(directory),
-        },
-        locations,
-    ))
+    let lease = bind_staged_sources(directory, staged_paths)?;
+    let locations = lease.locations()?;
+    Ok((lease, locations))
 }
 
 fn source_archive_suffix(location: &str) -> Option<&'static str> {
@@ -772,8 +1555,7 @@ fn stage_locked_artifacts(
                 source,
             }
         })?;
-    let mut locations = BTreeMap::new();
-    let mut staged_paths = Vec::new();
+    let mut staged_paths = BTreeMap::new();
     for artifact in build_lock.artifacts() {
         let source = artifacts
             .get(artifact.name())
@@ -822,23 +1604,69 @@ fn stage_locked_artifacts(
                 path: staged.clone(),
                 source,
             })?;
-        locations.insert(artifact.name().to_string(), file_url(&staged)?);
-        staged_paths.push(staged);
+        staged_paths.insert(artifact.name().to_string(), staged);
     }
-    set_source_staging_permissions(directory.path(), &staged_paths)?;
-    File::open(directory.path())
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| ProviderPlanError::SourceIo {
-            operation: "sync private replay staging directory",
+    let lease = bind_staged_sources(directory, staged_paths)?;
+    let locations = lease.locations()?;
+    Ok((lease, locations))
+}
+
+fn bind_staged_sources(
+    directory: tempfile::TempDir,
+    staged_paths: BTreeMap<String, PathBuf>,
+) -> Result<StagedSourceArchives, ProviderPlanError> {
+    let paths = staged_paths.values().cloned().collect::<Vec<_>>();
+    set_source_staging_permissions(directory.path(), &paths)?;
+    let directory_file =
+        File::open(directory.path()).map_err(|source| ProviderPlanError::SourceIo {
+            operation: "open private source staging directory",
             path: directory.path().to_path_buf(),
             source,
         })?;
-    Ok((
-        StagedSourceArchives {
-            directory: Some(directory),
-        },
-        locations,
-    ))
+    make_inheritable(&directory_file).map_err(|source| ProviderPlanError::SourceIo {
+        operation: "make private source directory inheritable",
+        path: directory.path().to_path_buf(),
+        source,
+    })?;
+    directory_file
+        .sync_all()
+        .map_err(|source| ProviderPlanError::SourceIo {
+            operation: "sync private source staging directory",
+            path: directory.path().to_path_buf(),
+            source,
+        })?;
+
+    let files = staged_paths
+        .into_iter()
+        .map(|(name, path)| {
+            let file = File::open(&path).map_err(|source| ProviderPlanError::SourceIo {
+                operation: "open private staged source",
+                path: path.clone(),
+                source,
+            })?;
+            let sha256 =
+                open_regular_file_sha256(&file).map_err(|source| ProviderPlanError::SourceIo {
+                    operation: "hash private staged source",
+                    path: path.clone(),
+                    source,
+                })?;
+            validate_staged_file(&path, &file, &sha256).map_err(|source| {
+                ProviderPlanError::SourceIo {
+                    operation: "validate private staged source",
+                    path: path.clone(),
+                    source,
+                }
+            })?;
+            Ok((name, StagedSourceFile { path, file, sha256 }))
+        })
+        .collect::<Result<_, ProviderPlanError>>()?;
+
+    Ok(StagedSourceArchives {
+        path: directory.path().to_path_buf(),
+        directory: Some(directory),
+        directory_file,
+        files,
+    })
 }
 
 fn create_staged_replay_file(
@@ -1110,11 +1938,66 @@ fn stage_executable(
             path: directory.path().to_path_buf(),
             source,
         })?;
-    validate_executable(&staged, pin)?;
+    let (file, _) = validate_executable(&staged, pin)?;
     Ok(StagedProviderExecutable {
         directory: Some(directory),
         path: staged,
+        file,
     })
+}
+
+#[cfg(unix)]
+fn open_file_sha256(file: &File, path: &Path) -> Result<String, ProviderExecutableError> {
+    use std::os::unix::fs::FileExt;
+
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 16 * 1024];
+    let mut offset = 0_u64;
+    loop {
+        let read =
+            file.read_at(&mut buffer, offset)
+                .map_err(|source| ProviderExecutableError::Io {
+                    operation: "hash open descriptor",
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        offset = offset
+            .checked_add(read as u64)
+            .ok_or_else(|| ProviderExecutableError::Io {
+                operation: "hash open descriptor",
+                path: path.to_path_buf(),
+                source: io::Error::other("provider file length overflow"),
+            })?;
+    }
+    Ok(format!("{:x}", digest.finalize()))
+}
+
+#[cfg(not(unix))]
+fn open_file_sha256(file: &File, path: &Path) -> Result<String, ProviderExecutableError> {
+    let mut file = file
+        .try_clone()
+        .map_err(|source| ProviderExecutableError::Io {
+            operation: "clone open descriptor",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|source| ProviderExecutableError::Io {
+            operation: "rewind open descriptor",
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let mut digest = Sha256::new();
+    io::copy(&mut file, &mut digest).map_err(|source| ProviderExecutableError::Io {
+        operation: "hash open descriptor",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 #[cfg(unix)]
@@ -1415,6 +2298,83 @@ pub enum ProviderExecutableError {
     },
 }
 
+/// Failure while executing one descriptor-bound provider command.
+#[derive(Debug, Error)]
+pub enum ProviderCommandExecutionError {
+    /// The execution policy has no useful deadline or output bound.
+    #[error(
+        "invalid provider execution policy: timeout {timeout:?}, shutdown grace {shutdown_grace:?}, output {output_limit_bytes} bytes"
+    )]
+    InvalidPolicy {
+        /// Command deadline.
+        timeout: Duration,
+        /// TERM-to-KILL grace period.
+        shutdown_grace: Duration,
+        /// Retained output limit.
+        output_limit_bytes: usize,
+    },
+    /// The open provider descriptor no longer matches its reviewed identity.
+    #[error(transparent)]
+    Executable(#[from] ProviderExecutableError),
+    /// This platform has no reviewed descriptor execution path.
+    #[error("descriptor-bound provider execution is unsupported on {operating_system}")]
+    DescriptorExecutionUnsupported {
+        /// Compiled operating system.
+        operating_system: &'static str,
+    },
+    /// The platform descriptor filesystem is unavailable.
+    #[error("provider descriptor execution path is unavailable at {}: {source}", path.display())]
+    DescriptorExecutionUnavailable {
+        /// Expected descriptor path.
+        path: PathBuf,
+        /// Filesystem failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The descriptor path does not refer to the validated open file.
+    #[error("provider descriptor path changed identity: {}", path.display())]
+    DescriptorIdentityMismatch {
+        /// Rejected descriptor path.
+        path: PathBuf,
+    },
+    /// The private macOS pathname no longer names the retained open file.
+    #[error("provider execution path changed identity: {}", path.display())]
+    PathIdentityMismatch {
+        /// Changed private staged path.
+        path: PathBuf,
+    },
+    /// The command's working-directory path no longer names the bound directory.
+    #[error("provider working directory changed identity at {}: {source}", path.display())]
+    WorkingDirectoryChanged {
+        /// Changed working-directory path.
+        path: PathBuf,
+        /// Filesystem or identity failure.
+        #[source]
+        source: io::Error,
+    },
+    /// The staged `craft.yml` path or bytes changed.
+    #[error("staged craft manifest changed at {}: {source}", path.display())]
+    CraftManifestChanged {
+        /// Changed craft-manifest path.
+        path: PathBuf,
+        /// Filesystem or identity failure.
+        #[source]
+        source: io::Error,
+    },
+    /// A private staged source path or its retained bytes changed.
+    #[error("staged source archive changed at {}: {source}", path.display())]
+    SourceArchiveChanged {
+        /// Changed staged-source path.
+        path: PathBuf,
+        /// Filesystem or identity failure.
+        #[source]
+        source: io::Error,
+    },
+    /// Processkit could not start, supervise, or collect the command.
+    #[error("provider command execution failed: {0}")]
+    Execution(#[source] processkit::Error),
+}
+
 /// Failure while deriving a Static PHP CLI build plan.
 #[derive(Debug, Error)]
 pub enum ProviderPlanError {
@@ -1425,6 +2385,17 @@ pub enum ProviderPlanError {
     #[error("failed to resolve provider working directory {path}: {source}")]
     WorkingDirectory {
         /// Directory supplied by the caller.
+        path: PathBuf,
+        /// Filesystem error.
+        #[source]
+        source: io::Error,
+    },
+    /// Staging the exact generated craft bytes failed.
+    #[error("failed to {operation} at {path}: {source}")]
+    CraftManifestIo {
+        /// Operation that failed.
+        operation: &'static str,
+        /// Path being accessed.
         path: PathBuf,
         /// Filesystem error.
         #[source]
@@ -1624,11 +2595,17 @@ mod tests {
     use std::fs::{self, File};
     use std::io;
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
     use sha2::{Digest, Sha256};
 
+    #[cfg(target_os = "macos")]
+    use super::ProviderExecutableError;
+    #[cfg(target_os = "linux")]
+    use super::provider_process_command;
     use super::{
+        ProviderCommandExecution, ProviderCommandExecutionError, ProviderCommandOutcome,
         ProviderOutputError, ProviderPlanError, StaticPhpCliOutput, StaticPhpCliProvider,
         reviewed_upstream_version, runtime_target_for_execution, static_php_cli_build_target,
         static_php_cli_execution_target,
@@ -1671,6 +2648,141 @@ mod tests {
             static_php_cli_build_target(&RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap())
                 .unwrap(),
             "native-macos"
+        );
+    }
+
+    #[test]
+    fn command_execution_rejects_invalid_shutdown_grace() {
+        let unbounded = ProviderCommandExecution::new(Duration::from_secs(1), Duration::MAX, 4096);
+        let zero = ProviderCommandExecution::new(Duration::from_secs(1), Duration::ZERO, 4096);
+
+        assert!(matches!(
+            unbounded.unwrap_err(),
+            ProviderCommandExecutionError::InvalidPolicy {
+                shutdown_grace: Duration::MAX,
+                ..
+            }
+        ));
+        assert!(matches!(
+            zero.unwrap_err(),
+            ProviderCommandExecutionError::InvalidPolicy {
+                shutdown_grace: Duration::ZERO,
+                ..
+            }
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn provider_self_path_names_the_executed_image() {
+        let executable = PathBuf::from("/proc/123/fd/42");
+        let command = provider_process_command(executable.clone());
+
+        assert_eq!(command.configured_arg0(), Some(executable.as_os_str()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_execution_handles_staged_path_replacement_by_platform() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let bytes = fs::read("/bin/echo").unwrap();
+        #[cfg(target_os = "macos")]
+        let bytes = b"#!/bin/sh\nprintf '%s\\n' \"$*\"\n".to_vec();
+        let executable = root.path().join("spc");
+        fs::write(&executable, &bytes).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let provider = StaticPhpCliProvider::open(
+            &executable,
+            ProviderPin::new(
+                "static-php-cli",
+                "test",
+                static_php_cli_execution_target().unwrap(),
+                format!("{:x}", Sha256::digest(&bytes)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let plan = provider
+            .capabilities_plan(root.path(), root.path().join("capabilities.json"))
+            .unwrap();
+
+        let staged = provider.executable().to_path_buf();
+        let staging_directory = staged.parent().unwrap();
+        fs::set_permissions(staging_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::rename(&staged, staging_directory.join("retired")).unwrap();
+        fs::write(&staged, b"#!/bin/sh\necho replacement\n").unwrap();
+        fs::set_permissions(&staged, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let execution =
+            ProviderCommandExecution::new(Duration::from_secs(5), Duration::from_secs(1), 4096)
+                .unwrap();
+        let result = plan.execute(&execution).await;
+
+        #[cfg(target_os = "linux")]
+        {
+            let output = result.unwrap();
+            assert_eq!(output.outcome(), ProviderCommandOutcome::Exited(0));
+            assert!(output.is_success());
+            assert!(!output.truncated());
+            assert!(
+                String::from_utf8(output.stdout().to_vec())
+                    .unwrap()
+                    .contains("dev:dump-capabilities")
+            );
+            assert_ne!(output.stdout(), b"replacement\n");
+        }
+        #[cfg(target_os = "macos")]
+        assert!(matches!(
+            result.unwrap_err(),
+            ProviderCommandExecutionError::Executable(
+                ProviderExecutableError::DigestMismatch { .. }
+            )
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_execution_runs_one_bounded_native_process() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "linux")]
+        let bytes = fs::read("/bin/echo").unwrap();
+        #[cfg(target_os = "macos")]
+        let bytes = b"#!/bin/sh\nprintf '%s\\n' \"$*\"\n".to_vec();
+        let executable = root.path().join("spc");
+        fs::write(&executable, &bytes).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        let provider = StaticPhpCliProvider::open(
+            &executable,
+            ProviderPin::new(
+                "static-php-cli",
+                "test",
+                static_php_cli_execution_target().unwrap(),
+                format!("{:x}", Sha256::digest(&bytes)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let plan = provider
+            .capabilities_plan(root.path(), root.path().join("capabilities.json"))
+            .unwrap();
+        let execution =
+            ProviderCommandExecution::new(Duration::from_secs(5), Duration::from_secs(1), 4096)
+                .unwrap();
+
+        let output = plan.execute(&execution).await.unwrap();
+
+        assert_eq!(output.outcome(), ProviderCommandOutcome::Exited(0));
+        assert!(output.is_success());
+        assert!(!output.truncated());
+        assert!(
+            String::from_utf8(output.stdout().to_vec())
+                .unwrap()
+                .contains("dev:dump-capabilities")
         );
     }
 

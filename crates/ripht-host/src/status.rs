@@ -3,28 +3,86 @@
 use std::fmt;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
 use crate::{ShutdownPhase, WorkerStatus};
 
-/// Monotonic identity for one complete host snapshot.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct HostSnapshotRevision(NonZeroU64);
+static NEXT_HOST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
-impl HostSnapshotRevision {
-    pub(crate) const INITIAL: Self = Self(NonZeroU64::MIN);
-    #[cfg(test)]
-    pub(crate) const MAX: Self = Self(NonZeroU64::MAX);
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct HostSnapshotOrigin {
+    process_id: u32,
+    sequence: NonZeroU64,
+}
 
-    /// Returns the nonzero host-local revision number.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0.get()
+impl HostSnapshotOrigin {
+    pub(crate) fn allocate() -> Option<Self> {
+        let sequence = NEXT_HOST_SEQUENCE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_add(1)
+            })
+            .ok()
+            .and_then(NonZeroU64::new)?;
+
+        Some(Self {
+            process_id: std::process::id(),
+            sequence,
+        })
     }
 
-    pub(crate) fn next(self) -> Option<Self> {
-        self.0.checked_add(1).map(Self)
+    #[cfg(test)]
+    pub(crate) const fn test(process_id: u32, sequence: NonZeroU64) -> Self {
+        Self {
+            process_id,
+            sequence,
+        }
+    }
+
+    pub(crate) const fn initial_cursor(self) -> HostSnapshotCursor {
+        HostSnapshotCursor {
+            origin: self,
+            revision: NonZeroU64::MIN,
+        }
+    }
+}
+
+/// Opaque position within one host runtime's snapshot history.
+///
+/// A cursor is valid only for the runtime and process that created it. Pass a
+/// cursor returned by [`HostSnapshot::cursor`] back to that runtime when
+/// asking whether its status changed.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct HostSnapshotCursor {
+    origin: HostSnapshotOrigin,
+    revision: NonZeroU64,
+}
+
+impl HostSnapshotCursor {
+    #[cfg(test)]
+    pub(crate) fn maximum(origin: HostSnapshotOrigin) -> Self {
+        Self {
+            origin,
+            revision: NonZeroU64::MAX,
+        }
+    }
+
+    /// Returns the nonzero revision within this cursor's host runtime.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision.get()
+    }
+
+    pub(crate) fn next(&self) -> Option<Self> {
+        self.revision.checked_add(1).map(|revision| Self {
+            origin: self.origin,
+            revision,
+        })
+    }
+
+    fn has_origin(&self, other: &Self) -> bool {
+        self.origin.process_id == std::process::id() && self.origin == other.origin
     }
 }
 
@@ -32,29 +90,48 @@ impl HostSnapshotRevision {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HostSnapshotState {
-    /// The host can still advance through its lifecycle.
-    Active(ShutdownPhase),
+    /// The host accepts new work.
+    Running,
+    /// The host is draining admitted work.
+    Draining,
+    /// The host is cancelling remaining work.
+    Cancelling,
+    /// The host is forcing worker termination.
+    Forced,
     /// The host committed its final stopped state.
     Terminal,
 }
 
 impl HostSnapshotState {
+    const fn from_phase(phase: ShutdownPhase) -> Self {
+        match phase {
+            ShutdownPhase::Running => Self::Running,
+            ShutdownPhase::Draining => Self::Draining,
+            ShutdownPhase::Cancelling => Self::Cancelling,
+            ShutdownPhase::Forced => Self::Forced,
+            ShutdownPhase::Stopped => Self::Terminal,
+        }
+    }
+
     /// Returns the captured shutdown phase.
     #[must_use]
     pub const fn phase(self) -> ShutdownPhase {
         match self {
-            Self::Active(phase) => phase,
+            Self::Running => ShutdownPhase::Running,
+            Self::Draining => ShutdownPhase::Draining,
+            Self::Cancelling => ShutdownPhase::Cancelling,
+            Self::Forced => ShutdownPhase::Forced,
             Self::Terminal => ShutdownPhase::Stopped,
         }
     }
 
-    /// Reports whether the host may accept new work at this revision.
+    /// Reports whether the host may accept new work at this cursor.
     #[must_use]
     pub const fn admits_work(self) -> bool {
-        matches!(self, Self::Active(ShutdownPhase::Running))
+        matches!(self, Self::Running)
     }
 
-    /// Reports whether no later host revision can be committed.
+    /// Reports whether no later host snapshot can be committed.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Terminal)
@@ -65,7 +142,7 @@ impl HostSnapshotState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct HostSnapshot {
-    revision: HostSnapshotRevision,
+    cursor: HostSnapshotCursor,
     state: HostSnapshotState,
     workers: Box<[WorkerStatus]>,
     queued: usize,
@@ -74,31 +151,25 @@ pub struct HostSnapshot {
 
 impl HostSnapshot {
     pub(crate) fn new(
-        revision: HostSnapshotRevision,
+        cursor: HostSnapshotCursor,
         phase: ShutdownPhase,
         workers: Vec<WorkerStatus>,
         queued: usize,
         background_failures: u64,
     ) -> Self {
-        let state = if phase == ShutdownPhase::Stopped {
-            HostSnapshotState::Terminal
-        } else {
-            HostSnapshotState::Active(phase)
-        };
-
         Self {
-            revision,
-            state,
+            cursor,
+            state: HostSnapshotState::from_phase(phase),
             workers: workers.into_boxed_slice(),
             queued,
             background_failures,
         }
     }
 
-    /// Returns this snapshot's host-local revision.
+    /// Returns this snapshot's opaque host cursor.
     #[must_use]
-    pub const fn revision(&self) -> HostSnapshotRevision {
-        self.revision
+    pub const fn cursor(&self) -> &HostSnapshotCursor {
+        &self.cursor
     }
 
     /// Returns the captured host lifecycle state.
@@ -113,7 +184,7 @@ impl HostSnapshot {
         self.state.phase()
     }
 
-    /// Reports whether the host may accept new work at this revision.
+    /// Reports whether the host may accept new work at this cursor.
     #[must_use]
     pub const fn admits_work(&self) -> bool {
         self.state.admits_work()
@@ -151,59 +222,78 @@ impl HostSnapshot {
 pub enum HostSnapshotChange {
     /// A newer complete snapshot is available.
     Changed(Arc<HostSnapshot>),
-    /// The latest complete snapshot has the requested revision.
+    /// The latest complete snapshot has the requested cursor.
     Unchanged {
-        /// Latest complete revision.
-        revision: HostSnapshotRevision,
+        /// Latest complete cursor.
+        cursor: HostSnapshotCursor,
     },
 }
 
 /// Reason a complete host snapshot cannot be returned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HostSnapshotUnavailable {
     /// The supervisor has not committed its first complete snapshot.
     Incomplete,
-    /// The requested revision is ahead of the latest complete revision.
+    /// The cursor belongs to another host runtime or process.
+    ForeignCursor,
+    /// The requested cursor is ahead of the latest complete cursor.
     Stale {
-        /// Latest complete revision.
-        available: HostSnapshotRevision,
-        /// Revision the caller already claimed to observe.
-        requested_after: HostSnapshotRevision,
+        /// Latest complete cursor.
+        available: HostSnapshotCursor,
+        /// Cursor the caller already claimed to observe.
+        requested_after: HostSnapshotCursor,
     },
     /// The producer closed without committing a terminal snapshot.
     Closed {
-        /// Last complete revision retained by the query path, when any.
-        last_complete: Option<HostSnapshotRevision>,
+        /// Last complete cursor retained by the query path, when any.
+        last_complete: Option<HostSnapshotCursor>,
     },
     /// The host exhausted its snapshot revision space.
-    RevisionExhausted,
+    RevisionExhausted {
+        /// Last complete cursor retained by the query path.
+        last_complete: HostSnapshotCursor,
+    },
+}
+
+impl HostSnapshotUnavailable {
+    fn last_complete(&self) -> Option<&HostSnapshotCursor> {
+        match self {
+            Self::Stale { available, .. } => Some(available),
+            Self::Closed { last_complete } => last_complete.as_ref(),
+            Self::RevisionExhausted { last_complete } => Some(last_complete),
+            Self::Incomplete | Self::ForeignCursor => None,
+        }
+    }
 }
 
 impl fmt::Display for HostSnapshotUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Incomplete => formatter.write_str("host status snapshot is incomplete"),
+            Self::ForeignCursor => {
+                formatter.write_str("host status cursor belongs to another host")
+            }
             Self::Stale {
                 available,
                 requested_after,
             } => write!(
                 formatter,
                 "host status revision {} precedes requested revision {}",
-                available.get(),
-                requested_after.get()
+                available.revision(),
+                requested_after.revision()
             ),
             Self::Closed {
-                last_complete: Some(revision),
+                last_complete: Some(cursor),
             } => write!(
                 formatter,
                 "host status producer closed after revision {}",
-                revision.get()
+                cursor.revision()
             ),
             Self::Closed {
                 last_complete: None,
             } => formatter.write_str("host status producer closed before its first snapshot"),
-            Self::RevisionExhausted => {
+            Self::RevisionExhausted { .. } => {
                 formatter.write_str("host status snapshot revision is exhausted")
             }
         }
@@ -219,10 +309,10 @@ pub(crate) enum HostSnapshotPublication {
 }
 
 impl HostSnapshotPublication {
-    pub(crate) fn revision(&self) -> Option<HostSnapshotRevision> {
+    pub(crate) fn cursor(&self) -> Option<&HostSnapshotCursor> {
         match self {
-            Self::Snapshot(snapshot) => Some(snapshot.revision()),
-            Self::Unavailable(_) => None,
+            Self::Snapshot(snapshot) => Some(snapshot.cursor()),
+            Self::Unavailable(error) => error.last_complete(),
         }
     }
 }
@@ -245,32 +335,38 @@ fn latest_snapshot_with(
 
     match publication {
         HostSnapshotPublication::Snapshot(snapshot)
-            if !producer_closed || snapshot.state() == HostSnapshotState::Terminal =>
+            if !producer_closed || snapshot.state().is_terminal() =>
         {
             Ok(snapshot)
         }
         HostSnapshotPublication::Snapshot(snapshot) => Err(HostSnapshotUnavailable::Closed {
-            last_complete: Some(snapshot.revision()),
+            last_complete: Some(snapshot.cursor().clone()),
         }),
         HostSnapshotPublication::Unavailable(error) if !producer_closed => Err(error),
-        HostSnapshotPublication::Unavailable(_) => Err(HostSnapshotUnavailable::Closed {
-            last_complete: None,
+        HostSnapshotPublication::Unavailable(error) => Err(HostSnapshotUnavailable::Closed {
+            last_complete: error.last_complete().cloned(),
         }),
     }
 }
 
 pub(crate) fn snapshot_after(
     status: &watch::Receiver<HostSnapshotPublication>,
-    revision: HostSnapshotRevision,
+    cursor: &HostSnapshotCursor,
 ) -> Result<HostSnapshotChange, HostSnapshotUnavailable> {
     let snapshot = latest_snapshot(status)?;
 
-    match snapshot.revision().cmp(&revision) {
+    if !snapshot.cursor().has_origin(cursor) {
+        return Err(HostSnapshotUnavailable::ForeignCursor);
+    }
+
+    match snapshot.cursor().revision().cmp(&cursor.revision()) {
         std::cmp::Ordering::Greater => Ok(HostSnapshotChange::Changed(snapshot)),
-        std::cmp::Ordering::Equal => Ok(HostSnapshotChange::Unchanged { revision }),
+        std::cmp::Ordering::Equal => Ok(HostSnapshotChange::Unchanged {
+            cursor: cursor.clone(),
+        }),
         std::cmp::Ordering::Less => Err(HostSnapshotUnavailable::Stale {
-            available: snapshot.revision(),
-            requested_after: revision,
+            available: snapshot.cursor().clone(),
+            requested_after: cursor.clone(),
         }),
     }
 }
@@ -279,50 +375,42 @@ pub(crate) fn snapshot_after(
 mod tests {
     use super::*;
 
-    #[test]
-    fn terminal_state_projects_stopped_phase() {
-        let snapshot = HostSnapshot::new(
-            HostSnapshotRevision::INITIAL,
-            ShutdownPhase::Stopped,
-            Vec::new(),
-            0,
-            0,
-        );
-
-        assert_eq!(snapshot.state(), HostSnapshotState::Terminal);
-        assert_eq!(snapshot.phase(), ShutdownPhase::Stopped);
-        assert!(!snapshot.admits_work());
+    fn origin(sequence: u64) -> HostSnapshotOrigin {
+        HostSnapshotOrigin::test(
+            std::process::id(),
+            NonZeroU64::new(sequence).expect("nonzero host sequence"),
+        )
     }
 
     #[test]
-    fn active_state_preserves_phase_and_admission() {
-        let running = HostSnapshot::new(
-            HostSnapshotRevision::INITIAL,
-            ShutdownPhase::Running,
-            Vec::new(),
-            0,
-            0,
-        );
-        let draining = HostSnapshot::new(
-            HostSnapshotRevision::INITIAL,
-            ShutdownPhase::Draining,
-            Vec::new(),
-            0,
-            0,
-        );
+    fn states_project_only_valid_shutdown_phases() {
+        let cases = [
+            (ShutdownPhase::Running, HostSnapshotState::Running, true),
+            (ShutdownPhase::Draining, HostSnapshotState::Draining, false),
+            (
+                ShutdownPhase::Cancelling,
+                HostSnapshotState::Cancelling,
+                false,
+            ),
+            (ShutdownPhase::Forced, HostSnapshotState::Forced, false),
+            (ShutdownPhase::Stopped, HostSnapshotState::Terminal, false),
+        ];
 
-        assert_eq!(running.phase(), ShutdownPhase::Running);
-        assert!(running.admits_work());
-        assert_eq!(draining.phase(), ShutdownPhase::Draining);
-        assert!(!draining.admits_work());
+        for (phase, state, admits_work) in cases {
+            let snapshot = HostSnapshot::new(origin(1).initial_cursor(), phase, Vec::new(), 0, 0);
+
+            assert_eq!(snapshot.state(), state);
+            assert_eq!(snapshot.phase(), phase);
+            assert_eq!(snapshot.admits_work(), admits_work);
+        }
     }
 
     #[test]
-    fn query_distinguishes_new_unchanged_and_caller_ahead_revisions() {
-        let first = HostSnapshotRevision::INITIAL;
-        let second = first.next().expect("second revision");
+    fn query_distinguishes_changed_unchanged_stale_and_foreign_cursors() {
+        let first = origin(1).initial_cursor();
+        let second = first.next().expect("second cursor");
         let snapshot = Arc::new(HostSnapshot::new(
-            second,
+            second.clone(),
             ShutdownPhase::Running,
             Vec::new(),
             0,
@@ -332,27 +420,43 @@ mod tests {
             watch::channel(HostSnapshotPublication::Snapshot(Arc::clone(&snapshot)));
 
         assert_eq!(
-            snapshot_after(&status, first),
+            snapshot_after(&status, &first),
             Ok(HostSnapshotChange::Changed(snapshot))
         );
         assert_eq!(
-            snapshot_after(&status, second),
-            Ok(HostSnapshotChange::Unchanged { revision: second })
+            snapshot_after(&status, &second),
+            Ok(HostSnapshotChange::Unchanged {
+                cursor: second.clone(),
+            })
         );
-        let third = second.next().expect("third revision");
+
+        let third = second.next().expect("third cursor");
         assert_eq!(
-            snapshot_after(&status, third),
+            snapshot_after(&status, &third),
             Err(HostSnapshotUnavailable::Stale {
                 available: second,
                 requested_after: third,
             })
         );
+        assert_eq!(
+            snapshot_after(&status, &origin(2).initial_cursor()),
+            Err(HostSnapshotUnavailable::ForeignCursor)
+        );
+        assert_eq!(
+            snapshot_after(
+                &status,
+                &HostSnapshotOrigin::test(std::process::id().wrapping_add(1), NonZeroU64::MIN)
+                    .initial_cursor()
+            ),
+            Err(HostSnapshotUnavailable::ForeignCursor)
+        );
     }
 
     #[test]
-    fn closed_active_publication_is_unavailable() {
+    fn closed_active_publication_retains_its_cursor() {
+        let cursor = origin(1).initial_cursor();
         let snapshot = Arc::new(HostSnapshot::new(
-            HostSnapshotRevision::INITIAL,
+            cursor.clone(),
             ShutdownPhase::Running,
             Vec::new(),
             0,
@@ -364,7 +468,7 @@ mod tests {
         assert_eq!(
             latest_snapshot(&status),
             Err(HostSnapshotUnavailable::Closed {
-                last_complete: Some(HostSnapshotRevision::INITIAL),
+                last_complete: Some(cursor),
             })
         );
     }
@@ -372,7 +476,7 @@ mod tests {
     #[test]
     fn closed_terminal_publication_remains_available() {
         let snapshot = Arc::new(HostSnapshot::new(
-            HostSnapshotRevision::INITIAL,
+            origin(1).initial_cursor(),
             ShutdownPhase::Stopped,
             Vec::new(),
             0,
@@ -387,17 +491,16 @@ mod tests {
 
     #[test]
     fn terminal_publication_during_query_remains_available() {
+        let first = origin(1).initial_cursor();
         let active = Arc::new(HostSnapshot::new(
-            HostSnapshotRevision::INITIAL,
+            first.clone(),
             ShutdownPhase::Running,
             Vec::new(),
             0,
             0,
         ));
         let terminal = Arc::new(HostSnapshot::new(
-            HostSnapshotRevision::INITIAL
-                .next()
-                .expect("terminal revision"),
+            first.next().expect("terminal cursor"),
             ShutdownPhase::Stopped,
             Vec::new(),
             0,
@@ -415,7 +518,31 @@ mod tests {
     }
 
     #[test]
-    fn closed_initial_publication_reports_no_complete_revision() {
+    fn closed_exhausted_publication_retains_its_cursor() {
+        let cursor = HostSnapshotCursor::maximum(origin(1));
+        let error = HostSnapshotUnavailable::RevisionExhausted {
+            last_complete: cursor.clone(),
+        };
+        let (publisher, status) = watch::channel(HostSnapshotPublication::Unavailable(error));
+
+        assert_eq!(
+            latest_snapshot(&status),
+            Err(HostSnapshotUnavailable::RevisionExhausted {
+                last_complete: cursor.clone(),
+            })
+        );
+        drop(publisher);
+
+        assert_eq!(
+            latest_snapshot(&status),
+            Err(HostSnapshotUnavailable::Closed {
+                last_complete: Some(cursor),
+            })
+        );
+    }
+
+    #[test]
+    fn closed_initial_publication_reports_no_complete_cursor() {
         let (publisher, status) = watch::channel(HostSnapshotPublication::Unavailable(
             HostSnapshotUnavailable::Incomplete,
         ));

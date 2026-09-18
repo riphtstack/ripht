@@ -135,7 +135,7 @@ pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_route
 #[cfg(feature = "runtime-bundle")]
 pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
 pub use status::{
-    HostSnapshot, HostSnapshotChange, HostSnapshotRevision, HostSnapshotState,
+    HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotState,
     HostSnapshotUnavailable,
 };
 

@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 
 use ripht_build::{
     BuildSapi, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock, RuntimeRecipe,
-    StaticPhpCliPlatformInputs, StaticPhpCliPrefixActivationError, StaticPhpCliPrefixError,
-    activate_static_php_cli_prefix, materialize_static_php_cli_prefix,
+    StaticPhpCliPlatformInputs, StaticPhpCliPrefix, StaticPhpCliPrefixActivationError,
+    StaticPhpCliPrefixError, activate_static_php_cli_prefix, materialize_static_php_cli_prefix,
 };
 use ripht_runtime_manifest::{
     ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeTargetTriple,
     inspect_link_plan_from_bytes,
 };
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -146,6 +147,10 @@ fn write_archive(path: &Path, members: &[&str]) {
     }
 }
 
+fn file_digest(path: &Path) -> String {
+    format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+}
+
 fn plan(prefix: &Path, target: &str) -> Value {
     let target = RuntimeTargetTriple::new(target).unwrap();
     let bytes = fs::read(prefix.join("lib/ripht-link-plan.json")).unwrap();
@@ -175,6 +180,7 @@ fn materializes_macos_prefix_with_relocatable_config_and_source_identity() {
     .unwrap();
     let compiler_rt = fixture.root.path().join("libclang_rt.osx.a");
     write_archive(&compiler_rt, &["builtins.o"]);
+    let compiler_rt_sha256 = file_digest(&compiler_rt);
     let recipe = recipe("aarch64-apple-darwin");
     let lock = build_lock(&recipe);
     let destination = fixture.destination("prefix");
@@ -188,6 +194,7 @@ fn materializes_macos_prefix_with_relocatable_config_and_source_identity() {
             compiler_sha256: DIGEST.to_string(),
             sdk_sha256: DIGEST.to_string(),
             compiler_rt,
+            compiler_rt_sha256,
         },
     )
     .unwrap();
@@ -279,6 +286,87 @@ fn materializes_linux_prefix_with_grouped_static_archives_and_deduplication() {
 }
 
 #[test]
+fn validates_php_config_without_executing_the_script() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++");
+    let buildroot = fixture.workspace.join("buildroot");
+    let marker = fixture.root.path().join("php-config-executed");
+    let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
+    fs::write(
+        buildroot.join("bin/php-config"),
+        config
+            .replace(
+                "#!/bin/sh",
+                &format!("#!/bin/sh\ntouch '{}'", marker.display()),
+            )
+            .replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display())),
+    )
+    .unwrap();
+    let runtime_recipe = recipe("x86_64-unknown-linux-musl");
+
+    materialize_static_php_cli_prefix(
+        &runtime_recipe,
+        &build_lock(&runtime_recipe),
+        &fixture.workspace,
+        &fixture.destination("prefix"),
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    )
+    .unwrap();
+
+    assert!(!marker.exists());
+}
+
+#[test]
+fn rejects_empty_linux_compiler_identity() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
+    let runtime_recipe = recipe("x86_64-unknown-linux-musl");
+
+    let result = materialize_static_php_cli_prefix(
+        &runtime_recipe,
+        &build_lock(&runtime_recipe),
+        &fixture.workspace,
+        &fixture.destination("prefix"),
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: String::new(),
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StaticPhpCliPrefixError::MissingPlatformIdentity)
+    ));
+}
+
+#[test]
+fn rejects_replaced_compiler_rt_before_copy() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
+    let compiler_rt = fixture.root.path().join("libclang_rt.osx.a");
+    write_archive(&compiler_rt, &["builtins.o"]);
+    let compiler_rt_sha256 = file_digest(&compiler_rt);
+    fs::write(&compiler_rt, b"foreign").unwrap();
+    let runtime_recipe = recipe("aarch64-apple-darwin");
+
+    let result = materialize_static_php_cli_prefix(
+        &runtime_recipe,
+        &build_lock(&runtime_recipe),
+        &fixture.workspace,
+        &fixture.destination("prefix"),
+        &StaticPhpCliPlatformInputs::MacOs {
+            compiler_sha256: DIGEST.to_string(),
+            sdk_sha256: DIGEST.to_string(),
+            compiler_rt,
+            compiler_rt_sha256,
+        },
+    );
+
+    assert!(matches!(
+        result,
+        Err(StaticPhpCliPrefixError::PlatformInputMismatch { .. })
+    ));
+}
+
+#[test]
 fn proves_runtime_extensions_and_compiled_configuration() {
     let fixture = Fixture::new("-Lplaceholder -lphp -lz");
     let buildroot = fixture.workspace.join("buildroot");
@@ -322,6 +410,7 @@ fn proves_runtime_extensions_and_compiled_configuration() {
     .unwrap();
     let compiler_rt = fixture.root.path().join("libclang_rt.osx.a");
     write_archive(&compiler_rt, &["builtins.o"]);
+    let compiler_rt_sha256 = file_digest(&compiler_rt);
 
     materialize_static_php_cli_prefix(
         &recipe,
@@ -332,6 +421,7 @@ fn proves_runtime_extensions_and_compiled_configuration() {
             compiler_sha256: DIGEST.to_string(),
             sdk_sha256: DIGEST.to_string(),
             compiler_rt,
+            compiler_rt_sha256,
         },
     )
     .unwrap();
@@ -356,7 +446,7 @@ fn rejects_existing_destination_unsupported_tokens_and_escaping_archive_links() 
             &fixture.workspace,
             &destination,
             &StaticPhpCliPlatformInputs::Linux {
-                compiler_sha256: String::new(),
+                compiler_sha256: DIGEST.to_string(),
             },
         ),
         Err(StaticPhpCliPrefixError::UnsupportedPhpConfigToken { .. })
@@ -371,7 +461,7 @@ fn rejects_existing_destination_unsupported_tokens_and_escaping_archive_links() 
             &fixture.workspace,
             &destination,
             &StaticPhpCliPlatformInputs::Linux {
-                compiler_sha256: String::new(),
+                compiler_sha256: DIGEST.to_string(),
             },
         ),
         Err(StaticPhpCliPrefixError::DestinationExists { .. })
@@ -387,7 +477,7 @@ fn rejects_existing_destination_unsupported_tokens_and_escaping_archive_links() 
         &fixture.workspace,
         &destination,
         &StaticPhpCliPlatformInputs::Linux {
-            compiler_sha256: String::new(),
+            compiler_sha256: DIGEST.to_string(),
         },
     );
     assert!(
@@ -469,7 +559,7 @@ fn rejects_escaping_cyclic_and_directory_selected_aliases() {
                 &fixture.workspace,
                 &fixture.destination("prefix"),
                 &StaticPhpCliPlatformInputs::Linux {
-                    compiler_sha256: String::new(),
+                    compiler_sha256: DIGEST.to_string(),
                 },
             ),
             Err(StaticPhpCliPrefixError::UnsafeInput { .. })
@@ -490,7 +580,7 @@ fn rejects_target_lock_and_symlinked_tree_mismatches() {
             &fixture.workspace,
             &destination,
             &StaticPhpCliPlatformInputs::Linux {
-                compiler_sha256: String::new(),
+                compiler_sha256: DIGEST.to_string(),
             },
         ),
         Err(StaticPhpCliPrefixError::BuildLockRecipe(_))
@@ -507,7 +597,7 @@ fn rejects_target_lock_and_symlinked_tree_mismatches() {
             &fixture.workspace,
             &destination,
             &StaticPhpCliPlatformInputs::Linux {
-                compiler_sha256: String::new(),
+                compiler_sha256: DIGEST.to_string(),
             },
         ),
         Err(StaticPhpCliPrefixError::UnsafeInput { .. })
@@ -529,7 +619,7 @@ fn rejects_hard_linked_provider_outputs() {
             &fixture.workspace,
             &fixture.destination("prefix"),
             &StaticPhpCliPlatformInputs::Linux {
-                compiler_sha256: String::new(),
+                compiler_sha256: DIGEST.to_string(),
             },
         ),
         Err(StaticPhpCliPrefixError::UnsafeInput { path }) if path == php
@@ -554,10 +644,48 @@ fn materialized_linux_prefix(fixture: &Fixture, name: &str) -> ripht_build::Stat
         &fixture.workspace,
         &fixture.destination(name),
         &StaticPhpCliPlatformInputs::Linux {
-            compiler_sha256: String::new(),
+            compiler_sha256: DIGEST.to_string(),
         },
     )
     .unwrap()
+}
+
+#[test]
+fn reopens_the_complete_selected_prefix_and_rejects_tree_changes() {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz");
+    let buildroot = fixture.workspace.join("buildroot");
+    let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
+    fs::write(
+        buildroot.join("bin/php-config"),
+        config
+            .replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display()))
+            .replace("-lphp -lz", "-lphp -lz -lstdc++"),
+    )
+    .unwrap();
+    let recipe = recipe("x86_64-unknown-linux-musl");
+    let lock = build_lock(&recipe);
+    let destination = fixture.destination("prefix");
+    let prefix = materialize_static_php_cli_prefix(
+        &recipe,
+        &lock,
+        &fixture.workspace,
+        &destination,
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    )
+    .unwrap();
+    let identity = prefix.identity();
+    let identity_json = serde_json::to_string(&identity).unwrap();
+    let decoded = serde_json::from_str(&identity_json).unwrap();
+
+    StaticPhpCliPrefix::open(&recipe, &lock, &destination, &decoded).unwrap();
+    fs::write(destination.join("unexpected"), b"replacement").unwrap();
+
+    assert!(matches!(
+        StaticPhpCliPrefix::open(&recipe, &lock, &destination, &identity),
+        Err(StaticPhpCliPrefixError::IdentityMismatch { .. })
+    ));
 }
 
 #[test]

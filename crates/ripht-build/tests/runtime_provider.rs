@@ -3,10 +3,11 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use ripht_build::{
-    BuildSapi, PackageSourcePolicy, ProviderExecutableError, ProviderPlanError, RuntimeRecipe,
-    StaticPhpCliProvider,
+    BuildSapi, PackageSourcePolicy, ProviderCommandExecution, ProviderCommandExecutionError,
+    ProviderExecutableError, ProviderPlanError, RuntimeRecipe, StaticPhpCliProvider,
 };
 use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
@@ -126,6 +127,33 @@ fn pin(bytes: &[u8], target: RuntimeTargetTriple) -> ProviderPin {
         format!("{:x}", Sha256::digest(bytes)),
     )
     .unwrap()
+}
+
+#[cfg(unix)]
+fn native_provider_bytes() -> Vec<u8> {
+    [Path::new("/usr/bin/true"), Path::new("/bin/true")]
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+        .expect("the Unix test host must provide true")
+}
+
+#[cfg(unix)]
+fn provider_execution() -> ProviderCommandExecution {
+    ProviderCommandExecution::new(Duration::from_secs(5), Duration::from_secs(1), 4096).unwrap()
+}
+
+#[cfg(unix)]
+fn looping_provider_bytes() -> Vec<u8> {
+    [Path::new("/usr/bin/yes"), Path::new("/bin/yes")]
+        .into_iter()
+        .find_map(|path| fs::read(path).ok())
+        .expect("the Unix test host must provide yes")
+}
+
+#[cfg(unix)]
+fn short_provider_execution() -> ProviderCommandExecution {
+    ProviderCommandExecution::new(Duration::from_millis(500), Duration::from_millis(100), 4096)
+        .unwrap()
 }
 
 fn recipe(target: RuntimeTargetTriple) -> RuntimeRecipe {
@@ -268,6 +296,10 @@ fn plan_is_deterministic_and_never_builds_a_shell_command() {
     );
     assert_eq!(first.command().current_directory(), working_directory);
     assert_eq!(
+        fs::read(first.craft_path()).unwrap(),
+        first.craft().as_bytes()
+    );
+    assert_eq!(
         first.command().environment(),
         &BTreeMap::from([
             (
@@ -286,6 +318,144 @@ fn plan_is_deterministic_and_never_builds_a_shell_command() {
             ),
         ])
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_refuses_a_replaced_staged_craft_manifest() {
+    let directory = TestDirectory::new("craft-replacement");
+    let bytes = native_provider_bytes();
+    let executable = write_executable(&directory, &bytes);
+    let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
+    let plan = provider
+        .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
+        .unwrap();
+    let retired = directory.path().join("retired-craft.yml");
+    fs::rename(plan.craft_path(), &retired).unwrap();
+    fs::write(plan.craft_path(), b"replacement: true\n").unwrap();
+
+    let result = plan
+        .command()
+        .execute(&provider_execution())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(
+        result,
+        ProviderCommandExecutionError::CraftManifestChanged { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_child_consumes_the_exact_private_craft_bytes() {
+    let directory = TestDirectory::new("craft-child-consumption");
+    let bytes = b"#!/bin/sh\nlast=\nfor argument do last=$argument; done\ncat \"$last\"\n";
+    let executable = write_executable(&directory, bytes);
+    let provider = StaticPhpCliProvider::open(executable, pin(bytes, host_target())).unwrap();
+    let plan = provider
+        .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
+        .unwrap();
+
+    let output = plan.command().execute(&provider_execution()).await.unwrap();
+
+    assert!(output.is_success());
+    assert_eq!(output.stdout(), plan.craft().as_bytes());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_refuses_a_replaced_working_directory() {
+    let directory = TestDirectory::new("working-directory-replacement");
+    let bytes = native_provider_bytes();
+    let executable = write_executable(&directory, &bytes);
+    let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
+    let plan = provider
+        .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
+        .unwrap();
+    let retired = directory.path().with_extension("retired");
+    fs::rename(directory.path(), &retired).unwrap();
+    fs::create_dir(directory.path()).unwrap();
+
+    let result = plan
+        .command()
+        .execute(&provider_execution())
+        .await
+        .unwrap_err();
+
+    fs::remove_dir(directory.path()).unwrap();
+    fs::rename(&retired, directory.path()).unwrap();
+    assert!(matches!(
+        result,
+        ProviderCommandExecutionError::WorkingDirectoryChanged { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_revalidates_craft_manifest_after_execution() {
+    let directory = TestDirectory::new("craft-post-execution-replacement");
+    let bytes = looping_provider_bytes();
+    let executable = write_executable(&directory, &bytes);
+    let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
+    let plan = provider
+        .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
+        .unwrap();
+    let craft_path = plan.craft_path().to_path_buf();
+    let replacement = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        let retired = craft_path.with_extension("retired");
+        fs::rename(&craft_path, retired).unwrap();
+        fs::write(craft_path, b"replacement: true\n").unwrap();
+    });
+
+    let result = plan
+        .command()
+        .execute(&short_provider_execution())
+        .await
+        .unwrap_err();
+    replacement.join().unwrap();
+
+    assert!(matches!(
+        result,
+        ProviderCommandExecutionError::CraftManifestChanged { .. }
+    ));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn command_revalidates_working_directory_after_execution() {
+    let directory = TestDirectory::new("working-directory-post-execution-replacement");
+    let bytes = looping_provider_bytes();
+    let executable = write_executable(&directory, &bytes);
+    let provider = StaticPhpCliProvider::open(executable, pin(&bytes, host_target())).unwrap();
+    let plan = provider
+        .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
+        .unwrap();
+    let working_directory = directory.path().to_path_buf();
+    let retired = directory.path().with_extension("retired");
+    let replacement = std::thread::spawn({
+        let retired = retired.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(50));
+            fs::rename(&working_directory, retired).unwrap();
+            fs::create_dir(working_directory).unwrap();
+        }
+    });
+
+    let result = plan
+        .command()
+        .execute(&short_provider_execution())
+        .await
+        .unwrap_err();
+    replacement.join().unwrap();
+
+    fs::remove_dir(directory.path()).unwrap();
+    fs::rename(&retired, directory.path()).unwrap();
+    assert!(matches!(
+        result,
+        ProviderCommandExecutionError::WorkingDirectoryChanged { .. }
+    ));
 }
 
 #[test]
@@ -324,8 +494,11 @@ fn plan_refuses_unstaged_source_overrides_and_foreign_targets() {
     ));
 }
 
-#[test]
-fn plan_stages_exact_source_override_bytes() {
+#[cfg(unix)]
+#[tokio::test]
+async fn plan_stages_exact_source_override_bytes() {
+    use std::os::unix::fs::PermissionsExt;
+
     let directory = TestDirectory::new("source-override");
     let provider_bytes = b"reviewed static php cli";
     let executable = write_executable(&directory, provider_bytes);
@@ -366,6 +539,26 @@ fn plan_stages_exact_source_override_bytes() {
     fs::write(&source, b"replaced bytes").unwrap();
     let staged = Path::new(location.strip_prefix("file://").unwrap());
     assert_eq!(fs::read(staged).unwrap(), source_bytes);
+    let child = std::process::Command::new("/bin/cat")
+        .arg(staged)
+        .output()
+        .unwrap();
+    assert!(child.status.success());
+    assert_eq!(child.stdout, source_bytes);
+
+    fs::set_permissions(staged.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::rename(staged, staged.with_extension("retired")).unwrap();
+    fs::write(staged, b"foreign staged bytes").unwrap();
+
+    let error = plan
+        .command()
+        .execute(&provider_execution())
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ProviderCommandExecutionError::SourceArchiveChanged { .. }
+    ));
 }
 
 #[test]
@@ -465,8 +658,8 @@ fn plan_uses_the_private_reviewed_copy_after_the_source_is_replaced() {
     let plan = provider
         .plan(&recipe(runtime_target()), directory.path(), "craft.yml")
         .unwrap();
-    let command = plan.command().validated_command().unwrap();
-    assert_eq!(fs::read(command.get_program()).unwrap(), bytes);
+    assert_eq!(fs::read(provider.executable()).unwrap(), bytes);
+    assert_eq!(plan.command().provider(), provider.pin());
 }
 
 #[test]

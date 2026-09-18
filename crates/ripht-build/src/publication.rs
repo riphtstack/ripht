@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
+use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{
     Dir, Metadata as CapMetadata, MetadataExt as CapMetadataExt, OpenOptions as CapOpenOptions,
 };
@@ -17,12 +18,15 @@ use thiserror::Error;
 
 use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
 
-use crate::{RuntimeBuildLock, RuntimeBuildLockError};
+use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 1;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
 const LOCK_FILE: &str = ".publication.lock";
+const PUBLICATION_INTENT_BYTE_LIMIT: u64 = 64 * 1024;
+const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
+const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
 const STAGING_DIRECTORY: &str = "staging";
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
 
@@ -751,34 +755,56 @@ where
         self.verify_lock_binding()?;
         let current = self.root.join(CURRENT_POINTER);
 
-        if !cap_path_exists(&self.directory, CURRENT_POINTER.as_ref(), &current)? {
-            return Ok(None);
-        }
-
-        let metadata = self
-            .directory
-            .symlink_metadata(CURRENT_POINTER)
-            .map_err(|source| io_error("inspect current pointer", &current, source))?;
+        let metadata = match self.directory.symlink_metadata(CURRENT_POINTER) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(io_error("inspect current pointer", &current, source).into()),
+        };
 
         if !metadata.file_type().is_symlink() {
             return Err(unsafe_path(&current, "current pointer must be a symbolic link").into());
         }
 
+        let pointer_identity = cap_snapshot(&metadata);
         let target = self
             .directory
             .read_link(CURRENT_POINTER)
             .map_err(|source| unsafe_path(&current, source.to_string()))?;
         let generation = parse_current_target(&current, &target)?;
-        let generation_path = self.generation_path(&generation);
-
-        ensure_directory(
-            &generation_path,
-            "current generation must be a non-symlink directory",
+        let generations_path = self.root.join(GENERATIONS_DIRECTORY);
+        let generations = open_child_directory(
+            &self.directory,
+            GENERATIONS_DIRECTORY.as_ref(),
+            &generations_path,
         )?;
-        validate_tree_shape(&generation_path)?;
-        validate_tree_frozen(&generation_path)?;
+        let generations_identity = directory_snapshot(&generations, &generations_path)?;
+        let generation_path = self.generation_path(&generation);
+        let generation_directory =
+            open_child_directory(&generations, generation.as_str().as_ref(), &generation_path)?;
+        let generation_identity = directory_snapshot(&generation_directory, &generation_path)?;
+
+        let binding = CurrentGenerationBinding {
+            generation: generation.clone(),
+            generation_directory,
+            generation_identity,
+            generation_path: generation_path.clone(),
+            generations,
+            generations_identity,
+            generations_path,
+            pointer_identity,
+            pointer_path: current,
+            target,
+        };
+
+        binding.verify_forward(&self.directory)?;
+        validate_bound_runtime_tree(&binding.generation_directory, &generation_path, true)?;
+        binding.verify_reverse(&self.directory)?;
 
         let actual = self.validate(&generation_path)?;
+
+        binding.verify_forward(&self.directory)?;
+        validate_bound_runtime_tree(&binding.generation_directory, &generation_path, true)?;
+        binding.verify_reverse(&self.directory)?;
 
         if actual != generation {
             return Err(unsafe_path(
@@ -956,8 +982,8 @@ where
                 &orphan,
                 "orphan runtime stage",
             )?;
-            staging_directory
-                .remove_dir_all(&name)
+            orphan
+                .remove_open_dir_all()
                 .map_err(|source| io_error("remove orphan runtime stage", &path, source))?;
         }
 
@@ -999,8 +1025,10 @@ impl RuntimeGenerationStage {
 
 impl Drop for RuntimeGenerationStage {
     fn drop(&mut self) {
-        if self.owned && self.verify_binding().is_ok() {
-            let _ = self.parent.remove_dir_all(&self.name);
+        if self.owned
+            && let Ok(directory) = self.directory.try_clone()
+        {
+            let _ = directory.remove_open_dir_all();
         }
     }
 }
@@ -1087,8 +1115,10 @@ impl PublicationTransaction {
 
     fn remove(&self, operation: &'static str) -> Result<(), RuntimePublicationStoreError> {
         self.verify_binding()?;
-        self.parent
-            .remove_dir_all(&self.name)
+        self.directory
+            .try_clone()
+            .map_err(|source| io_error("clone publication transaction", &self.path, source))?
+            .remove_open_dir_all()
             .map_err(|source| io_error(operation, &self.path, source))?;
         sync_cap_directory(
             &self.parent,
@@ -1099,12 +1129,10 @@ impl PublicationTransaction {
 
 impl Drop for PublicationTransaction {
     fn drop(&mut self) {
-        if !self.retained {
-            let unchanged = self.verify_binding().is_ok();
-
-            if unchanged {
-                let _ = self.parent.remove_dir_all(&self.name);
-            }
+        if !self.retained
+            && let Ok(directory) = self.directory.try_clone()
+        {
+            let _ = directory.remove_open_dir_all();
         }
     }
 }
@@ -1121,8 +1149,22 @@ fn read_intent(
         "publication intent",
     )?;
     let mut contents = Vec::new();
-    file.read_to_end(&mut contents)
+    if identity.length > PUBLICATION_INTENT_BYTE_LIMIT {
+        return Err(unsafe_path(
+            &intent_path,
+            "publication intent exceeds its byte limit",
+        ));
+    }
+    Read::by_ref(&mut file)
+        .take(PUBLICATION_INTENT_BYTE_LIMIT + 1)
+        .read_to_end(&mut contents)
         .map_err(|source| io_error("read publication intent", &intent_path, source))?;
+    if contents.len() as u64 > PUBLICATION_INTENT_BYTE_LIMIT {
+        return Err(unsafe_path(
+            &intent_path,
+            "publication intent exceeds its byte limit",
+        ));
+    }
     verify_opened_file(
         directory,
         "intent.json".as_ref(),
@@ -1195,14 +1237,87 @@ fn parse_current_target(
         .map_err(|error| unsafe_path(pointer, error.to_string()))
 }
 
+struct CurrentGenerationBinding {
+    generation: RuntimeGenerationId,
+    generation_directory: Dir,
+    generation_identity: FileSnapshot,
+    generation_path: PathBuf,
+    generations: Dir,
+    generations_identity: FileSnapshot,
+    generations_path: PathBuf,
+    pointer_identity: FileSnapshot,
+    pointer_path: PathBuf,
+    target: PathBuf,
+}
+
+impl CurrentGenerationBinding {
+    fn verify_forward(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+        self.verify_pointer(root)?;
+        self.verify_generations(root)?;
+        self.verify_generation()
+    }
+
+    fn verify_reverse(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+        self.verify_generation()?;
+        self.verify_generations(root)?;
+        self.verify_pointer(root)
+    }
+
+    fn verify_generation(&self) -> Result<(), RuntimePublicationStoreError> {
+        verify_directory_snapshot(
+            &self.generations,
+            self.generation.as_str().as_ref(),
+            &self.generation_path,
+            &self.generation_directory,
+            self.generation_identity,
+            "current generation directory",
+        )
+    }
+
+    fn verify_generations(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+        verify_directory_snapshot(
+            root,
+            GENERATIONS_DIRECTORY.as_ref(),
+            &self.generations_path,
+            &self.generations,
+            self.generations_identity,
+            "generations directory",
+        )
+    }
+
+    fn verify_pointer(&self, root: &Dir) -> Result<(), RuntimePublicationStoreError> {
+        let pointer = root
+            .symlink_metadata(CURRENT_POINTER)
+            .map_err(|source| io_error("reinspect current pointer", &self.pointer_path, source))?;
+        let target = root
+            .read_link(CURRENT_POINTER)
+            .map_err(|source| io_error("reread current pointer", &self.pointer_path, source))?;
+
+        if !pointer.file_type().is_symlink()
+            || cap_snapshot(&pointer) != self.pointer_identity
+            || target != self.target
+        {
+            return Err(unsafe_path(
+                &self.pointer_path,
+                "current pointer changed during validation",
+            ));
+        }
+
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FileSnapshot {
     device: u64,
     inode: u64,
     length: u64,
     links: u64,
+    mode: u32,
     modified_seconds: i64,
     modified_nanoseconds: i64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
 }
 
 #[cfg(unix)]
@@ -1212,8 +1327,11 @@ fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        mode: metadata.mode(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
     }
 }
 
@@ -1224,8 +1342,11 @@ fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        mode: metadata.mode(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
     }
 }
 
@@ -1236,8 +1357,11 @@ fn std_snapshot(metadata: &fs::Metadata) -> FileSnapshot {
         inode: 0,
         length: metadata.len(),
         links: 1,
+        mode: 0,
         modified_seconds: 0,
         modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
     }
 }
 
@@ -1248,8 +1372,11 @@ fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
         inode: 0,
         length: metadata.len(),
         links: 1,
+        mode: 0,
         modified_seconds: 0,
         modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
     }
 }
 
@@ -1329,6 +1456,43 @@ fn verify_opened_directory(
     Ok(())
 }
 
+fn directory_snapshot(
+    directory: &Dir,
+    path: &Path,
+) -> Result<FileSnapshot, RuntimePublicationStoreError> {
+    directory
+        .dir_metadata()
+        .map(|metadata| cap_snapshot(&metadata))
+        .map_err(|source| io_error("inspect opened directory", path, source))
+}
+
+fn verify_directory_snapshot(
+    parent: &Dir,
+    name: &OsStr,
+    path: &Path,
+    directory: &Dir,
+    expected: FileSnapshot,
+    label: &str,
+) -> Result<(), RuntimePublicationStoreError> {
+    let opened = directory_snapshot(directory, path)?;
+    let current = parent
+        .symlink_metadata(name)
+        .map_err(|source| io_error("reinspect directory", path, source))?;
+
+    if current.file_type().is_symlink()
+        || !current.is_dir()
+        || opened != expected
+        || cap_snapshot(&current) != expected
+    {
+        return Err(unsafe_path(
+            path,
+            format!("{label} changed during validation"),
+        ));
+    }
+
+    Ok(())
+}
+
 fn open_verified_file(
     directory: &Dir,
     name: &OsStr,
@@ -1347,7 +1511,10 @@ fn open_verified_file(
     }
 
     let mut options = CapOpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK);
     let file = directory
         .open_with(name, &options)
         .map(cap_std::fs::File::into_std)
@@ -1441,42 +1608,200 @@ fn ensure_directory(path: &Path, reason: &str) -> Result<(), RuntimePublicationS
     Ok(())
 }
 
-fn validate_tree_shape(path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    ensure_directory(path, "runtime tree root must be a non-symlink directory")?;
+struct DirectoryObservation {
+    identity: FileSnapshot,
+    path: PathBuf,
+    relative: PathBuf,
+}
 
-    let mut entries = read_directory_paths(path)?;
-    entries.sort();
+fn validate_bound_runtime_tree(
+    root: &Dir,
+    path: &Path,
+    require_read_only: bool,
+) -> Result<(), RuntimePublicationStoreError> {
+    #[cfg(not(unix))]
+    if require_read_only {
+        return Err(RuntimePublicationStoreError::UnsupportedPlatform);
+    }
 
-    for entry in entries {
-        let metadata = fs::symlink_metadata(&entry)
-            .map_err(|source| io_error("inspect runtime tree entry", &entry, source))?;
+    let root_identity = directory_snapshot(root, path)?;
+    let mut pending = vec![(PathBuf::new(), path.to_path_buf(), 0, root_identity)];
+    let mut observed = Vec::new();
+    let mut entry_count = 0_usize;
 
-        if metadata.file_type().is_symlink() {
+    while let Some((relative, directory_path, depth, expected)) = pending.pop() {
+        let directory = open_relative_directory(root, &relative, path)?;
+        let current = directory_snapshot(&directory, &directory_path)?;
+
+        if current != expected {
             return Err(unsafe_path(
-                &entry,
-                "runtime tree must not contain symbolic links",
+                &directory_path,
+                "runtime tree directory changed during traversal",
             ));
         }
 
-        if metadata.is_dir() {
-            validate_tree_shape(&entry)?;
-        } else if metadata.is_file() {
-            #[cfg(unix)]
-            if metadata.nlink() != 1 {
+        #[cfg(unix)]
+        if require_read_only && current.mode & 0o222 != 0 {
+            return Err(unsafe_path(
+                &directory_path,
+                "runtime generation must be read-only",
+            ));
+        }
+
+        let entries = directory
+            .entries()
+            .map_err(|source| io_error("read runtime tree directory", &directory_path, source))?;
+
+        for entry in entries {
+            let name = entry
+                .map_err(|source| {
+                    io_error("read runtime tree directory entry", &directory_path, source)
+                })?
+                .file_name();
+            let entry_path = directory_path.join(&name);
+
+            entry_count = entry_count
+                .checked_add(1)
+                .ok_or_else(|| unsafe_path(path, "runtime tree entry count overflowed"))?;
+            if entry_count > RUNTIME_TREE_ENTRY_LIMIT {
                 return Err(unsafe_path(
-                    &entry,
-                    "runtime tree files must not have external hard links",
+                    path,
+                    format!("runtime tree exceeds the {RUNTIME_TREE_ENTRY_LIMIT} entry limit"),
                 ));
             }
-        } else {
+
+            let metadata = directory
+                .symlink_metadata(&name)
+                .map_err(|source| io_error("inspect runtime tree entry", &entry_path, source))?;
+
+            if metadata.file_type().is_symlink() {
+                return Err(unsafe_path(
+                    &entry_path,
+                    "runtime tree must not contain symbolic links",
+                ));
+            }
+
+            #[cfg(unix)]
+            if require_read_only && metadata.mode() & 0o222 != 0 {
+                return Err(unsafe_path(
+                    &entry_path,
+                    "runtime generation must be read-only",
+                ));
+            }
+
+            if metadata.is_dir() {
+                let child_depth = depth + 1;
+
+                if child_depth > RUNTIME_TREE_DEPTH_LIMIT {
+                    return Err(unsafe_path(
+                        &entry_path,
+                        format!(
+                            "runtime tree exceeds the {RUNTIME_TREE_DEPTH_LIMIT} directory depth limit"
+                        ),
+                    ));
+                }
+
+                let child = open_child_directory(&directory, &name, &entry_path)?;
+                let identity = directory_snapshot(&child, &entry_path)?;
+                let child_relative = relative.join(&name);
+
+                pending.push((child_relative, entry_path, child_depth, identity));
+            } else if metadata.is_file() && metadata.nlink() == 1 {
+                let (file, identity) =
+                    open_verified_file(&directory, &name, &entry_path, "runtime tree file")?;
+
+                #[cfg(unix)]
+                if require_read_only
+                    && file
+                        .metadata()
+                        .map_err(|source| {
+                            io_error("inspect runtime tree file", &entry_path, source)
+                        })?
+                        .permissions()
+                        .mode()
+                        & 0o222
+                        != 0
+                {
+                    return Err(unsafe_path(
+                        &entry_path,
+                        "runtime generation must be read-only",
+                    ));
+                }
+
+                verify_opened_file(
+                    &directory,
+                    &name,
+                    &entry_path,
+                    &file,
+                    &identity,
+                    "runtime tree file",
+                )?;
+            } else {
+                return Err(unsafe_path(
+                    &entry_path,
+                    "runtime tree entries must be single-link regular files or directories",
+                ));
+            }
+        }
+
+        observed.push(DirectoryObservation {
+            identity: expected,
+            path: directory_path,
+            relative,
+        });
+    }
+
+    for observation in observed {
+        let directory = open_relative_directory(root, &observation.relative, path)?;
+
+        if directory_snapshot(&directory, &observation.path)? != observation.identity {
             return Err(unsafe_path(
-                &entry,
-                "runtime tree entries must be regular files or directories",
+                &observation.path,
+                "runtime tree directory changed during traversal",
             ));
         }
     }
 
     Ok(())
+}
+
+fn open_relative_directory(
+    root: &Dir,
+    relative: &Path,
+    root_path: &Path,
+) -> Result<Dir, RuntimePublicationStoreError> {
+    let mut directory = root
+        .try_clone()
+        .map_err(|source| io_error("clone runtime tree root", root_path, source))?;
+    let mut path = root_path.to_path_buf();
+
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(unsafe_path(
+                &path,
+                "runtime tree path must contain only normal components",
+            ));
+        };
+
+        path.push(name);
+        directory = open_child_directory(&directory, name, &path)?;
+    }
+
+    Ok(directory)
+}
+
+fn validate_tree_shape(path: &Path) -> Result<(), RuntimePublicationStoreError> {
+    let directory = open_ambient_directory(path)?;
+    validate_bound_runtime_tree(&directory, path, false)?;
+
+    directory_sync::validate_tree(path).map_err(|error| match error {
+        directory_sync::DirectorySyncError::Unsafe { path, reason } => unsafe_path(&path, reason),
+        directory_sync::DirectorySyncError::Io {
+            operation,
+            path,
+            source,
+        } => io_error(operation, &path, source),
+    })
 }
 
 #[cfg(unix)]
@@ -1486,17 +1811,35 @@ fn freeze_child_tree(
     path: &Path,
 ) -> Result<(), RuntimePublicationStoreError> {
     let directory = open_child_directory(parent, name, path)?;
+    validate_bound_runtime_tree(&directory, path, false)?;
+    let mut entry_count = 0;
 
-    freeze_directory(&directory, path)
+    freeze_directory(&directory, path, 0, &mut entry_count)
 }
 
 #[cfg(unix)]
-fn freeze_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
+fn freeze_directory(
+    directory: &Dir,
+    path: &Path,
+    depth: usize,
+    entry_count: &mut usize,
+) -> Result<(), RuntimePublicationStoreError> {
     let mut names = read_directory_names(directory, path)?;
     names.sort();
 
     for name in names {
         let entry_path = path.join(&name);
+        *entry_count = entry_count
+            .checked_add(1)
+            .ok_or_else(|| unsafe_path(path, "runtime tree entry count overflowed"))?;
+
+        if *entry_count > RUNTIME_TREE_ENTRY_LIMIT {
+            return Err(unsafe_path(
+                path,
+                format!("runtime tree exceeds the {RUNTIME_TREE_ENTRY_LIMIT} entry limit"),
+            ));
+        }
+
         let metadata = directory
             .symlink_metadata(&name)
             .map_err(|source| io_error("inspect runtime tree entry", &entry_path, source))?;
@@ -1509,8 +1852,19 @@ fn freeze_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicati
         }
 
         if metadata.is_dir() {
+            let child_depth = depth + 1;
+
+            if child_depth > RUNTIME_TREE_DEPTH_LIMIT {
+                return Err(unsafe_path(
+                    &entry_path,
+                    format!(
+                        "runtime tree exceeds the {RUNTIME_TREE_DEPTH_LIMIT} directory depth limit"
+                    ),
+                ));
+            }
+
             let child = open_child_directory(directory, &name, &entry_path)?;
-            freeze_directory(&child, &entry_path)?;
+            freeze_directory(&child, &entry_path, child_depth, entry_count)?;
         } else if metadata.is_file() && metadata.nlink() == 1 {
             let (file, identity) =
                 open_verified_file(directory, &name, &entry_path, "runtime tree file")?;
@@ -1574,23 +1928,17 @@ fn freeze_child_tree(
 
 #[cfg(unix)]
 fn validate_tree_frozen(path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    let metadata = fs::symlink_metadata(path)
-        .map_err(|source| io_error("inspect frozen runtime tree", path, source))?;
+    let directory = open_ambient_directory(path)?;
+    validate_bound_runtime_tree(&directory, path, true)?;
 
-    if metadata.file_type().is_symlink()
-        || metadata.permissions().mode() & 0o222 != 0
-        || (!metadata.is_dir() && !metadata.is_file())
-    {
-        return Err(unsafe_path(path, "runtime generation must be read-only"));
-    }
-
-    if metadata.is_dir() {
-        for entry in read_directory_paths(path)? {
-            validate_tree_frozen(&entry)?;
-        }
-    }
-
-    Ok(())
+    directory_sync::validate_read_only_tree(path).map_err(|error| match error {
+        directory_sync::DirectorySyncError::Unsafe { path, reason } => unsafe_path(&path, reason),
+        directory_sync::DirectorySyncError::Io {
+            operation,
+            path,
+            source,
+        } => io_error(operation, &path, source),
+    })
 }
 
 #[cfg(not(unix))]
@@ -1599,23 +1947,17 @@ fn validate_tree_frozen(_path: &Path) -> Result<(), RuntimePublicationStoreError
 }
 
 fn sync_tree(path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    validate_tree_shape(path)?;
+    let directory = open_ambient_directory(path)?;
+    validate_bound_runtime_tree(&directory, path, false)?;
 
-    let mut entries = read_directory_paths(path)?;
-    entries.sort();
-
-    for entry in entries {
-        let metadata = fs::symlink_metadata(&entry)
-            .map_err(|source| io_error("inspect runtime tree entry", &entry, source))?;
-
-        if metadata.is_dir() {
-            sync_tree(&entry)?;
-        } else {
-            sync_file(&entry)?;
-        }
-    }
-
-    sync_directory(path)
+    directory_sync::sync_tree(path).map_err(|error| match error {
+        directory_sync::DirectorySyncError::Unsafe { path, reason } => unsafe_path(&path, reason),
+        directory_sync::DirectorySyncError::Io {
+            operation,
+            path,
+            source,
+        } => io_error(operation, &path, source),
+    })
 }
 
 fn open_lock_file(
@@ -1680,18 +2022,6 @@ fn open_lock_file(
     }
 }
 
-fn sync_file(path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    File::open(path)
-        .and_then(|file| file.sync_all())
-        .map_err(|source| io_error("sync file", path, source))
-}
-
-fn sync_directory(path: &Path) -> Result<(), RuntimePublicationStoreError> {
-    File::open(path)
-        .and_then(|directory| directory.sync_all())
-        .map_err(|source| io_error("sync directory", path, source))
-}
-
 fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublicationStoreError> {
     directory
         .try_clone()
@@ -1700,30 +2030,31 @@ fn sync_cap_directory(directory: &Dir, path: &Path) -> Result<(), RuntimePublica
         .map_err(|source| io_error("sync directory", path, source))
 }
 
-fn read_directory_paths(path: &Path) -> Result<Vec<PathBuf>, RuntimePublicationStoreError> {
-    fs::read_dir(path)
-        .map_err(|source| io_error("read directory", path, source))?
-        .map(|entry| {
-            entry
-                .map(|entry| entry.path())
-                .map_err(|source| io_error("read directory entry", path, source))
-        })
-        .collect()
-}
-
 fn read_directory_names(
     directory: &Dir,
     path: &Path,
 ) -> Result<Vec<OsString>, RuntimePublicationStoreError> {
-    directory
+    let mut names = Vec::new();
+    let entries = directory
         .entries()
-        .map_err(|source| io_error("read directory", path, source))?
-        .map(|entry| {
+        .map_err(|source| io_error("read directory", path, source))?;
+
+    for entry in entries {
+        if names.len() == RUNTIME_TREE_ENTRY_LIMIT {
+            return Err(unsafe_path(
+                path,
+                format!("managed directory exceeds the {RUNTIME_TREE_ENTRY_LIMIT} entry limit"),
+            ));
+        }
+
+        names.push(
             entry
-                .map(|entry| entry.file_name())
-                .map_err(|source| io_error("read directory entry", path, source))
-        })
-        .collect()
+                .map_err(|source| io_error("read directory entry", path, source))?
+                .file_name(),
+        );
+    }
+
+    Ok(names)
 }
 
 fn path_exists(path: &Path) -> Result<bool, RuntimePublicationStoreError> {

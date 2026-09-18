@@ -9,7 +9,7 @@ use tempfile::tempdir;
 
 #[test]
 fn execution_policy_exposes_bounded_facade_owned_controls() {
-    let cancellation = StaticPhpCliBootstrapCancellation::new();
+    let cancellation = StaticPhpCliBootstrapCancellation::default();
     let execution = StaticPhpCliBootstrapExecution::new(
         Duration::from_secs(30),
         Duration::from_secs(300),

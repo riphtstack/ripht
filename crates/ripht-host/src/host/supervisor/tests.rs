@@ -11,19 +11,19 @@ use super::{
     RETAINED_RETRY_DELAY, SlotEventContext, SpawnIntent, StopIntent, Supervisor, SupervisorRuntime,
     cleanup_bootstrap_children, finalize_shutdown_lifecycle, flush_pending_spawns,
     handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
-    send_stop,
+    send_stop, test_snapshot_origin,
 };
 use crate::access::ObserverLease;
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
 use crate::host::{
-    AdmissionCapacity, AdmissionCommand, BackgroundFailures, ShutdownCompletion, ShutdownOutcome,
-    TraceConfiguration, TraceSelection, Work,
+    AdmissionCapacity, AdmissionCommand, BackgroundFailures, MaintenanceWake, ShutdownCompletion,
+    ShutdownOutcome, TraceConfiguration, TraceSelection, Work,
 };
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
 use crate::status::HostSnapshotPublication;
 use crate::{
-    ExitAction, FactPublisher, HostSnapshot, HostSnapshotRevision, HostSnapshotUnavailable, Job,
+    ExitAction, FactPublisher, HostSnapshot, HostSnapshotCursor, HostSnapshotUnavailable, Job,
     Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
     WorkerMemoryPolicy, WorkerPool, WorkerState, fact_channel,
 };
@@ -38,7 +38,7 @@ fn test_fact_publisher() -> FactPublisher {
 }
 
 fn test_background_failures() -> BackgroundFailures {
-    let (maintenance, _receiver) = mpsc::unbounded_channel();
+    let (maintenance, _receiver) = MaintenanceWake::channel();
     BackgroundFailures::new(maintenance)
 }
 
@@ -275,7 +275,7 @@ fn deadline_runtime(
     pool: WorkerPool<Work<()>>,
 ) -> (SupervisorRuntime<(), ()>, DeadlineSenders) {
     let (admission, admission_rx) = mpsc::unbounded_channel();
-    let (maintenance, maintenance_rx) = mpsc::unbounded_channel();
+    let (maintenance, maintenance_rx) = MaintenanceWake::channel();
     let background_failures = BackgroundFailures::new(maintenance.clone());
     let (control, control_rx) = mpsc::channel(1);
     let (events, event_rx) = mpsc::channel(1);
@@ -295,6 +295,7 @@ fn deadline_runtime(
         status_tx,
         facts: test_fact_publisher(),
         background_failures,
+        snapshot_origin: test_snapshot_origin(),
         capacity: AdmissionCapacity::new(1),
         slots: BTreeMap::new(),
         trace_configurators: BTreeMap::new(),
@@ -334,7 +335,7 @@ fn deadline_runtime(
 
 struct DeadlineSenders {
     _admission: mpsc::UnboundedSender<AdmissionCommand<()>>,
-    maintenance: mpsc::UnboundedSender<()>,
+    maintenance: MaintenanceWake,
     _control: mpsc::Sender<ControlCommand>,
     _events: mpsc::Sender<SlotEvent<()>>,
 }
@@ -379,6 +380,7 @@ fn unchanged_status_is_not_published() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
+        test_snapshot_origin(),
     );
 
     assert!(!status.has_changed().expect("status channel"));
@@ -396,37 +398,66 @@ fn first_complete_status_uses_initial_revision() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
+        test_snapshot_origin(),
     );
 
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
         panic!("first complete snapshot was not published");
     };
-    assert_eq!(snapshot.revision(), HostSnapshotRevision::INITIAL);
+    assert_eq!(snapshot.cursor().revision(), 1);
 }
 
 #[test]
 fn background_failure_commits_in_the_next_snapshot_revision() {
     let pool = WorkerPool::<()>::from_fixed(test_config()).expect("fixed pool");
-    let (maintenance, mut maintenance_rx) = mpsc::unbounded_channel();
+    let (maintenance, mut maintenance_rx) = MaintenanceWake::channel();
     let failures = BackgroundFailures::new(maintenance);
     let (status_tx, status) = watch::channel(host_status(&pool));
 
     assert!(failures.record());
     assert_eq!(maintenance_rx.try_recv(), Ok(()));
-    publish_status_if_changed(&status_tx, &test_fact_publisher(), &pool, &failures);
+    publish_status_if_changed(
+        &status_tx,
+        &test_fact_publisher(),
+        &pool,
+        &failures,
+        test_snapshot_origin(),
+    );
 
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
         panic!("complete snapshot was not published");
     };
-    assert_eq!(snapshot.revision().get(), 2);
+    assert_eq!(snapshot.cursor().revision(), 2);
     assert_eq!(snapshot.background_failures(), 1);
+}
+
+#[test]
+fn maintenance_wakes_coalesce_while_failure_state_remains_durable() {
+    let (maintenance, mut maintenance_rx) = MaintenanceWake::channel();
+    let failures = BackgroundFailures::new(maintenance);
+
+    for _ in 0..100_000 {
+        assert!(failures.record());
+    }
+
+    assert_eq!(failures.count(), 100_000);
+    assert_eq!(maintenance_rx.try_recv(), Ok(()));
+    assert_eq!(
+        maintenance_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    assert!(failures.record());
+    assert_eq!(maintenance_rx.try_recv(), Ok(()));
+    assert_eq!(failures.count(), 100_001);
 }
 
 #[test]
 fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
     let mut pool = WorkerPool::<()>::from_fixed(test_config()).expect("fixed pool");
+    let exhausted_cursor = HostSnapshotCursor::maximum(test_snapshot_origin());
     let exhausted = HostSnapshot::new(
-        HostSnapshotRevision::MAX,
+        exhausted_cursor.clone(),
         ShutdownPhase::Running,
         pool.status().cloned().collect(),
         pool.queued(),
@@ -442,11 +473,14 @@ fn revision_exhaustion_replaces_the_cached_snapshot_with_a_typed_failure() {
         &test_fact_publisher(),
         &pool,
         &test_background_failures(),
+        test_snapshot_origin(),
     );
 
     assert_eq!(
         *status.borrow(),
-        HostSnapshotPublication::Unavailable(HostSnapshotUnavailable::RevisionExhausted)
+        HostSnapshotPublication::Unavailable(HostSnapshotUnavailable::RevisionExhausted {
+            last_complete: exhausted_cursor,
+        })
     );
 }
 
@@ -459,7 +493,13 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
     let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::new(42).expect("pid"));
 
     pool.mark_ready(identity).expect("ready worker");
-    publish_status_if_changed(&status_tx, &facts, &pool, &test_background_failures());
+    publish_status_if_changed(
+        &status_tx,
+        &facts,
+        &pool,
+        &test_background_failures(),
+        test_snapshot_origin(),
+    );
     let worker = match subscriber.try_receive().expect("worker fact") {
         crate::HostFact::WorkerChanged(worker) => worker,
         fact => panic!("unexpected fact: {fact:?}"),
@@ -468,7 +508,13 @@ fn changed_worker_and_shutdown_facts_follow_supervisor_order() {
 
     pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("graceful shutdown"))
         .expect("shutdown");
-    publish_status_if_changed(&status_tx, &facts, &pool, &test_background_failures());
+    publish_status_if_changed(
+        &status_tx,
+        &facts,
+        &pool,
+        &test_background_failures(),
+        test_snapshot_origin(),
+    );
 
     assert!(matches!(
         subscriber.try_receive(),
@@ -502,7 +548,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         .with_process_fault_control(&faults);
     let pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
     let (admission_tx, admission_rx) = mpsc::unbounded_channel();
-    let (_maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
+    let (_maintenance_tx, maintenance_rx) = MaintenanceWake::channel();
     let (control_tx, control_rx) = mpsc::channel(1);
     let (status_tx, _status_rx) = watch::channel(host_status(&pool));
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -519,6 +565,7 @@ async fn startup_error_is_prompt_while_supervisor_retains_cleanup_ownership() {
         capacity: AdmissionCapacity::new(2),
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
+        snapshot_origin: test_snapshot_origin(),
     };
     let task = tokio::spawn(supervisor.launch());
 
@@ -575,7 +622,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
     let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
     pool.mark_ready(identity).expect("ready worker");
     let (admission, admission_rx) = mpsc::unbounded_channel();
-    let (_maintenance, maintenance_rx) = mpsc::unbounded_channel();
+    let (_maintenance, maintenance_rx) = MaintenanceWake::channel();
     let (control, control_rx) = mpsc::channel(2);
     let (status_tx, mut status) = watch::channel(host_status(&pool));
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -593,6 +640,7 @@ async fn dropped_ready_receiver_uses_runtime_transition_and_reaps_with_channels_
         capacity: AdmissionCapacity::new(2),
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
+        snapshot_origin: test_snapshot_origin(),
     };
     let task = tokio::spawn(supervisor.launch_slot_runtime(BTreeMap::from([(0, child)])));
 
@@ -639,7 +687,7 @@ struct TestRuntimeFixture {
     runtime: SupervisorRuntime<(), ()>,
     control: mpsc::Sender<ControlCommand>,
     admission: mpsc::UnboundedSender<AdmissionCommand<()>>,
-    _maintenance: mpsc::UnboundedSender<()>,
+    _maintenance: MaintenanceWake,
     status: watch::Receiver<HostSnapshotPublication>,
     aborts: Vec<tokio::task::AbortHandle>,
 }
@@ -706,7 +754,7 @@ fn runtime_with_real_children(
     }
     drop(event_tx);
     let (admission_tx, admission_rx) = mpsc::unbounded_channel();
-    let (maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
+    let (maintenance_tx, maintenance_rx) = MaintenanceWake::channel();
     let (control_tx, control_rx) = mpsc::channel(8);
     let (status_tx, status_rx) = watch::channel(host_status(&pool));
     let runtime = SupervisorRuntime {
@@ -724,6 +772,7 @@ fn runtime_with_real_children(
         status_tx,
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
+        snapshot_origin: test_snapshot_origin(),
         capacity: AdmissionCapacity::new(count.get() as usize + 1),
         slots,
         trace_configurators: BTreeMap::new(),
@@ -780,7 +829,7 @@ async fn runtime_without_deadlines_stays_quiescent_until_explicit_wake() {
         started + Duration::from_secs(10)
     );
 
-    senders.maintenance.send(()).expect("maintenance wake");
+    senders.maintenance.notify();
     receive.await;
 }
 
@@ -1662,7 +1711,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
     };
 
     let (_admission_tx, admission_rx) = mpsc::unbounded_channel();
-    let (_maintenance_tx, maintenance_rx) = mpsc::unbounded_channel();
+    let (_maintenance_tx, maintenance_rx) = MaintenanceWake::channel();
     let (_control_tx, control_rx) = mpsc::channel(1);
     let (_event_tx, event_rx) = mpsc::channel(1);
     let (status_tx, _status_rx) = watch::channel(host_status(&pool));
@@ -1681,6 +1730,7 @@ async fn matching_spawn_rejection_reconciles_different_live_generation() {
         status_tx,
         facts: test_fact_publisher(),
         background_failures: test_background_failures(),
+        snapshot_origin: test_snapshot_origin(),
         capacity: AdmissionCapacity::new(1),
         slots,
         trace_configurators: BTreeMap::new(),
@@ -1831,6 +1881,7 @@ async fn exact_worker_exit_fact_precedes_the_resulting_status_fact() {
         &runtime.facts,
         &runtime.pool,
         &runtime.background_failures,
+        runtime.snapshot_origin,
     );
 
     assert_eq!(
@@ -1863,6 +1914,7 @@ fn cleanup_worker_exit_fact_precedes_the_resulting_status_fact() {
         &runtime.facts,
         &runtime.pool,
         &runtime.background_failures,
+        runtime.snapshot_origin,
     );
 
     assert_eq!(
@@ -2213,7 +2265,7 @@ async fn terminal_snapshot_seals_the_background_failure_aggregate() {
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
         panic!("terminal snapshot was not published");
     };
-    let revision = snapshot.revision();
+    let cursor = snapshot.cursor().clone();
     assert_eq!(snapshot.phase(), ShutdownPhase::Stopped);
     assert!(snapshot.state().is_terminal());
     assert_eq!(snapshot.background_failures(), 1);
@@ -2224,11 +2276,12 @@ async fn terminal_snapshot_seals_the_background_failure_aggregate() {
         &runtime.facts,
         &runtime.pool,
         &runtime.background_failures,
+        runtime.snapshot_origin,
     );
     let HostSnapshotPublication::Snapshot(snapshot) = &*status.borrow() else {
         panic!("terminal snapshot was not preserved");
     };
-    assert_eq!(snapshot.revision(), revision);
+    assert_eq!(snapshot.cursor(), &cursor);
     assert_eq!(snapshot.background_failures(), 1);
 }
 

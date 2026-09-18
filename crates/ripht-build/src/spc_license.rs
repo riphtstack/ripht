@@ -9,23 +9,27 @@ use std::path::{Path, PathBuf};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
+use cap_std::fs::OpenOptionsExt as _;
 use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions as CapOpenOptions};
 use ripht_runtime_manifest::{
     LicenseBundleError, LicenseManifestCreateError, RuntimeLicenseEntry, RuntimeLicenseManifest,
     RuntimeProfileError, RuntimeProfileMetadata,
 };
-use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
     RuntimeBuildLock, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-    RuntimePublicationInputsError, directory_sync::open_syncable_directory,
-    validate_runtime_publication_inputs,
+    RuntimePublicationInputsError, directory_sync, validate_runtime_publication_inputs,
 };
 
 const SUMMARY_FILE: &str = "SUMMARY.json";
+const MAX_SUMMARY_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_SUMMARY_ARTIFACTS: usize = 4_096;
+const MAX_NOTICE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_NOTICE_SET_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Imports one Static PHP CLI license export into a validated notice bundle.
 ///
@@ -42,7 +46,12 @@ pub fn ingest_static_php_cli_licenses(
     let provider = open_directory(provider_license_root)?;
 
     let summary_path = provider_license_root.join(SUMMARY_FILE);
-    let summary_bytes = read_verified_file(&provider, SUMMARY_FILE.as_ref(), &summary_path)?;
+    let summary_bytes = read_verified_file(
+        &provider,
+        SUMMARY_FILE.as_ref(),
+        &summary_path,
+        MAX_SUMMARY_BYTES,
+    )?;
     let summary: ProviderLicenseSummary =
         serde_json::from_slice(&summary_bytes).map_err(|source| {
             StaticPhpCliLicenseError::InvalidSummary {
@@ -208,6 +217,9 @@ fn open_notices(
             if metadata.len() == 0 {
                 return Err(StaticPhpCliLicenseError::EmptyNotice { path });
             }
+            if metadata.len() > MAX_NOTICE_BYTES {
+                return Err(StaticPhpCliLicenseError::NoticeTooLarge { path });
+            }
 
             Ok(OpenedNotice {
                 directory: directory
@@ -266,51 +278,57 @@ fn copy_notices(
     destination_path: &Path,
     notices: Vec<OpenedNotice>,
 ) -> Result<Vec<RuntimeLicenseEntry>, StaticPhpCliLicenseError> {
-    notices
-        .into_iter()
-        .map(|mut notice| {
-            let path = destination_path.join(&notice.filename);
-            let mut options = CapOpenOptions::new();
-            options
-                .create_new(true)
-                .write(true)
-                .follow(FollowSymlinks::No);
-            let mut output = destination
-                .open_with(&notice.filename, &options)
-                .map(cap_std::fs::File::into_std)
-                .map_err(|source| io_error("create", &path, source))?;
-            let mut digest = Sha256::new();
-            let mut bytes = 0_u64;
-            let mut buffer = [0_u8; 16 * 1024];
+    let mut entries = Vec::with_capacity(notices.len());
+    let mut total_bytes = 0_u64;
+    for mut notice in notices {
+        let path = destination_path.join(&notice.filename);
+        let mut options = CapOpenOptions::new();
+        options
+            .create_new(true)
+            .write(true)
+            .follow(FollowSymlinks::No);
+        let mut output = destination
+            .open_with(&notice.filename, &options)
+            .map(cap_std::fs::File::into_std)
+            .map_err(|source| io_error("create", &path, source))?;
+        let mut digest = Sha256::new();
+        let mut bytes = 0_u64;
+        let mut buffer = [0_u8; 16 * 1024];
 
-            loop {
-                let read = notice
-                    .file
-                    .read(&mut buffer)
-                    .map_err(|source| io_error("read", notice.path(), source))?;
-                if read == 0 {
-                    break;
-                }
-                output
-                    .write_all(&buffer[..read])
-                    .map_err(|source| io_error("write", &path, source))?;
-                digest.update(&buffer[..read]);
-                bytes = bytes.checked_add(read as u64).ok_or_else(|| {
-                    StaticPhpCliLicenseError::NoticeTooLarge { path: path.clone() }
-                })?;
+        loop {
+            let read = notice
+                .file
+                .read(&mut buffer)
+                .map_err(|source| io_error("read", notice.path(), source))?;
+            if read == 0 {
+                break;
             }
-
-            if bytes == 0 {
-                return Err(StaticPhpCliLicenseError::EmptyNotice {
-                    path: notice.path().to_path_buf(),
-                });
-            }
-
             output
-                .sync_all()
-                .map_err(|source| io_error("sync", &path, source))?;
-            notice.verify_unchanged()?;
+                .write_all(&buffer[..read])
+                .map_err(|source| io_error("write", &path, source))?;
+            digest.update(&buffer[..read]);
+            bytes = bytes
+                .checked_add(read as u64)
+                .ok_or_else(|| StaticPhpCliLicenseError::NoticeTooLarge { path: path.clone() })?;
+            if bytes > MAX_NOTICE_BYTES {
+                return Err(StaticPhpCliLicenseError::NoticeTooLarge { path });
+            }
+        }
 
+        if bytes == 0 {
+            return Err(StaticPhpCliLicenseError::EmptyNotice {
+                path: notice.path().to_path_buf(),
+            });
+        }
+
+        output
+            .sync_all()
+            .map_err(|source| io_error("sync", &path, source))?;
+        notice.verify_unchanged()?;
+
+        total_bytes = add_notice_bytes(total_bytes, bytes, MAX_NOTICE_SET_BYTES)?;
+
+        entries.push(
             RuntimeLicenseEntry::new(
                 notice.artifact,
                 notice.license,
@@ -319,9 +337,22 @@ fn copy_notices(
             )
             .map_err(|source| {
                 StaticPhpCliLicenseError::Manifest(LicenseManifestCreateError::Manifest(source))
-            })
-        })
-        .collect()
+            })?,
+        );
+    }
+
+    Ok(entries)
+}
+
+fn add_notice_bytes(total: u64, notice: u64, limit: u64) -> Result<u64, StaticPhpCliLicenseError> {
+    let total = total
+        .checked_add(notice)
+        .ok_or(StaticPhpCliLicenseError::NoticeSetTooLarge { limit })?;
+    if total > limit {
+        return Err(StaticPhpCliLicenseError::NoticeSetTooLarge { limit });
+    }
+
+    Ok(total)
 }
 
 fn validate_destination(
@@ -411,11 +442,27 @@ fn read_verified_file(
     directory: &Dir,
     name: &OsStr,
     path: &Path,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, StaticPhpCliLicenseError> {
     let (mut file, before) = open_verified_file(directory, name, path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    if before.length > max_bytes {
+        return Err(StaticPhpCliLicenseError::SummaryTooLarge {
+            path: path.to_path_buf(),
+            limit: max_bytes,
+        });
+    }
+    let capacity = usize::try_from(before.length).unwrap_or(usize::MAX);
+    let mut bytes = Vec::with_capacity(capacity);
+    Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
         .map_err(|source| io_error("read", path, source))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(StaticPhpCliLicenseError::SummaryTooLarge {
+            path: path.to_path_buf(),
+            limit: max_bytes,
+        });
+    }
     verify_opened_file(directory, name, path, &file, &before)?;
 
     Ok(bytes)
@@ -436,7 +483,10 @@ fn open_verified_file(
     }
 
     let mut options = CapOpenOptions::new();
-    options.read(true).follow(FollowSymlinks::No);
+    options
+        .read(true)
+        .follow(FollowSymlinks::No)
+        .custom_flags(libc::O_NONBLOCK);
     let file = directory
         .open_with(name, &options)
         .map(cap_std::fs::File::into_std)
@@ -483,8 +533,11 @@ struct FileSnapshot {
     inode: u64,
     length: u64,
     links: u64,
+    mode: u32,
     modified_seconds: i64,
     modified_nanoseconds: i64,
+    changed_seconds: i64,
+    changed_nanoseconds: i64,
 }
 
 #[cfg(unix)]
@@ -496,8 +549,11 @@ fn snapshot(metadata: &Metadata) -> FileSnapshot {
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        mode: metadata.mode(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
     }
 }
 
@@ -508,8 +564,11 @@ fn cap_snapshot(metadata: &CapMetadata) -> FileSnapshot {
         inode: metadata.ino(),
         length: metadata.len(),
         links: metadata.nlink(),
+        mode: metadata.mode(),
         modified_seconds: metadata.mtime(),
         modified_nanoseconds: metadata.mtime_nsec(),
+        changed_seconds: metadata.ctime(),
+        changed_nanoseconds: metadata.ctime_nsec(),
     }
 }
 
@@ -520,8 +579,11 @@ fn snapshot(_metadata: &Metadata) -> FileSnapshot {
         inode: 0,
         length: 0,
         links: 0,
+        mode: 0,
         modified_seconds: 0,
         modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
     }
 }
 
@@ -532,8 +594,11 @@ fn cap_snapshot(_metadata: &CapMetadata) -> FileSnapshot {
         inode: 0,
         length: 0,
         links: 0,
+        mode: 0,
         modified_seconds: 0,
         modified_nanoseconds: 0,
+        changed_seconds: 0,
+        changed_nanoseconds: 0,
     }
 }
 
@@ -569,32 +634,16 @@ fn same_file(_left: &Metadata, _right: &Metadata) -> bool {
 }
 
 fn sync_directory(directory: &Dir, path: &Path) -> Result<(), StaticPhpCliLicenseError> {
-    let expected = directory_snapshot(directory, path)?;
-    let opened =
-        open_syncable_directory(path).map_err(|source| io_error("open for sync", path, source))?;
-    let opened_snapshot = opened
-        .metadata()
-        .map(|metadata| snapshot(&metadata))
-        .map_err(|source| io_error("inspect for sync", path, source))?;
-    if !same_identity(&expected, &opened_snapshot) {
-        return Err(StaticPhpCliLicenseError::UnsafeProviderPath {
-            path: path.to_path_buf(),
-        });
-    }
-    opened
-        .sync_all()
-        .map_err(|source| io_error("sync", path, source))?;
-
-    let current = open_syncable_directory(path)
-        .and_then(|file| file.metadata())
-        .map(|metadata| snapshot(&metadata))
-        .map_err(|source| io_error("revalidate after sync", path, source))?;
-    if !same_identity(&expected, &current) {
-        return Err(StaticPhpCliLicenseError::UnsafeProviderPath {
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(())
+    directory_sync::sync_directory(directory, path).map_err(|error| match error {
+        directory_sync::DirectorySyncError::Unsafe { path, .. } => {
+            StaticPhpCliLicenseError::UnsafeProviderPath { path }
+        }
+        directory_sync::DirectorySyncError::Io {
+            operation,
+            path,
+            source,
+        } => io_error(operation, &path, source),
+    })
 }
 
 fn io_error(operation: &'static str, path: &Path, source: io::Error) -> StaticPhpCliLicenseError {
@@ -677,17 +726,10 @@ impl DestinationGuard {
 
 impl Drop for DestinationGuard {
     fn drop(&mut self) {
-        let unchanged = self
-            .parent
-            .symlink_metadata(&self.name)
-            .is_ok_and(|current| {
-                current.is_dir()
-                    && !current.file_type().is_symlink()
-                    && same_identity(&self.identity, &cap_snapshot(&current))
-            });
-
-        if self.remove && unchanged {
-            let _ = self.parent.remove_dir_all(&self.name);
+        if self.remove
+            && let Ok(directory) = self.directory.try_clone()
+        {
+            let _ = directory.remove_open_dir_all();
         }
     }
 }
@@ -724,8 +766,14 @@ impl<'de> Visitor<'de> for SummaryArtifactsVisitor {
     where
         A: MapAccess<'de>,
     {
-        let mut artifacts = Vec::with_capacity(map.size_hint().unwrap_or(0));
+        let mut artifacts =
+            Vec::with_capacity(map.size_hint().unwrap_or(0).min(MAX_SUMMARY_ARTIFACTS));
         while let Some(entry) = map.next_entry()? {
+            if artifacts.len() == MAX_SUMMARY_ARTIFACTS {
+                return Err(A::Error::custom(format_args!(
+                    "Static PHP CLI license summary exceeds {MAX_SUMMARY_ARTIFACTS} artifacts"
+                )));
+            }
             artifacts.push(entry);
         }
         Ok(SummaryArtifacts(artifacts))
@@ -771,6 +819,14 @@ pub enum StaticPhpCliLicenseError {
         /// JSON decoding failure.
         #[source]
         source: serde_json::Error,
+    },
+    /// The provider summary exceeds the supported input bound.
+    #[error("Static PHP CLI license summary exceeds {limit} bytes: {path}")]
+    SummaryTooLarge {
+        /// Oversized summary path.
+        path: PathBuf,
+        /// Maximum accepted byte length.
+        limit: u64,
     },
     /// An artifact occurs more than once in the provider summary.
     #[error("duplicate Static PHP CLI license artifact {artifact:?}")]
@@ -826,11 +882,17 @@ pub enum StaticPhpCliLicenseError {
         /// Empty notice path.
         path: PathBuf,
     },
-    /// A notice length cannot be represented.
+    /// A notice exceeds the supported input bound.
     #[error("Static PHP CLI notice is too large: {path}")]
     NoticeTooLarge {
         /// Oversized notice path.
         path: PathBuf,
+    },
+    /// All notices together exceed the supported input bound.
+    #[error("Static PHP CLI notices exceed {limit} bytes in total")]
+    NoticeSetTooLarge {
+        /// Maximum accepted total byte length.
+        limit: u64,
     },
     /// The clean destination already exists.
     #[error("runtime notice destination already exists: {path}")]
@@ -862,6 +924,13 @@ pub enum StaticPhpCliLicenseError {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::ffi::CString;
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
     use cap_std::ambient_authority;
     use tempfile::tempdir;
 
@@ -882,6 +951,137 @@ mod tests {
         assert!(matches!(
             error,
             StaticPhpCliLicenseError::UnsafeProviderPath { .. }
+        ));
+    }
+
+    #[test]
+    fn destination_cleanup_removes_the_opened_directory_and_preserves_replacement() {
+        let root = tempdir().unwrap();
+        let destination = root.path().join("notices");
+        let guard = create_destination(&destination).unwrap();
+        let displaced = root.path().join("displaced");
+        fs::rename(&destination, &displaced).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let marker = destination.join("marker");
+        fs::write(&marker, b"replacement").unwrap();
+
+        drop(guard);
+
+        assert_eq!(fs::read(marker).unwrap(), b"replacement");
+        assert!(!displaced.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notice_open_rejects_a_hard_link() {
+        let root = tempdir().unwrap();
+        let notice = root.path().join("php_LICENSE.txt");
+        fs::write(&notice, b"license").unwrap();
+        fs::hard_link(&notice, root.path().join("alias")).unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+
+        assert!(matches!(
+            open_verified_file(&directory, "php_LICENSE.txt".as_ref(), &notice),
+            Err(StaticPhpCliLicenseError::UnsafeProviderPath { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notice_revalidation_rejects_a_replacement() {
+        let root = tempdir().unwrap();
+        let notice = root.path().join("php_LICENSE.txt");
+        fs::write(&notice, b"original").unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let (file, snapshot) =
+            open_verified_file(&directory, "php_LICENSE.txt".as_ref(), &notice).unwrap();
+        fs::rename(&notice, root.path().join("displaced")).unwrap();
+        fs::write(&notice, b"replacement").unwrap();
+
+        assert!(matches!(
+            verify_opened_file(
+                &directory,
+                "php_LICENSE.txt".as_ref(),
+                &notice,
+                &file,
+                &snapshot,
+            ),
+            Err(StaticPhpCliLicenseError::UnsafeProviderPath { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notice_revalidation_rejects_a_mode_change() {
+        let root = tempdir().unwrap();
+        let notice = root.path().join("php_LICENSE.txt");
+        fs::write(&notice, b"original").unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+        let (file, snapshot) =
+            open_verified_file(&directory, "php_LICENSE.txt".as_ref(), &notice).unwrap();
+        fs::set_permissions(&notice, fs::Permissions::from_mode(0o400)).unwrap();
+
+        assert!(matches!(
+            verify_opened_file(
+                &directory,
+                "php_LICENSE.txt".as_ref(),
+                &notice,
+                &file,
+                &snapshot,
+            ),
+            Err(StaticPhpCliLicenseError::UnsafeProviderPath { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn notice_open_rejects_a_fifo_without_blocking() {
+        let root = tempdir().unwrap();
+        let notice = root.path().join("php_LICENSE.txt");
+        let name = CString::new(notice.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a live, NUL-terminated path and the mode is valid.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+
+        assert!(matches!(
+            open_verified_file(&directory, "php_LICENSE.txt".as_ref(), &notice),
+            Err(StaticPhpCliLicenseError::UnsafeProviderPath { .. })
+        ));
+    }
+
+    #[test]
+    fn summary_reader_rejects_more_bytes_than_the_limit() {
+        let root = tempdir().unwrap();
+        let path = root.path().join(SUMMARY_FILE);
+        fs::write(&path, b"12345").unwrap();
+        let directory = Dir::open_ambient_dir(root.path(), ambient_authority()).unwrap();
+
+        assert!(matches!(
+            read_verified_file(&directory, SUMMARY_FILE.as_ref(), &path, 4),
+            Err(StaticPhpCliLicenseError::SummaryTooLarge { limit: 4, .. })
+        ));
+    }
+
+    #[test]
+    fn summary_parser_rejects_more_artifacts_than_the_limit() {
+        let artifacts = (0..=MAX_SUMMARY_ARTIFACTS)
+            .map(|index| format!(r#""artifact-{index}":{{"license":"test"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let summary = format!(r#"{{"artifacts":{{{artifacts}}},"summary":{{}}}}"#);
+
+        assert!(serde_json::from_str::<ProviderLicenseSummary>(&summary).is_err());
+    }
+
+    #[test]
+    fn notice_total_rejects_overflow_and_excess() {
+        assert!(matches!(
+            add_notice_bytes(u64::MAX, 1, u64::MAX),
+            Err(StaticPhpCliLicenseError::NoticeSetTooLarge { .. })
+        ));
+        assert!(matches!(
+            add_notice_bytes(4, 1, 4),
+            Err(StaticPhpCliLicenseError::NoticeSetTooLarge { limit: 4 })
         ));
     }
 }

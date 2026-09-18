@@ -164,6 +164,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     ) {
     }
     fn accepts_host_facts(
+        _: ripht::host::HostSnapshotCursor,
         _: ripht::host::RequestCompletion,
         _: ripht::host::RequestTrace,
         _: ripht::host::WorkerStatus,

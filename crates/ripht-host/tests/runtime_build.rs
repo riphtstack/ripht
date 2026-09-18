@@ -196,6 +196,7 @@ impl BuildFixture {
             StaticPhpCliPlatformInputs::MacOs {
                 compiler_sha256: "a".repeat(64),
                 sdk_sha256: "b".repeat(64),
+                compiler_rt_sha256: sha256(&fs::read(&compiler_rt).unwrap()),
                 compiler_rt,
             }
         } else {

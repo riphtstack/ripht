@@ -87,6 +87,24 @@ impl ReviewedStaticPhpCliProvider {
     pub fn micro_sha256(&self) -> &str {
         &self.micro_sha256
     }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(pin: ProviderPin) -> Self {
+        let digest = "0".repeat(64);
+        Self {
+            pin,
+            source_repository: "https://example.com/static-php-cli.git".to_string(),
+            source_commit: "1".repeat(40),
+            composer_lock_sha256: digest.clone(),
+            patch_path: "fixture.patch".to_string(),
+            patch_sha256: digest.clone(),
+            phar_sha256: digest.clone(),
+            micro_version: "fixture".to_string(),
+            micro_url: "https://example.com/micro.tar.gz".to_string(),
+            micro_archive_sha256: digest.clone(),
+            micro_sha256: digest,
+        }
+    }
 }
 
 /// Returns the reviewed Static PHP CLI provider for an exact execution target.
@@ -105,6 +123,7 @@ pub fn reviewed_static_php_cli_provider(
             found: catalog.provider,
         });
     }
+    validate_source_commit(&catalog.source.commit)?;
 
     validate_digest(
         "source.composer_lock_sha256",
@@ -191,6 +210,17 @@ fn validate_digest(field: &'static str, digest: &str) -> Result<(), ReviewedProv
     Ok(())
 }
 
+fn validate_source_commit(commit: &str) -> Result<(), ReviewedProviderError> {
+    if commit.len() != 40
+        || !commit
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    {
+        return Err(ReviewedProviderError::InvalidSourceCommit);
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalog {
@@ -255,6 +285,9 @@ pub enum ReviewedProviderError {
         /// Observed provider identifier.
         found: String,
     },
+    /// The reviewed source commit is not one exact lowercase Git object ID.
+    #[error("reviewed provider source commit is not a canonical 40-character object ID")]
+    InvalidSourceCommit,
     /// The requested target is outside the reviewed provider matrix.
     #[error("no reviewed Static PHP CLI provider exists for {target}")]
     UnsupportedTarget {
