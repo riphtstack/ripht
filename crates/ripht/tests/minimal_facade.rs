@@ -153,6 +153,9 @@ fn terminal_types_are_available_from_the_facade() {
 #[cfg(feature = "serve")]
 #[test]
 fn serving_and_worker_types_are_available_from_the_facade() {
+    #[derive(Clone, serde::Serialize)]
+    struct TestInit;
+
     fn worker_sapi_config() -> ripht::advanced::execution::SapiConfig {
         ripht::advanced::execution::SapiConfig::new()
             .function_tracing(ripht::advanced::serve::worker::trace_observer_requested())
@@ -202,6 +205,31 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::advanced::serve::worker::WorkerResponseError,
     ) {
     }
+    fn accepts_stable_server(
+        _: ripht::ServeBuilder,
+        _: ripht::RunningServer,
+        _: ripht::ServerControl,
+        _: ripht::ServeError,
+        _: ripht::ApplicationWorkerError,
+        _: ripht::ApplicationWorkerErrorKind,
+        _: ripht::ServeErrorKind,
+    ) {
+    }
+    fn accepts_stable_server_policy(
+        _: ripht::PoolConfig,
+        _: ripht::ShutdownRequest,
+        _: ripht::ShutdownOutcome,
+        _: ripht::ShutdownPhase,
+        _: ripht::TraceSelection,
+    ) {
+    }
+    fn accepts_advanced_server<I, F, A>(
+        _: ripht::advanced::serve::ServerBuilder<I, F, A>,
+        _: ripht::advanced::serve::ConfiguredServeBuilder<I>,
+        _: ripht::advanced::serve::RunningServer,
+        _: ripht::advanced::serve::ServeError,
+    ) {
+    }
 
     let _ = accepts_host;
     let _ = accepts_host_query;
@@ -213,6 +241,12 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     let _ = accepts_host_support;
     let _ = accepts_host_runtime_support;
     let _ = accepts_worker_errors;
+    let _ = accepts_stable_server;
+    let _ = accepts_stable_server_policy;
+    let _ = accepts_advanced_server::<(), fn() -> (), ()>;
+    let _ = TestInit;
+    let _ = ripht::is_worker_process as fn() -> bool;
+    let _ = ripht::run_application_worker as fn() -> Result<(), ripht::ApplicationWorkerError>;
 }
 
 #[cfg(all(feature = "serve", unix))]

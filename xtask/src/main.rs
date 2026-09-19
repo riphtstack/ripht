@@ -453,7 +453,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "serve",
             &["--no-default-features", "--features", "serve"],
-            &["ripht-app", "ripht-php-ast"],
+            &["ripht-php-ast"],
         ),
         (
             "native-functions",
@@ -521,7 +521,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         }
 
         let mut forbidden_packages = forbidden_packages.to_vec();
-        if !matches!(name, "build" | "full" | "runtime-bundle") {
+        if !matches!(name, "build" | "full" | "runtime-bundle" | "serve") {
             forbidden_packages.push("ripht-build");
         }
         assert_minimal_consumer_closure(workspace, &manifest, features, &forbidden_packages)?;

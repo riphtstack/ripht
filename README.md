@@ -186,10 +186,17 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
 | [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
-| [`native_function`](crates/ripht/examples/native_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
+| [`serve_application`](crates/ripht/examples/serve_application.rs) | Stable application serving, the standard worker entry point, status/control handles, and exact shutdown | `cargo check -p ripht --example serve_application --features serve --locked --offline` |
+| [`native_php_function`](crates/ripht/examples/native_php_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
 
 `application_plan` uses an empty-byte fixture digest. Production callers must
 derive the runtime fingerprint from their selected runtime artifacts.
+
+`serve_application` is a runtime worker entry point, not a generic launcher.
+Package that exact executable as the selected runtime generation's worker
+artifact, then invoke the packaged executable with `<app> <runtime-generation>`.
+The worker subprocess re-executes the same artifact through
+`run_application_worker()`.
 
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
 `application_plan`, `inspect_source`, `resolve_environment`, `runtime_profile`, and
@@ -240,6 +247,9 @@ owning crates.
 | `ripht::run` and `ripht::ExecutionError` | Buffered PHP execution with a typed concurrent-entry failure |
 | `ripht::Command` and `ripht::command` | Parse PHP CLI arguments, prepare a typed command, and execute it through a configured engine |
 | `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
+| `ripht::serve` | Start a validated application and runtime bundle through the standard PHP worker contract |
+| `ripht::RunningServer` and `ripht::ServerControl` | Listener address, facts, coherent status, trace selection, graceful drain, forced shutdown, and exact cleanup |
+| `ripht::is_worker_process` and `ripht::run_application_worker` | Complete the worker half of the stable serving contract before argument parsing |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
 | `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
 | `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, SAPI configuration, and native registration |
@@ -251,8 +261,8 @@ owning crates.
 | `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, and atomic generation publication |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
 | `ripht::advanced::watch` | Filesystem watchers, event batches, relative paths, and content fingerprints |
-| `ripht::advanced::serve` | Request resolution, static responses, worker pools, host lifecycle, managed services, and service endpoints |
-| `ripht::advanced::serve::worker` | Ordinary PHP worker bootstrap |
+| `ripht::advanced::serve` | Custom init payloads, adapters, request resolution, routers, worker pools, host lifecycle, managed services, and service endpoints |
+| `ripht::advanced::serve::worker` | Product-specific PHP worker bootstrap |
 | `ripht::internals::php::native` | Compatibility path to native registration internals; ordinary native hosts use `ripht::advanced::execution::native` |
 | `ripht::internals::process_events` | Checkpoint-private capability and event modules used by Consumer until the stable Process Events API lands |
 
@@ -290,7 +300,7 @@ developers building a replacement facade or adapter:
 
 | Example | What it demonstrates | Command |
 |---|---|---|
-| [`ripht/native_function`](crates/ripht/examples/native_function.rs) | Native registration through the facade's advanced execution tier | `cargo run -p ripht --example native_function --no-default-features --features native-functions --locked --offline` |
+| [`ripht/native_php_function`](crates/ripht/examples/native_php_function.rs) | Native registration through the facade's advanced execution tier | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
 | [`native_function`](crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
 | [`native_bridge`](crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
 

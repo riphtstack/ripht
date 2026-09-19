@@ -1329,6 +1329,7 @@ dependencies = [
  "ripht-php-worker",
  "ripht-runtime-manifest",
  "ripht-terminal",
+ "serde",
 ]
 
 [[package]]

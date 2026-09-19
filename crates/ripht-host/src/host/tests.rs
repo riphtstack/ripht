@@ -7,12 +7,13 @@ use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, Work, reserve_admission,
+    AdmissionCapacity, HostRuntime, PhpResponseEvent, RuntimeAdapter, ServerControl, Work,
+    reserve_admission,
 };
 use crate::status::{HostSnapshotOrigin, HostSnapshotPublication};
 use crate::{
-    HostSnapshot, ResolverConfig, RuntimeError, ServeResolver, ShutdownPhase, WorkerState,
-    WorkerStatus, fact_channel,
+    HostSnapshot, ResolverConfig, RuntimeError, ServeResolver, ShutdownPhase, ShutdownRequest,
+    WorkerState, WorkerStatus, fact_channel,
 };
 use ripht_php_protocol::{WorkerIdentity, WorkerInputFrame};
 
@@ -82,6 +83,59 @@ fn cancellation_records_state_before_coalesced_maintenance_wake() {
 }
 
 #[tokio::test]
+async fn cancelled_shutdown_caller_cannot_cancel_delivery() {
+    let initial_status = HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
+        HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
+        ShutdownPhase::Running,
+        Vec::new(),
+        0,
+        0,
+    )));
+    let (_status_tx, status) = watch::channel(initial_status);
+    let (control_tx, mut control_rx) = mpsc::channel(1);
+    let (blocked_tx, _blocked_rx) = tokio::sync::oneshot::channel();
+    control_tx
+        .try_send(super::ControlCommand::WaitStopped(blocked_tx))
+        .expect("saturate control mailbox");
+    let facts = fact_channel(NonZeroUsize::MIN)
+        .expect("test fact channel")
+        .0;
+    let control = ServerControl {
+        control: control_tx,
+        status,
+        facts,
+        listener_stop: Arc::new(std::sync::Mutex::new(None)),
+    };
+    let (listener_stop, listener_stopped) = tokio::sync::oneshot::channel();
+    let (supervisor_stop, supervisor_stopped) = tokio::sync::oneshot::channel();
+    control.attach_listener_stop(listener_stop, supervisor_stop);
+    let caller = tokio::spawn({
+        let control = control.clone();
+        async move {
+            control
+                .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+                .await
+        }
+    });
+
+    assert_eq!(
+        supervisor_stopped.await.expect("supervisor stop"),
+        super::ListenerStopReason::Control
+    );
+    listener_stopped.await.expect("listener stop");
+    caller.abort();
+    let _ = caller.await;
+    assert!(matches!(
+        control_rx.recv().await,
+        Some(super::ControlCommand::WaitStopped(_))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), control_rx.recv()).await,
+        Ok(Some(super::ControlCommand::RequestShutdown { .. }))
+    ));
+}
+
+#[tokio::test]
 async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     let temp = TempDir::new().expect("temporary project");
     let public = temp.path().join("public");
@@ -108,6 +162,9 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     let (maintenance, _maintenance_rx) = super::MaintenanceWake::channel();
     let background_failures = super::BackgroundFailures::new(maintenance.clone());
     let (control, _control_rx) = mpsc::channel(1);
+    let facts = fact_channel(NonZeroUsize::MIN)
+        .expect("test fact channel")
+        .0;
     let capacity = AdmissionCapacity::new(1);
     let frame_limit = serde_json::to_vec(&WorkerInputFrame::request(
         u64::MAX,
@@ -120,16 +177,17 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     let runtime = HostRuntime {
         resolver,
         admission,
-        control,
-        status,
+        server_control: ServerControl {
+            control,
+            status,
+            facts,
+            listener_stop: Arc::new(std::sync::Mutex::new(None)),
+        },
         capacity: Arc::clone(&capacity),
         request_timeout: Duration::from_secs(1),
         frame_limit,
         background_failures,
         maintenance,
-        facts: fact_channel(NonZeroUsize::MIN)
-            .expect("test fact channel")
-            .0,
         request_ids: AtomicU64::new(0),
         _init: Arc::new(()),
     };

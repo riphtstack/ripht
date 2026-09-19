@@ -94,6 +94,24 @@ pub mod command;
 #[cfg(feature = "run")]
 mod execution_error;
 
+#[cfg(feature = "serve")]
+mod serve;
+
+#[cfg(feature = "serve")]
+pub use serve::{
+    ApplicationWorkerError, ApplicationWorkerErrorKind, RunningServer, ServeBuilder, ServeError,
+    ServeErrorKind, ServerControl, is_worker_process, run_application_worker, serve,
+};
+
+#[cfg(feature = "serve")]
+pub use ripht_host::{
+    PoolConfig, PoolConfigBuilder, PoolConfigError, RestartPolicy, ShutdownOutcome, ShutdownPhase,
+    ShutdownRequest, ShutdownRequestError, TraceSelection, WorkerCount,
+};
+
+#[cfg(feature = "runtime-bundle")]
+pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
+
 /// Execute one PHP request and collect its buffered result.
 ///
 /// The engine must be configured and initialized before this call. For
@@ -177,7 +195,8 @@ pub mod terminal {
 #[cfg(feature = "serve")]
 pub mod host {
     pub use ripht_host::{
-        FactReceiveError, HostFact, HostSnapshot, HostSnapshotCursor, HostSnapshotState,
+        ControlSnapshot, FactReceiveError, FactSubscriber, HostFact, HostSnapshot,
+        HostSnapshotChange, HostSnapshotCursor, HostSnapshotState, HostSnapshotUnavailable,
         PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel, PhpShutdownState,
         PhpTrace, PhpTraceNode, RequestCompletion, RequestId, RequestOutcome, RequestRoute,
         RequestTrace, ShutdownPhase, WorkerExit, WorkerIdentity, WorkerState, WorkerStatus,
@@ -337,6 +356,7 @@ pub mod advanced {
     /// HTTP hosting, worker-pool, and child-service capabilities.
     #[cfg(feature = "serve")]
     pub mod serve {
+        pub use crate::serve::{ConfiguredServeBuilder, with_resolver, with_router, with_worker};
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,
             DeadlineError, DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome,
@@ -348,8 +368,9 @@ pub mod advanced {
             PhpShutdownState, PhpTrace, PhpTraceNode, PoolBuildError, PoolConfig,
             PoolConfigBuilder, PoolConfigError, PoolError, PrecompressedEncoding, ProxyNetwork,
             ProxyNetworkError, PublicRoot, RequestProjectionError, ResolverBuildError,
-            ResolverConfig, RestartPolicy, RuntimeAdapter, ServeMode, ServePlan, ServeRequest,
-            ServeResolver, SharedHostRuntime, ShutdownOutcome, ShutdownPhase, ShutdownRequest,
+            ResolverConfig, RestartPolicy, RunningServer, RuntimeAdapter, ServeError, ServeMode,
+            ServePlan, ServeRequest, ServeResolver, ServerBuilder, ServerControl,
+            SharedHostRuntime, ShutdownOutcome, ShutdownPhase, ShutdownRequest,
             ShutdownRequestError, StaticFileError, StaticPlan, StatusBody, SymlinkPolicy,
             TimeoutPhase, TraceSelection, TrustedProxies, WorkerControlAction, WorkerCount,
             WorkerExit, WorkerIdentityFacts, WorkerMemoryPolicy, WorkerMemoryPolicyError,

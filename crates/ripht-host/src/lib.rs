@@ -51,8 +51,8 @@
 //! (production pool policy).
 //!
 //! The library installs no signal handlers — SIGTERM-to-drain wiring
-//! belongs to your host process via [`HostControl`] /
-//! [`HostRuntime::shutdown`]. Await `shutdown` before dropping a runtime;
+//! belongs to your host process via [`ServerControl`] or
+//! [`HostRuntime::shutdown`]. Await `shutdown` before dropping the final handle;
 //! Rust has no async `Drop`, and dropping a shutdown future does not reap
 //! children.
 //!
@@ -79,6 +79,7 @@ mod resolver;
 mod runtime;
 #[cfg(feature = "runtime-bundle")]
 mod runtime_bundle;
+mod server;
 #[cfg(unix)]
 pub mod service_endpoint;
 mod status;
@@ -104,8 +105,8 @@ pub use facts::{RequestCompletion, RequestId, RequestOutcome, RequestRoute, Requ
 pub use forwarded::{ForwardedHeader, ProxyNetwork, ProxyNetworkError, TrustedProxies};
 pub use host::{
     HostRuntime, PhpAbortReason, PhpExecutionMessage, PhpExecutionReport, PhpMessageLevel,
-    PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter, SharedHostRuntime,
-    ShutdownOutcome, TraceSelection,
+    PhpResponseEvent, PhpShutdownState, PhpTrace, PhpTraceNode, RuntimeAdapter, ServerControl,
+    SharedHostRuntime, ShutdownOutcome, TraceSelection,
 };
 pub use http::{
     DynamicRequest, HostRouterConfig, HostRouterConfigError, StaticFileError, StatusBody,
@@ -134,6 +135,7 @@ pub use ripht_runtime_manifest::{
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
 #[cfg(feature = "runtime-bundle")]
 pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
+pub use server::{RunningServer, ServeError, ServerBuilder};
 pub use status::{
     HostSnapshot, HostSnapshotChange, HostSnapshotCursor, HostSnapshotState,
     HostSnapshotUnavailable,

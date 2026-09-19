@@ -23,7 +23,7 @@ build = ["runtime", "dep:ripht-build"]
 process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
-serve = ["run", "runtime", "process", "dep:ripht-php-worker"]
+serve = ["app", "run", "runtime", "process", "runtime-bundle", "dep:ripht-php-worker", "dep:serde"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
 native-functions = ["run", "ripht-php-sapi/serde"]
@@ -40,9 +40,20 @@ ripht-php-ast = { workspace = true, optional = true }
 ripht-php-sapi = { workspace = true, optional = true }
 ripht-php-worker = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
 
 [dev-dependencies]
+ripht-build.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+
+[[test]]
+name = "stable_serve"
+path = "tests/stable_serve.rs"
+harness = false
+required-features = ["serve"]
 
 [[example]]
 name = "discover_app"
@@ -89,5 +100,9 @@ name = "pool_policy"
 required-features = ["serve"]
 
 [[example]]
-name = "native_function"
+name = "serve_application"
+required-features = ["serve"]
+
+[[example]]
+name = "native_php_function"
 required-features = ["native-functions"]

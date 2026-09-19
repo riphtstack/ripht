@@ -16,8 +16,8 @@ use ripht::advanced::runtime::{RuntimeBundle, RuntimeError, WorkerCommand};
 use ripht::advanced::serve::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
     PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter, ServePlan,
-    ServeRequest, ServeResolver, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCount,
-    host_router, project_request, serve_router,
+    ServeRequest, ServeResolver, ServerBuilder, ShutdownOutcome, ShutdownRequest, TraceSelection,
+    WorkerCount, host_router, project_request,
 };
 use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
 use ripht::runtime::{ResolvedExtensions, RuntimeProfileMetadata};
@@ -950,20 +950,25 @@ fn run_async_serve(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(&address).await?;
-        let local_address = listener.local_addr()?;
+        let address = address.parse()?;
         let worker_count = commands.len();
-        let host = Arc::new(HostRuntime::start(config, commands, host_init(&app), resolver).await?);
-        if let Some(selection) = trace_selection {
-            host.set_trace_selection(selection).await?;
-        }
-        let router = host_router(
-            Arc::clone(&host),
+        let mut server = ServerBuilder::new(
+            address,
+            config,
+            commands,
+            host_init(&app),
+            resolver,
             || PhpAdapter,
             HostRouterConfig::new(
                 NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
             ),
         );
+        if let Some(selection) = trace_selection {
+            server = server.trace_selection(selection);
+        }
+        let server = server.start().await?;
+        let local_address = server.local_address();
+        let control = server.control();
         tracing::info!(
             target: "ripht::server",
             event = "server.ready",
@@ -976,7 +981,6 @@ fn run_async_serve(
             Some(Duration::from_secs(5)),
             Some(Duration::from_secs(10)),
         )?;
-        let shutdown_host = Arc::clone(&host);
         let shutdown = async move {
             #[cfg(unix)]
             {
@@ -992,21 +996,19 @@ fn run_async_serve(
             {
                 let _ = tokio::signal::ctrl_c().await;
             }
-
-            let _ = shutdown_host.request_shutdown(graceful_shutdown).await;
         };
-        let serve_result = serve_router(listener, router, shutdown).await;
-        if let Err(error) = serve_result {
-            let cleanup = host
-                .shutdown(ShutdownRequest::forced(Some("server failure".to_string())))
-                .await;
-            return match cleanup {
-                Ok(_) => Err(error.into()),
-                Err(cleanup) => Err(format!("{error}; host cleanup failed: {cleanup}").into()),
-            };
-        }
+        let completion = server.wait();
+        tokio::pin!(completion);
 
-        host.wait_stopped().await?;
+        tokio::select! {
+            result = &mut completion => {
+                result?;
+            }
+            () = shutdown => {
+                control.request_shutdown(graceful_shutdown).await?;
+                completion.await?;
+            }
+        }
         Ok::<_, Box<dyn Error>>(())
     })
 }

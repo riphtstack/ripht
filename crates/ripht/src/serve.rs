@@ -1,0 +1,887 @@
+//! Stable application serving over the generic host lifecycle.
+
+use std::error::Error;
+use std::fmt;
+use std::net::SocketAddr;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::Path;
+use std::sync::Arc;
+
+use ripht_app::{ApplicationPlan, PlanError};
+use ripht_host::{
+    DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RuntimeAdapter, RuntimeBundle, RuntimeBundleError, RuntimeError, ServeResolver,
+    TraceSelection, WorkerCount, project_request,
+};
+use serde::{Deserialize, Serialize};
+
+const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
+
+/// Begins serving one validated application with one validated runtime bundle.
+///
+/// The returned builder performs no I/O. Set a listener address before
+/// startup; Ripht derives the standard worker initialization from the runtime
+/// bundle.
+#[must_use]
+pub fn serve(application: ApplicationPlan, runtime: RuntimeBundle) -> ServeBuilder {
+    ServeBuilder::new(application, runtime)
+}
+
+/// Progressive configuration for one PHP HTTP server.
+pub struct ServeBuilder {
+    application: ApplicationPlan,
+    runtime: RuntimeBundle,
+    address: Option<SocketAddr>,
+    pool: PoolConfig,
+    resolver: Option<ResolverConfig>,
+    router: HostRouterConfig,
+    trace_selection: Option<TraceSelection>,
+}
+
+impl ServeBuilder {
+    fn new(application: ApplicationPlan, runtime: RuntimeBundle) -> Self {
+        Self {
+            application,
+            runtime,
+            address: None,
+            pool: PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+                .build()
+                .expect("the documented default pool policy is valid"),
+            resolver: None,
+            router: HostRouterConfig::new(
+                NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
+            ),
+            trace_selection: None,
+        }
+    }
+
+    /// Selects the TCP address that will be bound before workers start.
+    #[must_use]
+    pub fn bind(mut self, address: SocketAddr) -> Self {
+        self.address = Some(address);
+        self
+    }
+
+    /// Replaces the worker-pool policy.
+    #[must_use]
+    pub fn pool(mut self, pool: PoolConfig) -> Self {
+        self.pool = pool;
+        self
+    }
+
+    /// Selects function traces before the listener accepts traffic.
+    #[must_use]
+    pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
+        self.trace_selection = Some(selection);
+        self
+    }
+
+    /// Starts a server whose bundled worker uses Ripht's standard application
+    /// bootstrap contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed application, runtime, resolver, worker-command, or host
+    /// lifecycle failure.
+    pub async fn start(self) -> Result<RunningServer, ServeError> {
+        let init = ApplicationWorkerInit::new(self.runtime.root())?;
+        ConfiguredServeBuilder {
+            builder: self,
+            init,
+        }
+        .start()
+        .await
+    }
+}
+
+/// Standard initialization record shared by the stable host and worker.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+struct ApplicationWorkerInit {
+    runtime_root: String,
+}
+
+impl ApplicationWorkerInit {
+    fn new(runtime_root: &Path) -> Result<Self, ServeError> {
+        let runtime_root = runtime_root
+            .to_str()
+            .ok_or_else(ServeError::runtime_path_not_utf8)?
+            .to_string();
+        Ok(Self { runtime_root })
+    }
+
+    fn runtime_root(&self) -> &Path {
+        Path::new(&self.runtime_root)
+    }
+}
+
+/// Runs the standard worker half of [`serve`].
+///
+/// Call this before argument parsing when [`is_worker_process`] is true. The
+/// worker validates its own runtime bundle and executable before announcing
+/// readiness to the host.
+///
+/// # Errors
+///
+/// Returns a typed SAPI configuration or worker lifecycle failure.
+pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
+    ripht_php_sapi::RiphtSapi::configure(
+        ripht_php_sapi::SapiConfig::new()
+            .sapi_name("embed")
+            .function_tracing(ripht_php_worker::trace_observer_requested()),
+    )
+    .map_err(ApplicationWorkerError::configure)?;
+    ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
+        let bundle = RuntimeBundle::load(init.runtime_root())?;
+        let current = std::env::current_exe()?.canonicalize()?;
+        let expected = bundle
+            .root()
+            .join(bundle.metadata().artifacts().worker().as_str())
+            .canonicalize()?;
+        if current != expected {
+            return Err(ApplicationWorkerBootstrapError::ExecutableMismatch {
+                expected,
+                actual: current,
+            });
+        }
+        let metadata = bundle.metadata();
+        let extensions = metadata
+            .extensions()
+            .iter()
+            .map(|extension| extension.name().to_string())
+            .collect();
+        let runtime = ripht_php_worker::WorkerRuntimeIdentity::try_new(
+            metadata.runtime_fingerprint(),
+            metadata.php_version(),
+            extensions,
+        )?;
+
+        Ok(ripht_php_worker::WorkerEngine {
+            sapi: ripht_php_sapi::RiphtSapi::instance(),
+            runtime,
+        })
+    })
+    .serve()
+    .map_err(ApplicationWorkerError::worker)
+}
+
+/// Reports whether this process was launched as a Ripht worker.
+#[must_use]
+pub fn is_worker_process() -> bool {
+    ripht_php_worker::is_worker_process()
+}
+
+/// A serve builder with an explicit worker initialization contract.
+pub struct ConfiguredServeBuilder<I> {
+    builder: ServeBuilder,
+    init: I,
+}
+
+/// Replaces the standard worker initialization record for a custom worker.
+#[must_use]
+pub fn with_worker<I>(builder: ServeBuilder, init: I) -> ConfiguredServeBuilder<I>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+{
+    ConfiguredServeBuilder { builder, init }
+}
+
+impl<I> ConfiguredServeBuilder<I>
+where
+    I: Clone + Serialize + Send + Sync + 'static,
+{
+    /// Binds the listener, starts workers, installs trace selection, and then
+    /// begins accepting requests.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed application, runtime, resolver, worker-command, or host
+    /// lifecycle failure. The delegated host transaction reaps every worker
+    /// before returning a failure that follows worker startup.
+    pub async fn start(self) -> Result<RunningServer, ServeError> {
+        let ServeBuilder {
+            application,
+            runtime,
+            address,
+            pool,
+            resolver,
+            router,
+            trace_selection,
+        } = self.builder;
+
+        validate_runtime_identity(&application, &runtime)?;
+        let address = required_address(address)?;
+        let resolver_config = match resolver {
+            Some(config) => config,
+            None => resolver_config(&application)?,
+        };
+        let resolver = ServeResolver::new(application.root(), &resolver_config)
+            .map_err(ServeError::resolver)?;
+        let commands = worker_commands(&application, &runtime, &pool)?;
+
+        let mut server = ripht_host::ServerBuilder::new(
+            address,
+            pool,
+            commands,
+            self.init,
+            resolver,
+            StandardPhpAdapter::default,
+            router,
+        );
+        if let Some(selection) = trace_selection {
+            server = server.trace_selection(selection);
+        }
+
+        server
+            .start()
+            .await
+            .map(RunningServer::new)
+            .map_err(ServeError::host)
+    }
+}
+
+/// A running server started through the stable application facade.
+pub struct RunningServer {
+    inner: ripht_host::RunningServer,
+}
+
+impl RunningServer {
+    fn new(inner: ripht_host::RunningServer) -> Self {
+        Self { inner }
+    }
+
+    /// Returns the address selected by the bound listener.
+    #[must_use]
+    pub fn local_address(&self) -> SocketAddr {
+        self.inner.local_address()
+    }
+
+    /// Returns observation and lifecycle authority without request payloads.
+    #[must_use]
+    pub fn control(&self) -> ServerControl {
+        ServerControl {
+            inner: self.inner.control(),
+        }
+    }
+
+    /// Takes the subscriber that observed worker startup facts.
+    pub fn take_startup_facts(&mut self) -> Option<crate::host::FactSubscriber> {
+        self.inner.take_startup_facts()
+    }
+
+    /// Stops acceptance and waits for listener and worker cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same stable failure family used by startup.
+    pub async fn shutdown(
+        self,
+        request: crate::ShutdownRequest,
+    ) -> Result<crate::ShutdownOutcome, ServeError> {
+        self.inner.shutdown(request).await.map_err(ServeError::host)
+    }
+
+    /// Waits for shutdown requested through any control handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same stable failure family used by startup.
+    pub async fn wait(self) -> Result<crate::ShutdownOutcome, ServeError> {
+        self.inner.wait().await.map_err(ServeError::host)
+    }
+}
+
+/// Cloneable stable observation and shutdown authority.
+#[derive(Clone)]
+pub struct ServerControl {
+    inner: ripht_host::ServerControl,
+}
+
+impl ServerControl {
+    /// Subscribes to facts published after this call.
+    #[must_use]
+    pub fn subscribe_facts(&self) -> crate::host::FactSubscriber {
+        self.inner.subscribe_facts()
+    }
+
+    /// Returns the latest complete immutable snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed reason when no complete snapshot is available.
+    pub fn snapshot(
+        &self,
+    ) -> Result<Arc<crate::host::HostSnapshot>, crate::host::HostSnapshotUnavailable> {
+        self.inner.snapshot()
+    }
+
+    /// Reports whether the latest snapshot is newer than `cursor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed unavailable, stale, or foreign-cursor reason.
+    pub fn snapshot_after(
+        &self,
+        cursor: &crate::host::HostSnapshotCursor,
+    ) -> Result<crate::host::HostSnapshotChange, crate::host::HostSnapshotUnavailable> {
+        self.inner.snapshot_after(cursor)
+    }
+
+    /// Applies a trace selection to every worker's next request.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable serve error when delivery or validation fails.
+    pub async fn set_trace_selection(&self, selection: TraceSelection) -> Result<u64, ServeError> {
+        self.inner
+            .set_trace_selection(selection)
+            .await
+            .map_err(ServeError::host_runtime)
+    }
+
+    /// Stops acceptance and begins or tightens shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable serve error when the supervisor refuses the request.
+    pub async fn request_shutdown(
+        &self,
+        request: crate::ShutdownRequest,
+    ) -> Result<crate::host::ControlSnapshot, ServeError> {
+        self.inner
+            .request_shutdown(request)
+            .await
+            .map_err(ServeError::host_runtime)
+    }
+
+    /// Waits until all exact child processes are reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable serve error when cleanup fails.
+    pub async fn wait_stopped(&self) -> Result<crate::ShutdownOutcome, ServeError> {
+        self.inner
+            .wait_stopped()
+            .await
+            .map_err(ServeError::host_runtime)
+    }
+
+    /// Stops acceptance, requests shutdown, and waits for exact worker cleanup.
+    ///
+    /// # Errors
+    ///
+    /// Returns the stable serve error when shutdown or cleanup fails.
+    pub async fn shutdown(
+        &self,
+        request: crate::ShutdownRequest,
+    ) -> Result<crate::ShutdownOutcome, ServeError> {
+        self.inner
+            .shutdown(request)
+            .await
+            .map_err(ServeError::host_runtime)
+    }
+}
+
+/// Replaces the application resolver policy for the stable application
+/// wrapper.
+#[must_use]
+pub fn with_resolver(mut builder: ServeBuilder, resolver: ResolverConfig) -> ServeBuilder {
+    builder.resolver = Some(resolver);
+    builder
+}
+
+/// Replaces the HTTP router policy for the stable application wrapper.
+#[must_use]
+pub fn with_router(mut builder: ServeBuilder, router: HostRouterConfig) -> ServeBuilder {
+    builder.router = router;
+    builder
+}
+
+#[derive(Default)]
+struct StandardPhpAdapter;
+
+impl RuntimeAdapter<DynamicRequest> for StandardPhpAdapter {
+    type Payload = PhpRequestPayload;
+    type Response = ();
+
+    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
+        project_request(request).map_err(Into::into)
+    }
+
+    fn emit(&mut self, _event: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok(())
+    }
+}
+
+fn resolver_config(application: &ApplicationPlan) -> Result<ResolverConfig, ServeError> {
+    let (public_root, entry) = match application.config() {
+        Some(config) => (
+            config.public().to_path_buf(),
+            config.front_controller().to_path_buf(),
+        ),
+        None => {
+            let web = application.require_web().map_err(ServeError::application)?;
+            (
+                web.public_root().to_path_buf(),
+                web.front_controller().to_path_buf(),
+            )
+        }
+    };
+    let entry_name = entry
+        .strip_prefix(&public_root)
+        .unwrap_or(&entry)
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    Ok(ResolverConfig {
+        public_root,
+        entry,
+        index: vec![entry_name, "index.html".to_string()],
+        ..ResolverConfig::default()
+    })
+}
+
+fn validate_runtime_identity(
+    application: &ApplicationPlan,
+    runtime: &RuntimeBundle,
+) -> Result<(), ServeError> {
+    let expected = application.runtime();
+    let actual = runtime.metadata();
+    validate_runtime_identity_values(
+        expected.php_version(),
+        expected.fingerprint(),
+        actual.php_version(),
+        actual.runtime_fingerprint(),
+    )
+}
+
+fn validate_runtime_identity_values(
+    expected_version: &str,
+    expected_fingerprint: &str,
+    actual_version: &str,
+    actual_fingerprint: &str,
+) -> Result<(), ServeError> {
+    if expected_version != actual_version {
+        return Err(ServeError::runtime_identity_mismatch(
+            "PHP version",
+            expected_version,
+            actual_version,
+        ));
+    }
+    if !expected_fingerprint.eq_ignore_ascii_case(actual_fingerprint) {
+        return Err(ServeError::runtime_identity_mismatch(
+            "runtime fingerprint",
+            expected_fingerprint,
+            actual_fingerprint,
+        ));
+    }
+
+    Ok(())
+}
+
+fn worker_commands(
+    application: &ApplicationPlan,
+    runtime: &RuntimeBundle,
+    pool: &PoolConfig,
+) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
+    worker_commands_with(application, pool, || {
+        runtime
+            .worker_command(application.root())
+            .map_err(ServeError::runtime_bundle)
+    })
+}
+
+fn worker_commands_with(
+    application: &ApplicationPlan,
+    pool: &PoolConfig,
+    mut command: impl FnMut() -> Result<ripht_host::WorkerCommand, ServeError>,
+) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
+    let command_count = worker_count(pool.workers())?;
+    let mut commands = Vec::with_capacity(command_count);
+    for _ in 0..command_count {
+        let mut command = command()?;
+        for entry in application.environment().entries() {
+            command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
+        }
+        commands.push(
+            command
+                .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
+                .function_tracing(true),
+        );
+    }
+
+    Ok(commands)
+}
+
+fn required_address(address: Option<SocketAddr>) -> Result<SocketAddr, ServeError> {
+    address.ok_or_else(ServeError::missing_bind_address)
+}
+
+fn worker_count(policy: WorkerCount) -> Result<usize, ServeError> {
+    match policy {
+        WorkerCount::Fixed(count) => Ok(count.get() as usize),
+        WorkerCount::Auto => std::thread::available_parallelism()
+            .map(NonZeroUsize::get)
+            .map_err(ServeError::available_parallelism),
+    }
+}
+
+/// Failure to validate the application wrapper or start the delegated host.
+#[derive(Debug)]
+pub struct ServeError {
+    kind: ServeErrorKind,
+    message: String,
+    source: Option<Box<dyn Error + Send + Sync>>,
+}
+
+impl ServeError {
+    fn without_source(kind: ServeErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    fn with_source(
+        kind: ServeErrorKind,
+        message: impl Into<String>,
+        source: impl Error + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+
+    fn missing_bind_address() -> Self {
+        Self::without_source(
+            ServeErrorKind::MissingBindAddress,
+            "a listener address is required",
+        )
+    }
+
+    fn application(error: PlanError) -> Self {
+        Self::with_source(
+            ServeErrorKind::Application,
+            format!("invalid application plan: {error}"),
+            error,
+        )
+    }
+
+    fn runtime_identity_mismatch(field: &'static str, expected: &str, actual: &str) -> Self {
+        Self::without_source(
+            ServeErrorKind::RuntimeIdentityMismatch,
+            format!("application {field} {expected} does not match runtime bundle {actual}"),
+        )
+    }
+
+    fn runtime_path_not_utf8() -> Self {
+        Self::without_source(
+            ServeErrorKind::RuntimePathNotUtf8,
+            "runtime generation path is not valid UTF-8",
+        )
+    }
+
+    fn resolver(error: ripht_host::ResolverBuildError) -> Self {
+        Self::with_source(
+            ServeErrorKind::Resolver,
+            format!("building the application resolver: {error}"),
+            error,
+        )
+    }
+
+    fn runtime_bundle(error: ripht_host::RuntimeBundleError) -> Self {
+        Self::with_source(
+            ServeErrorKind::RuntimeBundle,
+            format!("preparing the runtime bundle worker: {error}"),
+            error,
+        )
+    }
+
+    fn available_parallelism(error: std::io::Error) -> Self {
+        Self::with_source(
+            ServeErrorKind::AvailableParallelism,
+            format!("reading available parallelism: {error}"),
+            error,
+        )
+    }
+
+    fn host(error: ripht_host::ServeError) -> Self {
+        Self::with_source(ServeErrorKind::Host, error.to_string(), error)
+    }
+
+    fn host_runtime(error: RuntimeError) -> Self {
+        Self::with_source(
+            ServeErrorKind::Host,
+            format!("PHP host runtime failed: {error}"),
+            error,
+        )
+    }
+
+    /// Returns the stable failure category.
+    #[must_use]
+    pub fn kind(&self) -> ServeErrorKind {
+        self.kind
+    }
+}
+
+/// Stable category for an application-serving failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ServeErrorKind {
+    /// The builder has no listener address.
+    MissingBindAddress,
+    /// The application plan has no required serving input.
+    Application,
+    /// The selected runtime bundle does not match the application plan.
+    RuntimeIdentityMismatch,
+    /// The runtime generation path cannot cross the worker protocol.
+    RuntimePathNotUtf8,
+    /// The application resolver could not be built.
+    Resolver,
+    /// The validated runtime bundle could not produce a worker command.
+    RuntimeBundle,
+    /// Available parallelism could not be read for an automatic pool.
+    AvailableParallelism,
+    /// The generic host startup or lifecycle transaction failed.
+    Host,
+}
+
+impl fmt::Display for ServeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for ServeError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source.as_deref().map(|source| source as &dyn Error)
+    }
+}
+
+/// Failure to configure or run the standard application worker.
+#[derive(Debug)]
+pub struct ApplicationWorkerError {
+    kind: ApplicationWorkerErrorKind,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl ApplicationWorkerError {
+    fn configure(error: ripht_php_sapi::SapiError) -> Self {
+        Self {
+            kind: ApplicationWorkerErrorKind::Configure,
+            source: Box::new(error),
+        }
+    }
+
+    fn worker(error: ripht_php_worker::WorkerError) -> Self {
+        Self {
+            kind: ApplicationWorkerErrorKind::Worker,
+            source: Box::new(error),
+        }
+    }
+
+    /// Returns the stable worker failure category.
+    #[must_use]
+    pub fn kind(&self) -> ApplicationWorkerErrorKind {
+        self.kind
+    }
+}
+
+/// Stable category for a standard application-worker failure.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ApplicationWorkerErrorKind {
+    /// The embedded PHP engine could not be configured.
+    Configure,
+    /// The worker handshake, bootstrap, request loop, or response failed.
+    Worker,
+}
+
+impl fmt::Display for ApplicationWorkerError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.kind {
+            ApplicationWorkerErrorKind::Configure => {
+                write!(formatter, "configuring the PHP worker: {}", self.source)
+            }
+            ApplicationWorkerErrorKind::Worker => {
+                write!(formatter, "running the PHP worker: {}", self.source)
+            }
+        }
+    }
+}
+
+impl Error for ApplicationWorkerError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+#[derive(Debug)]
+enum ApplicationWorkerBootstrapError {
+    RuntimeBundle(RuntimeBundleError),
+    Io(std::io::Error),
+    RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
+    ExecutableMismatch {
+        expected: std::path::PathBuf,
+        actual: std::path::PathBuf,
+    },
+}
+
+impl fmt::Display for ApplicationWorkerBootstrapError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RuntimeBundle(error) => {
+                write!(formatter, "validating the runtime bundle: {error}")
+            }
+            Self::Io(error) => write!(formatter, "resolving the worker executable: {error}"),
+            Self::RuntimeIdentity(error) => {
+                write!(formatter, "validating runtime identity: {error}")
+            }
+            Self::ExecutableMismatch { expected, actual } => write!(
+                formatter,
+                "worker executable {} does not match runtime artifact {}",
+                actual.display(),
+                expected.display()
+            ),
+        }
+    }
+}
+
+impl Error for ApplicationWorkerBootstrapError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::RuntimeBundle(error) => Some(error),
+            Self::Io(error) => Some(error),
+            Self::RuntimeIdentity(error) => Some(error),
+            Self::ExecutableMismatch { .. } => None,
+        }
+    }
+}
+
+impl From<RuntimeBundleError> for ApplicationWorkerBootstrapError {
+    fn from(error: RuntimeBundleError) -> Self {
+        Self::RuntimeBundle(error)
+    }
+}
+
+impl From<std::io::Error> for ApplicationWorkerBootstrapError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<ripht_php_worker::WorkerRuntimeIdentityError> for ApplicationWorkerBootstrapError {
+    fn from(error: ripht_php_worker::WorkerRuntimeIdentityError) -> Self {
+        Self::RuntimeIdentity(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::path::Path;
+
+    use ripht_app::{App, EnvironmentBuilder, EnvironmentSource, RuntimeIdentity};
+
+    use super::*;
+
+    fn application_plan() -> ApplicationPlan {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
+        let app = App::discover(fixture).expect("application fixture");
+        let mut environment = EnvironmentBuilder::new();
+        environment
+            .add_values(
+                EnvironmentSource::named("test"),
+                [
+                    ("APP_MODE", "test"),
+                    (ripht_php_worker::WORKER_ENV, "untrusted-override"),
+                ],
+            )
+            .expect("test environment");
+        let runtime = RuntimeIdentity::new(
+            "8.5.0",
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )
+        .expect("runtime identity");
+
+        app.into_plan(environment.build(), runtime)
+    }
+
+    #[test]
+    fn missing_bind_address_is_typed() {
+        assert!(matches!(
+            required_address(None).map_err(|error| error.kind()),
+            Err(ServeErrorKind::MissingBindAddress)
+        ));
+        let address = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
+        assert_eq!(required_address(Some(address)).unwrap(), address);
+    }
+
+    #[test]
+    fn runtime_identity_mismatch_names_the_exact_field() {
+        validate_runtime_identity_values(
+            "8.5.0",
+            "sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "8.5.0",
+            "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )
+        .expect("fingerprint comparison is case insensitive");
+
+        let mismatch =
+            validate_runtime_identity_values("8.5.0", "sha256:one", "8.6.0", "sha256:two")
+                .unwrap_err();
+        assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
+        assert!(mismatch.to_string().contains("PHP version"));
+
+        let mismatch =
+            validate_runtime_identity_values("8.5.0", "sha256:one", "8.5.0", "sha256:two")
+                .unwrap_err();
+        assert_eq!(mismatch.kind(), ServeErrorKind::RuntimeIdentityMismatch);
+        assert!(mismatch.to_string().contains("runtime fingerprint"));
+    }
+
+    #[test]
+    fn application_plan_derives_resolver_and_worker_commands() {
+        let application = application_plan();
+        let resolver = resolver_config(&application).expect("derived resolver");
+        assert_eq!(resolver.public_root, Path::new("public"));
+        assert_eq!(resolver.entry, Path::new("public/index.php"));
+
+        let pool = PoolConfig::builder(WorkerCount::Fixed(
+            NonZeroU32::new(2).expect("worker count"),
+        ))
+        .build()
+        .expect("pool policy");
+        let executable = std::env::current_exe().expect("test executable");
+        let commands = worker_commands_with(&application, &pool, || {
+            ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
+        })
+        .expect("derived commands");
+
+        assert_eq!(commands.len(), 2);
+        for command in commands {
+            assert_eq!(
+                command.environment().get(OsStr::new("APP_MODE")),
+                Some(&"test".into())
+            );
+            assert!(
+                command
+                    .environment()
+                    .contains_key(OsStr::new(ripht_php_worker::WORKER_TRACE_ENV))
+            );
+            assert_eq!(
+                command
+                    .environment()
+                    .get(OsStr::new(ripht_php_worker::WORKER_ENV)),
+                Some(&ripht_php_worker::WORKER_TOKEN.into())
+            );
+        }
+    }
+}

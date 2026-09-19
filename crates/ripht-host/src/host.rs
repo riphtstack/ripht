@@ -7,8 +7,8 @@
 use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -474,21 +474,46 @@ pub struct ShutdownOutcome {
 
 /// Concurrent owner of request resolution, bounded admission, and worker actors.
 ///
-/// Dropping the final handle requests best-effort forced cleanup on the active
-/// Tokio runtime. Call [`Self::shutdown`] when confirmed process reaping matters.
+/// Dropping the final runtime and [`ServerControl`] handles requests best-effort
+/// forced cleanup on the active Tokio runtime. Call [`Self::shutdown`] when
+/// confirmed process reaping matters.
 pub struct HostRuntime<I, P> {
     resolver: ServeResolver,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
-    control: mpsc::Sender<ControlCommand>,
-    status: watch::Receiver<HostSnapshotPublication>,
+    server_control: ServerControl,
     capacity: Arc<AdmissionCapacity>,
     request_timeout: Duration,
     frame_limit: usize,
     background_failures: BackgroundFailures,
     maintenance: MaintenanceWake,
-    facts: FactPublisher,
     request_ids: AtomicU64,
     _init: Arc<I>,
+}
+
+/// Cloneable host lifecycle, observation, and shutdown authority.
+///
+/// This handle carries no request or worker payload type. It can be shared
+/// with code that observes or controls a running host without granting request
+/// dispatch authority. A control returned by [`crate::RunningServer`] also
+/// stops listener acceptance when shutdown begins. Dropping the final control
+/// and runtime handles requests best-effort forced cleanup from the supervisor.
+#[derive(Clone)]
+pub struct ServerControl {
+    control: mpsc::Sender<ControlCommand>,
+    status: watch::Receiver<HostSnapshotPublication>,
+    facts: FactPublisher,
+    listener_stop: Arc<Mutex<Option<ListenerStop>>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ListenerStopReason {
+    Control,
+    Drop,
+}
+
+pub(crate) struct ListenerStop {
+    listener: oneshot::Sender<()>,
+    supervisor: oneshot::Sender<ListenerStopReason>,
 }
 
 #[derive(Clone)]
@@ -741,14 +766,17 @@ where
             Self {
                 resolver,
                 admission,
-                control,
-                status,
+                server_control: ServerControl {
+                    control,
+                    status,
+                    facts: facts.clone(),
+                    listener_stop: Arc::new(Mutex::new(None)),
+                },
                 capacity,
                 request_timeout,
                 frame_limit: DEFAULT_FRAME_LIMIT,
                 background_failures,
                 maintenance,
-                facts,
                 request_ids: AtomicU64::new(0),
                 _init: init,
             },
@@ -759,11 +787,17 @@ where
     /// Subscribes to facts published after this call.
     #[must_use]
     pub fn subscribe_facts(&self) -> FactSubscriber {
-        self.facts.subscribe()
+        self.server_control.subscribe_facts()
     }
 
     pub(crate) fn fact_publisher(&self) -> FactPublisher {
-        self.facts.clone()
+        self.server_control.fact_publisher()
+    }
+
+    /// Returns payload-independent observation and lifecycle authority.
+    #[must_use]
+    pub fn control(&self) -> ServerControl {
+        self.server_control.clone()
     }
 
     /// Resolves a request without executing PHP or reading a static body.
@@ -804,14 +838,7 @@ where
         &self,
         selection: TraceSelection,
     ) -> Result<u64, RuntimeError> {
-        let (result, response) = oneshot::channel();
-
-        self.control
-            .send(ControlCommand::ConfigureTrace { selection, result })
-            .await
-            .map_err(|_| RuntimeError::SupervisorClosed)?;
-
-        response.await.map_err(|_| RuntimeError::SupervisorClosed)?
+        self.server_control.set_trace_selection(selection).await
     }
 
     pub(crate) fn next_request_id(&self) -> Result<RequestId, RuntimeError> {
@@ -820,6 +847,7 @@ where
 
     pub(crate) fn try_reserve(&self) -> Result<AdmissionReservation, RuntimeError> {
         let snapshot = self
+            .server_control
             .snapshot()
             .map_err(|_| RuntimeError::SupervisorClosed)?;
         if !snapshot.admits_work() {
@@ -956,6 +984,114 @@ where
     ///
     /// Returns a typed reason when no complete current snapshot is available.
     pub fn snapshot(&self) -> Result<Arc<HostSnapshot>, HostSnapshotUnavailable> {
+        self.server_control.snapshot()
+    }
+
+    /// Reports whether the latest complete snapshot is newer than `cursor`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HostSnapshotUnavailable::ForeignCursor`] when the cursor came
+    /// from another host, [`HostSnapshotUnavailable::Stale`] when it is ahead,
+    /// or the same unavailability reported by [`Self::snapshot`].
+    pub fn snapshot_after(
+        &self,
+        cursor: &HostSnapshotCursor,
+    ) -> Result<HostSnapshotChange, HostSnapshotUnavailable> {
+        self.server_control.snapshot_after(cursor)
+    }
+
+    /// Stops attached listener acceptance and begins or tightens shutdown.
+    pub async fn request_shutdown(
+        &self,
+        request: ShutdownRequest,
+    ) -> Result<ControlSnapshot, RuntimeError> {
+        self.server_control.request_shutdown(request).await
+    }
+
+    /// Waits until all exact child processes are reaped.
+    pub async fn wait_stopped(&self) -> Result<ShutdownOutcome, RuntimeError> {
+        self.server_control.wait_stopped().await
+    }
+
+    /// Requests shutdown and waits until all exact child processes are reaped.
+    pub async fn shutdown(
+        &self,
+        request: ShutdownRequest,
+    ) -> Result<ShutdownOutcome, RuntimeError> {
+        self.server_control.shutdown(request).await
+    }
+}
+
+impl ServerControl {
+    /// Subscribes to facts published after this call.
+    #[must_use]
+    pub fn subscribe_facts(&self) -> FactSubscriber {
+        self.facts.subscribe()
+    }
+
+    pub(crate) fn fact_publisher(&self) -> FactPublisher {
+        self.facts.clone()
+    }
+
+    pub(crate) fn attach_listener_stop(
+        &self,
+        listener: oneshot::Sender<()>,
+        supervisor: oneshot::Sender<ListenerStopReason>,
+    ) {
+        let mut listener_stop = self
+            .listener_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        assert!(listener_stop.is_none(), "server listener already attached");
+        *listener_stop = Some(ListenerStop {
+            listener,
+            supervisor,
+        });
+    }
+
+    pub(crate) fn stop_listener(&self, reason: ListenerStopReason) {
+        let stop = self
+            .listener_stop
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(stop) = stop {
+            let _ = stop.listener.send(());
+            let _ = stop.supervisor.send(reason);
+        }
+    }
+
+    /// Replaces the trace selection applied at every worker's next request.
+    ///
+    /// The returned generation is monotonic for this host. A newly spawned or
+    /// recycled worker receives the latest selection before it can serve.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed runtime error when validation or delivery fails, or
+    /// when the supervisor is no longer available.
+    pub async fn set_trace_selection(
+        &self,
+        selection: TraceSelection,
+    ) -> Result<u64, RuntimeError> {
+        let (result, response) = oneshot::channel();
+
+        self.control
+            .send(ControlCommand::ConfigureTrace { selection, result })
+            .await
+            .map_err(|_| RuntimeError::SupervisorClosed)?;
+
+        response.await.map_err(|_| RuntimeError::SupervisorClosed)?
+    }
+
+    /// Returns the latest complete immutable snapshot without waiting on work.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed reason when no complete current snapshot is available.
+    pub fn snapshot(&self) -> Result<Arc<HostSnapshot>, HostSnapshotUnavailable> {
         latest_snapshot(&self.status)
     }
 
@@ -973,27 +1109,50 @@ where
         snapshot_after(&self.status, cursor)
     }
 
-    /// Begins or tightens shutdown without waiting for worker termination.
+    /// Stops attached listener acceptance and begins or tightens shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed runtime error when the supervisor rejects the request
+    /// or is no longer available.
     pub async fn request_shutdown(
         &self,
         request: ShutdownRequest,
     ) -> Result<ControlSnapshot, RuntimeError> {
+        self.stop_listener(ListenerStopReason::Control);
+
         let (result_tx, result_rx) = oneshot::channel();
+        let control = self.control.clone();
+        let (completion_tx, completion_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let result = async {
+                control
+                    .send(ControlCommand::RequestShutdown {
+                        request,
+                        result: result_tx,
+                    })
+                    .await
+                    .map_err(|_| RuntimeError::SupervisorClosed)?;
 
-        self.control
-            .send(ControlCommand::RequestShutdown {
-                request,
-                result: result_tx,
-            })
-            .await
-            .map_err(|_| RuntimeError::SupervisorClosed)?;
+                result_rx
+                    .await
+                    .map_err(|_| RuntimeError::SupervisorClosed)?
+            }
+            .await;
+            let _ = completion_tx.send(result);
+        });
 
-        result_rx
+        completion_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)?
     }
 
     /// Waits until all exact child processes are reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed runtime error when shutdown cleanup fails or the
+    /// supervisor is no longer available.
     pub async fn wait_stopped(&self) -> Result<ShutdownOutcome, RuntimeError> {
         let (result_tx, result_rx) = oneshot::channel();
 
@@ -1008,6 +1167,11 @@ where
     }
 
     /// Requests shutdown and waits until all exact child processes are reaped.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed runtime error when shutdown cannot begin or cleanup
+    /// fails.
     pub async fn shutdown(
         &self,
         request: ShutdownRequest,

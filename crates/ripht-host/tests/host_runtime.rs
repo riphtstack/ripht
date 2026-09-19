@@ -4,10 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ripht_host::{
-    AdmissionError, HostRuntime, PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy,
-    RuntimeAdapter, RuntimeError, ServeMode, ServeResolver, ShutdownPhase, ShutdownRequest,
-    WorkerCommand, WorkerControlAction, WorkerCount, WorkerMemoryPolicy, WorkerRequestControl,
-    WorkerRuntimeIdentity, WorkerState,
+    AdmissionError, HostFact, HostRuntime, HostSnapshotChange, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RestartPolicy, RuntimeAdapter, RuntimeError, ServeMode, ServeResolver,
+    ShutdownPhase, ShutdownRequest, WorkerCommand, WorkerControlAction, WorkerCount,
+    WorkerMemoryPolicy, WorkerRequestControl, WorkerRuntimeIdentity, WorkerState,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
@@ -472,6 +472,66 @@ async fn graceful_shutdown_publishes_completion_after_reaping_idle_worker() {
             .iter()
             .all(|worker| worker.pid.is_none())
     );
+    assert_all_reaped(&marker);
+}
+
+#[tokio::test]
+async fn server_control_observes_and_stops_host_without_payload_types() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let (runtime, mut startup_facts) = HostRuntime::<TestInit, TestRequest>::start_with_facts(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command("normal", &marker)],
+        init("server control"),
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), startup_facts.receive()).await,
+        Ok(Ok(HostFact::WorkerChanged(_)))
+    ));
+
+    let control = runtime.control();
+    let clone = control.clone();
+    let mut facts = control.subscribe_facts();
+    let snapshot = control.snapshot().expect("running snapshot");
+
+    assert!(snapshot.admits_work());
+    assert!(matches!(
+        control.snapshot_after(snapshot.cursor()),
+        Ok(HostSnapshotChange::Unchanged { .. })
+    ));
+
+    drop(runtime);
+    drop(control);
+
+    let requested = clone
+        .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown request");
+    let outcome = clone.wait_stopped().await.expect("stopped");
+
+    assert_eq!(requested.phase, ShutdownPhase::Forced);
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_eq!(
+        clone.snapshot().expect("terminal snapshot").phase(),
+        ShutdownPhase::Stopped
+    );
+    let shutdown_phase = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            match facts.receive().await {
+                Ok(HostFact::ShutdownChanged(phase)) => break phase,
+                Ok(_) => {}
+                Err(error) => panic!("shutdown fact: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("shutdown fact deadline");
+
+    assert_ne!(shutdown_phase, ShutdownPhase::Running);
     assert_all_reaped(&marker);
 }
 
