@@ -6,7 +6,9 @@
 //! PHP, spawn workers, serve HTTP, or choose host policy.
 
 mod frame;
+mod host_request;
 mod request;
 
 pub use frame::*;
+pub use host_request::*;
 pub use request::*;

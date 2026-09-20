@@ -271,10 +271,19 @@ pub enum PhpResponseEvent {
 }
 
 impl PhpResponseEvent {
-    fn from_frame(frame: &WorkerResponseFrame) -> Self {
-        match frame {
+    /// Projects one validated worker frame onto the adapter's event type.
+    ///
+    /// A host request has no event: nothing in this host answers one, and the
+    /// worker transport refuses it before any frame reaches an adapter. The
+    /// arm returns the same typed error rather than panicking, so a frame that
+    /// arrived here anyway fails the request instead of the process.
+    fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
+        Ok(match frame {
             WorkerResponseFrame::TraceSelectionRefused { .. } => {
                 unreachable!("trace-selection refusals are consumed by the worker transport")
+            }
+            WorkerResponseFrame::HostRequest { .. } => {
+                return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
             }
             WorkerResponseFrame::Head {
                 status,
@@ -322,7 +331,7 @@ impl PhpResponseEvent {
                 report: PhpExecutionReport::from_wire(report),
                 shutdown: shutdown.as_ref().map(PhpShutdownState::from_wire),
             },
-        }
+        })
     }
 }
 
@@ -1260,7 +1269,18 @@ where
     }
 
     pub(crate) fn emit(&mut self, frame: &WorkerResponseFrame) -> Result<(), RuntimeError> {
-        let event = PhpResponseEvent::from_frame(frame);
+        let event = match PhpResponseEvent::from_frame(frame) {
+            Ok(event) => event,
+            Err(error) => {
+                let error = RuntimeError::from_wire_protocol(error);
+
+                if let Some(observer) = &self.observer {
+                    observer.mark_runtime_error(&error);
+                }
+
+                return Err(error);
+            }
+        };
         if let Some(observer) = &self.observer {
             observer.observe_php_event(&event);
         }

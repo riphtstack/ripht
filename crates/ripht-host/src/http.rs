@@ -832,7 +832,12 @@ where
             WorkerResponseFrame::ResponseAbort { .. } => {
                 return Err(BufferedResponseError::Aborted);
             }
-            WorkerResponseFrame::Head { .. } | WorkerResponseFrame::RequestDone { .. } => {
+            // `HostRequest` never survives `ResponseSequence`, and `emit` above
+            // has already refused it; the arm keeps the match exhaustive and
+            // fails the response like any other out-of-sequence frame.
+            WorkerResponseFrame::Head { .. }
+            | WorkerResponseFrame::HostRequest { .. }
+            | WorkerResponseFrame::RequestDone { .. } => {
                 return Err(BufferedResponseError::Projection(projection_error(
                     "worker response sequence is invalid",
                 )));
@@ -963,7 +968,11 @@ async fn pump_streaming_response<A>(
                     .await;
                 break;
             }
-            WorkerResponseFrame::Head { .. } | WorkerResponseFrame::RequestDone { .. } => {
+            // As in the buffered path, `HostRequest` is refused before this
+            // match; it is listed so a new frame kind cannot fall through.
+            WorkerResponseFrame::Head { .. }
+            | WorkerResponseFrame::HostRequest { .. }
+            | WorkerResponseFrame::RequestDone { .. } => {
                 send_control(dispatch.control(), WorkerControlAction::HostAbort).await;
                 host_abort_sent = true;
                 let _ = body_tx

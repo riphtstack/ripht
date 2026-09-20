@@ -171,6 +171,7 @@ mod private_echo_worker {
                     "fixture",
                     Vec::new(),
                 )?,
+                extensions: String::new(),
             },
         )?;
 

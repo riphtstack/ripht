@@ -37,6 +37,23 @@ the worker loop itself.
   `Send` bound and a sink never leaves the call it was moved into, so per-frame
   writes are serialized by the session rather than by a shared lock.
 
+- Protocol v7: `PROTOCOL_VERSION` is 7 and `WORKER_TOKEN` is `worker-v7`, so a
+  v6 host and a v7 worker refuse each other at the environment. Two frames are
+  new — `WorkerResponseFrame::HostRequest` (worker to host) and
+  `WorkerInputFrame::HostReply` (host to worker) — with the typed vocabulary
+  `HostRequestKind`, `HostDecision`, `HostStatusFacts`, and the closed reason
+  enums `HostDeferral` and `HostRefusal`. Each frame has its own size limit
+  (`HOST_REQUEST_FRAME_LIMIT`, `HOST_REPLY_FRAME_LIMIT`), and `call_id` stays
+  within 48 bits (`MAX_HOST_CALL_ID`) so it survives a PHP JSON round trip.
+- `WorkerReady` gains `extensions`, an opaque fingerprint of the engine
+  extensions linked into the worker. `PhpWorker::extension_fingerprint` sets it;
+  the default, an empty string, means none. A handshake without the field
+  decodes as empty, so a worker on another protocol version is refused by
+  `WorkerReady::validate` with `ProtocolError::Version`.
+- `ProtocolError::UnsupportedFrame` names a well-formed frame kind the receiving
+  side does not implement. This worker refuses a `HostReply` with it: no native
+  in the worker sends a host request, so no reply is awaited.
+
 ### Frame enums are deliberately exhaustive
 
 `WorkerResponseFrame` and `WorkerInputFrame` are **not** `#[non_exhaustive]`,

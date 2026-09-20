@@ -69,6 +69,14 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   with axum's message. Failures return the new `ServeError::RouteMount`. Under
   `panic = "abort"` the dry-run cannot convert the panic and the process aborts.
 
+- Worker protocol v7: the host speaks `worker-v7` and refuses a worker whose
+  handshake reports another protocol version. `WorkerReady` carries a new opaque
+  `extensions` fingerprint that the host does not yet compare. A worker's
+  `HostRequest` frame is refused at every response phase with
+  `ProtocolError::UnsupportedFrame` (`RuntimeError::Protocol`), which retires the
+  worker; `ResponseSequence` and the response projection never forward one to a
+  `RuntimeAdapter`.
+
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha
 and may change before a stable release.

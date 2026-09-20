@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity,
             runtime,
+            extensions: String::new(),
         },
     )?;
 

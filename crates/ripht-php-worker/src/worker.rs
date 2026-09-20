@@ -167,6 +167,7 @@ pub enum WorkerError {
 pub struct PhpWorker<I, B> {
     bootstrap: B,
     buffer_limit: usize,
+    extensions: String,
     relay: Option<RelaySource>,
     payload: PhantomData<fn() -> I>,
 }
@@ -184,6 +185,7 @@ where
         Self {
             bootstrap,
             buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
+            extensions: String::new(),
             relay: None,
             payload: PhantomData,
         }
@@ -198,6 +200,18 @@ where
     #[must_use]
     pub fn response_buffer_limit(mut self, bytes: usize) -> Self {
         self.buffer_limit = bytes;
+        self
+    }
+
+    /// Sets the fingerprint of the engine extensions linked into this worker.
+    ///
+    /// Reported as [`WorkerReady::extensions`] in the handshake. The string is
+    /// opaque to the worker: the consumer that spawned it defines the form and
+    /// compares it. The default, an empty string, announces a worker that links
+    /// no extensions.
+    #[must_use]
+    pub fn extension_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.extensions = fingerprint.into();
         self
     }
 
@@ -252,6 +266,7 @@ where
                 protocol: PROTOCOL_VERSION,
                 identity,
                 runtime: engine.runtime,
+                extensions: self.extensions,
             },
         )
         .map_err(WorkerError::Ready)?;
@@ -559,6 +574,23 @@ mod tests {
         assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
     }
 
+    fn unstarted_worker() -> PhpWorker<(), impl FnOnce(()) -> Result<WorkerEngine, io::Error>> {
+        PhpWorker::new(|()| Err(io::Error::other("engine is not started in this test")))
+    }
+
+    /// A worker that never set a fingerprint announces none, and a fingerprint
+    /// is carried verbatim: the worker does not interpret it.
+    #[test]
+    fn the_extension_fingerprint_defaults_to_empty_and_is_kept_verbatim() {
+        assert_eq!(unstarted_worker().extensions, "");
+        assert_eq!(
+            unstarted_worker()
+                .extension_fingerprint("host-control@1;metrics@0.3.1")
+                .extensions,
+            "host-control@1;metrics@0.3.1"
+        );
+    }
+
     /// Absence of the variable is not a worker, and neither is a wrong value.
     #[test]
     fn only_the_exact_token_marks_a_worker_process() {
@@ -571,7 +603,7 @@ mod tests {
 
         // SAFETY: as above.
         unsafe {
-            std::env::set_var(WORKER_ENV, "worker-v4");
+            std::env::set_var(WORKER_ENV, "worker-v6");
         }
         assert!(
             !is_worker_process(),

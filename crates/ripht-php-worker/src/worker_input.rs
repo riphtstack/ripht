@@ -326,6 +326,13 @@ fn apply_frame<T>(
 
             Ok(())
         }
+        // No native in this worker sends a host request, so no reply is ever
+        // awaited; an arriving one is the parent misreading what this worker
+        // supports. Failing closed cancels the active request like any other
+        // protocol fault.
+        WorkerInputFrame::HostReply { .. } => {
+            Err(ProtocolError::UnsupportedFrame { kind: frame.kind() }.into())
+        }
     }
 }
 
@@ -396,7 +403,8 @@ fn lock_registry(
 #[derive(Debug, Error)]
 /// Failure while receiving or applying worker input frames.
 pub enum WorkerInputError {
-    /// Framing, serialization, request identity, or worker identity failed.
+    /// Framing, serialization, request identity, worker identity, or an
+    /// unsupported frame kind failed.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
     /// The parent stream ended while a request was still active.
@@ -441,7 +449,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use ripht_php_protocol::{WorkerControlAction, WorkerInputFrame, write_frame};
+    use ripht_php_protocol::{HostDecision, WorkerControlAction, WorkerInputFrame, write_frame};
 
     use super::*;
 
@@ -533,6 +541,39 @@ mod tests {
             })
         ));
         assert!(!request.control().is_client_closed());
+        assert!(request.control().is_cancelled());
+        drop(writer);
+        input.join().expect("join reader");
+    }
+
+    #[test]
+    fn a_host_reply_fails_closed_because_no_host_request_was_sent() {
+        let worker = identity(7);
+        let (reader, mut writer) = UnixStream::pair().expect("worker stream");
+        let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::request(11, worker, None, "active".to_string()),
+        )
+        .expect("request");
+        let request = input
+            .next_request()
+            .expect("read request")
+            .expect("request");
+
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::host_reply(11, worker, 1, HostDecision::Accepted),
+        )
+        .expect("unsolicited reply");
+
+        assert!(matches!(
+            input.next_request(),
+            Err(WorkerInputError::Protocol(
+                ProtocolError::UnsupportedFrame { kind: "host_reply" }
+            ))
+        ));
         assert!(request.control().is_cancelled());
         drop(writer);
         input.join().expect("join reader");

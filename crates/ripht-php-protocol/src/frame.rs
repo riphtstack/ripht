@@ -6,9 +6,9 @@
 //! that many bytes of **JSON**, flushed per frame. Frames larger than
 //! [`DEFAULT_FRAME_LIMIT`] are refused on both sides. Enum frames carry a
 //! serde tag: `{"kind": "<snake_case variant>", ...}` — input kinds are
-//! `configure`, `request`, and `control`; response kinds are
+//! `configure`, `request`, `control`, and `host_reply`; response kinds are
 //! `trace_selection_refused`, `head`, `body`, `flush`, `response_end`,
-//! `response_abort`, `trace`, and `request_done`.
+//! `response_abort`, `trace`, `host_request`, and `request_done`.
 //!
 //! Two encoding facts trip non-Rust implementations:
 //!
@@ -25,7 +25,7 @@
 //!
 //! ```text
 //! host → worker   WorkerInit { protocol, slot_id, generation, payload }   (stdin)
-//! worker → host   WorkerReady { protocol, identity, runtime }             (private response fd)
+//! worker → host   WorkerReady { protocol, identity, runtime, extensions } (private response fd)
 //! host → worker   WorkerInputFrame::Configure { generation, identity,
 //!                                               include, exclude }*
 //! host → worker   WorkerInputFrame::Request { request_id, identity,
@@ -36,6 +36,11 @@
 //!                 WorkerResponseFrame::ResponseEnd { .. }
 //!                 WorkerResponseFrame::Trace { .. }?
 //!                 WorkerResponseFrame::RequestDone { report, .. }
+//!
+//! worker → host   WorkerResponseFrame::HostRequest { request_id, identity,   (between any two
+//!                                                    call_id, request }*      response frames)
+//! host → worker   WorkerInputFrame::HostReply { request_id, identity,        (stdin)
+//!                                               call_id, decision }
 //! ```
 //!
 //! `WorkerReady.protocol` must equal [`PROTOCOL_VERSION`] (a worker should
@@ -45,6 +50,28 @@
 //! enforces optional refusal → Head → Body* → ResponseEnd → optional Trace →
 //! RequestDone ordering (`Flush` may interleave with `Body`;
 //! `ResponseAbort` replaces the response tail on failure).
+//!
+//! `WorkerReady.extensions` is the worker's canonical engine-extension
+//! fingerprint. The protocol crate treats it as an opaque string, empty when
+//! the worker links no extensions, and leaves its form and comparison to the
+//! host that spawned the worker.
+//!
+//! # Host requests
+//!
+//! A native function running inside a request may ask the host for something
+//! while PHP is blocked on the answer. The worker writes a
+//! [`WorkerResponseFrame::HostRequest`] naming a [`HostRequestKind`] and a
+//! worker-chosen `call_id`; the host answers with one
+//! [`WorkerInputFrame::HostReply`] carrying the same `call_id` and a
+//! [`HostDecision`]. A `HostRequest` is not part of the response lifecycle:
+//! it may fall between any two response frames of its request, before
+//! `RequestDone`, and does not advance the sequence above. `call_id` stays
+//! within [`MAX_HOST_CALL_ID`](crate::MAX_HOST_CALL_ID) so a worker can expose
+//! it to PHP as an integer. Both frames have dedicated size limits,
+//! [`HOST_REQUEST_FRAME_LIMIT`](crate::HOST_REQUEST_FRAME_LIMIT) and
+//! [`HOST_REPLY_FRAME_LIMIT`](crate::HOST_REPLY_FRAME_LIMIT). A peer that
+//! does not implement a frame kind refuses it with
+//! [`ProtocolError::UnsupportedFrame`].
 //!
 //! # Shutdown
 //!
@@ -62,8 +89,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::host_request::{HostDecision, HostRequestKind};
+
 /// Current framed worker protocol version.
-pub const PROTOCOL_VERSION: u32 = 6;
+pub const PROTOCOL_VERSION: u32 = 7;
 /// Maximum encoded frame size accepted by the transport.
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum encoded host-to-worker trace configuration.
@@ -73,7 +102,7 @@ pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
 pub const WORKER_ENV: &str = "RIPHT_WORKER";
 /// Versioned value carried by [`WORKER_ENV`].
-pub const WORKER_TOKEN: &str = "worker-v6";
+pub const WORKER_TOKEN: &str = "worker-v7";
 /// Private environment switch requesting worker trace-observer registration.
 pub const WORKER_TRACE_ENV: &str = "RIPHT_WORKER_FUNCTION_TRACING";
 /// Exact value carried by [`WORKER_TRACE_ENV`] when tracing is armed.
@@ -115,7 +144,7 @@ fn encoded_length<T: Serialize + ?Sized>(value: &T) -> Result<usize, ProtocolErr
     Ok(length.0)
 }
 
-fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
+pub(crate) fn validate_frame_size_with_limit<T: Serialize + ?Sized>(
     value: &T,
     limit: usize,
 ) -> Result<(), ProtocolError> {
@@ -438,6 +467,19 @@ pub struct WorkerReady {
     pub identity: WorkerIdentity,
     /// Static PHP runtime compiled into the worker.
     pub runtime: WorkerRuntimeIdentity,
+    /// Canonical fingerprint of the Ripht engine extensions linked into the
+    /// worker.
+    ///
+    /// Opaque to this crate: the empty string means the worker links no
+    /// extensions, and any other value is a form the host that spawned the
+    /// worker defines and compares itself. Distinct from
+    /// [`WorkerRuntimeIdentity::extensions`], which names the PHP extensions
+    /// loaded into the engine. A payload without the field decodes as the
+    /// empty string, so a handshake from a worker on another protocol version
+    /// reaches [`WorkerReady::validate`] and is refused there with
+    /// [`ProtocolError::Version`] instead of failing earlier as malformed JSON.
+    #[serde(default)]
+    pub extensions: String,
 }
 
 impl WorkerReady {
@@ -527,6 +569,22 @@ pub enum WorkerInputFrame<T> {
         /// Action applied to the request-scoped execution control.
         action: WorkerControlAction,
     },
+    /// Answers one worker-initiated host request.
+    ///
+    /// Addressed to the request whose native function asked. `call_id` echoes
+    /// the [`WorkerResponseFrame::HostRequest`] being answered, so a reply that
+    /// arrives after its call has ended cannot be taken for the answer to a
+    /// later one.
+    HostReply {
+        /// Request whose native function asked.
+        request_id: u64,
+        /// Worker generation the reply is addressed to.
+        identity: WorkerIdentity,
+        /// The `call_id` of the host request being answered.
+        call_id: u64,
+        /// The host's decision.
+        decision: HostDecision,
+    },
 }
 
 impl<T> WorkerInputFrame<T> {
@@ -557,6 +615,21 @@ impl<T> WorkerInputFrame<T> {
         }
     }
 
+    /// Creates a reply frame answering one host request.
+    pub fn host_reply(
+        request_id: u64,
+        identity: WorkerIdentity,
+        call_id: u64,
+        decision: HostDecision,
+    ) -> Self {
+        Self::HostReply {
+            request_id,
+            identity,
+            call_id,
+            decision,
+        }
+    }
+
     /// Returns the request identifier carried by the frame, when it addresses
     /// one.
     ///
@@ -565,9 +638,9 @@ impl<T> WorkerInputFrame<T> {
     /// request should not be able to claim request zero.
     pub fn request_id(&self) -> Option<u64> {
         match self {
-            Self::Request { request_id, .. } | Self::Control { request_id, .. } => {
-                Some(*request_id)
-            }
+            Self::Request { request_id, .. }
+            | Self::Control { request_id, .. }
+            | Self::HostReply { request_id, .. } => Some(*request_id),
             Self::Configure { .. } => None,
         }
     }
@@ -577,7 +650,18 @@ impl<T> WorkerInputFrame<T> {
         match self {
             Self::Request { identity, .. }
             | Self::Control { identity, .. }
-            | Self::Configure { identity, .. } => *identity,
+            | Self::Configure { identity, .. }
+            | Self::HostReply { identity, .. } => *identity,
+        }
+    }
+
+    /// Returns the stable wire name for the frame kind.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Request { .. } => "request",
+            Self::Configure { .. } => "configure",
+            Self::Control { .. } => "control",
+            Self::HostReply { .. } => "host_reply",
         }
     }
 }
@@ -847,6 +931,29 @@ pub enum WorkerResponseFrame {
         /// Reason response delivery stopped.
         reason: WorkerAbortReason,
     },
+    /// Asks the host for something on behalf of a native function that is
+    /// blocked inside the request.
+    ///
+    /// Not part of the response lifecycle: it may fall between any two response
+    /// frames of its request before `RequestDone` and does not advance the
+    /// sequence. The host answers with one [`WorkerInputFrame::HostReply`].
+    HostRequest {
+        /// Request whose native function is asking.
+        request_id: u64,
+        /// Worker generation emitting the frame.
+        identity: WorkerIdentity,
+        /// Chosen by the worker and echoed by the reply.
+        ///
+        /// At most [`MAX_HOST_CALL_ID`](crate::MAX_HOST_CALL_ID), 48 bits, so a
+        /// worker can hand it to PHP as an integer that survives a JSON round
+        /// trip.
+        call_id: u64,
+        /// What the native function asks the host to do.
+        ///
+        /// Named `request` on the wire because the frame's own `kind` tag
+        /// already occupies that key.
+        request: HostRequestKind,
+    },
     /// Marks completion of post-response request cleanup.
     RequestDone {
         /// Request owning the response.
@@ -871,6 +978,7 @@ impl WorkerResponseFrame {
             | Self::ResponseEnd { request_id, .. }
             | Self::ResponseAbort { request_id, .. }
             | Self::Trace { request_id, .. }
+            | Self::HostRequest { request_id, .. }
             | Self::RequestDone { request_id, .. } => *request_id,
         }
     }
@@ -885,6 +993,7 @@ impl WorkerResponseFrame {
             | Self::ResponseEnd { identity, .. }
             | Self::ResponseAbort { identity, .. }
             | Self::Trace { identity, .. }
+            | Self::HostRequest { identity, .. }
             | Self::RequestDone { identity, .. } => *identity,
         }
     }
@@ -899,6 +1008,7 @@ impl WorkerResponseFrame {
             Self::ResponseEnd { .. } => "response_end",
             Self::ResponseAbort { .. } => "response_abort",
             Self::Trace { .. } => "trace",
+            Self::HostRequest { .. } => "host_request",
             Self::RequestDone { .. } => "request_done",
         }
     }
@@ -953,6 +1063,15 @@ pub enum ProtocolError {
         /// Received frame kind.
         actual: &'static str,
     },
+    /// The peer sent a frame kind this side does not implement.
+    ///
+    /// Distinct from [`ProtocolError::FrameOrder`]: the frame is well-formed
+    /// and would be valid on a peer that implements it, so the fault is the
+    /// sender's assumption about what this side supports, not its sequencing.
+    UnsupportedFrame {
+        /// Stable wire name of the refused frame kind.
+        kind: &'static str,
+    },
 }
 
 impl fmt::Display for ProtocolError {
@@ -989,6 +1108,9 @@ impl fmt::Display for ProtocolError {
                     formatter,
                     "response frame {actual} arrived while expecting {expected}"
                 )
+            }
+            Self::UnsupportedFrame { kind } => {
+                write!(formatter, "frame kind {kind} is not supported by this peer")
             }
         }
     }
@@ -1278,6 +1400,7 @@ mod tests {
             ),
             runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
                 .expect("valid runtime identity"),
+            extensions: String::new(),
         };
 
         assert!(
@@ -1297,6 +1420,218 @@ mod tests {
             ),
             Err(ProtocolError::WorkerIdentity { .. })
         ));
+    }
+
+    fn ready(protocol: u32, extensions: &str) -> WorkerReady {
+        WorkerReady {
+            protocol,
+            identity: WorkerIdentity::new(
+                1,
+                NonZeroU64::new(3).expect("generation"),
+                NonZeroU32::new(42).expect("pid"),
+            ),
+            runtime: WorkerRuntimeIdentity::try_new("sha256:test", "8.5.0", Vec::new())
+                .expect("valid runtime identity"),
+            extensions: extensions.to_string(),
+        }
+    }
+
+    fn validate_ready(ready: &WorkerReady) -> Result<WorkerIdentity, ProtocolError> {
+        ready.validate(
+            1,
+            NonZeroU64::new(3).expect("generation"),
+            NonZeroU32::new(42).expect("pid"),
+        )
+    }
+
+    #[test]
+    fn the_version_and_the_worker_token_move_together() {
+        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(WORKER_TOKEN, "worker-v7");
+        assert_eq!(WORKER_TOKEN, format!("worker-v{PROTOCOL_VERSION}"));
+    }
+
+    #[test]
+    fn a_v6_ready_is_refused_by_version() {
+        assert!(matches!(
+            validate_ready(&ready(6, "")),
+            Err(ProtocolError::Version {
+                expected: 7,
+                actual: 6,
+            })
+        ));
+        assert!(validate_ready(&ready(PROTOCOL_VERSION, "")).is_ok());
+    }
+
+    /// A worker on another protocol version writes a handshake without
+    /// `extensions`. It has to reach `validate` and be refused by version, not
+    /// fail earlier as malformed JSON.
+    #[test]
+    fn a_v6_ready_payload_decodes_and_is_refused_by_version() {
+        let v6 = serde_json::json!({
+            "protocol": 6,
+            "identity": {"slot_id": 1, "generation": 3, "pid": 42},
+            "runtime": {
+                "fingerprint": "sha256:test",
+                "php_version": "8.5.0",
+                "extensions": [],
+            },
+        });
+
+        let decoded: WorkerReady = serde_json::from_value(v6).expect("v6 handshake decodes");
+
+        assert_eq!(decoded.extensions, "");
+        assert!(matches!(
+            validate_ready(&decoded),
+            Err(ProtocolError::Version {
+                expected: 7,
+                actual: 6,
+            })
+        ));
+    }
+
+    #[test]
+    fn the_extension_fingerprint_survives_the_wire_untouched() {
+        for fingerprint in ["", "host-control@1;metrics@0.3.1"] {
+            let mut bytes = Vec::new();
+
+            write_frame(&mut bytes, &ready(PROTOCOL_VERSION, fingerprint)).expect("write ready");
+
+            let decoded = read_frame::<WorkerReady>(&mut bytes.as_slice())
+                .expect("read ready")
+                .expect("ready frame");
+
+            assert_eq!(decoded.extensions, fingerprint);
+            assert!(validate_ready(&decoded).is_ok());
+        }
+
+        assert_eq!(
+            serde_json::to_value(ready(PROTOCOL_VERSION, "a@1")).expect("encode ready"),
+            serde_json::json!({
+                "protocol": 7,
+                "identity": {"slot_id": 1, "generation": 3, "pid": 42},
+                "runtime": {
+                    "fingerprint": "sha256:test",
+                    "php_version": "8.5.0",
+                    "extensions": [],
+                },
+                "extensions": "a@1",
+            })
+        );
+    }
+
+    #[test]
+    fn a_host_request_frame_has_a_fixed_wire_shape() {
+        let frame = WorkerResponseFrame::HostRequest {
+            request_id: 9,
+            identity: WorkerIdentity::new(
+                2,
+                NonZeroU64::new(5).expect("generation"),
+                NonZeroU32::new(77).expect("pid"),
+            ),
+            call_id: 41,
+            request: HostRequestKind::RecycleWorker,
+        };
+
+        assert_eq!(
+            serde_json::to_value(&frame).expect("encode request"),
+            serde_json::json!({
+                "kind": "host_request",
+                "request_id": 9,
+                "identity": {"slot_id": 2, "generation": 5, "pid": 77},
+                "call_id": 41,
+                "request": "recycle_worker",
+            })
+        );
+
+        let mut bytes = Vec::new();
+
+        write_frame(&mut bytes, &frame).expect("write request");
+
+        let decoded = read_frame::<WorkerResponseFrame>(&mut bytes.as_slice())
+            .expect("read request")
+            .expect("request frame");
+
+        assert_eq!(decoded.request_id(), 9);
+        assert_eq!(decoded.identity().pid().get(), 77);
+        assert_eq!(decoded.kind(), "host_request");
+        assert!(matches!(
+            decoded,
+            WorkerResponseFrame::HostRequest {
+                call_id: 41,
+                request: HostRequestKind::RecycleWorker,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_host_reply_frame_has_a_fixed_wire_shape() {
+        let identity = WorkerIdentity::new(
+            2,
+            NonZeroU64::new(5).expect("generation"),
+            NonZeroU32::new(77).expect("pid"),
+        );
+        let frame = WorkerInputFrame::<String>::host_reply(
+            9,
+            identity,
+            41,
+            HostDecision::Refused {
+                reason: crate::HostRefusal::StaleIdentity,
+            },
+        );
+
+        assert_eq!(
+            serde_json::to_value(&frame).expect("encode reply"),
+            serde_json::json!({
+                "kind": "host_reply",
+                "request_id": 9,
+                "identity": {"slot_id": 2, "generation": 5, "pid": 77},
+                "call_id": 41,
+                "decision": {"outcome": "refused", "reason": "stale_identity"},
+            })
+        );
+        assert_eq!(frame.request_id(), Some(9));
+        assert_eq!(frame.identity(), identity);
+        assert_eq!(frame.kind(), "host_reply");
+    }
+
+    #[test]
+    fn input_frame_kinds_are_the_wire_tags() {
+        let identity = WorkerIdentity::new(
+            2,
+            NonZeroU64::new(5).expect("generation"),
+            NonZeroU32::new(77).expect("pid"),
+        );
+        let frames = [
+            WorkerInputFrame::request(9, identity, None, String::new()),
+            WorkerInputFrame::Configure {
+                generation: 1,
+                identity,
+                include: Vec::new(),
+                exclude: Vec::new(),
+            },
+            WorkerInputFrame::control(9, identity, WorkerControlAction::HostAbort),
+            WorkerInputFrame::host_reply(9, identity, 1, HostDecision::Accepted),
+        ];
+
+        for frame in frames {
+            let value = serde_json::to_value(&frame).expect("encode frame");
+
+            assert_eq!(value["kind"], frame.kind());
+        }
+    }
+
+    #[test]
+    fn unsupported_frames_name_the_refused_kind() {
+        let error = ProtocolError::UnsupportedFrame {
+            kind: "host_request",
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "frame kind host_request is not supported by this peer"
+        );
     }
 
     #[test]

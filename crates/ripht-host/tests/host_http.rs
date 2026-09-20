@@ -2171,6 +2171,52 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
 }
 
 #[tokio::test]
+async fn an_unexpected_host_request_retires_the_worker_with_a_typed_error() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let runtime: HostRuntime<TestInit, TestPayload> = start_runtime(
+        config(1, 1, Duration::from_secs(5)),
+        vec![command(&marker)],
+        TestInit {
+            application: "http",
+        },
+        resolver(&temp),
+    )
+    .await
+    .expect("runtime");
+    let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
+
+    let error = runtime
+        .dispatch("/host-request", PathAdapter(Vec::new()))
+        .await
+        .expect_err("a host request has no answer in this host");
+
+    assert!(
+        matches!(
+            error,
+            RuntimeError::Protocol(ProtocolError::UnsupportedFrame {
+                kind: "host_request"
+            })
+        ),
+        "unexpected error: {error:?}"
+    );
+
+    wait_for_worker_idle(&runtime).await;
+    let after = runtime.snapshot().expect("host snapshot").workers()[0].clone();
+
+    assert!(after.generation > before.generation);
+    assert_ne!(after.pid, before.pid);
+    runtime
+        .dispatch("/follow-up", PathAdapter(Vec::new()))
+        .await
+        .expect("the replacement worker serves the next request");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+#[tokio::test]
 async fn slow_sse_reader_backpressures_the_worker_pipe() {
     let temp = TempDir::new().expect("tempdir");
     let marker = temp.path().join("pids");

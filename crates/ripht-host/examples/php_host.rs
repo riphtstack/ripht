@@ -49,13 +49,54 @@ use ripht_host::{
 use serde::{Deserialize, Serialize};
 
 mod private_php_worker {
+    use std::fmt;
 
     use super::DemoInit;
-    use ripht_php_sapi::{RiphtSapi, SapiConfig};
+    use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
     use ripht_php_worker::{
         PhpWorker, WorkerEngine, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
         trace_observer_requested,
     };
+
+    #[derive(Debug)]
+    enum BootstrapError {
+        RuntimeIdentity(WorkerRuntimeIdentityError),
+        EngineStartup(SapiError),
+    }
+
+    impl fmt::Display for BootstrapError {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            match self {
+                Self::RuntimeIdentity(error) => {
+                    write!(formatter, "validating runtime identity: {error}")
+                }
+                Self::EngineStartup(error) => {
+                    write!(formatter, "starting the PHP engine: {error}")
+                }
+            }
+        }
+    }
+
+    impl std::error::Error for BootstrapError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            match self {
+                Self::RuntimeIdentity(error) => Some(error),
+                Self::EngineStartup(error) => Some(error),
+            }
+        }
+    }
+
+    impl From<WorkerRuntimeIdentityError> for BootstrapError {
+        fn from(error: WorkerRuntimeIdentityError) -> Self {
+            Self::RuntimeIdentity(error)
+        }
+    }
+
+    impl From<SapiError> for BootstrapError {
+        fn from(error: SapiError) -> Self {
+            Self::EngineStartup(error)
+        }
+    }
 
     pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
         RiphtSapi::configure(
@@ -66,8 +107,8 @@ mod private_php_worker {
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
         PhpWorker::new(|_init: DemoInit| {
-            Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine {
-                sapi: RiphtSapi::instance(),
+            Ok::<_, BootstrapError>(WorkerEngine {
+                sapi: RiphtSapi::try_instance()?,
                 runtime: WorkerRuntimeIdentity::try_new("fixture:php-host", "fixture", Vec::new())?,
             })
         })

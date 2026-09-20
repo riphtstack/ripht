@@ -2,9 +2,10 @@ use std::io::Write;
 use std::num::NonZeroU32;
 
 use ripht_php_protocol::{
-    PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal, WireTraceNode, WorkerAbortReason,
-    WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit, WorkerInputFrame,
-    WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame, write_frame,
+    HostRequestKind, PROTOCOL_VERSION, PhpRequestFrame, TraceSelectionRefusal, WireTraceNode,
+    WorkerAbortReason, WorkerControlAction, WorkerExecutionReport, WorkerIdentity, WorkerInit,
+    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame,
+    write_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity: WorkerIdentity::new(init.slot_id, init.generation, ready_pid),
             runtime,
+            extensions: String::new(),
         },
     )?;
 
@@ -162,7 +164,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 payload,
                 ..
             } => (request_id, payload),
-            WorkerInputFrame::Control { .. } => continue,
+            WorkerInputFrame::Control { .. } | WorkerInputFrame::HostReply { .. } => continue,
         };
 
         request_count += 1;
@@ -236,6 +238,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             None
         };
+
+        if path == "/host-request" {
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::HostRequest {
+                    request_id,
+                    identity,
+                    call_id: 1,
+                    request: HostRequestKind::Status,
+                },
+            )?;
+
+            continue;
+        }
 
         if path == "/malformed" {
             write_frame(
