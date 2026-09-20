@@ -11,7 +11,7 @@ use ripht_host::{
     DynamicRequest, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent, PoolConfig,
     ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RuntimeAdapter, RuntimeError,
     ServeError, ServeMode, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
-    TraceSelection, WorkerCommand, WorkerCount,
+    TraceSelection, WorkerCommand, WorkerCount, WorkerState,
 };
 use ripht_php_worker::HostDecision;
 use serde::Serialize;
@@ -74,6 +74,33 @@ fn drain_config() -> PoolConfig {
         .request_timeout(Duration::from_secs(5))
         .startup_timeout(Duration::from_secs(5))
         .shutdown_grace(Duration::from_secs(5))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config")
+}
+
+/// A pool with no shutdown grace: a drain from PHP is an immediate cancel.
+fn zero_grace_config() -> PoolConfig {
+    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(10).expect("request limit"))
+        .request_timeout(Duration::from_secs(30))
+        .startup_timeout(Duration::from_secs(5))
+        .shutdown_grace(Duration::ZERO)
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config")
+}
+
+/// Two workers, so one request can flood while another is served, and a
+/// request timeout short enough to end the flood inside a test.
+fn flood_config() -> PoolConfig {
+    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::new(2).expect("two workers")))
+        .queue(NonZeroU32::new(2).expect("queue"))
+        .max_requests(NonZeroU32::new(10).expect("request limit"))
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(5))
+        .shutdown_grace(Duration::from_millis(50))
         .restart(RestartPolicy::OnCrash)
         .build()
         .expect("pool config")
@@ -256,6 +283,136 @@ async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
         control.snapshot().expect("terminal snapshot").phase(),
         ShutdownPhase::Stopped
     );
+    assert_all_reaped(&marker);
+}
+
+/// A pool with a zero shutdown grace turns a drain from PHP into an immediate
+/// cancel: the request that asked does not finish, the host stops long before
+/// the request timeout, and every worker is reaped.
+#[tokio::test]
+async fn a_php_drain_with_zero_grace_cancels_at_once_and_reaps_the_workers() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        zero_grace_config(),
+        vec![host_request_command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .start()
+    .await
+    .expect("running server");
+    let address = server.local_address();
+    let started = std::time::Instant::now();
+    let asking = tokio::spawn(http_get_raw(address, "/host-request/drain"));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("server shutdown deadline")
+        .expect("server shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "a zero grace did not wait out the 30 second request timeout"
+    );
+
+    let response = asking.await.expect("client task");
+
+    assert!(
+        response.starts_with("HTTP/1.1 503 "),
+        "the request that asked to drain was cancelled with the rest: {response}"
+    );
+    assert_all_reaped(&marker);
+}
+
+/// A worker that writes host requests without ever reading a reply fills both
+/// pipes and blocks. The request ends at its own deadline, no later; the other
+/// worker keeps serving and the host keeps reporting while the flood runs.
+#[tokio::test]
+async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        flood_config(),
+        vec![host_request_command(&marker), host_request_command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .start()
+    .await
+    .expect("running server");
+    let address = server.local_address();
+    let control = server.control();
+    let started = std::time::Instant::now();
+    let flooded = tokio::spawn(http_get_raw(address, "/host-request/flood"));
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let snapshot = control.snapshot().expect("snapshot while flooding");
+
+            if snapshot
+                .workers()
+                .iter()
+                .any(|worker| worker.state == WorkerState::Leased)
+            {
+                break;
+            }
+
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("the flooding request leases a worker");
+
+    let (status, body) = http_get(address, "/host-request/status").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        matches!(
+            serde_json::from_str::<Vec<HostDecision>>(&body).as_deref(),
+            Ok([HostDecision::Status(_)])
+        ),
+        "the other worker answered its own host request: {body}"
+    );
+    assert!(
+        !flooded.is_finished(),
+        "the other request finished while the flood was still running"
+    );
+    assert_eq!(
+        control.snapshot().expect("snapshot while flooding").phase(),
+        ShutdownPhase::Running
+    );
+
+    let response = tokio::time::timeout(Duration::from_secs(3), flooded)
+        .await
+        .expect("the flood ends near the request deadline")
+        .expect("client task");
+
+    assert!(
+        response.starts_with("HTTP/1.1 504 "),
+        "the flood ended at the request deadline: {response}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "the flood outlived its 1 second request timeout"
+    );
+
+    let (status, _) = http_get(address, "/host-request/status").await;
+
+    assert_eq!(status, StatusCode::OK, "the pool serves after the flood");
+
+    control
+        .request_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown request");
+    server.wait().await.expect("server shutdown");
     assert_all_reaped(&marker);
 }
 
@@ -666,6 +823,32 @@ async fn http_get(address: std::net::SocketAddr, path: &str) -> (StatusCode, Str
         .expect("status line");
 
     (status, body.to_string())
+}
+
+/// Reads whatever the host sends for one request, however the connection ends.
+async fn http_get_raw(address: std::net::SocketAddr, path: &str) -> String {
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("client connection");
+
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("request write");
+
+    let mut response = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("response deadline");
+
+    // A connection the host resets ends the read with an error; what arrived
+    // before it is still the response.
+    let _ = read;
+
+    String::from_utf8_lossy(&response).into_owned()
 }
 
 fn marker_pids(marker: &Path) -> Vec<u32> {

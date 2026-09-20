@@ -102,9 +102,9 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// `ripht::extension` module, because its behavior is written against the worker
 /// crate's host port.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HostControl;
+pub struct HostControlExtension;
 
-impl EngineExtension for HostControl {
+impl EngineExtension for HostControlExtension {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("ripht-host-control").expect("the extension name is valid"),
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn the_extension_names_itself_and_declares_only_native_functions() {
-        let descriptor = HostControl.descriptor();
+        let descriptor = HostControlExtension.descriptor();
 
         assert_eq!(descriptor.name().as_str(), "ripht-host-control");
         assert_eq!(descriptor.version(), ExtensionVersion::new(1, 0, 0));

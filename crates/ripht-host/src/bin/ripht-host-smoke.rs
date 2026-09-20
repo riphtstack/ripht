@@ -245,6 +245,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if mode == "host-request"
             && let Some(script) = path.strip_prefix("/host-request/")
         {
+            // Asks for the host's status as fast as it can write and never reads
+            // a reply, so the request ends only when the host ends it.
+            if script == "flood" {
+                let mut call_id: u64 = 0;
+
+                loop {
+                    call_id += 1;
+
+                    write_frame(
+                        &mut output,
+                        &WorkerResponseFrame::HostRequest {
+                            request_id,
+                            identity,
+                            call_id,
+                            request: HostRequestKind::Status,
+                        },
+                    )?;
+                }
+            }
+
             let requests: &[HostRequestKind] = match script {
                 "status" => &[HostRequestKind::Status],
                 "drain" => &[HostRequestKind::Drain],

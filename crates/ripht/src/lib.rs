@@ -280,7 +280,7 @@ pub mod advanced {
     /// `Router`, `routing`), the functions that give a consumer that owns its
     /// worker or its `ServerBuilder` what the registrations produced
     /// (`native_functions`, `route_mounts`, `worker_fingerprint`), and the
-    /// opt-in `HostControl` extension that gives PHP typed host controls.
+    /// opt-in `HostControlExtension`, which gives PHP typed host controls.
     #[cfg(feature = "extension")]
     pub mod extension {
         #[cfg(feature = "serve")]
@@ -291,7 +291,7 @@ pub mod advanced {
         // Advanced-tier only: the extension's behavior is written against the
         // worker crate's host port, so it stays off the stable `extension` module.
         #[cfg(all(feature = "serve", feature = "native-functions"))]
-        pub use crate::extension::host_control::HostControl;
+        pub use crate::extension::host_control::HostControlExtension;
 
         /// The validated route prefix a mount is served under, its error, and
         /// the prefix-and-router pair the host consumes.

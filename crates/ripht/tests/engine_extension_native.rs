@@ -6,7 +6,7 @@ use std::ffi::{CStr, c_void};
 
 use ripht::advanced::execution::native::{ArgInfo, Function, NativeType, ReturnValue};
 #[cfg(feature = "serve")]
-use ripht::advanced::extension::HostControl;
+use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::extension::{native_functions, worker_fingerprint};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
@@ -513,9 +513,17 @@ mod host_control {
 
     static STATUS_LOOKALIKE: [Function; 1] = [function(c"RIPHT_HOST_status")];
 
+    /// One function per host control name, spelled exactly as the host control
+    /// spells it, in the same order as `NAMES`.
+    static SAME_NAMES: [[Function; 1]; 3] = [
+        [function(c"ripht_host_status")],
+        [function(c"ripht_host_drain")],
+        [function(c"ripht_host_recycle_worker")],
+    ];
+
     fn host_control() -> RegisteredExtensions {
         ExtensionSet::default()
-            .extension(HostControl)
+            .extension(HostControlExtension)
             .build()
             .expect("the host control extension registers")
     }
@@ -570,7 +578,7 @@ mod host_control {
     #[test]
     fn conflicts_with_an_extension_that_registers_one_of_its_names() {
         let error = ExtensionSet::default()
-            .extension(HostControl)
+            .extension(HostControlExtension)
             .extension(Natives::new(declaring("zeta"), &STATUS_LOOKALIKE))
             .build()
             .expect_err("the colliding name is refused");
@@ -589,7 +597,7 @@ mod host_control {
     #[test]
     fn an_extension_named_first_makes_the_host_control_the_one_refused() {
         let error = ExtensionSet::default()
-            .extension(HostControl)
+            .extension(HostControlExtension)
             .extension(Natives::new(declaring("alpha"), &STATUS_LOOKALIKE))
             .build()
             .expect_err("the colliding name is refused");
@@ -602,10 +610,75 @@ mod host_control {
     }
 
     #[test]
+    fn each_host_function_name_is_refused_to_a_later_extension() {
+        for (name_taken, functions) in NAMES.iter().zip(&SAME_NAMES) {
+            let error = ExtensionSet::default()
+                .extension(HostControlExtension)
+                .extension(Natives::new(declaring("zeta"), functions))
+                .build()
+                .expect_err("the colliding name is refused");
+
+            assert!(
+                matches!(
+                    &error,
+                    ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
+                        if *extension == name("zeta")
+                            && *owner == name("ripht-host-control")
+                            && *capability == Capability::PhpNative
+                            && key == name_taken
+                ),
+                "{name_taken}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_host_function_name_is_refused_to_the_host_control_when_taken_first() {
+        for (name_taken, functions) in NAMES.iter().zip(&SAME_NAMES) {
+            let error = ExtensionSet::default()
+                .extension(HostControlExtension)
+                .extension(Natives::new(declaring("alpha"), functions))
+                .build()
+                .expect_err("the colliding name is refused");
+
+            assert!(
+                matches!(
+                    &error,
+                    ExtensionError::RegistrationConflict { extension, owner, capability, .. }
+                        if *extension == name("ripht-host-control")
+                            && *owner == name("alpha")
+                            && *capability == Capability::PhpNative
+                ),
+                "{name_taken}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_lists_the_host_control_beside_another_native_and_skips_a_host_only_extension()
+     {
+        let routes = Declared(
+            ExtensionDescriptor::new(name("routes"), ExtensionVersion::new(9, 9, 9))
+                .declares(Capability::Host),
+        );
+        let registered = ExtensionSet::default()
+            .extension(routes)
+            .extension(HostControlExtension)
+            .extension(native("zeta", 2, 0, 1))
+            .build()
+            .expect("the extensions register");
+
+        assert_eq!(
+            worker_fingerprint(&registered),
+            "ripht-host-control@1.0.0;zeta@2.0.1"
+        );
+    }
+
+    #[test]
     fn a_second_host_control_is_a_duplicate_name() {
         let error = ExtensionSet::default()
-            .extension(HostControl)
-            .extension(HostControl)
+            .extension(HostControlExtension)
+            .extension(HostControlExtension)
             .build()
             .expect_err("the duplicate is refused");
 

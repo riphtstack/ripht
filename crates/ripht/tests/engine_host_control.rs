@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ripht::advanced::environment::EnvironmentBuilder;
-use ripht::advanced::extension::HostControl;
+use ripht::advanced::extension::HostControlExtension;
 use ripht::advanced::runtime::RuntimeError;
 use ripht::app::RuntimeIdentity;
 use ripht::environment::EnvironmentSource;
@@ -98,7 +98,9 @@ impl EngineExtension for Hello {
 }
 
 fn host_control() -> Result<RegisteredExtensions, ExtensionError> {
-    ExtensionSet::default().extension(HostControl).build()
+    ExtensionSet::default()
+        .extension(HostControlExtension)
+        .build()
 }
 
 fn hello() -> Result<RegisteredExtensions, ExtensionError> {

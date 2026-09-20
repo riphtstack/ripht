@@ -2702,6 +2702,132 @@ mod tests {
         ));
     }
 
+    /// The worker is a `tee` that repeats the frames the test writes onto its
+    /// stdin as its own response, and keeps every byte the host writes after
+    /// them in `sent`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_host_request_without_a_port_is_refused_as_not_supported() {
+        let temp = tempfile::TempDir::new().expect("temporary directory");
+        let sent = temp.path().join("sent");
+        let mut process = Command::new("/bin/sh");
+
+        process
+            .arg("-c")
+            .arg(r#"exec tee "$0""#)
+            .arg(&sent)
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let mut child = process.spawn().expect("scripted worker");
+        let pid = child.id().and_then(NonZeroU32::new).expect("worker pid");
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, pid);
+        let request_id = 7;
+        let mut script = Vec::new();
+
+        for frame in [
+            WorkerResponseFrame::HostRequest {
+                request_id,
+                identity,
+                call_id: 1,
+                request: ripht_php_protocol::HostRequestKind::Status,
+            },
+            WorkerResponseFrame::Head {
+                request_id,
+                identity,
+                status: 200,
+                headers: Vec::new(),
+                shutdown: None,
+            },
+            WorkerResponseFrame::ResponseEnd {
+                request_id,
+                identity,
+                shutdown: None,
+            },
+            WorkerResponseFrame::RequestDone {
+                request_id,
+                identity,
+                report: ripht_php_protocol::WorkerExecutionReport::success(200),
+                shutdown: None,
+            },
+        ] {
+            ripht_php_protocol::write_frame(&mut script, &frame).expect("scripted frame");
+        }
+
+        child
+            .stdin
+            .as_mut()
+            .expect("worker stdin")
+            .write_all(&script)
+            .await
+            .expect("script written");
+
+        let command = WorkerCommand::new(PathBuf::from("/bin/sh")).expect("absolute command");
+        let mut worker =
+            ChildWorker::from_test_child(child, 0, NonZeroU64::MIN, &command).expect("worker");
+        let (frames, mut forwarded) = mpsc::channel(8);
+        let (_cancel, cancelled) = watch::channel(false);
+
+        worker
+            .execute(
+                request_id,
+                &(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+                cancelled,
+                RequestSinks {
+                    frames,
+                    control: None,
+                    host_port: None,
+                },
+            )
+            .await
+            .expect("the request completes");
+        worker
+            .stop(Duration::from_secs(5))
+            .await
+            .expect("the worker stops");
+
+        let mut kinds = Vec::new();
+
+        while let Some(frame) = forwarded.recv().await {
+            kinds.push(frame.kind());
+        }
+
+        assert_eq!(
+            kinds,
+            ["head", "response_end", "request_done"],
+            "the host request is not forwarded"
+        );
+
+        let written = std::fs::read(&sent).expect("bytes the host wrote");
+        let mut host_frames = &written[script.len()..];
+        let mut replies = Vec::new();
+
+        while let Some(frame) =
+            ripht_php_protocol::read_frame::<WorkerInputFrame<serde_json::Value>>(&mut host_frames)
+                .expect("a frame the host wrote")
+        {
+            if let WorkerInputFrame::HostReply {
+                call_id, decision, ..
+            } = frame
+            {
+                replies.push((call_id, decision));
+            }
+        }
+
+        assert_eq!(
+            replies,
+            [(
+                1,
+                HostDecision::Refused {
+                    reason: HostRefusal::NotSupported
+                }
+            )]
+        );
+    }
+
     #[test]
     fn the_largest_host_reply_fits_its_frame_limit() {
         let maximum = HostDecision::Status(ripht_php_protocol::HostStatusFacts {

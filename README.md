@@ -259,7 +259,7 @@ owning crates.
 | `ripht::advanced::app` | Caller-defined Composer lookup and structural entrypoint rules |
 | `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
 | `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
-| `ripht::advanced::extension` | `HostRegistry`, `PhpRegistry`, `MountPrefix`, `RouteMount`, `Router`, `routing`, and the `native_functions` and `route_mounts` seams for a consumer that owns its worker or `ServerBuilder` |
+| `ripht::advanced::extension` | `HostRegistry`, `PhpRegistry`, `MountPrefix`, `RouteMount`, `Router`, `routing`, the opt-in `HostControlExtension`, and the `native_functions`, `route_mounts`, and `worker_fingerprint` seams for a consumer that owns its worker or `ServerBuilder` |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
 | `ripht::build` | Provider-neutral recipes, resolved build locks, and generation identities |
 | `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, and atomic generation publication |
@@ -280,7 +280,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
 | `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
-| `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine |
+| `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine; worker protocol v7 (`PROTOCOL_VERSION` 7, `WORKER_TOKEN` `worker-v7`) |
 | `ripht-runtime-manifest` | Provider tooling that needs runtime metadata without the facade |
 
 ### Register native PHP functions
@@ -359,13 +359,27 @@ Both the host and the worker binary call that function:
 |---|---|---|
 | Host | `ripht::serve(..).extensions(&registered())` | Mounts host routes |
 | Worker | `ripht::run_application_worker_with(&registered())` | Registers native PHP functions |
-| Own worker or `ServerBuilder` | `ripht::advanced::extension::{native_functions, route_mounts}` | Pass functions to `native::configure` and mounts to `ServerBuilder::mount` |
+| Own worker or `ServerBuilder` | `ripht::advanced::extension::{native_functions, route_mounts, worker_fingerprint}` | Pass functions to `native::configure`, mounts to `ServerBuilder::mount`, and the fingerprint to `PhpWorker::extension_fingerprint` and `WorkerCommand::extension_fingerprint` |
 
 Each extension declares every capability it uses: `Host` (needs `serve`) and
 `PhpNative` (needs `native-functions`). `Commands` and `Build` are reserved and
 refused. Invalid graphs, duplicate names, undeclared capabilities, and
 capabilities that are not compiled in fail before startup with a stable
 `ExtensionError::code()`.
+
+The host also checks that its worker links the native functions it expects. Each
+side renders the extensions that declare `PhpNative` as `name@major.minor.patch`,
+sorted by name and joined with `;`. The worker announces its string in the
+handshake, and the host compares the two byte for byte when it spawns a worker.
+A worker with an extension missing, added, or at another version is stopped and
+reaped, and the spawn fails with `RuntimeError::ExtensionMismatch { expected,
+actual }`; `start` reports it as `ServeErrorKind::Host`. `ServeBuilder::extensions`
+and `run_application_worker_with` do this for the standard host and worker. A
+consumer that owns its worker or host builds the string with
+`ripht::advanced::extension::worker_fingerprint(&registered)` and passes it to
+`ripht::advanced::runtime::WorkerCommand::extension_fingerprint` on the host and
+`ripht::advanced::serve::worker::PhpWorker::extension_fingerprint` on the worker.
+An extension that declares only `Host` is not compared.
 
 Route prefixes are `MountPrefix` values. A prefix starts with `/`, has at least
 one segment, no empty segment, no `.` or `..` segment, and no trailing `/`;
@@ -390,6 +404,74 @@ direct `axum` dependency: use
 
 ```bash
 cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline
+```
+
+### Ask the host from PHP
+
+`HostControlExtension` gives PHP three functions that talk to the host serving
+it. It is opt-in and needs `serve` and `native-functions`. Add it to the
+`ExtensionSet` in **both** the host binary and the worker binary: it declares
+`PhpNative`, so its fingerprint (`ripht-host-control@1.0.0`) takes part in the
+agreement check above, and a side without it is refused at worker spawn.
+
+```rust
+use ripht::advanced::extension::HostControlExtension;
+
+fn registered() -> RegisteredExtensions {
+    ExtensionSet::default()
+        .extension(Metrics)
+        .extension(HostControlExtension)
+        .build()
+        .expect("the extension graph is valid")
+}
+```
+
+| Function | Asks the host to | Answer when it works |
+|---|---|---|
+| `ripht_host_status()` | report itself | `status` |
+| `ripht_host_drain()` | start a graceful, terminal shutdown | `accepted` |
+| `ripht_host_recycle_worker()` | replace the worker running this request | `accepted` |
+
+Each takes no arguments and returns an array with an `outcome` key. Every integer
+is a count that fits in 32 bits; no process id, generation, slot, or cursor
+reaches PHP.
+
+```php
+['outcome' => 'status', 'phase' => 'running', 'admits_work' => true, 'queued' => 0,
+ 'workers' => ['starting' => 0, 'idle' => 1, 'leased' => 1, 'draining' => 0,
+               'stopping' => 0, 'unavailable' => 0, 'dead' => 0],
+ 'background_failures' => 0]
+['outcome' => 'accepted']
+['outcome' => 'deferred', 'reason' => 'busy']
+['outcome' => 'refused', 'reason' => 'shutting_down']
+['outcome' => 'unavailable', 'reason' => 'no_port']
+```
+
+| Field | Values |
+|---|---|
+| `phase` | `running`, `draining`, `cancelling`, `forced`, `stopped` |
+| `deferred` reason | `busy`, `timed_out` |
+| `refused` reason | `stale_identity`, `shutting_down`, `not_supported`, `rejected` |
+| `unavailable` reason | `no_port`, `execution_time`, `unexpected_reply`, `internal_error`, or how a call ended without a reply: `timeout`, `host_abort`, `client_closed`, `deadline_exceeded`, `shutdown`, `write_failed`, `busy`, `unavailable` |
+
+- `ripht_host_drain()` stops the listener, lets admitted requests (the asking one
+  too) finish, and stops the host. The soft deadline is the pool's
+  `shutdown_grace` and the hard deadline is twice it; a zero grace cancels at once,
+  the asking request included. A repeat, in any request, returns the first outcome.
+- `ripht_host_recycle_worker()` targets only the worker running the calling
+  request. The request finishes on it and the pool replaces it afterward, even under
+  `RestartPolicy::Never`.
+- A call blocks the worker for at most 5 seconds and never past the request's
+  `max_execution_time` minus 50 ms. With 50 ms or less left it returns
+  `unavailable` with `execution_time` and sends nothing.
+- The request and its answer are worker protocol v7 `HostRequest` and `HostReply`
+  frames. Worker spawn is Unix-only, so this is Unix-only.
+
+Run the real-PHP scenarios (they need the static PHP prefix from
+[Provide static PHP](#provide-static-php)):
+
+```bash
+cargo test -p ripht --features serve,native-functions --test engine_host_control --locked --offline
 ```
 
 ## Respect the embedded engine

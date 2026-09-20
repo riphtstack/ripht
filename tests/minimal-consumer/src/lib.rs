@@ -458,6 +458,70 @@ const _: fn(
 ) -> Result<(), ripht::ApplicationWorkerError> =
     ripht::run_application_worker_with;
 
+#[cfg(feature = "extension")]
+const _: fn(&ripht::extension::RegisteredExtensions) -> String =
+    ripht::advanced::extension::worker_fingerprint;
+
+#[cfg(any(feature = "serve", feature = "runtime-bundle"))]
+/// Reads the fingerprints of an extension mismatch without naming a leaf crate.
+pub fn extension_mismatch(
+    error: &ripht::advanced::runtime::RuntimeError,
+) -> Option<(&str, &str)> {
+    match error {
+        ripht::advanced::runtime::RuntimeError::ExtensionMismatch { expected, actual } => {
+            Some((expected, actual))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(all(
+    feature = "extension",
+    any(feature = "serve", feature = "runtime-bundle")
+))]
+/// Requires a worker to link exactly the native extensions of a registration.
+pub fn expects_extensions(
+    command: ripht::advanced::runtime::WorkerCommand,
+    registered: &ripht::extension::RegisteredExtensions,
+) -> ripht::advanced::runtime::WorkerCommand {
+    command.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(
+        registered,
+    ))
+}
+
+#[cfg(any(feature = "serve", feature = "runtime-bundle"))]
+const _: fn(&ripht::advanced::runtime::WorkerCommand) -> &str =
+    ripht::advanced::runtime::WorkerCommand::expected_extension_fingerprint;
+
+#[cfg(feature = "serve")]
+type WorkerBootstrap = fn(
+    (),
+) -> Result<
+    ripht::advanced::serve::worker::WorkerEngine,
+    ripht::advanced::serve::worker::WorkerError,
+>;
+
+#[cfg(feature = "serve")]
+/// Announces the native extensions of a registration from a custom worker.
+pub fn announces_extensions(
+    worker: ripht::advanced::serve::worker::PhpWorker<(), WorkerBootstrap>,
+    registered: &ripht::extension::RegisteredExtensions,
+) -> ripht::advanced::serve::worker::PhpWorker<(), WorkerBootstrap> {
+    worker.extension_fingerprint(ripht::advanced::extension::worker_fingerprint(
+        registered,
+    ))
+}
+
+#[cfg(all(feature = "serve", feature = "native-functions"))]
+/// Adds the opt-in host control extension through the advanced extension module.
+///
+/// This pins the type only. Running a set that holds it links the PHP engine,
+/// which the extension-only test build of this crate does not.
+pub fn host_control_set() -> ripht::extension::ExtensionSet {
+    ripht::extension::ExtensionSet::default()
+        .extension(ripht::advanced::extension::HostControlExtension)
+}
+
 #[cfg(feature = "native-functions")]
 /// Registers native functions through the PHP registry of an extension registry.
 pub fn registers_natives(
@@ -491,5 +555,15 @@ mod tests {
             .collect();
 
         assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    fn extensions_that_declare_no_native_functions_have_an_empty_fingerprint() {
+        let registered = super::registers_two_extensions().expect("two extensions register");
+
+        assert_eq!(
+            ripht::advanced::extension::worker_fingerprint(&registered),
+            ""
+        );
     }
 }
