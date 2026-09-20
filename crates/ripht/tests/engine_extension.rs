@@ -1,18 +1,27 @@
 #![cfg(feature = "extension")]
 
+use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ripht::extension::{
-    Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+    Capability, CapabilitySet, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, REGISTRY_API, RegisteredExtensions,
 };
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Accept,
+    Reject,
+    Misname,
+}
 
 struct Probe {
     descriptor: ExtensionDescriptor,
     registered: Arc<AtomicUsize>,
-    reject: bool,
+    outcome: Outcome,
 }
 
 impl Probe {
@@ -20,7 +29,7 @@ impl Probe {
         Self {
             descriptor,
             registered: Arc::new(AtomicUsize::new(0)),
-            reject: false,
+            outcome: Outcome::Accept,
         }
     }
 
@@ -31,7 +40,13 @@ impl Probe {
     }
 
     fn rejecting(mut self) -> Self {
-        self.reject = true;
+        self.outcome = Outcome::Reject;
+
+        self
+    }
+
+    fn misnaming(mut self) -> Self {
+        self.outcome = Outcome::Misname;
 
         self
     }
@@ -45,11 +60,11 @@ impl EngineExtension for Probe {
     fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         self.registered.fetch_add(1, Ordering::SeqCst);
 
-        if self.reject {
-            return Err(ExtensionError::rejected("not today"));
+        match self.outcome {
+            Outcome::Accept => Ok(()),
+            Outcome::Reject => Err(ExtensionError::rejected("not today")),
+            Outcome::Misname => ExtensionName::new("Bad Name").map(drop),
         }
-
-        Ok(())
     }
 }
 
@@ -106,7 +121,7 @@ fn refuses_duplicate_names() {
 
     assert_eq!(error.code(), "extension.duplicate_name");
     assert!(
-        matches!(error, ExtensionError::DuplicateName { extension } if extension == name("alpha"))
+        matches!(error, ExtensionError::DuplicateName { extension, .. } if extension == name("alpha"))
     );
 }
 
@@ -143,6 +158,26 @@ fn refuses_a_dependency_below_its_minimum() {
     let error = build([alpha, beta]).unwrap_err();
 
     assert_eq!(error.code(), "extension.incompatible_dependency");
+}
+
+#[test]
+fn a_dependency_failure_names_the_compatible_series() {
+    let alpha = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(0, 1, 0));
+    let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(0, 2, 0));
+    let gamma = descriptor("gamma", 1).requires(name("delta"), ExtensionVersion::new(1, 2, 0));
+    let delta = ExtensionDescriptor::new(name("delta"), ExtensionVersion::new(1, 1, 0));
+
+    let zero = build([alpha, beta]).unwrap_err();
+    let one = build([gamma, delta]).unwrap_err();
+
+    assert_eq!(
+        zero.to_string(),
+        "extension alpha requires beta 0.1.0 or a newer 0.1.x, found 0.2.0"
+    );
+    assert_eq!(
+        one.to_string(),
+        "extension gamma requires delta 1.2.0 or a newer 1.x, found 1.1.0"
+    );
 }
 
 #[test]
@@ -248,6 +283,86 @@ fn a_rejected_registration_names_the_extension_and_keeps_its_reason() {
 }
 
 #[test]
+fn a_requirement_exposes_its_name_and_minimum() {
+    let minimum = ExtensionVersion::new(1, 2, 0);
+    let alpha = descriptor("alpha", 1).requires(name("beta"), minimum);
+
+    let requirements = alpha.requirements();
+
+    assert_eq!(requirements.len(), 1);
+    assert_eq!(requirements[0].name, name("beta"));
+    assert_eq!(requirements[0].minimum, minimum);
+}
+
+#[test]
+fn descriptors_and_their_parts_hash_by_value() {
+    fn hashed<T: Hash>(value: &T) -> u64 {
+        let mut hasher = DefaultHasher::new();
+
+        value.hash(&mut hasher);
+
+        hasher.finish()
+    }
+
+    let left = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 0, 0));
+    let right = left.clone();
+
+    assert_eq!(hashed(&left), hashed(&right));
+    assert_eq!(
+        hashed(left.capabilities()),
+        hashed(&CapabilitySet::default())
+    );
+    assert_eq!(
+        hashed(&left.requirements()[0]),
+        hashed(&right.requirements()[0])
+    );
+}
+
+#[test]
+fn capabilities_iterate_in_declaration_order() {
+    let declared = descriptor("alpha", 1)
+        .declares(Capability::Build)
+        .declares(Capability::Host)
+        .declares(Capability::Host)
+        .declares(Capability::Commands);
+
+    let order: Vec<Capability> = declared.capabilities().iter().collect();
+
+    assert_eq!(
+        order,
+        [Capability::Host, Capability::Commands, Capability::Build]
+    );
+}
+
+#[test]
+fn a_boxed_extension_registers_through_its_box() {
+    let registered = Arc::new(AtomicUsize::new(0));
+    let boxed: Box<dyn EngineExtension> =
+        Box::new(Probe::new(descriptor("alpha", 1)).counting(&registered));
+
+    let built = ExtensionSet::default().extension(boxed).build().unwrap();
+
+    assert_eq!(names(&built), ["alpha"]);
+    assert_eq!(registered.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_name_the_extension_did_not_validate_is_wrapped_with_the_extension() {
+    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).misnaming());
+
+    let error = set.build().unwrap_err();
+
+    assert_eq!(error.code(), "extension.registration_failed");
+    assert_eq!(
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<ExtensionError>())
+            .map(ExtensionError::code),
+        Some("extension.invalid_name")
+    );
+}
+
+#[test]
 fn names_follow_one_rule() {
     let invalid = [
         "",
@@ -264,6 +379,16 @@ fn names_follow_one_rule() {
         assert_eq!(error.code(), "extension.invalid_name", "{text:?}");
     }
 
+    let too_long = ExtensionName::new("a".repeat(65)).unwrap_err();
+
+    assert_eq!(
+        too_long.to_string(),
+        format!(
+            "extension name {:?} must be at most 64 bytes",
+            "a".repeat(65)
+        )
+    );
+
     for text in ["tracing", "my-ext_2", &"a".repeat(64)] {
         assert!(ExtensionName::new(text).is_ok(), "{text:?}");
     }
@@ -278,4 +403,28 @@ fn a_version_satisfies_a_minimum_within_one_major() {
     assert!(!ExtensionVersion::new(1, 2, 2).satisfies(minimum));
     assert!(!ExtensionVersion::new(2, 0, 0).satisfies(minimum));
     assert!(!ExtensionVersion::new(0, 9, 9).satisfies(minimum));
+}
+
+#[test]
+fn a_zero_major_version_also_shares_its_minor() {
+    let cases = [
+        ((0, 1, 0), (0, 1, 0), true),
+        ((0, 1, 5), (0, 1, 0), true),
+        ((0, 1, 0), (0, 1, 5), false),
+        ((0, 9, 0), (0, 1, 0), false),
+        ((0, 2, 0), (0, 1, 9), false),
+        ((1, 9, 0), (1, 2, 0), true),
+        ((2, 0, 0), (1, 2, 0), false),
+    ];
+
+    for ((major, minor, patch), (min_major, min_minor, min_patch), expected) in cases {
+        let version = ExtensionVersion::new(major, minor, patch);
+        let minimum = ExtensionVersion::new(min_major, min_minor, min_patch);
+
+        assert_eq!(
+            version.satisfies(minimum),
+            expected,
+            "{version} against {minimum}"
+        );
+    }
 }

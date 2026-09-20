@@ -7,8 +7,11 @@ const MAX_NAME_LENGTH: usize = 64;
 
 /// Registry API revision that [`ExtensionDescriptor::new`] targets.
 ///
-/// An extension built against a different revision is refused before any
-/// registration runs.
+/// An extension whose descriptor targets a different revision is refused before
+/// any registration runs. The revision is the compatibility handshake reserved
+/// for the host and worker descriptor exchange planned in roadmap item. Today an
+/// extension is linked statically against one `ripht`, so it can differ from
+/// this revision only through [`ExtensionDescriptor::targeting_registry_api`].
 pub const REGISTRY_API: u32 = 1;
 
 /// Stable identity of one extension.
@@ -46,25 +49,27 @@ impl fmt::Display for ExtensionName {
     }
 }
 
-fn name_problem(name: &str) -> Option<&'static str> {
+fn name_problem(name: &str) -> Option<String> {
     if name.is_empty() {
-        return Some("must not be empty");
+        return Some("must not be empty".to_string());
     }
 
     if name.len() > MAX_NAME_LENGTH {
-        return Some("must be at most 64 bytes");
+        return Some(format!("must be at most {MAX_NAME_LENGTH} bytes"));
     }
 
     if !name.starts_with(|first: char| first.is_ascii_lowercase()) {
-        return Some("must start with a lowercase ASCII letter");
+        return Some("must start with a lowercase ASCII letter".to_string());
     }
 
-    let allowed = |byte: char| {
-        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, '-' | '_')
+    let allowed = |character: char| {
+        character.is_ascii_lowercase()
+            || character.is_ascii_digit()
+            || matches!(character, '-' | '_')
     };
 
     if !name.chars().all(allowed) {
-        return Some("may contain only lowercase ASCII letters, digits, '-', and '_'");
+        return Some("may contain only lowercase ASCII letters, digits, '-', and '_'".to_string());
     }
 
     None
@@ -72,8 +77,12 @@ fn name_problem(name: &str) -> Option<&'static str> {
 
 /// Version of one extension.
 ///
-/// Compatibility follows one rule: a version satisfies a minimum when both
-/// share a major version and the version is not older than the minimum.
+/// Compatibility follows Cargo's rule for `0.x` versions, without pinning the
+/// patch of a `0.0.x` version: a version satisfies a minimum when it is not
+/// older than the minimum and shares its compatible series. The series is the
+/// major version from `1.0.0` on and the major and minor version pair under
+/// `0.x`, so `1.9.0` satisfies `1.2.0`, `2.0.0` does not, `0.1.5` satisfies
+/// `0.1.0`, and `0.2.0` does not satisfy `0.1.9`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtensionVersion {
     /// Incompatible-change counter.
@@ -96,9 +105,15 @@ impl ExtensionVersion {
     }
 
     /// Reports whether this version can stand in for `minimum`.
+    ///
+    /// True when both share a major version, both share a minor version if that
+    /// major version is `0`, and this version is not older than `minimum`.
     #[must_use]
     pub fn satisfies(self, minimum: Self) -> bool {
-        self.major == minimum.major && self >= minimum
+        let same_series =
+            self.major == minimum.major && (self.major > 0 || self.minor == minimum.minor);
+
+        same_series && self >= minimum
     }
 }
 
@@ -112,6 +127,10 @@ impl fmt::Display for ExtensionVersion {
 ///
 /// `Commands` and `Build` are reserved: no registry exists for them yet, so
 /// declaring either is refused with [`ExtensionError::UnsupportedCapability`].
+///
+/// Capabilities order by declaration: `Host`, `PhpNative`, `Commands`, `Build`.
+/// [`CapabilitySet::iter`] yields them in that order, and a new capability is
+/// appended after the last one, so an existing order never changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[non_exhaustive]
 pub enum Capability {
@@ -146,7 +165,7 @@ impl fmt::Display for Capability {
 }
 
 /// A set of declared capabilities without duplicates.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CapabilitySet(BTreeSet<Capability>);
 
 impl CapabilitySet {
@@ -156,7 +175,7 @@ impl CapabilitySet {
         self.0.contains(&capability)
     }
 
-    /// Iterates declared capabilities in a stable order.
+    /// Iterates declared capabilities in [`Capability`] declaration order.
     pub fn iter(&self) -> impl Iterator<Item = Capability> + '_ {
         self.0.iter().copied()
     }
@@ -167,28 +186,21 @@ impl CapabilitySet {
 }
 
 /// A dependency on another registered extension.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// The two fields carry no invariant beyond what [`ExtensionName`] already
+/// enforces, so they are public. The struct is non-exhaustive: read it, and add
+/// one through [`ExtensionDescriptor::requires`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub struct ExtensionRequirement {
-    name: ExtensionName,
-    minimum: ExtensionVersion,
-}
-
-impl ExtensionRequirement {
-    /// Returns the required extension.
-    #[must_use]
-    pub fn name(&self) -> &ExtensionName {
-        &self.name
-    }
-
-    /// Returns the oldest acceptable version within the required major.
-    #[must_use]
-    pub fn minimum(&self) -> ExtensionVersion {
-        self.minimum
-    }
+    /// The required extension.
+    pub name: ExtensionName,
+    /// The oldest acceptable version within the required compatible series.
+    pub minimum: ExtensionVersion,
 }
 
 /// What one extension is, what it needs, and what it may register.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ExtensionDescriptor {
     name: ExtensionName,
     version: ExtensionVersion,
@@ -228,6 +240,12 @@ impl ExtensionDescriptor {
     }
 
     /// Overrides the registry API revision the extension was written against.
+    ///
+    /// The revision is the compatibility handshake described on
+    /// [`REGISTRY_API`], reserved for the host and worker descriptor exchange
+    /// planned in roadmap item. A statically linked extension differs from the
+    /// current revision only through this setter, and
+    /// [`ExtensionSet::build`](super::ExtensionSet::build) refuses it then.
     #[must_use]
     pub fn targeting_registry_api(mut self, revision: u32) -> Self {
         self.registry_api = revision;

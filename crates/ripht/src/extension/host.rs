@@ -37,8 +37,10 @@ impl HostRegistry<'_> {
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::RegistrationConflict`] when another extension
-    /// mounted the same prefix or one that contains or is contained by it.
+    /// Returns [`ExtensionError::RegistrationConflict`] when any earlier mount
+    /// has the same prefix or one that contains or is contained by it, whole
+    /// segments only. The conflict applies between any two mounts, whether they
+    /// come from one extension or from different ones.
     pub fn mount(&mut self, prefix: MountPrefix, router: Router) -> Result<(), ExtensionError> {
         if let Some(owner) = self.registrations.owner_of_overlap(&prefix) {
             return Err(ExtensionError::RegistrationConflict {
@@ -81,6 +83,10 @@ impl HostRegistrations {
 impl ExtensionRegistry<'_> {
     /// Returns the HTTP host route registry.
     ///
+    /// The handle borrows the registry mutably, so it is taken one at a time:
+    /// an extension that also registers native functions takes
+    /// [`php`](Self::php) and this handle in sequence, not together.
+    ///
     /// # Errors
     ///
     /// Returns [`ExtensionError::UndeclaredCapability`] unless the extension
@@ -106,4 +112,16 @@ impl RegisteredExtensions {
             .map(|mount| mount.route.clone())
             .collect()
     }
+}
+
+/// Returns each route mount `registered` collected, in registration order.
+///
+/// Use this when your application owns its `ServerBuilder`: pass each value to
+/// [`ServerBuilder::mount`](ripht_host::ServerBuilder::mount). `ServeBuilder`
+/// does that for the standard host. Every prefix was already checked against the
+/// others during registration; the host still validates the whole set against
+/// its own routes when the server starts.
+#[must_use]
+pub fn route_mounts(registered: &RegisteredExtensions) -> Vec<RouteMount> {
+    registered.host_mounts()
 }

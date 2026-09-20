@@ -91,9 +91,6 @@ pub mod execution {
 #[cfg(feature = "run")]
 pub mod command;
 
-#[cfg(feature = "extension")]
-pub mod extension;
-
 #[cfg(feature = "run")]
 mod execution_error;
 
@@ -212,6 +209,9 @@ pub mod host {
     };
 }
 
+#[cfg(feature = "extension")]
+pub mod extension;
+
 /// Lower-level capabilities for hosts that need to compose Ripht directly.
 pub mod advanced {
     /// Filesystem observation, batching, and content identity.
@@ -274,21 +274,28 @@ pub mod advanced {
     }
 
     /// Capability registries handed to extensions while they register.
+    ///
+    /// Holds the two registry handles (`HostRegistry`, `PhpRegistry`), the
+    /// types extension routes and functions are written with (`MountPrefix`,
+    /// `Router`, `routing`), and the functions that give a consumer that owns
+    /// its worker or its `ServerBuilder` what the registrations produced
+    /// (`native_functions`, `route_mounts`).
     #[cfg(feature = "extension")]
     pub mod extension {
         #[cfg(feature = "serve")]
-        pub use crate::extension::host::HostRegistry;
+        pub use crate::extension::host::{HostRegistry, route_mounts};
 
-        /// The validated route prefix a mount is served under.
+        /// The validated route prefix a mount is served under, its error, and
+        /// the prefix-and-router pair the host consumes.
         #[cfg(feature = "serve")]
-        pub use ripht_host::{MountPrefix, MountPrefixError};
+        pub use ripht_host::{MountPrefix, MountPrefixError, RouteMount};
 
-        /// The router type extension routes are built with.
+        /// The router type and route builders extension routes are made with.
         #[cfg(feature = "serve")]
-        pub use axum::Router;
+        pub use axum::{Router, routing};
 
         #[cfg(feature = "native-functions")]
-        pub use crate::extension::php::PhpRegistry;
+        pub use crate::extension::php::{PhpRegistry, native_functions};
     }
 
     /// Validated runtime bundles and worker-launch values.

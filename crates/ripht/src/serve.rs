@@ -162,6 +162,7 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
+    // Explicit: Swoole gates its runtime on this SAPI name, so a new default must not reach it.
     let config = ripht_php_sapi::SapiConfig::new()
         .sapi_name("embed")
         .function_tracing(ripht_php_worker::trace_observer_requested());
@@ -181,7 +182,7 @@ pub fn run_application_worker_with(
             });
         }
         let metadata = bundle.metadata();
-        let extensions = metadata
+        let php_extensions = metadata
             .extensions()
             .iter()
             .map(|extension| extension.name().to_string())
@@ -189,7 +190,7 @@ pub fn run_application_worker_with(
         let runtime = ripht_php_worker::WorkerRuntimeIdentity::try_new(
             metadata.runtime_fingerprint(),
             metadata.php_version(),
-            extensions,
+            php_extensions,
         )?;
 
         Ok(ripht_php_worker::WorkerEngine {

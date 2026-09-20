@@ -14,18 +14,21 @@ use super::descriptor::{Capability, ExtensionName, ExtensionVersion};
 #[non_exhaustive]
 pub enum ExtensionError {
     /// An extension name broke the naming rule.
+    #[non_exhaustive]
     InvalidName {
         /// The rejected text.
         name: String,
         /// The rule that the text violated.
-        reason: &'static str,
+        reason: String,
     },
     /// Two extensions used one name.
+    #[non_exhaustive]
     DuplicateName {
         /// The repeated name.
         extension: ExtensionName,
     },
     /// An extension targets a registry API revision this build does not offer.
+    #[non_exhaustive]
     IncompatibleRegistryApi {
         /// The extension that declared the revision.
         extension: ExtensionName,
@@ -35,6 +38,7 @@ pub enum ExtensionError {
         supported: u32,
     },
     /// An extension declared a capability that has no registry yet.
+    #[non_exhaustive]
     UnsupportedCapability {
         /// The declaring extension.
         extension: ExtensionName,
@@ -42,6 +46,7 @@ pub enum ExtensionError {
         capability: Capability,
     },
     /// An extension declared a capability whose Cargo feature is off.
+    #[non_exhaustive]
     CapabilityNotCompiled {
         /// The declaring extension.
         extension: ExtensionName,
@@ -49,6 +54,7 @@ pub enum ExtensionError {
         capability: Capability,
     },
     /// An extension requested a capability it did not declare.
+    #[non_exhaustive]
     UndeclaredCapability {
         /// The requesting extension.
         extension: ExtensionName,
@@ -56,6 +62,7 @@ pub enum ExtensionError {
         capability: Capability,
     },
     /// A required extension is absent from the set.
+    #[non_exhaustive]
     MissingDependency {
         /// The extension with the requirement.
         extension: ExtensionName,
@@ -63,22 +70,25 @@ pub enum ExtensionError {
         requires: ExtensionName,
     },
     /// A required extension is present at an incompatible version.
+    #[non_exhaustive]
     IncompatibleDependency {
         /// The extension with the requirement.
         extension: ExtensionName,
         /// The required extension.
         requires: ExtensionName,
-        /// The oldest acceptable version within the required major.
+        /// The oldest acceptable version within the required compatible series.
         minimum: ExtensionVersion,
         /// The version present in the set.
         found: ExtensionVersion,
     },
     /// Extensions require each other in a loop.
+    #[non_exhaustive]
     DependencyCycle {
         /// The looping extensions, first name repeated at the end.
         path: Vec<ExtensionName>,
     },
     /// Two extensions registered the same key in one capability.
+    #[non_exhaustive]
     RegistrationConflict {
         /// The extension whose registration was refused.
         extension: ExtensionName,
@@ -90,6 +100,7 @@ pub enum ExtensionError {
         key: String,
     },
     /// A registration broke a rule of its capability.
+    #[non_exhaustive]
     InvalidRegistration {
         /// The extension whose registration was refused.
         extension: ExtensionName,
@@ -104,12 +115,26 @@ pub enum ExtensionError {
     #[cfg(feature = "serve")]
     InvalidMountPrefix(MountPrefixError),
     /// An extension refused to register, for a reason of its own.
+    ///
+    /// [`ExtensionSet::build`](super::ExtensionSet::build) returns it wrapped in
+    /// [`ExtensionError::RegistrationFailed`].
+    #[non_exhaustive]
     Rejected {
         /// The extension's explanation.
         reason: String,
     },
-    /// One extension's registration failed.
-    Registration {
+    /// Wraps a failure that does not name its extension.
+    ///
+    /// [`ExtensionSet::build`](super::ExtensionSet::build) wraps only the
+    /// failures an extension can return without naming itself: [`Rejected`],
+    /// [`InvalidName`], and, with the `serve` feature, `InvalidMountPrefix`.
+    /// Every other failure already names the extension and keeps its own
+    /// [`code`](ExtensionError::code).
+    ///
+    /// [`Rejected`]: ExtensionError::Rejected
+    /// [`InvalidName`]: ExtensionError::InvalidName
+    #[non_exhaustive]
+    RegistrationFailed {
         /// The extension that failed.
         extension: ExtensionName,
         /// The failure it returned.
@@ -144,7 +169,44 @@ impl ExtensionError {
             #[cfg(feature = "serve")]
             Self::InvalidMountPrefix(_) => "extension.invalid_mount_prefix",
             Self::Rejected { .. } => "extension.rejected",
-            Self::Registration { .. } => "extension.registration_failed",
+            Self::RegistrationFailed { .. } => "extension.registration_failed",
+        }
+    }
+
+    /// Reports whether the failure leaves out which extension it concerns.
+    ///
+    /// Every variant is listed, so adding one forces a decision here.
+    const fn names_no_extension(&self) -> bool {
+        match self {
+            Self::InvalidName { .. } | Self::Rejected { .. } => true,
+            #[cfg(feature = "serve")]
+            Self::InvalidMountPrefix(_) => true,
+            Self::DuplicateName { .. }
+            | Self::IncompatibleRegistryApi { .. }
+            | Self::UnsupportedCapability { .. }
+            | Self::CapabilityNotCompiled { .. }
+            | Self::UndeclaredCapability { .. }
+            | Self::MissingDependency { .. }
+            | Self::IncompatibleDependency { .. }
+            | Self::DependencyCycle { .. }
+            | Self::RegistrationConflict { .. }
+            | Self::InvalidRegistration { .. }
+            | Self::RegistrationFailed { .. } => false,
+        }
+    }
+
+    /// Names `extension` on a failure that does not name one.
+    ///
+    /// A failure that already names its extension is returned unchanged, so its
+    /// message and [`code`](Self::code) are the specific ones.
+    pub(super) fn attributed_to(self, extension: &ExtensionName) -> Self {
+        if !self.names_no_extension() {
+            return self;
+        }
+
+        Self::RegistrationFailed {
+            extension: extension.clone(),
+            error: Box::new(self),
         }
     }
 }
@@ -204,8 +266,8 @@ impl fmt::Display for ExtensionError {
                 found,
             } => write!(
                 formatter,
-                "extension {extension} requires {requires} {minimum} or a newer {major}.x, found {found}",
-                major = minimum.major
+                "extension {extension} requires {requires} {minimum} or a newer {series}.x, found {found}",
+                series = compatible_series(*minimum)
             ),
             Self::DependencyCycle { path } => {
                 write!(formatter, "extension dependency cycle: ")?;
@@ -242,7 +304,7 @@ impl fmt::Display for ExtensionError {
             Self::Rejected { reason } => {
                 write!(formatter, "extension refused to register: {reason}")
             }
-            Self::Registration { extension, error } => {
+            Self::RegistrationFailed { extension, error } => {
                 write!(
                     formatter,
                     "extension {extension} failed to register: {error}"
@@ -252,10 +314,19 @@ impl fmt::Display for ExtensionError {
     }
 }
 
+/// Names the version prefix every compatible version shares with `minimum`.
+fn compatible_series(minimum: ExtensionVersion) -> String {
+    if minimum.major > 0 {
+        return minimum.major.to_string();
+    }
+
+    format!("0.{}", minimum.minor)
+}
+
 impl Error for ExtensionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Registration { error, .. } => Some(error.as_ref()),
+            Self::RegistrationFailed { error, .. } => Some(error.as_ref()),
             #[cfg(feature = "serve")]
             Self::InvalidMountPrefix(error) => Some(error),
             _ => None,

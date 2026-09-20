@@ -12,8 +12,9 @@ use super::php::PhpRegistrations;
 
 /// Statically linked Rust code that registers declared capabilities.
 ///
-/// An extension runs in the host process with the host's privileges. It is not
-/// isolated from the application binary that links it.
+/// An extension runs in the process that links it, the host or the worker,
+/// with that process's privileges. It is not isolated from the application
+/// binary that links it.
 pub trait EngineExtension: Send + Sync + 'static {
     /// Describes the extension. Called once while the set is built.
     fn descriptor(&self) -> ExtensionDescriptor;
@@ -26,9 +27,20 @@ pub trait EngineExtension: Send + Sync + 'static {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError>;
 }
 
+impl<T: EngineExtension + ?Sized> EngineExtension for Box<T> {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        (**self).descriptor()
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        (**self).register(registry)
+    }
+}
+
 /// Capability handles offered to one extension while it registers.
 ///
-/// Only capabilities the extension declared are available.
+/// Only capabilities the extension declared are available. Each handle borrows
+/// the registry mutably, so an extension takes them one at a time.
 pub struct ExtensionRegistry<'registration> {
     extension: &'registration ExtensionName,
     declared: &'registration CapabilitySet,
@@ -139,8 +151,9 @@ impl fmt::Debug for RegisteredExtensions {
 impl RegisteredExtensions {
     /// Returns descriptors in registration order.
     ///
-    /// Order is dependency order; extensions with no ordering constraint
-    /// between them appear sorted by name.
+    /// Order is dependency order: an extension follows every extension it
+    /// requires. Among extensions that are ready at the same time, the lowest
+    /// name registers first.
     #[must_use]
     pub fn descriptors(&self) -> &[ExtensionDescriptor] {
         &self.descriptors
@@ -197,6 +210,9 @@ impl ExtensionSet {
     /// Returns the first failure: a duplicate name, an incompatible registry
     /// API, a reserved or uncompiled capability, a missing or incompatible
     /// dependency, a dependency cycle, or an error returned by an extension.
+    /// An error an extension returns keeps its own [`code`](ExtensionError::code)
+    /// when it names the extension, and is wrapped in
+    /// [`ExtensionError::RegistrationFailed`] when it does not.
     pub fn build(self) -> Result<RegisteredExtensions, ExtensionError> {
         let mut entries: Vec<Entry> = self
             .extensions
@@ -216,6 +232,9 @@ impl ExtensionSet {
         }
 
         let providers = dependency_providers(&entries)?;
+
+        check_versions(&entries, &providers)?;
+
         let order = registration_order(&entries, &providers)?;
 
         register_in_order(entries, &order)
@@ -282,41 +301,54 @@ fn check_capability(
 
 /// Resolves every requirement to the entry index that provides it.
 ///
-/// `entries` is sorted by name and free of duplicates, so a binary search finds
-/// each provider.
+/// `providers[index]` lists the entries `entries[index]` requires, in the order
+/// it declared them. `entries` is sorted by name and free of duplicates, so a
+/// binary search finds each provider.
 fn dependency_providers(entries: &[Entry]) -> Result<Vec<Vec<usize>>, ExtensionError> {
     let mut providers = Vec::with_capacity(entries.len());
 
     for entry in entries {
-        let mut resolved = Vec::with_capacity(entry.descriptor.requirements().len());
+        let mut entry_providers = Vec::with_capacity(entry.descriptor.requirements().len());
 
         for requirement in entry.descriptor.requirements() {
             let Ok(index) = entries
-                .binary_search_by(|candidate| candidate.descriptor.name().cmp(requirement.name()))
+                .binary_search_by(|candidate| candidate.descriptor.name().cmp(&requirement.name))
             else {
                 return Err(ExtensionError::MissingDependency {
                     extension: entry.descriptor.name().clone(),
-                    requires: requirement.name().clone(),
+                    requires: requirement.name.clone(),
                 });
             };
-            let found = entries[index].descriptor.version();
 
-            if !found.satisfies(requirement.minimum()) {
-                return Err(ExtensionError::IncompatibleDependency {
-                    extension: entry.descriptor.name().clone(),
-                    requires: requirement.name().clone(),
-                    minimum: requirement.minimum(),
-                    found,
-                });
-            }
-
-            resolved.push(index);
+            entry_providers.push(index);
         }
 
-        providers.push(resolved);
+        providers.push(entry_providers);
     }
 
     Ok(providers)
+}
+
+/// Fails when a provider's version does not satisfy the requirement on it.
+fn check_versions(entries: &[Entry], providers: &[Vec<usize>]) -> Result<(), ExtensionError> {
+    for (entry, entry_providers) in entries.iter().zip(providers) {
+        let requirements = entry.descriptor.requirements();
+
+        for (requirement, &provider) in requirements.iter().zip(entry_providers) {
+            let found = entries[provider].descriptor.version();
+
+            if !found.satisfies(requirement.minimum) {
+                return Err(ExtensionError::IncompatibleDependency {
+                    extension: entry.descriptor.name().clone(),
+                    requires: requirement.name.clone(),
+                    minimum: requirement.minimum,
+                    found,
+                });
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Orders entry indices so every provider precedes its dependents.
@@ -330,8 +362,8 @@ fn registration_order(
     let mut unmet: Vec<usize> = providers.iter().map(Vec::len).collect();
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); entries.len()];
 
-    for (dependent, provided) in providers.iter().enumerate() {
-        for &provider in provided {
+    for (dependent, entry_providers) in providers.iter().enumerate() {
+        for &provider in entry_providers {
             dependents[provider].push(dependent);
         }
     }
@@ -433,10 +465,7 @@ fn register_in_order(
         entry
             .extension
             .register(&mut registry)
-            .map_err(|error| ExtensionError::Registration {
-                extension: entry.descriptor.name().clone(),
-                error: Box::new(error),
-            })?;
+            .map_err(|error| error.attributed_to(entry.descriptor.name()))?;
 
         descriptors.push(entry.descriptor);
     }

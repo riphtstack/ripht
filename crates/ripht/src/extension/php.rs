@@ -2,21 +2,19 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::OnceLock;
 
-use ripht_php_sapi::native::Function;
+use ripht_php_sapi::native::{Function, builtin_function_names};
 
 use super::descriptor::{Capability, ExtensionName};
 use super::error::ExtensionError;
 use super::set::{ExtensionRegistry, RegisteredExtensions};
 
-/// Function names Ripht registers for itself before any extension.
-const RESERVED_FUNCTION_NAMES: [&str; 1] = ["fastcgi_finish_request"];
-
 /// Registers native PHP functions on the worker.
 ///
 /// Obtained from [`ExtensionRegistry::php`], which requires the extension to
 /// have declared [`Capability::PhpNative`]. PHP compares function names without
-/// regard to ASCII case, so the registry does too. [`Function`] belongs to
-/// `ripht-php-sapi`, so its shape follows that crate's releases.
+/// regard to ASCII case, so the registry does too, on the raw bytes of each
+/// name. [`Function`] belongs to `ripht-php-sapi`, so its shape follows that
+/// crate's releases.
 pub struct PhpRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut PhpRegistrations,
@@ -34,21 +32,22 @@ impl fmt::Debug for PhpRegistry<'_> {
 impl PhpRegistry<'_> {
     /// Adds native functions.
     ///
-    /// Each entry keeps its name, arginfo, and handler alive for the life of
-    /// the process, as [`Function::new_unchecked`] requires. Nothing is
-    /// registered when any entry is refused.
+    /// The name and arginfo of each entry, and its handler, must live for the
+    /// life of the process, as [`Function::new_unchecked`] requires: PHP keeps
+    /// pointers to them. Nothing is registered when any entry is refused.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] for an unnamed or
-    /// reserved name, or a name repeated within `functions`, and
-    /// [`ExtensionError::RegistrationConflict`] for a name another extension
-    /// already registered.
+    /// Returns [`ExtensionError::InvalidRegistration`] for an unnamed or empty
+    /// name, a name Ripht registers itself (see
+    /// [`builtin_function_names`]), or a name repeated within `functions`, and
+    /// [`ExtensionError::RegistrationConflict`] for a name another extension, or
+    /// this one in an earlier call, already registered.
     pub fn functions(&mut self, functions: &'static [Function]) -> Result<(), ExtensionError> {
         let mut added = Vec::with_capacity(functions.len());
 
         for function in functions {
-            let key = self.claim(function, &added)?;
+            let key = self.validate(function, &added)?;
 
             added.push(key);
         }
@@ -63,19 +62,23 @@ impl PhpRegistry<'_> {
         Ok(())
     }
 
-    fn claim(&self, function: &Function, added: &[String]) -> Result<String, ExtensionError> {
+    /// Returns the lowercase byte key of `function`, or the reason to refuse it.
+    fn validate(&self, function: &Function, added: &[Vec<u8>]) -> Result<Vec<u8>, ExtensionError> {
         let Some(name) = function.name() else {
             return Err(self.invalid("a function has no name"));
         };
-        let key = name.to_string_lossy().to_ascii_lowercase();
 
-        if key.is_empty() {
+        if name.to_bytes().is_empty() {
             return Err(self.invalid("a function name is empty"));
         }
 
-        if RESERVED_FUNCTION_NAMES.contains(&key.as_str()) {
+        if builtin_function_names()
+            .any(|builtin| builtin.to_bytes().eq_ignore_ascii_case(name.to_bytes()))
+        {
             return Err(self.invalid("a function name is reserved by Ripht"));
         }
+
+        let key = name.to_bytes().to_ascii_lowercase();
 
         if added.contains(&key) {
             return Err(self.invalid("a function name repeats within one registration"));
@@ -86,7 +89,7 @@ impl PhpRegistry<'_> {
                 extension: self.extension.clone(),
                 owner: owner.clone(),
                 capability: Capability::PhpNative,
-                key,
+                key: name.to_string_lossy().into_owned(),
             }),
             None => Ok(key),
         }
@@ -105,7 +108,7 @@ impl PhpRegistry<'_> {
 #[derive(Default)]
 pub(super) struct PhpRegistrations {
     functions: Vec<Function>,
-    owners: BTreeMap<String, ExtensionName>,
+    owners: BTreeMap<Vec<u8>, ExtensionName>,
     process_lifetime: OnceLock<&'static [Function]>,
 }
 
@@ -118,6 +121,10 @@ impl PhpRegistrations {
 
 impl ExtensionRegistry<'_> {
     /// Returns the native PHP function registry.
+    ///
+    /// The handle borrows the registry mutably, so it is taken one at a time:
+    /// an extension that also mounts routes takes [`host`](Self::host) and this
+    /// handle in sequence, not together.
     ///
     /// # Errors
     ///
@@ -137,14 +144,22 @@ impl ExtensionRegistry<'_> {
 
 impl RegisteredExtensions {
     /// Returns every registered native function in registration order.
-    ///
-    /// The slice lives for the life of the process, which is how
-    /// `ripht::advanced::execution::native::configure` requires it. It
-    /// is created on first call and reused afterward. Use it when you
-    /// configure the SAPI yourself; `run_application_worker_with` does so for
-    /// you when the `serve` feature is on.
-    #[must_use]
-    pub fn native_functions(&self) -> &'static [Function] {
+    pub(crate) fn native_functions(&self) -> &'static [Function] {
         self.php_registrations().process_lifetime()
     }
+}
+
+/// Returns every native function `registered` collected, in registration order.
+///
+/// Use this when you configure the SAPI yourself, for a worker your application
+/// owns; pass the slice to `ripht::advanced::execution::native::configure`
+/// before the engine starts. `run_application_worker_with` does that for the
+/// standard worker when the `serve` feature is on.
+///
+/// The slice is created on the first call for each `registered` value and then
+/// leaked, so it lives for the life of the process: `native::configure`
+/// requires `'static`. Later calls on the same value return the same slice.
+#[must_use]
+pub fn native_functions(registered: &RegisteredExtensions) -> &'static [Function] {
+    registered.native_functions()
 }

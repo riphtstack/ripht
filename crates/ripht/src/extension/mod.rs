@@ -3,7 +3,8 @@
 //! An [`EngineExtension`] is Rust code linked into an application binary. It
 //! declares what it is and which capabilities it needs, then registers those
 //! capabilities through a restricted [`ExtensionRegistry`]. It never receives
-//! the engine, the supervisor, or a process handle.
+//! the engine, the supervisor, or a process handle. It runs in the process
+//! that links it, with that process's privileges.
 //!
 //! The word "extension" also names PHP extensions compiled into the PHP
 //! runtime (see `ripht::runtime::ExtensionInputs` with the `runtime`
@@ -13,7 +14,8 @@
 //! ExtensionSet::default().extension(a).extension(b).build()
 //!         |
 //!         +-- validates the whole graph before anything registers
-//!         +-- registers in dependency order, ties broken by name
+//!         +-- registers in dependency order, lowest name first among
+//!         |   extensions that are ready at the same time
 //!         v
 //!    RegisteredExtensions
 //! ```
@@ -21,7 +23,9 @@
 //! Registration cannot cross a process boundary as code. A host that serves
 //! PHP and the worker it launches are separate processes, so both binaries
 //! build the same [`RegisteredExtensions`] from one function and each side
-//! consumes only its own capabilities.
+//! consumes only its own capabilities. The registry handles and the functions
+//! that hand registrations to a worker or a `ServerBuilder` you own are in
+//! `ripht::advanced::extension`.
 
 mod descriptor;
 mod error;
