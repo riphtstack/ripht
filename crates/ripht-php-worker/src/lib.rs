@@ -14,6 +14,8 @@
 //! must do identically no matter who wrote it — which is why the loop lives
 //! here rather than being rewritten by each consumer.
 
+mod host_mailbox;
+mod host_port;
 mod worker;
 mod worker_input;
 mod worker_response;
@@ -28,6 +30,9 @@ use http::{HeaderName, HeaderValue, Method, Request, Uri};
 use ripht_php_sapi::{ExecutionContext, WebRequest, WebRequestError};
 use thiserror::Error;
 
+pub use host_port::{
+    DEFAULT_HOST_CALL_TIMEOUT, HostCallOutcome, HostPort, HostRequestWriter, MAX_HOST_CALL_TIMEOUT,
+};
 pub use ripht_php_protocol::*;
 pub use worker::{
     PhpWorker, WORKER_APPLICATION_STDOUT_FD, WORKER_ENV, WORKER_TOKEN, WorkerEngine, WorkerError,

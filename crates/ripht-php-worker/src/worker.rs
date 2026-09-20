@@ -308,7 +308,6 @@ where
 
             let request_id = request.request_id();
             let request_identity = request.identity();
-            let (payload, options) = request.into_payload_and_options();
             let mut session = WorkerResponseSession::with_buffer_limit(
                 output.clone(),
                 request_id,
@@ -321,6 +320,11 @@ where
                 session = session.with_shutdown_relay_source(move || relay())?;
             }
 
+            // The port writes through the session's writer, so it is attached
+            // once the session is fully configured. The request drops it when
+            // it ends; a native that kept a clone finds the request over.
+            let request = request.with_host_writer(session.host_request_writer());
+            let (payload, options) = request.into_payload_and_options();
             let sink = session.take_sink()?;
 
             match execution_context(&payload) {

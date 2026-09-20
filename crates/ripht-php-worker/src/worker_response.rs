@@ -2,10 +2,11 @@ use std::io::{self, Write};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, ShutdownRelay, WireTraceNode, WorkerAbortReason,
-    WorkerExecutionMessage, WorkerExecutionReport, WorkerIdentity, WorkerMessageLevel,
-    WorkerResponseFrame, validate_worker_body_frame_size_with_limit,
-    worker_body_frame_chunk_capacity_with_limit, write_frame,
+    DEFAULT_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostRequestKind, ProtocolError, ShutdownRelay,
+    WireTraceNode, WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport,
+    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, validate_host_request_frame_size,
+    validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
+    write_frame,
 };
 use ripht_php_sapi::{
     AbortReason, ExecutionMessage, ExecutionReport, ResponseHeader, ResponseSink, SinkResult,
@@ -14,6 +15,7 @@ use ripht_php_sapi::{
 use thiserror::Error;
 
 use crate::CompletedRequest;
+use crate::host_port::{HostFrameWrite, HostFrameWriter, HostRequestWriter};
 
 /// Default maximum body retained for an ordinary buffered response.
 pub use ripht_php_protocol::DEFAULT_RESPONSE_BUFFER_LIMIT;
@@ -103,6 +105,10 @@ where
     /// The source is called independently for `Head`, `ResponseEnd`, and
     /// `RequestDone`, allowing shutdown changes during PHP execution to reach
     /// the host without sharing process-local monotonic timestamps.
+    ///
+    /// Configure it before [`host_request_writer`](Self::host_request_writer):
+    /// the writer shares the session's state, after which the source can no
+    /// longer be set.
     pub fn with_shutdown_relay_source(
         mut self,
         source: impl Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync + 'static,
@@ -118,6 +124,8 @@ where
     }
 
     /// Takes the sole sink passed to `RiphtSapi::execute_with_sink_and_options`.
+    ///
+    /// Available before or after [`host_request_writer`](Self::host_request_writer).
     pub fn take_sink(&mut self) -> Result<WorkerResponseSink<W>, WorkerResponseError> {
         if !self.sink_available {
             return Err(WorkerResponseError::SinkAlreadyTaken);
@@ -206,6 +214,75 @@ where
         )?;
 
         Ok(report)
+    }
+}
+
+impl<W> WorkerResponseSession<W>
+where
+    W: Write + Send + 'static,
+{
+    /// Returns the handle a request's [`HostPort`](crate::HostPort) writes
+    /// host requests through.
+    ///
+    /// It shares this session's writer and its lock, so a host request falls
+    /// between two response frames and never inside one. Attach it to the
+    /// request with
+    /// [`WorkerExecution::with_host_writer`](crate::WorkerExecution::with_host_writer).
+    ///
+    /// Call it after [`with_shutdown_relay_source`](Self::with_shutdown_relay_source):
+    /// once the session's state is shared, the source can no longer be set.
+    #[must_use]
+    pub fn host_request_writer(&self) -> HostRequestWriter {
+        HostRequestWriter::new(Arc::clone(&self.shared) as Arc<dyn HostFrameWriter>)
+    }
+}
+
+impl<W> HostFrameWriter for Shared<W>
+where
+    W: Write + Send + 'static,
+{
+    fn write_host_request(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        call_id: u64,
+        request: HostRequestKind,
+        still_active: &dyn Fn() -> bool,
+    ) -> Result<HostFrameWrite, WorkerResponseError> {
+        validate_host_request_frame_size(request_id, identity, call_id, request)?;
+
+        let body = serde_json::to_vec(&WorkerResponseFrame::HostRequest {
+            request_id,
+            identity,
+            call_id,
+            request,
+        })
+        .map_err(ProtocolError::from)?;
+        let length = u32::try_from(body.len()).map_err(|_| ProtocolError::FrameTooLarge {
+            length: body.len(),
+            limit: HOST_REQUEST_FRAME_LIMIT,
+        })?;
+
+        // `write_frame` is a prefix write, a body write, and a flush. Sending
+        // the prefix and the body as one buffer is what keeps the frame whole
+        // for a reader that sees the bytes in write order, and holding the
+        // writer lock for that one write is what keeps it out of the middle of
+        // a response frame.
+        let mut frame = Vec::with_capacity(body.len() + 4);
+
+        frame.extend_from_slice(&length.to_be_bytes());
+        frame.extend_from_slice(&body);
+
+        let mut writer = lock(&self.writer)?;
+
+        if !still_active() {
+            return Ok(HostFrameWrite::RequestEnded);
+        }
+
+        writer.write_all(&frame).map_err(WorkerResponseError::Io)?;
+        writer.flush().map_err(WorkerResponseError::Io)?;
+
+        Ok(HostFrameWrite::Written)
     }
 }
 
@@ -1234,5 +1311,218 @@ mod tests {
             .len();
 
         assert!(length < DEFAULT_FRAME_LIMIT);
+    }
+
+    /// Records the size of every `write` call, so a test can tell one buffer
+    /// from a prefix followed by a body.
+    #[derive(Clone, Default)]
+    struct ChunkRecorder {
+        chunks: Arc<Mutex<Vec<Vec<u8>>>>,
+    }
+
+    impl ChunkRecorder {
+        fn chunks(&self) -> Vec<Vec<u8>> {
+            self.chunks.lock().expect("chunks").clone()
+        }
+
+        fn frames(&self) -> Vec<WorkerResponseFrame> {
+            let bytes = self.chunks().concat();
+            let mut cursor = Cursor::new(bytes);
+            let mut frames = Vec::new();
+
+            while let Some(frame) = read_frame(&mut cursor).expect("intact response frame") {
+                frames.push(frame);
+            }
+
+            frames
+        }
+    }
+
+    impl Write for ChunkRecorder {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.chunks.lock().expect("chunks").push(bytes.to_vec());
+
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn active() -> bool {
+        true
+    }
+
+    #[test]
+    fn a_host_request_is_one_write_and_decodes_to_the_frame() {
+        let recorder = ChunkRecorder::default();
+        let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
+
+        let written = session
+            .shared
+            .write_host_request(7, identity(), 41, HostRequestKind::Drain, &active)
+            .expect("write host request");
+
+        assert!(matches!(written, HostFrameWrite::Written));
+        assert_eq!(
+            recorder.chunks().len(),
+            1,
+            "the prefix and the body leave in one write"
+        );
+        assert!(matches!(
+            recorder.frames().as_slice(),
+            [WorkerResponseFrame::HostRequest {
+                request_id: 7,
+                call_id: 41,
+                request: HostRequestKind::Drain,
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn the_widest_host_request_fits_its_frame_limit() {
+        let recorder = ChunkRecorder::default();
+        let session = WorkerResponseSession::new(recorder.clone(), u64::MAX, identity());
+        let widest = WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX);
+
+        for request in [
+            HostRequestKind::Status,
+            HostRequestKind::Drain,
+            HostRequestKind::RecycleWorker,
+        ] {
+            let written = session
+                .shared
+                .write_host_request(
+                    u64::MAX,
+                    widest,
+                    ripht_php_protocol::MAX_HOST_CALL_ID,
+                    request,
+                    &active,
+                )
+                .expect("widest host request");
+
+            assert!(matches!(written, HostFrameWrite::Written));
+        }
+
+        assert_eq!(recorder.frames().len(), 3);
+    }
+
+    #[test]
+    fn an_ended_request_writes_nothing() {
+        let recorder = ChunkRecorder::default();
+        let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
+
+        let written = session
+            .shared
+            .write_host_request(7, identity(), 1, HostRequestKind::Status, &|| false)
+            .expect("check before write");
+
+        assert!(matches!(written, HostFrameWrite::RequestEnded));
+        assert!(recorder.chunks().is_empty());
+    }
+
+    #[test]
+    fn a_failing_writer_reports_the_failure() {
+        let session = WorkerResponseSession::new(
+            SharedWriter {
+                fail_write: true,
+                ..SharedWriter::default()
+            },
+            7,
+            identity(),
+        );
+
+        assert!(matches!(
+            session
+                .shared
+                .write_host_request(7, identity(), 1, HostRequestKind::Status, &active),
+            Err(WorkerResponseError::Io(_))
+        ));
+    }
+
+    /// One thread writes response frames the way the sink does (three writes
+    /// under the writer lock) while another writes host requests. Every frame
+    /// must survive intact, each side in its own order, and every host request
+    /// must have left in a single write.
+    #[test]
+    fn host_requests_and_response_frames_do_not_interleave_under_contention() {
+        const FRAMES: usize = 400;
+
+        let recorder = ChunkRecorder::default();
+        let session = WorkerResponseSession::new(recorder.clone(), 7, identity());
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let responses = {
+            let shared = Arc::clone(&session.shared);
+            let start = Arc::clone(&start);
+
+            std::thread::spawn(move || {
+                start.wait();
+
+                for index in 0..FRAMES {
+                    emit(
+                        &shared,
+                        &WorkerResponseFrame::Body {
+                            request_id: 7,
+                            identity: identity(),
+                            bytes: vec![b'x'; 300 + index % 50],
+                        },
+                    )
+                    .expect("response frame");
+                }
+            })
+        };
+        let requests = {
+            let shared = Arc::clone(&session.shared);
+            let start = Arc::clone(&start);
+
+            std::thread::spawn(move || {
+                start.wait();
+
+                for index in 0..FRAMES {
+                    shared
+                        .write_host_request(
+                            7,
+                            identity(),
+                            index as u64 + 1,
+                            HostRequestKind::Status,
+                            &active,
+                        )
+                        .expect("host request");
+                }
+            })
+        };
+
+        responses.join().expect("response writer");
+        requests.join().expect("request writer");
+
+        let mut bodies = 0_usize;
+        let mut call_ids = Vec::new();
+
+        for frame in recorder.frames() {
+            match frame {
+                WorkerResponseFrame::Body { bytes, .. } => {
+                    assert_eq!(bytes, vec![b'x'; 300 + bodies % 50]);
+
+                    bodies += 1;
+                }
+                WorkerResponseFrame::HostRequest { call_id, .. } => call_ids.push(call_id),
+                other => panic!("unexpected {} frame", other.kind()),
+            }
+        }
+
+        assert_eq!(bodies, FRAMES);
+        assert_eq!(call_ids, (1..=FRAMES as u64).collect::<Vec<_>>());
+
+        let whole_frames = recorder
+            .chunks()
+            .iter()
+            .filter(|chunk| {
+                chunk.len() > 4 && chunk[..4] == ((chunk.len() - 4) as u32).to_be_bytes()
+            })
+            .count();
+
+        assert_eq!(whole_frames, FRAMES, "each host request is one write");
     }
 }

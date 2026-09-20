@@ -51,8 +51,45 @@ the worker loop itself.
   decodes as empty, so a worker on another protocol version is refused by
   `WorkerReady::validate` with `ProtocolError::Version`.
 - `ProtocolError::UnsupportedFrame` names a well-formed frame kind the receiving
-  side does not implement. This worker refuses a `HostReply` with it: no native
-  in the worker sends a host request, so no reply is awaited.
+  side does not implement.
+- `HostPort`: the request-scoped port a native uses to ask the host for
+  something. `HostPort::request(kind, timeout)` writes one `HostRequest` frame,
+  blocks the calling thread until the host's `HostReply` arrives, and returns a
+  `HostCallOutcome`: `Reply(HostDecision)`, `TimedOut`, `HostAbort`,
+  `ClientClosed`, `DeadlineExceeded`, `Shutdown`, `WriteFailed`, `Busy`, or
+  `Unavailable`. Each has a stable `code()`. The wait ends with the first of
+  these, highest precedence first: a reply that has arrived, the request having
+  ended, the host's stream having closed, the request deadline, a client close,
+  a host abort, the timeout. A call that is already over when made (zero
+  timeout, an earlier control signal, a closed stream) writes nothing and
+  reports why at once.
+- The wait sleeps on a condition variable and never polls. The input reader
+  notifies it after applying each `Control` frame, and closes it on end of input
+  and on reader failure or panic, so a blocked native learns of an abort,
+  deadline, or shutdown in the time a thread takes to wake. `timeout` is honored
+  exactly, up to `MAX_HOST_CALL_TIMEOUT` (60 s); `DEFAULT_HOST_CALL_TIMEOUT`
+  (5 s) is longer than the host's one-second answer bound.
+- One call is pending per request: a second concurrent call returns `Busy` and
+  is never queued. Call ids count up from 1 within a request and stay within
+  `MAX_HOST_CALL_ID`; a reply for any other call id, for a completed or
+  different request, or for another worker generation is dropped without
+  failing the reader.
+- The request frame is encoded into one buffer and written with one `write_all`
+  under the response session's writer lock, so it falls between two response
+  frames and never inside one, and it is written before `RequestDone`, never
+  after. A failed write returns `WriteFailed` and the request continues.
+  `WorkerResponseSession::host_request_writer` hands out the writer, and
+  `WorkerExecution::with_host_writer` attaches it; `PhpWorker::serve` does both,
+  and `into_payload_and_options` then carries the port as request state
+  (`ExecutionOptions::with_request_state`). A port used after its request ended
+  returns `Unavailable`.
+- The port does not clamp `timeout` to `max_execution_time`. PHP keeps counting
+  while a native waits, and terminates a worker whose native waits past
+  `max_execution_time` plus the hard timeout (exit status 124), so a caller
+  reduces `timeout` by `Call::execution_time_remaining` first.
+- A `HostReply` no longer fails the reader. A reply nobody is waiting for is a
+  late answer (the worker's own timeout makes them routine) and is dropped; it
+  skips the worker-identity check that every other frame must pass.
 
 ### Frame enums are deliberately exhaustive
 

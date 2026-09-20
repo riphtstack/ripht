@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -11,9 +11,14 @@ use ripht_php_sapi::{ExecutionControl, ExecutionOptions};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+use crate::host_mailbox::Mailbox;
+use crate::host_port::{HostPort, HostRequestWriter};
+
 struct ActiveRequest {
     request_id: u64,
     control: Arc<ExecutionControl>,
+    /// Where this request's host replies and control notifications land.
+    mailbox: Arc<Mailbox>,
 }
 
 #[derive(Default)]
@@ -62,6 +67,8 @@ pub struct WorkerExecution<T> {
     identity: WorkerIdentity,
     payload: T,
     control: Arc<ExecutionControl>,
+    mailbox: Arc<Mailbox>,
+    host_port: Option<HostPort>,
 }
 
 /// Proof that one exact worker request completed synchronous PHP cleanup.
@@ -98,9 +105,40 @@ impl<T> WorkerExecution<T> {
         &self.control
     }
 
+    /// Attaches the transport this request's natives write host requests to.
+    ///
+    /// Builds the request's [`HostPort`] from the request's own mailbox and
+    /// control and the session's writer. Without this call the request carries
+    /// no port, and a native that looks for one finds none.
+    #[must_use]
+    pub fn with_host_writer(mut self, writer: HostRequestWriter) -> Self {
+        self.host_port = Some(HostPort::new(
+            self.request_id,
+            self.identity,
+            Arc::clone(&self.mailbox),
+            Arc::clone(&self.control),
+            writer,
+        ));
+
+        self
+    }
+
+    /// Returns the request's host port, once
+    /// [`with_host_writer`](Self::with_host_writer) attached one.
+    pub fn host_port(&self) -> Option<&HostPort> {
+        self.host_port.as_ref()
+    }
+
     /// Separates the payload and request-scoped options for synchronous execution.
+    ///
+    /// When a host writer was attached, the options carry the request's
+    /// [`HostPort`] as request state, and the request releases it when it ends.
     pub fn into_payload_and_options(self) -> (T, ExecutionOptions) {
         let options = ExecutionOptions::with_control(self.control);
+        let options = match self.host_port {
+            Some(port) => options.with_request_state(Arc::new(port)),
+            None => options,
+        };
 
         (self.payload, options)
     }
@@ -181,8 +219,17 @@ where
             .into());
         }
 
-        registry.active.take();
+        let ended = registry.active.take();
+
         registry.completed = Some(request_id);
+        drop(registry);
+
+        // Ended after the registry lock is released and before the caller can
+        // emit `RequestDone`, so any host request that reaches the response
+        // writer after this point finds the request over and writes nothing.
+        if let Some(active) = ended {
+            active.mailbox.end();
+        }
 
         Ok(CompletedRequest {
             request_id,
@@ -209,6 +256,10 @@ fn read_inputs<R, T>(
     R: Read,
     T: DeserializeOwned,
 {
+    // Held for the life of the thread so a blocked native never waits on a
+    // reader that no longer exists, whichever way the thread ends.
+    let _closes_on_exit = ClosesMailboxOnExit(Arc::clone(&registry));
+
     loop {
         let frame = match read_frame::<WorkerInputFrame<T>>(&mut reader) {
             Ok(Some(frame)) => frame,
@@ -240,7 +291,13 @@ fn apply_frame<T>(
     registry: &Arc<Mutex<RequestRegistry>>,
     requests: &SyncSender<Result<WorkerExecution<T>, WorkerInputError>>,
 ) -> Result<(), WorkerInputError> {
-    validate_identity(identity, frame.identity())?;
+    // A host reply is the one frame whose identity is not checked here. A reply
+    // that names another generation is a late answer to a call that already
+    // ended, which the reply arm drops; failing the reader over it would cancel
+    // a healthy request.
+    if !matches!(frame, WorkerInputFrame::HostReply { .. }) {
+        validate_identity(identity, frame.identity())?;
+    }
 
     match frame {
         WorkerInputFrame::Request {
@@ -250,6 +307,7 @@ fn apply_frame<T>(
             payload,
         } => {
             let control = request_control(deadline_remaining_ns)?;
+            let mailbox = Arc::new(Mailbox::default());
             let mut registry = lock_registry(registry)?;
 
             if let Some(current) = registry.active.as_ref() {
@@ -263,6 +321,7 @@ fn apply_frame<T>(
             registry.active = Some(ActiveRequest {
                 request_id,
                 control: Arc::clone(&control),
+                mailbox: Arc::clone(&mailbox),
             });
             drop(registry);
 
@@ -272,6 +331,8 @@ fn apply_frame<T>(
                     identity,
                     payload,
                     control,
+                    mailbox,
+                    host_port: None,
                 }))
                 .map_err(|_| WorkerInputError::ExecutionReceiverClosed)
         }
@@ -322,16 +383,47 @@ fn apply_frame<T>(
                 .into());
             }
 
+            let mailbox = Arc::clone(&current.mailbox);
+
             apply_control(&current.control, action);
+            drop(registry);
+
+            // After the atomics are written, so the call that wakes reads the
+            // new state; the control state itself carries no wake-up.
+            mailbox.notify();
 
             Ok(())
         }
-        // No native in this worker sends a host request, so no reply is ever
-        // awaited; an arriving one is the parent misreading what this worker
-        // supports. Failing closed cancels the active request like any other
-        // protocol fault.
-        WorkerInputFrame::HostReply { .. } => {
-            Err(ProtocolError::UnsupportedFrame { kind: frame.kind() }.into())
+        // Delivered to the active request's mailbox, and dropped in every
+        // other case without failing the reader: a reply for a request that
+        // completed, for a request other than the active one, for another
+        // worker generation, or for a call that is not the one pending is a
+        // late answer, and a timeout on the worker side makes late answers
+        // routine.
+        WorkerInputFrame::HostReply {
+            request_id,
+            identity: reply_identity,
+            call_id,
+            decision,
+        } => {
+            if reply_identity != identity {
+                return Ok(());
+            }
+
+            let mailbox = {
+                let registry = lock_registry(registry)?;
+
+                match registry.active.as_ref() {
+                    Some(current) if current.request_id == request_id => {
+                        Arc::clone(&current.mailbox)
+                    }
+                    _ => return Ok(()),
+                }
+            };
+
+            mailbox.deliver(call_id, decision);
+
+            Ok(())
         }
     }
 }
@@ -387,10 +479,30 @@ fn fail_reader<T>(
     if let Ok(registry) = registry.lock()
         && let Some(active) = registry.active.as_ref()
     {
+        // Closed before cancelled, so a native blocked on a host reply reports
+        // that the stream ended rather than that the host aborted.
+        active.mailbox.close();
         active.control.cancel();
     }
 
     let _ = requests.send(Err(error));
+}
+
+/// Closes the active request's mailbox when the reader thread ends.
+///
+/// Runs on every exit, including a panic, so a native blocked on a host reply
+/// is woken by a reader that can no longer deliver one. The registry lock is
+/// taken ignoring poison for the same reason.
+struct ClosesMailboxOnExit(Arc<Mutex<RequestRegistry>>);
+
+impl Drop for ClosesMailboxOnExit {
+    fn drop(&mut self) {
+        let registry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(active) = registry.active.as_ref() {
+            active.mailbox.close();
+        }
+    }
 }
 
 fn lock_registry(
@@ -546,8 +658,12 @@ mod tests {
         input.join().expect("join reader");
     }
 
+    /// A reply nobody is waiting for is a late answer, not a protocol fault.
+    ///
+    /// The frame after it proves the reader is still running: a `Control` is
+    /// applied, and the request is neither failed nor cancelled.
     #[test]
-    fn a_host_reply_fails_closed_because_no_host_request_was_sent() {
+    fn a_host_reply_with_no_call_pending_is_dropped_and_the_reader_survives() {
         let worker = identity(7);
         let (reader, mut writer) = UnixStream::pair().expect("worker stream");
         let input = WorkerInput::<String>::spawn(reader, worker).expect("input reader");
@@ -567,15 +683,29 @@ mod tests {
             &WorkerInputFrame::<String>::host_reply(11, worker, 1, HostDecision::Accepted),
         )
         .expect("unsolicited reply");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::host_reply(10, worker, 1, HostDecision::Accepted),
+        )
+        .expect("reply for another request");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::host_reply(11, identity(8), 1, HostDecision::Accepted),
+        )
+        .expect("reply for another generation");
+        write_frame(
+            &mut writer,
+            &WorkerInputFrame::<String>::control(11, worker, WorkerControlAction::ClientClosed),
+        )
+        .expect("control after the replies");
+        wait_until(|| request.control().is_client_closed());
 
-        assert!(matches!(
-            input.next_request(),
-            Err(WorkerInputError::Protocol(
-                ProtocolError::UnsupportedFrame { kind: "host_reply" }
-            ))
-        ));
-        assert!(request.control().is_cancelled());
+        assert!(!request.control().is_cancelled());
+        assert!(request.host_port().is_none(), "no writer was attached");
+
+        input.complete(11, worker).expect("complete request");
         drop(writer);
+        assert!(input.next_request().expect("clean eof").is_none());
         input.join().expect("join reader");
     }
 
