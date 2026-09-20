@@ -19,9 +19,9 @@ use axum::Router;
 /// RFC 3986 unreserved ASCII character (`A-Z a-z 0-9 - . _ ~`) or a `/` between
 /// segments.
 ///
-/// Clients and proxies remove dot segments before a request reaches the host,
-/// so a router mounted at `/a/./b` or `/..` would name a path no request can
-/// carry. A dot inside a longer segment (`/v1.2`, `/.well-known`, `/a..b`) is
+/// Conforming clients and proxies remove dot segments before they send a
+/// request, so a router mounted at `/a/./b` or `/..` names a path such a
+/// request cannot carry. A dot inside a longer segment (`/v1.2`, `/.well-known`, `/a..b`) is
 /// an ordinary character and stays valid.
 ///
 /// That is deliberately narrower than what axum tolerates. `{`, `}`, `*`, and

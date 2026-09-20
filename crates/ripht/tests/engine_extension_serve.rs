@@ -528,6 +528,10 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
         worker_said.contains(r#"native function "strlen""#),
         "{worker_said}"
     );
+    assert!(
+        worker_said.contains("starting the PHP engine"),
+        "{worker_said}"
+    );
 
     Ok(())
 }

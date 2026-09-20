@@ -663,27 +663,32 @@ fn a_registry_of_an_extension_that_declares_nothing_lists_no_capabilities() {
 /// Every declaration this build compiles: `Commands` and `Build` are reserved
 /// and refused, so `Host` needs `serve` and `PhpNative` needs `native-functions`.
 #[cfg(any(feature = "serve", feature = "native-functions"))]
+fn assert_lists_declared(declared: &[Capability]) {
+    let extension = declared
+        .iter()
+        .fold(descriptor("alpha", 1), |extension, capability| {
+            extension.declares(*capability)
+        });
+
+    assert_eq!(inspect(extension).declared, declared);
+}
+
+#[cfg(feature = "serve")]
 #[test]
-fn a_registry_lists_the_capabilities_its_extension_declared() {
-    let declarations = [
-        cfg!(feature = "serve").then(|| vec![Capability::Host]),
-        cfg!(feature = "native-functions").then(|| vec![Capability::PhpNative]),
-        cfg!(all(feature = "serve", feature = "native-functions"))
-            .then(|| vec![Capability::Host, Capability::PhpNative]),
-    ];
+fn a_registry_lists_a_declared_host_capability() {
+    assert_lists_declared(&[Capability::Host]);
+}
 
-    for declared in declarations.into_iter().flatten() {
-        let extension = declared
-            .iter()
-            .fold(descriptor("alpha", 1), |extension, capability| {
-                extension.declares(*capability)
-            });
+#[cfg(feature = "native-functions")]
+#[test]
+fn a_registry_lists_a_declared_native_capability() {
+    assert_lists_declared(&[Capability::PhpNative]);
+}
 
-        let seen = inspect(extension).declared;
-
-        assert_eq!(seen, declared);
-        assert!(declared.iter().all(|capability| seen.contains(capability)));
-    }
+#[cfg(all(feature = "serve", feature = "native-functions"))]
+#[test]
+fn a_registry_lists_both_declared_capabilities() {
+    assert_lists_declared(&[Capability::Host, Capability::PhpNative]);
 }
 
 #[test]
