@@ -19,7 +19,8 @@ use super::supervisor::{OperationId, SpawnIntent};
 use super::{TraceConfiguration, Work};
 use crate::access::AccessObserver;
 use crate::runtime::{
-    ChildWorker, FailedSpawnChild, RuntimeError, WorkerCommand, WorkerTraceConfigurator,
+    ChildWorker, FailedSpawnChild, RequestSinks, RuntimeError, WorkerCommand,
+    WorkerTraceConfigurator,
 };
 use crate::{Job, Lease, WorkerExit};
 use ripht_php_protocol::WorkerIdentity;
@@ -344,6 +345,7 @@ where
             cancelled,
             completion,
             worker_control,
+            host_port,
             observer,
             _permit: permit,
             deadline,
@@ -364,6 +366,7 @@ where
                                 cancelled,
                                 completion,
                                 worker_control,
+                                host_port,
                                 observer,
                                 _permit: permit,
                                 deadline,
@@ -379,8 +382,11 @@ where
                 &payload,
                 deadline,
                 cancelled,
-                frames,
-                worker_control,
+                RequestSinks {
+                    frames,
+                    control: worker_control,
+                    host_port: host_port.as_ref(),
+                },
             )
             .await;
         let child_live = current.is_live();

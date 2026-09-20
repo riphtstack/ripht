@@ -1,0 +1,1011 @@
+//! Answers the requests a PHP native function makes of the host.
+//!
+//! A worker that is blocked inside a request writes a
+//! [`WorkerResponseFrame::HostRequest`](ripht_php_protocol::WorkerResponseFrame)
+//! and waits for one reply. `ChildWorker::execute` reads it in the same loop
+//! that reads the response, hands it to a [`HostRequestPort`], and writes the
+//! returned [`HostDecision`] back. The port never touches the worker pool and
+//! takes no lock a request holds:
+//!
+//! ```text
+//! status   watch snapshot ── read, no await
+//! drain    ControlCommand::RequestShutdown ──► supervisor  (verdict cached once)
+//! recycle  ControlCommand::RecycleWorker   ──► supervisor  (flag only, no await there)
+//! ```
+//!
+//! Every wait on the supervisor is bounded by `min(ANSWER_BOUND, remaining
+//! request time / 2)`, so a busy supervisor turns into a typed deferral the
+//! worker can show to PHP instead of a request that runs out its deadline.
+
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use ripht_php_protocol::{
+    HostDecision, HostDeferral, HostPhase, HostRefusal, HostRequestKind, HostStatusFacts,
+    HostWorkerCounts, WorkerIdentity,
+};
+use tokio::sync::{OnceCell, mpsc, oneshot, watch};
+use tokio::time::{Instant, timeout};
+
+use super::supervisor::ControlCommand;
+use super::{ListenerStop, begin_shutdown};
+use crate::runtime::RuntimeError;
+use crate::status::{HostSnapshotPublication, HostSnapshotUnavailable, latest_snapshot};
+use crate::{HostSnapshot, ShutdownPhase, ShutdownRequest, WorkerState};
+
+/// Longest the port waits on the supervisor for one host request.
+///
+/// A fixed bound, not configuration: it exists so a worker blocked on the
+/// answer is released well inside its own request deadline.
+const ANSWER_BOUND: Duration = Duration::from_secs(1);
+
+/// Shutdown reason recorded for a drain requested through the port.
+const DRAIN_REASON: &str = "php host drain";
+
+/// Answers worker-initiated host requests for one host.
+///
+/// One port serves every request of a host, which is what lets a drain
+/// requested from PHP be idempotent across requests. It holds only weak
+/// handles to the control channel and the listener stop; see
+/// `ServerControl::host_request_port`.
+#[derive(Clone)]
+pub(crate) struct HostRequestPort {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    control: mpsc::WeakSender<ControlCommand>,
+    listener_stop: Weak<Mutex<Option<ListenerStop>>>,
+    status: watch::Receiver<HostSnapshotPublication>,
+    /// First terminal answer to a drain request.
+    ///
+    /// Only an accepted or refused drain is stored. A deferral leaves the cell
+    /// empty, so the next request tries again.
+    drain: OnceCell<HostDecision>,
+    grace: Duration,
+}
+
+impl HostRequestPort {
+    /// Creates a port over weak handles to the host's control surface.
+    ///
+    /// `grace` is the soft deadline of a drain requested through the port, and
+    /// twice it the hard deadline. A zero grace is an immediate cancel, the
+    /// same as the pool's own zero-grace shutdown: the request that asked is
+    /// cancelled along with the rest.
+    pub(super) fn new(
+        control: &mpsc::Sender<ControlCommand>,
+        listener_stop: &Arc<Mutex<Option<ListenerStop>>>,
+        status: watch::Receiver<HostSnapshotPublication>,
+        grace: Duration,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                control: control.downgrade(),
+                listener_stop: Arc::downgrade(listener_stop),
+                status,
+                drain: OnceCell::new(),
+                grace,
+            }),
+        }
+    }
+
+    /// Answers one host request from the request that owns the lease.
+    ///
+    /// `request_id` and `identity` are the lease's own values, taken from the
+    /// validated frame and never from PHP. `deadline` is the request's
+    /// deadline; the wait on the supervisor ends well before it.
+    pub(crate) async fn answer(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        request: HostRequestKind,
+        deadline: Instant,
+    ) -> HostDecision {
+        match request {
+            HostRequestKind::Status => self.status(),
+            HostRequestKind::Drain => self.drain(answer_bound(deadline)).await,
+            HostRequestKind::RecycleWorker => {
+                self.recycle(request_id, identity, answer_bound(deadline))
+                    .await
+            }
+        }
+    }
+
+    fn status(&self) -> HostDecision {
+        match latest_snapshot(&self.inner.status) {
+            Ok(snapshot) => HostDecision::Status(status_facts(&snapshot)),
+            Err(unavailable) => match unavailable {
+                HostSnapshotUnavailable::Closed { .. } => refused(HostRefusal::ShuttingDown),
+                HostSnapshotUnavailable::Incomplete
+                | HostSnapshotUnavailable::ForeignCursor
+                | HostSnapshotUnavailable::Stale { .. }
+                | HostSnapshotUnavailable::RevisionExhausted { .. } => deferred(HostDeferral::Busy),
+            },
+        }
+    }
+
+    async fn drain(&self, bound: Duration) -> HostDecision {
+        let first = self.inner.drain.get_or_try_init(|| self.begin_drain());
+
+        match timeout(bound, first).await {
+            Ok(Ok(decision)) => *decision,
+            Ok(Err(reason)) => deferred(reason),
+            Err(_) => deferred(HostDeferral::TimedOut),
+        }
+    }
+
+    /// Starts the host's graceful shutdown, or reports why it could not.
+    ///
+    /// `Ok` is an answer worth remembering; `Err` is a deferral that leaves the
+    /// cell empty. Nothing is changed on a deferral for a full control
+    /// channel: the listener keeps accepting until the shutdown is queued.
+    async fn begin_drain(&self) -> Result<HostDecision, HostDeferral> {
+        let (Some(control), Some(listener_stop)) = (
+            self.inner.control.upgrade(),
+            self.inner.listener_stop.upgrade(),
+        ) else {
+            return Ok(refused(HostRefusal::ShuttingDown));
+        };
+        let grace = self.inner.grace;
+        let Ok(request) = ShutdownRequest::graceful(
+            Some(DRAIN_REASON.to_string()),
+            Some(grace),
+            Some(grace.saturating_mul(2)),
+        ) else {
+            return Ok(refused(HostRefusal::Rejected));
+        };
+
+        if control.capacity() == 0 {
+            return Err(HostDeferral::Busy);
+        }
+
+        Ok(
+            match begin_shutdown(control, &listener_stop, request).await {
+                Ok(snapshot) => drain_decision(snapshot.phase),
+                Err(RuntimeError::SupervisorClosed) => refused(HostRefusal::ShuttingDown),
+                // The shutdown generation is exhausted; nothing else reaches here.
+                Err(_) => refused(HostRefusal::Rejected),
+            },
+        )
+    }
+
+    async fn recycle(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        bound: Duration,
+    ) -> HostDecision {
+        let (result, response) = oneshot::channel();
+        let command = ControlCommand::RecycleWorker {
+            request_id,
+            identity,
+            result,
+        };
+
+        if let Err(decision) = self.send(command) {
+            return decision;
+        }
+
+        match timeout(bound, response).await {
+            Ok(Ok(decision)) => decision,
+            Ok(Err(_)) => refused(HostRefusal::ShuttingDown),
+            Err(_) => deferred(HostDeferral::TimedOut),
+        }
+    }
+
+    /// Queues one command without waiting for channel capacity.
+    ///
+    /// The strong sender exists only for this call, so a port waiting on an
+    /// answer never keeps the control channel open.
+    fn send(&self, command: ControlCommand) -> Result<(), HostDecision> {
+        let Some(control) = self.inner.control.upgrade() else {
+            return Err(refused(HostRefusal::ShuttingDown));
+        };
+
+        control.try_send(command).map_err(|error| match error {
+            mpsc::error::TrySendError::Full(_) => deferred(HostDeferral::Busy),
+            mpsc::error::TrySendError::Closed(_) => refused(HostRefusal::ShuttingDown),
+        })
+    }
+}
+
+fn answer_bound(deadline: Instant) -> Duration {
+    ANSWER_BOUND.min(deadline.saturating_duration_since(Instant::now()) / 2)
+}
+
+fn refused(reason: HostRefusal) -> HostDecision {
+    HostDecision::Refused { reason }
+}
+
+fn deferred(reason: HostDeferral) -> HostDecision {
+    HostDecision::Deferred { reason }
+}
+
+/// Maps the phase a drain left the host in to its answer.
+///
+/// `Draining` is the only phase a drain can accept: the host is now draining
+/// on this request's behalf or already was. Every later phase means shutdown
+/// has moved past a drain, so there is nothing left for the request to start.
+fn drain_decision(phase: ShutdownPhase) -> HostDecision {
+    match phase {
+        ShutdownPhase::Draining => HostDecision::Accepted,
+        ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
+            refused(HostRefusal::ShuttingDown)
+        }
+        ShutdownPhase::Running => refused(HostRefusal::Rejected),
+    }
+}
+
+fn host_phase(phase: ShutdownPhase) -> HostPhase {
+    match phase {
+        ShutdownPhase::Running => HostPhase::Running,
+        ShutdownPhase::Draining => HostPhase::Draining,
+        ShutdownPhase::Cancelling => HostPhase::Cancelling,
+        ShutdownPhase::Forced => HostPhase::Forced,
+        ShutdownPhase::Stopped => HostPhase::Stopped,
+    }
+}
+
+/// Projects a snapshot onto the facts PHP may see.
+///
+/// Carries the phase, whether work is admitted, the queue depth, worker counts
+/// by state, and the background failure count. The snapshot's cursor and each
+/// worker's slot, generation, process id, and request counters stay behind.
+fn status_facts(snapshot: &HostSnapshot) -> HostStatusFacts {
+    let mut workers = HostWorkerCounts::default();
+
+    for worker in snapshot.workers() {
+        let count = match worker.state {
+            WorkerState::Starting => &mut workers.starting,
+            WorkerState::Idle => &mut workers.idle,
+            WorkerState::Leased => &mut workers.leased,
+            WorkerState::Draining => &mut workers.draining,
+            WorkerState::Stopping => &mut workers.stopping,
+            WorkerState::Unavailable => &mut workers.unavailable,
+            WorkerState::Dead => &mut workers.dead,
+        };
+
+        *count = count.saturating_add(1);
+    }
+
+    HostStatusFacts {
+        phase: host_phase(snapshot.phase()),
+        admits_work: snapshot.admits_work(),
+        queued: u32::try_from(snapshot.queued()).unwrap_or(u32::MAX),
+        workers,
+        background_failures: u32::try_from(snapshot.background_failures()).unwrap_or(u32::MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use super::*;
+    use crate::ControlError;
+    use crate::ControlSnapshot;
+    use crate::WorkerStatus;
+    use crate::host::ListenerStopReason;
+    use crate::status::HostSnapshotOrigin;
+
+    const GRACE: Duration = Duration::from_millis(400);
+
+    fn identity() -> WorkerIdentity {
+        WorkerIdentity::new(3, NonZeroU64::new(9).expect("generation"), NonZeroU32::MIN)
+    }
+
+    fn far_deadline() -> Instant {
+        Instant::now() + Duration::from_secs(60)
+    }
+
+    fn worker(slot_id: u32, state: WorkerState) -> WorkerStatus {
+        WorkerStatus {
+            slot_id,
+            generation: NonZeroU64::new(7).expect("generation"),
+            pid: Some(4242),
+            state,
+            request_count: 11,
+            last_request_id: Some(5),
+        }
+    }
+
+    fn snapshot(
+        phase: ShutdownPhase,
+        workers: Vec<WorkerStatus>,
+        queued: usize,
+        background_failures: u64,
+    ) -> HostSnapshotPublication {
+        HostSnapshotPublication::Snapshot(Arc::new(HostSnapshot::new(
+            HostSnapshotOrigin::test(std::process::id(), NonZeroU64::MIN).initial_cursor(),
+            phase,
+            workers,
+            queued,
+            background_failures,
+        )))
+    }
+
+    struct Harness {
+        port: HostRequestPort,
+        control: Option<mpsc::Sender<ControlCommand>>,
+        commands: mpsc::Receiver<ControlCommand>,
+        listener_stop: Arc<Mutex<Option<ListenerStop>>>,
+        status: watch::Sender<HostSnapshotPublication>,
+    }
+
+    fn harness(capacity: usize, grace: Duration) -> Harness {
+        let (control, commands) = mpsc::channel(capacity);
+        let listener_stop = Arc::new(Mutex::new(None));
+        let (status, status_rx) = watch::channel(snapshot(ShutdownPhase::Running, vec![], 0, 0));
+        let port = HostRequestPort::new(&control, &listener_stop, status_rx, grace);
+
+        Harness {
+            port,
+            control: Some(control),
+            commands,
+            listener_stop,
+            status,
+        }
+    }
+
+    fn drain_snapshot(phase: ShutdownPhase) -> ControlSnapshot {
+        ControlSnapshot {
+            generation: 1,
+            phase,
+            reason: Some(DRAIN_REASON.to_string()),
+            soft_deadline: Some(GRACE),
+            hard_deadline: Some(GRACE * 2),
+        }
+    }
+
+    /// Answers every shutdown request with `phase` and counts them.
+    fn shutdown_supervisor(
+        mut commands: mpsc::Receiver<ControlCommand>,
+        phase: ShutdownPhase,
+    ) -> tokio::task::JoinHandle<Vec<ShutdownRequest>> {
+        tokio::spawn(async move {
+            let mut requests = Vec::new();
+
+            while let Some(command) = commands.recv().await {
+                if let ControlCommand::RequestShutdown { request, result } = command {
+                    requests.push(request);
+                    let _ = result.send(Ok(drain_snapshot(phase)));
+                }
+            }
+
+            requests
+        })
+    }
+
+    #[test]
+    fn a_status_answer_carries_only_the_allowed_facts() {
+        let facts = status_facts(
+            match snapshot(
+                ShutdownPhase::Draining,
+                vec![
+                    worker(0, WorkerState::Starting),
+                    worker(1, WorkerState::Idle),
+                    worker(2, WorkerState::Leased),
+                    worker(3, WorkerState::Leased),
+                    worker(4, WorkerState::Draining),
+                    worker(5, WorkerState::Stopping),
+                    worker(6, WorkerState::Unavailable),
+                    worker(7, WorkerState::Dead),
+                ],
+                4,
+                2,
+            ) {
+                HostSnapshotPublication::Snapshot(snapshot) => snapshot,
+                HostSnapshotPublication::Unavailable(_) => unreachable!("a snapshot was built"),
+            }
+            .as_ref(),
+        );
+
+        assert_eq!(
+            facts,
+            HostStatusFacts {
+                phase: HostPhase::Draining,
+                admits_work: false,
+                queued: 4,
+                workers: HostWorkerCounts {
+                    starting: 1,
+                    idle: 1,
+                    leased: 2,
+                    draining: 1,
+                    stopping: 1,
+                    unavailable: 1,
+                    dead: 1,
+                },
+                background_failures: 2,
+            }
+        );
+
+        let encoded = serde_json::to_value(HostDecision::Status(facts)).expect("encoded status");
+        let keys = encoded
+            .as_object()
+            .expect("status object")
+            .keys()
+            .map(String::as_str)
+            .collect::<std::collections::BTreeSet<_>>();
+
+        assert_eq!(
+            keys,
+            std::collections::BTreeSet::from([
+                "admits_work",
+                "background_failures",
+                "outcome",
+                "phase",
+                "queued",
+                "workers",
+            ])
+        );
+
+        let text = encoded.to_string();
+
+        for leaked in [
+            "pid",
+            "generation",
+            "slot",
+            "cursor",
+            "request_count",
+            "4242",
+        ] {
+            assert!(!text.contains(leaked), "status leaked {leaked}: {text}");
+        }
+    }
+
+    #[test]
+    fn the_status_counts_saturate_instead_of_wrapping() {
+        let HostSnapshotPublication::Snapshot(snapshot) =
+            snapshot(ShutdownPhase::Running, vec![], usize::MAX, u64::MAX)
+        else {
+            unreachable!("a snapshot was built");
+        };
+        let facts = status_facts(&snapshot);
+
+        assert_eq!(facts.queued, u32::MAX);
+        assert_eq!(facts.background_failures, u32::MAX);
+        assert!(facts.admits_work);
+    }
+
+    /// The protocol's stable phase names are the host's own, so PHP and the
+    /// host's status document never disagree about a spelling.
+    #[test]
+    fn every_phase_name_matches_the_hosts_own() {
+        for phase in [
+            ShutdownPhase::Running,
+            ShutdownPhase::Draining,
+            ShutdownPhase::Cancelling,
+            ShutdownPhase::Forced,
+            ShutdownPhase::Stopped,
+        ] {
+            assert_eq!(host_phase(phase).code(), phase.as_str());
+        }
+    }
+
+    #[test]
+    fn a_drain_is_accepted_only_while_the_host_is_draining() {
+        assert_eq!(
+            drain_decision(ShutdownPhase::Draining),
+            HostDecision::Accepted
+        );
+
+        for phase in [
+            ShutdownPhase::Cancelling,
+            ShutdownPhase::Forced,
+            ShutdownPhase::Stopped,
+        ] {
+            assert_eq!(drain_decision(phase), refused(HostRefusal::ShuttingDown));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_is_bounded_by_half_the_remaining_request_time() {
+        let now = Instant::now();
+
+        assert_eq!(answer_bound(now + Duration::from_secs(60)), ANSWER_BOUND);
+        assert_eq!(
+            answer_bound(now + Duration::from_millis(600)),
+            Duration::from_millis(300)
+        );
+        assert_eq!(answer_bound(now), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_reads_the_latest_snapshot_without_the_supervisor() {
+        let harness = harness(1, GRACE);
+
+        harness.status.send_replace(snapshot(
+            ShutdownPhase::Running,
+            vec![worker(0, WorkerState::Leased)],
+            0,
+            0,
+        ));
+
+        let decision = harness
+            .port
+            .answer(1, identity(), HostRequestKind::Status, far_deadline())
+            .await;
+
+        assert!(matches!(
+            decision,
+            HostDecision::Status(HostStatusFacts {
+                phase: HostPhase::Running,
+                admits_work: true,
+                workers: HostWorkerCounts { leased: 1, .. },
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn status_is_refused_once_the_producer_closed_and_deferred_before_the_first() {
+        let harness = harness(1, GRACE);
+        let port = harness.port.clone();
+
+        harness
+            .status
+            .send_replace(HostSnapshotPublication::Unavailable(
+                HostSnapshotUnavailable::Incomplete,
+            ));
+
+        assert_eq!(
+            port.answer(1, identity(), HostRequestKind::Status, far_deadline())
+                .await,
+            deferred(HostDeferral::Busy)
+        );
+
+        drop(harness.status);
+
+        assert_eq!(
+            port.answer(1, identity(), HostRequestKind::Status, far_deadline())
+                .await,
+            refused(HostRefusal::ShuttingDown)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeat_drain_sends_one_command_and_returns_the_first_outcome() {
+        let mut harness = harness(4, GRACE);
+        let supervisor = shutdown_supervisor(
+            std::mem::replace(&mut harness.commands, mpsc::channel(1).1),
+            ShutdownPhase::Draining,
+        );
+
+        for _ in 0..3 {
+            assert_eq!(
+                harness
+                    .port
+                    .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                    .await,
+                HostDecision::Accepted
+            );
+        }
+
+        drop(harness.control.take());
+        drop(harness.port);
+        drop(harness.listener_stop);
+
+        let requests = supervisor.await.expect("supervisor task");
+
+        assert_eq!(
+            requests.len(),
+            1,
+            "the repeats were answered from the cache"
+        );
+        assert_eq!(
+            requests[0],
+            ShutdownRequest::graceful(Some(DRAIN_REASON.to_string()), Some(GRACE), Some(GRACE * 2))
+                .expect("ordered deadlines"),
+            "soft is the grace and hard is twice it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_grace_drain_asks_for_an_immediate_cancel() {
+        let mut harness = harness(4, Duration::ZERO);
+        let supervisor = shutdown_supervisor(
+            std::mem::replace(&mut harness.commands, mpsc::channel(1).1),
+            ShutdownPhase::Draining,
+        );
+
+        harness
+            .port
+            .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+            .await;
+        drop(harness.control.take());
+        drop(harness.port);
+        drop(harness.listener_stop);
+
+        let requests = supervisor.await.expect("supervisor task");
+
+        assert_eq!(
+            requests,
+            [ShutdownRequest::graceful(
+                Some(DRAIN_REASON.to_string()),
+                Some(Duration::ZERO),
+                Some(Duration::ZERO)
+            )
+            .expect("ordered deadlines")]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_that_times_out_is_deferred_and_not_remembered() {
+        let mut harness = harness(4, GRACE);
+        let started = Instant::now();
+
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            deferred(HostDeferral::TimedOut)
+        );
+        assert_eq!(started.elapsed(), ANSWER_BOUND);
+        assert!(
+            matches!(
+                harness.commands.try_recv(),
+                Ok(ControlCommand::RequestShutdown { .. })
+            ),
+            "the command was queued and is left for the supervisor"
+        );
+
+        let supervisor = shutdown_supervisor(
+            std::mem::replace(&mut harness.commands, mpsc::channel(1).1),
+            ShutdownPhase::Draining,
+        );
+
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            HostDecision::Accepted,
+            "the timeout was not cached"
+        );
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            HostDecision::Accepted
+        );
+        drop(harness.control.take());
+        drop(harness.port);
+        drop(harness.listener_stop);
+
+        assert_eq!(
+            supervisor.await.expect("supervisor task").len(),
+            1,
+            "the accepted answer is now remembered"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_control_channel_defers_as_busy_and_leaves_the_listener_running() {
+        let mut harness = harness(1, GRACE);
+        let (listener, mut listener_stopped) = oneshot::channel();
+        let (supervisor, _supervisor_stopped) = oneshot::channel();
+
+        *harness.listener_stop.lock().expect("listener stop") = Some(ListenerStop {
+            listener,
+            supervisor,
+        });
+        harness
+            .control
+            .as_ref()
+            .expect("strong sender")
+            .try_send(ControlCommand::WaitStopped(oneshot::channel().0))
+            .expect("fill the channel");
+
+        for request in [HostRequestKind::Drain, HostRequestKind::RecycleWorker] {
+            assert_eq!(
+                harness
+                    .port
+                    .answer(1, identity(), request, far_deadline())
+                    .await,
+                deferred(HostDeferral::Busy),
+                "{request:?}"
+            );
+        }
+
+        assert!(
+            listener_stopped.try_recv().is_err(),
+            "a deferred drain has not stopped the listener"
+        );
+
+        harness.commands.recv().await.expect("filled command");
+        let supervisor = shutdown_supervisor(
+            std::mem::replace(&mut harness.commands, mpsc::channel(1).1),
+            ShutdownPhase::Draining,
+        );
+
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            HostDecision::Accepted,
+            "a busy deferral was not cached"
+        );
+        assert!(
+            listener_stopped.await.is_ok(),
+            "the accepted drain stops the listener"
+        );
+        drop(harness.control.take());
+        drop(harness.port);
+        drop(harness.listener_stop);
+        supervisor.await.expect("supervisor task");
+    }
+
+    /// The port must not be what keeps the supervisor's control channel open.
+    /// The supervisor forces cleanup when every strong sender is gone, and a
+    /// request that holds the port is exactly what is queued or running then.
+    #[tokio::test(start_paused = true)]
+    async fn the_port_does_not_keep_the_control_channel_open() {
+        let mut harness = harness(1, GRACE);
+
+        drop(harness.control.take());
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), harness.commands.recv())
+                .await
+                .is_ok_and(|command| command.is_none()),
+            "the channel did not close while the port is alive"
+        );
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            refused(HostRefusal::ShuttingDown)
+        );
+        assert_eq!(
+            harness
+                .port
+                .answer(
+                    1,
+                    identity(),
+                    HostRequestKind::RecycleWorker,
+                    far_deadline()
+                )
+                .await,
+            refused(HostRefusal::ShuttingDown)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_recycle_holds_no_strong_sender() {
+        let mut harness = harness(2, GRACE);
+        let port = harness.port.clone();
+        let asked = tokio::spawn(async move {
+            port.answer(
+                5,
+                identity(),
+                HostRequestKind::RecycleWorker,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+        });
+        let Some(ControlCommand::RecycleWorker { result, .. }) = harness.commands.recv().await
+        else {
+            panic!("the recycle command was not queued");
+        };
+
+        drop(harness.control.take());
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1), harness.commands.recv())
+                .await
+                .is_ok_and(|command| command.is_none()),
+            "the port waiting for its answer kept a strong sender alive"
+        );
+
+        result.send(HostDecision::Accepted).expect("waiting port");
+
+        assert_eq!(asked.await.expect("recycle task"), HostDecision::Accepted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recycle_carries_the_leases_own_identity_and_returns_the_reducers_answer() {
+        let mut harness = harness(2, GRACE);
+        let port = harness.port.clone();
+        let asked = tokio::spawn(async move {
+            port.answer(
+                5,
+                identity(),
+                HostRequestKind::RecycleWorker,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+        });
+        let Some(ControlCommand::RecycleWorker {
+            request_id,
+            identity: named,
+            result,
+        }) = harness.commands.recv().await
+        else {
+            panic!("the recycle command was not queued");
+        };
+
+        assert_eq!(request_id, 5);
+        assert_eq!(named, identity());
+
+        result
+            .send(refused(HostRefusal::StaleIdentity))
+            .expect("waiting port");
+
+        assert_eq!(
+            asked.await.expect("recycle task"),
+            refused(HostRefusal::StaleIdentity)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_recycle_the_reducer_never_answers_is_deferred_and_one_that_is_dropped_is_refused() {
+        let mut harness = harness(2, GRACE);
+        let started = Instant::now();
+
+        assert_eq!(
+            harness
+                .port
+                .answer(
+                    1,
+                    identity(),
+                    HostRequestKind::RecycleWorker,
+                    far_deadline()
+                )
+                .await,
+            deferred(HostDeferral::TimedOut)
+        );
+        assert_eq!(started.elapsed(), ANSWER_BOUND);
+
+        let Some(ControlCommand::RecycleWorker { result, .. }) = harness.commands.recv().await
+        else {
+            panic!("the first recycle command was queued");
+        };
+
+        drop(result);
+
+        let port = harness.port.clone();
+        let asked = tokio::spawn(async move {
+            port.answer(
+                1,
+                identity(),
+                HostRequestKind::RecycleWorker,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+        });
+        let Some(ControlCommand::RecycleWorker { result, .. }) = harness.commands.recv().await
+        else {
+            panic!("the second recycle command was queued");
+        };
+
+        drop(result);
+
+        assert_eq!(
+            asked.await.expect("recycle task"),
+            refused(HostRefusal::ShuttingDown)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_is_mapped_from_the_phase_the_supervisor_reports() {
+        for (phase, expected) in [
+            (ShutdownPhase::Draining, HostDecision::Accepted),
+            (
+                ShutdownPhase::Cancelling,
+                refused(HostRefusal::ShuttingDown),
+            ),
+            (ShutdownPhase::Forced, refused(HostRefusal::ShuttingDown)),
+            (ShutdownPhase::Stopped, refused(HostRefusal::ShuttingDown)),
+        ] {
+            let mut harness = harness(2, GRACE);
+            let supervisor = shutdown_supervisor(
+                std::mem::replace(&mut harness.commands, mpsc::channel(1).1),
+                phase,
+            );
+
+            assert_eq!(
+                harness
+                    .port
+                    .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                    .await,
+                expected,
+                "{phase:?}"
+            );
+            drop(harness.control.take());
+            drop(harness.port);
+            drop(harness.listener_stop);
+            supervisor.await.expect("supervisor task");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_exhausted_shutdown_generation_is_rejected_and_a_closed_supervisor_is_shutting_down()
+    {
+        let mut harness = harness(2, GRACE);
+        let port = harness.port.clone();
+        let asked = tokio::spawn(async move {
+            port.answer(
+                1,
+                identity(),
+                HostRequestKind::Drain,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+        });
+        let Some(ControlCommand::RequestShutdown { result, .. }) = harness.commands.recv().await
+        else {
+            panic!("the drain was not queued");
+        };
+
+        result
+            .send(Err(RuntimeError::Control(
+                ControlError::GenerationExhausted,
+            )))
+            .expect("waiting drain");
+
+        assert_eq!(
+            asked.await.expect("drain task"),
+            refused(HostRefusal::Rejected)
+        );
+
+        let mut harness = self::harness(2, GRACE);
+        let port = harness.port.clone();
+        let asked = tokio::spawn(async move {
+            port.answer(
+                1,
+                identity(),
+                HostRequestKind::Drain,
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+        });
+        let Some(ControlCommand::RequestShutdown { result, .. }) = harness.commands.recv().await
+        else {
+            panic!("the drain was not queued");
+        };
+
+        drop(result);
+
+        assert_eq!(
+            asked.await.expect("drain task"),
+            refused(HostRefusal::ShuttingDown)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_stops_the_listener_with_the_control_reason() {
+        let mut harness = harness(2, GRACE);
+        let (listener, listener_stopped) = oneshot::channel();
+        let (supervisor, supervisor_stopped) = oneshot::channel();
+
+        *harness.listener_stop.lock().expect("listener stop") = Some(ListenerStop {
+            listener,
+            supervisor,
+        });
+        let responder = shutdown_supervisor(
+            std::mem::replace(&mut harness.commands, mpsc::channel(1).1),
+            ShutdownPhase::Draining,
+        );
+
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            HostDecision::Accepted
+        );
+        assert!(listener_stopped.await.is_ok());
+        assert_eq!(
+            supervisor_stopped.await.expect("supervisor stop"),
+            ListenerStopReason::Control
+        );
+        drop(harness.control.take());
+        drop(harness.port);
+        drop(harness.listener_stop);
+        responder.await.expect("supervisor task");
+    }
+}

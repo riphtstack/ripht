@@ -174,15 +174,18 @@ async fn encoded_request_size_is_rejected_before_queue_or_worker_use() {
     ))
     .expect("empty maximum request envelope")
     .len();
+    let server_control = ServerControl {
+        control,
+        status,
+        facts,
+        listener_stop: Arc::new(std::sync::Mutex::new(None)),
+    };
+    let host_port = server_control.host_request_port(Duration::from_secs(1));
     let runtime = HostRuntime {
         resolver,
         admission,
-        server_control: ServerControl {
-            control,
-            status,
-            facts,
-            listener_stop: Arc::new(std::sync::Mutex::new(None)),
-        },
+        server_control,
+        host_port,
         capacity: Arc::clone(&capacity),
         request_timeout: Duration::from_secs(1),
         frame_limit,

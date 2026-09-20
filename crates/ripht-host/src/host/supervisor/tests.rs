@@ -16,8 +16,8 @@ use super::{
 use crate::access::ObserverLease;
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
 use crate::host::{
-    AdmissionCapacity, AdmissionCommand, BackgroundFailures, MaintenanceWake, ShutdownCompletion,
-    ShutdownOutcome, TraceConfiguration, TraceSelection, Work,
+    AdmissionCapacity, AdmissionCommand, BackgroundFailures, HostRequestPort, MaintenanceWake,
+    ShutdownCompletion, ShutdownOutcome, TraceConfiguration, TraceSelection, Work,
 };
 use crate::pool::FailedSpawnOwnership;
 use crate::runtime::{ChildWorker, RuntimeError, WorkerCommand};
@@ -27,7 +27,7 @@ use crate::{
     Lease, PoolConfig, RestartPolicy, ShutdownPhase, ShutdownRequest, WorkerCount, WorkerExit,
     WorkerMemoryPolicy, WorkerPool, WorkerState, fact_channel,
 };
-use ripht_php_protocol::WorkerIdentity;
+use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 
 struct FakeMemoryProbe(Vec<super::WorkerMemoryObservation>);
 
@@ -353,6 +353,7 @@ fn deadline_work(deadline: tokio::time::Instant) -> Work<()> {
         cancelled,
         completion,
         worker_control: None,
+        host_port: None,
         observer: ObserverLease::new(None),
         _permit: capacity.try_acquire().expect("admission permit"),
         deadline,
@@ -1491,6 +1492,7 @@ async fn stale_run_rejection_never_mutates_replacement() {
                 cancelled,
                 completion,
                 worker_control: None,
+                host_port: None,
                 observer: ObserverLease::new(None),
                 _permit: permit,
                 deadline: tokio::time::Instant::now() + Duration::from_secs(1),
@@ -2311,5 +2313,252 @@ async fn draining_shutdown_still_waits_for_a_worker_that_has_no_process_yet() {
     assert!(
         runtime.completed_shutdown.is_none(),
         "a starting worker may still serve admitted work while draining"
+    );
+}
+
+fn recycle_config() -> PoolConfig {
+    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(10).expect("request limit"))
+        .request_timeout(Duration::from_secs(1))
+        .startup_timeout(Duration::from_secs(1))
+        .shutdown_grace(Duration::from_secs(1))
+        .restart(RestartPolicy::Never)
+        .build()
+        .expect("pool config")
+}
+
+/// A runtime whose only worker holds the lease for request 7.
+fn leased_runtime() -> (SupervisorRuntime<(), ()>, DeadlineSenders, WorkerIdentity) {
+    let config = recycle_config();
+    let mut pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+
+    pool.mark_ready(identity).expect("ready worker");
+    pool.admit(Job {
+        request_id: 7,
+        payload: deadline_work(tokio::time::Instant::now() + Duration::from_secs(1)),
+    })
+    .expect("admitted request");
+    pool.lease_next(0).expect("lease").expect("leased request");
+
+    let (runtime, senders) = deadline_runtime(config, pool);
+
+    (runtime, senders, identity)
+}
+
+async fn recycle_answer(
+    runtime: &mut SupervisorRuntime<(), ()>,
+    identity: WorkerIdentity,
+    request_id: u64,
+) -> HostDecision {
+    let (result, response) = oneshot::channel();
+
+    runtime
+        .handle_control(Some(ControlCommand::RecycleWorker {
+            request_id,
+            identity,
+            result,
+        }))
+        .await;
+
+    response.await.expect("the reducer answered")
+}
+
+/// The slot that owns the asking worker is busy running the asking request, so
+/// the reducer cannot wait for it. A full slot channel is the observable form
+/// of a busy slot: any send to it that awaits stalls past the timeout.
+#[tokio::test]
+async fn a_recycle_request_is_answered_while_the_slot_channel_is_full() {
+    let (mut runtime, _senders, identity) = leased_runtime();
+    let (slot, _commands) = mpsc::channel::<SlotCommand<()>>(1);
+
+    slot.try_send(SlotCommand::Stop {
+        operation: OperationId(99),
+        expected: identity,
+        grace: Duration::ZERO,
+        exit: WorkerExit::Recycle,
+    })
+    .expect("fill the slot channel");
+    runtime.slots.insert(0, slot);
+
+    let (result, response) = oneshot::channel();
+    let handled = tokio::time::timeout(
+        Duration::from_millis(1),
+        runtime.handle_control(Some(ControlCommand::RecycleWorker {
+            request_id: 7,
+            identity,
+            result,
+        })),
+    )
+    .await;
+
+    assert!(handled.is_ok(), "the reducer waited on the busy slot");
+    assert_eq!(
+        response.await.expect("the reducer answered"),
+        HostDecision::Accepted
+    );
+    assert_eq!(
+        runtime.pool.status().next().expect("slot").state,
+        WorkerState::Leased,
+        "the worker keeps running the request that asked"
+    );
+}
+
+#[tokio::test]
+async fn a_recycle_request_for_a_stale_worker_or_request_is_refused_and_marks_nothing() {
+    let (mut runtime, _senders, identity) = leased_runtime();
+    let stale = WorkerIdentity::new(0, NonZeroU64::new(2).expect("generation"), identity.pid());
+
+    for (asked, request_id) in [(stale, 7), (identity, 8)] {
+        assert_eq!(
+            recycle_answer(&mut runtime, asked, request_id).await,
+            HostDecision::Refused {
+                reason: HostRefusal::StaleIdentity
+            }
+        );
+    }
+
+    assert_eq!(
+        runtime.pool.complete(identity, 7),
+        Ok(crate::CompletionAction::Reuse),
+        "the refused requests left no recycle mark"
+    );
+}
+
+#[tokio::test]
+async fn a_recycle_request_after_cancellation_starts_is_refused() {
+    let (mut runtime, _senders, identity) = leased_runtime();
+
+    runtime
+        .transition_shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .expect("forced shutdown");
+
+    assert_eq!(
+        recycle_answer(&mut runtime, identity, 7).await,
+        HostDecision::Refused {
+            reason: HostRefusal::ShuttingDown
+        }
+    );
+}
+
+/// The whole path from the request to the fact: the reducer accepts the mark,
+/// the request finishing stops the worker with the recycle exit, and the exit
+/// fact carries that reason. A restart policy of never does not restart a
+/// crash, so a replacement here can only come from the recycle.
+#[tokio::test]
+async fn a_recycle_request_finishing_stops_the_worker_and_reports_the_recycle_exit() {
+    let (mut runtime, _senders, identity) = leased_runtime();
+    let (slot, mut commands) = mpsc::channel::<SlotCommand<()>>(1);
+    let (facts, mut subscriber) =
+        fact_channel(NonZeroUsize::new(8).expect("fact capacity")).expect("test fact channel");
+
+    runtime.slots.insert(0, slot);
+    runtime.facts = facts;
+
+    assert_eq!(
+        recycle_answer(&mut runtime, identity, 7).await,
+        HostDecision::Accepted
+    );
+
+    let (completion, completed) = oneshot::channel();
+
+    runtime
+        .handle_slot_event(SlotEvent::RequestFinished {
+            identity,
+            request_id: 7,
+            result: Ok(()),
+            child_live: true,
+            completion,
+            observer: None,
+        })
+        .await;
+
+    assert!(matches!(completed.await, Ok(Ok(()))));
+
+    let Some(SlotCommand::Stop {
+        operation,
+        expected,
+        exit,
+        ..
+    }) = commands.recv().await
+    else {
+        panic!("completion did not stop the worker");
+    };
+
+    assert_eq!(expected, identity);
+    assert_eq!(exit, WorkerExit::Recycle);
+
+    runtime
+        .handle_slot_event(SlotEvent::Stopped {
+            operation: Some(operation),
+            identity,
+            exit,
+            result: Ok(()),
+            child_live: false,
+        })
+        .await;
+
+    assert_eq!(
+        subscriber.try_receive(),
+        Ok(crate::HostFact::WorkerExited {
+            identity,
+            exit: WorkerExit::Recycle,
+        })
+    );
+
+    let replacement = runtime.pending_spawns.get(&0).expect("replacement spawn");
+
+    assert_eq!(replacement.generation.get(), 2);
+}
+
+/// The supervisor owns the pool, the pool owns queued work, and queued work
+/// carries a host request port. If that port held a strong control sender the
+/// supervisor would be keeping its own channel open, and dropping every handle
+/// to the host would never begin cleanup.
+#[tokio::test]
+async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open() {
+    let config = recycle_config();
+    let pool = WorkerPool::<Work<()>>::from_fixed(config.clone()).expect("fixed pool");
+    let (mut runtime, senders) = deadline_runtime(config, pool);
+    let listener_stop = Arc::new(std::sync::Mutex::new(None));
+    let (_status_tx, status) = watch::channel(host_status(&runtime.pool));
+    let port = HostRequestPort::new(
+        &senders._control,
+        &listener_stop,
+        status,
+        Duration::from_secs(1),
+    );
+    let mut work = deadline_work(tokio::time::Instant::now() + Duration::from_secs(60));
+
+    work.host_port = Some(port);
+    runtime
+        .pool
+        .admit(Job {
+            request_id: 1,
+            payload: work,
+        })
+        .expect("queued request");
+
+    drop(senders._control);
+    drop(senders._admission);
+
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(1), runtime.receive_once())
+            .await
+            .expect("the supervisor observed the closed channels");
+    }
+
+    assert!(!runtime.control_open);
+    assert!(!runtime.admission_open);
+
+    runtime.maintain_runtime().await;
+
+    assert!(
+        matches!(
+            runtime.pool.control_snapshot().phase,
+            ShutdownPhase::Forced | ShutdownPhase::Stopped
+        ),
+        "dropping every handle begins forced cleanup while work is still queued"
     );
 }

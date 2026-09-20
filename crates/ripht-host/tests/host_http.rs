@@ -16,7 +16,10 @@ use ripht_host::{
     RuntimeError, ServeResolver, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
     host_router, project_request, serve_router,
 };
-use ripht_php_worker::{PhpRequestFrame, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT};
+use ripht_php_worker::{
+    HostDecision, HostPhase, HostStatusFacts, HostWorkerCounts, PhpRequestFrame, ProtocolError,
+    TRACE_CONFIGURATION_FRAME_LIMIT,
+};
 use serde::Serialize;
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2170,46 +2173,196 @@ async fn malformed_and_aborted_responses_fail_at_the_correct_commit_boundary() {
         .expect("runtime shutdown");
 }
 
-#[tokio::test]
-async fn an_unexpected_host_request_retires_the_worker_with_a_typed_error() {
-    let temp = TempDir::new().expect("tempdir");
+/// Collects the kind of every event the host hands an adapter, and the body.
+#[derive(Default)]
+struct EventLog {
+    kinds: Vec<&'static str>,
+    body: Vec<u8>,
+}
+
+impl RuntimeAdapter<&'static str> for EventLog {
+    type Payload = TestPayload;
+    type Response = (Vec<&'static str>, Vec<u8>);
+
+    fn project(&mut self, path: &'static str) -> Result<Self::Payload, RuntimeError> {
+        Ok(TestPayload {
+            path: path.to_string(),
+        })
+    }
+
+    fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
+        self.kinds.push(match event {
+            PhpResponseEvent::Head { .. } => "head",
+            PhpResponseEvent::Body { bytes } => {
+                self.body.extend_from_slice(bytes);
+                "body"
+            }
+            PhpResponseEvent::Flush => "flush",
+            PhpResponseEvent::ResponseEnd { .. } => "response_end",
+            PhpResponseEvent::ResponseAbort { .. } => "response_abort",
+            PhpResponseEvent::Trace { .. } => "trace",
+            PhpResponseEvent::RequestDone { .. } => "request_done",
+        });
+
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Self::Response, RuntimeError> {
+        Ok((self.kinds, self.body))
+    }
+}
+
+/// Runs one fixture request whose worker asks the host something, and returns
+/// the decisions the worker was answered with, in the order it asked.
+async fn host_request_decisions(
+    runtime: &HostRuntime<TestInit, TestPayload>,
+    path: &'static str,
+) -> (Vec<&'static str>, Vec<HostDecision>) {
+    let (kinds, body) = runtime
+        .dispatch(path, EventLog::default())
+        .await
+        .expect("the host request fixture completes");
+
+    (
+        kinds,
+        serde_json::from_slice(&body).expect("worker reported host decisions"),
+    )
+}
+
+fn never_restart_config(workers: u32, queue: u32, timeout: Duration) -> PoolConfig {
+    PoolConfig::builder(WorkerCount::Fixed(
+        NonZeroU32::new(workers).expect("workers"),
+    ))
+    .queue(NonZeroU32::new(queue).expect("queue"))
+    .max_requests(NonZeroU32::new(100).expect("requests"))
+    .request_timeout(timeout)
+    .startup_timeout(Duration::from_secs(5))
+    .shutdown_grace(Duration::from_millis(50))
+    .restart(RestartPolicy::Never)
+    .build()
+    .expect("config")
+}
+
+async fn host_request_runtime(
+    config: PoolConfig,
+    temp: &TempDir,
+) -> (HostRuntime<TestInit, TestPayload>, PathBuf) {
     let marker = temp.path().join("pids");
-    let runtime: HostRuntime<TestInit, TestPayload> = start_runtime(
-        config(1, 1, Duration::from_secs(5)),
-        vec![command(&marker)],
+    let runtime = start_runtime(
+        config,
+        vec![command_mode("host-request", &marker)],
         TestInit {
             application: "http",
         },
-        resolver(&temp),
+        resolver(temp),
     )
     .await
     .expect("runtime");
+
+    (runtime, marker)
+}
+
+/// A worker that asks the host for its status is answered while it is blocked,
+/// the request completes on the same worker, and no adapter sees the request.
+#[tokio::test]
+async fn a_host_status_request_is_answered_and_never_reaches_the_adapter() {
+    let temp = TempDir::new().expect("tempdir");
+    let (runtime, _marker) =
+        host_request_runtime(config(1, 1, Duration::from_secs(5)), &temp).await;
     let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
 
-    let error = runtime
-        .dispatch("/host-request", PathAdapter(Vec::new()))
-        .await
-        .expect_err("a host request has no answer in this host");
+    let (kinds, decisions) = host_request_decisions(&runtime, "/host-request/status").await;
 
-    assert!(
-        matches!(
-            error,
-            RuntimeError::Protocol(ProtocolError::UnsupportedFrame {
-                kind: "host_request"
-            })
-        ),
-        "unexpected error: {error:?}"
+    assert_eq!(
+        kinds,
+        ["head", "body", "response_end", "request_done"],
+        "the adapter saw only the response lifecycle"
+    );
+    assert_eq!(
+        decisions,
+        [HostDecision::Status(HostStatusFacts {
+            phase: HostPhase::Running,
+            admits_work: true,
+            queued: 0,
+            workers: HostWorkerCounts {
+                leased: 1,
+                ..HostWorkerCounts::default()
+            },
+            background_failures: 0,
+        })],
+        "the asking request holds the only worker's lease"
     );
 
     wait_for_worker_idle(&runtime).await;
     let after = runtime.snapshot().expect("host snapshot").workers()[0].clone();
 
-    assert!(after.generation > before.generation);
-    assert_ne!(after.pid, before.pid);
+    assert_eq!(after.generation, before.generation);
+    assert_eq!(after.pid, before.pid);
     runtime
         .dispatch("/follow-up", PathAdapter(Vec::new()))
         .await
-        .expect("the replacement worker serves the next request");
+        .expect("the same worker serves the next request");
+    runtime
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("runtime shutdown");
+}
+
+/// A worker asks for its own replacement. The request finishes on the worker it
+/// ran on, the pool then recycles that generation, and a restart policy of
+/// never does not stand in the way of a recycle.
+#[tokio::test]
+async fn a_recycle_request_replaces_the_asking_worker_after_the_request_completes() {
+    let temp = TempDir::new().expect("tempdir");
+    let (runtime, marker) =
+        host_request_runtime(never_restart_config(1, 1, Duration::from_secs(5)), &temp).await;
+    let before = runtime.snapshot().expect("host snapshot").workers()[0].clone();
+    let started = std::time::Instant::now();
+
+    let (kinds, decisions) = host_request_decisions(&runtime, "/host-request/recycle").await;
+
+    assert_eq!(kinds, ["head", "body", "response_end", "request_done"]);
+    assert_eq!(decisions, [HostDecision::Accepted]);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the reducer answered a recycle without waiting on the busy slot"
+    );
+
+    wait_for_worker_idle(&runtime).await;
+    let after = runtime.snapshot().expect("host snapshot").workers()[0].clone();
+
+    assert_eq!(after.generation.get(), before.generation.get() + 1);
+    assert_ne!(after.pid, before.pid);
+    assert_eq!(
+        std::fs::read_to_string(&marker)
+            .expect("spawn marker")
+            .lines()
+            .count(),
+        2,
+        "one replacement was spawned"
+    );
+    assert!(
+        fact_events()
+            .lock()
+            .expect("fact event lock")
+            .iter()
+            .any(|fact| matches!(
+                fact,
+                HostFact::WorkerExited { identity, exit: ripht_host::WorkerExit::Recycle }
+                    if Some(identity.pid().get()) == before.pid
+            )),
+        "the retired generation was reported as recycled"
+    );
+
+    let follow_up = runtime
+        .dispatch("/follow-up", PathAdapter(Vec::new()))
+        .await
+        .expect("the replacement serves the next request");
+
+    assert_eq!(
+        follow_up,
+        format!("generation-{}:/follow-up", after.generation.get())
+    );
     runtime
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))
         .await

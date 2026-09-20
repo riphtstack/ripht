@@ -77,6 +77,9 @@ struct WorkerSlot {
     active_request: Option<u64>,
     memory_recycle_pending: Option<PendingMemoryAction>,
     configuration_recycle_pending: bool,
+    /// Set by the worker's own request through the host request port; consumed
+    /// when that request completes.
+    host_recycle_pending: bool,
     memory_recycle_streak: u8,
     memory_recycle_triggered: bool,
 }
@@ -305,6 +308,7 @@ impl<T> WorkerPool<T> {
                 active_request: None,
                 memory_recycle_pending: None,
                 configuration_recycle_pending: false,
+                host_recycle_pending: false,
                 memory_recycle_streak: 0,
                 memory_recycle_triggered: false,
             })
@@ -392,6 +396,7 @@ impl<T> WorkerPool<T> {
         slot.status.state = WorkerState::Idle;
         slot.memory_recycle_pending = None;
         slot.configuration_recycle_pending = false;
+        slot.host_recycle_pending = false;
         slot.memory_recycle_triggered = false;
 
         Ok(())
@@ -467,6 +472,10 @@ impl<T> WorkerPool<T> {
                 PendingMemoryAction::Recycle => CompletionAction::Recycle,
                 PendingMemoryAction::Retire => CompletionAction::Retire,
             }
+        } else if slot.host_recycle_pending {
+            slot.host_recycle_pending = false;
+            slot.status.state = WorkerState::Stopping;
+            CompletionAction::Recycle
         } else if draining && queue_empty {
             slot.status.state = WorkerState::Draining;
             CompletionAction::Stop
@@ -507,6 +516,33 @@ impl<T> WorkerPool<T> {
         exit: WorkerExit,
     ) -> Result<ExitAction, PoolError> {
         self.record_worker_exit(worker, exit, false)
+    }
+
+    /// Marks the exact leased worker for replacement once its request completes.
+    ///
+    /// Nothing is stopped here: [`Self::complete`] consumes the mark and returns
+    /// [`CompletionAction::Recycle`], so the request that asked still finishes
+    /// on the worker it is running on. A memory retirement pending on the same
+    /// slot takes precedence when the request completes.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoolError::UnknownSlot`] — the identity names no configured slot.
+    /// - [`PoolError::InvalidWorkerIdentity`] — the generation or PID does
+    ///   not match the slot.
+    /// - [`PoolError::InvalidRequest`] — the slot is not leased, or
+    ///   `request_id` does not own the active lease.
+    pub(crate) fn recycle_after_request(
+        &mut self,
+        worker: WorkerIdentity,
+        request_id: u64,
+    ) -> Result<(), PoolError> {
+        let slot = self.slot_mut(worker.slot_id())?;
+
+        validate_lease(slot, worker, request_id)?;
+        slot.host_recycle_pending = true;
+
+        Ok(())
     }
 
     pub(crate) fn cleanup_pending(
@@ -629,6 +665,7 @@ impl<T> WorkerPool<T> {
         slot.requests_in_generation = 0;
         slot.memory_recycle_pending = None;
         slot.configuration_recycle_pending = false;
+        slot.host_recycle_pending = false;
         let preserve_memory_streak = slot.memory_recycle_triggered
             && matches!(exit, WorkerExit::Recycle | WorkerExit::Retired);
         slot.memory_recycle_triggered = false;
@@ -1553,5 +1590,162 @@ mod tests {
             .expect("confirmed reap");
         assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
         assert!(!pool.has_owned_workers());
+    }
+
+    fn never_restart_config() -> PoolConfig {
+        PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .queue(NonZeroU32::MIN)
+            .max_requests(NonZeroU32::new(10).expect("max requests"))
+            .request_timeout(Duration::from_secs(1))
+            .startup_timeout(Duration::from_secs(2))
+            .shutdown_grace(Duration::from_secs(1))
+            .restart(RestartPolicy::Never)
+            .build()
+            .expect("pool config")
+    }
+
+    fn lease(pool: &mut WorkerPool<&'static str>, request_id: u64) {
+        pool.admit(Job {
+            request_id,
+            payload: "job",
+        })
+        .expect("job");
+        pool.lease_next(0).expect("lease").expect("job");
+    }
+
+    #[test]
+    fn a_host_recycle_mark_is_consumed_at_completion_and_restarts_under_never() {
+        let mut pool = WorkerPool::from_fixed(never_restart_config()).expect("fixed pool");
+        let identity = ready(&mut pool);
+        lease(&mut pool, 7);
+
+        pool.recycle_after_request(identity, 7)
+            .expect("recycle mark");
+
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Leased,
+            "the mark stops nothing while the request runs"
+        );
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.status().next().expect("slot").state,
+            WorkerState::Stopping
+        );
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Recycle),
+            Ok(ExitAction::Restart {
+                generation: NonZeroU64::new(2).expect("generation")
+            }),
+            "a recycle restarts even when the restart policy is never"
+        );
+    }
+
+    #[test]
+    fn a_host_recycle_mark_requires_the_exact_leased_worker_and_request() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        let stale = WorkerIdentity::new(0, NonZeroU64::new(2).expect("generation"), identity.pid());
+
+        assert_eq!(
+            pool.recycle_after_request(identity, 7),
+            Err(PoolError::InvalidRequest),
+            "an idle worker holds no lease"
+        );
+
+        lease(&mut pool, 7);
+
+        assert_eq!(
+            pool.recycle_after_request(stale, 7),
+            Err(PoolError::InvalidWorkerIdentity)
+        );
+        assert_eq!(
+            pool.recycle_after_request(identity, 8),
+            Err(PoolError::InvalidRequest)
+        );
+        assert_eq!(
+            pool.recycle_after_request(
+                WorkerIdentity::new(5, identity.generation(), identity.pid()),
+                7
+            ),
+            Err(PoolError::UnknownSlot)
+        );
+        assert_eq!(
+            pool.complete(identity, 7),
+            Ok(CompletionAction::Reuse),
+            "a refused mark leaves no flag behind"
+        );
+    }
+
+    #[test]
+    fn a_host_recycle_mark_does_not_survive_the_worker_it_named() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        lease(&mut pool, 7);
+        pool.recycle_after_request(identity, 7)
+            .expect("recycle mark");
+
+        let ExitAction::Restart { generation } = pool
+            .worker_exited(identity, WorkerExit::Crash)
+            .expect("crash exit")
+        else {
+            panic!("on-crash policy restarts a crash");
+        };
+        let replacement = WorkerIdentity::new(0, generation, NonZeroU32::new(43).expect("pid"));
+
+        pool.mark_ready(replacement).expect("replacement ready");
+        lease(&mut pool, 8);
+
+        assert_eq!(pool.complete(replacement, 8), Ok(CompletionAction::Reuse));
+    }
+
+    #[test]
+    fn a_host_recycle_mark_under_drain_completes_and_leaves_the_slot_dead() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let identity = ready(&mut pool);
+        lease(&mut pool, 7);
+        pool.recycle_after_request(identity, 7)
+            .expect("recycle mark");
+        pool.request_shutdown(ShutdownRequest::graceful(None, None, None).expect("shutdown"))
+            .expect("shutdown");
+
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Recycle));
+        assert_eq!(
+            pool.worker_exited(identity, WorkerExit::Recycle),
+            Ok(ExitAction::Stop),
+            "a drain with no queued work has nothing to restart for"
+        );
+        assert_eq!(pool.status().next().expect("slot").state, WorkerState::Dead);
+    }
+
+    #[test]
+    fn a_pending_memory_retirement_beats_the_host_recycle_mark() {
+        let mut pool = WorkerPool::from_fixed(config(10)).expect("fixed pool");
+        let mut identity = ready(&mut pool);
+
+        for generation in 1..=2 {
+            assert_eq!(
+                pool.worker_memory_exceeded(identity),
+                Ok(MemoryAction::Recycle)
+            );
+            let ExitAction::Restart { generation: next } = pool
+                .worker_exited(identity, WorkerExit::Recycle)
+                .expect("recycle exit")
+            else {
+                panic!("recycle should restart");
+            };
+            identity = WorkerIdentity::new(0, next, NonZeroU32::new(42 + generation).expect("pid"));
+            pool.mark_ready(identity).expect("replacement ready");
+        }
+
+        lease(&mut pool, 7);
+        assert_eq!(
+            pool.worker_memory_exceeded(identity),
+            Ok(MemoryAction::Deferred)
+        );
+        pool.recycle_after_request(identity, 7)
+            .expect("recycle mark");
+
+        assert_eq!(pool.complete(identity, 7), Ok(CompletionAction::Retire));
     }
 }

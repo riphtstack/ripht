@@ -3,8 +3,9 @@
 //! [`ResponseSequence`] enforces per-request frame ordering
 //! (head → body/flush → response end or abort → at most one trace → request
 //! done) and exact request and worker identity on every frame. A host request
-//! is never part of that ordering: this host does not answer them, so the
-//! sequence refuses one at every phase.
+//! is not part of that ordering: it may fall between any two frames of its
+//! request before request done and leaves the phase where it was. The worker
+//! transport answers it and never forwards it, so no adapter sees one.
 
 use ripht_php_protocol::{ProtocolError, WorkerIdentity, WorkerResponseFrame};
 
@@ -56,8 +57,10 @@ impl ResponseSequence {
     /// Validates and applies the next response frame, returning the phase it
     /// leaves the sequence in.
     ///
-    /// A trace or trace-selection refusal returns the phase unchanged; every
-    /// other accepted frame advances it. A host request is never accepted.
+    /// A trace, a trace-selection refusal, or a host request returns the phase
+    /// unchanged; every other accepted frame advances it. A host request is
+    /// accepted in every phase before `Complete`, any number of times, and
+    /// does not use up the single trace or trace-refusal slot.
     ///
     /// # Errors
     ///
@@ -66,9 +69,8 @@ impl ResponseSequence {
     /// - [`ProtocolError::WorkerIdentity`] — the frame came from a different
     ///   worker generation.
     /// - [`ProtocolError::FrameOrder`] — the frame kind is not valid at the
-    ///   current sequence phase.
-    /// - [`ProtocolError::UnsupportedFrame`] — the frame is a host request,
-    ///   which this host does not answer.
+    ///   current sequence phase, including a host request after the request
+    ///   is complete.
     pub(crate) fn accept(
         &mut self,
         frame: &WorkerResponseFrame,
@@ -88,12 +90,14 @@ impl ResponseSequence {
         }
 
         self.phase = match (self.phase, frame) {
-            // Refused at every phase, and before any phase-specific arm: a
-            // worker that sends one is blocked waiting for a reply this host
-            // never writes, so the typed error retires it rather than leaving
-            // the request to run out its deadline.
-            (_, WorkerResponseFrame::HostRequest { .. }) => {
-                return Err(ProtocolError::UnsupportedFrame { kind: frame.kind() });
+            // The worker is blocked in a native call until the transport
+            // replies, so a host request is legal anywhere before the request
+            // is complete. It neither advances nor rewinds the sequence. After
+            // `Complete` it falls through to the order error below.
+            (phase, WorkerResponseFrame::HostRequest { .. })
+                if phase != ResponsePhase::Complete =>
+            {
+                phase
             }
             (ResponsePhase::AwaitingHead, WorkerResponseFrame::TraceSelectionRefused { .. })
                 if !self.trace_refused =>
@@ -204,60 +208,131 @@ mod tests {
         }
     }
 
-    /// One sequence per phase, each driven there by legal frames. The refusal
-    /// must not move the sequence.
-    #[test]
-    fn a_host_request_is_refused_at_every_phase_and_leaves_the_phase_alone() {
-        let end = WorkerResponseFrame::ResponseEnd {
-            request_id: 7,
+    fn end_frame(request_id: u64) -> WorkerResponseFrame {
+        WorkerResponseFrame::ResponseEnd {
+            request_id,
             identity: identity(),
             shutdown: None,
-        };
-        let done = WorkerResponseFrame::RequestDone {
-            request_id: 7,
+        }
+    }
+
+    fn abort_frame(request_id: u64) -> WorkerResponseFrame {
+        WorkerResponseFrame::ResponseAbort {
+            request_id,
+            identity: identity(),
+            reason: ripht_php_protocol::WorkerAbortReason::HostAbort,
+        }
+    }
+
+    fn done_frame(request_id: u64) -> WorkerResponseFrame {
+        WorkerResponseFrame::RequestDone {
+            request_id,
             identity: identity(),
             report: WorkerExecutionReport::success(200),
             shutdown: None,
-        };
-        let abort = WorkerResponseFrame::ResponseAbort {
-            request_id: 7,
-            identity: identity(),
-            reason: ripht_php_protocol::WorkerAbortReason::HostAbort,
-        };
-        let phases: [(ResponsePhase, &[&WorkerResponseFrame]); 5] = [
-            (ResponsePhase::AwaitingHead, &[]),
-            (ResponsePhase::Streaming, &[]),
-            (ResponsePhase::ResponseEnded, &[&end]),
-            (ResponsePhase::ResponseAborted, &[&abort]),
-            (ResponsePhase::Complete, &[&end, &done]),
+        }
+    }
+
+    /// One sequence per open phase, each driven there by legal frames. The host
+    /// request must be accepted and must not move the sequence.
+    #[test]
+    fn a_host_request_is_accepted_in_every_open_phase_and_leaves_the_phase_alone() {
+        let phases: [(ResponsePhase, Vec<WorkerResponseFrame>); 4] = [
+            (ResponsePhase::AwaitingHead, vec![]),
+            (ResponsePhase::Streaming, vec![head(7)]),
+            (ResponsePhase::ResponseEnded, vec![head(7), end_frame(7)]),
+            (
+                ResponsePhase::ResponseAborted,
+                vec![head(7), abort_frame(7)],
+            ),
         ];
-        let start = head(7);
 
         for (phase, frames) in phases {
             let mut sequence = ResponseSequence::new(7, identity());
 
-            if phase != ResponsePhase::AwaitingHead {
-                sequence.accept(&start).expect("response head");
-            }
-            for frame in frames {
+            for frame in &frames {
                 sequence.accept(frame).expect("legal frame");
             }
             assert_eq!(sequence.phase, phase);
 
-            assert!(matches!(
-                sequence.accept(&host_request(7)),
-                Err(ProtocolError::UnsupportedFrame {
-                    kind: "host_request"
-                })
-            ));
-            assert_eq!(sequence.phase, phase, "a refused frame must not advance");
+            for _ in 0..3 {
+                assert_eq!(
+                    sequence
+                        .accept(&host_request(7))
+                        .expect("a host request is legal before completion"),
+                    phase
+                );
+                assert_eq!(sequence.phase, phase, "a host request must not advance");
+            }
+            assert!(!sequence.is_reusable());
         }
+    }
+
+    /// Once the worker reports the request complete no frame is legal, and the
+    /// host request reports the same order fault as any other late frame.
+    #[test]
+    fn a_host_request_after_request_done_is_out_of_sequence() {
+        let mut sequence = ResponseSequence::new(7, identity());
+
+        for frame in [head(7), end_frame(7), done_frame(7)] {
+            sequence.accept(&frame).expect("legal frame");
+        }
+        assert_eq!(sequence.phase, ResponsePhase::Complete);
+
+        assert!(matches!(
+            sequence.accept(&host_request(7)),
+            Err(ProtocolError::FrameOrder {
+                expected: "no_more_frames",
+                actual: "host_request"
+            })
+        ));
+        assert_eq!(sequence.phase, ResponsePhase::Complete);
+    }
+
+    /// A host request uses up neither the one trace-selection refusal nor the
+    /// one call tree, so a request that asks the host something can still
+    /// carry both.
+    #[test]
+    fn a_host_request_leaves_the_single_trace_slots_free() {
+        let mut sequence = ResponseSequence::new(7, identity());
+
+        sequence
+            .accept(&host_request(7))
+            .expect("host request before the head");
+        assert_eq!(
+            sequence.accept(&trace_refusal(7)).expect("trace refusal"),
+            ResponsePhase::AwaitingHead
+        );
+        assert!(matches!(
+            sequence.accept(&trace_refusal(7)),
+            Err(ProtocolError::FrameOrder { .. })
+        ));
+
+        sequence.accept(&head(7)).expect("head");
+        sequence.accept(&end_frame(7)).expect("response end");
+        sequence
+            .accept(&host_request(7))
+            .expect("host request after the response");
+        assert_eq!(
+            sequence.accept(&trace(7)).expect("the call tree"),
+            ResponsePhase::ResponseEnded
+        );
+        sequence
+            .accept(&host_request(7))
+            .expect("host request after the call tree");
+        assert!(matches!(
+            sequence.accept(&trace(7)),
+            Err(ProtocolError::FrameOrder { .. })
+        ));
+
+        sequence.accept(&done_frame(7)).expect("request done");
+        assert!(sequence.is_reusable());
     }
 
     /// Identity is checked before the frame kind, so a host request from the
     /// wrong request or generation reports the identity fault.
     #[test]
-    fn a_host_request_for_another_request_reports_the_identity_fault() {
+    fn a_host_request_for_another_request_or_worker_reports_the_identity_fault() {
         let mut sequence = ResponseSequence::new(7, identity());
 
         assert!(matches!(
@@ -266,6 +341,22 @@ mod tests {
                 expected: 7,
                 actual: 8
             })
+        ));
+
+        let other_worker = WorkerResponseFrame::HostRequest {
+            request_id: 7,
+            identity: WorkerIdentity::new(
+                0,
+                NonZeroU64::new(1).expect("generation"),
+                NonZeroU32::new(99).expect("pid"),
+            ),
+            call_id: 1,
+            request: HostRequestKind::Status,
+        };
+
+        assert!(matches!(
+            sequence.accept(&other_worker),
+            Err(ProtocolError::WorkerIdentity { .. })
         ));
     }
 

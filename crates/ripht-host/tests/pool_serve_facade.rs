@@ -13,6 +13,7 @@ use ripht_host::{
     ServeError, ServeMode, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
     TraceSelection, WorkerCommand, WorkerCount,
 };
+use ripht_php_worker::HostDecision;
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
@@ -54,6 +55,28 @@ fn command(marker: &Path) -> WorkerCommand {
         .arg("--worker")
         .arg("normal")
         .arg(marker.to_string_lossy())
+}
+
+fn host_request_command(marker: &Path) -> WorkerCommand {
+    WorkerCommand::new(PathBuf::from(env!("CARGO_BIN_EXE_ripht-host-smoke")))
+        .expect("absolute smoke command")
+        .arg("--worker")
+        .arg("host-request")
+        .arg(marker.to_string_lossy())
+}
+
+/// A grace long enough that the request which asks to drain finishes inside it;
+/// a drain from PHP uses the pool's grace as its soft deadline.
+fn drain_config() -> PoolConfig {
+    PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .queue(NonZeroU32::MIN)
+        .max_requests(NonZeroU32::new(10).expect("request limit"))
+        .request_timeout(Duration::from_secs(5))
+        .startup_timeout(Duration::from_secs(5))
+        .shutdown_grace(Duration::from_secs(5))
+        .restart(RestartPolicy::OnCrash)
+        .build()
+        .expect("pool config")
 }
 
 fn config() -> PoolConfig {
@@ -172,6 +195,67 @@ async fn control_stops_listener_and_reaps_workers() {
     let outcome = server.wait().await.expect("shutdown");
 
     assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_all_reaped(&marker);
+}
+
+/// PHP asks the host to drain twice inside one request. The first starts the
+/// graceful shutdown, the second is answered with the first outcome, the
+/// request itself finishes, and then the listener is gone and every worker is
+/// reaped.
+#[tokio::test]
+async fn a_php_drain_request_stops_the_listener_and_reaps_the_workers() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        drain_config(),
+        vec![host_request_command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .start()
+    .await
+    .expect("running server");
+    let address = server.local_address();
+    let control = server.control();
+    let started = std::time::Instant::now();
+
+    let (status, body) = http_get(address, "/host-request/drain-twice").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_str::<Vec<HostDecision>>(&body).expect("decisions"),
+        [HostDecision::Accepted, HostDecision::Accepted],
+        "the repeat returns the first outcome"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "the drain did not wait out its grace"
+    );
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::net::TcpStream::connect(address).await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("listener stop deadline");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), server.wait())
+        .await
+        .expect("server shutdown deadline")
+        .expect("server shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_eq!(
+        control.snapshot().expect("terminal snapshot").phase(),
+        ShutdownPhase::Stopped
+    );
     assert_all_reaped(&marker);
 }
 

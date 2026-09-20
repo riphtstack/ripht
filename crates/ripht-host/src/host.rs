@@ -273,10 +273,10 @@ pub enum PhpResponseEvent {
 impl PhpResponseEvent {
     /// Projects one validated worker frame onto the adapter's event type.
     ///
-    /// A host request has no event: nothing in this host answers one, and the
-    /// worker transport refuses it before any frame reaches an adapter. The
-    /// arm returns the same typed error rather than panicking, so a frame that
-    /// arrived here anyway fails the request instead of the process.
+    /// A host request has no event: the worker transport answers it and never
+    /// forwards it, so no frame that reaches an adapter is one. The arm returns
+    /// a typed error rather than panicking, so a frame that arrived here anyway
+    /// fails the request instead of the process.
     fn from_frame(frame: &WorkerResponseFrame) -> Result<Self, ProtocolError> {
         Ok(match frame {
             WorkerResponseFrame::TraceSelectionRefused { .. } => {
@@ -490,6 +490,7 @@ pub struct HostRuntime<I, P> {
     resolver: ServeResolver,
     admission: mpsc::UnboundedSender<AdmissionCommand<P>>,
     server_control: ServerControl,
+    host_port: HostRequestPort,
     capacity: Arc<AdmissionCapacity>,
     request_timeout: Duration,
     frame_limit: usize,
@@ -746,6 +747,7 @@ where
         let (facts, startup_facts) = fact_channel(fact_capacity)
             .expect("the fixed host fact capacity is a supported power of two");
         let request_timeout = config.request_timeout();
+        let shutdown_grace = config.shutdown_grace();
         let (admission, admission_rx) = mpsc::unbounded_channel();
         let (maintenance, maintenance_rx) = MaintenanceWake::channel();
         let background_failures = BackgroundFailures::new(maintenance.clone());
@@ -770,17 +772,20 @@ where
         ready_rx
             .await
             .map_err(|_| RuntimeError::SupervisorClosed)??;
+        let server_control = ServerControl {
+            control,
+            status,
+            facts: facts.clone(),
+            listener_stop: Arc::new(Mutex::new(None)),
+        };
+        let host_port = server_control.host_request_port(shutdown_grace);
 
         Ok((
             Self {
                 resolver,
                 admission,
-                server_control: ServerControl {
-                    control,
-                    status,
-                    facts: facts.clone(),
-                    listener_stop: Arc::new(Mutex::new(None)),
-                },
+                server_control,
+                host_port,
                 capacity,
                 request_timeout,
                 frame_limit: DEFAULT_FRAME_LIMIT,
@@ -928,6 +933,7 @@ where
                 cancelled: cancel_rx,
                 completion: completion_tx,
                 worker_control: worker_control_tx,
+                host_port: Some(self.host_port.clone()),
                 observer: ObserverLease::new(observer.clone()),
                 _permit: reservation.permit,
                 deadline: reservation.deadline,
@@ -1061,15 +1067,26 @@ impl ServerControl {
     }
 
     pub(crate) fn stop_listener(&self, reason: ListenerStopReason) {
-        let stop = self
-            .listener_stop
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(stop) = stop {
-            let _ = stop.listener.send(());
-            let _ = stop.supervisor.send(reason);
-        }
+        stop_listener(&self.listener_stop, reason);
+    }
+
+    /// Builds the port that answers this host's worker-initiated requests.
+    ///
+    /// The port holds only weak handles to the control channel and the
+    /// listener stop. A strong sender in a port would keep the supervisor's
+    /// control channel open for as long as a queued request lives, and the
+    /// supervisor treats a closed channel as the signal that no handle can ask
+    /// it for cleanup any more.
+    ///
+    /// `grace` is the pool's shutdown grace; a drain requested through the
+    /// port uses it as the soft deadline and twice it as the hard deadline.
+    pub(crate) fn host_request_port(&self, grace: Duration) -> HostRequestPort {
+        HostRequestPort::new(
+            &self.control,
+            &self.listener_stop,
+            self.status.clone(),
+            grace,
+        )
     }
 
     /// Replaces the trace selection applied at every worker's next request.
@@ -1128,32 +1145,7 @@ impl ServerControl {
         &self,
         request: ShutdownRequest,
     ) -> Result<ControlSnapshot, RuntimeError> {
-        self.stop_listener(ListenerStopReason::Control);
-
-        let (result_tx, result_rx) = oneshot::channel();
-        let control = self.control.clone();
-        let (completion_tx, completion_rx) = oneshot::channel();
-        tokio::spawn(async move {
-            let result = async {
-                control
-                    .send(ControlCommand::RequestShutdown {
-                        request,
-                        result: result_tx,
-                    })
-                    .await
-                    .map_err(|_| RuntimeError::SupervisorClosed)?;
-
-                result_rx
-                    .await
-                    .map_err(|_| RuntimeError::SupervisorClosed)?
-            }
-            .await;
-            let _ = completion_tx.send(result);
-        });
-
-        completion_rx
-            .await
-            .map_err(|_| RuntimeError::SupervisorClosed)?
+        begin_shutdown(self.control.clone(), &self.listener_stop, request).await
     }
 
     /// Waits until all exact child processes are reaped.
@@ -1188,6 +1180,55 @@ impl ServerControl {
         self.request_shutdown(request).await?;
         self.wait_stopped().await
     }
+}
+
+fn stop_listener(listener_stop: &Mutex<Option<ListenerStop>>, reason: ListenerStopReason) {
+    let stop = listener_stop
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    if let Some(stop) = stop {
+        let _ = stop.listener.send(());
+        let _ = stop.supervisor.send(reason);
+    }
+}
+
+/// Stops listener acceptance, then asks the supervisor to begin or tighten
+/// shutdown and waits for its verdict.
+///
+/// The listener stops first and unconditionally, so a supervisor whose control
+/// channel is congested still stops accepting connections. The send runs in a
+/// detached task: a caller that gives up waiting does not withdraw the command.
+async fn begin_shutdown(
+    control: mpsc::Sender<ControlCommand>,
+    listener_stop: &Mutex<Option<ListenerStop>>,
+    request: ShutdownRequest,
+) -> Result<ControlSnapshot, RuntimeError> {
+    stop_listener(listener_stop, ListenerStopReason::Control);
+
+    let (result_tx, result_rx) = oneshot::channel();
+    let (completion_tx, completion_rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = async {
+            control
+                .send(ControlCommand::RequestShutdown {
+                    request,
+                    result: result_tx,
+                })
+                .await
+                .map_err(|_| RuntimeError::SupervisorClosed)?;
+
+            result_rx
+                .await
+                .map_err(|_| RuntimeError::SupervisorClosed)?
+        }
+        .await;
+        let _ = completion_tx.send(result);
+    });
+
+    completion_rx
+        .await
+        .map_err(|_| RuntimeError::SupervisorClosed)?
 }
 
 fn validate_payload_size<T: Serialize + ?Sized>(
@@ -1368,6 +1409,9 @@ struct Work<P> {
     cancelled: watch::Receiver<bool>,
     completion: oneshot::Sender<Result<(), RuntimeError>>,
     worker_control: Option<oneshot::Sender<WorkerRequestControl>>,
+    /// Answers the worker's host requests; a request without one is refused
+    /// with `NotSupported`.
+    host_port: Option<HostRequestPort>,
     observer: ObserverLease,
     _permit: AdmissionPermit,
     deadline: tokio::time::Instant,
@@ -1394,9 +1438,11 @@ impl ShutdownCompletion {
     }
 }
 
+mod request_port;
 mod slot;
 mod supervisor;
 
+pub(crate) use request_port::HostRequestPort;
 use supervisor::{ControlCommand, Supervisor, run_supervisor};
 
 #[cfg(test)]

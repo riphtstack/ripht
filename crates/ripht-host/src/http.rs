@@ -832,9 +832,10 @@ where
             WorkerResponseFrame::ResponseAbort { .. } => {
                 return Err(BufferedResponseError::Aborted);
             }
-            // `HostRequest` never survives `ResponseSequence`, and `emit` above
-            // has already refused it; the arm keeps the match exhaustive and
-            // fails the response like any other out-of-sequence frame.
+            // The worker transport answers a `HostRequest` and never forwards
+            // it, and `emit` above refuses one that arrives anyway; the arm
+            // keeps the match exhaustive and fails the response like any other
+            // out-of-sequence frame.
             WorkerResponseFrame::Head { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::RequestDone { .. } => {
@@ -968,8 +969,9 @@ async fn pump_streaming_response<A>(
                     .await;
                 break;
             }
-            // As in the buffered path, `HostRequest` is refused before this
-            // match; it is listed so a new frame kind cannot fall through.
+            // As in the buffered path, the worker transport consumes a
+            // `HostRequest` before any frame reaches this match; it is listed
+            // so a new frame kind cannot fall through.
             WorkerResponseFrame::Head { .. }
             | WorkerResponseFrame::HostRequest { .. }
             | WorkerResponseFrame::RequestDone { .. } => {

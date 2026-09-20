@@ -239,14 +239,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             None
         };
 
-        if path == "/host-request" {
+        // The worker side of a native function that asks the host something: one
+        // request per step, each answered by a reply the worker waits for. The
+        // decisions come back as the response body, in the order they were asked.
+        if mode == "host-request"
+            && let Some(script) = path.strip_prefix("/host-request/")
+        {
+            let requests: &[HostRequestKind] = match script {
+                "status" => &[HostRequestKind::Status],
+                "drain" => &[HostRequestKind::Drain],
+                "drain-twice" => &[HostRequestKind::Drain, HostRequestKind::Drain],
+                "recycle" => &[HostRequestKind::RecycleWorker],
+                other => return Err(format!("unknown host request script: {other}").into()),
+            };
+            let mut decisions = Vec::new();
+
+            for (index, request) in requests.iter().enumerate() {
+                let call_id = index as u64 + 1;
+
+                write_frame(
+                    &mut output,
+                    &WorkerResponseFrame::HostRequest {
+                        request_id,
+                        identity,
+                        call_id,
+                        request: *request,
+                    },
+                )?;
+
+                let reply = read_frame::<WorkerInputFrame<SmokePayload>>(&mut input)?
+                    .ok_or("missing host reply")?;
+                let WorkerInputFrame::HostReply {
+                    request_id: reply_request,
+                    identity: reply_identity,
+                    call_id: reply_call,
+                    decision,
+                } = reply
+                else {
+                    return Err("worker received a request while awaiting a host reply".into());
+                };
+
+                if reply_request != request_id
+                    || reply_identity != identity
+                    || reply_call != call_id
+                {
+                    return Err("host reply identity mismatch".into());
+                }
+
+                decisions.push(decision);
+            }
+
             write_frame(
                 &mut output,
-                &WorkerResponseFrame::HostRequest {
+                &WorkerResponseFrame::Head {
                     request_id,
                     identity,
-                    call_id: 1,
-                    request: HostRequestKind::Status,
+                    status: 200,
+                    headers: vec![("content-type".to_string(), "application/json".to_string())],
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::Body {
+                    request_id,
+                    identity,
+                    bytes: serde_json::to_vec(&decisions)?,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::ResponseEnd {
+                    request_id,
+                    identity,
+                    shutdown: None,
+                },
+            )?;
+            write_frame(
+                &mut output,
+                &WorkerResponseFrame::RequestDone {
+                    request_id,
+                    identity,
+                    report: WorkerExecutionReport::success(200),
+                    shutdown: None,
                 },
             )?;
 

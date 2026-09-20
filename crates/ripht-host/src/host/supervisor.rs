@@ -50,10 +50,10 @@ use crate::worker_memory::{
 };
 use crate::{
     CompletionAction, ControlSnapshot, ExitAction, FactPublisher, HostFact, HostSnapshot,
-    HostSnapshotCursor, HostSnapshotUnavailable, Job, Lease, PoolConfig, ShutdownPhase,
+    HostSnapshotCursor, HostSnapshotUnavailable, Job, Lease, PoolConfig, PoolError, ShutdownPhase,
     ShutdownRequest, WorkerExit, WorkerPool, WorkerState,
 };
-use ripht_php_protocol::WorkerIdentity;
+use ripht_php_protocol::{HostDecision, HostRefusal, WorkerIdentity};
 
 // Retry cadence for stopping a worker that still holds a retained exit —
 // the slot must confirm the reap before shutdown can complete.
@@ -94,6 +94,17 @@ pub(super) enum ControlCommand {
         result: oneshot::Sender<Result<ControlSnapshot, RuntimeError>>,
     },
     WaitStopped(oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>),
+    /// A running request asks to replace the worker it is running on.
+    ///
+    /// Handled without an await: the reducer only sets a flag on the pool, and
+    /// the worker is stopped after the request completes, by the same path as
+    /// any other recycle. `identity` and `request_id` come from the leased
+    /// request's validated frames, never from PHP.
+    RecycleWorker {
+        request_id: u64,
+        identity: WorkerIdentity,
+        result: oneshot::Sender<HostDecision>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -652,7 +663,48 @@ where
                     self.shutdown_waiters.push(waiter);
                 }
             }
+            Some(ControlCommand::RecycleWorker {
+                request_id,
+                identity,
+                result,
+            }) => {
+                let decision = self.recycle_own_worker(identity, request_id);
+                let _ = result.send(decision);
+            }
             None => self.control_open = false,
+        }
+    }
+
+    /// Marks the worker that runs `request_id` for replacement at completion.
+    ///
+    /// Synchronous by construction. The slot that owns this worker is busy
+    /// running the request that asked, so nothing here may wait on it: the pool
+    /// records a flag, and the request's completion turns it into the ordinary
+    /// recycle stop.
+    fn recycle_own_worker(&mut self, identity: WorkerIdentity, request_id: u64) -> HostDecision {
+        match self.pool.control_snapshot().phase {
+            ShutdownPhase::Running | ShutdownPhase::Draining => {}
+            ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
+                return HostDecision::Refused {
+                    reason: HostRefusal::ShuttingDown,
+                };
+            }
+        }
+
+        match self.pool.recycle_after_request(identity, request_id) {
+            Ok(()) => HostDecision::Accepted,
+            Err(
+                PoolError::UnknownSlot
+                | PoolError::InvalidWorkerIdentity
+                | PoolError::InvalidRequest,
+            ) => HostDecision::Refused {
+                reason: HostRefusal::StaleIdentity,
+            },
+            Err(PoolError::InvalidState | PoolError::GenerationExhausted) => {
+                HostDecision::Refused {
+                    reason: HostRefusal::Rejected,
+                }
+            }
         }
     }
 

@@ -31,12 +31,14 @@ use tokio::sync::Semaphore;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use crate::TimeoutPhase;
+use crate::host::HostRequestPort;
 use crate::http::AcceptedSocketFacts;
 use crate::process::{ProcessSignal, ProcessTopology};
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 use ripht_php_protocol::{
-    DEFAULT_FRAME_LIMIT, ProtocolError, TraceSelectionRefusal, WORKER_APPLICATION_STDOUT_FD,
+    DEFAULT_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostDecision,
+    HostRefusal, ProtocolError, TraceSelectionRefusal, WORKER_APPLICATION_STDOUT_FD,
     WorkerControlAction, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
     WorkerResponseFrame, WorkerRuntimeIdentity,
 };
@@ -759,6 +761,33 @@ impl WorkerInputWriter {
             .map_err(|_| RuntimeError::InputWriterClosed)?
     }
 
+    /// Writes one host reply to the worker that owns the active request.
+    ///
+    /// The frame is encoded into a single buffer here and written whole by the
+    /// input owner, so it cannot interleave with a control or request frame.
+    async fn host_reply(
+        &self,
+        request_id: u64,
+        identity: WorkerIdentity,
+        call_id: u64,
+        decision: HostDecision,
+    ) -> Result<(), RuntimeError> {
+        let bytes = encode_host_reply(request_id, identity, call_id, decision)?;
+        let (result, response) = oneshot::channel();
+
+        self.send(WorkerInputCommand::HostReply {
+            request_id,
+            identity,
+            bytes,
+            result,
+        })
+        .await?;
+
+        response
+            .await
+            .map_err(|_| RuntimeError::InputWriterClosed)?
+    }
+
     async fn configure(&self, bytes: Vec<u8>) -> Result<(), RuntimeError> {
         let (result, response) = oneshot::channel();
 
@@ -832,6 +861,12 @@ enum WorkerInputCommand {
         bytes: Vec<u8>,
         result: oneshot::Sender<Result<(), RuntimeError>>,
     },
+    HostReply {
+        request_id: u64,
+        identity: WorkerIdentity,
+        bytes: Vec<u8>,
+        result: oneshot::Sender<Result<(), RuntimeError>>,
+    },
     Configure {
         bytes: Vec<u8>,
         result: oneshot::Sender<Result<(), RuntimeError>>,
@@ -874,6 +909,12 @@ async fn run_worker_input(mut stdin: ChildStdin, mut commands: mpsc::Receiver<Wo
                 let _ = result.send(Ok(()));
             }
             WorkerInputCommand::Control {
+                request_id,
+                identity,
+                bytes,
+                result,
+            }
+            | WorkerInputCommand::HostReply {
                 request_id,
                 identity,
                 bytes,
@@ -955,6 +996,16 @@ impl WorkerRequestControl {
             .control(self.request_id, self.identity, action)
             .await
     }
+}
+
+/// Where [`ChildWorker::execute`] delivers what a request's worker produces.
+pub(crate) struct RequestSinks<'a> {
+    /// Receives each validated response frame.
+    pub(crate) frames: mpsc::Sender<WorkerResponseFrame>,
+    /// Receives the request-bound control handle once the request is written.
+    pub(crate) control: Option<oneshot::Sender<WorkerRequestControl>>,
+    /// Answers the worker's host requests; `None` refuses them as unsupported.
+    pub(crate) host_port: Option<&'a HostRequestPort>,
 }
 
 pub(crate) struct SpawnFailure {
@@ -1209,15 +1260,25 @@ impl ChildWorker {
     }
 
     /// Executes one request and forwards each validated frame to the caller.
+    ///
+    /// A worker-initiated host request is not forwarded. It is answered on the
+    /// spot, through `sinks.host_port` when the request has one and with
+    /// [`HostRefusal::NotSupported`] otherwise, and the worker's next frame is
+    /// read only after the reply is written. Reading stays in this loop, so
+    /// the wait is inside the request deadline and the cancellation select.
     pub(crate) async fn execute<T: Serialize + Sync + ?Sized>(
         &mut self,
         request_id: u64,
         payload: &T,
         deadline: tokio::time::Instant,
         mut cancelled: watch::Receiver<bool>,
-        frames: mpsc::Sender<WorkerResponseFrame>,
-        control: Option<oneshot::Sender<WorkerRequestControl>>,
+        sinks: RequestSinks<'_>,
     ) -> Result<(), RuntimeError> {
+        let RequestSinks {
+            frames,
+            control,
+            host_port,
+        } = sinks;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let request =
             WorkerInputFrame::request(request_id, self.identity, Some(remaining), payload);
@@ -1240,10 +1301,35 @@ impl ChildWorker {
             }
             let mut sequence = ResponseSequence::new(request_id, self.identity);
             while !sequence.is_reusable() {
-                let frame = read_required(&mut self.stdout).await?;
+                let frame = read_response_frame(&mut self.stdout).await?;
                 sequence
                     .accept(&frame)
                     .map_err(RuntimeError::from_wire_protocol)?;
+
+                if let WorkerResponseFrame::HostRequest {
+                    call_id, request, ..
+                } = &frame
+                {
+                    // `accept` has matched the frame's request and worker
+                    // identity against this lease, so the port receives the
+                    // lease's own values and nothing the worker chose except
+                    // `call_id`, which is only echoed back.
+                    let decision = match host_port {
+                        Some(port) => {
+                            port.answer(request_id, self.identity, *request, deadline)
+                                .await
+                        }
+                        None => HostDecision::Refused {
+                            reason: HostRefusal::NotSupported,
+                        },
+                    };
+
+                    self.input
+                        .host_reply(request_id, self.identity, *call_id, decision)
+                        .await?;
+
+                    continue;
+                }
 
                 if let WorkerResponseFrame::TraceSelectionRefused {
                     request_id: refusal_request,
@@ -1905,6 +1991,28 @@ fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
     Ok(bytes)
 }
 
+fn encode_host_reply(
+    request_id: u64,
+    identity: WorkerIdentity,
+    call_id: u64,
+    decision: HostDecision,
+) -> Result<Vec<u8>, RuntimeError> {
+    let bytes = encode_frame(&WorkerInputFrame::<()>::host_reply(
+        request_id, identity, call_id, decision,
+    ))?;
+
+    if bytes.len() > HOST_REPLY_FRAME_LIMIT {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length: bytes.len(),
+                limit: HOST_REPLY_FRAME_LIMIT,
+            },
+        ));
+    }
+
+    Ok(bytes)
+}
+
 pub(crate) fn encode_trace_configuration(
     generation: u64,
     identity: WorkerIdentity,
@@ -1947,6 +2055,38 @@ async fn write_encoded_frame<W: AsyncWrite + Unpin>(
 async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
     reader: &mut R,
 ) -> Result<T, RuntimeError> {
+    let bytes = read_frame_bytes(reader).await?;
+
+    decode_frame(&bytes)
+}
+
+/// Reads one worker response frame and applies the bound a host request has.
+///
+/// Every frame is bounded by [`DEFAULT_FRAME_LIMIT`] while it is read, before
+/// its kind is known. A host request carries only fixed-width fields, so one
+/// longer than [`HOST_REQUEST_FRAME_LIMIT`] is refused with a typed
+/// frame-too-large error before [`ResponseSequence::accept`] sees it.
+async fn read_response_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<WorkerResponseFrame, RuntimeError> {
+    let bytes = read_frame_bytes(reader).await?;
+    let frame: WorkerResponseFrame = decode_frame(&bytes)?;
+
+    if matches!(frame, WorkerResponseFrame::HostRequest { .. })
+        && bytes.len() > HOST_REQUEST_FRAME_LIMIT
+    {
+        return Err(RuntimeError::from_wire_protocol(
+            ProtocolError::FrameTooLarge {
+                length: bytes.len(),
+                limit: HOST_REQUEST_FRAME_LIMIT,
+            },
+        ));
+    }
+
+    Ok(frame)
+}
+
+async fn read_frame_bytes<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, RuntimeError> {
     let mut length = [0_u8; 4];
     reader
         .read_exact(&mut length)
@@ -1969,7 +2109,11 @@ async fn read_required<R: AsyncRead + Unpin, T: DeserializeOwned>(
     let mut bytes = vec![0_u8; length];
     reader.read_exact(&mut bytes).await?;
 
-    serde_json::from_slice(&bytes)
+    Ok(bytes)
+}
+
+fn decode_frame<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, RuntimeError> {
+    serde_json::from_slice(bytes)
         .map_err(ProtocolError::from)
         .map_err(RuntimeError::from_wire_protocol)
 }
@@ -2446,6 +2590,160 @@ mod tests {
             .deactivate(8, identity)
             .await
             .expect("deactivate next");
+        input.close().await;
+        owner.await.expect("input owner");
+        child.wait().await.expect("input process exit");
+    }
+
+    fn framed(bytes: &[u8]) -> Vec<u8> {
+        let mut frame = (bytes.len() as u32).to_be_bytes().to_vec();
+
+        frame.extend_from_slice(bytes);
+
+        frame
+    }
+
+    /// A host request frame padded with trailing JSON whitespace to `length`.
+    fn host_request_bytes(length: usize) -> Vec<u8> {
+        let mut bytes = serde_json::to_vec(&WorkerResponseFrame::HostRequest {
+            request_id: 7,
+            identity: input_identity(),
+            call_id: 1,
+            request: ripht_php_protocol::HostRequestKind::Status,
+        })
+        .expect("host request JSON");
+
+        assert!(bytes.len() <= length, "the frame itself fits the limit");
+        bytes.resize(length, b' ');
+
+        bytes
+    }
+
+    #[tokio::test]
+    async fn a_host_request_frame_is_bounded_by_its_own_limit() {
+        let at_limit = framed(&host_request_bytes(HOST_REQUEST_FRAME_LIMIT));
+        let frame = read_response_frame(&mut at_limit.as_slice())
+            .await
+            .expect("a frame at the limit is read");
+
+        assert!(matches!(frame, WorkerResponseFrame::HostRequest { .. }));
+
+        let over_limit = framed(&host_request_bytes(HOST_REQUEST_FRAME_LIMIT + 1));
+
+        assert!(matches!(
+            read_response_frame(&mut over_limit.as_slice()).await,
+            Err(RuntimeError::Protocol(ProtocolError::FrameTooLarge {
+                length,
+                limit: HOST_REQUEST_FRAME_LIMIT,
+            })) if length == HOST_REQUEST_FRAME_LIMIT + 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_a_host_request_has_the_small_frame_bound() {
+        let body = serde_json::to_vec(&WorkerResponseFrame::Body {
+            request_id: 7,
+            identity: input_identity(),
+            bytes: vec![b'x'; 4 * HOST_REQUEST_FRAME_LIMIT],
+        })
+        .expect("body JSON");
+        let body = framed(&body);
+
+        assert!(matches!(
+            read_response_frame(&mut body.as_slice()).await,
+            Ok(WorkerResponseFrame::Body { .. })
+        ));
+    }
+
+    #[test]
+    fn the_largest_host_reply_fits_its_frame_limit() {
+        let maximum = HostDecision::Status(ripht_php_protocol::HostStatusFacts {
+            phase: ripht_php_protocol::HostPhase::Cancelling,
+            admits_work: false,
+            queued: u32::MAX,
+            workers: ripht_php_protocol::HostWorkerCounts {
+                starting: u32::MAX,
+                idle: u32::MAX,
+                leased: u32::MAX,
+                draining: u32::MAX,
+                stopping: u32::MAX,
+                unavailable: u32::MAX,
+                dead: u32::MAX,
+            },
+            background_failures: u32::MAX,
+        });
+        let bytes = encode_host_reply(
+            u64::MAX,
+            WorkerIdentity::new(u32::MAX, NonZeroU64::MAX, NonZeroU32::MAX),
+            u64::MAX,
+            maximum,
+        )
+        .expect("the largest reply fits");
+
+        assert!(bytes.len() <= HOST_REPLY_FRAME_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn a_host_reply_reaches_only_the_active_request() {
+        let (mut child, mut stdout, input, owner) = input_process(false);
+        let identity = input_identity();
+        let request = WorkerInputFrame::request(7, identity, None, vec![1_u8]);
+
+        input
+            .start_request(7, identity, &request)
+            .await
+            .expect("start request");
+        let _: WorkerInputFrame<Vec<u8>> = read_required(&mut stdout).await.expect("request frame");
+
+        input
+            .host_reply(7, identity, 3, HostDecision::Accepted)
+            .await
+            .expect("reply to the active request");
+
+        let reply: WorkerInputFrame<()> = read_required(&mut stdout).await.expect("reply frame");
+
+        assert!(matches!(
+            reply,
+            WorkerInputFrame::HostReply {
+                request_id: 7,
+                call_id: 3,
+                decision: HostDecision::Accepted,
+                ..
+            }
+        ));
+
+        let stale =
+            WorkerIdentity::new(0, NonZeroU64::new(2).expect("generation"), NonZeroU32::MIN);
+
+        assert!(matches!(
+            input
+                .host_reply(8, identity, 4, HostDecision::Accepted)
+                .await,
+            Err(RuntimeError::RequestControlInactive)
+        ));
+        assert!(matches!(
+            input.host_reply(7, stale, 4, HostDecision::Accepted).await,
+            Err(RuntimeError::RequestControlInactive)
+        ));
+
+        input
+            .deactivate(7, identity)
+            .await
+            .expect("deactivate request");
+
+        assert!(matches!(
+            input
+                .host_reply(7, identity, 4, HostDecision::Accepted)
+                .await,
+            Err(RuntimeError::RequestControlInactive)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), stdout.read_u8())
+                .await
+                .is_err(),
+            "a refused reply emitted bytes"
+        );
+
         input.close().await;
         owner.await.expect("input owner");
         child.wait().await.expect("input process exit");

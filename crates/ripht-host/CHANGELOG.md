@@ -71,11 +71,35 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
 
 - Worker protocol v7: the host speaks `worker-v7` and refuses a worker whose
   handshake reports another protocol version. `WorkerReady` carries a new opaque
-  `extensions` fingerprint that the host does not yet compare. A worker's
-  `HostRequest` frame is refused at every response phase with
-  `ProtocolError::UnsupportedFrame` (`RuntimeError::Protocol`), which retires the
-  worker; `ResponseSequence` and the response projection never forward one to a
-  `RuntimeAdapter`.
+  `extensions` fingerprint that the host does not yet compare.
+- Host request port: a worker's `HostRequest` frame is consumed by the worker
+  transport, answered with one `HostReply`, and never forwarded to a
+  `RuntimeAdapter`. `ResponseSequence` accepts a host request in every phase
+  before `RequestDone` without moving the phase; after `RequestDone` it is a
+  `ProtocolError::FrameOrder`. A host request frame longer than
+  `HOST_REQUEST_FRAME_LIMIT` is a `ProtocolError::FrameTooLarge` and retires the
+  worker. The transport waits for each answer inside the request deadline and
+  the cancellation select, and the port answers within
+  `min(1 s, remaining request time / 2)`: a congested supervisor becomes a typed
+  `Deferred` decision instead of a stalled request.
+- Status via PHP: `HostRequestKind::Status` is answered from the latest host
+  snapshot with the phase, whether work is admitted, the queue depth, worker
+  counts by state, and the background failure count. It carries no process id,
+  generation, slot, or cursor.
+- Drain via PHP: `HostRequestKind::Drain` stops listener acceptance and begins a
+  graceful shutdown with the pool's `shutdown_grace` as the soft deadline and
+  twice it as the hard deadline. A zero grace cancels immediately, the request
+  that asked included. The first answer to reach a terminal outcome is
+  remembered for the life of the host, so a repeat returns it; a deferral is not
+  remembered.
+- Recycle via PHP: `HostRequestKind::RecycleWorker` marks the requesting worker's
+  own generation for replacement. The request finishes on that worker, the pool
+  then recycles it (a memory retirement pending on the same slot still wins),
+  and the replacement starts even under `RestartPolicy::Never`. The mark is
+  addressed by the lease's exact worker identity and request id, so a stale
+  generation or a finished request is refused with `StaleIdentity`. The
+  supervisor answers it without waiting on the busy worker slot
+  (`ControlCommand::RecycleWorker`, crate-private).
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha
