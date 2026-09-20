@@ -3,7 +3,6 @@
 mod support;
 
 use std::ffi::{CStr, c_void};
-use std::sync::{Arc, OnceLock};
 
 use ripht::advanced::execution::native::{ArgInfo, Function, NativeType, ReturnValue};
 use ripht::advanced::extension::native_functions;
@@ -11,7 +10,7 @@ use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
-use support::name;
+use support::{inspect, name, refusal_of, set_of};
 
 unsafe extern "C" fn never_called(_execute_data: *mut c_void, _return_value: *mut ReturnValue) {}
 
@@ -94,35 +93,6 @@ impl EngineExtension for Natives {
     }
 }
 
-/// What one extension saw of its registry and native handle while it registered.
-#[derive(Debug)]
-struct Inspection {
-    declared: Vec<Capability>,
-    php_debug: String,
-}
-
-struct Inspector(Arc<OnceLock<Inspection>>);
-
-impl EngineExtension for Inspector {
-    fn descriptor(&self) -> ExtensionDescriptor {
-        declaring("alpha")
-    }
-
-    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let declared = registry.declared().iter().collect();
-        let php_debug = format!("{:?}", registry.php()?);
-
-        self.0
-            .set(Inspection {
-                declared,
-                php_debug,
-            })
-            .expect("the extension registers once");
-
-        Ok(())
-    }
-}
-
 fn declaring(text: &str) -> ExtensionDescriptor {
     ExtensionDescriptor::new(name(text), ExtensionVersion::new(1, 0, 0))
         .declares(Capability::PhpNative)
@@ -142,18 +112,11 @@ fn function_names(registered: &RegisteredExtensions) -> Vec<&'static str> {
 }
 
 fn refusal(extension: Natives) -> ExtensionError {
-    ExtensionSet::default()
-        .extension(extension)
-        .build()
-        .expect_err("the natives are refused")
+    refusal_of(set_of([extension]))
 }
 
 fn base_then(other: Natives) -> ExtensionError {
-    ExtensionSet::default()
-        .extension(Natives::new(declaring("base"), &BASE))
-        .extension(other)
-        .build()
-        .expect_err("the natives are refused")
+    refusal_of(set_of([Natives::new(declaring("base"), &BASE), other]))
 }
 
 #[test]
@@ -218,16 +181,6 @@ fn refuses_a_name_another_extension_owns_ignoring_case() {
                 && *capability == Capability::PhpNative
                 && key == "EXT_Base"
     ));
-}
-
-#[test]
-fn a_native_conflict_names_the_php_native_capability() {
-    let error = base_then(Natives::new(declaring("other"), &MIXED_CASE));
-
-    assert_eq!(
-        error.to_string(),
-        "extension other cannot register \"EXT_Base\" in php_native: base already did"
-    );
 }
 
 #[test]
@@ -340,16 +293,6 @@ fn refuses_a_name_repeated_within_one_registration() {
 }
 
 #[test]
-fn a_repeated_name_is_invalid_and_not_a_conflict() {
-    let error = refusal(Natives::new(declaring("base"), &REPEATED));
-
-    assert!(!matches!(
-        error,
-        ExtensionError::RegistrationConflict { .. }
-    ));
-}
-
-#[test]
 fn a_refused_call_adds_none_of_its_functions() {
     let registered = ExtensionSet::default()
         .extension(Natives::new(declaring("bad"), &REPEATED).ignoring_refusal())
@@ -372,30 +315,12 @@ fn a_call_refused_for_a_conflict_adds_none_of_its_functions() {
 }
 
 #[test]
-fn a_registry_lists_the_capabilities_the_extension_declared() {
-    let seen = Arc::new(OnceLock::new());
-
-    ExtensionSet::default()
-        .extension(Inspector(Arc::clone(&seen)))
-        .build()
-        .expect("the set builds");
-
-    assert_eq!(
-        seen.get().expect("the extension registered").declared,
-        [Capability::PhpNative]
-    );
-}
-
-#[test]
 fn a_php_registry_debug_names_its_extension() {
-    let seen = Arc::new(OnceLock::new());
+    let observed = inspect(declaring("alpha"));
 
-    ExtensionSet::default()
-        .extension(Inspector(Arc::clone(&seen)))
-        .build()
-        .expect("the set builds");
-
-    let debug = &seen.get().expect("the extension registered").php_debug;
+    let debug = observed
+        .php_debug
+        .expect("the extension declared the native capability");
 
     assert!(debug.starts_with("PhpRegistry"), "{debug}");
     assert!(debug.contains("alpha"), "{debug}");

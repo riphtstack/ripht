@@ -5,16 +5,24 @@ mod support;
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 
 use ripht::extension::{
     Capability, CapabilitySet, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, REGISTRY_API, RegisteredExtensions,
 };
-use support::{inner_code, name};
+use support::{inner_code, inspect, name, refusal_of, set_of};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
+
+/// Every capability, in declaration order.
+const IN_ORDER: [Capability; 4] = [
+    Capability::Host,
+    Capability::PhpNative,
+    Capability::Commands,
+    Capability::Build,
+];
 
 #[derive(Clone, Copy)]
 enum Outcome {
@@ -73,37 +81,6 @@ impl EngineExtension for Probe {
     }
 }
 
-/// What one extension saw of its registry while `register` ran.
-#[derive(Debug)]
-struct Observation {
-    extension: ExtensionName,
-    declared: CapabilitySet,
-    debug: String,
-}
-
-struct Observer {
-    descriptor: ExtensionDescriptor,
-    seen: Arc<OnceLock<Observation>>,
-}
-
-impl EngineExtension for Observer {
-    fn descriptor(&self) -> ExtensionDescriptor {
-        self.descriptor.clone()
-    }
-
-    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        self.seen
-            .set(Observation {
-                extension: registry.extension().clone(),
-                declared: registry.declared().clone(),
-                debug: format!("{registry:?}"),
-            })
-            .expect("the extension registers once");
-
-        Ok(())
-    }
-}
-
 /// Registers an inner set that rejects, and returns the inner failure.
 struct Nesting;
 
@@ -128,19 +105,23 @@ fn requiring(text: &str, required: &str) -> ExtensionDescriptor {
     descriptor(text, 1).requires(name(required), ONE)
 }
 
+fn probes(descriptors: impl IntoIterator<Item = ExtensionDescriptor>) -> ExtensionSet {
+    set_of(descriptors.into_iter().map(Probe::new))
+}
+
 fn build(
     descriptors: impl IntoIterator<Item = ExtensionDescriptor>,
 ) -> Result<RegisteredExtensions, ExtensionError> {
-    descriptors
-        .into_iter()
-        .fold(ExtensionSet::default(), |set, descriptor| {
-            set.extension(Probe::new(descriptor))
-        })
-        .build()
+    probes(descriptors).build()
 }
 
 fn refusal(descriptors: impl IntoIterator<Item = ExtensionDescriptor>) -> ExtensionError {
-    build(descriptors).expect_err("the set is refused")
+    refusal_of(probes(descriptors))
+}
+
+/// The failure of a set whose only extension, `alpha`, refuses to register.
+fn rejected_by_alpha() -> ExtensionError {
+    refusal_of(ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting()))
 }
 
 /// Builds `descriptors` beside a valid extension that sorts first, and returns
@@ -402,79 +383,59 @@ fn accepts_a_newer_compatible_dependency() {
     assert_eq!(names(&registered), ["beta", "alpha"]);
 }
 
+/// Each cycle is named by the extensions on it alone. An extension that only
+/// leads into the cycle, and one unrelated to it, stay out of the path.
 #[test]
-fn a_dependency_cycle_has_its_own_code() {
-    let error = refusal([
-        requiring("alpha", "beta"),
-        requiring("beta", "alpha"),
-        descriptor("gamma", 1),
-    ]);
+fn a_dependency_cycle_names_only_the_extensions_on_the_cycle() {
+    let table = [
+        (
+            vec![
+                requiring("alpha", "beta"),
+                requiring("beta", "alpha"),
+                descriptor("gamma", 1),
+            ],
+            vec!["alpha", "beta", "alpha"],
+            "extension dependency cycle: alpha -> beta -> alpha",
+        ),
+        (
+            vec![requiring("alpha", "alpha")],
+            vec!["alpha", "alpha"],
+            "extension dependency cycle: alpha -> alpha",
+        ),
+        (
+            vec![
+                requiring("alpha", "beta"),
+                requiring("beta", "gamma"),
+                requiring("gamma", "beta"),
+            ],
+            vec!["beta", "gamma", "beta"],
+            "extension dependency cycle: beta -> gamma -> beta",
+        ),
+        (
+            vec![
+                requiring("alpha", "beta"),
+                requiring("beta", "gamma"),
+                requiring("gamma", "delta"),
+                requiring("delta", "gamma"),
+            ],
+            vec!["gamma", "delta", "gamma"],
+            "extension dependency cycle: gamma -> delta -> gamma",
+        ),
+    ];
 
-    assert_eq!(error.code(), "extension.dependency_cycle");
-}
+    for (descriptors, path, text) in table {
+        let error = refusal(descriptors);
+        let expected: Vec<ExtensionName> = path.iter().map(|segment| name(segment)).collect();
 
-#[test]
-fn a_dependency_cycle_names_its_path() {
-    let error = refusal([
-        requiring("alpha", "beta"),
-        requiring("beta", "alpha"),
-        descriptor("gamma", 1),
-    ]);
-
-    assert_eq!(
-        error.to_string(),
-        "extension dependency cycle: alpha -> beta -> alpha"
-    );
-}
-
-#[test]
-fn a_dependency_cycle_carries_its_path_as_names() {
-    let error = refusal([requiring("alpha", "beta"), requiring("beta", "alpha")]);
-
-    assert!(matches!(
-        &error,
-        ExtensionError::DependencyCycle { path, .. }
-            if *path == [name("alpha"), name("beta"), name("alpha")]
-    ));
-}
-
-#[test]
-fn a_cycle_is_named_without_the_extension_that_leads_into_it() {
-    let error = refusal([
-        requiring("alpha", "beta"),
-        requiring("beta", "gamma"),
-        requiring("gamma", "beta"),
-    ]);
-
-    assert_eq!(
-        error.to_string(),
-        "extension dependency cycle: beta -> gamma -> beta"
-    );
-}
-
-#[test]
-fn a_cycle_is_named_without_a_longer_lead_in() {
-    let error = refusal([
-        requiring("alpha", "beta"),
-        requiring("beta", "gamma"),
-        requiring("gamma", "delta"),
-        requiring("delta", "gamma"),
-    ]);
-
-    assert_eq!(
-        error.to_string(),
-        "extension dependency cycle: gamma -> delta -> gamma"
-    );
-}
-
-#[test]
-fn refuses_an_extension_that_requires_itself() {
-    let error = refusal([requiring("alpha", "alpha")]);
-
-    assert_eq!(
-        error.to_string(),
-        "extension dependency cycle: alpha -> alpha"
-    );
+        assert_eq!(error.to_string(), text);
+        assert!(
+            matches!(
+                &error,
+                ExtensionError::DependencyCycle { path, .. } if *path == expected
+            ),
+            "{error:?}"
+        );
+    }
 }
 
 #[test]
@@ -641,18 +602,8 @@ fn a_rejection_carries_its_reason() {
 }
 
 #[test]
-fn a_rejection_has_its_own_code() {
-    assert_eq!(
-        ExtensionError::rejected("not today").code(),
-        "extension.rejected"
-    );
-}
-
-#[test]
 fn a_rejected_registration_names_the_extension() {
-    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting());
-
-    let error = set.build().expect_err("the extension rejects");
+    let error = rejected_by_alpha();
 
     assert_eq!(error.code(), "extension.registration_failed");
     assert!(matches!(
@@ -662,22 +613,8 @@ fn a_rejected_registration_names_the_extension() {
 }
 
 #[test]
-fn a_rejected_registration_states_the_extension_and_its_reason() {
-    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting());
-
-    let error = set.build().expect_err("the extension rejects");
-
-    assert_eq!(
-        error.to_string(),
-        "extension alpha failed to register: extension refused to register: not today"
-    );
-}
-
-#[test]
 fn a_rejected_registration_keeps_its_reason_as_the_source() {
-    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting());
-
-    let error = set.build().expect_err("the extension rejects");
+    let error = rejected_by_alpha();
 
     assert_eq!(inner_code(&error), Some("extension.rejected"));
     assert_eq!(
@@ -688,9 +625,9 @@ fn a_rejected_registration_keeps_its_reason_as_the_source() {
 
 #[test]
 fn a_name_the_extension_did_not_validate_is_wrapped_with_the_extension() {
-    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).misnaming());
-
-    let error = set.build().expect_err("the extension misnames");
+    let error = refusal_of(
+        ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).misnaming()),
+    );
 
     assert_eq!(error.code(), "extension.registration_failed");
     assert_eq!(inner_code(&error), Some("extension.invalid_name"));
@@ -698,9 +635,7 @@ fn a_name_the_extension_did_not_validate_is_wrapped_with_the_extension() {
 
 #[test]
 fn a_failure_that_names_its_extension_is_not_wrapped_again() {
-    let set = ExtensionSet::default().extension(Nesting);
-
-    let error = set.build().expect_err("the inner set rejects");
+    let error = refusal_of(ExtensionSet::default().extension(Nesting));
 
     assert_eq!(
         error.to_string(),
@@ -717,56 +652,43 @@ fn a_graph_failure_has_no_source() {
 
 #[test]
 fn a_registry_names_the_extension_that_is_registering() {
-    let seen = Arc::new(OnceLock::new());
-    let observer = Observer {
-        descriptor: descriptor("alpha", 1),
-        seen: Arc::clone(&seen),
-    };
-
-    ExtensionSet::default()
-        .extension(observer)
-        .build()
-        .expect("the set builds");
-
-    assert_eq!(
-        seen.get().expect("the extension registered").extension,
-        name("alpha")
-    );
+    assert_eq!(inspect(descriptor("alpha", 1)).extension, name("alpha"));
 }
 
 #[test]
-fn a_registry_lists_the_capabilities_the_extension_declared() {
-    let seen = Arc::new(OnceLock::new());
-    let observer = Observer {
-        descriptor: descriptor("alpha", 1),
-        seen: Arc::clone(&seen),
-    };
+fn a_registry_of_an_extension_that_declares_nothing_lists_no_capabilities() {
+    assert!(inspect(descriptor("alpha", 1)).declared.is_empty());
+}
 
-    ExtensionSet::default()
-        .extension(observer)
-        .build()
-        .expect("the set builds");
+/// Every declaration this build compiles: `Commands` and `Build` are reserved
+/// and refused, so `Host` needs `serve` and `PhpNative` needs `native-functions`.
+#[cfg(any(feature = "serve", feature = "native-functions"))]
+#[test]
+fn a_registry_lists_the_capabilities_its_extension_declared() {
+    let declarations = [
+        cfg!(feature = "serve").then(|| vec![Capability::Host]),
+        cfg!(feature = "native-functions").then(|| vec![Capability::PhpNative]),
+        cfg!(all(feature = "serve", feature = "native-functions"))
+            .then(|| vec![Capability::Host, Capability::PhpNative]),
+    ];
 
-    assert_eq!(
-        seen.get().expect("the extension registered").declared,
-        CapabilitySet::default()
-    );
+    for declared in declarations.into_iter().flatten() {
+        let extension = declared
+            .iter()
+            .fold(descriptor("alpha", 1), |extension, capability| {
+                extension.declares(*capability)
+            });
+
+        let seen = inspect(extension).declared;
+
+        assert_eq!(seen, declared);
+        assert!(declared.iter().all(|capability| seen.contains(capability)));
+    }
 }
 
 #[test]
 fn a_registry_debug_names_its_extension() {
-    let seen = Arc::new(OnceLock::new());
-    let observer = Observer {
-        descriptor: descriptor("alpha", 1),
-        seen: Arc::clone(&seen),
-    };
-
-    ExtensionSet::default()
-        .extension(observer)
-        .build()
-        .expect("the set builds");
-
-    let debug = &seen.get().expect("the extension registered").debug;
+    let debug = inspect(descriptor("alpha", 1)).registry_debug;
 
     assert!(debug.starts_with("ExtensionRegistry"), "{debug}");
     assert!(debug.contains("alpha"), "{debug}");
@@ -882,27 +804,6 @@ fn equal_requirements_hash_alike() {
 }
 
 #[test]
-fn capabilities_iterate_in_declaration_order() {
-    let declared = descriptor("alpha", 1)
-        .declares(Capability::Build)
-        .declares(Capability::Commands)
-        .declares(Capability::PhpNative)
-        .declares(Capability::Host);
-
-    let order: Vec<Capability> = declared.capabilities().iter().collect();
-
-    assert_eq!(
-        order,
-        [
-            Capability::Host,
-            Capability::PhpNative,
-            Capability::Commands,
-            Capability::Build
-        ]
-    );
-}
-
-#[test]
 fn a_capability_declared_twice_is_listed_once() {
     let declared = descriptor("alpha", 1)
         .declares(Capability::Host)
@@ -919,26 +820,25 @@ fn a_capability_set_contains_only_what_was_declared() {
     assert!(!declared.capabilities().contains(Capability::Build));
 }
 
+/// The documented order holds for `Capability`'s `Ord` and for the order
+/// `CapabilitySet::iter` yields, whichever order the capabilities were declared in.
 #[test]
-fn capabilities_order_by_declaration() {
-    let mut capabilities = [
-        Capability::Build,
-        Capability::Commands,
-        Capability::PhpNative,
-        Capability::Host,
-    ];
+fn capabilities_order_and_iterate_by_declaration() {
+    let mut reversed = IN_ORDER;
 
-    capabilities.sort();
+    reversed.reverse();
 
-    assert_eq!(
-        capabilities,
-        [
-            Capability::Host,
-            Capability::PhpNative,
-            Capability::Commands,
-            Capability::Build
-        ]
-    );
+    let declared = reversed
+        .iter()
+        .fold(descriptor("alpha", 1), |extension, capability| {
+            extension.declares(*capability)
+        });
+    let iterated: Vec<Capability> = declared.capabilities().iter().collect();
+
+    reversed.sort();
+
+    assert_eq!(reversed, IN_ORDER);
+    assert_eq!(iterated, IN_ORDER);
 }
 
 #[test]
@@ -952,20 +852,7 @@ fn capabilities_have_stable_lowercase_names() {
 
     for (capability, expected) in table {
         assert_eq!(capability.name(), expected);
-    }
-}
-
-#[test]
-fn a_capability_displays_its_name() {
-    let table = [
-        Capability::Host,
-        Capability::PhpNative,
-        Capability::Commands,
-        Capability::Build,
-    ];
-
-    for capability in table {
-        assert_eq!(capability.to_string(), capability.name());
+        assert_eq!(capability.to_string(), expected);
     }
 }
 
@@ -985,13 +872,6 @@ fn valid_names_are_accepted() {
     for text in ["tracing", "my-ext_2", &"a".repeat(64)] {
         assert!(ExtensionName::new(text).is_ok(), "{text:?}");
     }
-}
-
-#[test]
-fn invalid_names_have_their_own_code() {
-    let error = ExtensionName::new("Upper").expect_err("the name is invalid");
-
-    assert_eq!(error.code(), "extension.invalid_name");
 }
 
 #[test]
@@ -1080,6 +960,27 @@ fn a_zero_major_version_also_shares_its_minor() {
     }
 }
 
+#[test]
+fn a_zero_zero_version_does_not_pin_its_patch() {
+    let cases = [
+        ((0, 0, 5), (0, 0, 1), true),
+        ((0, 0, 1), (0, 0, 1), true),
+        ((0, 0, 1), (0, 0, 5), false),
+        ((0, 1, 0), (0, 0, 1), false),
+    ];
+
+    for ((major, minor, patch), (min_major, min_minor, min_patch), expected) in cases {
+        let version = ExtensionVersion::new(major, minor, patch);
+        let minimum = ExtensionVersion::new(min_major, min_minor, min_patch);
+
+        assert_eq!(
+            version.satisfies(minimum),
+            expected,
+            "{version} against {minimum}"
+        );
+    }
+}
+
 type ErrorRow = (ExtensionError, &'static str, String);
 
 #[cfg(not(feature = "serve"))]
@@ -1101,10 +1002,6 @@ fn uncompiled_host_error() -> Option<ErrorRow> {
 /// produce, with its code and its exact text. The host and native variants are
 /// tabled in `engine_extension_host.rs` and `engine_extension_native.rs`.
 fn every_graph_error() -> Vec<ErrorRow> {
-    let rejected = ExtensionSet::default()
-        .extension(Probe::new(descriptor("alpha", 1)).rejecting())
-        .build()
-        .expect_err("the extension rejects");
     let mut errors = vec![
         (
             ExtensionName::new("Bad").expect_err("the name is invalid"),
@@ -1154,7 +1051,7 @@ fn every_graph_error() -> Vec<ErrorRow> {
             "extension refused to register: not today".to_string(),
         ),
         (
-            rejected,
+            rejected_by_alpha(),
             "extension.registration_failed",
             "extension alpha failed to register: extension refused to register: not today"
                 .to_string(),

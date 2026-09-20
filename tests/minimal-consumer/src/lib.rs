@@ -481,22 +481,15 @@ const _: fn(
 
 #[cfg(all(test, feature = "extension"))]
 mod tests {
-    fn registered_names() -> Vec<String> {
-        super::registers_two_extensions()
+    #[test]
+    fn two_extensions_register_in_name_order() {
+        let names: Vec<String> = super::registers_two_extensions()
             .expect("two extensions register")
             .descriptors()
             .iter()
             .map(|descriptor| descriptor.name().to_string())
-            .collect()
-    }
+            .collect();
 
-    #[test]
-    fn two_extensions_register_in_name_order() {
-        assert_eq!(registered_names(), ["first", "second"]);
-    }
-
-    #[test]
-    fn two_extensions_register_two_descriptors() {
-        assert_eq!(registered_names().len(), 2);
+        assert_eq!(names, ["first", "second"]);
     }
 }

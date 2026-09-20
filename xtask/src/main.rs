@@ -560,8 +560,13 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     Ok(())
 }
 
-/// Runs the extension registry without a PHP prefix: the pure example, then the
-/// independent consumer's own tests with only the `extension` feature.
+/// Runs the extension registry without a PHP prefix: the pure example, the pure
+/// registry test target, then the independent consumer's own tests with only the
+/// `extension` feature.
+///
+/// The registry test target is the only place the `CapabilityNotCompiled` cases
+/// (`cfg(not(feature = "serve"))` and `cfg(not(feature = "native-functions"))`)
+/// compile and run.
 fn run_pure_extension_gates(workspace: &Path) -> DynResult<()> {
     run_cargo(
         workspace,
@@ -579,6 +584,25 @@ fn run_pure_extension_gates(workspace: &Path) -> DynResult<()> {
         ],
     )?;
     eprintln!("extension example ok: engine_extension ran without a PHP prefix");
+
+    run_cargo(
+        workspace,
+        &[
+            "test",
+            "-p",
+            "ripht",
+            "--no-default-features",
+            "--features",
+            "extension",
+            "--test",
+            "engine_extension",
+            "--locked",
+            "--offline",
+            "--",
+            "--test-threads=1",
+        ],
+    )?;
+    eprintln!("extension registry tests ok: engine_extension passed with only `extension`");
 
     run_cargo(
         workspace,

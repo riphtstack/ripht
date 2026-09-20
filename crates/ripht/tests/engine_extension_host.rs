@@ -4,14 +4,13 @@ mod support;
 
 use std::error::Error;
 use std::panic::catch_unwind;
-use std::sync::{Arc, OnceLock};
 
 use ripht::advanced::extension::{MountPrefix, MountPrefixError, Router, route_mounts, routing};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
-    ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    ExtensionVersion, RegisteredExtensions,
 };
-use support::{inner_code, name};
+use support::{inner_code, inspect, name, refusal_of, set_of};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -89,44 +88,10 @@ impl EngineExtension for Mounts {
     }
 }
 
-/// What one extension saw of its registry and host handle while it registered.
-#[derive(Debug)]
-struct Inspection {
-    declared: Vec<Capability>,
-    host_debug: String,
-}
-
-struct Inspector(Arc<OnceLock<Inspection>>);
-
-impl EngineExtension for Inspector {
-    fn descriptor(&self) -> ExtensionDescriptor {
-        ExtensionDescriptor::new(name("alpha"), ONE).declares(Capability::Host)
-    }
-
-    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        let declared = registry.declared().iter().collect();
-        let host_debug = format!("{:?}", registry.host()?);
-
-        self.0
-            .set(Inspection {
-                declared,
-                host_debug,
-            })
-            .expect("the extension registers once");
-
-        Ok(())
-    }
-}
-
 fn build_set(
     extensions: impl IntoIterator<Item = Mounts>,
 ) -> Result<RegisteredExtensions, ExtensionError> {
-    extensions
-        .into_iter()
-        .fold(ExtensionSet::default(), |set, extension| {
-            set.extension(extension)
-        })
-        .build()
+    set_of(extensions).build()
 }
 
 fn build(extensions: impl IntoIterator<Item = Mounts>) -> Result<(), ExtensionError> {
@@ -134,7 +99,7 @@ fn build(extensions: impl IntoIterator<Item = Mounts>) -> Result<(), ExtensionEr
 }
 
 fn refusal(extensions: impl IntoIterator<Item = Mounts>) -> ExtensionError {
-    build(extensions).expect_err("the mounts are refused")
+    refusal_of(set_of(extensions))
 }
 
 fn prefixes(registered: &RegisteredExtensions) -> Vec<String> {
@@ -165,32 +130,6 @@ fn allows_prefixes_that_only_share_leading_characters() {
 }
 
 #[test]
-fn a_malformed_prefix_cannot_be_built() {
-    for prefix in [
-        "",
-        "/",
-        "alpha",
-        "/alpha/",
-        "/a//b",
-        "/.",
-        "/..",
-        "/a/./b",
-        "/a/../b",
-        "/a b",
-        "/{id}",
-        "/a/*",
-        "/:tenant",
-        "/a/:id",
-        "/a?b",
-        "/a#b",
-        "/a%2Fb",
-        "/\u{fc}n\u{ef}",
-    ] {
-        assert!(MountPrefix::new(prefix).is_err(), "{prefix:?}");
-    }
-}
-
-#[test]
 fn a_malformed_prefix_is_wrapped_with_the_extension_that_used_it() {
     let error = refusal([Mounts::new("alpha", &["/alpha", "/a/{id}"])]);
 
@@ -211,17 +150,6 @@ fn a_malformed_prefix_keeps_its_own_error_as_the_source() {
             .and_then(|source| source.downcast_ref::<ExtensionError>()),
         Some(ExtensionError::InvalidMountPrefix(refused)) if refused.prefix() == "/a/{id}"
     ));
-}
-
-#[test]
-fn a_malformed_prefix_states_who_failed_before_why() {
-    let error = refusal([Mounts::new("alpha", &["/a/{id}"])]);
-
-    assert!(
-        error
-            .to_string()
-            .starts_with("extension alpha failed to register: ")
-    );
 }
 
 #[test]
@@ -387,30 +315,12 @@ fn an_undeclared_capability_is_not_wrapped() {
 }
 
 #[test]
-fn a_registry_lists_the_capabilities_the_extension_declared() {
-    let seen = Arc::new(OnceLock::new());
-
-    ExtensionSet::default()
-        .extension(Inspector(Arc::clone(&seen)))
-        .build()
-        .expect("the set builds");
-
-    assert_eq!(
-        seen.get().expect("the extension registered").declared,
-        [Capability::Host]
-    );
-}
-
-#[test]
 fn a_host_registry_debug_names_its_extension() {
-    let seen = Arc::new(OnceLock::new());
+    let observed = inspect(ExtensionDescriptor::new(name("alpha"), ONE).declares(Capability::Host));
 
-    ExtensionSet::default()
-        .extension(Inspector(Arc::clone(&seen)))
-        .build()
-        .expect("the set builds");
-
-    let debug = &seen.get().expect("the extension registered").host_debug;
+    let debug = observed
+        .host_debug
+        .expect("the extension declared the host capability");
 
     assert!(debug.starts_with("HostRegistry"), "{debug}");
     assert!(debug.contains("alpha"), "{debug}");

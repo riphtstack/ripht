@@ -1,5 +1,6 @@
-//! Register two statically linked extensions and print their registration order,
-//! then build a set that validation refuses and print the error code.
+//! Register two statically linked extensions, print their registration order and
+//! assert that a dependency registers before its dependent, then build a set
+//! that validation refuses and print the error code.
 //!
 //! This example needs no PHP runtime. Run from the workspace root:
 //! `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline`
@@ -47,9 +48,18 @@ fn main() -> Result<(), ExtensionError> {
         })
         .build()?;
 
+    let mut order = Vec::new();
+
     for descriptor in registered.descriptors() {
         println!("{} {}", descriptor.name(), descriptor.version());
+
+        order.push(descriptor.name().to_string());
     }
+
+    // `metrics` was added first, but it requires `logging`, so `logging`
+    // registers before it. The panic here fails the workspace gate, which runs
+    // this example, if that dependency ordering regresses.
+    assert_eq!(order, ["logging", "metrics"]);
 
     let refused = ExtensionSet::default()
         .extension(Named {

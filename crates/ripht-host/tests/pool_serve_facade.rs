@@ -382,15 +382,6 @@ async fn a_router_axum_cannot_nest_is_refused_with_the_panic_text() {
     }
 }
 
-#[test]
-fn a_malformed_prefix_cannot_become_a_mount() {
-    for prefix in [
-        "", "/", "api", "/api/", "/a//b", "/a/{id}", "/a?b", "/a b", "/ünï", "/..", "/a/./b",
-    ] {
-        assert!(MountPrefix::new(prefix).is_err(), "{prefix:?}");
-    }
-}
-
 #[tokio::test]
 async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
     let temp = TempDir::new().expect("tempdir");

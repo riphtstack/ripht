@@ -1,20 +1,73 @@
 use std::error::Error;
 use std::fs;
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
+use std::time::Duration;
 
 use ripht::runtime::{
     ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
     RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
     RuntimeTargetTriple, ThreadModel,
 };
+use ripht::{RunningServer, ServerControl, ShutdownPhase, ShutdownRequest};
 use ripht_build::{
     BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
     RuntimeRecipe,
 };
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const PHP_VERSION: &str = "8.5.0";
+
+/// Shuts `server` down gracefully and checks that it reached `Stopped`.
+///
+/// A graceful shutdown that does not complete is forced, and the timeout is
+/// reported after the forced cleanup.
+pub async fn stop(server: RunningServer, control: ServerControl) -> Result<(), Box<dyn Error>> {
+    let shutdown = ShutdownRequest::graceful(
+        Some("serve test complete".to_string()),
+        Some(Duration::from_secs(1)),
+        Some(Duration::from_secs(2)),
+    )?;
+    let forced_shutdown = ShutdownRequest::forced(Some("serve test timeout".to_string()));
+    let cleanup = tokio::time::timeout(Duration::from_secs(5), server.shutdown(shutdown)).await;
+    let outcome = match cleanup {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(cleanup)) => return Err(Box::new(cleanup)),
+        Err(_) => {
+            tokio::time::timeout(Duration::from_secs(5), control.shutdown(forced_shutdown))
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "forced server cleanup timed out")
+                })??;
+
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "graceful server cleanup timed out",
+            )
+            .into());
+        }
+    };
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+
+    Ok(())
+}
+
+/// Sends one `GET` for `path` to `address` and returns the raw response.
+pub async fn request(address: SocketAddr, path: &str) -> io::Result<Vec<u8>> {
+    let mut stream = tokio::net::TcpStream::connect(address).await?;
+    let head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+
+    stream.write_all(head.as_bytes()).await?;
+
+    let mut response = Vec::new();
+
+    stream.read_to_end(&mut response).await?;
+
+    Ok(response)
+}
 
 pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String, Box<dyn Error>> {
     fs::create_dir_all(root.join("prefix/include/php/main"))?;

@@ -9,6 +9,7 @@ mod support;
 use std::error::Error;
 use std::ffi::c_void;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
 use std::num::{NonZeroU32, NonZeroUsize};
@@ -21,7 +22,8 @@ use ripht::advanced::execution::native::{
 };
 use ripht::advanced::extension::{MountPrefix, Router, routing};
 use ripht::advanced::serve::{
-    HostRouterConfig, PoolConfig, RouteMountError, WorkerCount, with_router,
+    HostRouterConfig, PoolConfig, RouteMountError, ServeError as HostServeError, WorkerCount,
+    with_router,
 };
 use ripht::app::RuntimeIdentity;
 use ripht::environment::EnvironmentSource;
@@ -29,14 +31,10 @@ use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
 };
-use ripht::{
-    App, RunningServer, RuntimeBundle, ServeBuilder, ServeError, ServeErrorKind, ServerControl,
-    ShutdownPhase, ShutdownRequest,
-};
+use ripht::{App, RuntimeBundle, ServeBuilder, ServeError, ServeErrorKind};
 use tempfile::TempDir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use support::serve_fixture::{PHP_VERSION, write_runtime_bundle};
+use support::serve_fixture::{PHP_VERSION, request, stop, write_runtime_bundle};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -66,6 +64,21 @@ const COLLIDING_WORKER: &str = "collide";
 /// worker returns. A worker's stderr is inherited from the host, so the file is
 /// how this test observes what the worker said.
 const WORKER_FAILURE_LOG_ENV: &str = "RIPHT_TEST_WORKER_FAILURE_LOG";
+
+/// How long the host may take to start workers that bootstrap normally.
+///
+/// The pool's default startup timeout is 10 seconds, so a `start` that neither
+/// serves nor fails inside this bound is hung, not slow.
+const START_BOUND: Duration = Duration::from_secs(30);
+
+/// How long `start` may take to refuse a configuration before it spawns a worker.
+///
+/// A refusal happens at route validation or at the bind, and neither spawns a
+/// worker, so a `start` that reaches this bound waited on something else.
+const REFUSAL_BOUND: Duration = Duration::from_secs(30);
+
+/// How long the requests of one scenario may take.
+const REQUEST_BOUND: Duration = Duration::from_secs(10);
 
 /// How long the host may take to report a worker that fails its bootstrap.
 ///
@@ -308,16 +321,20 @@ async fn serves_natives_and_routes_from_every_extensions_call(
         Mounting::new("appended", "/ext/appended", appended_router),
         Mounting::new("fallback", "/ext/fallback", fallback_router),
     ])?;
-    let server = fixture
+    let builder = fixture
         .builder(loopback())?
         .extensions(&hello)
-        .extensions(&later)
-        .start()
-        .await?;
+        .extensions(&later);
+    let server = within(
+        START_BOUND,
+        "start with working extensions",
+        builder.start(),
+    )
+    .await??;
     let address = server.local_address();
     let control = server.control();
 
-    let operation = tokio::time::timeout(Duration::from_secs(10), async {
+    let operation = within(REQUEST_BOUND, "extension serve requests", async {
         let native = request(address, "/").await?;
         let route = request(address, "/ext/hello/ping").await?;
         let appended = request(address, "/ext/appended/ping").await?;
@@ -338,8 +355,7 @@ async fn serves_natives_and_routes_from_every_extensions_call(
             ),
         ])
     })
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "extension serve timed out"));
+    .await;
 
     stop(server, control).await?;
 
@@ -376,12 +392,12 @@ async fn refuses_overlapping_mounts_before_the_listener_binds(
     );
     assert!(
         matches!(
-            route_mount_error(&error),
+            source_of::<RouteMountError>(&error),
             Some(RouteMountError::Overlap { first, second, .. })
                 if first.as_str() == "/api" && second.as_str() == "/api/v1"
         ),
         "{:?}",
-        route_mount_error(&error)
+        source_of::<RouteMountError>(&error)
     );
 
     Ok(())
@@ -402,12 +418,12 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
     assert_eq!(error.kind(), ServeErrorKind::Extensions, "{error}");
     assert!(
         matches!(
-            route_mount_error(&error),
+            source_of::<RouteMountError>(&error),
             Some(RouteMountError::StatusPath { prefix, status_path, .. })
                 if prefix.as_str() == "/_ripht" && status_path == "/_ripht/status"
         ),
         "{:?}",
-        route_mount_error(&error)
+        source_of::<RouteMountError>(&error)
     );
 
     Ok(())
@@ -416,17 +432,40 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
 /// The control for the two scenarios above: valid mounts on the same occupied
 /// address fail at the bind, so the probe does distinguish a refusal that
 /// happens before the bind from one that happens at it.
+///
+/// The failure must be the host's `Bind` error for the occupied address. A
+/// failure of another kind, or one that carries a `RouteMountError`, would mean
+/// the control no longer reaches the bind.
 async fn reports_an_occupied_port_as_a_host_failure(
     fixture: &Fixture,
 ) -> Result<(), Box<dyn Error>> {
     let api = mounted(vec![Mounting::new("api", "/api", appended_router)])?;
     let probe = TcpListener::bind(loopback())?;
-    let builder = fixture.builder(probe.local_addr()?)?.extensions(&api);
+    let occupied = probe.local_addr()?;
+    let builder = fixture.builder(occupied)?.extensions(&api);
 
     let error = refused(builder).await?;
 
     assert_eq!(error.kind(), ServeErrorKind::Host, "{error}");
-    assert!(route_mount_error(&error).is_none());
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("binding listener {occupied}: ")),
+        "{error}"
+    );
+    assert!(
+        matches!(
+            source_of::<HostServeError>(&error),
+            Some(HostServeError::Bind { address, .. }) if *address == occupied
+        ),
+        "{:?}",
+        source_of::<HostServeError>(&error)
+    );
+    assert!(
+        source_of::<RouteMountError>(&error).is_none(),
+        "{:?}",
+        source_of::<RouteMountError>(&error)
+    );
 
     Ok(())
 }
@@ -463,14 +502,12 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
         )?
         .pool(pool);
     let started = Instant::now();
-    let outcome = tokio::time::timeout(COLLIDING_START_BOUND, builder.start())
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "start did not return for a worker whose bootstrap fails",
-            )
-        })?;
+    let outcome = within(
+        COLLIDING_START_BOUND,
+        "start with a worker whose bootstrap fails",
+        builder.start(),
+    )
+    .await?;
     let elapsed = started.elapsed();
     let error = match outcome {
         Ok(_) => return Err("start succeeded with a colliding worker native".into()),
@@ -480,7 +517,7 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
     println!("engine_extension_serve: colliding worker start failed after {elapsed:?}: {error}");
 
     assert_eq!(error.kind(), ServeErrorKind::Host, "{error}");
-    assert!(route_mount_error(&error).is_none());
+    assert!(source_of::<RouteMountError>(&error).is_none());
 
     let worker_said = fs::read_to_string(&failure_log)?;
 
@@ -495,19 +532,30 @@ async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
     Ok(())
 }
 
+/// Runs `future` and fails with a timeout error naming `what` after `bound`.
+async fn within<T>(bound: Duration, what: &str, future: impl Future<Output = T>) -> io::Result<T> {
+    tokio::time::timeout(bound, future).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{what} did not finish within {bound:?}"),
+        )
+    })
+}
+
+/// Starts `builder` and returns the error that `start` reports.
 async fn refused(builder: ServeBuilder) -> Result<ServeError, Box<dyn Error>> {
-    match builder.start().await {
-        Ok(_) => Err("start succeeded, but the extension routes should be refused".into()),
+    match within(REFUSAL_BOUND, "a refused start", builder.start()).await? {
+        Ok(_) => Err("start succeeded, but it should have failed".into()),
         Err(error) => Ok(error),
     }
 }
 
-/// Finds the host's route-mount refusal in the source chain of `error`.
-fn route_mount_error(error: &ServeError) -> Option<&RouteMountError> {
+/// Finds the first error of type `T` in the source chain of `error`.
+fn source_of<T: Error + 'static>(error: &ServeError) -> Option<&T> {
     let mut source = error.source();
 
     while let Some(current) = source {
-        if let Some(found) = current.downcast_ref::<RouteMountError>() {
+        if let Some(found) = current.downcast_ref::<T>() {
             return Some(found);
         }
 
@@ -515,54 +563,6 @@ fn route_mount_error(error: &ServeError) -> Option<&RouteMountError> {
     }
 
     None
-}
-
-/// Shuts `server` down gracefully and checks that it reached `Stopped`.
-///
-/// A graceful shutdown that does not complete is forced, and the timeout is
-/// reported after the forced cleanup.
-async fn stop(server: RunningServer, control: ServerControl) -> Result<(), Box<dyn Error>> {
-    let shutdown = ShutdownRequest::graceful(
-        Some("extension serve test complete".to_string()),
-        Some(Duration::from_secs(1)),
-        Some(Duration::from_secs(2)),
-    )?;
-    let forced_shutdown = ShutdownRequest::forced(Some("extension serve test timeout".to_string()));
-    let cleanup = tokio::time::timeout(Duration::from_secs(5), server.shutdown(shutdown)).await;
-    let outcome = match cleanup {
-        Ok(Ok(outcome)) => outcome,
-        Ok(Err(cleanup)) => return Err(Box::new(cleanup)),
-        Err(_) => {
-            tokio::time::timeout(Duration::from_secs(5), control.shutdown(forced_shutdown))
-                .await
-                .map_err(|_| {
-                    io::Error::new(io::ErrorKind::TimedOut, "forced server cleanup timed out")
-                })??;
-
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "graceful server cleanup timed out",
-            )
-            .into());
-        }
-    };
-
-    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
-
-    Ok(())
-}
-
-async fn request(address: SocketAddr, path: &str) -> io::Result<Vec<u8>> {
-    let mut stream = tokio::net::TcpStream::connect(address).await?;
-    let head = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-
-    stream.write_all(head.as_bytes()).await?;
-
-    let mut response = Vec::new();
-
-    stream.read_to_end(&mut response).await?;
-
-    Ok(response)
 }
 
 fn expect_reply(what: &str, reply: &[u8], body: &str) -> Result<(), Box<dyn Error>> {
