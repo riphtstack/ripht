@@ -14,7 +14,7 @@
 //! - Section 4.1: Request Meta-Variables
 //! - Section 4.1.4: `GATEWAY_INTERFACE` set to `CGI/1.1`
 
-use std::ffi::{CString, OsString};
+use std::ffi::{CStr, CString, OsString};
 use std::os::raw::c_int;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -296,6 +296,52 @@ impl Drop for EngineHandoff {
     }
 }
 
+/// The first configured native function that PHP registered under another
+/// handler, or `None` when nothing in the table was displaced.
+///
+/// `zend_register_functions` stops at the first name already present in the
+/// function table and unregisters every function it had added, so the first
+/// entry whose name resolves to a foreign handler is the one PHP tripped on.
+/// An entry that resolves to nothing is skipped: `disable_functions` removes
+/// functions after registration, and a host may disable its own on purpose.
+/// The limit of that rule: when `disable_functions` also removes the built-in
+/// that caused the collision, every native is absent and nothing is reported.
+///
+/// # Safety
+///
+/// PHP module startup must have completed and the caller must hold an engine
+/// entry, so that `CG(function_table)` is live and not being mutated.
+unsafe fn foreign_native_function(
+    table: &'static [ffi::zend_function_entry],
+) -> Option<&'static CStr> {
+    for entry in table
+        .iter()
+        .take_while(|entry| !entry.fname.is_null())
+    {
+        // SAFETY: table entries are built from process-lifetime
+        // nul-terminated names (see `SapiConfig::resolve`), and the loop stops
+        // at the first null name.
+        let name = unsafe { CStr::from_ptr(entry.fname) };
+
+        // SAFETY: the pointer is valid for the given length, and the caller
+        // guarantees the engine state the lookup reads.
+        let registered = unsafe {
+            ffi::ripht_sapi_function_handler(
+                name.as_ptr(),
+                name.to_bytes().len(),
+            )
+        };
+
+        match (registered, entry.handler) {
+            (None, _) => {}
+            (Some(found), Some(own)) if std::ptr::fn_addr_eq(found, own) => {}
+            _ => return Some(name),
+        }
+    }
+
+    None
+}
+
 /// Errors from SAPI initialization and configuration.
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
@@ -360,6 +406,23 @@ pub enum SapiError {
         requested: u32,
         /// Compiled native tracer ceiling.
         maximum: u32,
+    },
+
+    /// A native function shares its name with another PHP function.
+    ///
+    /// PHP registers a native table all or none: one name that is already
+    /// taken unregisters every function from that table, Ripht's own
+    /// `fastcgi_finish_request` included. Names differing only in ASCII case
+    /// collide. Raised while resolving the configuration for a duplicate
+    /// inside the table, and after module startup for a name PHP or an
+    /// extension already owns.
+    #[error(
+        "native function {name:?} collides with an existing PHP function; \
+         PHP registers additional native functions all or none"
+    )]
+    NativeFunctionCollision {
+        /// The colliding name, as the configured table spells it.
+        name: String,
     },
 
     /// PHP refused the INI change (unknown key or not runtime-changeable).
@@ -655,6 +718,25 @@ impl RiphtSapi {
                         "function tracing was requested but the observer did not register"
                             .to_string(),
                     ))
+                } else if let Some(name) =
+                    foreign_native_function(resolved.native_functions)
+                {
+                    // `php_module_startup` discards the FAILURE that
+                    // `zend_register_functions` returns for a taken name, after
+                    // unregistering every function it had added from the same
+                    // table. Ripht's own `fastcgi_finish_request` goes with
+                    // them, and the only trace is an E_CORE_WARNING.
+                    //
+                    // Module startup succeeded, so teardown mirrors the arms
+                    // above: MSHUTDOWN has to run.
+                    ffi::php_module_shutdown();
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::NativeFunctionCollision {
+                        name: name
+                            .to_string_lossy()
+                            .into_owned(),
+                    })
                 } else {
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");

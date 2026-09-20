@@ -14,6 +14,7 @@ use super::ffi;
 use super::ffi::zend_function_entry;
 use super::ffi::zend_string;
 use super::forget_panic_or_else;
+use super::native_functions;
 use thiserror::Error;
 
 /// Raw C signature PHP calls for a native function.
@@ -315,7 +316,9 @@ impl TryFrom<serde_json::Value> for PhpValue {
 /// `#[repr(C)]` shape PHP's function table wants.
 ///
 /// Build entries in a `static` table and hand them to [`configure`] — PHP
-/// holds the pointers for the life of the process.
+/// holds the pointers for the life of the process. A name that is already
+/// taken makes engine startup fail; see the name-collision notes on
+/// [`configure`].
 pub struct Function {
     entry: zend_function_entry,
 }
@@ -329,17 +332,64 @@ pub struct Function {
 /// This is the explicit raw-native startup seam. Ordinary hosts should use
 /// [`RiphtSapi::configure`](crate::RiphtSapi::configure) instead.
 ///
+/// # Name collisions
+///
+/// PHP registers the whole table or none of it. A name that is already taken
+/// makes `zend_register_functions` unregister every function it had added from
+/// the table and fail, and `php_module_startup` ignores that failure, so a
+/// single collision would silently drop Ripht's own `fastcgi_finish_request`
+/// along with every host function. Ripht turns that into an error in two
+/// steps:
+///
+/// - Before PHP starts, the resolved table is checked against itself. Two
+///   names that differ at most in ASCII case fail with
+///   [`SapiError::NativeFunctionCollision`](crate::SapiError::NativeFunctionCollision),
+///   and so does a host `fastcgi_finish_request` while Ripht's own is enabled.
+/// - Once PHP has started, every configured name is looked up in the function
+///   table. A name registered under a different handler fails startup with the
+///   same error, and the engine is shut down again. A name that is absent
+///   is skipped, because `disable_functions` may remove a native on purpose;
+///   the check therefore reports nothing when `disable_functions` also removes
+///   the built-in that collided.
+///
+/// [`builtin_function_names`] lists the names Ripht registers itself. The names
+/// PHP and its extensions register are known only after startup, which is why
+/// the second step exists.
+///
 /// # Errors
 ///
 /// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
 /// if PHP is already running, or
 /// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
-/// either configuration entry point was already called.
+/// either configuration entry point was already called. A colliding table is
+/// not rejected here: [`RiphtSapi::try_instance`](crate::RiphtSapi::try_instance)
+/// reports it.
 pub fn configure(
     config: crate::SapiConfig,
     functions: &'static [Function],
 ) -> Result<(), crate::SapiError> {
     crate::RiphtSapi::configure_with_native_functions(config, functions)
+}
+
+/// The names of the functions Ripht registers itself.
+///
+/// Ripht registers these while
+/// [`SapiConfig::fastcgi_finish_request_compatibility()`](crate::SapiConfig::fastcgi_finish_request_compatibility)
+/// is on, which is the default. The iterator yields them regardless of that
+/// flag.
+///
+/// This lists only what Ripht registers. PHP's and Swoole's names are not
+/// known before startup, so a collision with them is caught by the startup
+/// check described on [`configure`] instead.
+pub fn builtin_function_names() -> impl Iterator<Item = &'static CStr> + Clone {
+    native_functions::entries()
+        .iter()
+        .take_while(|entry| !entry.fname.is_null())
+        .map(|entry| {
+            // SAFETY: the built-in names are nul-terminated literals, and
+            // `take_while` stops before the terminator's null name.
+            unsafe { CStr::from_ptr(entry.fname) }
+        })
 }
 
 impl Function {
@@ -394,14 +444,15 @@ impl Function {
     ///
     /// Lets a registry compare names without dereferencing the raw pointer
     /// itself.
-    pub fn name(&self) -> Option<&'static CStr> {
+    pub const fn name(&self) -> Option<&'static CStr> {
         if self.entry.fname.is_null() {
             return None;
         }
 
         // SAFETY: `new_unchecked` requires `fname` to point to a
-        // process-lifetime nul-terminated string, and the null case is
-        // excluded above.
+        // process-lifetime nul-terminated string. The null check above covers
+        // an entry with no name, which only the crate's own table terminator
+        // has.
         Some(unsafe { CStr::from_ptr(self.entry.fname) })
     }
 }
@@ -1324,6 +1375,38 @@ mod tests {
         assert!(entry.handler.is_some());
         assert!(entry.arg_info.is_null());
         assert_eq!(function.required_num_args(), 2);
+    }
+
+    #[test]
+    fn function_name_is_none_for_an_entry_without_one() {
+        let terminator = Function {
+            entry: zend_function_entry::end(),
+        };
+
+        assert_eq!(terminator.name(), None);
+    }
+
+    #[test]
+    fn function_name_returns_the_registered_name() {
+        // SAFETY: the function name is static, this test does not invoke the
+        // handler, and the null arginfo pointer is never read.
+        let function = unsafe {
+            Function::new_unchecked(
+                c"ripht_test_native".as_ptr(),
+                fake_handler,
+                std::ptr::null(),
+                0,
+            )
+        };
+
+        assert_eq!(function.name(), Some(c"ripht_test_native"));
+    }
+
+    #[test]
+    fn builtin_function_names_lists_fastcgi_finish_request() {
+        let names = builtin_function_names();
+
+        assert_eq!(names.collect::<Vec<_>>(), vec![c"fastcgi_finish_request"]);
     }
 
     #[test]

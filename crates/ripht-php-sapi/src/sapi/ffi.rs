@@ -612,6 +612,18 @@ unsafe extern "C" {
     /// How many times the module's MINIT has run. Zero before boot, one after.
     pub fn ripht_sapi_minit_calls() -> c_int;
 
+    /// The handler of the internal PHP function registered under `name`, or
+    /// `None` when no internal function has that name.
+    ///
+    /// `name` need not be nul-terminated: `len` bytes are read. The lookup is
+    /// ASCII case-insensitive and reads `CG(function_table)`, so it is valid
+    /// from module startup onward, before any request exists. Must run inside
+    /// an engine entry.
+    pub fn ripht_sapi_function_handler(
+        name: *const c_char,
+        len: usize,
+    ) -> zif_handler;
+
     /// Asks MINIT to register the function tracer.
     ///
     /// Must be called before `php_module_startup`, because MINIT runs inside it

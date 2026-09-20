@@ -7,6 +7,7 @@
 //! [`super::RiphtSapi::instance`] call. The defaults below are live at
 //! module startup.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString};
 use std::num::NonZeroU32;
 
@@ -189,6 +190,9 @@ pub struct SapiConfig {
     /// function against its own request transport. Ripht cannot finalize a
     /// response owned by an HTTP runtime running inside one long-lived PHP
     /// execution.
+    ///
+    /// While this is on, a native function of the same name is a collision
+    /// and engine startup fails with [`SapiError::NativeFunctionCollision`].
     pub fastcgi_finish_request_compatibility: bool,
     native_functions: Vec<zend_function_entry>,
 }
@@ -435,6 +439,19 @@ impl SapiConfig {
             None => None,
         };
 
+        let mut native_entries = if self.fastcgi_finish_request_compatibility {
+            native_functions::entries()
+                .iter()
+                .copied()
+                .take_while(|entry| !entry.fname.is_null())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        native_entries.extend(self.native_functions);
+        reject_duplicate_native_names(&native_entries)?;
+        native_entries.push(zend_function_entry::end());
+
         let sapi_name = leak_null_terminated(self.sapi_name);
         let pretty_name = leak_null_terminated(self.pretty_name);
         let server_software: &'static str = Box::leak(
@@ -456,17 +473,6 @@ impl SapiConfig {
         let executable_location = executable_location
             .map(|path| Box::leak(path.into_boxed_c_str()) as &'static CStr);
 
-        let mut native_entries = if self.fastcgi_finish_request_compatibility {
-            native_functions::entries()
-                .iter()
-                .copied()
-                .take_while(|entry| !entry.fname.is_null())
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
-        native_entries.extend(self.native_functions);
-        native_entries.push(zend_function_entry::end());
         let native_functions = Box::leak(native_entries.into_boxed_slice());
 
         Ok(ResolvedConfig {
@@ -485,6 +491,42 @@ impl SapiConfig {
             native_functions,
         })
     }
+}
+
+/// Refuses two entries that PHP would key under the same function name.
+///
+/// PHP lowercases ASCII when it keys `CG(function_table)`, so `Foo` and `foo`
+/// collide. `zend_register_functions` answers a collision by unregistering
+/// every function already added from the same table and returning `FAILURE`,
+/// which `php_module_startup` discards; catching it here keeps that silent
+/// loss from ever reaching the engine. Collisions with names PHP or another
+/// extension registers cannot be known until startup, where
+/// [`super::RiphtSapi`] verifies the table instead.
+fn reject_duplicate_native_names(
+    entries: &[zend_function_entry],
+) -> Result<(), SapiError> {
+    let mut seen = HashSet::with_capacity(entries.len());
+
+    for entry in entries {
+        // SAFETY: every entry comes from `native_functions::entries`, whose
+        // names are nul-terminated literals, or from `NativeFunction::entry`,
+        // whose constructor requires a process-lifetime nul-terminated name.
+        // Both sources stop at the first null name, so `fname` is non-null.
+        let name = unsafe { CStr::from_ptr(entry.fname) };
+
+        if !seen.insert(
+            name.to_bytes()
+                .to_ascii_lowercase(),
+        ) {
+            return Err(SapiError::NativeFunctionCollision {
+                name: name
+                    .to_string_lossy()
+                    .into_owned(),
+            });
+        }
+    }
+
+    Ok(())
 }
 
 /// Process-lifetime C-compatible pointers for the SAPI module struct.
@@ -946,6 +988,112 @@ mod tests {
                 .unwrap()
                 .fname
                 .is_null()
+        );
+    }
+
+    /// A static native table with one entry per name, for the collision tests
+    /// below.
+    macro_rules! table_named {
+        ($($name:literal),+ $(,)?) => {{
+            static TABLE: &[NativeFunction] = &[$(
+                // SAFETY: the function name is static, this test does not
+                // execute the handler, and the null arginfo pointer is never
+                // read.
+                unsafe {
+                    NativeFunction::new_unchecked(
+                        $name.as_ptr(),
+                        fake_handler,
+                        std::ptr::null(),
+                        0,
+                    )
+                }
+            ),+];
+
+            TABLE
+        }};
+    }
+
+    fn collision_name(result: Result<ResolvedConfig, SapiError>) -> String {
+        match result {
+            Err(SapiError::NativeFunctionCollision { name }) => name,
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("the table must be refused"),
+        }
+    }
+
+    #[test]
+    fn resolve_rejects_a_duplicate_native_function_name() {
+        let table =
+            table_named!(c"ripht_twice", c"ripht_other", c"ripht_twice");
+
+        let name = collision_name(
+            SapiConfig::new()
+                .with_native_functions(table)
+                .resolve(),
+        );
+
+        assert_eq!(name, "ripht_twice");
+    }
+
+    #[test]
+    fn resolve_rejects_names_that_differ_only_in_ascii_case() {
+        let table = table_named!(c"Ripht_Case", c"ripht_case");
+
+        let name = collision_name(
+            SapiConfig::new()
+                .with_native_functions(table)
+                .resolve(),
+        );
+
+        assert_eq!(name, "ripht_case");
+    }
+
+    #[test]
+    fn resolve_rejects_a_host_fastcgi_finish_request_while_ripht_registers_it()
+    {
+        let table = table_named!(c"Fastcgi_Finish_Request");
+
+        let name = collision_name(
+            SapiConfig::new()
+                .with_native_functions(table)
+                .resolve(),
+        );
+
+        assert_eq!(name, "Fastcgi_Finish_Request");
+    }
+
+    #[test]
+    fn resolve_accepts_a_host_fastcgi_finish_request_when_ripht_stands_down() {
+        let table = table_named!(c"fastcgi_finish_request");
+
+        let resolved = SapiConfig::new()
+            .fastcgi_finish_request_compatibility(false)
+            .with_native_functions(table)
+            .resolve()
+            .unwrap();
+
+        assert_eq!(
+            resolved
+                .native_functions
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn resolve_accepts_distinct_native_function_names() {
+        let table = table_named!(c"ripht_first", c"ripht_second");
+
+        let resolved = SapiConfig::new()
+            .with_native_functions(table)
+            .resolve()
+            .unwrap();
+
+        assert_eq!(
+            resolved
+                .native_functions
+                .len(),
+            4
         );
     }
 

@@ -781,3 +781,21 @@ int ripht_data_map_add_zval(
 
     return zend_hash_str_update(properties, key, key_len, value) != NULL;
 }
+
+/* The handler PHP registered under `name`, or NULL when no internal function
+ * carries that name. Reads CG(function_table), which exists from module
+ * startup; EG(function_table) is only assigned at request init. The lookup is
+ * ASCII case-insensitive, matching how PHP keys function names. */
+zif_handler ripht_sapi_function_handler(const char *name, size_t len) {
+    zend_function *function = zend_hash_str_find_ptr_lc(
+        CG(function_table),
+        name,
+        len
+    );
+
+    if (function == NULL || function->type != ZEND_INTERNAL_FUNCTION) {
+        return NULL;
+    }
+
+    return function->internal_function.handler;
+}
