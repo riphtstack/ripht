@@ -312,8 +312,8 @@ impl Drop for EngineHandoff {
 /// PHP module startup must have completed and the caller must hold an engine
 /// entry, so that `CG(function_table)` is live and not being mutated.
 unsafe fn foreign_native_function(
-    table: &'static [ffi::zend_function_entry],
-) -> Option<&'static CStr> {
+    table: &[ffi::zend_function_entry],
+) -> Option<&CStr> {
     for entry in table
         .iter()
         .take_while(|entry| !entry.fname.is_null())
@@ -413,11 +413,12 @@ pub enum SapiError {
     /// PHP registers a native table all or none: one name that is already
     /// taken unregisters every function from that table, Ripht's own
     /// `fastcgi_finish_request` included. Names differing only in ASCII case
-    /// collide. Raised while resolving the configuration for a duplicate
-    /// inside the table, and after module startup for a name PHP or an
-    /// extension already owns.
+    /// share a name. Two raise sites produce this error. A duplicate inside the
+    /// caller's own table is raised while resolving the configuration, before
+    /// PHP starts. A name that PHP or one of its extensions already registered
+    /// is raised after module startup, once the table has been looked up.
     #[error(
-        "native function {name:?} collides with an existing PHP function; \
+        "native function {name:?} shares a name with another PHP function; \
          PHP registers additional native functions all or none"
     )]
     NativeFunctionCollision {
@@ -719,6 +720,10 @@ impl RiphtSapi {
                             .to_string(),
                     ))
                 } else if let Some(name) =
+                    // SAFETY: `php_module_startup` returned success above and
+                    // `_entry` holds the outer engine entry for this whole
+                    // initialization, so `CG(function_table)` is live and no
+                    // other thread mutates it.
                     foreign_native_function(resolved.native_functions)
                 {
                     // `php_module_startup` discards the FAILURE that

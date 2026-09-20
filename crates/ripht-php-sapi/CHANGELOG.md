@@ -37,10 +37,12 @@
   `&'static CStr`, or `None` for an entry without one, so a registry can compare
   names without dereferencing the raw pointer.
 - `native::builtin_function_names` lists the functions Ripht registers itself,
-  currently `fastcgi_finish_request`. PHP's and Swoole's names are not known
-  before startup, which is why startup verifies the table.
+  currently `fastcgi_finish_request`. The names PHP and its extensions register
+  are not known before startup, which is why startup verifies the table.
 - `SapiError::NativeFunctionCollision { name }`, raised when a configured
-  native function shares a name with another PHP function.
+  native function shares a name with another PHP function: a duplicate inside
+  the configured table is raised before PHP starts, and a name PHP or an
+  extension already registered is raised after module startup.
 
 ### Changed
 - Native PHP handlers now enter through the fallible, panic-contained
@@ -91,18 +93,19 @@
   have closed silently.
 
 ### Fixed
-- **A native function whose name collides with a PHP or Swoole function no
-  longer silently drops the whole additional-function table.** PHP registers
-  the table all or none: one taken name unregisters every function added from
-  it, Ripht's own `fastcgi_finish_request` included, and `php_module_startup`
-  discards the failure, leaving an `E_CORE_WARNING` as the only signal. Engine
-  startup now looks every configured name up in PHP's function table and fails
-  with `SapiError::NativeFunctionCollision`, after running the same module
-  shutdown as the other startup failures. A name that is absent is skipped, so
-  `disable_functions` can still remove a native on purpose. Two names in one
-  table that differ at most in ASCII case, or a host `fastcgi_finish_request`
-  while `fastcgi_finish_request_compatibility` is on, are refused before PHP
-  starts.
+- **A native function whose name is already a PHP function (built-in or
+  extension) no longer silently drops the whole additional-function table.**
+  PHP registers the table all or none: one taken name unregisters every
+  function added from it, Ripht's own `fastcgi_finish_request` included, and
+  `php_module_startup` discards the failure, leaving an `E_CORE_WARNING` as the
+  only signal. Engine startup now looks every configured name up in PHP's
+  function table and fails with `SapiError::NativeFunctionCollision`, after
+  running the same module shutdown as the other startup failures. A name that is
+  absent is skipped, so `disable_functions` can still remove a native on
+  purpose. Two names in one table that differ at most in ASCII case, or a host
+  `fastcgi_finish_request` while `fastcgi_finish_request_compatibility` is on,
+  are refused before PHP starts. Swoole function names collide the same way by
+  source reading; that is not measured.
 - The tracer accounts for every frame it enters rather than matching function
   names when a call ends. The name comparison was a weaker approximation and it
   was wrong under recursion: a recursive frame whose start was not recorded has

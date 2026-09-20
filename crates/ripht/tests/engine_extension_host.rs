@@ -172,6 +172,10 @@ fn a_malformed_prefix_cannot_be_built() {
         "alpha",
         "/alpha/",
         "/a//b",
+        "/.",
+        "/..",
+        "/a/./b",
+        "/a/../b",
         "/a b",
         "/{id}",
         "/a/*",
@@ -498,6 +502,23 @@ fn the_accepted_prefixes_include_deep_paths_and_dotted_segments() {
 
     assert!(accepted.iter().any(|prefix| prefix == "/a/a"));
     assert!(accepted.iter().any(|prefix| prefix == "/a.-"));
+}
+
+#[test]
+fn no_accepted_prefix_has_a_dot_segment() {
+    let offenders: Vec<String> = accepted_prefixes()
+        .into_iter()
+        .filter(|prefix| {
+            prefix
+                .split('/')
+                .any(|segment| segment == "." || segment == "..")
+        })
+        .collect();
+
+    assert!(
+        offenders.is_empty(),
+        "accepted prefixes with a dot segment: {offenders:?}"
+    );
 }
 
 #[test]

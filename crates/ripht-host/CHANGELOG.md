@@ -52,11 +52,14 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
 - `HostRouterConfig::status_path` returns the configured status route, so code
   that composes routes beside the host can avoid it.
 - `MountPrefix` and `RouteMount`: a validated path prefix paired with an axum
-  router. A prefix starts with `/`, has no empty segment and no trailing `/`,
-  and contains only RFC 3986 unreserved ASCII characters and `/`, so `{ } * : ?
-  # %`, whitespace, control characters, and non-ASCII are refused at
-  construction. `MountPrefix::overlaps` compares whole segments, so `/api` and
-  `/api/v1` overlap and `/api` and `/api-v2` do not.
+  router. A prefix starts with `/`, has no empty segment, no `.` or `..`
+  segment, and no trailing `/`, and contains only RFC 3986 unreserved ASCII
+  characters and `/`, so `{ } * : ? # %`, whitespace, control characters, and
+  non-ASCII are refused at construction. `MountPrefix::overlaps` compares whole
+  segments, so `/api` and `/api/v1` overlap and `/api` and `/api-v2` do not. Its
+  argument is not validated: it must be a non-empty absolute path, and the empty
+  string and `/` never overlap. The struct-like variants of `MountPrefixError`
+  and `RouteMountError` are `#[non_exhaustive]`, so match them with `..`.
 - `ServerBuilder::mount` serves a `RouteMount` beside the PHP application and
   may be called repeatedly. Mounts are applied before `router_transform` runs,
   so a transform sees every mounted route.

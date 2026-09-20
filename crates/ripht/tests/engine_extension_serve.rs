@@ -11,17 +11,20 @@ use std::ffi::c_void;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ripht::advanced::environment::EnvironmentBuilder;
 use ripht::advanced::execution::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
 use ripht::advanced::extension::{MountPrefix, Router, routing};
-use ripht::advanced::serve::{HostRouterConfig, RouteMountError, with_router};
+use ripht::advanced::serve::{
+    HostRouterConfig, PoolConfig, RouteMountError, WorkerCount, with_router,
+};
 use ripht::app::RuntimeIdentity;
+use ripht::environment::EnvironmentSource;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -51,6 +54,26 @@ unsafe extern "C" fn zif_ripht_ext_greeting(
 }
 
 static ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::String, 0)];
+
+/// The worker environment key that selects the extension set the worker
+/// registers. The host sets it through the application environment.
+const WORKER_MODE_ENV: &str = "RIPHT_TEST_WORKER_MODE";
+
+/// The worker mode whose only extension registers a native named `strlen`.
+const COLLIDING_WORKER: &str = "collide";
+
+/// The worker environment key naming the file that receives the error the
+/// worker returns. A worker's stderr is inherited from the host, so the file is
+/// how this test observes what the worker said.
+const WORKER_FAILURE_LOG_ENV: &str = "RIPHT_TEST_WORKER_FAILURE_LOG";
+
+/// How long the host may take to report a worker that fails its bootstrap.
+///
+/// The pool's startup timeout below is longer, so a host that waited for the
+/// handshake deadline instead of noticing the exit fails this bound.
+const COLLIDING_START_BOUND: Duration = Duration::from_secs(30);
+
+const COLLIDING_STARTUP_TIMEOUT: Duration = Duration::from_secs(120);
 
 static FUNCTIONS: [Function; 1] = [
     // SAFETY: the name and arginfo point to immutable static data, and the
@@ -82,6 +105,33 @@ impl EngineExtension for Hello {
         )?;
 
         registry.php()?.functions(&FUNCTIONS)
+    }
+}
+
+static COLLIDING_FUNCTIONS: [Function; 1] = [
+    // SAFETY: the name and arginfo point to immutable static data, and the
+    // handler uses PHP's native function calling convention. PHP refuses the
+    // table because `strlen` is taken, so the handler never runs.
+    unsafe {
+        Function::new_unchecked(
+            c"strlen".as_ptr(),
+            zif_ripht_ext_greeting,
+            ARGINFO.as_ptr().cast(),
+            0,
+        )
+    },
+];
+
+/// Registers a native function named like a PHP built-in.
+struct Colliding;
+
+impl EngineExtension for Colliding {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(extension_name("colliding"), ONE).declares(Capability::PhpNative)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry.php()?.functions(&COLLIDING_FUNCTIONS)
     }
 }
 
@@ -139,17 +189,38 @@ fn mounted(extensions: Vec<Mounting>) -> Result<RegisteredExtensions, ExtensionE
         .build()
 }
 
+fn colliding_extensions() -> Result<RegisteredExtensions, ExtensionError> {
+    ExtensionSet::default().extension(Colliding).build()
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     if ripht::is_worker_process() {
-        ripht::run_application_worker_with(&hello_extensions()?)?;
-
-        return Ok(());
+        return run_worker();
     }
 
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(run())
+}
+
+/// Runs the worker half, registering the extension set the host selected.
+fn run_worker() -> Result<(), Box<dyn Error>> {
+    let colliding = std::env::var_os(WORKER_MODE_ENV).is_some_and(|mode| mode == COLLIDING_WORKER);
+    let extensions = if colliding {
+        colliding_extensions()?
+    } else {
+        hello_extensions()?
+    };
+    let outcome = ripht::run_application_worker_with(&extensions);
+
+    if let Err(error) = &outcome
+        && let Some(log) = std::env::var_os(WORKER_FAILURE_LOG_ENV)
+    {
+        fs::write(log, format!("{:?}\n{error}", error.kind()))?;
+    }
+
+    Ok(outcome?)
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
@@ -166,6 +237,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
 
     reports_an_occupied_port_as_a_host_failure(&fixture).await?;
     println!("engine_extension_serve: occupied port is a host failure ok");
+
+    fails_startup_when_a_worker_native_collides_with_a_php_function(&fixture).await?;
+    println!("engine_extension_serve: worker native collision fails startup ok");
 
     Ok(())
 }
@@ -198,10 +272,24 @@ impl Fixture {
 
     /// Starts a builder for the fixture application, bound to `address`.
     fn builder(&self, address: SocketAddr) -> Result<ServeBuilder, Box<dyn Error>> {
+        self.builder_with_environment(address, [])
+    }
+
+    /// Starts a builder whose workers also receive `values` in their
+    /// environment.
+    fn builder_with_environment<const N: usize>(
+        &self,
+        address: SocketAddr,
+        values: [(&str, &str); N],
+    ) -> Result<ServeBuilder, Box<dyn Error>> {
         let bundle = RuntimeBundle::load(&self.runtime_root)?;
         let runtime = RuntimeIdentity::new(PHP_VERSION, self.fingerprint.clone())?;
-        let application = App::discover(&self.application_root)?
-            .into_plan(EnvironmentBuilder::new().build(), runtime);
+        let mut environment = EnvironmentBuilder::new();
+
+        environment.add_values(EnvironmentSource::named("test"), values)?;
+
+        let application =
+            App::discover(&self.application_root)?.into_plan(environment.build(), runtime);
 
         Ok(ripht::serve(application, bundle).bind(address))
     }
@@ -289,7 +377,7 @@ async fn refuses_overlapping_mounts_before_the_listener_binds(
     assert!(
         matches!(
             route_mount_error(&error),
-            Some(RouteMountError::Overlap { first, second })
+            Some(RouteMountError::Overlap { first, second, .. })
                 if first.as_str() == "/api" && second.as_str() == "/api/v1"
         ),
         "{:?}",
@@ -315,7 +403,7 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
     assert!(
         matches!(
             route_mount_error(&error),
-            Some(RouteMountError::StatusPath { prefix, status_path })
+            Some(RouteMountError::StatusPath { prefix, status_path, .. })
                 if prefix.as_str() == "/_ripht" && status_path == "/_ripht/status"
         ),
         "{:?}",
@@ -339,6 +427,70 @@ async fn reports_an_occupied_port_as_a_host_failure(
 
     assert_eq!(error.kind(), ServeErrorKind::Host, "{error}");
     assert!(route_mount_error(&error).is_none());
+
+    Ok(())
+}
+
+/// A worker whose extension registers a native named `strlen` fails its
+/// bootstrap, and the host reports that as a startup failure.
+///
+/// The worker binary is this executable, and the application environment
+/// selects the colliding extension set. PHP refuses the additional-function
+/// table when it holds a taken name, so `RiphtSapi::try_instance` returns
+/// `SapiError::NativeFunctionCollision`, and the worker exits before it announces
+/// readiness. The pool's startup timeout is longer than
+/// `COLLIDING_START_BOUND`, so a `start` that returns inside the bound noticed
+/// the exit and did not wait out the handshake.
+///
+/// The worker's stderr is inherited from this process. The worker writes the
+/// error it returns to a file, and that file is what the last assertions read.
+async fn fails_startup_when_a_worker_native_collides_with_a_php_function(
+    fixture: &Fixture,
+) -> Result<(), Box<dyn Error>> {
+    let scratch = TempDir::new()?;
+    let failure_log = scratch.path().join("worker-failure.txt");
+    let failure_log_text = failure_log.to_string_lossy().into_owned();
+    let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+        .startup_timeout(COLLIDING_STARTUP_TIMEOUT)
+        .build()?;
+    let builder = fixture
+        .builder_with_environment(
+            loopback(),
+            [
+                (WORKER_MODE_ENV, COLLIDING_WORKER),
+                (WORKER_FAILURE_LOG_ENV, failure_log_text.as_str()),
+            ],
+        )?
+        .pool(pool);
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(COLLIDING_START_BOUND, builder.start())
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "start did not return for a worker whose bootstrap fails",
+            )
+        })?;
+    let elapsed = started.elapsed();
+    let error = match outcome {
+        Ok(_) => return Err("start succeeded with a colliding worker native".into()),
+        Err(error) => error,
+    };
+
+    println!("engine_extension_serve: colliding worker start failed after {elapsed:?}: {error}");
+
+    assert_eq!(error.kind(), ServeErrorKind::Host, "{error}");
+    assert!(route_mount_error(&error).is_none());
+
+    let worker_said = fs::read_to_string(&failure_log)?;
+
+    println!("engine_extension_serve: colliding worker reported: {worker_said}");
+
+    assert!(worker_said.starts_with("Worker\n"), "{worker_said}");
+    assert!(
+        worker_said.contains(r#"native function "strlen""#),
+        "{worker_said}"
+    );
 
     Ok(())
 }

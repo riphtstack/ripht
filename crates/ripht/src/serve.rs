@@ -158,7 +158,11 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 ///
 /// # Errors
 ///
-/// Returns a typed SAPI configuration or worker lifecycle failure.
+/// Returns a typed SAPI configuration or worker lifecycle failure. Engine
+/// startup runs inside the worker bootstrap, so a startup failure such as
+/// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
+/// is returned as [`ApplicationWorkerErrorKind::Worker`], with the SAPI error
+/// in the source chain, and the host sees the worker exit before it is ready.
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
@@ -194,7 +198,7 @@ pub fn run_application_worker_with(
         )?;
 
         Ok(ripht_php_worker::WorkerEngine {
-            sapi: ripht_php_sapi::RiphtSapi::instance(),
+            sapi: ripht_php_sapi::RiphtSapi::try_instance()?,
             runtime,
         })
     })
@@ -801,6 +805,7 @@ enum ApplicationWorkerBootstrapError {
     RuntimeBundle(RuntimeBundleError),
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
+    EngineStartup(ripht_php_sapi::SapiError),
     ExecutableMismatch {
         expected: std::path::PathBuf,
         actual: std::path::PathBuf,
@@ -817,6 +822,7 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
             Self::RuntimeIdentity(error) => {
                 write!(formatter, "validating runtime identity: {error}")
             }
+            Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
                 "worker executable {} does not match runtime artifact {}",
@@ -833,6 +839,7 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::RuntimeBundle(error) => Some(error),
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
+            Self::EngineStartup(error) => Some(error),
             Self::ExecutableMismatch { .. } => None,
         }
     }
@@ -853,6 +860,12 @@ impl From<std::io::Error> for ApplicationWorkerBootstrapError {
 impl From<ripht_php_worker::WorkerRuntimeIdentityError> for ApplicationWorkerBootstrapError {
     fn from(error: ripht_php_worker::WorkerRuntimeIdentityError) -> Self {
         Self::RuntimeIdentity(error)
+    }
+}
+
+impl From<ripht_php_sapi::SapiError> for ApplicationWorkerBootstrapError {
+    fn from(error: ripht_php_sapi::SapiError) -> Self {
+        Self::EngineStartup(error)
     }
 }
 
@@ -898,14 +911,51 @@ mod tests {
         assert_eq!(required_address(Some(address)).unwrap(), address);
     }
 
-    #[test]
-    fn a_host_route_mount_refusal_is_an_extensions_error_with_its_source() {
-        let refusal = ripht_host::RouteMountError::Overlap {
-            first: ripht_host::MountPrefix::new("/api").expect("prefix"),
-            second: ripht_host::MountPrefix::new("/api/v1").expect("prefix"),
+    /// The refusal comes from a real `ServerBuilder::start`: `RouteMountError`
+    /// variants are `#[non_exhaustive]`, so no code outside `ripht-host` builds
+    /// one, and overlapping mounts are refused before the listener binds and
+    /// before any worker starts.
+    #[tokio::test]
+    async fn a_host_route_mount_refusal_is_an_extensions_error_with_its_source() {
+        let application = application_plan();
+        let resolver = ServeResolver::new(
+            application.root(),
+            &resolver_config(&application).expect("derived resolver"),
+        )
+        .expect("resolver");
+        let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .build()
+            .expect("pool policy");
+        let executable = std::env::current_exe().expect("test executable");
+        let commands = worker_commands_with(&application, &pool, || {
+            ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
+        })
+        .expect("derived commands");
+        let mount = |prefix: &str| {
+            RouteMount::new(
+                ripht_host::MountPrefix::new(prefix).expect("prefix"),
+                axum::Router::new(),
+            )
         };
+        let refusal = ripht_host::ServerBuilder::new(
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+            pool,
+            commands,
+            ApplicationWorkerInit::new(Path::new("runtime")).expect("worker init"),
+            resolver,
+            StandardPhpAdapter::default,
+            HostRouterConfig::new(NonZeroUsize::MIN),
+        )
+        .mount(mount("/api"))
+        .mount(mount("/api/v1"))
+        .start()
+        .await
+        .err()
+        .expect("overlapping mounts are refused");
 
-        let error = ServeError::host(ripht_host::ServeError::RouteMount(refusal));
+        assert!(matches!(refusal, ripht_host::ServeError::RouteMount(_)));
+
+        let error = ServeError::host(refusal);
 
         assert_eq!(error.kind(), ServeErrorKind::Extensions);
         assert!(error.to_string().contains("/api/v1"));

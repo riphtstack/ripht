@@ -357,8 +357,8 @@ Both the host and the worker binary call that function:
 
 | Consumer | Call | Effect |
 |---|---|---|
-| Host | `ripht::serve(..).extensions(&registered)` | Mounts host routes |
-| Worker | `ripht::run_application_worker_with(&registered)` | Registers native PHP functions |
+| Host | `ripht::serve(..).extensions(&registered())` | Mounts host routes |
+| Worker | `ripht::run_application_worker_with(&registered())` | Registers native PHP functions |
 | Own worker or `ServerBuilder` | `ripht::advanced::extension::{native_functions, route_mounts}` | Pass functions to `native::configure` and mounts to `ServerBuilder::mount` |
 
 Each extension declares every capability it uses: `Host` (needs `serve`) and
@@ -368,11 +368,11 @@ capabilities that are not compiled in fail before startup with a stable
 `ExtensionError::code()`.
 
 Route prefixes are `MountPrefix` values. A prefix starts with `/`, has at least
-one segment, no empty segment, and no trailing `/`; every other byte is `A-Z`,
-`a-z`, `0-9`, `-`, `.`, `_`, or `~`. `{`, `}`, `*`, `:`, `?`, `#`, `%`, whitespace,
-and non-ASCII characters are refused. Two prefixes overlap when they are equal or
-one contains the other as whole leading segments (`/api` overlaps `/api/v1` but
-not `/api-v2`).
+one segment, no empty segment, no `.` or `..` segment, and no trailing `/`;
+every other byte is `A-Z`, `a-z`, `0-9`, `-`, `.`, `_`, or `~`. `{`, `}`, `*`,
+`:`, `?`, `#`, `%`, whitespace, and non-ASCII characters are refused. Two
+prefixes overlap when they are equal or one contains the other as whole leading
+segments (`/api` overlaps `/api/v1` but not `/api-v2`).
 
 `start` returns `ServeErrorKind::Extensions` before it binds or spawns a worker
 when mounts overlap each other or the host status path. The status route is off
@@ -380,9 +380,12 @@ unless enabled through `ripht::advanced::serve::with_router` and
 `HostRouterConfig::with_status_path`. Under `panic = "abort"`, an axum nesting
 panic aborts the process instead of returning a typed error.
 
-A native function whose name collides with a PHP or Swoole function fails engine
-startup with `SapiError::NativeFunctionCollision` (`ExecutionError::Initialization`
-in the facade error). A consumer needs no direct `axum` dependency: use
+A native function whose name is already a PHP function (built-in or extension)
+fails engine startup with `SapiError::NativeFunctionCollision`, which
+`Engine::try_instance()` returns and which, in a worker,
+`run_application_worker_with` returns as a worker startup error. Swoole function
+names collide the same way by source reading, not measured. A consumer needs no
+direct `axum` dependency: use
 `ripht::advanced::extension::{Router, routing}`. Run the pure example:
 
 ```bash

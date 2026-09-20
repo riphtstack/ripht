@@ -329,13 +329,13 @@ async fn overlapping_mounts_are_refused_before_bind_and_worker_spawn() {
     )
     .await;
 
-    assert_eq!(
-        error,
-        RouteMountError::Overlap {
-            first: MountPrefix::new("/api").expect("prefix"),
-            second: MountPrefix::new("/api/v1").expect("prefix"),
+    match error {
+        RouteMountError::Overlap { first, second, .. } => {
+            assert_eq!(first.as_str(), "/api");
+            assert_eq!(second.as_str(), "/api/v1");
         }
-    );
+        other => panic!("expected an overlap refusal, got {other}"),
+    }
 }
 
 #[tokio::test]
@@ -346,13 +346,17 @@ async fn a_mount_on_the_status_path_is_refused_before_bind_and_worker_spawn() {
 
     let error = refused(vec![mount("/_ripht", "a")], router).await;
 
-    assert_eq!(
-        error,
+    match error {
         RouteMountError::StatusPath {
-            prefix: MountPrefix::new("/_ripht").expect("prefix"),
-            status_path: "/_ripht/status".to_string(),
+            prefix,
+            status_path,
+            ..
+        } => {
+            assert_eq!(prefix.as_str(), "/_ripht");
+            assert_eq!(status_path, "/_ripht/status");
         }
-    );
+        other => panic!("expected a status path refusal, got {other}"),
+    }
 }
 
 #[tokio::test]
@@ -368,7 +372,9 @@ async fn a_router_axum_cannot_nest_is_refused_with_the_panic_text() {
     let error = refused(mounts, router()).await;
 
     match error {
-        RouteMountError::Nesting { prefix, message } => {
+        RouteMountError::Nesting {
+            prefix, message, ..
+        } => {
             assert_eq!(prefix.as_str(), "/legacy");
             assert!(message.contains("must not start with `:`"), "{message}");
         }
@@ -379,7 +385,7 @@ async fn a_router_axum_cannot_nest_is_refused_with_the_panic_text() {
 #[test]
 fn a_malformed_prefix_cannot_become_a_mount() {
     for prefix in [
-        "", "/", "api", "/api/", "/a//b", "/a/{id}", "/a?b", "/a b", "/ünï",
+        "", "/", "api", "/api/", "/a//b", "/a/{id}", "/a?b", "/a b", "/ünï", "/..", "/a/./b",
     ] {
         assert!(MountPrefix::new(prefix).is_err(), "{prefix:?}");
     }
@@ -440,6 +446,111 @@ async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
         .expect("response body");
 
     assert_eq!(body.as_ref(), b"from alpha");
+
+    let outcome = server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_all_reaped(&marker);
+}
+
+/// A mounted router that carries its own `.fallback` is nested beside the
+/// host's PHP fallback, and each answers only its own paths.
+///
+/// The smoke worker answers a PHP request with `generation-<n>:<path>`, so a
+/// body in that shape proves the request reached the worker and not a mount.
+#[tokio::test]
+async fn a_mount_with_its_own_fallback_and_the_php_application_answer_their_own_paths() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let mounted = Router::new()
+        .route("/x", get(|| async { "mount route" }))
+        .fallback(|| async { "mount fallback" });
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        config(),
+        vec![command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .mount(RouteMount::new(
+        MountPrefix::new("/mounted").expect("mount prefix"),
+        mounted,
+    ))
+    .start()
+    .await
+    .expect("running server");
+    let address = server.local_address();
+
+    assert_eq!(
+        http_get(address, "/mounted/x").await,
+        (StatusCode::OK, "mount route".to_string())
+    );
+    assert_eq!(
+        http_get(address, "/mounted/anything/else").await,
+        (StatusCode::OK, "mount fallback".to_string())
+    );
+
+    let (status, body) = http_get(address, "/application").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.ends_with(":/application"), "{body}");
+    assert!(body.starts_with("generation-"), "{body}");
+
+    let (status, body) = http_get(address, "/mountedx").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.ends_with(":/mountedx"), "{body}");
+    assert!(body.starts_with("generation-"), "{body}");
+
+    let outcome = server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_all_reaped(&marker);
+}
+
+/// `router_transform` keeps one transformation, so the second call replaces the
+/// first and only the second runs.
+#[tokio::test]
+async fn a_second_router_transform_replaces_the_first() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let first_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let second_ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let first = Arc::clone(&first_ran);
+    let second = Arc::clone(&second_ran);
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        config(),
+        vec![command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .router_transform(move |router| {
+        first.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        router
+    })
+    .router_transform(move |router| {
+        second.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        router
+    })
+    .start()
+    .await
+    .expect("running server");
+
+    assert!(!first_ran.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(second_ran.load(std::sync::atomic::Ordering::SeqCst));
 
     let outcome = server
         .shutdown(ShutdownRequest::forced(Some("test".to_string())))

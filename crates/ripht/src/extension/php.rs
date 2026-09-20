@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::OnceLock;
 
@@ -15,6 +15,11 @@ use super::set::{ExtensionRegistry, RegisteredExtensions};
 /// regard to ASCII case, so the registry does too, on the raw bytes of each
 /// name. [`Function`] belongs to `ripht-php-sapi`, so its shape follows that
 /// crate's releases.
+///
+/// The registry refuses `fastcgi_finish_request` whatever the SAPI's
+/// `fastcgi_finish_request_compatibility` flag says. A consumer that owns its
+/// `SapiConfig` and turns that flag off registers a function of that name
+/// itself, through `native::configure`, outside the registry.
 pub struct PhpRegistry<'registration> {
     extension: &'registration ExtensionName,
     registrations: &'registration mut PhpRegistrations,
@@ -40,14 +45,21 @@ impl PhpRegistry<'_> {
     ///
     /// Returns [`ExtensionError::InvalidRegistration`] for an unnamed or empty
     /// name, a name Ripht registers itself (see
-    /// [`builtin_function_names`]), or a name repeated within `functions`, and
+    /// [`builtin_function_names`]; refused even when the SAPI's
+    /// `fastcgi_finish_request_compatibility` flag is off), or a name repeated
+    /// within `functions`, and
     /// [`ExtensionError::RegistrationConflict`] for a name another extension, or
     /// this one in an earlier call, already registered.
     pub fn functions(&mut self, functions: &'static [Function]) -> Result<(), ExtensionError> {
         let mut added = Vec::with_capacity(functions.len());
+        let mut seen = HashSet::with_capacity(functions.len());
 
         for function in functions {
-            let key = self.validate(function, &added)?;
+            let key = self.validate(function)?;
+
+            if !seen.insert(key.clone()) {
+                return Err(self.invalid("a function name repeats within one registration"));
+            }
 
             added.push(key);
         }
@@ -63,7 +75,7 @@ impl PhpRegistry<'_> {
     }
 
     /// Returns the lowercase byte key of `function`, or the reason to refuse it.
-    fn validate(&self, function: &Function, added: &[Vec<u8>]) -> Result<Vec<u8>, ExtensionError> {
+    fn validate(&self, function: &Function) -> Result<Vec<u8>, ExtensionError> {
         let Some(name) = function.name() else {
             return Err(self.invalid("a function has no name"));
         };
@@ -79,10 +91,6 @@ impl PhpRegistry<'_> {
         }
 
         let key = name.to_bytes().to_ascii_lowercase();
-
-        if added.contains(&key) {
-            return Err(self.invalid("a function name repeats within one registration"));
-        }
 
         match self.registrations.owners.get(&key) {
             Some(owner) => Err(ExtensionError::RegistrationConflict {
@@ -155,6 +163,11 @@ impl RegisteredExtensions {
 /// owns; pass the slice to `ripht::advanced::execution::native::configure`
 /// before the engine starts. `run_application_worker_with` does that for the
 /// standard worker when the `serve` feature is on.
+///
+/// The registry never contains `fastcgi_finish_request`, and refuses that name
+/// from an extension, whatever the SAPI's `fastcgi_finish_request_compatibility`
+/// flag says. A consumer that owns its `SapiConfig` with the flag off registers
+/// a function of that name itself, outside the registry.
 ///
 /// The slice is created on the first call for each `registered` value and then
 /// leaked, so it lives for the life of the process: `native::configure`

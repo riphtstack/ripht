@@ -15,8 +15,14 @@ use axum::Router;
 /// A validated URL path prefix that a [`RouteMount`] is served under.
 ///
 /// A prefix starts with `/`, names at least one segment, has no empty segment
-/// and no trailing `/`, and every other byte is an RFC 3986 unreserved ASCII
-/// character (`A-Z a-z 0-9 - . _ ~`) or a `/` between segments.
+/// and no trailing `/`, has no `.` or `..` segment, and every other byte is an
+/// RFC 3986 unreserved ASCII character (`A-Z a-z 0-9 - . _ ~`) or a `/` between
+/// segments.
+///
+/// Clients and proxies remove dot segments before a request reaches the host,
+/// so a router mounted at `/a/./b` or `/..` would name a path no request can
+/// carry. A dot inside a longer segment (`/v1.2`, `/.well-known`, `/a..b`) is
+/// an ordinary character and stays valid.
 ///
 /// That is deliberately narrower than what axum tolerates. `{`, `}`, `*`, and
 /// `:` are router syntax, `?` and `#` cannot appear in a request path, and `%`
@@ -78,6 +84,15 @@ impl MountPrefix {
             });
         }
 
+        if prefix
+            .split('/')
+            .any(|segment| matches!(segment, "." | ".."))
+        {
+            return Err(MountPrefixError::DotSegment {
+                prefix: prefix.to_string(),
+            });
+        }
+
         Ok(Self(prefix.to_string()))
     }
 
@@ -93,8 +108,17 @@ impl MountPrefix {
     /// leading segments: `/api` overlaps `/api` and `/api/v1`, and does not
     /// overlap `/api-v2`. `other` is usually another prefix or a host route
     /// such as the status path.
+    ///
+    /// `other` is not validated. It must be a non-empty absolute path, meaning
+    /// it starts with `/`; any other text answers `false`, the empty string
+    /// included. The root `/` is an absolute path that overlaps only an equal
+    /// prefix, and no prefix equals it, so it answers `false` too.
     #[must_use]
     pub fn overlaps(&self, other: &str) -> bool {
+        if other.is_empty() {
+            return false;
+        }
+
         let this = self.as_str();
 
         this == other || contains_segments(this, other) || contains_segments(other, this)
@@ -123,26 +147,37 @@ fn contains_segments(outer: &str, inner: &str) -> bool {
 #[non_exhaustive]
 pub enum MountPrefixError {
     /// The text does not start with `/`.
+    #[non_exhaustive]
     MissingLeadingSlash {
         /// The rejected text.
         prefix: String,
     },
     /// The text is exactly `/`, which names no segment.
+    #[non_exhaustive]
     NoSegment {
         /// The rejected text.
         prefix: String,
     },
     /// The text ends with `/`.
+    #[non_exhaustive]
     TrailingSlash {
         /// The rejected text.
         prefix: String,
     },
     /// The text contains `//`.
+    #[non_exhaustive]
     EmptySegment {
         /// The rejected text.
         prefix: String,
     },
+    /// A segment of the text is `.` or `..`.
+    #[non_exhaustive]
+    DotSegment {
+        /// The rejected text.
+        prefix: String,
+    },
     /// The text contains a character outside the allowed set.
+    #[non_exhaustive]
     InvalidCharacter {
         /// The rejected text.
         prefix: String,
@@ -160,6 +195,7 @@ impl MountPrefixError {
             | Self::NoSegment { prefix }
             | Self::TrailingSlash { prefix }
             | Self::EmptySegment { prefix }
+            | Self::DotSegment { prefix }
             | Self::InvalidCharacter { prefix, .. } => prefix,
         }
     }
@@ -172,6 +208,7 @@ impl MountPrefixError {
             Self::NoSegment { .. } => "a mount prefix must name at least one segment",
             Self::TrailingSlash { .. } => "a mount prefix must not end with '/'",
             Self::EmptySegment { .. } => "a mount prefix must not contain an empty segment",
+            Self::DotSegment { .. } => "a mount prefix must not contain a '.' or '..' segment",
             Self::InvalidCharacter { .. } => {
                 "a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/'"
             }
@@ -186,6 +223,7 @@ impl MountPrefixError {
             Self::NoSegment { .. } => "mount_prefix.no_segment",
             Self::TrailingSlash { .. } => "mount_prefix.trailing_slash",
             Self::EmptySegment { .. } => "mount_prefix.empty_segment",
+            Self::DotSegment { .. } => "mount_prefix.dot_segment",
             Self::InvalidCharacter { .. } => "mount_prefix.invalid_character",
         }
     }
@@ -245,6 +283,7 @@ impl RouteMount {
 #[non_exhaustive]
 pub enum RouteMountError {
     /// Two mounts claim overlapping paths.
+    #[non_exhaustive]
     Overlap {
         /// The earlier mount's prefix.
         first: MountPrefix,
@@ -252,6 +291,7 @@ pub enum RouteMountError {
         second: MountPrefix,
     },
     /// A mount overlaps the host status path.
+    #[non_exhaustive]
     StatusPath {
         /// The mount's prefix.
         prefix: MountPrefix,
@@ -259,6 +299,7 @@ pub enum RouteMountError {
         status_path: String,
     },
     /// Axum panicked while nesting the mount's router.
+    #[non_exhaustive]
     Nesting {
         /// The mount's prefix.
         prefix: MountPrefix,
@@ -454,6 +495,33 @@ mod tests {
     }
 
     #[test]
+    fn dot_and_double_dot_segments_are_refused_wherever_they_appear() {
+        for prefix in ["/.", "/..", "/a/./b", "/a/../b", "/a/..", "/./a", "/../a"] {
+            assert_eq!(
+                prefix_error(prefix),
+                MountPrefixError::DotSegment {
+                    prefix: prefix.to_string(),
+                },
+                "{prefix:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dots_inside_a_longer_segment_stay_valid() {
+        for prefix in [
+            "/.well-known",
+            "/a..b",
+            "/v1.2",
+            "/...",
+            "/a./.b",
+            "/..a/b..",
+        ] {
+            assert_eq!(MountPrefix::new(prefix).expect(prefix).as_str(), prefix);
+        }
+    }
+
+    #[test]
     fn every_character_outside_the_unreserved_set_is_refused() {
         for (prefix, character) in [
             ("/{id}", '{'),
@@ -516,6 +584,29 @@ mod tests {
         assert!(deep.overlaps("/api"));
         assert!(!deep.overlaps("/api/v2"));
         assert!(!deep.overlaps("/api-v1"));
+    }
+
+    #[test]
+    fn overlap_treats_text_that_is_not_an_absolute_path_as_no_overlap() {
+        let api = MountPrefix::new("/api").expect("prefix");
+
+        assert!(!api.overlaps(""));
+        assert!(!api.overlaps("/"));
+        assert!(!api.overlaps("api"));
+        assert!(!api.overlaps("api/v1"));
+    }
+
+    #[test]
+    fn a_prefix_under_the_root_overlaps_only_an_equal_or_nested_path() {
+        let api = MountPrefix::new("/api").expect("prefix");
+        let deep = MountPrefix::new("/a/b/c").expect("prefix");
+
+        assert!(api.overlaps("/api"));
+        assert!(deep.overlaps("/a"));
+        assert!(deep.overlaps("/a/b"));
+        assert!(deep.overlaps("/a/b/c/d"));
+        assert!(!deep.overlaps("/a/c"));
+        assert!(!deep.overlaps("/"));
     }
 
     #[test]
@@ -587,5 +678,103 @@ mod tests {
             }
             other => panic!("expected a nesting error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn every_prefix_error_has_a_code_a_reason_and_a_display() {
+        let cases = [
+            (
+                prefix_error("alpha"),
+                "mount_prefix.missing_leading_slash",
+                "a mount prefix must start with '/'",
+                r#"mount prefix "alpha" is invalid: a mount prefix must start with '/'"#,
+            ),
+            (
+                prefix_error("/"),
+                "mount_prefix.no_segment",
+                "a mount prefix must name at least one segment",
+                r#"mount prefix "/" is invalid: a mount prefix must name at least one segment"#,
+            ),
+            (
+                prefix_error("/a/"),
+                "mount_prefix.trailing_slash",
+                "a mount prefix must not end with '/'",
+                r#"mount prefix "/a/" is invalid: a mount prefix must not end with '/'"#,
+            ),
+            (
+                prefix_error("/a//b"),
+                "mount_prefix.empty_segment",
+                "a mount prefix must not contain an empty segment",
+                r#"mount prefix "/a//b" is invalid: a mount prefix must not contain an empty segment"#,
+            ),
+            (
+                prefix_error("/a/../b"),
+                "mount_prefix.dot_segment",
+                "a mount prefix must not contain a '.' or '..' segment",
+                r#"mount prefix "/a/../b" is invalid: a mount prefix must not contain a '.' or '..' segment"#,
+            ),
+            (
+                prefix_error("/a?b"),
+                "mount_prefix.invalid_character",
+                "a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/'",
+                r#"mount prefix "/a?b" is invalid: a mount prefix may contain only A-Z, a-z, 0-9, '-', '.', '_', '~', and '/' (found '?')"#,
+            ),
+        ];
+
+        for (error, code, reason, display) in cases {
+            assert_eq!(error.code(), code);
+            assert_eq!(error.reason(), reason);
+            assert_eq!(error.to_string(), display);
+        }
+    }
+
+    #[test]
+    fn every_route_mount_error_has_a_code_and_a_display() {
+        let api = MountPrefix::new("/api").expect("prefix");
+        let versioned = MountPrefix::new("/api/v1").expect("prefix");
+        let cases = [
+            (
+                RouteMountError::Overlap {
+                    first: api.clone(),
+                    second: versioned,
+                },
+                "route_mount.overlap",
+                "route mount /api overlaps route mount /api/v1",
+            ),
+            (
+                RouteMountError::StatusPath {
+                    prefix: api.clone(),
+                    status_path: "/api/status".to_string(),
+                },
+                "route_mount.status_path",
+                "route mount /api overlaps the host status path /api/status",
+            ),
+            (
+                RouteMountError::Nesting {
+                    prefix: api,
+                    message: "axum refused".to_string(),
+                },
+                "route_mount.nesting",
+                "route mount /api cannot be nested: axum refused",
+            ),
+        ];
+
+        for (error, code, display) in cases {
+            assert_eq!(error.code(), code);
+            assert_eq!(error.to_string(), display);
+        }
+    }
+
+    #[test]
+    fn a_panic_payload_becomes_text_whatever_type_carried_it() {
+        assert_eq!(panic_message(Box::new("a literal")), "a literal");
+        assert_eq!(
+            panic_message(Box::new(String::from("a formatted message"))),
+            "a formatted message"
+        );
+        assert_eq!(
+            panic_message(Box::new(42_u32)),
+            "the panic payload was not text"
+        );
     }
 }
