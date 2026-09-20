@@ -183,22 +183,13 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`resolve_environment`](crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
 | [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
 | [`runtime_recipe`](crates/ripht/examples/runtime_recipe.rs) | Provider-neutral runtime recipe and immutable build lock without PHP | `cargo run -p ripht --example runtime_recipe --no-default-features --features build --locked --offline` |
-| [`engine_extension`](crates/ripht/examples/engine_extension.rs) | Extension dependency ordering and validation without PHP | `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline` |
+| [`engine_extension`](crates/ripht/examples/engine_extension.rs) | Extension registration order and one refused graph without PHP | `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline` |
 | [`execute_php`](crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
 | [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
 | [`serve_application`](crates/ripht/examples/serve_application.rs) | Stable application serving, the standard worker entry point, status/control handles, and exact shutdown | `cargo check -p ripht --example serve_application --features serve --locked --offline` |
 | [`native_php_function`](crates/ripht/examples/native_php_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
-
-Extensions register once, before the engine or listener starts. Build one
-`RegisteredExtensions` with `ExtensionSet` in a function both binaries call:
-`ripht::serve(..).extensions(&registered)` mounts host routes, and
-`ripht::run_application_worker_with(&registered)` registers native PHP
-functions in the worker process. An extension declares each capability it uses;
-invalid graphs, duplicate names, and uncompiled capabilities fail before startup.
-Extensions run in-process with the host's privileges. Route prefixes must not
-overlap a route the host already owns, such as its status path.
 
 `application_plan` uses an empty-byte fixture digest. Production callers must
 derive the runtime fingerprint from their selected runtime artifacts.
@@ -258,15 +249,17 @@ owning crates.
 | `ripht::run` and `ripht::ExecutionError` | Buffered PHP execution with a typed concurrent-entry failure |
 | `ripht::Command` and `ripht::command` | Parse PHP CLI arguments, prepare a typed command, and execute it through a configured engine |
 | `ripht::execution` | Web and CLI requests, results, headers, reports, and trace facts |
-| `ripht::serve` | Start a validated application and runtime bundle through the standard PHP worker contract |
+| `ripht::serve` and `ripht::ServeBuilder` | Start a validated application and runtime bundle through the standard PHP worker contract; `ServeBuilder::extensions` mounts registered extension routes |
 | `ripht::RunningServer` and `ripht::ServerControl` | Listener address, facts, coherent status, trace selection, graceful drain, forced shutdown, and exact cleanup |
-| `ripht::is_worker_process` and `ripht::run_application_worker` | Complete the worker half of the stable serving contract before argument parsing |
+| `ripht::is_worker_process`, `ripht::run_application_worker`, and `ripht::run_application_worker_with` | Complete the worker half of the stable serving contract before argument parsing; the `_with` form also registers extension native functions |
+| `ripht::extension` | Statically linked Rust extensions: `ExtensionSet`, `EngineExtension`, descriptors, and errors |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
 | `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
 | `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, SAPI configuration, and native registration |
 | `ripht::advanced::app` | Caller-defined Composer lookup and structural entrypoint rules |
 | `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
 | `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
+| `ripht::advanced::extension` | `HostRegistry`, `PhpRegistry`, `MountPrefix`, `RouteMount`, `Router`, `routing`, and the `native_functions` and `route_mounts` seams for a consumer that owns its worker or `ServerBuilder` |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
 | `ripht::build` | Provider-neutral recipes, resolved build locks, and generation identities |
 | `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, and atomic generation publication |
@@ -299,6 +292,9 @@ scoped `Call<'_>`, and writes an owned `PhpValue`. Handler errors and primary
 return-write failures use the declared fallback; a fallback that cannot be
 written becomes PHP `null`.
 
+Registering functions from a statically linked Rust extension instead? See
+[Register Rust extensions](#register-rust-extensions).
+
 ```text
 PHP call ─▶ Function + ArgInfo ─▶ native::invoke
                                   ├─ Call<'_> reads callback arguments
@@ -321,6 +317,77 @@ capability registry through `ripht::internals::process_events` with the
 Exact process identity and ordinary process operations use the stable and
 advanced facade tiers. The planned public Rust and typed PHP Process Events API
 remains roadmap work.
+
+## Register Rust extensions
+
+These are Rust extensions linked into your binary, not PHP extensions (`ripht ext`
+and `ripht::runtime::ExtensionInputs` are different). They register once, before
+the engine or listener starts, and run in-process with that process's privileges.
+
+```rust
+use ripht::extension::{
+    EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
+    ExtensionSet, ExtensionVersion, RegisteredExtensions,
+};
+
+struct Metrics;
+
+impl EngineExtension for Metrics {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(
+            ExtensionName::new("metrics").expect("the extension name is valid"),
+            ExtensionVersion::new(1, 0, 0),
+        )
+    }
+
+    fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+}
+
+fn registered() -> RegisteredExtensions {
+    ExtensionSet::default()
+        .extension(Metrics)
+        .build()
+        .expect("the extension graph is valid")
+}
+```
+
+Both the host and the worker binary call that function:
+
+| Consumer | Call | Effect |
+|---|---|---|
+| Host | `ripht::serve(..).extensions(&registered)` | Mounts host routes |
+| Worker | `ripht::run_application_worker_with(&registered)` | Registers native PHP functions |
+| Own worker or `ServerBuilder` | `ripht::advanced::extension::{native_functions, route_mounts}` | Pass functions to `native::configure` and mounts to `ServerBuilder::mount` |
+
+Each extension declares every capability it uses: `Host` (needs `serve`) and
+`PhpNative` (needs `native-functions`). `Commands` and `Build` are reserved and
+refused. Invalid graphs, duplicate names, undeclared capabilities, and
+capabilities that are not compiled in fail before startup with a stable
+`ExtensionError::code()`.
+
+Route prefixes are `MountPrefix` values. A prefix starts with `/`, has at least
+one segment, no empty segment, and no trailing `/`; every other byte is `A-Z`,
+`a-z`, `0-9`, `-`, `.`, `_`, or `~`. `{`, `}`, `*`, `:`, `?`, `#`, `%`, whitespace,
+and non-ASCII characters are refused. Two prefixes overlap when they are equal or
+one contains the other as whole leading segments (`/api` overlaps `/api/v1` but
+not `/api-v2`).
+
+`start` returns `ServeErrorKind::Extensions` before it binds or spawns a worker
+when mounts overlap each other or the host status path. The status route is off
+unless enabled through `ripht::advanced::serve::with_router` and
+`HostRouterConfig::with_status_path`. Under `panic = "abort"`, an axum nesting
+panic aborts the process instead of returning a typed error.
+
+A native function whose name collides with a PHP or Swoole function fails engine
+startup with `SapiError::NativeFunctionCollision` (`ExecutionError::Initialization`
+in the facade error). A consumer needs no direct `axum` dependency: use
+`ripht::advanced::extension::{Router, routing}`. Run the pure example:
+
+```bash
+cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline
+```
 
 ## Respect the embedded engine
 

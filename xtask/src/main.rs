@@ -246,6 +246,7 @@ fn run_check_workspace() -> DynResult<()> {
         ],
     )?;
     run_minimal_consumer_matrix(&workspace)?;
+    run_pure_extension_gates(&workspace)?;
     eprintln!(
         "workspace ok: facade, app, AST, build, CLI, protocol, manifest, SAPI, worker, and host"
     );
@@ -335,7 +336,7 @@ fn run_cargo(directory: &Path, args: &[&str]) -> DynResult<()> {
 fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
     let manifest = workspace.join(MINIMAL_CONSUMER_MANIFEST);
     let target = workspace.join(DOCS_CHECK_TARGET_DIR);
-    let matrix: [(&str, &[&str], &[&str]); 17] = [
+    let matrix: &[(&str, &[&str], &[&str])] = &[
         (
             "none",
             &["--no-default-features"],
@@ -343,6 +344,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -355,6 +357,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &[
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -367,6 +370,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &[
                 "ripht-app",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -379,6 +383,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             &[
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -392,6 +397,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-worker",
                 "ripht-php-protocol",
             ],
@@ -403,6 +409,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -415,6 +422,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -448,6 +456,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -475,6 +484,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-worker",
                 "ripht-php-protocol",
             ],
@@ -496,7 +506,12 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         (
             "default",
             &[],
-            &["ripht-host", "ripht-php-worker", "ripht-php-protocol"],
+            &[
+                "ripht-host",
+                "axum",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+            ],
         ),
         (
             "build",
@@ -505,6 +520,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-host",
+                "axum",
                 "ripht-php-sapi",
                 "ripht-php-worker",
                 "ripht-php-protocol",
@@ -517,7 +533,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         ),
     ];
 
-    for (name, features, forbidden_packages) in matrix {
+    for &(name, features, forbidden_packages) in matrix {
         let status = Command::new("cargo")
             .current_dir(workspace)
             .args(["check", "--locked", "--offline", "--manifest-path"])
@@ -540,6 +556,44 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         assert_minimal_consumer_closure(workspace, &manifest, features, &forbidden_packages)?;
     }
     assert_minimal_consumer_full_features(workspace, &manifest)?;
+
+    Ok(())
+}
+
+/// Runs the extension registry without a PHP prefix: the pure example, then the
+/// independent consumer's own tests with only the `extension` feature.
+fn run_pure_extension_gates(workspace: &Path) -> DynResult<()> {
+    run_cargo(
+        workspace,
+        &[
+            "run",
+            "-p",
+            "ripht",
+            "--example",
+            "engine_extension",
+            "--no-default-features",
+            "--features",
+            "extension",
+            "--locked",
+            "--offline",
+        ],
+    )?;
+    eprintln!("extension example ok: engine_extension ran without a PHP prefix");
+
+    run_cargo(
+        workspace,
+        &[
+            "test",
+            "--manifest-path",
+            MINIMAL_CONSUMER_MANIFEST,
+            "--no-default-features",
+            "--features",
+            "extension",
+            "--locked",
+            "--offline",
+        ],
+    )?;
+    eprintln!("extension consumer tests ok: minimal consumer passed with only `extension`");
 
     Ok(())
 }
