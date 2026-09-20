@@ -63,6 +63,12 @@ path = "tests/engine_extension_serve.rs"
 harness = false
 required-features = ["serve", "native-functions"]
 
+[[test]]
+name = "engine_host_control"
+path = "tests/engine_host_control.rs"
+harness = false
+required-features = ["serve", "native-functions"]
+
 [[example]]
 name = "discover_app"
 required-features = ["app"]

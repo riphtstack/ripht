@@ -205,6 +205,97 @@ async fn worker_runtime_identity_mismatch_rejects_startup() {
     ));
 }
 
+#[test]
+fn a_command_requires_no_extensions_until_it_names_a_fingerprint() {
+    let command = command("normal", Path::new("marker"));
+
+    assert_eq!(command.expected_extension_fingerprint(), "");
+    assert_eq!(
+        command
+            .extension_fingerprint("hello@1.0.0")
+            .expected_extension_fingerprint(),
+        "hello@1.0.0"
+    );
+}
+
+#[tokio::test]
+async fn worker_extension_fingerprint_mismatch_rejects_startup_and_reaps_the_worker() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("marker");
+    let command = command("normal", &marker)
+        .env("RIPHT_SMOKE_EXTENSIONS", "hello@1.0.0")
+        .extension_fingerprint("hello@1.0.0;metrics@0.3.1");
+
+    let result = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command],
+        init("extension fingerprint"),
+        resolver(&temp),
+    )
+    .await;
+
+    match result {
+        Err(error @ RuntimeError::ExtensionMismatch { .. }) => {
+            assert!(matches!(
+                &error,
+                RuntimeError::ExtensionMismatch { expected, actual }
+                    if expected == "hello@1.0.0;metrics@0.3.1" && actual == "hello@1.0.0"
+            ));
+            assert_eq!(
+                error.to_string(),
+                r#"worker extension mismatch: expected "hello@1.0.0;metrics@0.3.1", reported "hello@1.0.0""#
+            );
+        }
+        Err(other) => panic!("unexpected startup error: {other}"),
+        Ok(_) => panic!("startup accepted a worker with another extension fingerprint"),
+    }
+
+    assert_eq!(marker_pids(&marker).len(), 1);
+    wait_until_all_reaped(&marker).await;
+}
+
+#[tokio::test]
+async fn a_worker_reporting_no_extensions_is_refused_by_a_command_that_requires_one() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("marker");
+    let command = command("normal", &marker).extension_fingerprint("hello@1.0.0");
+
+    let result = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command],
+        init("missing extension"),
+        resolver(&temp),
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(RuntimeError::ExtensionMismatch { expected, actual })
+            if expected == "hello@1.0.0" && actual.is_empty()
+    ));
+    wait_until_all_reaped(&marker).await;
+}
+
+#[tokio::test]
+async fn worker_extension_fingerprint_that_matches_byte_for_byte_starts() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("marker");
+    let command = command("normal", &marker)
+        .env("RIPHT_SMOKE_EXTENSIONS", "hello@1.0.0;metrics@0.3.1")
+        .extension_fingerprint("hello@1.0.0;metrics@0.3.1");
+    let runtime = HostRuntime::<TestInit, TestRequest>::start(
+        config(1, 1, 10, Duration::from_secs(1), Duration::from_secs(1)),
+        vec![command],
+        init("matching extensions"),
+        resolver(&temp),
+    )
+    .await
+    .expect("a matching fingerprint starts");
+
+    stop(&runtime).await;
+    assert_all_reaped(&marker);
+}
+
 #[tokio::test]
 async fn request_bound_control_sender_delivers_every_action() {
     let temp = TempDir::new().expect("tempdir");

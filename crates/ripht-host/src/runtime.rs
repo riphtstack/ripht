@@ -63,6 +63,8 @@ pub struct WorkerCommand {
     current_dir: Option<PathBuf>,
     /// Optional PHP runtime identity required during the worker handshake.
     runtime: Option<WorkerRuntimeIdentity>,
+    /// Engine-extension fingerprint the worker must report; empty for none.
+    extension_fingerprint: String,
     process_faults: ProcessFaults,
 }
 
@@ -331,6 +333,7 @@ impl WorkerCommand {
             env: BTreeMap::new(),
             current_dir: None,
             runtime: None,
+            extension_fingerprint: String::new(),
             process_faults: ProcessFaults::default(),
         })
     }
@@ -443,6 +446,29 @@ impl WorkerCommand {
     pub fn runtime_identity(mut self, identity: WorkerRuntimeIdentity) -> Self {
         self.runtime = Some(identity);
         self
+    }
+
+    /// Requires the worker to report exactly this engine-extension fingerprint.
+    ///
+    /// The worker announces its fingerprint in the handshake
+    /// (`WorkerReady::extensions`), and the host compares it byte for byte with
+    /// this value before the worker serves a request. A worker whose
+    /// fingerprint differs is stopped and reaped, and the spawn fails with
+    /// [`RuntimeError::ExtensionMismatch`]. The string is opaque to the host:
+    /// its form belongs to whatever produced it on both sides. The default,
+    /// an empty string, requires a worker that links no extensions, which is
+    /// what a worker that never sets a fingerprint announces.
+    pub fn extension_fingerprint(mut self, fingerprint: impl Into<String>) -> Self {
+        self.extension_fingerprint = fingerprint.into();
+        self
+    }
+
+    /// The engine-extension fingerprint this command requires of its worker.
+    ///
+    /// Empty when the command requires a worker with no extensions.
+    #[must_use]
+    pub fn expected_extension_fingerprint(&self) -> &str {
+        &self.extension_fingerprint
     }
 
     #[cfg(test)]
@@ -1157,6 +1183,12 @@ impl ChildWorker {
                     actual: Box::new(actual_runtime),
                 });
             }
+            if ready.extensions != command.extension_fingerprint {
+                return Err(RuntimeError::ExtensionMismatch {
+                    expected: command.extension_fingerprint.clone(),
+                    actual: ready.extensions,
+                });
+            }
 
             Ok::<_, RuntimeError>((identity, stdin, stdout))
         };
@@ -1583,6 +1615,17 @@ pub enum RuntimeError {
         /// Runtime identity reported by the worker.
         actual: Box<WorkerRuntimeIdentity>,
     },
+    /// Worker reported a different engine-extension fingerprint than the
+    /// command requires.
+    ///
+    /// Both strings are opaque and compared byte for byte; see
+    /// [`WorkerCommand::extension_fingerprint`].
+    ExtensionMismatch {
+        /// Fingerprint the command requires.
+        expected: String,
+        /// Fingerprint the worker reported.
+        actual: String,
+    },
     /// Request exchange exceeded its deadline.
     RequestTimeout,
     /// Request execution was cancelled by its caller or host shutdown.
@@ -1707,6 +1750,10 @@ impl std::fmt::Display for RuntimeError {
                 formatter,
                 "worker runtime mismatch: {}",
                 describe_runtime_mismatch(expected, actual)
+            ),
+            Self::ExtensionMismatch { expected, actual } => write!(
+                formatter,
+                "worker extension mismatch: expected {expected:?}, reported {actual:?}"
             ),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
             Self::RequestCancelled => formatter.write_str("worker request was cancelled"),

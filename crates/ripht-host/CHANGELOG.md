@@ -71,7 +71,8 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
 
 - Worker protocol v7: the host speaks `worker-v7` and refuses a worker whose
   handshake reports another protocol version. `WorkerReady` carries a new opaque
-  `extensions` fingerprint that the host does not yet compare.
+  `extensions` fingerprint that the host compares against
+  `WorkerCommand::extension_fingerprint`.
 - Host request port: a worker's `HostRequest` frame is consumed by the worker
   transport, answered with one `HostReply`, and never forwarded to a
   `RuntimeAdapter`. `ResponseSequence` accepts a host request in every phase
@@ -100,6 +101,15 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   generation or a finished request is refused with `StaleIdentity`. The
   supervisor answers it without waiting on the busy worker slot
   (`ControlCommand::RecycleWorker`, crate-private).
+- `WorkerCommand::extension_fingerprint` sets the engine-extension fingerprint a
+  worker must report, and `WorkerCommand::expected_extension_fingerprint` reads
+  it back. The default is the empty string, which requires a worker that links
+  no extensions. The worker-spawn handshake compares the value against
+  `WorkerReady::extensions` byte for byte, beside the runtime-identity check,
+  and stops and reaps a worker that differs. The string is opaque to the host.
+- `RuntimeError::ExtensionMismatch { expected, actual }`: the typed refusal for
+  a worker whose reported extension fingerprint differs from the command's. Its
+  `Display` reads `worker extension mismatch: expected "...", reported "..."`.
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha

@@ -118,7 +118,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity: WorkerIdentity::new(init.slot_id, init.generation, ready_pid),
             runtime,
-            extensions: String::new(),
+            extensions: std::env::var("RIPHT_SMOKE_EXTENSIONS").unwrap_or_default(),
         },
     )?;
 

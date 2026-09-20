@@ -16,6 +16,7 @@ use ripht_host::{
 use serde::{Deserialize, Serialize};
 
 use crate::extension::RegisteredExtensions;
+use crate::extension::fingerprint::{self, LinkedNatives};
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -39,6 +40,7 @@ pub struct ServeBuilder {
     router: HostRouterConfig,
     trace_selection: Option<TraceSelection>,
     mounts: Vec<RouteMount>,
+    linked_natives: LinkedNatives,
 }
 
 impl ServeBuilder {
@@ -56,6 +58,7 @@ impl ServeBuilder {
             ),
             trace_selection: None,
             mounts: Vec::new(),
+            linked_natives: LinkedNatives::new(),
         }
     }
 
@@ -80,20 +83,35 @@ impl ServeBuilder {
         self
     }
 
-    /// Serves the routes that registered extensions mounted.
+    /// Serves the routes that registered extensions mounted, and requires the
+    /// worker to link their native functions.
     ///
-    /// Only the host capability is used here. Native PHP functions register in
-    /// the worker process; pass the same registrations to
-    /// [`run_application_worker_with`]. Calling this again adds routes.
+    /// The host capability adds routes. Native PHP functions register in the
+    /// worker process; pass the same registrations to
+    /// [`run_application_worker_with`]. Calling this again adds routes and adds
+    /// to the native-function extensions the workers must link.
     ///
     /// The generic host validates the mounts when `start` runs, before it binds
     /// the listener or spawns a worker. `start` fails with
     /// [`ServeErrorKind::Extensions`], carrying the host's route-mount error as
     /// its source, when mounts overlap each other or the host status path, or
     /// when axum cannot nest a mounted router.
+    ///
+    /// Every worker must link exactly the extensions that declare
+    /// [`Capability::PhpNative`](crate::extension::Capability::PhpNative) across
+    /// all calls: the worker announces a fingerprint of them in its handshake,
+    /// and the host compares it byte for byte. A worker with an extension
+    /// missing or one more, or at another version, is stopped, and `start`
+    /// fails with [`ServeErrorKind::Host`] whose source chain holds
+    /// `RuntimeError::ExtensionMismatch`. An extension that declares only
+    /// [`Capability::Host`](crate::extension::Capability::Host) is not
+    /// compared, so the host may register routes the worker never links. Without
+    /// a call to this method the host expects a worker with no extensions, which
+    /// is what [`run_application_worker`] is.
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.mounts.extend(registered.host_mounts());
+        self.linked_natives.extend(registered.linked_natives());
 
         self
     }
@@ -152,9 +170,12 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 /// Runs the standard worker half of [`serve`] with registered extensions.
 ///
 /// Native PHP functions from `extensions` are registered before the engine
-/// starts. Build `extensions` with the same function the host binary uses, so
-/// both processes agree on what is linked. With no extension registered this
-/// behaves exactly like [`run_application_worker`].
+/// starts, and the worker announces a fingerprint of the extensions that declare
+/// [`Capability::PhpNative`](crate::extension::Capability::PhpNative) in its
+/// handshake. Build `extensions` with the same function the host binary uses, so
+/// both processes agree on what is linked: a host that expects a different set
+/// refuses this worker at startup. With no extension registered this behaves
+/// exactly like [`run_application_worker`].
 ///
 /// # Errors
 ///
@@ -202,6 +223,7 @@ pub fn run_application_worker_with(
             runtime,
         })
     })
+    .extension_fingerprint(extensions.worker_fingerprint())
     .serve()
     .map_err(ApplicationWorkerError::worker)
 }
@@ -272,6 +294,7 @@ where
             router,
             trace_selection,
             mounts,
+            linked_natives,
         } = self.builder;
 
         validate_runtime_identity(&application, &runtime)?;
@@ -282,7 +305,12 @@ where
         };
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
-        let commands = worker_commands(&application, &runtime, &pool)?;
+        let commands = worker_commands(
+            &application,
+            &runtime,
+            &pool,
+            &fingerprint::render(&linked_natives),
+        )?;
 
         let mut server = ripht_host::ServerBuilder::new(
             address,
@@ -556,8 +584,9 @@ fn worker_commands(
     application: &ApplicationPlan,
     runtime: &RuntimeBundle,
     pool: &PoolConfig,
+    extension_fingerprint: &str,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
-    worker_commands_with(application, pool, || {
+    worker_commands_with(application, pool, extension_fingerprint, || {
         runtime
             .worker_command(application.root())
             .map_err(ServeError::runtime_bundle)
@@ -567,6 +596,7 @@ fn worker_commands(
 fn worker_commands_with(
     application: &ApplicationPlan,
     pool: &PoolConfig,
+    extension_fingerprint: &str,
     mut command: impl FnMut() -> Result<ripht_host::WorkerCommand, ServeError>,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
     let command_count = worker_count(pool.workers())?;
@@ -579,7 +609,8 @@ fn worker_commands_with(
         commands.push(
             command
                 .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
-                .function_tracing(true),
+                .function_tracing(true)
+                .extension_fingerprint(extension_fingerprint),
         );
     }
 
@@ -927,7 +958,7 @@ mod tests {
             .build()
             .expect("pool policy");
         let executable = std::env::current_exe().expect("test executable");
-        let commands = worker_commands_with(&application, &pool, || {
+        let commands = worker_commands_with(&application, &pool, "", || {
             ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
         })
         .expect("derived commands");
@@ -1002,13 +1033,14 @@ mod tests {
         .build()
         .expect("pool policy");
         let executable = std::env::current_exe().expect("test executable");
-        let commands = worker_commands_with(&application, &pool, || {
+        let commands = worker_commands_with(&application, &pool, "hello@1.0.0", || {
             ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
         })
         .expect("derived commands");
 
         assert_eq!(commands.len(), 2);
         for command in commands {
+            assert_eq!(command.expected_extension_fingerprint(), "hello@1.0.0");
             assert_eq!(
                 command.environment().get(OsStr::new("APP_MODE")),
                 Some(&"test".into())

@@ -5,7 +5,9 @@ mod support;
 use std::ffi::{CStr, c_void};
 
 use ripht::advanced::execution::native::{ArgInfo, Function, NativeType, ReturnValue};
-use ripht::advanced::extension::native_functions;
+#[cfg(feature = "serve")]
+use ripht::advanced::extension::HostControl;
+use ripht::advanced::extension::{native_functions, worker_fingerprint};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -364,5 +366,249 @@ fn every_native_error_displays_its_text() {
     for (error, code, text) in table {
         assert_eq!(error.code(), code, "{error:?}");
         assert_eq!(error.to_string(), text, "{error:?}");
+    }
+}
+
+/// Declares capabilities and registers nothing.
+struct Declared(ExtensionDescriptor);
+
+impl EngineExtension for Declared {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        self.0.clone()
+    }
+
+    fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        Ok(())
+    }
+}
+
+fn native(text: &str, major: u32, minor: u32, patch: u32) -> Declared {
+    Declared(
+        ExtensionDescriptor::new(name(text), ExtensionVersion::new(major, minor, patch))
+            .declares(Capability::PhpNative),
+    )
+}
+
+fn fingerprint_of(extensions: impl IntoIterator<Item = Declared>) -> String {
+    let registered = set_of(extensions).build().expect("the extensions register");
+
+    worker_fingerprint(&registered)
+}
+
+#[test]
+fn an_empty_set_has_an_empty_fingerprint() {
+    assert_eq!(fingerprint_of([]), "");
+    assert_eq!(worker_fingerprint(&RegisteredExtensions::default()), "");
+}
+
+#[test]
+fn the_fingerprint_lists_native_extensions_sorted_by_name_and_joined_with_semicolons() {
+    let fingerprint = fingerprint_of([native("zeta", 2, 0, 1), native("alpha", 1, 2, 3)]);
+
+    assert_eq!(fingerprint, "alpha@1.2.3;zeta@2.0.1");
+}
+
+#[test]
+fn a_single_extension_has_no_separator() {
+    assert_eq!(fingerprint_of([native("solo", 0, 3, 0)]), "solo@0.3.0");
+}
+
+#[test]
+fn an_extension_that_declares_no_native_capability_is_not_listed() {
+    let quiet = Declared(ExtensionDescriptor::new(
+        name("quiet"),
+        ExtensionVersion::new(1, 0, 0),
+    ));
+
+    assert_eq!(
+        fingerprint_of([quiet, native("loud", 1, 0, 0)]),
+        "loud@1.0.0"
+    );
+}
+
+#[cfg(feature = "serve")]
+#[test]
+fn a_host_only_extension_never_changes_the_fingerprint() {
+    let host_only = Declared(
+        ExtensionDescriptor::new(name("routes"), ExtensionVersion::new(9, 9, 9))
+            .declares(Capability::Host),
+    );
+    let both = Declared(
+        ExtensionDescriptor::new(name("both"), ExtensionVersion::new(1, 0, 0))
+            .declares(Capability::Host)
+            .declares(Capability::PhpNative),
+    );
+
+    assert_eq!(fingerprint_of([host_only, both]), "both@1.0.0");
+}
+
+#[test]
+fn entries_sort_by_name_not_by_their_rendered_text() {
+    // `-` sorts before `@`, so comparing rendered entries would put `a-b`
+    // first; by name `a` comes before `a-b`.
+    let fingerprint = fingerprint_of([native("a-b", 1, 0, 0), native("a", 1, 0, 0)]);
+
+    assert_eq!(fingerprint, "a@1.0.0;a-b@1.0.0");
+}
+
+#[test]
+fn the_fingerprint_follows_name_order_not_dependency_order() {
+    let app = Declared(
+        ExtensionDescriptor::new(name("app"), ExtensionVersion::new(1, 0, 0))
+            .declares(Capability::PhpNative)
+            .requires(name("base"), ExtensionVersion::new(1, 0, 0)),
+    );
+    let registered = set_of([native("base", 1, 0, 0), app])
+        .build()
+        .expect("the extensions register");
+    let registration_order: Vec<&str> = registered
+        .descriptors()
+        .iter()
+        .map(|descriptor| descriptor.name().as_str())
+        .collect();
+
+    assert_eq!(registration_order, ["base", "app"]);
+    assert_eq!(worker_fingerprint(&registered), "app@1.0.0;base@1.0.0");
+}
+
+#[test]
+fn the_fingerprint_is_stable_across_insertion_order() {
+    let forward = fingerprint_of([
+        native("alpha", 1, 0, 0),
+        native("beta", 1, 0, 0),
+        native("gamma", 1, 0, 0),
+    ]);
+    let reverse = fingerprint_of([
+        native("gamma", 1, 0, 0),
+        native("beta", 1, 0, 0),
+        native("alpha", 1, 0, 0),
+    ]);
+
+    assert_eq!(forward, "alpha@1.0.0;beta@1.0.0;gamma@1.0.0");
+    assert_eq!(forward, reverse);
+}
+
+#[test]
+fn a_version_change_changes_the_fingerprint() {
+    let base = fingerprint_of([native("alpha", 1, 2, 3)]);
+
+    for changed in [
+        native("alpha", 2, 2, 3),
+        native("alpha", 1, 3, 3),
+        native("alpha", 1, 2, 4),
+    ] {
+        assert_ne!(fingerprint_of([changed]), base);
+    }
+}
+
+#[cfg(feature = "serve")]
+mod host_control {
+    use super::*;
+
+    const NAMES: [&str; 3] = [
+        "ripht_host_status",
+        "ripht_host_drain",
+        "ripht_host_recycle_worker",
+    ];
+
+    static STATUS_LOOKALIKE: [Function; 1] = [function(c"RIPHT_HOST_status")];
+
+    fn host_control() -> RegisteredExtensions {
+        ExtensionSet::default()
+            .extension(HostControl)
+            .build()
+            .expect("the host control extension registers")
+    }
+
+    #[test]
+    fn registers_exactly_the_three_host_functions_in_order() {
+        assert_eq!(function_names(&host_control()), NAMES);
+    }
+
+    #[test]
+    fn every_function_takes_no_arguments() {
+        let registered = host_control();
+
+        for function in native_functions(&registered) {
+            assert_eq!(function.required_num_args(), 0, "{:?}", function.name());
+        }
+    }
+
+    #[test]
+    fn its_fingerprint_names_it_and_its_version() {
+        assert_eq!(
+            worker_fingerprint(&host_control()),
+            "ripht-host-control@1.0.0"
+        );
+    }
+
+    #[test]
+    fn declares_only_the_native_capability() {
+        let registered = host_control();
+        let [descriptor] = registered.descriptors() else {
+            panic!("one extension registered");
+        };
+
+        assert_eq!(descriptor.name().as_str(), "ripht-host-control");
+        assert_eq!(descriptor.version(), ExtensionVersion::new(1, 0, 0));
+        assert_eq!(
+            descriptor.capabilities().iter().collect::<Vec<_>>(),
+            [Capability::PhpNative]
+        );
+    }
+
+    #[test]
+    fn is_not_registered_unless_the_consumer_adds_it() {
+        let registered = ExtensionSet::default()
+            .build()
+            .expect("an empty set builds");
+
+        assert!(native_functions(&registered).is_empty());
+        assert_eq!(worker_fingerprint(&registered), "");
+    }
+
+    #[test]
+    fn conflicts_with_an_extension_that_registers_one_of_its_names() {
+        let error = ExtensionSet::default()
+            .extension(HostControl)
+            .extension(Natives::new(declaring("zeta"), &STATUS_LOOKALIKE))
+            .build()
+            .expect_err("the colliding name is refused");
+
+        assert_eq!(error.code(), "extension.registration_conflict");
+        assert!(matches!(
+            &error,
+            ExtensionError::RegistrationConflict { extension, owner, capability, key, .. }
+                if *extension == name("zeta")
+                    && *owner == name("ripht-host-control")
+                    && *capability == Capability::PhpNative
+                    && key == "RIPHT_HOST_status"
+        ));
+    }
+
+    #[test]
+    fn an_extension_named_first_makes_the_host_control_the_one_refused() {
+        let error = ExtensionSet::default()
+            .extension(HostControl)
+            .extension(Natives::new(declaring("alpha"), &STATUS_LOOKALIKE))
+            .build()
+            .expect_err("the colliding name is refused");
+
+        assert!(matches!(
+            &error,
+            ExtensionError::RegistrationConflict { extension, owner, .. }
+                if *extension == name("ripht-host-control") && *owner == name("alpha")
+        ));
+    }
+
+    #[test]
+    fn a_second_host_control_is_a_duplicate_name() {
+        let error = ExtensionSet::default()
+            .extension(HostControl)
+            .extension(HostControl)
+            .build()
+            .expect_err("the duplicate is refused");
+
+        assert_eq!(error.code(), "extension.duplicate_name");
     }
 }

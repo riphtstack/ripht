@@ -8,6 +8,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use ripht::advanced::extension::worker_fingerprint;
 use ripht::extension::{
     Capability, CapabilitySet, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, REGISTRY_API, RegisteredExtensions,
@@ -1094,4 +1095,14 @@ fn every_graph_error_has_a_distinct_code() {
     codes.dedup();
 
     assert_eq!(codes.len(), listed);
+}
+
+#[test]
+fn a_set_with_no_native_capability_has_an_empty_worker_fingerprint() {
+    let quiet = Probe::new(ExtensionDescriptor::new(name("quiet"), ONE));
+    let registered = set_of([quiet]).build().expect("the extension registers");
+
+    assert_eq!(registered.descriptors().len(), 1);
+    assert_eq!(worker_fingerprint(&registered), "");
+    assert_eq!(worker_fingerprint(&RegisteredExtensions::default()), "");
 }

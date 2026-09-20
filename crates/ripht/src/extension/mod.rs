@@ -26,13 +26,21 @@
 //! consumes only its own capabilities. The registry handles and the functions
 //! that hand registrations to a worker or a `ServerBuilder` you own are in
 //! `ripht::advanced::extension`.
+//!
+//! A host also checks that its worker links the same native-function
+//! extensions it was configured with: the two sides compare a fingerprint of
+//! the [`Capability::PhpNative`] extensions during the worker handshake, and a
+//! difference in either direction stops startup.
 
 mod descriptor;
 mod error;
 mod set;
 
+pub(crate) mod fingerprint;
 #[cfg(feature = "serve")]
 pub(crate) mod host;
+#[cfg(all(feature = "serve", feature = "native-functions"))]
+pub(crate) mod host_control;
 #[cfg(feature = "native-functions")]
 pub(crate) mod php;
 

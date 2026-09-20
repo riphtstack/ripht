@@ -277,13 +277,21 @@ pub mod advanced {
     ///
     /// Holds the two registry handles (`HostRegistry`, `PhpRegistry`), the
     /// types extension routes and functions are written with (`MountPrefix`,
-    /// `Router`, `routing`), and the functions that give a consumer that owns
-    /// its worker or its `ServerBuilder` what the registrations produced
-    /// (`native_functions`, `route_mounts`).
+    /// `Router`, `routing`), the functions that give a consumer that owns its
+    /// worker or its `ServerBuilder` what the registrations produced
+    /// (`native_functions`, `route_mounts`, `worker_fingerprint`), and the
+    /// opt-in `HostControl` extension that gives PHP typed host controls.
     #[cfg(feature = "extension")]
     pub mod extension {
         #[cfg(feature = "serve")]
         pub use crate::extension::host::{HostRegistry, route_mounts};
+
+        pub use crate::extension::fingerprint::worker_fingerprint;
+
+        // Advanced-tier only: the extension's behavior is written against the
+        // worker crate's host port, so it stays off the stable `extension` module.
+        #[cfg(all(feature = "serve", feature = "native-functions"))]
+        pub use crate::extension::host_control::HostControl;
 
         /// The validated route prefix a mount is served under, its error, and
         /// the prefix-and-router pair the host consumes.

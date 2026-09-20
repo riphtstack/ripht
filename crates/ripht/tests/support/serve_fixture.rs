@@ -69,6 +69,57 @@ pub async fn request(address: SocketAddr, path: &str) -> io::Result<Vec<u8>> {
     Ok(response)
 }
 
+/// Returns the body of a raw HTTP/1.1 `response`, decoding chunked transfer
+/// encoding when the head declares it.
+pub fn response_body(response: &[u8]) -> io::Result<Vec<u8>> {
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .ok_or_else(|| malformed("the response has no end of headers"))?;
+    let head = String::from_utf8_lossy(&response[..split]).to_ascii_lowercase();
+    let body = &response[split + 4..];
+
+    if head.contains("transfer-encoding: chunked") {
+        return dechunk(body);
+    }
+
+    Ok(body.to_vec())
+}
+
+fn dechunk(mut rest: &[u8]) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+
+    loop {
+        let line_end = rest
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .ok_or_else(|| malformed("a chunk size line is unterminated"))?;
+        let line = std::str::from_utf8(&rest[..line_end])
+            .map_err(|_| malformed("a chunk size line is not UTF-8"))?;
+        let digits = line.split(';').next().unwrap_or_default().trim();
+        let size = usize::from_str_radix(digits, 16)
+            .map_err(|_| malformed("a chunk size is not hexadecimal"))?;
+
+        rest = &rest[line_end + 2..];
+
+        if size == 0 {
+            return Ok(body);
+        }
+
+        if rest.len() < size + 2 {
+            return Err(malformed("a chunk is shorter than its declared size"));
+        }
+
+        body.extend_from_slice(&rest[..size]);
+
+        rest = &rest[size + 2..];
+    }
+}
+
+fn malformed(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason.to_string())
+}
+
 pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String, Box<dyn Error>> {
     fs::create_dir_all(root.join("prefix/include/php/main"))?;
     fs::create_dir_all(root.join("prefix/include/php/Zend"))?;
