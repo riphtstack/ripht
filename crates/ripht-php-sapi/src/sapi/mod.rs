@@ -1002,9 +1002,10 @@ impl RiphtSapi {
     }
 
     /// [`execute_with_sink`](Self::execute_with_sink) plus
-    /// [`ExecutionOptions`]: a cooperative deadline and/or a shared
+    /// [`ExecutionOptions`]: a cooperative deadline, a shared
     /// [`ExecutionControl`](crate::ExecutionControl) for host-side
-    /// cancellation.
+    /// cancellation, and request-scoped state for natives
+    /// ([`ExecutionOptions::with_request_state`]).
     ///
     /// # Errors
     ///

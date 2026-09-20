@@ -21,6 +21,7 @@ mod sink;
 mod trace;
 
 pub use context::ExecutionContext;
+pub(crate) use control::RequestState;
 pub use control::{ExecutionControl, ExecutionOptions};
 pub use header::ResponseHeader;
 pub use hooks::{ExecutionHooks, NoOpHooks, OutputAction, StreamingCallback};

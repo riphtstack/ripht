@@ -3,6 +3,26 @@
 ## [Unreleased]
 
 ### Added
+- `ExecutionOptions::with_request_state` attaches an `Arc<T>` (`T: Send +
+  Sync`) to one request, keyed by type, and `Call::request_state::<T>()` lets a
+  native borrow it as `Option<&T>`. The borrow is tied to the `Call`, so it
+  cannot leave the handler. The state is `None` outside a request, when no
+  value of that type was attached, and on every execute path that takes no
+  `ExecutionOptions`. The request releases its reference in teardown, after
+  `php_request_shutdown`; `T::drop` must not panic.
+- `Call::execution_time_remaining` reports what is left of the timeout timer
+  PHP armed for `max_execution_time`: `None` for no limit, `Some(Duration::ZERO)`
+  for an expired limit or a build whose timer cannot be read. It reads the
+  timer itself, so `set_time_limit`, `ini_set`, and per-request INI overrides
+  are reflected. **The SAPI does not clamp a native's wait.** PHP keeps
+  counting while a native is parked, and once `max_execution_time` plus
+  `hard_timeout` (default 2 s) has passed the engine calls `_exit(124)` and the
+  process dies without unwinding; a native that blocks must bound its wait by
+  this value minus a margin. On Apple Silicon the timer is wall clock; where
+  PHP arms `ITIMER_PROF` the value counts CPU time and is only an upper bound.
+- `ExecutionControl::deadline_remaining(now)` reads the time left to the
+  request deadline (`None` when unset, zero once passed or latched) without
+  latching it, so a native's wait can end at the request deadline as well.
 - On macOS, Ripht derives a static-link plan from `bin/php-config` and `lib/`
   when no plan is staged. A staged plan remains authoritative; the build also
   attempts a diagnostic derivation, warns when the two disagree, and warns

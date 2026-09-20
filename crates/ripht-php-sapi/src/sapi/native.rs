@@ -3,12 +3,14 @@
 //! Hosts can register native functions before PHP startup, while argument and
 //! return helpers keep the call-frame assumptions centralized in ripht.
 
+use std::any::Any;
 use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
+use std::time::Duration;
 
 use super::ffi;
 use super::ffi::zend_function_entry;
@@ -703,6 +705,96 @@ impl<'frame> Call<'frame> {
     /// invoked from capability-free safe Rust.
     pub fn finish_current_request(&self) -> bool {
         super::callbacks::finish_current_request()
+    }
+
+    /// Borrows the request-scoped state the host attached with
+    /// [`ExecutionOptions::with_request_state`](crate::ExecutionOptions::with_request_state).
+    ///
+    /// Returns `None` outside a request, when the host attached no state of
+    /// type `T`, and on every execute path that takes no
+    /// [`ExecutionOptions`](crate::ExecutionOptions) (`execute`,
+    /// `execute_streaming`, `execute_with_hooks`, and the CLI commands).
+    ///
+    /// The borrow ends with this call, so the reference cannot outlive the
+    /// native handler that asked for it. The request releases the state when
+    /// it ends, never earlier; `T::drop` must not panic (see
+    /// [`ExecutionOptions::with_request_state`](crate::ExecutionOptions::with_request_state)).
+    ///
+    /// ```compile_fail
+    /// use std::ffi::c_void;
+    /// use ripht_php_sapi::native::{self, Call, PhpValue, ReturnValue};
+    ///
+    /// struct Marker;
+    ///
+    /// let mut escaped: Option<&Marker> = None;
+    /// let execute_data = std::ptr::null_mut::<c_void>();
+    /// let return_value = std::ptr::null_mut::<ReturnValue>();
+    ///
+    /// unsafe {
+    ///     let _ = native::invoke(
+    ///         execute_data,
+    ///         return_value,
+    ///         PhpValue::Null,
+    ///         |call: &Call<'_>| {
+    ///             escaped = call.request_state::<Marker>();
+    ///             Ok(PhpValue::Null)
+    ///         },
+    ///     );
+    /// }
+    /// ```
+    pub fn request_state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        // SAFETY: `Call` exists only while `invoke` holds the engine entry for
+        // this native callback, so access to the request context is serialized.
+        let context = unsafe { super::callbacks::get_context()? };
+
+        // SAFETY: `context` is the boxed `ServerContext` the executor installed
+        // for the active request. Teardown reclaims it only after
+        // `php_request_shutdown`, which cannot begin while this call's frame is
+        // on PHP's stack, and the state lives in `Arc` allocations the context
+        // owns, not in the struct other callbacks borrow mutably. The returned
+        // borrow is bounded by `&self`, which `invoke` confines to the handler.
+        unsafe { (*context).request_state::<T>() }
+    }
+
+    /// How long PHP will let this request keep running, or `None` when it has
+    /// no time limit.
+    ///
+    /// This reads the timeout timer PHP actually armed, so it stays correct
+    /// after `set_time_limit`, `ini_set('max_execution_time')`, and a
+    /// per-request INI override, each of which restarts the limit from its new
+    /// value. `Some(Duration::ZERO)` means the limit has expired **or** that
+    /// this build's timer cannot be read; treat both as "do not wait".
+    ///
+    /// # A native that waits must clamp itself
+    ///
+    /// The SAPI does not bound a native's blocking. PHP keeps counting
+    /// `max_execution_time` while a native is parked, and once the limit has
+    /// passed by `hard_timeout` seconds more (default 2) the engine's timeout
+    /// handler calls `_exit(124)`, ending the whole process without unwinding.
+    /// A wait therefore must not exceed this value minus a margin; a wait
+    /// longer than the limit plus `hard_timeout` is not a late error but the
+    /// death of the worker.
+    ///
+    /// Where the platform arms the timer against wall-clock time (Apple
+    /// Silicon, Cygwin, PASE) the value falls while a native waits. Elsewhere
+    /// PHP counts process CPU time, a parked native consumes none of it, and
+    /// the value is only an upper bound on a safe wait.
+    pub fn execution_time_remaining(&self) -> Option<Duration> {
+        let mut microseconds = 0_u64;
+
+        // SAFETY: `Call` holds the engine entry, so the request's timeout state
+        // is read serialized, and `microseconds` is valid for one `u64` write.
+        let state = unsafe {
+            ffi::ripht_sapi_execution_time_remaining(&mut microseconds)
+        };
+
+        match state {
+            ffi::RIPHT_EXECUTION_TIME_UNLIMITED => None,
+            ffi::RIPHT_EXECUTION_TIME_LIMITED => {
+                Some(Duration::from_micros(microseconds))
+            }
+            _ => Some(Duration::ZERO),
+        }
     }
 
     fn write_response(

@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::cell::Cell;
 use std::ffi::CString;
 use std::sync::{Arc, OnceLock};
@@ -5,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::execution::{
     AbortReason, ExecutionContext, ExecutionControl, ExecutionMessage,
-    ExecutionReport, ExecutionReportParts, ExecutionResult, ResponseHeader,
-    ResponseSink, SinkResult,
+    ExecutionReport, ExecutionReportParts, ExecutionResult, RequestState,
+    ResponseHeader, ResponseSink, SinkResult,
 };
 use crate::sapi::ServerVarsCString;
 use crate::sapi::response::{BufferedResponseSink, ResponseLifecycle};
@@ -159,6 +160,9 @@ pub struct ServerContext {
     response: ResponseLifecycle,
     sink: ResponseTarget,
     control: Arc<ExecutionControl>,
+    /// Host values natives read for this request. Taken and dropped by request
+    /// teardown, so they never outlive the request even if the context does.
+    request_state: RequestState,
     post_finish_started_at: Option<Instant>,
     pub post_data: Vec<u8>,
     post_position: Cell<usize>,
@@ -187,6 +191,7 @@ impl ServerContext {
         Self::with_response_target(
             ResponseTarget::buffered(buffer_policy().initial_cap),
             Arc::new(ExecutionControl::default()),
+            RequestState::default(),
         )
     }
 
@@ -194,19 +199,26 @@ impl ServerContext {
         Self::with_response_sink_and_options(
             sink,
             Arc::new(ExecutionControl::default()),
+            RequestState::default(),
         )
     }
 
     pub(crate) fn with_response_sink_and_options(
         sink: Box<dyn ResponseSink>,
         control: Arc<ExecutionControl>,
+        request_state: RequestState,
     ) -> Self {
-        Self::with_response_target(ResponseTarget::host(sink), control)
+        Self::with_response_target(
+            ResponseTarget::host(sink),
+            control,
+            request_state,
+        )
     }
 
     fn with_response_target(
         sink: ResponseTarget,
         control: Arc<ExecutionControl>,
+        request_state: RequestState,
     ) -> Self {
         Self {
             post_data: Vec::new(),
@@ -215,6 +227,7 @@ impl ServerContext {
             response: ResponseLifecycle::default(),
             sink,
             control,
+            request_state,
             post_finish_started_at: None,
             messages: Vec::with_capacity(8),
             trace: None,
@@ -513,6 +526,14 @@ impl ServerContext {
         true
     }
 
+    pub(crate) fn request_state<T: Any + Send + Sync>(&self) -> Option<&T> {
+        self.request_state.get::<T>()
+    }
+
+    pub(crate) fn take_request_state(&mut self) -> RequestState {
+        std::mem::take(&mut self.request_state)
+    }
+
     pub(crate) fn can_finish_response(&self) -> bool {
         self.response.can_finish()
     }
@@ -668,10 +689,14 @@ impl ServerContext {
         ctx: ExecutionContext,
         sink: Box<dyn ResponseSink>,
         control: Arc<ExecutionControl>,
+        request_state: RequestState,
     ) -> Box<ServerContext> {
-        let mut server_ctx = Box::new(
-            ServerContext::with_response_sink_and_options(sink, control),
-        );
+        let mut server_ctx =
+            Box::new(ServerContext::with_response_sink_and_options(
+                sink,
+                control,
+                request_state,
+            ));
         server_ctx.apply_context(ctx);
         server_ctx
     }

@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/time.h>
 #include <unistd.h>
 #include <main/php.h>
 #include <main/php_main.h>
@@ -780,6 +781,63 @@ int ripht_data_map_add_zval(
     }
 
     return zend_hash_str_update(properties, key, key_len, value) != NULL;
+}
+
+/* Outcomes of `ripht_sapi_execution_time_remaining`. Mirrored by the
+ * `RIPHT_EXECUTION_TIME_*` constants in `src/sapi/ffi.rs`. */
+#define RIPHT_EXECUTION_TIME_UNLIMITED 0
+#define RIPHT_EXECUTION_TIME_LIMITED 1
+
+/* What is left of the timeout timer PHP actually armed, in microseconds.
+ *
+ * `max_execution_time` is not a deadline stored anywhere: `zend_set_timeout_ex`
+ * (Zend/zend_execute_API.c, 8.5.10) arms an interval timer, and every
+ * `ini_set('max_execution_time')`, `set_time_limit()` and per-request INI
+ * override re-arms it from zero. Reading the timer is the only answer that
+ * stays true after any of those, where "INI value minus elapsed" does not.
+ *
+ * The `#if` ladder below repeats the one in `zend_set_timeout_ex` so this
+ * reads the same timer that function armed: ITIMER_REAL (wall clock) on Apple
+ * Silicon, Cygwin and PASE; ITIMER_PROF (process CPU time) everywhere else.
+ * Under ITIMER_PROF a blocked native consumes none of the remaining time, so
+ * the value is an upper bound on how long a wait can safely last, never a
+ * measure of wall time.
+ *
+ * Returns UNLIMITED when no timeout is set. Returns LIMITED with the reading
+ * otherwise; zero means expired, and it is also what every configuration this
+ * ladder does not cover reports (ZTS, per-thread execution timers, no
+ * setitimer). Callers bound waits by this value, so an unknown state must look
+ * like an expired one. */
+int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
+    *microseconds = 0;
+
+    if (EG(timeout_seconds) == 0) {
+        return RIPHT_EXECUTION_TIME_UNLIMITED;
+    }
+
+    if (zend_atomic_bool_load_ex(&EG(timed_out))) {
+        return RIPHT_EXECUTION_TIME_LIMITED;
+    }
+
+#if defined(ZTS) || defined(ZEND_MAX_EXECUTION_TIMERS) || !defined(HAVE_SETITIMER)
+    return RIPHT_EXECUTION_TIME_LIMITED;
+#else
+    {
+        struct itimerval current;
+# if defined(__CYGWIN__) || defined(__PASE__) || (defined(__aarch64__) && defined(__APPLE__))
+        int which = ITIMER_REAL;
+# else
+        int which = ITIMER_PROF;
+# endif
+
+        if (getitimer(which, &current) == 0) {
+            *microseconds = (uint64_t) current.it_value.tv_sec * 1000000u
+                + (uint64_t) current.it_value.tv_usec;
+        }
+
+        return RIPHT_EXECUTION_TIME_LIMITED;
+    }
+#endif
 }
 
 /* The handler PHP registered under `name`, or NULL when no internal function

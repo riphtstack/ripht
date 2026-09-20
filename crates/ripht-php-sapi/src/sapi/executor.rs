@@ -372,7 +372,7 @@ impl<'sapi> Executor<'sapi> {
 
         let script_cstr = ctx.path_as_cstring()?;
 
-        let Some(control) = options.into_control() else {
+        let Some((control, request_state)) = options.into_parts() else {
             return Err(ExecutionError::ControlAlreadyUsed);
         };
 
@@ -380,6 +380,7 @@ impl<'sapi> Executor<'sapi> {
             ctx,
             Box::new(sink),
             control,
+            request_state,
         );
 
         // SAFETY: Same ownership transfer pattern as execute_streaming.
@@ -855,6 +856,14 @@ impl RequestGuard {
             let exit_status = ffi::ripht_php_sapi_exit_status();
             ffi::sapi_globals.server_context = std::ptr::null_mut();
 
+            // Detached here so the host's request state cannot outlive the
+            // request whatever happens to the context afterwards, and dropped
+            // last: a `Drop` that panics must find the engine already restored
+            // and the context already reclaimed. On the guard's unwind path
+            // that panic is contained like the sink's; on the normal path it
+            // reaches the caller of the execute method.
+            let request_state = (*ctx_ptr).take_request_state();
+
             // Drained *after* `php_request_shutdown`, deliberately. Destructors and
             // `register_shutdown_function` callbacks remain inside the session, and
             // finishing detaches every Fiber before the copied storage is released.
@@ -870,6 +879,8 @@ impl RequestGuard {
             let mut server_ctx = Box::from_raw(ctx_ptr);
             server_ctx.trace = trace;
             Executor::cleanup_globals();
+
+            drop(request_state);
 
             (server_ctx, exit_status)
         }

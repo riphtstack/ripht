@@ -598,6 +598,12 @@ pub const RIPHT_TRACE_PATTERN_ADDED: c_int = 1;
 /// The list already holds [`crate::MAX_TRACE_PATTERNS`].
 pub const RIPHT_TRACE_PATTERN_FULL: c_int = 2;
 
+/// `ripht_sapi_execution_time_remaining` found no timeout set.
+pub const RIPHT_EXECUTION_TIME_UNLIMITED: c_int = 0;
+/// `ripht_sapi_execution_time_remaining` wrote a reading, which is zero when
+/// the timeout has expired or its state cannot be read.
+pub const RIPHT_EXECUTION_TIME_LIMITED: c_int = 1;
+
 // SAFETY: These declarations match the linked PHP and Ripht C shim headers;
 // callers uphold each function's pointer and engine-lifecycle contracts.
 unsafe extern "C" {
@@ -623,6 +629,18 @@ unsafe extern "C" {
         name: *const c_char,
         len: usize,
     ) -> zif_handler;
+
+    /// What remains of the timeout timer PHP armed for `max_execution_time`.
+    ///
+    /// Writes microseconds through `microseconds` and returns
+    /// [`RIPHT_EXECUTION_TIME_LIMITED`], or returns
+    /// [`RIPHT_EXECUTION_TIME_UNLIMITED`] when no timeout is set. The reading
+    /// is zero when the timeout has expired and also when the build's timer
+    /// configuration is not one the shim can read, so callers bounding a wait
+    /// by it fail closed. `microseconds` must be valid for one `u64` write.
+    /// Must run inside an engine entry.
+    pub fn ripht_sapi_execution_time_remaining(microseconds: *mut u64)
+    -> c_int;
 
     /// Asks MINIT to register the function tracer.
     ///
