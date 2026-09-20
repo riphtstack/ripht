@@ -377,3 +377,33 @@ where
 const _: fn() = assert_managed_service_wait_output::<
     ripht::advanced::serve::managed_service::ManagedServiceWait,
 >;
+
+#[cfg(feature = "extension")]
+struct Named(&'static str);
+
+#[cfg(feature = "extension")]
+impl ripht::extension::EngineExtension for Named {
+    fn descriptor(&self) -> ripht::extension::ExtensionDescriptor {
+        ripht::extension::ExtensionDescriptor::new(
+            ripht::extension::ExtensionName::new(self.0).expect("the extension name is valid"),
+            ripht::extension::ExtensionVersion::new(1, 0, 0),
+        )
+    }
+
+    fn register(
+        &self,
+        _: &mut ripht::extension::ExtensionRegistry<'_>,
+    ) -> Result<(), ripht::extension::ExtensionError> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "extension")]
+/// Registers two extensions without naming an implementation crate.
+pub fn registers_two_extensions()
+-> Result<ripht::extension::RegisteredExtensions, ripht::extension::ExtensionError> {
+    ripht::extension::ExtensionSet::default()
+        .extension(Named("first"))
+        .extension(Named("second"))
+        .build()
+}

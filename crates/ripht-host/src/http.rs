@@ -117,6 +117,12 @@ impl HostRouterConfig {
         self
     }
 
+    /// Returns the status route path, when one is enabled.
+    #[must_use]
+    pub fn status_path(&self) -> Option<&str> {
+        self.status_path.as_deref()
+    }
+
     /// Enables a status route at one absolute, query-free origin path.
     ///
     /// # Errors

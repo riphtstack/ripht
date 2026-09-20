@@ -23,15 +23,17 @@ build = ["runtime", "dep:ripht-build"]
 process = ["dep:ripht-host"]
 terminal = ["dep:ripht-terminal"]
 watch = ["dep:ripht-host", "ripht-host/watch"]
-serve = ["app", "run", "runtime", "process", "runtime-bundle", "dep:ripht-php-worker", "dep:serde"]
+extension = []
+serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "dep:axum", "dep:ripht-php-worker", "dep:serde"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
-native-functions = ["run", "ripht-php-sapi/serde"]
+native-functions = ["run", "extension", "ripht-php-sapi/serde"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
-full = ["app", "ast", "env", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
+full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
 
 [dependencies]
+axum = { workspace = true, optional = true }
 ripht-app = { workspace = true, optional = true }
 ripht-build = { workspace = true, optional = true }
 ripht-host = { workspace = true, optional = true }
@@ -54,6 +56,12 @@ name = "stable_serve"
 path = "tests/stable_serve.rs"
 harness = false
 required-features = ["serve"]
+
+[[test]]
+name = "engine_extension_serve"
+path = "tests/engine_extension_serve.rs"
+harness = false
+required-features = ["serve", "native-functions"]
 
 [[example]]
 name = "discover_app"
@@ -86,6 +94,10 @@ required-features = ["run"]
 [[example]]
 name = "response_sink"
 required-features = ["run"]
+
+[[example]]
+name = "engine_extension"
+required-features = ["extension"]
 
 [[example]]
 name = "runtime_profile"

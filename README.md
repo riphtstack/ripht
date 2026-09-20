@@ -151,6 +151,7 @@ retain their SAPI error types for existing callers.
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
 | `build` | Runtime recipes and resolved build locks; advanced provider execution and atomic publication | No |
+| `extension` | Statically linked Rust `EngineExtension` registry; `serve` adds host routes and `native-functions` adds PHP native functions | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
 | `watch` | Filesystem observation, path batching, debounce, and content fingerprints | No |
 | `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
@@ -182,12 +183,22 @@ All public examples live under `crates/ripht/examples` and import only the
 | [`resolve_environment`](crates/ripht/examples/resolve_environment.rs) | Immutable environment layering and provenance without PHP | `cargo run -p ripht --example resolve_environment --no-default-features --features env --locked --offline` |
 | [`runtime_profile`](crates/ripht/examples/runtime_profile.rs) | Canonical extension resolution without PHP | `cargo run -p ripht --example runtime_profile --no-default-features --features runtime --locked --offline` |
 | [`runtime_recipe`](crates/ripht/examples/runtime_recipe.rs) | Provider-neutral runtime recipe and immutable build lock without PHP | `cargo run -p ripht --example runtime_recipe --no-default-features --features build --locked --offline` |
+| [`engine_extension`](crates/ripht/examples/engine_extension.rs) | Extension dependency ordering and validation without PHP | `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline` |
 | [`execute_php`](crates/ripht/examples/execute_php.rs) | Web request projection and buffered response | `cargo run -p ripht --example execute_php --locked --offline` |
 | [`cli_request`](crates/ripht/examples/cli_request.rs) | `$argv`, environment, request input, and PHP exit status | `cargo run -p ripht --example cli_request --locked --offline` |
 | [`response_sink`](crates/ripht/examples/response_sink.rs) | Headers, chunks, flushes, finish, deadline, and report | `cargo run -p ripht --example response_sink --locked --offline` |
 | [`pool_policy`](crates/ripht/examples/pool_policy.rs) | Validated worker count, queue, restart, recycling, timeout, and RSS policy | `cargo run -p ripht --example pool_policy --no-default-features --features serve --locked --offline` |
 | [`serve_application`](crates/ripht/examples/serve_application.rs) | Stable application serving, the standard worker entry point, status/control handles, and exact shutdown | `cargo check -p ripht --example serve_application --features serve --locked --offline` |
 | [`native_php_function`](crates/ripht/examples/native_php_function.rs) | Static registration and a Rust callback called from PHP through `ripht::advanced::execution::native` | `cargo run -p ripht --example native_php_function --no-default-features --features native-functions --locked --offline` |
+
+Extensions register once, before the engine or listener starts. Build one
+`RegisteredExtensions` with `ExtensionSet` in a function both binaries call:
+`ripht::serve(..).extensions(&registered)` mounts host routes, and
+`ripht::run_application_worker_with(&registered)` registers native PHP
+functions in the worker process. An extension declares each capability it uses;
+invalid graphs, duplicate names, and uncompiled capabilities fail before startup.
+Extensions run in-process with the host's privileges. Route prefixes must not
+overlap a route the host already owns, such as its status path.
 
 `application_plan` uses an empty-byte fixture digest. Production callers must
 derive the runtime fingerprint from their selected runtime artifacts.
@@ -199,8 +210,8 @@ The worker subprocess re-executes the same artifact through
 `run_application_worker()`.
 
 Set `RIPHT_PHP_SAPI_PREFIX` before running every example except `discover_app`,
-`application_plan`, `inspect_source`, `resolve_environment`, `runtime_profile`, and
-`runtime_recipe`. Each command starts its own process.
+`application_plan`, `inspect_source`, `resolve_environment`, `engine_extension`,
+`runtime_profile`, and `runtime_recipe`. Each command starts its own process.
 Within one process, do not overlap PHP requests.
 
 ## Move a response into your transport

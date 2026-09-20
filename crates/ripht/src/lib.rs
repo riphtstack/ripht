@@ -91,6 +91,9 @@ pub mod execution {
 #[cfg(feature = "run")]
 pub mod command;
 
+#[cfg(feature = "extension")]
+pub mod extension;
+
 #[cfg(feature = "run")]
 mod execution_error;
 
@@ -100,7 +103,8 @@ mod serve;
 #[cfg(feature = "serve")]
 pub use serve::{
     ApplicationWorkerError, ApplicationWorkerErrorKind, RunningServer, ServeBuilder, ServeError,
-    ServeErrorKind, ServerControl, is_worker_process, run_application_worker, serve,
+    ServeErrorKind, ServerControl, is_worker_process, run_application_worker,
+    run_application_worker_with, serve,
 };
 
 #[cfg(feature = "serve")]
@@ -267,6 +271,20 @@ pub mod advanced {
         /// Native PHP function registration through the host's SAPI config.
         #[cfg(feature = "native-functions")]
         pub use ripht_php_sapi::native;
+    }
+
+    /// Capability registries handed to extensions while they register.
+    #[cfg(feature = "extension")]
+    pub mod extension {
+        #[cfg(feature = "serve")]
+        pub use crate::extension::host::HostRegistry;
+
+        /// The router type extension routes are built with.
+        #[cfg(feature = "serve")]
+        pub use axum::Router;
+
+        #[cfg(feature = "native-functions")]
+        pub use crate::extension::php::PhpRegistry;
     }
 
     /// Validated runtime bundles and worker-launch values.

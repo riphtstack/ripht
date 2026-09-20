@@ -1,0 +1,40 @@
+//! Statically linked Rust extensions with declared capabilities.
+//!
+//! An [`EngineExtension`] is Rust code linked into an application binary. It
+//! declares what it is and which capabilities it needs, then registers those
+//! capabilities through a restricted [`ExtensionRegistry`]. It never receives
+//! the engine, the supervisor, or a process handle.
+//!
+//! The word "extension" also names PHP extensions compiled into the PHP
+//! runtime (see `ripht::runtime::ExtensionInputs` with the `runtime`
+//! feature). Those are a different mechanism.
+//!
+//! ```text
+//! ExtensionSet::default().extension(a).extension(b).build()
+//!         |
+//!         +-- validates the whole graph before anything registers
+//!         +-- registers in dependency order, ties broken by name
+//!         v
+//!    RegisteredExtensions
+//! ```
+//!
+//! Registration cannot cross a process boundary as code. A host that serves
+//! PHP and the worker it launches are separate processes, so both binaries
+//! build the same [`RegisteredExtensions`] from one function and each side
+//! consumes only its own capabilities.
+
+mod descriptor;
+mod error;
+mod set;
+
+#[cfg(feature = "serve")]
+pub(crate) mod host;
+#[cfg(feature = "native-functions")]
+pub(crate) mod php;
+
+pub use descriptor::{
+    Capability, CapabilitySet, ExtensionDescriptor, ExtensionName, ExtensionRequirement,
+    ExtensionVersion, REGISTRY_API,
+};
+pub use error::ExtensionError;
+pub use set::{EngineExtension, ExtensionRegistry, ExtensionSet, RegisteredExtensions};

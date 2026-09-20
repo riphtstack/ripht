@@ -3,6 +3,7 @@
 //! Hosts can register native functions before PHP startup, while argument and
 //! return helpers keep the call-frame assumptions centralized in ripht.
 
+use std::ffi::CStr;
 use std::marker::PhantomData;
 use std::os::raw::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -386,6 +387,22 @@ impl Function {
     /// a handler under a neighbour's name and compiles cleanly.
     pub const fn registered_name(&self) -> *const c_char {
         self.entry.fname
+    }
+
+    /// The name this entry registers the function under, or `None` when the
+    /// entry carries no name.
+    ///
+    /// Lets a registry compare names without dereferencing the raw pointer
+    /// itself.
+    pub fn name(&self) -> Option<&'static CStr> {
+        if self.entry.fname.is_null() {
+            return None;
+        }
+
+        // SAFETY: `new_unchecked` requires `fname` to point to a
+        // process-lifetime nul-terminated string, and the null case is
+        // excluded above.
+        Some(unsafe { CStr::from_ptr(self.entry.fname) })
     }
 }
 

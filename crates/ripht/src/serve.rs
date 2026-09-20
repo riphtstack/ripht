@@ -7,6 +7,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
+use axum::Router;
 use ripht_app::{ApplicationPlan, PlanError};
 use ripht_host::{
     DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
@@ -14,6 +15,8 @@ use ripht_host::{
     TraceSelection, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::extension::RegisteredExtensions;
 
 const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
@@ -36,6 +39,7 @@ pub struct ServeBuilder {
     resolver: Option<ResolverConfig>,
     router: HostRouterConfig,
     trace_selection: Option<TraceSelection>,
+    mounts: Vec<(String, Router)>,
 }
 
 impl ServeBuilder {
@@ -52,6 +56,7 @@ impl ServeBuilder {
                 NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
             ),
             trace_selection: None,
+            mounts: Vec::new(),
         }
     }
 
@@ -73,6 +78,20 @@ impl ServeBuilder {
     #[must_use]
     pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
         self.trace_selection = Some(selection);
+        self
+    }
+
+    /// Serves the routes that registered extensions mounted.
+    ///
+    /// Only the host capability is used here. Native PHP functions register in
+    /// the worker process; pass the same registrations to
+    /// [`run_application_worker_with`]. Calling this again adds routes;
+    /// `start` fails with [`ServeErrorKind::Extensions`] when routes overlap
+    /// each other or the host status path.
+    #[must_use]
+    pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
+        self.mounts.extend(registered.host_mounts());
+
         self
     }
 
@@ -124,12 +143,27 @@ impl ApplicationWorkerInit {
 ///
 /// Returns a typed SAPI configuration or worker lifecycle failure.
 pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
-    ripht_php_sapi::RiphtSapi::configure(
-        ripht_php_sapi::SapiConfig::new()
-            .sapi_name("embed")
-            .function_tracing(ripht_php_worker::trace_observer_requested()),
-    )
-    .map_err(ApplicationWorkerError::configure)?;
+    run_application_worker_with(&RegisteredExtensions::default())
+}
+
+/// Runs the standard worker half of [`serve`] with registered extensions.
+///
+/// Native PHP functions from `extensions` are registered before the engine
+/// starts. Build `extensions` with the same function the host binary uses, so
+/// both processes agree on what is linked. With no extension registered this
+/// behaves exactly like [`run_application_worker`].
+///
+/// # Errors
+///
+/// Returns a typed SAPI configuration or worker lifecycle failure.
+pub fn run_application_worker_with(
+    extensions: &RegisteredExtensions,
+) -> Result<(), ApplicationWorkerError> {
+    let config = ripht_php_sapi::SapiConfig::new()
+        .sapi_name("embed")
+        .function_tracing(ripht_php_worker::trace_observer_requested());
+
+    configure_worker_engine(config, extensions).map_err(ApplicationWorkerError::configure)?;
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
         let current = std::env::current_exe()?.canonicalize()?;
@@ -162,6 +196,28 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
     })
     .serve()
     .map_err(ApplicationWorkerError::worker)
+}
+
+#[cfg(feature = "native-functions")]
+fn configure_worker_engine(
+    config: ripht_php_sapi::SapiConfig,
+    extensions: &RegisteredExtensions,
+) -> Result<(), ripht_php_sapi::SapiError> {
+    let functions = extensions.native_functions();
+
+    if functions.is_empty() {
+        return ripht_php_sapi::RiphtSapi::configure(config);
+    }
+
+    ripht_php_sapi::native::configure(config, functions)
+}
+
+#[cfg(not(feature = "native-functions"))]
+fn configure_worker_engine(
+    config: ripht_php_sapi::SapiConfig,
+    _extensions: &RegisteredExtensions,
+) -> Result<(), ripht_php_sapi::SapiError> {
+    ripht_php_sapi::RiphtSapi::configure(config)
 }
 
 /// Reports whether this process was launched as a Ripht worker.
@@ -206,9 +262,11 @@ where
             resolver,
             router,
             trace_selection,
+            mounts,
         } = self.builder;
 
         validate_runtime_identity(&application, &runtime)?;
+        check_mounts(&mounts, router.status_path())?;
         let address = required_address(address)?;
         let resolver_config = match resolver {
             Some(config) => config,
@@ -231,11 +289,53 @@ where
             server = server.trace_selection(selection);
         }
 
+        if !mounts.is_empty() {
+            server = server.router_transform(move |router| {
+                mounts
+                    .into_iter()
+                    .fold(router, |router, (prefix, mounted)| {
+                        router.nest(&prefix, mounted)
+                    })
+            });
+        }
+
         server
             .start()
             .await
             .map(RunningServer::new)
             .map_err(ServeError::host)
+    }
+}
+
+/// Refuses extension routes that would make the host panic while it starts.
+///
+/// Nesting is tried on a scratch router so a bad prefix, or two routes that
+/// overlap, become a typed error before any worker is spawned.
+fn check_mounts(mounts: &[(String, Router)], status_path: Option<&str>) -> Result<(), ServeError> {
+    if let Some(status) = status_path {
+        for (prefix, _) in mounts {
+            if crate::extension::host::overlaps(prefix, status) {
+                return Err(ServeError::extensions(format!(
+                    "extension route prefix {prefix:?} overlaps the host status path {status:?}"
+                )));
+            }
+        }
+    }
+
+    let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        mounts
+            .iter()
+            .cloned()
+            .fold(Router::new(), |router, (prefix, mounted)| {
+                router.nest(&prefix, mounted)
+            })
+    }));
+
+    match nested {
+        Ok(_) => Ok(()),
+        Err(_) => Err(ServeError::extensions(
+            "extension routes cannot be mounted together: two prefixes or routes overlap",
+        )),
     }
 }
 
@@ -558,6 +658,10 @@ impl ServeError {
         }
     }
 
+    fn extensions(message: impl Into<String>) -> Self {
+        Self::without_source(ServeErrorKind::Extensions, message)
+    }
+
     fn missing_bind_address() -> Self {
         Self::without_source(
             ServeErrorKind::MissingBindAddress,
@@ -650,6 +754,8 @@ pub enum ServeErrorKind {
     AvailableParallelism,
     /// The generic host startup or lifecycle transaction failed.
     Host,
+    /// Registered extension routes overlap each other or the host status path.
+    Extensions,
 }
 
 impl fmt::Display for ServeError {
@@ -883,5 +989,45 @@ mod tests {
                 Some(&ripht_php_worker::WORKER_TOKEN.into())
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod extension_mount_tests {
+    use super::*;
+
+    fn mount(prefix: &str) -> (String, Router) {
+        (
+            prefix.to_string(),
+            Router::new().route("/x", axum::routing::get(|| async { "x" })),
+        )
+    }
+
+    #[test]
+    fn distinct_prefixes_are_accepted() {
+        let mounts = [mount("/alpha"), mount("/beta")];
+
+        assert!(check_mounts(&mounts, Some("/_ripht/status")).is_ok());
+    }
+
+    #[test]
+    fn a_prefix_that_overlaps_the_status_path_is_refused() {
+        for prefix in ["/_ripht", "/_ripht/status", "/_ripht/status/deep"] {
+            let error = check_mounts(&[mount(prefix)], Some("/_ripht/status")).unwrap_err();
+
+            assert!(
+                matches!(error.kind(), ServeErrorKind::Extensions),
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_prefix_from_two_calls_is_refused() {
+        let mounts = [mount("/shared"), mount("/shared")];
+
+        let error = check_mounts(&mounts, None).unwrap_err();
+
+        assert!(matches!(error.kind(), ServeErrorKind::Extensions));
     }
 }
