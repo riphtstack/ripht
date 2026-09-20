@@ -11,10 +11,9 @@ use ripht::{App, RuntimeBundle, ShutdownPhase, ShutdownRequest, TraceSelection};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[path = "support/serve_fixture.rs"]
-mod serve_fixture;
+mod support;
 
-use serve_fixture::{PHP_VERSION, write_runtime_bundle};
+use support::serve_fixture::{PHP_VERSION, write_runtime_bundle};
 
 fn main() -> Result<(), Box<dyn Error>> {
     if ripht::is_worker_process() {

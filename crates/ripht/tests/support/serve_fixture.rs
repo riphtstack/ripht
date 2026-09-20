@@ -47,7 +47,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
         .package_source_policy(PackageSourcePolicy::PreferBinary)
         .build()?;
     let provider = ProviderPin::new(
-        "stable-serve-test",
+        "fixture-provider",
         "1.0.0",
         RuntimeTargetTriple::new(provider_target_triple())?,
         "1".repeat(64),

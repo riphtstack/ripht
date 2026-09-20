@@ -407,3 +407,96 @@ pub fn registers_two_extensions()
         .extension(Named("second"))
         .build()
 }
+
+#[cfg(feature = "serve")]
+/// Builds an extension route from the advanced extension module alone.
+pub fn extension_router() -> ripht::advanced::extension::Router {
+    ripht::advanced::extension::Router::new().route(
+        "/ping",
+        ripht::advanced::extension::routing::get(|| async { "pong" }),
+    )
+}
+
+#[cfg(feature = "serve")]
+const _: fn(
+    ripht::advanced::extension::MountPrefix,
+    ripht::advanced::extension::Router,
+) -> ripht::advanced::extension::RouteMount =
+    ripht::advanced::extension::RouteMount::new;
+
+#[cfg(feature = "serve")]
+/// Mounts one router through the host registry of an extension registry.
+pub fn mounts_a_route(
+    registry: &mut ripht::extension::ExtensionRegistry<'_>,
+    prefix: ripht::advanced::extension::MountPrefix,
+) -> Result<(), ripht::extension::ExtensionError> {
+    registry
+        .host()?
+        .mount(prefix, extension_router())
+}
+
+#[cfg(feature = "serve")]
+/// Accepts the host registry handle without naming an implementation crate.
+pub fn accepts_host_registry(_: &ripht::advanced::extension::HostRegistry<'_>) {
+}
+
+#[cfg(feature = "serve")]
+const _: fn(
+    &ripht::extension::RegisteredExtensions,
+) -> Vec<ripht::advanced::extension::RouteMount> =
+    ripht::advanced::extension::route_mounts;
+
+#[cfg(feature = "serve")]
+const _: fn(
+    ripht::ServeBuilder,
+    &ripht::extension::RegisteredExtensions,
+) -> ripht::ServeBuilder = ripht::ServeBuilder::extensions;
+
+#[cfg(feature = "serve")]
+const _: fn(
+    &ripht::extension::RegisteredExtensions,
+) -> Result<(), ripht::ApplicationWorkerError> =
+    ripht::run_application_worker_with;
+
+#[cfg(feature = "native-functions")]
+/// Registers native functions through the PHP registry of an extension registry.
+pub fn registers_natives(
+    registry: &mut ripht::extension::ExtensionRegistry<'_>,
+    functions: &'static [ripht::advanced::execution::native::Function],
+) -> Result<(), ripht::extension::ExtensionError> {
+    registry
+        .php()?
+        .functions(functions)
+}
+
+#[cfg(feature = "native-functions")]
+/// Accepts the PHP registry handle without naming an implementation crate.
+pub fn accepts_php_registry(_: &ripht::advanced::extension::PhpRegistry<'_>) {}
+
+#[cfg(feature = "native-functions")]
+const _: fn(
+    &ripht::extension::RegisteredExtensions,
+) -> &'static [ripht::advanced::execution::native::Function] =
+    ripht::advanced::extension::native_functions;
+
+#[cfg(all(test, feature = "extension"))]
+mod tests {
+    fn registered_names() -> Vec<String> {
+        super::registers_two_extensions()
+            .expect("two extensions register")
+            .descriptors()
+            .iter()
+            .map(|descriptor| descriptor.name().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn two_extensions_register_in_name_order() {
+        assert_eq!(registered_names(), ["first", "second"]);
+    }
+
+    #[test]
+    fn two_extensions_register_two_descriptors() {
+        assert_eq!(registered_names().len(), 2);
+    }
+}

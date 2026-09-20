@@ -1,4 +1,8 @@
-//! Register two statically linked extensions and print their registration order.
+//! Register two statically linked extensions and print their registration order,
+//! then build a set that validation refuses and print the error code.
+//!
+//! This example needs no PHP runtime. Run from the workspace root:
+//! `cargo run -p ripht --example engine_extension --no-default-features --features extension --locked --offline`
 
 use ripht::extension::{
     EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName, ExtensionRegistry,
@@ -46,6 +50,16 @@ fn main() -> Result<(), ExtensionError> {
     for descriptor in registered.descriptors() {
         println!("{} {}", descriptor.name(), descriptor.version());
     }
+
+    let refused = ExtensionSet::default()
+        .extension(Named {
+            name: "metrics",
+            requires: Some("logging"),
+        })
+        .build()
+        .expect_err("a set that lacks `logging` is refused");
+
+    println!("{}: {refused}", refused.code());
 
     Ok(())
 }

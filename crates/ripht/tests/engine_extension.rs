@@ -1,15 +1,20 @@
 #![cfg(feature = "extension")]
 
+mod support;
+
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use ripht::extension::{
     Capability, CapabilitySet, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion, REGISTRY_API, RegisteredExtensions,
 };
+use support::{inner_code, name};
+
+const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
 #[derive(Clone, Copy)]
 enum Outcome {
@@ -68,12 +73,59 @@ impl EngineExtension for Probe {
     }
 }
 
-fn name(text: &str) -> ExtensionName {
-    ExtensionName::new(text).expect("test names are valid")
+/// What one extension saw of its registry while `register` ran.
+#[derive(Debug)]
+struct Observation {
+    extension: ExtensionName,
+    declared: CapabilitySet,
+    debug: String,
+}
+
+struct Observer {
+    descriptor: ExtensionDescriptor,
+    seen: Arc<OnceLock<Observation>>,
+}
+
+impl EngineExtension for Observer {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        self.seen
+            .set(Observation {
+                extension: registry.extension().clone(),
+                declared: registry.declared().clone(),
+                debug: format!("{registry:?}"),
+            })
+            .expect("the extension registers once");
+
+        Ok(())
+    }
+}
+
+/// Registers an inner set that rejects, and returns the inner failure.
+struct Nesting;
+
+impl EngineExtension for Nesting {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        descriptor("outer", 1)
+    }
+
+    fn register(&self, _registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        ExtensionSet::default()
+            .extension(Probe::new(descriptor("inner", 1)).rejecting())
+            .build()
+            .map(drop)
+    }
 }
 
 fn descriptor(text: &str, major: u32) -> ExtensionDescriptor {
     ExtensionDescriptor::new(name(text), ExtensionVersion::new(major, 0, 0))
+}
+
+fn requiring(text: &str, required: &str) -> ExtensionDescriptor {
+    descriptor(text, 1).requires(name(required), ONE)
 }
 
 fn build(
@@ -87,6 +139,28 @@ fn build(
         .build()
 }
 
+fn refusal(descriptors: impl IntoIterator<Item = ExtensionDescriptor>) -> ExtensionError {
+    build(descriptors).expect_err("the set is refused")
+}
+
+/// Builds `descriptors` beside a valid extension that sorts first, and returns
+/// the outcome with the number of `register` calls made.
+fn build_beside_a_valid_extension(
+    descriptors: impl IntoIterator<Item = ExtensionDescriptor>,
+) -> (Result<RegisteredExtensions, ExtensionError>, usize) {
+    let registered = Arc::new(AtomicUsize::new(0));
+    let valid = Probe::new(descriptor("aaa", 1)).counting(&registered);
+    let outcome = descriptors
+        .into_iter()
+        .fold(
+            ExtensionSet::default().extension(valid),
+            |set, descriptor| set.extension(Probe::new(descriptor).counting(&registered)),
+        )
+        .build();
+
+    (outcome, registered.load(Ordering::SeqCst))
+}
+
 fn names(registered: &RegisteredExtensions) -> Vec<&str> {
     registered
         .descriptors()
@@ -95,59 +169,176 @@ fn names(registered: &RegisteredExtensions) -> Vec<&str> {
         .collect()
 }
 
+fn hashed<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+
+    value.hash(&mut hasher);
+
+    hasher.finish()
+}
+
 #[test]
 fn empty_set_registers_nothing() {
-    let registered = ExtensionSet::default().build().unwrap();
+    let registered = ExtensionSet::default()
+        .build()
+        .expect("an empty set builds");
 
     assert!(registered.is_empty());
 }
 
 #[test]
+fn a_default_registered_set_is_empty() {
+    assert!(RegisteredExtensions::default().is_empty());
+}
+
+#[test]
+fn a_registered_set_lists_its_descriptors() {
+    let registered = build([descriptor("alpha", 1)]).expect("the set builds");
+
+    assert!(!registered.is_empty());
+    assert_eq!(registered.descriptors().len(), 1);
+}
+
+#[test]
 fn registers_dependencies_first_then_by_name() {
-    let alpha = descriptor("alpha", 1).requires(name("gamma"), ExtensionVersion::new(1, 0, 0));
+    let alpha = requiring("alpha", "gamma");
     let beta = descriptor("beta", 1);
     let gamma = descriptor("gamma", 1);
 
-    let forward = build([alpha.clone(), beta.clone(), gamma.clone()]).unwrap();
-    let reverse = build([gamma, beta, alpha]).unwrap();
+    let forward = build([alpha.clone(), beta.clone(), gamma.clone()]).expect("the set builds");
+    let reverse = build([gamma, beta, alpha]).expect("the set builds");
 
     assert_eq!(names(&forward), ["beta", "gamma", "alpha"]);
     assert_eq!(names(&reverse), names(&forward));
 }
 
 #[test]
-fn refuses_duplicate_names() {
-    let error = build([descriptor("alpha", 1), descriptor("alpha", 2)]).unwrap_err();
+fn a_chain_registers_its_deepest_dependency_first() {
+    let descriptors = [
+        requiring("alpha", "beta"),
+        requiring("beta", "gamma"),
+        requiring("gamma", "delta"),
+        descriptor("delta", 1),
+    ];
 
-    assert_eq!(error.code(), "extension.duplicate_name");
-    assert!(
-        matches!(error, ExtensionError::DuplicateName { extension, .. } if extension == name("alpha"))
-    );
+    let registered = build(descriptors).expect("the set builds");
+
+    assert_eq!(names(&registered), ["delta", "gamma", "beta", "alpha"]);
 }
 
 #[test]
-fn refuses_an_incompatible_registry_api() {
-    let error =
-        build([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)]).unwrap_err();
+fn a_diamond_registers_its_shared_dependency_once_and_first() {
+    let descriptors = [
+        descriptor("alpha", 1)
+            .requires(name("beta"), ONE)
+            .requires(name("gamma"), ONE),
+        requiring("beta", "delta"),
+        requiring("gamma", "delta"),
+        descriptor("delta", 1),
+        descriptor("zeta", 1),
+    ];
 
-    assert_eq!(error.code(), "extension.incompatible_registry_api");
+    let forward = build(descriptors.clone()).expect("the set builds");
+    let reverse = build(descriptors.into_iter().rev()).expect("the set builds");
+
+    assert_eq!(names(&forward), ["delta", "beta", "gamma", "alpha", "zeta"]);
+    assert_eq!(names(&reverse), names(&forward));
+}
+
+#[test]
+fn a_repeated_requirement_from_one_extension_is_accepted() {
+    let alpha = descriptor("alpha", 1)
+        .requires(name("beta"), ONE)
+        .requires(name("beta"), ONE);
+
+    let registered = build([alpha, descriptor("beta", 1)]).expect("the set builds");
+
+    assert_eq!(names(&registered), ["beta", "alpha"]);
+}
+
+#[test]
+fn a_repeated_requirement_is_checked_at_each_minimum() {
+    let alpha = descriptor("alpha", 1)
+        .requires(name("beta"), ExtensionVersion::new(1, 0, 0))
+        .requires(name("beta"), ExtensionVersion::new(1, 5, 0));
+    let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 1, 0));
+
+    let error = refusal([alpha, beta]);
+
     assert!(matches!(
-        error,
-        ExtensionError::IncompatibleRegistryApi { declared, supported, .. }
-            if declared == REGISTRY_API + 1 && supported == REGISTRY_API
+        &error,
+        ExtensionError::IncompatibleDependency { minimum, .. }
+            if *minimum == ExtensionVersion::new(1, 5, 0)
     ));
 }
 
 #[test]
-fn refuses_a_missing_dependency() {
-    let alpha = descriptor("alpha", 1).requires(name("missing"), ExtensionVersion::new(1, 0, 0));
+fn the_reported_failure_does_not_depend_on_the_order_extensions_were_added() {
+    let alpha = requiring("alpha", "first-missing");
+    let beta = requiring("beta", "second-missing");
 
-    let error = build([alpha]).unwrap_err();
+    let forward = refusal([alpha.clone(), beta.clone()]);
+    let reverse = refusal([beta, alpha]);
+
+    assert_eq!(reverse.to_string(), forward.to_string());
+    assert_eq!(
+        forward.to_string(),
+        "extension alpha requires first-missing, which is not registered"
+    );
+}
+
+#[test]
+fn refuses_duplicate_names() {
+    let error = refusal([descriptor("alpha", 1), descriptor("alpha", 2)]);
+
+    assert_eq!(error.code(), "extension.duplicate_name");
+    assert!(matches!(
+        &error,
+        ExtensionError::DuplicateName { extension, .. } if *extension == name("alpha")
+    ));
+}
+
+#[test]
+fn refuses_an_incompatible_registry_api() {
+    let error = refusal([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)]);
+
+    assert_eq!(error.code(), "extension.incompatible_registry_api");
+    assert!(matches!(
+        &error,
+        ExtensionError::IncompatibleRegistryApi { extension, declared, supported, .. }
+            if *extension == name("alpha")
+                && *declared == REGISTRY_API + 1
+                && *supported == REGISTRY_API
+    ));
+}
+
+#[test]
+fn refuses_an_older_registry_api_too() {
+    let error = refusal([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API - 1)]);
+
+    assert!(matches!(
+        &error,
+        ExtensionError::IncompatibleRegistryApi { declared, .. } if *declared == REGISTRY_API - 1
+    ));
+}
+
+#[test]
+fn accepts_the_current_registry_api() {
+    let alpha = descriptor("alpha", 1).targeting_registry_api(REGISTRY_API);
+
+    assert!(build([alpha]).is_ok());
+}
+
+#[test]
+fn refuses_a_missing_dependency() {
+    let error = refusal([requiring("alpha", "missing")]);
 
     assert_eq!(error.code(), "extension.missing_dependency");
-    assert!(
-        matches!(error, ExtensionError::MissingDependency { requires, .. } if requires == name("missing"))
-    );
+    assert!(matches!(
+        &error,
+        ExtensionError::MissingDependency { extension, requires, .. }
+            if *extension == name("alpha") && *requires == name("missing")
+    ));
 }
 
 #[test]
@@ -155,37 +346,48 @@ fn refuses_a_dependency_below_its_minimum() {
     let alpha = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 2, 0));
     let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 1, 0));
 
-    let error = build([alpha, beta]).unwrap_err();
+    let error = refusal([alpha, beta]);
 
     assert_eq!(error.code(), "extension.incompatible_dependency");
+    assert!(matches!(
+        &error,
+        ExtensionError::IncompatibleDependency { extension, requires, minimum, found, .. }
+            if *extension == name("alpha")
+                && *requires == name("beta")
+                && *minimum == ExtensionVersion::new(1, 2, 0)
+                && *found == ExtensionVersion::new(1, 1, 0)
+    ));
 }
 
 #[test]
-fn a_dependency_failure_names_the_compatible_series() {
+fn a_zero_series_failure_names_its_series() {
     let alpha = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(0, 1, 0));
     let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(0, 2, 0));
+
+    let error = refusal([alpha, beta]);
+
+    assert_eq!(
+        error.to_string(),
+        "extension alpha requires beta 0.1.0 or a newer 0.1.x, found 0.2.0"
+    );
+}
+
+#[test]
+fn a_major_series_failure_names_its_series() {
     let gamma = descriptor("gamma", 1).requires(name("delta"), ExtensionVersion::new(1, 2, 0));
     let delta = ExtensionDescriptor::new(name("delta"), ExtensionVersion::new(1, 1, 0));
 
-    let zero = build([alpha, beta]).unwrap_err();
-    let one = build([gamma, delta]).unwrap_err();
+    let error = refusal([gamma, delta]);
 
     assert_eq!(
-        zero.to_string(),
-        "extension alpha requires beta 0.1.0 or a newer 0.1.x, found 0.2.0"
-    );
-    assert_eq!(
-        one.to_string(),
+        error.to_string(),
         "extension gamma requires delta 1.2.0 or a newer 1.x, found 1.1.0"
     );
 }
 
 #[test]
 fn refuses_a_dependency_with_another_major_version() {
-    let alpha = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 0, 0));
-    let beta = descriptor("beta", 2);
-
-    let error = build([alpha, beta]).unwrap_err();
+    let error = refusal([requiring("alpha", "beta"), descriptor("beta", 2)]);
 
     assert_eq!(error.code(), "extension.incompatible_dependency");
 }
@@ -195,21 +397,30 @@ fn accepts_a_newer_compatible_dependency() {
     let alpha = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 2, 0));
     let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 3, 0));
 
-    let registered = build([alpha, beta]).unwrap();
+    let registered = build([alpha, beta]).expect("the set builds");
 
     assert_eq!(names(&registered), ["beta", "alpha"]);
 }
 
 #[test]
-fn refuses_a_dependency_cycle_and_names_it() {
-    let one = ExtensionVersion::new(1, 0, 0);
-    let alpha = descriptor("alpha", 1).requires(name("beta"), one);
-    let beta = descriptor("beta", 1).requires(name("alpha"), one);
-    let gamma = descriptor("gamma", 1);
-
-    let error = build([alpha, beta, gamma]).unwrap_err();
+fn a_dependency_cycle_has_its_own_code() {
+    let error = refusal([
+        requiring("alpha", "beta"),
+        requiring("beta", "alpha"),
+        descriptor("gamma", 1),
+    ]);
 
     assert_eq!(error.code(), "extension.dependency_cycle");
+}
+
+#[test]
+fn a_dependency_cycle_names_its_path() {
+    let error = refusal([
+        requiring("alpha", "beta"),
+        requiring("beta", "alpha"),
+        descriptor("gamma", 1),
+    ]);
+
     assert_eq!(
         error.to_string(),
         "extension dependency cycle: alpha -> beta -> alpha"
@@ -217,10 +428,48 @@ fn refuses_a_dependency_cycle_and_names_it() {
 }
 
 #[test]
-fn refuses_an_extension_that_requires_itself() {
-    let alpha = descriptor("alpha", 1).requires(name("alpha"), ExtensionVersion::new(1, 0, 0));
+fn a_dependency_cycle_carries_its_path_as_names() {
+    let error = refusal([requiring("alpha", "beta"), requiring("beta", "alpha")]);
 
-    let error = build([alpha]).unwrap_err();
+    assert!(matches!(
+        &error,
+        ExtensionError::DependencyCycle { path, .. }
+            if *path == [name("alpha"), name("beta"), name("alpha")]
+    ));
+}
+
+#[test]
+fn a_cycle_is_named_without_the_extension_that_leads_into_it() {
+    let error = refusal([
+        requiring("alpha", "beta"),
+        requiring("beta", "gamma"),
+        requiring("gamma", "beta"),
+    ]);
+
+    assert_eq!(
+        error.to_string(),
+        "extension dependency cycle: beta -> gamma -> beta"
+    );
+}
+
+#[test]
+fn a_cycle_is_named_without_a_longer_lead_in() {
+    let error = refusal([
+        requiring("alpha", "beta"),
+        requiring("beta", "gamma"),
+        requiring("gamma", "delta"),
+        requiring("delta", "gamma"),
+    ]);
+
+    assert_eq!(
+        error.to_string(),
+        "extension dependency cycle: gamma -> delta -> gamma"
+    );
+}
+
+#[test]
+fn refuses_an_extension_that_requires_itself() {
+    let error = refusal([requiring("alpha", "alpha")]);
 
     assert_eq!(
         error.to_string(),
@@ -231,55 +480,351 @@ fn refuses_an_extension_that_requires_itself() {
 #[test]
 fn refuses_reserved_capabilities() {
     for capability in [Capability::Commands, Capability::Build] {
-        let error = build([descriptor("alpha", 1).declares(capability)]).unwrap_err();
+        let error = refusal([descriptor("alpha", 1).declares(capability)]);
 
         assert_eq!(error.code(), "extension.unsupported_capability");
+        assert!(
+            matches!(
+                &error,
+                ExtensionError::UnsupportedCapability { extension, capability: refused, .. }
+                    if *extension == name("alpha") && *refused == capability
+            ),
+            "{capability}"
+        );
     }
 }
 
 #[cfg(not(feature = "serve"))]
 #[test]
 fn refuses_the_host_capability_when_serve_is_not_compiled() {
-    let error = build([descriptor("alpha", 1).declares(Capability::Host)]).unwrap_err();
+    let error = refusal([descriptor("alpha", 1).declares(Capability::Host)]);
 
     assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert!(matches!(
+        &error,
+        ExtensionError::CapabilityNotCompiled { extension, capability, .. }
+            if *extension == name("alpha") && *capability == Capability::Host
+    ));
 }
 
 #[cfg(not(feature = "native-functions"))]
 #[test]
 fn refuses_php_natives_when_native_functions_are_not_compiled() {
-    let error = build([descriptor("alpha", 1).declares(Capability::PhpNative)]).unwrap_err();
+    let error = refusal([descriptor("alpha", 1).declares(Capability::PhpNative)]);
 
     assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert!(matches!(
+        &error,
+        ExtensionError::CapabilityNotCompiled { extension, capability, .. }
+            if *extension == name("alpha") && *capability == Capability::PhpNative
+    ));
 }
 
 #[test]
-fn a_failed_validation_registers_nothing() {
-    let registered = Arc::new(AtomicUsize::new(0));
-    let duplicate = ExtensionSet::default()
-        .extension(Probe::new(descriptor("alpha", 1)).counting(&registered))
-        .extension(Probe::new(descriptor("alpha", 1)).counting(&registered))
-        .extension(Probe::new(descriptor("beta", 1)).counting(&registered));
+fn a_valid_extension_registers_when_the_set_is_valid() {
+    let (outcome, registrations) = build_beside_a_valid_extension([descriptor("alpha", 1)]);
 
-    assert!(duplicate.build().is_err());
-    assert_eq!(registered.load(Ordering::SeqCst), 0);
+    assert!(outcome.is_ok());
+    assert_eq!(registrations, 2);
 }
 
 #[test]
-fn a_rejected_registration_names_the_extension_and_keeps_its_reason() {
+fn a_duplicate_name_registers_nothing() {
+    let (outcome, registrations) =
+        build_beside_a_valid_extension([descriptor("alpha", 1), descriptor("alpha", 2)]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.duplicate_name"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[test]
+fn an_incompatible_registry_api_registers_nothing() {
+    let (outcome, registrations) = build_beside_a_valid_extension([
+        descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)
+    ]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.incompatible_registry_api"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[test]
+fn a_reserved_capability_registers_nothing() {
+    for capability in [Capability::Commands, Capability::Build] {
+        let (outcome, registrations) =
+            build_beside_a_valid_extension([descriptor("alpha", 1).declares(capability)]);
+
+        assert_eq!(
+            outcome.expect_err("the set is refused").code(),
+            "extension.unsupported_capability"
+        );
+        assert_eq!(registrations, 0, "{capability}");
+    }
+}
+
+#[cfg(not(feature = "serve"))]
+#[test]
+fn an_uncompiled_host_capability_registers_nothing() {
+    let (outcome, registrations) =
+        build_beside_a_valid_extension([descriptor("alpha", 1).declares(Capability::Host)]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.capability_not_compiled"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[cfg(not(feature = "native-functions"))]
+#[test]
+fn an_uncompiled_native_capability_registers_nothing() {
+    let (outcome, registrations) =
+        build_beside_a_valid_extension([descriptor("alpha", 1).declares(Capability::PhpNative)]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.capability_not_compiled"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[test]
+fn a_missing_dependency_registers_nothing() {
+    let (outcome, registrations) = build_beside_a_valid_extension([requiring("alpha", "missing")]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.missing_dependency"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[test]
+fn an_incompatible_dependency_registers_nothing() {
+    let alpha = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 2, 0));
+    let beta = ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 1, 0));
+
+    let (outcome, registrations) = build_beside_a_valid_extension([alpha, beta]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.incompatible_dependency"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[test]
+fn a_dependency_cycle_registers_nothing() {
+    let (outcome, registrations) =
+        build_beside_a_valid_extension([requiring("alpha", "beta"), requiring("beta", "alpha")]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.dependency_cycle"
+    );
+    assert_eq!(registrations, 0);
+}
+
+#[test]
+fn a_rejection_carries_its_reason() {
+    let error = ExtensionError::rejected("not today");
+
+    assert!(matches!(
+        &error,
+        ExtensionError::Rejected { reason, .. } if reason == "not today"
+    ));
+}
+
+#[test]
+fn a_rejection_has_its_own_code() {
+    assert_eq!(
+        ExtensionError::rejected("not today").code(),
+        "extension.rejected"
+    );
+}
+
+#[test]
+fn a_rejected_registration_names_the_extension() {
     let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting());
 
-    let error = set.build().unwrap_err();
+    let error = set.build().expect_err("the extension rejects");
 
     assert_eq!(error.code(), "extension.registration_failed");
+    assert!(matches!(
+        &error,
+        ExtensionError::RegistrationFailed { extension, .. } if *extension == name("alpha")
+    ));
+}
+
+#[test]
+fn a_rejected_registration_states_the_extension_and_its_reason() {
+    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting());
+
+    let error = set.build().expect_err("the extension rejects");
+
     assert_eq!(
         error.to_string(),
         "extension alpha failed to register: extension refused to register: not today"
     );
+}
+
+#[test]
+fn a_rejected_registration_keeps_its_reason_as_the_source() {
+    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).rejecting());
+
+    let error = set.build().expect_err("the extension rejects");
+
+    assert_eq!(inner_code(&error), Some("extension.rejected"));
     assert_eq!(
         error.source().map(ToString::to_string).as_deref(),
         Some("extension refused to register: not today")
     );
+}
+
+#[test]
+fn a_name_the_extension_did_not_validate_is_wrapped_with_the_extension() {
+    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).misnaming());
+
+    let error = set.build().expect_err("the extension misnames");
+
+    assert_eq!(error.code(), "extension.registration_failed");
+    assert_eq!(inner_code(&error), Some("extension.invalid_name"));
+}
+
+#[test]
+fn a_failure_that_names_its_extension_is_not_wrapped_again() {
+    let set = ExtensionSet::default().extension(Nesting);
+
+    let error = set.build().expect_err("the inner set rejects");
+
+    assert_eq!(
+        error.to_string(),
+        "extension inner failed to register: extension refused to register: not today"
+    );
+}
+
+#[test]
+fn a_graph_failure_has_no_source() {
+    let error = refusal([requiring("alpha", "missing")]);
+
+    assert!(error.source().is_none());
+}
+
+#[test]
+fn a_registry_names_the_extension_that_is_registering() {
+    let seen = Arc::new(OnceLock::new());
+    let observer = Observer {
+        descriptor: descriptor("alpha", 1),
+        seen: Arc::clone(&seen),
+    };
+
+    ExtensionSet::default()
+        .extension(observer)
+        .build()
+        .expect("the set builds");
+
+    assert_eq!(
+        seen.get().expect("the extension registered").extension,
+        name("alpha")
+    );
+}
+
+#[test]
+fn a_registry_lists_the_capabilities_the_extension_declared() {
+    let seen = Arc::new(OnceLock::new());
+    let observer = Observer {
+        descriptor: descriptor("alpha", 1),
+        seen: Arc::clone(&seen),
+    };
+
+    ExtensionSet::default()
+        .extension(observer)
+        .build()
+        .expect("the set builds");
+
+    assert_eq!(
+        seen.get().expect("the extension registered").declared,
+        CapabilitySet::default()
+    );
+}
+
+#[test]
+fn a_registry_debug_names_its_extension() {
+    let seen = Arc::new(OnceLock::new());
+    let observer = Observer {
+        descriptor: descriptor("alpha", 1),
+        seen: Arc::clone(&seen),
+    };
+
+    ExtensionSet::default()
+        .extension(observer)
+        .build()
+        .expect("the set builds");
+
+    let debug = &seen.get().expect("the extension registered").debug;
+
+    assert!(debug.starts_with("ExtensionRegistry"), "{debug}");
+    assert!(debug.contains("alpha"), "{debug}");
+}
+
+#[test]
+fn an_extension_set_debug_counts_its_extensions() {
+    let set = ExtensionSet::default()
+        .extension(Probe::new(descriptor("alpha", 1)))
+        .extension(Probe::new(descriptor("beta", 1)));
+
+    assert_eq!(format!("{set:?}"), "ExtensionSet { extensions: 2 }");
+}
+
+#[test]
+fn a_registered_set_debug_names_its_extensions() {
+    let registered = build([descriptor("alpha", 1)]).expect("the set builds");
+
+    let debug = format!("{registered:?}");
+
+    assert!(debug.starts_with("RegisteredExtensions"), "{debug}");
+    assert!(debug.contains("alpha"), "{debug}");
+}
+
+#[test]
+fn a_boxed_extension_registers_through_its_box() {
+    let registered = Arc::new(AtomicUsize::new(0));
+    let boxed: Box<dyn EngineExtension> =
+        Box::new(Probe::new(descriptor("alpha", 1)).counting(&registered));
+
+    let built = ExtensionSet::default()
+        .extension(boxed)
+        .build()
+        .expect("the set builds");
+
+    assert_eq!(names(&built), ["alpha"]);
+    assert_eq!(registered.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_new_descriptor_targets_the_current_registry_api() {
+    assert_eq!(descriptor("alpha", 1).registry_api(), REGISTRY_API);
+}
+
+#[test]
+fn a_new_descriptor_declares_and_requires_nothing() {
+    let alpha = descriptor("alpha", 1);
+
+    assert_eq!(*alpha.capabilities(), CapabilitySet::default());
+    assert!(alpha.requirements().is_empty());
+}
+
+#[test]
+fn a_descriptor_reports_its_name_and_version() {
+    let alpha = ExtensionDescriptor::new(name("alpha"), ExtensionVersion::new(1, 2, 3));
+
+    assert_eq!(*alpha.name(), name("alpha"));
+    assert_eq!(alpha.version(), ExtensionVersion::new(1, 2, 3));
 }
 
 #[test]
@@ -295,23 +840,41 @@ fn a_requirement_exposes_its_name_and_minimum() {
 }
 
 #[test]
-fn descriptors_and_their_parts_hash_by_value() {
-    fn hashed<T: Hash>(value: &T) -> u64 {
-        let mut hasher = DefaultHasher::new();
+fn requirements_keep_the_order_they_were_declared_in() {
+    let alpha = descriptor("alpha", 1)
+        .requires(name("zeta"), ONE)
+        .requires(name("beta"), ONE);
 
-        value.hash(&mut hasher);
+    let required: Vec<&str> = alpha
+        .requirements()
+        .iter()
+        .map(|requirement| requirement.name.as_str())
+        .collect();
 
-        hasher.finish()
-    }
+    assert_eq!(required, ["zeta", "beta"]);
+}
 
-    let left = descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 0, 0));
+#[test]
+fn equal_descriptors_hash_alike() {
+    let left = requiring("alpha", "beta");
     let right = left.clone();
 
     assert_eq!(hashed(&left), hashed(&right));
-    assert_eq!(
-        hashed(left.capabilities()),
-        hashed(&CapabilitySet::default())
-    );
+}
+
+#[test]
+fn equal_capability_sets_hash_alike() {
+    let declared = descriptor("alpha", 1).declares(Capability::Commands);
+    let same = descriptor("beta", 1).declares(Capability::Commands);
+
+    assert_eq!(hashed(declared.capabilities()), hashed(same.capabilities()));
+}
+
+#[test]
+fn equal_requirements_hash_alike() {
+    let left = requiring("alpha", "beta");
+    let right = requiring("gamma", "beta");
+
     assert_eq!(
         hashed(&left.requirements()[0]),
         hashed(&right.requirements()[0])
@@ -322,87 +885,175 @@ fn descriptors_and_their_parts_hash_by_value() {
 fn capabilities_iterate_in_declaration_order() {
     let declared = descriptor("alpha", 1)
         .declares(Capability::Build)
-        .declares(Capability::Host)
-        .declares(Capability::Host)
-        .declares(Capability::Commands);
+        .declares(Capability::Commands)
+        .declares(Capability::PhpNative)
+        .declares(Capability::Host);
 
     let order: Vec<Capability> = declared.capabilities().iter().collect();
 
     assert_eq!(
         order,
-        [Capability::Host, Capability::Commands, Capability::Build]
+        [
+            Capability::Host,
+            Capability::PhpNative,
+            Capability::Commands,
+            Capability::Build
+        ]
     );
 }
 
 #[test]
-fn a_boxed_extension_registers_through_its_box() {
-    let registered = Arc::new(AtomicUsize::new(0));
-    let boxed: Box<dyn EngineExtension> =
-        Box::new(Probe::new(descriptor("alpha", 1)).counting(&registered));
+fn a_capability_declared_twice_is_listed_once() {
+    let declared = descriptor("alpha", 1)
+        .declares(Capability::Host)
+        .declares(Capability::Host);
 
-    let built = ExtensionSet::default().extension(boxed).build().unwrap();
-
-    assert_eq!(names(&built), ["alpha"]);
-    assert_eq!(registered.load(Ordering::SeqCst), 1);
+    assert_eq!(declared.capabilities().iter().count(), 1);
 }
 
 #[test]
-fn a_name_the_extension_did_not_validate_is_wrapped_with_the_extension() {
-    let set = ExtensionSet::default().extension(Probe::new(descriptor("alpha", 1)).misnaming());
+fn a_capability_set_contains_only_what_was_declared() {
+    let declared = descriptor("alpha", 1).declares(Capability::Commands);
 
-    let error = set.build().unwrap_err();
-
-    assert_eq!(error.code(), "extension.registration_failed");
-    assert_eq!(
-        error
-            .source()
-            .and_then(|source| source.downcast_ref::<ExtensionError>())
-            .map(ExtensionError::code),
-        Some("extension.invalid_name")
-    );
+    assert!(declared.capabilities().contains(Capability::Commands));
+    assert!(!declared.capabilities().contains(Capability::Build));
 }
 
 #[test]
-fn names_follow_one_rule() {
-    let invalid = [
-        "",
-        "Upper",
-        "1lead",
-        "has space",
-        "dot.ted",
-        &"a".repeat(65),
+fn capabilities_order_by_declaration() {
+    let mut capabilities = [
+        Capability::Build,
+        Capability::Commands,
+        Capability::PhpNative,
+        Capability::Host,
     ];
 
-    for text in invalid {
-        let error = ExtensionName::new(text).unwrap_err();
-
-        assert_eq!(error.code(), "extension.invalid_name", "{text:?}");
-    }
-
-    let too_long = ExtensionName::new("a".repeat(65)).unwrap_err();
+    capabilities.sort();
 
     assert_eq!(
-        too_long.to_string(),
-        format!(
-            "extension name {:?} must be at most 64 bytes",
-            "a".repeat(65)
-        )
+        capabilities,
+        [
+            Capability::Host,
+            Capability::PhpNative,
+            Capability::Commands,
+            Capability::Build
+        ]
     );
+}
 
+#[test]
+fn capabilities_have_stable_lowercase_names() {
+    let table = [
+        (Capability::Host, "host"),
+        (Capability::PhpNative, "php_native"),
+        (Capability::Commands, "commands"),
+        (Capability::Build, "build"),
+    ];
+
+    for (capability, expected) in table {
+        assert_eq!(capability.name(), expected);
+    }
+}
+
+#[test]
+fn a_capability_displays_its_name() {
+    let table = [
+        Capability::Host,
+        Capability::PhpNative,
+        Capability::Commands,
+        Capability::Build,
+    ];
+
+    for capability in table {
+        assert_eq!(capability.to_string(), capability.name());
+    }
+}
+
+#[test]
+fn a_name_and_a_version_display_as_text() {
+    assert_eq!(name("alpha").to_string(), "alpha");
+    assert_eq!(ExtensionVersion::new(1, 2, 3).to_string(), "1.2.3");
+}
+
+#[test]
+fn a_name_exposes_its_text() {
+    assert_eq!(name("my-ext_2").as_str(), "my-ext_2");
+}
+
+#[test]
+fn valid_names_are_accepted() {
     for text in ["tracing", "my-ext_2", &"a".repeat(64)] {
         assert!(ExtensionName::new(text).is_ok(), "{text:?}");
     }
 }
 
 #[test]
+fn invalid_names_have_their_own_code() {
+    let error = ExtensionName::new("Upper").expect_err("the name is invalid");
+
+    assert_eq!(error.code(), "extension.invalid_name");
+}
+
+#[test]
+fn an_invalid_name_states_the_rule_it_breaks() {
+    let start = "must start with a lowercase ASCII letter";
+    let characters = "may contain only lowercase ASCII letters, digits, '-', and '_'";
+    let long = "must be at most 64 bytes";
+    let too_long = "a".repeat(65);
+    let multibyte = format!("a{}", "\u{e9}".repeat(32));
+    let table = [
+        ("", "must not be empty"),
+        ("Upper", start),
+        ("1lead", start),
+        ("-lead", start),
+        ("has space", characters),
+        ("dot.ted", characters),
+        ("caf\u{e9}", characters),
+        (too_long.as_str(), long),
+        (multibyte.as_str(), long),
+    ];
+
+    for (text, reason) in table {
+        let error = ExtensionName::new(text).expect_err("the name is invalid");
+
+        assert_eq!(
+            error.to_string(),
+            format!("extension name {text:?} {reason}")
+        );
+    }
+}
+
+#[test]
+fn an_invalid_name_carries_the_rejected_text_and_reason() {
+    let error = ExtensionName::new("Upper").expect_err("the name is invalid");
+
+    assert!(matches!(
+        &error,
+        ExtensionError::InvalidName { name: text, reason, .. }
+            if text == "Upper" && reason == "must start with a lowercase ASCII letter"
+    ));
+}
+
+#[test]
 fn a_version_satisfies_a_minimum_within_one_major() {
     let minimum = ExtensionVersion::new(1, 2, 3);
+    let table = [
+        ((1, 2, 3), true),
+        ((1, 9, 0), true),
+        ((1, 2, 2), false),
+        ((2, 0, 0), false),
+        ((0, 9, 9), false),
+    ];
 
-    assert!(ExtensionVersion::new(1, 2, 3).satisfies(minimum));
-    assert!(ExtensionVersion::new(1, 9, 0).satisfies(minimum));
-    assert!(!ExtensionVersion::new(1, 2, 2).satisfies(minimum));
-    assert!(!ExtensionVersion::new(2, 0, 0).satisfies(minimum));
-    assert!(!ExtensionVersion::new(0, 9, 9).satisfies(minimum));
+    for ((major, minor, patch), expected) in table {
+        let version = ExtensionVersion::new(major, minor, patch);
+
+        assert_eq!(
+            version.satisfies(minimum),
+            expected,
+            "{version} against {minimum}"
+        );
+    }
 }
 
 #[test]
@@ -427,4 +1078,118 @@ fn a_zero_major_version_also_shares_its_minor() {
             "{version} against {minimum}"
         );
     }
+}
+
+type ErrorRow = (ExtensionError, &'static str, String);
+
+#[cfg(not(feature = "serve"))]
+fn uncompiled_host_error() -> Option<ErrorRow> {
+    Some((
+        refusal([descriptor("alpha", 1).declares(Capability::Host)]),
+        "extension.capability_not_compiled",
+        "extension alpha declares the host capability, which this build does not compile"
+            .to_string(),
+    ))
+}
+
+#[cfg(feature = "serve")]
+fn uncompiled_host_error() -> Option<ErrorRow> {
+    None
+}
+
+/// One error for every variant that a build with only the `extension` feature can
+/// produce, with its code and its exact text. The host and native variants are
+/// tabled in `engine_extension_host.rs` and `engine_extension_native.rs`.
+fn every_graph_error() -> Vec<ErrorRow> {
+    let rejected = ExtensionSet::default()
+        .extension(Probe::new(descriptor("alpha", 1)).rejecting())
+        .build()
+        .expect_err("the extension rejects");
+    let mut errors = vec![
+        (
+            ExtensionName::new("Bad").expect_err("the name is invalid"),
+            "extension.invalid_name",
+            r#"extension name "Bad" must start with a lowercase ASCII letter"#.to_string(),
+        ),
+        (
+            refusal([descriptor("alpha", 1), descriptor("alpha", 2)]),
+            "extension.duplicate_name",
+            "extension alpha is registered more than once".to_string(),
+        ),
+        (
+            refusal([descriptor("alpha", 1).targeting_registry_api(REGISTRY_API + 1)]),
+            "extension.incompatible_registry_api",
+            format!(
+                "extension alpha targets registry API {}; this build offers {REGISTRY_API}",
+                REGISTRY_API + 1
+            ),
+        ),
+        (
+            refusal([descriptor("alpha", 1).declares(Capability::Commands)]),
+            "extension.unsupported_capability",
+            "extension alpha declares the commands capability, which has no registry yet"
+                .to_string(),
+        ),
+        (
+            refusal([requiring("alpha", "missing")]),
+            "extension.missing_dependency",
+            "extension alpha requires missing, which is not registered".to_string(),
+        ),
+        (
+            refusal([
+                descriptor("alpha", 1).requires(name("beta"), ExtensionVersion::new(1, 2, 0)),
+                ExtensionDescriptor::new(name("beta"), ExtensionVersion::new(1, 1, 0)),
+            ]),
+            "extension.incompatible_dependency",
+            "extension alpha requires beta 1.2.0 or a newer 1.x, found 1.1.0".to_string(),
+        ),
+        (
+            refusal([requiring("alpha", "beta"), requiring("beta", "alpha")]),
+            "extension.dependency_cycle",
+            "extension dependency cycle: alpha -> beta -> alpha".to_string(),
+        ),
+        (
+            ExtensionError::rejected("not today"),
+            "extension.rejected",
+            "extension refused to register: not today".to_string(),
+        ),
+        (
+            rejected,
+            "extension.registration_failed",
+            "extension alpha failed to register: extension refused to register: not today"
+                .to_string(),
+        ),
+    ];
+
+    errors.extend(uncompiled_host_error());
+
+    errors
+}
+
+#[test]
+fn every_graph_error_displays_its_text() {
+    for (error, _, text) in every_graph_error() {
+        assert_eq!(error.to_string(), text, "{error:?}");
+    }
+}
+
+#[test]
+fn every_graph_error_has_its_code() {
+    for (error, code, _) in every_graph_error() {
+        assert_eq!(error.code(), code, "{error:?}");
+    }
+}
+
+#[test]
+fn every_graph_error_has_a_distinct_code() {
+    let mut codes: Vec<&str> = every_graph_error()
+        .iter()
+        .map(|(error, _, _)| error.code())
+        .collect();
+    let listed = codes.len();
+
+    codes.sort_unstable();
+    codes.dedup();
+
+    assert_eq!(codes.len(), listed);
 }
