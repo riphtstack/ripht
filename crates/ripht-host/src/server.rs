@@ -14,10 +14,11 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 use crate::host::ListenerStopReason;
+use crate::mount::validate_mounts;
 use crate::{
-    DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RuntimeAdapter, RuntimeError,
-    ServeResolver, ServerControl, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCommand,
-    host_router, serve_router,
+    DynamicRequest, FactSubscriber, HostRouterConfig, HostRuntime, RouteMount, RouteMountError,
+    RuntimeAdapter, RuntimeError, ServeResolver, ServerControl, ShutdownOutcome, ShutdownRequest,
+    TraceSelection, WorkerCommand, host_router, serve_router,
 };
 
 type RouterTransform = Box<dyn FnOnce(Router) -> Router + Send + 'static>;
@@ -79,6 +80,7 @@ pub struct ServerBuilder<I, F, A> {
     adapter_factory: F,
     router: HostRouterConfig,
     trace_selection: Option<TraceSelection>,
+    mounts: Vec<RouteMount>,
     router_transform: Option<RouterTransform>,
     _adapter: PhantomData<fn() -> A>,
 }
@@ -110,6 +112,7 @@ where
             adapter_factory,
             router,
             trace_selection: None,
+            mounts: Vec::new(),
             router_transform: None,
             _adapter: PhantomData,
         }
@@ -122,7 +125,29 @@ where
         self
     }
 
+    /// Serves `mount` beside the PHP application.
+    ///
+    /// May be called any number of times; mounts apply in call order. `start`
+    /// refuses the whole set with [`ServeError::RouteMount`] before it binds the
+    /// listener or spawns a worker when two mounts overlap by whole leading
+    /// segments, when a mount overlaps the status path of the
+    /// [`HostRouterConfig`], or when axum panics while nesting a mount's router.
+    /// Mounts are applied to the router before any
+    /// [`router_transform`](Self::router_transform) runs, so a transform sees
+    /// every mounted route.
+    pub fn mount(mut self, mount: RouteMount) -> Self {
+        self.mounts.push(mount);
+
+        self
+    }
+
     /// Applies an advanced Axum router transformation before serving.
+    ///
+    /// Only one transformation is kept; a later call replaces an earlier one.
+    /// It runs after the host router is built and every [`mount`](Self::mount)
+    /// is applied, and after workers start, so a panic inside it is not
+    /// converted into a typed error and does not reap those workers. Prefer
+    /// [`mount`](Self::mount) to add routes.
     pub fn router_transform<R>(mut self, transform: R) -> Self
     where
         R: FnOnce(Router) -> Router + Send + 'static,
@@ -132,15 +157,25 @@ where
         self
     }
 
-    /// Binds the listener, starts workers, applies tracing, and accepts traffic.
+    /// Validates mounts, binds the listener, starts workers, applies tracing,
+    /// and accepts traffic.
+    ///
+    /// Every [`mount`](Self::mount) is validated first, before the listener
+    /// binds and before any worker starts. Validation nests each mounted router
+    /// into a scratch router and converts an axum panic into
+    /// [`RouteMountError::Nesting`]. Under `panic = "abort"` that panic cannot
+    /// be caught and the process aborts; the default panic hook also prints the
+    /// panic message to standard error before the typed error returns.
     ///
     /// Listener binding completes before any worker starts. A trace-selection
     /// failure waits for exact worker cleanup before returning.
     ///
     /// # Errors
     ///
-    /// Returns a typed bind, runtime, trace-delivery, or cleanup failure.
+    /// Returns a typed mount, bind, runtime, trace-delivery, or cleanup failure.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
+        validate_mounts(&self.mounts, self.router.status_path()).map_err(ServeError::RouteMount)?;
+
         let listener =
             TcpListener::bind(self.address)
                 .await
@@ -178,6 +213,11 @@ where
         }
 
         let router = host_router(Arc::clone(&runtime), self.adapter_factory, self.router);
+        let router = self.mounts.into_iter().fold(router, |router, mount| {
+            let (prefix, mounted) = mount.into_parts();
+
+            router.nest(prefix.as_str(), mounted)
+        });
         let router = match self.router_transform {
             Some(transform) => transform(router),
             None => router,
@@ -412,6 +452,8 @@ async fn finish_stopped_host(
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ServeError {
+    /// The route mounts were refused before anything was bound or started.
+    RouteMount(RouteMountError),
     /// The listener address could not be bound or inspected.
     Bind {
         /// Requested listener address.
@@ -439,6 +481,7 @@ pub enum ServeError {
 impl fmt::Display for ServeError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RouteMount(error) => write!(formatter, "route mounts refused: {error}"),
             Self::Bind { address, source } => {
                 write!(formatter, "binding listener {address}: {source}")
             }
@@ -456,6 +499,7 @@ impl fmt::Display for ServeError {
 impl Error for ServeError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::RouteMount(error) => Some(error),
             Self::Bind { source, .. } => Some(source),
             Self::Runtime(error) | Self::Listener(error) => Some(error),
             Self::Cleanup { operation, .. } => Some(operation),

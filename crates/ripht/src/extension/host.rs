@@ -1,6 +1,7 @@
 use std::fmt;
 
 use axum::Router;
+use ripht_host::{MountPrefix, RouteMount};
 
 use super::descriptor::{Capability, ExtensionName};
 use super::error::ExtensionError;
@@ -31,24 +32,15 @@ impl fmt::Debug for HostRegistry<'_> {
 impl HostRegistry<'_> {
     /// Serves `router` under `prefix`.
     ///
-    /// A prefix starts with `/`, names at least one segment, has no trailing
-    /// `/`, no empty segment, and no `{`, `}`, `*`, `:`, or whitespace.
+    /// `prefix` is a validated [`MountPrefix`], so a malformed one is refused
+    /// when it is built, not here.
     ///
     /// # Errors
     ///
-    /// Returns [`ExtensionError::InvalidRegistration`] for a malformed prefix
-    /// and [`ExtensionError::RegistrationConflict`] when another extension
+    /// Returns [`ExtensionError::RegistrationConflict`] when another extension
     /// mounted the same prefix or one that contains or is contained by it.
-    pub fn mount(&mut self, prefix: &str, router: Router) -> Result<(), ExtensionError> {
-        if let Some(reason) = prefix_problem(prefix) {
-            return Err(ExtensionError::InvalidRegistration {
-                extension: self.extension.clone(),
-                capability: Capability::Host,
-                reason,
-            });
-        }
-
-        if let Some(owner) = self.registrations.owner_of_overlap(prefix) {
+    pub fn mount(&mut self, prefix: MountPrefix, router: Router) -> Result<(), ExtensionError> {
+        if let Some(owner) = self.registrations.owner_of_overlap(&prefix) {
             return Err(ExtensionError::RegistrationConflict {
                 extension: self.extension.clone(),
                 owner: owner.clone(),
@@ -59,37 +51,16 @@ impl HostRegistry<'_> {
 
         self.registrations.mounts.push(Mount {
             owner: self.extension.clone(),
-            prefix: prefix.to_string(),
-            router,
+            route: RouteMount::new(prefix, router),
         });
 
         Ok(())
     }
 }
 
-fn prefix_problem(prefix: &str) -> Option<&'static str> {
-    if !prefix.starts_with('/') || prefix.len() == 1 {
-        return Some("a route prefix must start with '/' and name a segment");
-    }
-
-    if prefix.ends_with('/') || prefix.contains("//") {
-        return Some("a route prefix must not end with '/' or contain an empty segment");
-    }
-
-    if prefix
-        .chars()
-        .any(|character| character.is_whitespace() || matches!(character, '{' | '}' | '*' | ':'))
-    {
-        return Some("a route prefix must not contain whitespace, '{', '}', '*', or ':'");
-    }
-
-    None
-}
-
 struct Mount {
     owner: ExtensionName,
-    prefix: String,
-    router: Router,
+    route: RouteMount,
 }
 
 /// Routes contributed by every registered extension.
@@ -99,24 +70,12 @@ pub(super) struct HostRegistrations {
 }
 
 impl HostRegistrations {
-    fn owner_of_overlap(&self, prefix: &str) -> Option<&ExtensionName> {
+    fn owner_of_overlap(&self, prefix: &MountPrefix) -> Option<&ExtensionName> {
         self.mounts
             .iter()
-            .find(|mount| overlaps(&mount.prefix, prefix))
+            .find(|mount| mount.route.prefix().overlaps(prefix.as_str()))
             .map(|mount| &mount.owner)
     }
-}
-
-/// Two prefixes overlap when they are equal or one contains the other as
-/// whole leading segments.
-pub(crate) fn overlaps(left: &str, right: &str) -> bool {
-    left == right
-        || left
-            .strip_prefix(right)
-            .is_some_and(|rest| rest.starts_with('/'))
-        || right
-            .strip_prefix(left)
-            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 impl ExtensionRegistry<'_> {
@@ -139,12 +98,12 @@ impl ExtensionRegistry<'_> {
 }
 
 impl RegisteredExtensions {
-    /// Returns each mounted route prefix and router in registration order.
-    pub(crate) fn host_mounts(&self) -> Vec<(String, Router)> {
+    /// Returns each route mount in registration order.
+    pub(crate) fn host_mounts(&self) -> Vec<RouteMount> {
         self.host_registrations()
             .mounts
             .iter()
-            .map(|mount| (mount.prefix.clone(), mount.router.clone()))
+            .map(|mount| mount.route.clone())
             .collect()
     }
 }

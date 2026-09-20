@@ -3,15 +3,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::routing::get;
 use ripht_host::{
-    DynamicRequest, HostFact, HostRouterConfig, PhpResponseEvent, PoolConfig, ResolverConfig,
-    RestartPolicy, RuntimeAdapter, RuntimeError, ServeError, ServeMode, ServeResolver,
-    ServerBuilder, ShutdownPhase, ShutdownRequest, TraceSelection, WorkerCommand, WorkerCount,
+    DynamicRequest, HostFact, HostRouterConfig, MountPrefix, PhpResponseEvent, PoolConfig,
+    ResolverConfig, RestartPolicy, RouteMount, RouteMountError, RuntimeAdapter, RuntimeError,
+    ServeError, ServeMode, ServeResolver, ServerBuilder, ShutdownPhase, ShutdownRequest,
+    TraceSelection, WorkerCommand, WorkerCount,
 };
 use serde::Serialize;
 use sysinfo::{Pid as SystemPid, ProcessesToUpdate, System};
 use tempfile::TempDir;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tower::ServiceExt;
 
 #[derive(Clone, Serialize)]
 struct TestInit {
@@ -264,6 +270,216 @@ fn dropping_server_outside_runtime_context_reaps_workers() {
             ShutdownPhase::Stopped
         );
     });
+}
+
+fn mount(prefix: &str, body: &'static str) -> RouteMount {
+    RouteMount::new(
+        MountPrefix::new(prefix).expect("mount prefix"),
+        Router::new().route("/x", get(move || async move { body })),
+    )
+}
+
+/// Starts a server that must refuse `mounts`, on an address that is already
+/// bound, with a worker command that records its PID if it ever runs.
+///
+/// A bind attempt would fail with `ServeError::Bind` and a spawned worker would
+/// leave a PID in the marker, so a `RouteMount` error with an empty marker
+/// proves validation ran before both.
+async fn refused(mounts: Vec<RouteMount>, router: HostRouterConfig) -> RouteMountError {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("occupied listener");
+    let mut builder = ServerBuilder::new(
+        occupied.local_addr().expect("occupied address"),
+        config(),
+        vec![command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router,
+    );
+
+    for mount in mounts {
+        builder = builder.mount(mount);
+    }
+
+    let error = match builder.start().await {
+        Err(ServeError::RouteMount(error)) => error,
+        Err(other) => panic!("expected a route mount refusal, got {other}"),
+        Ok(_) => panic!("mounts must be refused"),
+    };
+
+    assert!(!marker.exists(), "a worker started before the refusal");
+    assert!(marker_pids(&marker).is_empty());
+
+    error
+}
+
+#[tokio::test]
+async fn overlapping_mounts_are_refused_before_bind_and_worker_spawn() {
+    let error = refused(
+        vec![
+            mount("/api", "a"),
+            mount("/other", "b"),
+            mount("/api/v1", "c"),
+        ],
+        router(),
+    )
+    .await;
+
+    assert_eq!(
+        error,
+        RouteMountError::Overlap {
+            first: MountPrefix::new("/api").expect("prefix"),
+            second: MountPrefix::new("/api/v1").expect("prefix"),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_mount_on_the_status_path_is_refused_before_bind_and_worker_spawn() {
+    let router = router()
+        .with_status_path("/_ripht/status")
+        .expect("status path");
+
+    let error = refused(vec![mount("/_ripht", "a")], router).await;
+
+    assert_eq!(
+        error,
+        RouteMountError::StatusPath {
+            prefix: MountPrefix::new("/_ripht").expect("prefix"),
+            status_path: "/_ripht/status".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_router_axum_cannot_nest_is_refused_with_the_panic_text() {
+    let legacy = Router::new()
+        .without_v07_checks()
+        .route("/:id", get(|| async { "x" }));
+    let mounts = vec![
+        mount("/fine", "a"),
+        RouteMount::new(MountPrefix::new("/legacy").expect("prefix"), legacy),
+    ];
+
+    let error = refused(mounts, router()).await;
+
+    match error {
+        RouteMountError::Nesting { prefix, message } => {
+            assert_eq!(prefix.as_str(), "/legacy");
+            assert!(message.contains("must not start with `:`"), "{message}");
+        }
+        other => panic!("expected a nesting refusal, got {other}"),
+    }
+}
+
+#[test]
+fn a_malformed_prefix_cannot_become_a_mount() {
+    for prefix in [
+        "", "/", "api", "/api/", "/a//b", "/a/{id}", "/a?b", "/a b", "/ünï",
+    ] {
+        assert!(MountPrefix::new(prefix).is_err(), "{prefix:?}");
+    }
+}
+
+#[tokio::test]
+async fn mounted_routes_are_served_and_visible_to_the_router_transform() {
+    let temp = TempDir::new().expect("tempdir");
+    let marker = temp.path().join("pids");
+    let observed = Arc::new(std::sync::Mutex::new(None));
+    let observed_in_transform = Arc::clone(&observed);
+    let server = ServerBuilder::new(
+        "127.0.0.1:0".parse().expect("listener address"),
+        config(),
+        vec![command(&marker)],
+        init(),
+        resolver(&temp),
+        || TestAdapter,
+        router(),
+    )
+    .router_transform(move |router| {
+        *observed_in_transform.lock().expect("observed router") = Some(router.clone());
+
+        router
+    })
+    .mount(mount("/alpha", "from alpha"))
+    .mount(mount("/beta", "from beta"))
+    .start()
+    .await
+    .expect("running server");
+    let address = server.local_address();
+
+    assert_eq!(
+        http_get(address, "/alpha/x").await,
+        (StatusCode::OK, "from alpha".to_string())
+    );
+    assert_eq!(
+        http_get(address, "/beta/x").await,
+        (StatusCode::OK, "from beta".to_string())
+    );
+
+    let transformed = observed
+        .lock()
+        .expect("observed router")
+        .take()
+        .expect("the transform ran");
+    let response = transformed
+        .oneshot(
+            Request::builder()
+                .uri("/alpha/x")
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router response");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("response body");
+
+    assert_eq!(body.as_ref(), b"from alpha");
+
+    let outcome = server
+        .shutdown(ShutdownRequest::forced(Some("test".to_string())))
+        .await
+        .expect("shutdown");
+
+    assert_eq!(outcome.snapshot.phase, ShutdownPhase::Stopped);
+    assert_all_reaped(&marker);
+}
+
+async fn http_get(address: std::net::SocketAddr, path: &str) -> (StatusCode, String) {
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("client connection");
+
+    stream
+        .write_all(
+            format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .expect("request write");
+
+    let mut response = Vec::new();
+
+    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response))
+        .await
+        .expect("response deadline")
+        .expect("response read");
+
+    let response = String::from_utf8(response).expect("utf-8 response");
+    let (head, body) = response.split_once("\r\n\r\n").expect("response head");
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .expect("status line");
+
+    (status, body.to_string())
 }
 
 fn marker_pids(marker: &Path) -> Vec<u32> {

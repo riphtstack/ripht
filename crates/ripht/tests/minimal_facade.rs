@@ -230,6 +230,15 @@ fn serving_and_worker_types_are_available_from_the_facade() {
         _: ripht::advanced::serve::ServeError,
     ) {
     }
+    fn accepts_advanced_mounts(
+        _: ripht::advanced::serve::MountPrefix,
+        _: ripht::advanced::serve::MountPrefixError,
+        _: ripht::advanced::serve::RouteMount,
+        _: ripht::advanced::serve::RouteMountError,
+        _: ripht::advanced::extension::MountPrefix,
+        _: ripht::advanced::extension::MountPrefixError,
+    ) {
+    }
 
     let _ = accepts_host;
     let _ = accepts_host_query;
@@ -243,6 +252,7 @@ fn serving_and_worker_types_are_available_from_the_facade() {
     let _ = accepts_worker_errors;
     let _ = accepts_stable_server;
     let _ = accepts_stable_server_policy;
+    let _ = accepts_advanced_mounts;
     let _ = accepts_advanced_server::<(), fn() -> (), ()>;
     let _ = TestInit;
     let _ = ripht::is_worker_process as fn() -> bool;

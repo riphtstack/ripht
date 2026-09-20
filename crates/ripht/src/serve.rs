@@ -7,12 +7,11 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
-use axum::Router;
 use ripht_app::{ApplicationPlan, PlanError};
 use ripht_host::{
     DynamicRequest, HostRouterConfig, PhpRequestPayload, PhpResponseEvent, PoolConfig,
-    ResolverConfig, RuntimeAdapter, RuntimeBundle, RuntimeBundleError, RuntimeError, ServeResolver,
-    TraceSelection, WorkerCount, project_request,
+    ResolverConfig, RouteMount, RuntimeAdapter, RuntimeBundle, RuntimeBundleError, RuntimeError,
+    ServeResolver, TraceSelection, WorkerCount, project_request,
 };
 use serde::{Deserialize, Serialize};
 
@@ -39,7 +38,7 @@ pub struct ServeBuilder {
     resolver: Option<ResolverConfig>,
     router: HostRouterConfig,
     trace_selection: Option<TraceSelection>,
-    mounts: Vec<(String, Router)>,
+    mounts: Vec<RouteMount>,
 }
 
 impl ServeBuilder {
@@ -85,9 +84,13 @@ impl ServeBuilder {
     ///
     /// Only the host capability is used here. Native PHP functions register in
     /// the worker process; pass the same registrations to
-    /// [`run_application_worker_with`]. Calling this again adds routes;
-    /// `start` fails with [`ServeErrorKind::Extensions`] when routes overlap
-    /// each other or the host status path.
+    /// [`run_application_worker_with`]. Calling this again adds routes.
+    ///
+    /// The generic host validates the mounts when `start` runs, before it binds
+    /// the listener or spawns a worker. `start` fails with
+    /// [`ServeErrorKind::Extensions`], carrying the host's route-mount error as
+    /// its source, when mounts overlap each other or the host status path, or
+    /// when axum cannot nest a mounted router.
     #[must_use]
     pub fn extensions(mut self, registered: &RegisteredExtensions) -> Self {
         self.mounts.extend(registered.host_mounts());
@@ -250,9 +253,10 @@ where
     ///
     /// # Errors
     ///
-    /// Returns a typed application, runtime, resolver, worker-command, or host
-    /// lifecycle failure. The delegated host transaction reaps every worker
-    /// before returning a failure that follows worker startup.
+    /// Returns a typed application, runtime, resolver, worker-command, extension
+    /// route, or host lifecycle failure. The delegated host transaction reaps
+    /// every worker before returning a failure that follows worker startup;
+    /// extension routes are validated before any worker starts.
     pub async fn start(self) -> Result<RunningServer, ServeError> {
         let ServeBuilder {
             application,
@@ -266,7 +270,6 @@ where
         } = self.builder;
 
         validate_runtime_identity(&application, &runtime)?;
-        check_mounts(&mounts, router.status_path())?;
         let address = required_address(address)?;
         let resolver_config = match resolver {
             Some(config) => config,
@@ -289,14 +292,8 @@ where
             server = server.trace_selection(selection);
         }
 
-        if !mounts.is_empty() {
-            server = server.router_transform(move |router| {
-                mounts
-                    .into_iter()
-                    .fold(router, |router, (prefix, mounted)| {
-                        router.nest(&prefix, mounted)
-                    })
-            });
+        for mount in mounts {
+            server = server.mount(mount);
         }
 
         server
@@ -304,38 +301,6 @@ where
             .await
             .map(RunningServer::new)
             .map_err(ServeError::host)
-    }
-}
-
-/// Refuses extension routes that would make the host panic while it starts.
-///
-/// Nesting is tried on a scratch router so a bad prefix, or two routes that
-/// overlap, become a typed error before any worker is spawned.
-fn check_mounts(mounts: &[(String, Router)], status_path: Option<&str>) -> Result<(), ServeError> {
-    if let Some(status) = status_path {
-        for (prefix, _) in mounts {
-            if crate::extension::host::overlaps(prefix, status) {
-                return Err(ServeError::extensions(format!(
-                    "extension route prefix {prefix:?} overlaps the host status path {status:?}"
-                )));
-            }
-        }
-    }
-
-    let nested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        mounts
-            .iter()
-            .cloned()
-            .fold(Router::new(), |router, (prefix, mounted)| {
-                router.nest(&prefix, mounted)
-            })
-    }));
-
-    match nested {
-        Ok(_) => Ok(()),
-        Err(_) => Err(ServeError::extensions(
-            "extension routes cannot be mounted together: two prefixes or routes overlap",
-        )),
     }
 }
 
@@ -658,10 +623,6 @@ impl ServeError {
         }
     }
 
-    fn extensions(message: impl Into<String>) -> Self {
-        Self::without_source(ServeErrorKind::Extensions, message)
-    }
-
     fn missing_bind_address() -> Self {
         Self::without_source(
             ServeErrorKind::MissingBindAddress,
@@ -716,7 +677,12 @@ impl ServeError {
     }
 
     fn host(error: ripht_host::ServeError) -> Self {
-        Self::with_source(ServeErrorKind::Host, error.to_string(), error)
+        let kind = match error {
+            ripht_host::ServeError::RouteMount(_) => ServeErrorKind::Extensions,
+            _ => ServeErrorKind::Host,
+        };
+
+        Self::with_source(kind, error.to_string(), error)
     }
 
     fn host_runtime(error: RuntimeError) -> Self {
@@ -754,7 +720,8 @@ pub enum ServeErrorKind {
     AvailableParallelism,
     /// The generic host startup or lifecycle transaction failed.
     Host,
-    /// Registered extension routes overlap each other or the host status path.
+    /// Registered extension routes were refused: they overlap each other or the
+    /// host status path, or axum cannot nest a mounted router.
     Extensions,
 }
 
@@ -931,6 +898,24 @@ mod tests {
     }
 
     #[test]
+    fn a_host_route_mount_refusal_is_an_extensions_error_with_its_source() {
+        let refusal = ripht_host::RouteMountError::Overlap {
+            first: ripht_host::MountPrefix::new("/api").expect("prefix"),
+            second: ripht_host::MountPrefix::new("/api/v1").expect("prefix"),
+        };
+
+        let error = ServeError::host(ripht_host::ServeError::RouteMount(refusal));
+
+        assert_eq!(error.kind(), ServeErrorKind::Extensions);
+        assert!(error.to_string().contains("/api/v1"));
+        assert!(error.source().is_some());
+        assert_eq!(
+            ServeError::host(ripht_host::ServeError::ListenerStopped).kind(),
+            ServeErrorKind::Host
+        );
+    }
+
+    #[test]
     fn runtime_identity_mismatch_names_the_exact_field() {
         validate_runtime_identity_values(
             "8.5.0",
@@ -989,45 +974,5 @@ mod tests {
                 Some(&ripht_php_worker::WORKER_TOKEN.into())
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod extension_mount_tests {
-    use super::*;
-
-    fn mount(prefix: &str) -> (String, Router) {
-        (
-            prefix.to_string(),
-            Router::new().route("/x", axum::routing::get(|| async { "x" })),
-        )
-    }
-
-    #[test]
-    fn distinct_prefixes_are_accepted() {
-        let mounts = [mount("/alpha"), mount("/beta")];
-
-        assert!(check_mounts(&mounts, Some("/_ripht/status")).is_ok());
-    }
-
-    #[test]
-    fn a_prefix_that_overlaps_the_status_path_is_refused() {
-        for prefix in ["/_ripht", "/_ripht/status", "/_ripht/status/deep"] {
-            let error = check_mounts(&[mount(prefix)], Some("/_ripht/status")).unwrap_err();
-
-            assert!(
-                matches!(error.kind(), ServeErrorKind::Extensions),
-                "{prefix}"
-            );
-        }
-    }
-
-    #[test]
-    fn the_same_prefix_from_two_calls_is_refused() {
-        let mounts = [mount("/shared"), mount("/shared")];
-
-        let error = check_mounts(&mounts, None).unwrap_err();
-
-        assert!(matches!(error.kind(), ServeErrorKind::Extensions));
     }
 }

@@ -49,6 +49,22 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   `RIPHT_WORKER` token rather than a producer-specific one.
 - `expose_php` is off by default, so `X-Powered-By` is not generated rather
   than stripped afterwards. A host that wants it back sets its own ini entry.
+- `HostRouterConfig::status_path` returns the configured status route, so code
+  that composes routes beside the host can avoid it.
+- `MountPrefix` and `RouteMount`: a validated path prefix paired with an axum
+  router. A prefix starts with `/`, has no empty segment and no trailing `/`,
+  and contains only RFC 3986 unreserved ASCII characters and `/`, so `{ } * : ?
+  # %`, whitespace, control characters, and non-ASCII are refused at
+  construction. `MountPrefix::overlaps` compares whole segments, so `/api` and
+  `/api/v1` overlap and `/api` and `/api-v2` do not.
+- `ServerBuilder::mount` serves a `RouteMount` beside the PHP application and
+  may be called repeatedly. Mounts are applied before `router_transform` runs,
+  so a transform sees every mounted route.
+- `ServerBuilder::start` validates every mount before it binds the listener or
+  spawns a worker: whole-segment overlap between mounts, overlap with the status
+  path, and a dry-run nest whose axum panic becomes `RouteMountError::Nesting`
+  with axum's message. Failures return the new `ServeError::RouteMount`. Under
+  `panic = "abort"` the dry-run cannot convert the panic and the process aborts.
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha

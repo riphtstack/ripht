@@ -72,6 +72,7 @@ mod http;
 mod lifecycle;
 #[cfg(unix)]
 pub mod managed_service;
+mod mount;
 mod pool;
 pub mod process;
 mod request;
@@ -113,6 +114,7 @@ pub use http::{
     host_router, static_response,
 };
 pub use lifecycle::{DeadlineError, PhaseDeadline, TimeoutPhase};
+pub use mount::{MountPrefix, MountPrefixError, RouteMount, RouteMountError};
 pub use pool::{
     AdmissionError, CompletionAction, ExitAction, Job, Lease, PoolBuildError, PoolError,
     WorkerExit, WorkerPool, WorkerState, WorkerStatus,

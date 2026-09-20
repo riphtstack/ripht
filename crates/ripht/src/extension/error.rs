@@ -1,6 +1,9 @@
 use std::error::Error;
 use std::fmt;
 
+#[cfg(feature = "serve")]
+use ripht_host::MountPrefixError;
+
 use super::descriptor::{Capability, ExtensionName, ExtensionVersion};
 
 /// Failures while describing, validating, or registering extensions.
@@ -95,6 +98,11 @@ pub enum ExtensionError {
         /// The rule that the registration violated.
         reason: &'static str,
     },
+    /// A route prefix was not a valid mount prefix.
+    ///
+    /// Lets an extension write `MountPrefix::new("/x")?` inside `register`.
+    #[cfg(feature = "serve")]
+    InvalidMountPrefix(MountPrefixError),
     /// An extension refused to register, for a reason of its own.
     Rejected {
         /// The extension's explanation.
@@ -133,6 +141,8 @@ impl ExtensionError {
             Self::DependencyCycle { .. } => "extension.dependency_cycle",
             Self::RegistrationConflict { .. } => "extension.registration_conflict",
             Self::InvalidRegistration { .. } => "extension.invalid_registration",
+            #[cfg(feature = "serve")]
+            Self::InvalidMountPrefix(_) => "extension.invalid_mount_prefix",
             Self::Rejected { .. } => "extension.rejected",
             Self::Registration { .. } => "extension.registration_failed",
         }
@@ -227,6 +237,8 @@ impl fmt::Display for ExtensionError {
                 formatter,
                 "extension {extension} made an invalid {capability} registration: {reason}"
             ),
+            #[cfg(feature = "serve")]
+            Self::InvalidMountPrefix(error) => write!(formatter, "{error}"),
             Self::Rejected { reason } => {
                 write!(formatter, "extension refused to register: {reason}")
             }
@@ -244,7 +256,16 @@ impl Error for ExtensionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Registration { error, .. } => Some(error.as_ref()),
+            #[cfg(feature = "serve")]
+            Self::InvalidMountPrefix(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+#[cfg(feature = "serve")]
+impl From<MountPrefixError> for ExtensionError {
+    fn from(error: MountPrefixError) -> Self {
+        Self::InvalidMountPrefix(error)
     }
 }

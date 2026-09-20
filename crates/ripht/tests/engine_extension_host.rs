@@ -1,6 +1,6 @@
 #![cfg(feature = "serve")]
 
-use ripht::advanced::extension::Router;
+use ripht::advanced::extension::{MountPrefix, Router};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionSet, ExtensionVersion,
@@ -44,7 +44,9 @@ impl EngineExtension for Mounts {
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         for prefix in self.prefixes {
-            registry.host()?.mount(prefix, Router::new())?;
+            registry
+                .host()?
+                .mount(MountPrefix::new(prefix)?, Router::new())?;
         }
 
         Ok(())
@@ -79,19 +81,21 @@ fn accepts_distinct_prefixes() {
 }
 
 #[test]
-fn refuses_a_malformed_prefix() {
+fn a_malformed_prefix_cannot_be_built() {
     for prefix in [
         "", "/", "alpha", "/alpha/", "/a//b", "/a b", "/{id}", "/a/*", "/:tenant", "/a/:id",
+        "/a?b", "/a#b", "/a%2Fb", "/ünï",
     ] {
-        let prefixes: &'static [&'static str] = Box::leak(vec![prefix].into_boxed_slice());
-        let error = build([Mounts::new("alpha", prefixes)]).unwrap_err();
-
-        assert_eq!(
-            inner_code(&error),
-            "extension.invalid_registration",
-            "{prefix:?}"
-        );
+        assert!(MountPrefix::new(prefix).is_err(), "{prefix:?}");
     }
+}
+
+#[test]
+fn a_malformed_prefix_propagates_through_registration() {
+    let prefixes: &'static [&'static str] = &["/alpha", "/a/{id}"];
+    let error = build([Mounts::new("alpha", prefixes)]).unwrap_err();
+
+    assert_eq!(inner_code(&error), "extension.invalid_mount_prefix");
 }
 
 #[test]
@@ -135,7 +139,7 @@ fn refuses_routes_from_an_extension_that_did_not_declare_the_host_capability() {
 
 #[test]
 fn every_accepted_prefix_can_be_nested_into_a_router() {
-    for prefix in ["/alpha", "/a-b_c", "/a/b/c", "/v1.2", "/ünï"] {
+    for prefix in ["/alpha", "/a-b_c", "/a/b/c", "/v1.2", "/a~b"] {
         let prefixes: &'static [&'static str] = Box::leak(vec![prefix].into_boxed_slice());
 
         assert!(

@@ -11,7 +11,7 @@ use ripht::advanced::environment::EnvironmentBuilder;
 use ripht::advanced::execution::native::{
     self, ArgInfo, Function, NativeType, PhpValue, ReturnValue,
 };
-use ripht::advanced::extension::Router;
+use ripht::advanced::extension::{MountPrefix, Router};
 use ripht::app::RuntimeIdentity;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
@@ -68,7 +68,7 @@ impl EngineExtension for Hello {
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         registry.host()?.mount(
-            "/ext/hello",
+            MountPrefix::new("/ext/hello")?,
             Router::new().route("/ping", get(|| async { "ext-route-ok" })),
         )?;
 
