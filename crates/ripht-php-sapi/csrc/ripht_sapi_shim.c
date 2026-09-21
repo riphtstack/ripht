@@ -803,15 +803,17 @@ int ripht_data_map_add_zval(
  * the value is an upper bound on how long a wait can safely last, never a
  * measure of wall time.
  *
- * Returns UNLIMITED when no timeout is set. Returns LIMITED with the reading
- * otherwise; zero means expired, and it is also what every configuration this
- * ladder does not cover reports (ZTS, per-thread execution timers, no
- * setitimer). Callers bound waits by this value, so an unknown state must look
- * like an expired one. */
+ * Returns UNLIMITED when no timer is armed. `EG(timeout_seconds)` keeps the
+ * INI value as written, and `zend_set_timeout_ex` arms no timer for zero or a
+ * negative value, nor, on the setitimer path, for a value above 999999999
+ * (its EINVAL guard). Returns LIMITED with the reading otherwise; zero means
+ * expired, and it is also what every configuration this ladder does not cover
+ * reports (ZTS, per-thread execution timers, no setitimer). Callers bound
+ * waits by this value, so an unknown state must look like an expired one. */
 int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
     *microseconds = 0;
 
-    if (EG(timeout_seconds) == 0) {
+    if (EG(timeout_seconds) <= 0) {
         return RIPHT_EXECUTION_TIME_UNLIMITED;
     }
 
@@ -829,6 +831,10 @@ int ripht_sapi_execution_time_remaining(uint64_t *microseconds) {
 # else
         int which = ITIMER_PROF;
 # endif
+
+        if (EG(timeout_seconds) > 999999999) {
+            return RIPHT_EXECUTION_TIME_UNLIMITED;
+        }
 
         if (getitimer(which, &current) == 0) {
             *microseconds = (uint64_t) current.it_value.tv_sec * 1000000u

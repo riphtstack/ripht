@@ -24,11 +24,6 @@ impl RegisteredExtensions {
             .map(|descriptor| (descriptor.name().clone(), descriptor.version()))
             .collect()
     }
-
-    /// Renders the fingerprint of the natives this set links into a worker.
-    pub(crate) fn worker_fingerprint(&self) -> String {
-        render(&self.linked_natives())
-    }
 }
 
 /// Renders `natives` as `name@major.minor.patch` entries joined by `;`.
@@ -61,5 +56,5 @@ pub(crate) fn render(natives: &LinkedNatives) -> String {
 /// function rather than by hand.
 #[must_use]
 pub fn worker_fingerprint(registered: &RegisteredExtensions) -> String {
-    registered.worker_fingerprint()
+    render(&registered.linked_natives())
 }

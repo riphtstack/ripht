@@ -46,6 +46,10 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// `outcome` key. Every integer in an answer is a count that fits in 32 bits;
 /// no process id, worker generation, slot, or cursor ever reaches PHP.
 ///
+/// A call that passes any argument is refused before anything is sent: PHP sees
+/// no exception and receives `['outcome' => 'unavailable', 'reason' =>
+/// 'internal_error']`, the answer every native failure leaves.
+///
 /// ```text
 /// ['outcome' => 'status', 'phase' => 'running', 'admits_work' => true,
 ///  'queued' => 0,
@@ -73,8 +77,12 @@ const EXECUTION_TIME_MARGIN: Duration = Duration::from_millis(50);
 /// `ripht_host_drain` starts a graceful, terminal shutdown: the listener stops
 /// accepting, admitted requests (including the one that asked) finish, and the
 /// host stops. A pool with a zero shutdown grace cancels immediately, the asking
-/// request included. A repeat, in the same request or another, returns the first
-/// outcome instead of starting a second shutdown.
+/// request included. A repeat returns the first outcome instead of starting a
+/// second shutdown.
+///
+/// Nothing authorizes a call. Once this extension is registered, any PHP request
+/// in that worker can drain the host, so register it only where all PHP code that
+/// runs in the worker is trusted.
 ///
 /// `ripht_host_recycle_worker` targets only the worker running the calling
 /// request, never another. The request finishes on that worker, and the pool
@@ -197,7 +205,11 @@ unsafe fn respond(
             execute_data,
             return_value,
             unavailable(INTERNAL_ERROR),
-            |call| Ok(ask(call, kind)),
+            |call| {
+                call.expect_argc(0)?;
+
+                Ok(ask(call, kind))
+            },
         )
     };
 }
@@ -208,7 +220,16 @@ fn ask(call: &Call<'_>, kind: HostRequestKind) -> PhpValue {
         return unavailable(NO_PORT);
     };
 
-    let Some(timeout) = call_timeout(call.execution_time_remaining()) else {
+    ask_with(port, call.execution_time_remaining(), kind)
+}
+
+/// Sends `kind` through `port`, waiting no longer than `remaining` allows.
+///
+/// `remaining` is `Call::execution_time_remaining` for the request. The port
+/// honors the timeout it is given and does not clamp it, so the bound comes from
+/// here.
+fn ask_with(port: &HostPort, remaining: Option<Duration>, kind: HostRequestKind) -> PhpValue {
+    let Some(timeout) = call_timeout(remaining) else {
         return unavailable(EXECUTION_TIME);
     };
 
@@ -569,6 +590,166 @@ mod tests {
             ),
             decision_value(HostRequestKind::Drain, HostDecision::Accepted)
         );
+    }
+
+    /// A `HostPort` over unix sockets, with the host's end of both streams.
+    #[cfg(unix)]
+    struct Wire {
+        identity: ripht_php_worker::WorkerIdentity,
+        to_worker: std::os::unix::net::UnixStream,
+        from_worker: std::os::unix::net::UnixStream,
+        port: HostPort,
+        _input: ripht_php_worker::WorkerInput<String>,
+        _session: ripht_php_worker::WorkerResponseSession<std::os::unix::net::UnixStream>,
+    }
+
+    #[cfg(unix)]
+    fn wire() -> Wire {
+        use std::num::{NonZeroU32, NonZeroU64};
+        use std::os::unix::net::UnixStream;
+
+        use ripht_php_worker::{
+            WorkerIdentity, WorkerInput, WorkerInputFrame, WorkerResponseSession, write_frame,
+        };
+
+        let identity = WorkerIdentity::new(0, NonZeroU64::MIN, NonZeroU32::MIN);
+        let (stdin, to_worker) = UnixStream::pair().expect("stdin pair");
+        let (response, from_worker) = UnixStream::pair().expect("response pair");
+
+        from_worker
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+
+        let input = WorkerInput::<String>::spawn(stdin, identity).expect("input reader");
+
+        write_frame(
+            &mut &to_worker,
+            &WorkerInputFrame::request(1, identity, None, "payload".to_string()),
+        )
+        .expect("request frame");
+
+        let session = WorkerResponseSession::new(response, 1, identity);
+        let execution = input
+            .next_request()
+            .expect("read request")
+            .expect("request")
+            .with_host_writer(session.host_request_writer());
+        let port = execution.host_port().expect("port").clone();
+
+        Wire {
+            identity,
+            to_worker,
+            from_worker,
+            port,
+            _input: input,
+            _session: session,
+        }
+    }
+
+    /// Reads the next frame from `worker_output`, which must be a host request.
+    #[cfg(unix)]
+    fn read_host_request(worker_output: &std::os::unix::net::UnixStream) -> (u64, HostRequestKind) {
+        use ripht_php_worker::{WorkerResponseFrame, read_frame};
+
+        match read_frame::<WorkerResponseFrame>(&mut &*worker_output)
+            .expect("response frame")
+            .expect("open transport")
+        {
+            WorkerResponseFrame::HostRequest {
+                call_id, request, ..
+            } => (call_id, request),
+            other => panic!("expected a host request, read {}", other.kind()),
+        }
+    }
+
+    /// The port honors the timeout it is given, so the clamp to what PHP still
+    /// allows lives in `ask_with`. A call that waited the default 5 seconds
+    /// whatever PHP allowed would return at 5 seconds, not at 0.2.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_waits_no_longer_than_the_remaining_execution_time_allows() {
+        let wire = wire();
+        let remaining = EXECUTION_TIME_MARGIN + Duration::from_millis(200);
+        let started = std::time::Instant::now();
+        let value = ask_with(&wire.port, Some(remaining), HostRequestKind::Drain);
+        let elapsed = started.elapsed();
+
+        assert_eq!(value, unavailable("timeout"));
+        assert!(
+            elapsed >= Duration::from_millis(200),
+            "the call ended after {elapsed:?}, before its 200 ms wait"
+        );
+        assert!(
+            elapsed < DEFAULT_HOST_CALL_TIMEOUT / 2,
+            "the call waited {elapsed:?}, so the default timeout was not clamped"
+        );
+        assert_eq!(
+            read_host_request(&wire.from_worker).1,
+            HostRequestKind::Drain
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_with_no_execution_time_left_sends_nothing() {
+        use std::io::Read;
+
+        let wire = wire();
+
+        assert_eq!(
+            ask_with(
+                &wire.port,
+                Some(EXECUTION_TIME_MARGIN),
+                HostRequestKind::Drain
+            ),
+            unavailable(EXECUTION_TIME)
+        );
+
+        wire.from_worker.set_nonblocking(true).expect("nonblocking");
+
+        let mut byte = [0_u8; 1];
+        let read = (&wire.from_worker).read(&mut byte);
+
+        assert!(
+            matches!(&read, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+            "a frame was written: {read:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_call_without_a_time_limit_returns_the_hosts_typed_answer() {
+        use ripht_php_worker::{WorkerInputFrame, write_frame};
+
+        let wire = wire();
+        let host = {
+            let identity = wire.identity;
+            let to_worker = wire.to_worker.try_clone().expect("host writer");
+            let from_worker = wire.from_worker.try_clone().expect("host reader");
+
+            std::thread::spawn(move || {
+                let (call_id, kind) = read_host_request(&from_worker);
+
+                write_frame(
+                    &mut &to_worker,
+                    &WorkerInputFrame::<String>::host_reply(
+                        1,
+                        identity,
+                        call_id,
+                        HostDecision::Accepted,
+                    ),
+                )
+                .expect("reply frame");
+
+                kind
+            })
+        };
+
+        assert_eq!(
+            ask_with(&wire.port, None, HostRequestKind::Drain),
+            PhpValue::assoc([("outcome", PhpValue::from("accepted"))])
+        );
+        assert_eq!(host.join().expect("host thread"), HostRequestKind::Drain);
     }
 
     #[test]

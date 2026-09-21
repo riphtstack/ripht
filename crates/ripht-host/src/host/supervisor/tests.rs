@@ -8,10 +8,10 @@ use tokio::task::JoinSet;
 
 use super::{
     ControlCommand, FailureLedger, FailureSubject, OperationAllocator, OperationId,
-    RETAINED_RETRY_DELAY, SlotEventContext, SpawnIntent, StopIntent, Supervisor, SupervisorRuntime,
-    cleanup_bootstrap_children, finalize_shutdown_lifecycle, flush_pending_spawns,
-    handle_slot_event, host_status, publish_status_if_changed, publish_terminal_shutdown,
-    send_stop, test_snapshot_origin,
+    RETAINED_RETRY_DELAY, ShutdownScope, SlotEventContext, SpawnIntent, StopIntent, Supervisor,
+    SupervisorRuntime, cleanup_bootstrap_children, finalize_shutdown_lifecycle,
+    flush_pending_spawns, handle_slot_event, host_status, publish_status_if_changed,
+    publish_terminal_shutdown, send_stop, test_snapshot_origin,
 };
 use crate::access::ObserverLease;
 use crate::host::slot::{OwnedChild, SlotCommand, SlotEvent, run_slot};
@@ -1301,6 +1301,7 @@ async fn wait_stopped_remains_pending_until_failed_reap_is_retried() {
         .control
         .send(ControlCommand::RequestShutdown {
             request: ShutdownRequest::forced(None),
+            scope: ShutdownScope::Any,
             result: shutdown_tx,
         })
         .await
@@ -1355,6 +1356,7 @@ async fn allocator_exhaustion_reaps_all_owned_slots_before_failure_completion() 
         .control
         .send(ControlCommand::RequestShutdown {
             request: ShutdownRequest::forced(None),
+            scope: ShutdownScope::Any,
             result: shutdown_tx,
         })
         .await
@@ -2561,4 +2563,88 @@ async fn queued_work_holding_a_host_port_does_not_keep_the_control_channel_open(
         ),
         "dropping every handle begins forced cleanup while work is still queued"
     );
+}
+
+async fn shutdown_answer(
+    runtime: &mut SupervisorRuntime<(), ()>,
+    request: ShutdownRequest,
+    scope: ShutdownScope,
+) -> crate::ControlSnapshot {
+    let (result, response) = oneshot::channel();
+
+    runtime
+        .handle_control(Some(ControlCommand::RequestShutdown {
+            request,
+            scope,
+            result,
+        }))
+        .await;
+
+    response
+        .await
+        .expect("the reducer answered")
+        .expect("shutdown answer")
+}
+
+/// A shutdown that begins after a drain read the phase as running still finds
+/// the scope on the command: it leaves the operator's reason and deadlines as
+/// they are.
+#[tokio::test]
+async fn a_while_running_shutdown_does_not_change_one_that_has_begun() {
+    let (mut runtime, _senders, _identity) = leased_runtime();
+    let operator = ShutdownRequest::graceful(
+        Some("deploy".to_string()),
+        Some(Duration::from_secs(300)),
+        Some(Duration::from_secs(600)),
+    )
+    .expect("ordered deadlines");
+    let php = ShutdownRequest::graceful(
+        Some("php host drain".to_string()),
+        Some(Duration::from_secs(1)),
+        Some(Duration::from_secs(2)),
+    )
+    .expect("ordered deadlines");
+    let begun = shutdown_answer(&mut runtime, operator, ShutdownScope::Any).await;
+
+    assert_eq!(begun.phase, ShutdownPhase::Draining);
+
+    let answer = shutdown_answer(&mut runtime, php, ShutdownScope::WhileRunning).await;
+
+    assert_eq!(answer.phase, ShutdownPhase::Draining);
+    assert_eq!(answer.reason.as_deref(), Some("deploy"));
+    assert_eq!(answer.soft_deadline, Some(Duration::from_secs(300)));
+    assert_eq!(answer.hard_deadline, Some(Duration::from_secs(600)));
+    assert_eq!(answer.generation, begun.generation, "no transition ran");
+}
+
+#[tokio::test]
+async fn a_while_running_shutdown_reports_a_later_phase_without_changing_it() {
+    let (mut runtime, _senders, _identity) = leased_runtime();
+    let forced = shutdown_answer(
+        &mut runtime,
+        ShutdownRequest::forced(Some("urgent".to_string())),
+        ShutdownScope::Any,
+    )
+    .await;
+    let graceful = ShutdownRequest::graceful(None, Some(Duration::from_secs(9)), None)
+        .expect("ordered deadlines");
+    let answer = shutdown_answer(&mut runtime, graceful, ShutdownScope::WhileRunning).await;
+
+    assert_eq!(answer, forced);
+}
+
+#[tokio::test]
+async fn a_while_running_shutdown_begins_a_shutdown_that_has_not() {
+    let (mut runtime, _senders, _identity) = leased_runtime();
+    let php = ShutdownRequest::graceful(
+        Some("php host drain".to_string()),
+        Some(Duration::from_secs(1)),
+        Some(Duration::from_secs(2)),
+    )
+    .expect("ordered deadlines");
+    let answer = shutdown_answer(&mut runtime, php, ShutdownScope::WhileRunning).await;
+
+    assert_eq!(answer.phase, ShutdownPhase::Draining);
+    assert_eq!(answer.reason.as_deref(), Some("php host drain"));
+    assert_eq!(answer.soft_deadline, Some(Duration::from_secs(1)));
 }

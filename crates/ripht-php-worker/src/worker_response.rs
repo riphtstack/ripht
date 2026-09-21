@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostRequestKind, ProtocolError, ShutdownRelay,
     WireTraceNode, WorkerAbortReason, WorkerExecutionMessage, WorkerExecutionReport,
-    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, validate_host_request_frame_size,
+    WorkerIdentity, WorkerMessageLevel, WorkerResponseFrame, encode_frame_with_limit,
     validate_worker_body_frame_size_with_limit, worker_body_frame_chunk_capacity_with_limit,
     write_frame,
 };
@@ -249,19 +249,15 @@ where
         request: HostRequestKind,
         still_active: &dyn Fn() -> bool,
     ) -> Result<HostFrameWrite, WorkerResponseError> {
-        validate_host_request_frame_size(request_id, identity, call_id, request)?;
-
-        let body = serde_json::to_vec(&WorkerResponseFrame::HostRequest {
-            request_id,
-            identity,
-            call_id,
-            request,
-        })
-        .map_err(ProtocolError::from)?;
-        let length = u32::try_from(body.len()).map_err(|_| ProtocolError::FrameTooLarge {
-            length: body.len(),
-            limit: HOST_REQUEST_FRAME_LIMIT,
-        })?;
+        let body = encode_frame_with_limit(
+            &WorkerResponseFrame::HostRequest {
+                request_id,
+                identity,
+                call_id,
+                request,
+            },
+            HOST_REQUEST_FRAME_LIMIT,
+        )?;
 
         // `write_frame` is a prefix write, a body write, and a flush. Sending
         // the prefix and the body as one buffer is what keeps the frame whole
@@ -270,7 +266,8 @@ where
         // a response frame.
         let mut frame = Vec::with_capacity(body.len() + 4);
 
-        frame.extend_from_slice(&length.to_be_bytes());
+        // The body is at most `HOST_REQUEST_FRAME_LIMIT` bytes, so it fits `u32`.
+        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
         frame.extend_from_slice(&body);
 
         let mut writer = lock(&self.writer)?;
@@ -279,8 +276,21 @@ where
             return Ok(HostFrameWrite::RequestEnded);
         }
 
-        writer.write_all(&frame).map_err(WorkerResponseError::Io)?;
-        writer.flush().map_err(WorkerResponseError::Io)?;
+        if lock(&self.state)?.failure.is_some() {
+            return Err(WorkerResponseError::SessionFailed);
+        }
+
+        // A failed write may have left part of the frame on the transport, so
+        // the session is poisoned the way a failed response write poisons it:
+        // the sink stops writing and completion reports the failure.
+        if let Err(error) = writer.write_all(&frame).and_then(|()| writer.flush()) {
+            record_failure(
+                self,
+                WorkerResponseError::Io(io::Error::new(error.kind(), error.to_string())),
+            );
+
+            return Err(WorkerResponseError::Io(error));
+        }
 
         Ok(HostFrameWrite::Written)
     }
@@ -750,9 +760,15 @@ pub enum WorkerResponseError {
     /// Sampling process-local shutdown state failed.
     #[error("worker shutdown relay source failed: {0}")]
     ShutdownRelaySource(#[source] std::io::Error),
-    /// A shutdown relay source was configured after the response sink was taken.
-    #[error("worker shutdown relay source must be configured before taking the response sink")]
+    /// A shutdown relay source was configured after the response sink was taken
+    /// or a host request writer was created.
+    #[error(
+        "worker shutdown relay source must be configured before the response sink is taken or a host request writer is created"
+    )]
     ShutdownRelaySourceAfterSink,
+    /// An earlier write on this session failed, so nothing more is written.
+    #[error("an earlier write on this worker response session failed")]
+    SessionFailed,
     /// Worker protocol serialization or I/O failed.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
@@ -1440,6 +1456,56 @@ mod tests {
                 .write_host_request(7, identity(), 1, HostRequestKind::Status, &active),
             Err(WorkerResponseError::Io(_))
         ));
+    }
+
+    /// A failed host request write may leave part of a frame on the transport,
+    /// so it fails the session as any failed response write does.
+    #[test]
+    fn a_failed_host_request_write_poisons_the_session() {
+        for (fail_write, fail_flush) in [(true, false), (false, true)] {
+            let writer = SharedWriter {
+                fail_write,
+                fail_flush,
+                ..SharedWriter::default()
+            };
+            let mut session = WorkerResponseSession::new(writer.clone(), 7, identity());
+            let mut sink = session.take_sink().expect("response sink");
+
+            assert!(matches!(
+                session.shared.write_host_request(
+                    7,
+                    identity(),
+                    1,
+                    HostRequestKind::Status,
+                    &active
+                ),
+                Err(WorkerResponseError::Io(_))
+            ));
+            assert_eq!(
+                sink.write(b"body"),
+                SinkResult::Abort,
+                "fail_write {fail_write}, fail_flush {fail_flush}: the sink stops writing"
+            );
+            assert_eq!(sink.finish(), SinkResult::Abort);
+
+            let written = writer.bytes.lock().expect("writer bytes").len();
+
+            assert!(matches!(
+                session.shared.write_host_request(
+                    7,
+                    identity(),
+                    2,
+                    HostRequestKind::Status,
+                    &active
+                ),
+                Err(WorkerResponseError::SessionFailed)
+            ));
+            assert_eq!(
+                writer.bytes.lock().expect("writer bytes").len(),
+                written,
+                "a later host request writes nothing"
+            );
+        }
     }
 
     /// One thread writes response frames the way the sink does (three writes

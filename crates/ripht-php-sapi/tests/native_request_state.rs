@@ -499,6 +499,32 @@ fn remaining_time_follows_the_limit_php_armed(php: &RiphtSapi) {
     );
 }
 
+/// `EG(timeout_seconds)` keeps the INI value as written, but PHP arms no timer
+/// for a negative value or one above 999999999, so neither is a limit.
+fn a_limit_php_never_arms_reads_as_none(php: &RiphtSapi) {
+    for seconds in ["-1", "1000000000"] {
+        let (body, report) = run(
+            php,
+            "native_time_limit.php",
+            Some(seconds),
+            ExecutionOptions::default(),
+        );
+
+        assert!(report.php_success, "{seconds}: {body}");
+        assert_eq!(
+            microseconds(&body, "before"),
+            -1,
+            "max_execution_time={seconds} arms no timer: {body}"
+        );
+        assert_eq!(microseconds(&body, "after_sleep"), -1, "{seconds}");
+        assert!(
+            (4_000_000..=5_000_000)
+                .contains(&microseconds(&body, "after_raise")),
+            "set_time_limit(5) arms a limit that was absent: {body}"
+        );
+    }
+}
+
 fn a_parked_native_bounded_by_the_reading_returns_before_the_limit(
     php: &RiphtSapi,
 ) {
@@ -520,7 +546,7 @@ fn a_parked_native_bounded_by_the_reading_returns_before_the_limit(
         (900..=1_500).contains(&slept_ms),
         "the wait clamps to the remaining time minus the margin: {slept_ms} ms"
     );
-    assert!(elapsed < Duration::from_millis(2_000), "{elapsed:?}");
+    assert!(elapsed < WAIT_CEILING, "{elapsed:?}");
     assert!(after > 0, "the limit had not expired when the wait ended");
 }
 
@@ -531,6 +557,7 @@ fn natives_read_request_state_and_remaining_time() {
     let php = RiphtSapi::try_instance().expect("engine failed to start");
 
     remaining_time_follows_the_limit_php_armed(&php);
+    a_limit_php_never_arms_reads_as_none(&php);
     a_parked_native_bounded_by_the_reading_returns_before_the_limit(&php);
     state_visible_and_dropped_with_the_request(&php);
     state_is_absent_when_not_set_or_another_type(&php);

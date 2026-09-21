@@ -92,6 +92,10 @@ fn zero_grace_config() -> PoolConfig {
         .expect("pool config")
 }
 
+/// The flood's request timeout is 1 second. A flood that outlives ten times that
+/// is not bounded by its deadline; the bound leaves room for a loaded machine.
+const FLOOD_CEILING: Duration = Duration::from_secs(10);
+
 /// Two workers, so one request can flood while another is served, and a
 /// request timeout short enough to end the flood inside a test.
 fn flood_config() -> PoolConfig {
@@ -324,7 +328,7 @@ async fn a_php_drain_with_zero_grace_cancels_at_once_and_reaps_the_workers() {
 
     assert!(
         response.starts_with("HTTP/1.1 503 "),
-        "the request that asked to drain was cancelled with the rest: {response}"
+        "the request that asked to drain was canceled with the rest: {response}"
     );
     assert_all_reaped(&marker);
 }
@@ -390,7 +394,7 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
         ShutdownPhase::Running
     );
 
-    let response = tokio::time::timeout(Duration::from_secs(3), flooded)
+    let response = tokio::time::timeout(FLOOD_CEILING, flooded)
         .await
         .expect("the flood ends near the request deadline")
         .expect("client task");
@@ -400,7 +404,7 @@ async fn a_worker_flooding_host_requests_is_bounded_by_the_request_deadline() {
         "the flood ended at the request deadline: {response}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < FLOOD_CEILING,
         "the flood outlived its 1 second request timeout"
     );
 

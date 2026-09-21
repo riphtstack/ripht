@@ -1145,7 +1145,13 @@ impl ServerControl {
         &self,
         request: ShutdownRequest,
     ) -> Result<ControlSnapshot, RuntimeError> {
-        begin_shutdown(self.control.clone(), &self.listener_stop, request).await
+        begin_shutdown(
+            self.control.clone(),
+            &self.listener_stop,
+            request,
+            ShutdownScope::Any,
+        )
+        .await
     }
 
     /// Waits until all exact child processes are reaped.
@@ -1199,10 +1205,12 @@ fn stop_listener(listener_stop: &Mutex<Option<ListenerStop>>, reason: ListenerSt
 /// The listener stops first and unconditionally, so a supervisor whose control
 /// channel is congested still stops accepting connections. The send runs in a
 /// detached task: a caller that gives up waiting does not withdraw the command.
+/// `scope` decides whether the supervisor acts once shutdown has already begun.
 async fn begin_shutdown(
     control: mpsc::Sender<ControlCommand>,
     listener_stop: &Mutex<Option<ListenerStop>>,
     request: ShutdownRequest,
+    scope: ShutdownScope,
 ) -> Result<ControlSnapshot, RuntimeError> {
     stop_listener(listener_stop, ListenerStopReason::Control);
 
@@ -1213,6 +1221,7 @@ async fn begin_shutdown(
             control
                 .send(ControlCommand::RequestShutdown {
                     request,
+                    scope,
                     result: result_tx,
                 })
                 .await
@@ -1443,7 +1452,7 @@ mod slot;
 mod supervisor;
 
 pub(crate) use request_port::HostRequestPort;
-use supervisor::{ControlCommand, Supervisor, run_supervisor};
+use supervisor::{ControlCommand, ShutdownScope, Supervisor, run_supervisor};
 
 #[cfg(test)]
 mod tests;

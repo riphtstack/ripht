@@ -77,7 +77,8 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   transport, answered with one `HostReply`, and never forwarded to a
   `RuntimeAdapter`. `ResponseSequence` accepts a host request in every phase
   before `RequestDone` without moving the phase; after `RequestDone` it is a
-  `ProtocolError::FrameOrder`. A host request frame longer than
+  `ProtocolError::FrameOrder`. A host request with call id `0` or above
+  `MAX_HOST_CALL_ID` is a `ProtocolError::HostCallId`. A host request frame longer than
   `HOST_REQUEST_FRAME_LIMIT` is a `ProtocolError::FrameTooLarge` and retires the
   worker. The transport waits for each answer inside the request deadline and
   the cancellation select, and the port answers within
@@ -92,7 +93,10 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   twice it as the hard deadline. A zero grace cancels immediately, the request
   that asked included. The first answer to reach a terminal outcome is
   remembered for the life of the host, so a repeat returns it; a deferral is not
-  remembered.
+  remembered. A drain that finds the host already draining answers `Accepted`,
+  and one that finds it past draining answers `ShuttingDown`, without sending a
+  shutdown, so an operator's reason and deadlines stay as they were. A drain that
+  races a shutdown into the supervisor is stopped there and changes nothing.
 - Recycle via PHP: `HostRequestKind::RecycleWorker` marks the requesting worker's
   own generation for replacement. The request finishes on that worker, the pool
   then recycles it (a memory retirement pending on the same slot still wins),
@@ -109,7 +113,10 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   and stops and reaps a worker that differs. The string is opaque to the host.
 - `RuntimeError::ExtensionMismatch { expected, actual }`: the typed refusal for
   a worker whose reported extension fingerprint differs from the command's. Its
-  `Display` reads `worker extension mismatch: expected "...", reported "..."`.
+  `Display` reads `worker extension mismatch: expected "...", reported "..."`
+  and prints at most 128 characters of each fingerprint. A worker that reports
+  more than `MAX_EXTENSION_FINGERPRINT_LEN` (4096) bytes is refused by
+  `WorkerReady::validate` with `ProtocolError::FieldTooLong`.
 
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha

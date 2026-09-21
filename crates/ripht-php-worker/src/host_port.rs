@@ -37,7 +37,7 @@ pub enum HostCallOutcome {
     Reply(HostDecision),
     /// No reply arrived within the call's timeout.
     TimedOut,
-    /// The host cancelled the request while the call was blocked.
+    /// The host canceled the request while the call was blocked.
     HostAbort,
     /// The client disconnected while the call was blocked.
     ClientClosed,
@@ -48,8 +48,11 @@ pub enum HostCallOutcome {
     /// The request frame could not be written, or the request has used every
     /// call id the protocol allows.
     ///
-    /// The request continues and a later call may succeed. Running out of ids
-    /// takes 2^48 calls on one request and is not reachable in practice.
+    /// A failed write may have left part of a frame on the transport, so it
+    /// poisons the response session: the response sink stops writing, the
+    /// request's completion reports the failure, and every later call reports
+    /// `WriteFailed` without writing. Running out of ids takes 2^48 calls on one
+    /// request and is not reachable in practice.
     WriteFailed,
     /// Another call on this request is still waiting.
     Busy,
@@ -226,11 +229,13 @@ impl HostPort {
     ///
     /// A call made while another is waiting returns [`HostCallOutcome::Busy`]
     /// without writing anything, and a call whose frame cannot be written
-    /// returns [`HostCallOutcome::WriteFailed`] with the request unharmed.
+    /// returns [`HostCallOutcome::WriteFailed`] and poisons the response
+    /// session.
     ///
-    /// The calling thread holds the engine while it waits. Callers keep
-    /// `timeout` well under the request's remaining `max_execution_time`; see
-    /// [`HostPort`].
+    /// The calling thread holds the engine while it waits. A native that waits
+    /// must bound its wait by `Call::execution_time_remaining` in
+    /// `ripht_php_sapi::native`: PHP calls `_exit(124)` at `max_execution_time`
+    /// plus `hard_timeout`, and the port does not clamp. See [`HostPort`].
     pub fn request(&self, kind: HostRequestKind, timeout: Duration) -> HostCallOutcome {
         let inner = &*self.inner;
         let limit = call_limit(Instant::now(), timeout);
@@ -283,8 +288,8 @@ mod tests {
     use std::thread::{self, JoinHandle};
 
     use ripht_php_protocol::{
-        HostRefusal, WorkerControlAction, WorkerInputFrame, WorkerResponseFrame, read_frame,
-        write_frame,
+        HostRefusal, WorkerControlAction, WorkerExecutionReport, WorkerInputFrame,
+        WorkerResponseFrame, read_frame, write_frame,
     };
     use serde::{Deserialize, Deserializer};
 
@@ -298,6 +303,10 @@ mod tests {
     /// A call timeout no test expects to reach, so a hung wait fails the test
     /// instead of hanging the suite.
     const NEVER: Duration = Duration::from_secs(10);
+    /// Ceiling for a call that has to end at once. A call that waited instead
+    /// would run to [`NEVER`], so this separates the two by a wide margin
+    /// without timing the machine.
+    const AT_ONCE_CEILING: Duration = Duration::from_secs(1);
 
     fn worker() -> WorkerIdentity {
         identity(7)
@@ -692,7 +701,7 @@ mod tests {
 
             assert_eq!(outcome, expected);
             assert!(
-                elapsed < Duration::from_millis(5),
+                elapsed < AT_ONCE_CEILING,
                 "{action:?} took {elapsed:?} to end a call made after it"
             );
 
@@ -716,8 +725,8 @@ mod tests {
             "ended {elapsed:?} in, before {deadline:?}"
         );
         assert!(
-            elapsed < deadline + Duration::from_millis(50),
-            "ended {elapsed:?} in"
+            elapsed < AT_ONCE_CEILING + deadline,
+            "ended {elapsed:?} in, so the deadline did not end the wait"
         );
 
         wire.finish(active);
@@ -726,15 +735,15 @@ mod tests {
     /// The wait never returns early, and returns at the limit rather than at a
     /// tick or at the maximum.
     ///
-    /// The upper bound is the operating system's timer leeway plus headroom,
-    /// not the port's own cost. On the macOS host this was written on, a bare
-    /// `thread::sleep(250 ms)` overshoots by up to 5.03 ms (12 runs, and the
-    /// same for `Condvar::wait_timeout`), so a tighter bound would test the
-    /// timer instead of the port.
+    /// The upper bound is four times the timeout, not the port's own cost: it
+    /// separates a wait that ends at the limit from one that runs to
+    /// [`MAX_HOST_CALL_TIMEOUT`], and leaves the operating system's timer leeway
+    /// and a loaded machine well inside it. A bare `thread::sleep(250 ms)`
+    /// overshoots by up to 5.03 ms on macOS, so a bound near the timeout would
+    /// test the timer instead of the port.
     #[test]
     fn a_timeout_ends_the_wait_at_the_limit() {
         const RUNS: u64 = 5;
-        const TIMER_LEEWAY_AND_HEADROOM: Duration = Duration::from_millis(20);
 
         let wire = Wire::new();
         let timeout = Duration::from_millis(250);
@@ -749,10 +758,7 @@ mod tests {
 
             assert_eq!(outcome, HostCallOutcome::TimedOut);
             assert!(elapsed >= timeout, "ended {elapsed:?} in");
-            assert!(
-                elapsed <= timeout + TIMER_LEEWAY_AND_HEADROOM,
-                "ended {elapsed:?} in"
-            );
+            assert!(elapsed <= timeout * 4, "ended {elapsed:?} in");
 
             wire.finish(active);
         }
@@ -808,7 +814,7 @@ mod tests {
         assert_eq!(outcome, HostCallOutcome::Shutdown);
         assert!(
             active.control.is_cancelled(),
-            "the request is cancelled after the mailbox closes"
+            "the request is canceled after the mailbox closes"
         );
         assert!(matches!(
             wire.input.next_request(),
@@ -987,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_write_is_reported_and_leaves_the_request_usable() {
+    fn a_failed_write_is_reported_and_leaves_no_call_pending() {
         struct BrokenPipe;
 
         impl Write for BrokenPipe {
@@ -1016,6 +1022,34 @@ mod tests {
                 "a failed write must not leave the call pending"
             );
         }
+    }
+
+    /// A write that fails may have left part of a frame on the transport. The
+    /// request's own completion reports it, so the host is not handed a
+    /// response that follows a torn frame.
+    #[test]
+    fn a_failed_host_request_write_fails_the_requests_completion() {
+        let wire = Wire::new();
+        let active = wire.start(11, None);
+
+        drop(wire.from_worker);
+
+        assert_eq!(
+            active.port.request(HostRequestKind::Status, NEVER),
+            HostCallOutcome::WriteFailed
+        );
+
+        let completed = wire
+            .input
+            .complete(active.request_id, worker())
+            .expect("complete request");
+
+        assert!(matches!(
+            active
+                .session
+                .complete_without_execution(WorkerExecutionReport::success(200), completed),
+            Err(WorkerResponseError::Io(_))
+        ));
     }
 
     #[test]

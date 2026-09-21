@@ -223,7 +223,7 @@ pub fn run_application_worker_with(
             runtime,
         })
     })
-    .extension_fingerprint(extensions.worker_fingerprint())
+    .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
     .serve()
     .map_err(ApplicationWorkerError::worker)
 }

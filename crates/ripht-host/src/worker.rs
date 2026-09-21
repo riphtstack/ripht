@@ -7,7 +7,7 @@
 //! request before request done and leaves the phase where it was. The worker
 //! transport answers it and never forwards it, so no adapter sees one.
 
-use ripht_php_protocol::{ProtocolError, WorkerIdentity, WorkerResponseFrame};
+use ripht_php_protocol::{MAX_HOST_CALL_ID, ProtocolError, WorkerIdentity, WorkerResponseFrame};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 /// Valid response-frame sequence phase.
@@ -71,6 +71,8 @@ impl ResponseSequence {
     /// - [`ProtocolError::FrameOrder`] — the frame kind is not valid at the
     ///   current sequence phase, including a host request after the request
     ///   is complete.
+    /// - [`ProtocolError::HostCallId`] — a host request carries a call id of
+    ///   zero or above [`MAX_HOST_CALL_ID`], which no worker issues.
     pub(crate) fn accept(
         &mut self,
         frame: &WorkerResponseFrame,
@@ -87,6 +89,12 @@ impl ResponseSequence {
                 expected: self.worker,
                 actual: frame.identity(),
             });
+        }
+
+        if let WorkerResponseFrame::HostRequest { call_id, .. } = frame
+            && !(1..=MAX_HOST_CALL_ID).contains(call_id)
+        {
+            return Err(ProtocolError::HostCallId { call_id: *call_id });
         }
 
         self.phase = match (self.phase, frame) {
@@ -358,6 +366,40 @@ mod tests {
             sequence.accept(&other_worker),
             Err(ProtocolError::WorkerIdentity { .. })
         ));
+    }
+
+    /// Call ids count up from 1 and stay within 48 bits, so a request outside
+    /// that range came from a worker that is not the one this host spawned.
+    #[test]
+    fn a_host_request_with_a_call_id_no_worker_issues_is_refused() {
+        for (call_id, accepted) in [
+            (0, false),
+            (1, true),
+            (MAX_HOST_CALL_ID, true),
+            (MAX_HOST_CALL_ID + 1, false),
+            (u64::MAX, false),
+        ] {
+            let mut sequence = ResponseSequence::new(7, identity());
+            let frame = WorkerResponseFrame::HostRequest {
+                request_id: 7,
+                identity: identity(),
+                call_id,
+                request: HostRequestKind::Status,
+            };
+            let result = sequence.accept(&frame);
+
+            if accepted {
+                assert_eq!(
+                    result.expect("an in-range call id"),
+                    ResponsePhase::AwaitingHead
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(ProtocolError::HostCallId { call_id: seen }) if seen == call_id),
+                    "call id {call_id}: {result:?}"
+                );
+            }
+        }
     }
 
     #[test]

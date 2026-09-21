@@ -72,7 +72,7 @@ pub enum HostPhase {
     Running,
     /// New work is refused while admitted work completes.
     Draining,
-    /// Active requests are being cancelled.
+    /// Active requests are being canceled.
     Cancelling,
     /// Remaining workers are being terminated immediately.
     Forced,

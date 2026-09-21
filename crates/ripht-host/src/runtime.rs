@@ -38,9 +38,10 @@ use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostDecision,
-    HostRefusal, ProtocolError, TraceSelectionRefusal, WORKER_APPLICATION_STDOUT_FD,
-    WorkerControlAction, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
-    WorkerResponseFrame, WorkerRuntimeIdentity,
+    HostRefusal, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal,
+    WORKER_APPLICATION_STDOUT_FD, WorkerControlAction, WorkerIdentity, WorkerInit,
+    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
+    encode_frame_with_limit,
 };
 
 /// Concrete command used to spawn an application worker.
@@ -1753,7 +1754,9 @@ impl std::fmt::Display for RuntimeError {
             ),
             Self::ExtensionMismatch { expected, actual } => write!(
                 formatter,
-                "worker extension mismatch: expected {expected:?}, reported {actual:?}"
+                "worker extension mismatch: expected {:?}, reported {:?}",
+                shortened(expected),
+                shortened(actual)
             ),
             Self::RequestTimeout => formatter.write_str("worker request timed out"),
             Self::RequestCancelled => formatter.write_str("worker request was cancelled"),
@@ -2012,6 +2015,20 @@ impl From<ControlError> for RuntimeError {
     }
 }
 
+/// Longest fingerprint, in characters, that a mismatch message prints.
+const FINGERPRINT_DISPLAY_LEN: usize = 128;
+
+/// Cuts `fingerprint` to [`FINGERPRINT_DISPLAY_LEN`] characters and marks the cut.
+///
+/// A worker chooses the fingerprint it reports, so the message bounds what it
+/// prints. The error still holds the whole string.
+fn shortened(fingerprint: &str) -> std::borrow::Cow<'_, str> {
+    match fingerprint.char_indices().nth(FINGERPRINT_DISPLAY_LEN) {
+        Some((end, _)) => std::borrow::Cow::Owned(format!("{}...", &fingerprint[..end])),
+        None => std::borrow::Cow::Borrowed(fingerprint),
+    }
+}
+
 async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
@@ -2022,20 +2039,7 @@ async fn write_frame_async<W: AsyncWrite + Unpin, T: Serialize>(
 }
 
 fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RuntimeError> {
-    let bytes = serde_json::to_vec(value)
-        .map_err(ProtocolError::from)
-        .map_err(RuntimeError::from_wire_protocol)?;
-
-    if bytes.len() > DEFAULT_FRAME_LIMIT {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::FrameTooLarge {
-                length: bytes.len(),
-                limit: DEFAULT_FRAME_LIMIT,
-            },
-        ));
-    }
-
-    Ok(bytes)
+    encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT).map_err(RuntimeError::from_wire_protocol)
 }
 
 fn encode_host_reply(
@@ -2044,20 +2048,11 @@ fn encode_host_reply(
     call_id: u64,
     decision: HostDecision,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let bytes = encode_frame(&WorkerInputFrame::<()>::host_reply(
-        request_id, identity, call_id, decision,
-    ))?;
-
-    if bytes.len() > HOST_REPLY_FRAME_LIMIT {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::FrameTooLarge {
-                length: bytes.len(),
-                limit: HOST_REPLY_FRAME_LIMIT,
-            },
-        ));
-    }
-
-    Ok(bytes)
+    encode_frame_with_limit(
+        &WorkerInputFrame::<()>::host_reply(request_id, identity, call_id, decision),
+        HOST_REPLY_FRAME_LIMIT,
+    )
+    .map_err(RuntimeError::from_wire_protocol)
 }
 
 pub(crate) fn encode_trace_configuration(
@@ -2066,24 +2061,16 @@ pub(crate) fn encode_trace_configuration(
     include: &[String],
     exclude: &[String],
 ) -> Result<Vec<u8>, RuntimeError> {
-    let bytes = serde_json::to_vec(&WorkerInputFrame::<()>::Configure {
-        generation,
-        identity,
-        include: include.to_vec(),
-        exclude: exclude.to_vec(),
-    })
-    .map_err(ProtocolError::from)
-    .map_err(RuntimeError::from_wire_protocol)?;
-    if bytes.len() > ripht_php_protocol::TRACE_CONFIGURATION_FRAME_LIMIT {
-        return Err(RuntimeError::from_wire_protocol(
-            ProtocolError::FrameTooLarge {
-                length: bytes.len(),
-                limit: ripht_php_protocol::TRACE_CONFIGURATION_FRAME_LIMIT,
-            },
-        ));
-    }
-
-    Ok(bytes)
+    encode_frame_with_limit(
+        &WorkerInputFrame::<()>::Configure {
+            generation,
+            identity,
+            include: include.to_vec(),
+            exclude: exclude.to_vec(),
+        },
+        TRACE_CONFIGURATION_FRAME_LIMIT,
+    )
+    .map_err(RuntimeError::from_wire_protocol)
 }
 
 async fn write_encoded_frame<W: AsyncWrite + Unpin>(
@@ -3263,6 +3250,49 @@ mod tests {
         assert!(
             !worker.is_descendant_read_due(),
             "a dead worker is never worth another census"
+        );
+    }
+
+    #[test]
+    fn an_extension_mismatch_prints_a_bounded_fingerprint_and_keeps_the_whole_one() {
+        let reported = "x".repeat(4096);
+        let error = RuntimeError::ExtensionMismatch {
+            expected: "hello@1.0.0".to_string(),
+            actual: reported.clone(),
+        };
+        let text = error.to_string();
+
+        assert_eq!(
+            text,
+            format!(
+                "worker extension mismatch: expected \"hello@1.0.0\", reported \"{}...\"",
+                "x".repeat(FINGERPRINT_DISPLAY_LEN)
+            )
+        );
+        assert!(
+            matches!(&error, RuntimeError::ExtensionMismatch { actual, .. } if *actual == reported),
+            "the error still holds the string the worker reported"
+        );
+    }
+
+    #[test]
+    fn a_fingerprint_at_the_display_length_is_printed_whole() {
+        let at_length = "y".repeat(FINGERPRINT_DISPLAY_LEN);
+
+        assert_eq!(shortened(&at_length), at_length);
+        assert_eq!(
+            shortened(&format!("{at_length}z")),
+            format!("{at_length}...")
+        );
+    }
+
+    #[test]
+    fn shortening_never_splits_a_multibyte_character() {
+        let wide = "é".repeat(FINGERPRINT_DISPLAY_LEN + 1);
+
+        assert_eq!(
+            shortened(&wide),
+            format!("{}...", "é".repeat(FINGERPRINT_DISPLAY_LEN))
         );
     }
 }

@@ -67,10 +67,18 @@
 //! it may fall between any two response frames of its request, before
 //! `RequestDone`, and does not advance the sequence above. `call_id` stays
 //! within [`MAX_HOST_CALL_ID`](crate::MAX_HOST_CALL_ID) so a worker can expose
-//! it to PHP as an integer. Both frames have dedicated size limits,
-//! [`HOST_REQUEST_FRAME_LIMIT`](crate::HOST_REQUEST_FRAME_LIMIT) and
-//! [`HOST_REPLY_FRAME_LIMIT`](crate::HOST_REPLY_FRAME_LIMIT). A peer that
-//! does not implement a frame kind refuses it with
+//! it to PHP as an integer. Each frame has its own size limit, and the two are
+//! enforced in different places:
+//!
+//! - [`HOST_REQUEST_FRAME_LIMIT`](crate::HOST_REQUEST_FRAME_LIMIT): on the
+//!   write side by the worker before it writes a request, and on the read
+//!   side by the host, which refuses a longer request with
+//!   [`ProtocolError::FrameTooLarge`].
+//! - [`HOST_REPLY_FRAME_LIMIT`](crate::HOST_REPLY_FRAME_LIMIT): on the write
+//!   side by the host before it writes a reply. The worker's reader applies
+//!   only [`DEFAULT_FRAME_LIMIT`] to a reply.
+//!
+//! A peer that does not implement a frame kind refuses it with
 //! [`ProtocolError::UnsupportedFrame`].
 //!
 //! # Shutdown
@@ -97,6 +105,9 @@ pub const PROTOCOL_VERSION: u32 = 7;
 pub const DEFAULT_FRAME_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum encoded host-to-worker trace configuration.
 pub const TRACE_CONFIGURATION_FRAME_LIMIT: usize = 64 * 1024;
+/// Longest [`WorkerReady::extensions`] fingerprint, in bytes, that
+/// [`WorkerReady::validate`] accepts.
+pub const MAX_EXTENSION_FINGERPRINT_LEN: usize = 4096;
 /// Default maximum body retained for an ordinary buffered response.
 pub const DEFAULT_RESPONSE_BUFFER_LIMIT: usize = DEFAULT_FRAME_LIMIT;
 /// Environment variable naming a process as a Ripht worker.
@@ -489,6 +500,8 @@ impl WorkerReady {
     ///
     /// - [`ProtocolError::Version`] — the worker reported a protocol other
     ///   than [`PROTOCOL_VERSION`].
+    /// - [`ProtocolError::FieldTooLong`] — [`extensions`](Self::extensions)
+    ///   is longer than [`MAX_EXTENSION_FINGERPRINT_LEN`] bytes.
     /// - [`ProtocolError::WorkerIdentity`] — the reported identity does not
     ///   match the expected slot, generation, and spawned PID.
     pub fn validate(
@@ -501,6 +514,14 @@ impl WorkerReady {
             return Err(ProtocolError::Version {
                 expected: PROTOCOL_VERSION,
                 actual: self.protocol,
+            });
+        }
+
+        if self.extensions.len() > MAX_EXTENSION_FINGERPRINT_LEN {
+            return Err(ProtocolError::FieldTooLong {
+                field: "extensions",
+                length: self.extensions.len(),
+                limit: MAX_EXTENSION_FINGERPRINT_LEN,
             });
         }
 
@@ -1063,6 +1084,23 @@ pub enum ProtocolError {
         /// Received frame kind.
         actual: &'static str,
     },
+    /// A handshake field is longer than the protocol allows.
+    FieldTooLong {
+        /// Wire name of the field.
+        field: &'static str,
+        /// Length the peer sent, in bytes.
+        length: usize,
+        /// Longest length accepted, in bytes.
+        limit: usize,
+    },
+    /// A host request carries a call id no worker issues.
+    ///
+    /// Call ids count up from 1 and never pass
+    /// [`MAX_HOST_CALL_ID`](crate::MAX_HOST_CALL_ID).
+    HostCallId {
+        /// The call id the frame carried.
+        call_id: u64,
+    },
     /// The peer sent a frame kind this side does not implement.
     ///
     /// Distinct from [`ProtocolError::FrameOrder`]: the frame is well-formed
@@ -1109,6 +1147,19 @@ impl fmt::Display for ProtocolError {
                     "response frame {actual} arrived while expecting {expected}"
                 )
             }
+            Self::FieldTooLong {
+                field,
+                length,
+                limit,
+            } => write!(
+                formatter,
+                "worker handshake field {field} is {length} bytes; the limit is {limit}"
+            ),
+            Self::HostCallId { call_id } => write!(
+                formatter,
+                "host request call id {call_id} is outside 1..={}",
+                crate::MAX_HOST_CALL_ID
+            ),
             Self::UnsupportedFrame { kind } => {
                 write!(formatter, "frame kind {kind} is not supported by this peer")
             }
@@ -1138,6 +1189,32 @@ impl From<serde_json::Error> for ProtocolError {
     }
 }
 
+/// Encodes `value` as the JSON body of one frame and bounds it by `limit`.
+///
+/// The bytes carry no length prefix and are not written anywhere: a caller
+/// that owns the transport adds the prefix described in the module
+/// documentation and writes the frame itself.
+///
+/// # Errors
+///
+/// - [`ProtocolError::Json`] — the value failed JSON serialization.
+/// - [`ProtocolError::FrameTooLarge`] — the encoded body exceeds `limit`.
+pub fn encode_frame_with_limit<T: Serialize + ?Sized>(
+    value: &T,
+    limit: usize,
+) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = serde_json::to_vec(value)?;
+
+    if bytes.len() > limit {
+        return Err(ProtocolError::FrameTooLarge {
+            length: bytes.len(),
+            limit,
+        });
+    }
+
+    Ok(bytes)
+}
+
 /// Writes one length-prefixed JSON frame and flushes the stream.
 ///
 /// # Errors
@@ -1147,14 +1224,7 @@ impl From<serde_json::Error> for ProtocolError {
 ///   [`DEFAULT_FRAME_LIMIT`].
 /// - [`ProtocolError::Io`] — writing or flushing the stream failed.
 pub fn write_frame<T: Serialize>(writer: &mut impl Write, value: &T) -> Result<(), ProtocolError> {
-    let bytes = serde_json::to_vec(value)?;
-
-    if bytes.len() > DEFAULT_FRAME_LIMIT {
-        return Err(ProtocolError::FrameTooLarge {
-            length: bytes.len(),
-            limit: DEFAULT_FRAME_LIMIT,
-        });
-    }
+    let bytes = encode_frame_with_limit(value, DEFAULT_FRAME_LIMIT)?;
 
     writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
     writer.write_all(&bytes)?;
@@ -1487,6 +1557,66 @@ mod tests {
                 expected: 7,
                 actual: 6,
             })
+        ));
+    }
+
+    #[test]
+    fn a_fingerprint_over_the_cap_is_refused_and_one_at_the_cap_is_accepted() {
+        let at_cap = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN);
+        let over_cap = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN + 1);
+
+        assert!(validate_ready(&ready(PROTOCOL_VERSION, &at_cap)).is_ok());
+
+        let error = validate_ready(&ready(PROTOCOL_VERSION, &over_cap))
+            .expect_err("a fingerprint over the cap is refused");
+
+        assert!(matches!(
+            error,
+            ProtocolError::FieldTooLong {
+                field: "extensions",
+                length: 4097,
+                limit: 4096,
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "worker handshake field extensions is 4097 bytes; the limit is 4096"
+        );
+    }
+
+    /// The version check comes first, so a worker on another protocol version
+    /// is reported as one whatever its fingerprint holds.
+    #[test]
+    fn the_version_is_refused_before_the_fingerprint_is_measured() {
+        let over_cap = "x".repeat(MAX_EXTENSION_FINGERPRINT_LEN + 1);
+
+        assert!(matches!(
+            validate_ready(&ready(6, &over_cap)),
+            Err(ProtocolError::Version { .. })
+        ));
+    }
+
+    #[test]
+    fn a_host_call_id_error_names_the_valid_range() {
+        assert_eq!(
+            ProtocolError::HostCallId { call_id: 0 }.to_string(),
+            "host request call id 0 is outside 1..=281474976710655"
+        );
+    }
+
+    #[test]
+    fn an_encoded_frame_is_bounded_by_the_limit_it_is_given() {
+        let value = serde_json::json!({"kind": "flush"});
+        let length = serde_json::to_vec(&value).expect("encode").len();
+
+        assert_eq!(
+            encode_frame_with_limit(&value, length).expect("at the limit"),
+            serde_json::to_vec(&value).expect("encode")
+        );
+        assert!(matches!(
+            encode_frame_with_limit(&value, length - 1),
+            Err(ProtocolError::FrameTooLarge { length: actual, limit })
+                if actual == length && limit == length - 1
         ));
     }
 

@@ -84,6 +84,20 @@ impl StopSendError {
     }
 }
 
+/// Which host phases a [`ControlCommand::RequestShutdown`] may act in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ShutdownScope {
+    /// Begins shutdown or tightens one already under way: the operator's request.
+    Any,
+    /// Begins shutdown only from `Running`.
+    ///
+    /// In every later phase the request changes nothing, so the reason and the
+    /// deadlines stay as the first request left them, and the answer carries
+    /// the current control state. A drain requested from PHP uses this so it
+    /// cannot shorten an operator's deadlines.
+    WhileRunning,
+}
+
 pub(super) enum ControlCommand {
     ConfigureTrace {
         selection: TraceSelection,
@@ -91,6 +105,7 @@ pub(super) enum ControlCommand {
     },
     RequestShutdown {
         request: ShutdownRequest,
+        scope: ShutdownScope,
         result: oneshot::Sender<Result<ControlSnapshot, RuntimeError>>,
     },
     WaitStopped(oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>),
@@ -643,8 +658,21 @@ where
                 let configured = self.configure_trace(selection).await;
                 let _ = result.send(configured);
             }
-            Some(ControlCommand::RequestShutdown { request, result }) => {
-                let snapshot = self.transition_shutdown(request);
+            Some(ControlCommand::RequestShutdown {
+                request,
+                scope,
+                result,
+            }) => {
+                let snapshot = match scope {
+                    ShutdownScope::WhileRunning
+                        if self.pool.control_snapshot().phase != ShutdownPhase::Running =>
+                    {
+                        Ok(self.pool.control_snapshot())
+                    }
+                    ShutdownScope::Any | ShutdownScope::WhileRunning => {
+                        self.transition_shutdown(request)
+                    }
+                };
                 if snapshot.is_ok() {
                     publish_status_if_changed(
                         &self.status_tx,

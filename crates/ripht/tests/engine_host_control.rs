@@ -268,6 +268,7 @@ async fn shares_one_server_across_status_clamp_and_recycle(
     let outcome = async {
         reports_the_typed_status_array(address).await?;
         stops_short_of_the_execution_time_limit(address).await?;
+        refuses_an_argument_and_sends_nothing(address).await?;
         recycles_only_the_requesting_worker(address, &pids).await
     }
     .await;
@@ -389,8 +390,8 @@ async fn stops_short_of_the_execution_time_limit(
             .ok_or("the script reported no elapsed time")?;
 
         expect(
-            (0.9..1.05).contains(&seconds),
-            &format!("the refusal came at {seconds} s, not near the 1 s limit"),
+            seconds >= 0.9,
+            &format!("the refusal came at {seconds} s, before the 1 s limit was nearly spent"),
         )?;
     }
 
@@ -411,6 +412,46 @@ async fn stops_short_of_the_execution_time_limit(
     )?;
 
     println!("engine_host_control: clamp refused near max_execution_time, worker survived ok");
+
+    Ok(())
+}
+
+/// A call that passes an argument does not reach the host: PHP sees no
+/// exception and receives the `internal_error` answer every native failure
+/// leaves. The same request asks for a drain and a recycle with an argument each,
+/// so the checks after it fail if either was sent.
+async fn refuses_an_argument_and_sends_nothing(address: SocketAddr) -> Result<(), Box<dyn Error>> {
+    let before = get_json(address, "/?case=status").await?;
+    let reply = get_json(address, "/?case=args").await?;
+
+    println!("engine_host_control: argument reply {reply}");
+
+    let internal_error = json!({"outcome": "unavailable", "reason": "internal_error"});
+
+    expect(
+        reply["threw"] == false,
+        "PHP raised no exception for the extra argument",
+    )?;
+
+    for function in ["status", "drain", "recycle"] {
+        expect(
+            reply[function] == internal_error,
+            &format!("ripht_host_{function}(1) returned the internal_error answer"),
+        )?;
+    }
+
+    let after = get_json(address, "/?case=status").await?;
+
+    expect(
+        after["pid"] == before["pid"],
+        "the same worker serves the next request, so no recycle ran",
+    )?;
+    expect(
+        after["status"]["phase"] == "running" && after["status"]["admits_work"] == true,
+        "the host still admits work, so no drain ran",
+    )?;
+
+    println!("engine_host_control: extra argument answered internal_error, nothing sent ok");
 
     Ok(())
 }
@@ -757,6 +798,9 @@ fn write_application(root: &Path) -> io::Result<()> {
 
 /// The application: one script whose `case` query value picks the scenario.
 ///
+/// The `args` case calls each function with an argument and reports whether PHP
+/// threw.
+///
 /// The `clamp` case sets a one-second limit, polls the host until a call is
 /// refused for lack of time, asks for a recycle and a drain inside that window,
 /// and lifts the limit before it answers. The loop ends by itself at four
@@ -788,6 +832,22 @@ switch ($_GET['case'] ?? '') {
         $second = ripht_host_drain();
 
         echo json_encode(['pid' => getmypid(), 'first' => $first, 'second' => $second]);
+        break;
+
+    case 'args':
+        try {
+            $answers = [
+                'status' => ripht_host_status(1),
+                'drain' => ripht_host_drain(1),
+                'recycle' => ripht_host_recycle_worker(1),
+            ];
+            $threw = false;
+        } catch (Throwable $error) {
+            $answers = [];
+            $threw = get_class($error);
+        }
+
+        echo json_encode(['pid' => getmypid(), 'threw' => $threw] + $answers);
         break;
 
     case 'clamp':

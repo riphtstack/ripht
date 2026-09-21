@@ -28,7 +28,7 @@ use tokio::sync::{OnceCell, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout};
 
 use super::supervisor::ControlCommand;
-use super::{ListenerStop, begin_shutdown};
+use super::{ListenerStop, ShutdownScope, begin_shutdown};
 use crate::runtime::RuntimeError;
 use crate::status::{HostSnapshotPublication, HostSnapshotUnavailable, latest_snapshot};
 use crate::{HostSnapshot, ShutdownPhase, ShutdownRequest, WorkerState};
@@ -71,7 +71,7 @@ impl HostRequestPort {
     /// `grace` is the soft deadline of a drain requested through the port, and
     /// twice it the hard deadline. A zero grace is an immediate cancel, the
     /// same as the pool's own zero-grace shutdown: the request that asked is
-    /// cancelled along with the rest.
+    /// canceled along with the rest.
     pub(super) fn new(
         control: &mpsc::Sender<ControlCommand>,
         listener_stop: &Arc<Mutex<Option<ListenerStop>>>,
@@ -139,7 +139,23 @@ impl HostRequestPort {
     /// `Ok` is an answer worth remembering; `Err` is a deferral that leaves the
     /// cell empty. Nothing is changed on a deferral for a full control
     /// channel: the listener keeps accepting until the shutdown is queued.
+    ///
+    /// Only a running host is sent a shutdown. A host that is already draining
+    /// answers `Accepted` and a host past draining answers `ShuttingDown`,
+    /// without a command, so the operator's reason and deadlines are never
+    /// replaced. A shutdown that begins between the read and the send is
+    /// stopped by [`ShutdownScope::WhileRunning`] in the supervisor.
     async fn begin_drain(&self) -> Result<HostDecision, HostDeferral> {
+        if let Ok(snapshot) = latest_snapshot(&self.inner.status) {
+            match snapshot.phase() {
+                ShutdownPhase::Running => {}
+                ShutdownPhase::Draining => return Ok(HostDecision::Accepted),
+                ShutdownPhase::Cancelling | ShutdownPhase::Forced | ShutdownPhase::Stopped => {
+                    return Ok(refused(HostRefusal::ShuttingDown));
+                }
+            }
+        }
+
         let (Some(control), Some(listener_stop)) = (
             self.inner.control.upgrade(),
             self.inner.listener_stop.upgrade(),
@@ -160,7 +176,14 @@ impl HostRequestPort {
         }
 
         Ok(
-            match begin_shutdown(control, &listener_stop, request).await {
+            match begin_shutdown(
+                control,
+                &listener_stop,
+                request,
+                ShutdownScope::WhileRunning,
+            )
+            .await
+            {
                 Ok(snapshot) => drain_decision(snapshot.phase),
                 Err(RuntimeError::SupervisorClosed) => refused(HostRefusal::ShuttingDown),
                 // The shutdown generation is exhausted; nothing else reaches here.
@@ -366,7 +389,17 @@ mod tests {
             let mut requests = Vec::new();
 
             while let Some(command) = commands.recv().await {
-                if let ControlCommand::RequestShutdown { request, result } = command {
+                if let ControlCommand::RequestShutdown {
+                    request,
+                    scope,
+                    result,
+                } = command
+                {
+                    assert_eq!(
+                        scope,
+                        ShutdownScope::WhileRunning,
+                        "a drain from PHP never tightens a shutdown that has begun"
+                    );
                     requests.push(request);
                     let _ = result.send(Ok(drain_snapshot(phase)));
                 }
@@ -1007,5 +1040,71 @@ mod tests {
         drop(harness.port);
         drop(harness.listener_stop);
         responder.await.expect("supervisor task");
+    }
+
+    /// A drain that finds the host already shutting down is answered from the
+    /// published phase. No command is sent, so the operator's reason and
+    /// deadlines are untouched and the listener is not stopped a second time.
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_during_an_operators_graceful_shutdown_is_accepted_without_a_command() {
+        let mut harness = harness(4, GRACE);
+        let (listener, mut listener_stopped) = oneshot::channel();
+        let (supervisor, _supervisor_stopped) = oneshot::channel();
+
+        *harness.listener_stop.lock().expect("listener stop") = Some(ListenerStop {
+            listener,
+            supervisor,
+        });
+        harness
+            .status
+            .send_replace(snapshot(ShutdownPhase::Draining, vec![], 0, 0));
+
+        assert_eq!(
+            harness
+                .port
+                .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                .await,
+            HostDecision::Accepted
+        );
+        assert!(
+            matches!(
+                harness.commands.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ),
+            "no shutdown command was sent"
+        );
+        assert!(
+            listener_stopped.try_recv().is_err(),
+            "the drain left the listener stop to the operator's request"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_drain_after_cancellation_began_is_refused_without_a_command() {
+        for phase in [
+            ShutdownPhase::Cancelling,
+            ShutdownPhase::Forced,
+            ShutdownPhase::Stopped,
+        ] {
+            let mut harness = harness(4, GRACE);
+
+            harness.status.send_replace(snapshot(phase, vec![], 0, 0));
+
+            assert_eq!(
+                harness
+                    .port
+                    .answer(1, identity(), HostRequestKind::Drain, far_deadline())
+                    .await,
+                refused(HostRefusal::ShuttingDown),
+                "{phase:?}"
+            );
+            assert!(
+                matches!(
+                    harness.commands.try_recv(),
+                    Err(mpsc::error::TryRecvError::Empty)
+                ),
+                "no shutdown command was sent in {phase:?}"
+            );
+        }
     }
 }

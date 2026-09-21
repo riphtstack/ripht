@@ -7,7 +7,7 @@ the PHP worker processes it spawns. The crate owns the framed wire protocol,
 request-frame validation, projection into a SAPI request, response sinks, and
 the worker loop itself.
 
-- Protocol v5: `WorkerInputFrame` and `WorkerResponseFrame`, the versioned
+- Protocol: `WorkerInputFrame` and `WorkerResponseFrame`, the versioned
   handshake, and `PhpRequestFrame`. The version is checked on both sides — a
   worker refuses a mismatched init frame before announcing itself ready, so a
   host and a worker from different builds fail at the handshake rather than
@@ -36,7 +36,6 @@ the worker loop itself.
 - Response sinks are single-threaded by construction: `ResponseSink` carries no
   `Send` bound and a sink never leaves the call it was moved into, so per-frame
   writes are serialized by the session rather than by a shared lock.
-
 - Protocol v7: `PROTOCOL_VERSION` is 7 and `WORKER_TOKEN` is `worker-v7`, so a
   v6 host and a v7 worker refuse each other at the environment. Two frames are
   new — `WorkerResponseFrame::HostRequest` (worker to host) and
@@ -51,7 +50,12 @@ the worker loop itself.
   decodes as empty, so a worker on another protocol version is refused by
   `WorkerReady::validate` with `ProtocolError::Version`.
 - `ProtocolError::UnsupportedFrame` names a well-formed frame kind the receiving
-  side does not implement.
+  side does not implement. `ProtocolError::FieldTooLong` reports a handshake
+  field over its limit: `WorkerReady::validate` refuses an `extensions`
+  fingerprint longer than `MAX_EXTENSION_FINGERPRINT_LEN` (4096 bytes).
+  `ProtocolError::HostCallId` reports a host request whose call id is `0` or
+  above `MAX_HOST_CALL_ID`. `encode_frame_with_limit` encodes a frame body
+  against an explicit limit.
 - `HostPort`: the request-scoped port a native uses to ask the host for
   something. `HostPort::request(kind, timeout)` writes one `HostRequest` frame,
   blocks the calling thread until the host's `HostReply` arrives, and returns a
@@ -77,7 +81,9 @@ the worker loop itself.
 - The request frame is encoded into one buffer and written with one `write_all`
   under the response session's writer lock, so it falls between two response
   frames and never inside one, and it is written before `RequestDone`, never
-  after. A failed write returns `WriteFailed` and the request continues.
+  after. A failed write returns `WriteFailed` and fails the response session, as
+  a failed response write does: the sink stops writing and the request's
+  completion reports the error.
   `WorkerResponseSession::host_request_writer` hands out the writer, and
   `WorkerExecution::with_host_writer` attaches it; `PhpWorker::serve` does both,
   and `into_payload_and_options` then carries the port as request state
@@ -87,9 +93,8 @@ the worker loop itself.
   while a native waits, and terminates a worker whose native waits past
   `max_execution_time` plus the hard timeout (exit status 124), so a caller
   reduces `timeout` by `Call::execution_time_remaining` first.
-- A `HostReply` no longer fails the reader. A reply nobody is waiting for is a
-  late answer (the worker's own timeout makes them routine) and is dropped; it
-  skips the worker-identity check that every other frame must pass.
+- A `HostReply` that nobody is waiting for is dropped without failing the
+  reader; it skips the worker-identity check that every other frame must pass.
 
 ### Frame enums are deliberately exhaustive
 

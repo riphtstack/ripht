@@ -434,7 +434,12 @@ fn registered() -> RegisteredExtensions {
 
 Each takes no arguments and returns an array with an `outcome` key. Every integer
 is a count that fits in 32 bits; no process id, generation, slot, or cursor
-reaches PHP.
+reaches PHP. A call that passes an argument sends nothing and throws nothing: it
+returns `['outcome' => 'unavailable', 'reason' => 'internal_error']`.
+
+Nothing authorizes a call. Once `HostControlExtension` is registered, any PHP
+request in that worker can drain the host, so register it only where all PHP code
+is trusted.
 
 ```php
 ['outcome' => 'status', 'phase' => 'running', 'admits_work' => true, 'queued' => 0,
@@ -457,7 +462,7 @@ reaches PHP.
 - `ripht_host_drain()` stops the listener, lets admitted requests (the asking one
   too) finish, and stops the host. The soft deadline is the pool's
   `shutdown_grace` and the hard deadline is twice it; a zero grace cancels at once,
-  the asking request included. A repeat, in any request, returns the first outcome.
+  the asking request included. A repeat returns the first outcome.
 - `ripht_host_recycle_worker()` targets only the worker running the calling
   request. The request finishes on it and the pool replaces it afterward, even under
   `RestartPolicy::Never`.

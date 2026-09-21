@@ -479,7 +479,7 @@ fn fail_reader<T>(
     if let Ok(registry) = registry.lock()
         && let Some(active) = registry.active.as_ref()
     {
-        // Closed before cancelled, so a native blocked on a host reply reports
+        // Closed before canceled, so a native blocked on a host reply reports
         // that the stream ended rather than that the host aborted.
         active.mailbox.close();
         active.control.cancel();
@@ -515,8 +515,7 @@ fn lock_registry(
 #[derive(Debug, Error)]
 /// Failure while receiving or applying worker input frames.
 pub enum WorkerInputError {
-    /// Framing, serialization, request identity, worker identity, or an
-    /// unsupported frame kind failed.
+    /// Framing, serialization, request identity, or worker identity failed.
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
     /// The parent stream ended while a request was still active.
@@ -661,7 +660,7 @@ mod tests {
     /// A reply nobody is waiting for is a late answer, not a protocol fault.
     ///
     /// The frame after it proves the reader is still running: a `Control` is
-    /// applied, and the request is neither failed nor cancelled.
+    /// applied, and the request is neither failed nor canceled.
     #[test]
     fn a_host_reply_with_no_call_pending_is_dropped_and_the_reader_survives() {
         let worker = identity(7);
