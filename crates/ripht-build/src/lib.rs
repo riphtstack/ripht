@@ -13,9 +13,15 @@ mod provider_bootstrap;
 mod provider_catalog;
 mod publication;
 mod recipe;
+mod rename_noreplace;
 mod spc_license;
 mod spc_output;
 mod spc_prefix;
+// Unreferenced outside its tests until the application bundle and runtime
+// store modules consume it.
+#[cfg(unix)]
+#[allow(dead_code, unused_imports)]
+mod tree_identity;
 
 pub use build_lock::{
     RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,

@@ -1,7 +1,7 @@
 //! Static PHP CLI buildroot materialization.
 
 use std::collections::BTreeSet;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -27,6 +27,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use crate::rename_noreplace::rename_directory_noreplace;
 use crate::{
     RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockRecipeError, RuntimeRecipe,
     directory_sync,
@@ -1656,48 +1657,6 @@ fn restore_failed_materialization(
         &directory,
         expected_identity,
     )
-}
-
-fn rename_directory_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source path contains NUL"))?;
-    let destination = CString::new(destination.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "destination path contains NUL")
-    })?;
-
-    #[cfg(target_os = "linux")]
-    let result = {
-        // SAFETY: Both pointers refer to live NUL-terminated path buffers for this call.
-        unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                destination.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        }
-    };
-    #[cfg(target_os = "macos")]
-    let result = {
-        // SAFETY: Both pointers refer to live NUL-terminated path buffers for this call.
-        unsafe { libc::renamex_np(source.as_ptr(), destination.as_ptr(), libc::RENAME_EXCL) }
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let result = -1;
-
-    if result == 0 {
-        Ok(())
-    } else {
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "atomic no-replace directory publication requires Linux or macOS",
-        ));
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Err(io::Error::last_os_error())
-    }
 }
 
 fn unique_sibling_name(

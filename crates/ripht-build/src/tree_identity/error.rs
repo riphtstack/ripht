@@ -1,0 +1,235 @@
+//! Typed refusals for tree scanning, archiving, and extraction.
+
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+/// Why a path or path component is refused.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PathRefusal {
+    /// The path has no bytes.
+    Empty,
+    /// The path starts at the filesystem root.
+    Absolute,
+    /// A component between separators has no bytes.
+    EmptyComponent,
+    /// A component is `.`.
+    CurrentDirectory,
+    /// A component is `..`.
+    ParentDirectory,
+    /// A component contains a NUL byte.
+    Nul,
+    /// A component contains a backslash.
+    Backslash,
+    /// A component is not valid UTF-8.
+    NonUtf8,
+    /// A component contains a byte outside ASCII.
+    NonAscii,
+}
+
+impl fmt::Display for PathRefusal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Empty => "path is empty",
+            Self::Absolute => "path is absolute",
+            Self::EmptyComponent => "path has an empty component",
+            Self::CurrentDirectory => "path has a `.` component",
+            Self::ParentDirectory => "path has a `..` component",
+            Self::Nul => "path contains a NUL byte",
+            Self::Backslash => "path contains a backslash",
+            Self::NonUtf8 => "path is not valid UTF-8",
+            Self::NonAscii => "path contains a non-ASCII byte",
+        })
+    }
+}
+
+/// Kind of entry that is neither a regular file nor a directory.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnsupportedKind {
+    /// Symbolic link.
+    Symlink,
+    /// Regular file with more than one hard link, or a hardlink archive entry.
+    HardLink,
+    /// Character device.
+    CharacterDevice,
+    /// Block device.
+    BlockDevice,
+    /// Named pipe.
+    Fifo,
+    /// Unix domain socket.
+    Socket,
+    /// Sparse file archive entry.
+    Sparse,
+    /// Contiguous file archive entry.
+    Contiguous,
+    /// Archive entry type byte with no supported meaning.
+    Other(u8),
+    /// File type the platform reports but this crate does not recognize.
+    Unknown,
+}
+
+impl fmt::Display for UnsupportedKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Symlink => formatter.write_str("symbolic link"),
+            Self::HardLink => formatter.write_str("hard link"),
+            Self::CharacterDevice => formatter.write_str("character device"),
+            Self::BlockDevice => formatter.write_str("block device"),
+            Self::Fifo => formatter.write_str("fifo"),
+            Self::Socket => formatter.write_str("socket"),
+            Self::Sparse => formatter.write_str("sparse file"),
+            Self::Contiguous => formatter.write_str("contiguous file"),
+            Self::Other(byte) => write!(formatter, "entry type 0x{byte:02x}"),
+            Self::Unknown => formatter.write_str("unrecognized file type"),
+        }
+    }
+}
+
+/// Which bound in `TreeLimits` an input exceeded.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TreeLimit {
+    /// `max_entries`.
+    Entries,
+    /// `max_depth`.
+    Depth,
+    /// `max_file_bytes`.
+    FileBytes,
+    /// `max_total_bytes`.
+    TotalBytes,
+}
+
+impl fmt::Display for TreeLimit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Entries => "entry count",
+            Self::Depth => "path depth",
+            Self::FileBytes => "file size",
+            Self::TotalBytes => "total size",
+        })
+    }
+}
+
+/// Why a valid tree cannot be written as a ustar archive.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum UnarchivableReason {
+    /// The path cannot be split into a 155-byte prefix and a 100-byte name.
+    PathTooLong,
+    /// The file is larger than the 11-digit octal size field can hold.
+    FileTooLarge,
+}
+
+impl fmt::Display for UnarchivableReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::PathTooLong => "path does not fit the ustar prefix and name fields",
+            Self::FileTooLarge => "file size does not fit the ustar size field",
+        })
+    }
+}
+
+/// Failure while scanning, archiving, or extracting a tree.
+#[derive(Debug, Error)]
+pub(crate) enum TreeIdentityError {
+    /// A filesystem operation failed.
+    #[error("failed to {operation} {path}: {source}")]
+    Io {
+        operation: &'static str,
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// The scan or extraction root is not a plain directory.
+    #[error("{path} is not a plain directory")]
+    UnsafeRoot { path: PathBuf },
+
+    /// An entry is neither a regular file nor a directory.
+    #[error("unsupported {kind} at {path:?}")]
+    UnsupportedEntry { path: String, kind: UnsupportedKind },
+
+    /// A path or path component is refused.
+    #[error("invalid path {path:?}: {reason}")]
+    InvalidPath { path: String, reason: PathRefusal },
+
+    /// Two paths differ only by ASCII case.
+    #[error("path {path:?} differs from {existing:?} only by case")]
+    CaseCollision { path: String, existing: String },
+
+    /// The same path is listed twice.
+    #[error("duplicate entry {path:?}")]
+    DuplicateEntry { path: String },
+
+    /// An entry's parent directory is not listed before it.
+    #[error("entry {path:?} has no listed parent directory")]
+    MissingParent { path: String },
+
+    /// A directory archive entry declares content.
+    #[error("directory entry {path:?} carries content")]
+    DirectoryWithContent { path: String },
+
+    /// An input exceeds a configured bound.
+    #[error("{limit} limit of {maximum} exceeded at {path:?}")]
+    LimitExceeded {
+        limit: TreeLimit,
+        maximum: u64,
+        path: String,
+    },
+
+    /// A file changed between the scan and the read.
+    #[error("{path:?} changed while it was read")]
+    ChangedDuringRead { path: String },
+
+    /// A valid tree cannot be represented as a ustar archive.
+    #[error("cannot archive {path:?}: {reason}")]
+    Unarchivable {
+        path: String,
+        reason: UnarchivableReason,
+    },
+
+    /// The archive stream is unreadable or malformed.
+    #[error("cannot read archive: {0}")]
+    ArchiveRead(#[source] io::Error),
+
+    /// The archive output stream refused a write.
+    #[error("cannot write archive: {0}")]
+    ArchiveWrite(#[source] io::Error),
+
+    /// The archive ends inside an entry's content.
+    #[error("archive ends inside the content of {path:?}")]
+    TruncatedEntry { path: String },
+
+    /// The archive lacks the two zero blocks that end it.
+    #[error("archive has no end-of-archive marker")]
+    MissingTerminator,
+
+    /// The archive has non-zero or excessive data after its end marker.
+    #[error("archive has data after its end-of-archive marker")]
+    TrailingData,
+
+    /// The extraction destination already contains entries.
+    #[error("extraction destination {path} is not empty")]
+    DestinationNotEmpty { path: PathBuf },
+
+    /// The extracted tree does not have the expected canonical digest.
+    #[error("tree digest mismatch: expected {expected}, found {actual}")]
+    DigestMismatch { expected: String, actual: String },
+
+    /// Extraction failed and its partial output could not be removed.
+    #[error("{cause}; removing partial output also failed: {cleanup}")]
+    CleanupFailed {
+        cause: Box<TreeIdentityError>,
+        cleanup: io::Error,
+    },
+}
+
+impl TreeIdentityError {
+    pub(super) fn io(operation: &'static str, path: impl Into<PathBuf>, source: io::Error) -> Self {
+        Self::Io {
+            operation,
+            path: path.into(),
+            source,
+        }
+    }
+}
