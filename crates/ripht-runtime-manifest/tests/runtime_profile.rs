@@ -1,8 +1,16 @@
 use ripht_runtime_manifest::{
-    ArtifactReference, ArtifactReferenceError, ExtensionInputs, ExtensionSource,
-    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,
+    ExtensionInputs, ExtensionOrigin, ExtensionSource, PhpExtensionName, PhpExtensionNameError,
+    ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError,
+    RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
+    RuntimeTargetTriple, ThreadModel,
 };
+
+const DIGEST: &str = "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb";
+
+fn name(value: &str) -> PhpExtensionName {
+    PhpExtensionName::new(value).unwrap()
+}
 
 fn minimal_metadata() -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
@@ -12,7 +20,7 @@ fn minimal_metadata() -> RuntimeProfileMetadata {
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
+        BuiltExtensions::default(),
         RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
         RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
         RuntimeProvenance::new("test")
@@ -137,12 +145,22 @@ fn runtime_artifacts_expose_all_bundle_references() {
 
 #[test]
 fn metadata_json_round_trips_without_absolute_paths() {
-    let extensions = ExtensionInputs {
-        baseline: vec!["curl".into()],
-        composer_required: vec!["ext-mbstring".into()],
-        explicit_additions: vec!["redis".into()],
-    }
-    .resolve()
+    let extensions = BuiltExtensions::new([
+        BuiltExtension::builtin(
+            name("curl"),
+            [ExtensionSource::Baseline],
+            Some("8.5.0".to_string()),
+        )
+        .unwrap(),
+        BuiltExtension::builtin(name("mbstring"), [ExtensionSource::Composer], None).unwrap(),
+        BuiltExtension::third_party(
+            name("redis"),
+            [ExtensionSource::Explicit],
+            Some("6.2.0".to_string()),
+            ExtensionArtifact::new(DIGEST, "https://example.com/redis.tgz").unwrap(),
+        )
+        .unwrap(),
+    ])
     .unwrap();
     let artifacts = RuntimeArtifacts::new("prefix", "bin/ripht-worker", "bin/php").unwrap();
     let provenance = RuntimeProvenance::new("test")
@@ -187,7 +205,7 @@ fn metadata_json_has_a_stable_schema_snapshot() {
     assert_eq!(
         metadata.to_json().unwrap(),
         r#"{
-  "schema_version": 4,
+  "schema_version": 5,
   "runtime_fingerprint": "sha256:runtime",
   "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
   "php_version": "8.5.0",
@@ -242,17 +260,18 @@ fn profile_json_rejects_unknown_and_duplicate_top_level_fields() {
 
 #[test]
 fn profile_schema_and_target_environment_are_explicit() {
-    for json in [
-        r#"{"schema_version":3}"#,
-        r#"{"schema_version":3,"runtime_fingerprint":false}"#,
-        r#"{"schema_version":3,"future_field":true}"#,
+    for (json, found) in [
+        (r#"{"schema_version":3}"#, 3),
+        (r#"{"schema_version":4}"#, 4),
+        (r#"{"schema_version":4,"runtime_fingerprint":false}"#, 4),
+        (r#"{"schema_version":4,"future_field":true}"#, 4),
     ] {
         assert!(matches!(
             RuntimeProfileMetadata::from_json(json).unwrap_err(),
             RuntimeProfileJsonError::Invalid(RuntimeProfileError::UnsupportedSchemaVersion {
-                found: 3,
-                ..
-            })
+                found: rejected,
+                expected: 5,
+            }) if rejected == found
         ));
     }
     assert_ne!(
@@ -285,7 +304,7 @@ fn profile_requires_a_canonical_build_lock_digest() {
                 RuntimeSapi::Embed,
                 ThreadModel::Nts,
                 RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
-                ExtensionInputs::new().resolve().unwrap(),
+                BuiltExtensions::default(),
                 RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
                 RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
                 RuntimeProvenance::new("test").unwrap(),
@@ -300,7 +319,7 @@ fn profile_requires_a_canonical_build_lock_digest() {
 #[test]
 fn json_rejects_absolute_artifacts() {
     let json = r#"{
-        "schema_version": 4,
+        "schema_version": 5,
         "runtime_fingerprint": "sha256:runtime",
         "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
@@ -322,7 +341,7 @@ fn json_rejects_absolute_artifacts() {
 #[test]
 fn json_rejects_noncanonical_artifact_separators() {
     let json = r#"{
-        "schema_version": 4,
+        "schema_version": 5,
         "runtime_fingerprint": "sha256:runtime",
         "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
@@ -344,7 +363,7 @@ fn json_rejects_noncanonical_artifact_separators() {
 #[test]
 fn metadata_rejects_noncanonical_deserialized_extension_order() {
     let json = r#"{
-        "schema_version": 4,
+        "schema_version": 5,
         "runtime_fingerprint": "sha256:runtime",
         "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
@@ -352,8 +371,8 @@ fn metadata_rejects_noncanonical_deserialized_extension_order() {
         "thread_model": "nts",
         "target": {"triple": "x86_64-unknown-linux-musl"},
         "extensions": [
-            {"name": "redis", "sources": ["explicit"]},
-            {"name": "curl", "sources": ["baseline"]}
+            {"name": "redis", "sources": ["explicit"], "origin": "builtin", "version": null, "artifact": null},
+            {"name": "curl", "sources": ["baseline"], "origin": "builtin", "version": null, "artifact": null}
         ],
         "artifacts": {"prefix": "prefix", "worker": "bin/worker", "php": "bin/php"},
         "artifact_digests": {"worker": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb", "php": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb"},
@@ -371,7 +390,7 @@ fn metadata_rejects_noncanonical_deserialized_extension_order() {
 #[test]
 fn direct_metadata_deserialization_validates_nested_invariants() {
     let json = r#"{
-        "schema_version": 4,
+        "schema_version": 5,
         "runtime_fingerprint": "sha256:runtime",
         "build_lock_sha256": "4444444444444444444444444444444444444444444444444444444444444444",
         "php_version": "8.5.0",
@@ -379,7 +398,7 @@ fn direct_metadata_deserialization_validates_nested_invariants() {
         "thread_model": "nts",
         "target": {"triple": "x86_64-unknown-linux-musl"},
         "extensions": [
-            {"name": "curl", "sources": ["baseline"]}
+            {"name": "curl", "sources": ["baseline"], "origin": "builtin", "version": null, "artifact": null}
         ],
         "artifacts": {"prefix": "C:php", "worker": "bin/worker", "php": "bin/php"},
         "artifact_digests": {"worker": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb", "php": "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb"},
@@ -391,4 +410,222 @@ fn direct_metadata_deserialization_validates_nested_invariants() {
         result.is_err(),
         "direct deserialization must validate artifacts"
     );
+}
+
+fn built(names: &[&str]) -> BuiltExtensions {
+    BuiltExtensions::new(names.iter().map(|value| {
+        BuiltExtension::builtin(name(value), [ExtensionSource::Baseline], None).unwrap()
+    }))
+    .unwrap()
+}
+
+#[test]
+fn extension_names_accept_only_the_canonical_spelling() {
+    for accepted in ["curl", "pdo_mysql", "zlib2", "a_b", "0"] {
+        assert_eq!(PhpExtensionName::new(accepted).unwrap().as_str(), accepted);
+    }
+
+    assert_eq!(PhpExtensionName::new(""), Err(PhpExtensionNameError::Empty));
+    assert_eq!(
+        PhpExtensionName::new("ext-curl"),
+        Err(PhpExtensionNameError::Prefixed)
+    );
+    for (rejected, character) in [
+        ("Curl", 'C'),
+        ("pdo-mysql", '-'),
+        ("redis ", ' '),
+        ("zlib.x", '.'),
+        ("é", 'é'),
+    ] {
+        assert_eq!(
+            PhpExtensionName::new(rejected),
+            Err(PhpExtensionNameError::InvalidCharacter { character }),
+            "{rejected:?}"
+        );
+    }
+}
+
+#[test]
+fn dependency_sorts_after_every_requesting_source() {
+    assert!(ExtensionSource::Explicit < ExtensionSource::Dependency);
+
+    let extension = BuiltExtension::builtin(
+        name("curl"),
+        [
+            ExtensionSource::Explicit,
+            ExtensionSource::Baseline,
+            ExtensionSource::Baseline,
+        ],
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(
+        extension.sources(),
+        [ExtensionSource::Baseline, ExtensionSource::Explicit]
+    );
+    assert_eq!(ExtensionSource::Dependency.to_string(), "dependency");
+}
+
+#[test]
+fn built_extensions_serialize_provenance_origin_version_and_artifact() {
+    let extensions = BuiltExtensions::new([
+        BuiltExtension::third_party(
+            name("swoole"),
+            [ExtensionSource::Explicit],
+            Some("6.0.2".to_string()),
+            ExtensionArtifact::new(DIGEST, "https://example.com/swoole.tgz").unwrap(),
+        )
+        .unwrap(),
+        BuiltExtension::builtin(
+            name("libxml"),
+            [ExtensionSource::Dependency],
+            Some("8.5.0".to_string()),
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+
+    assert_eq!(
+        serde_json::to_string(&extensions).unwrap(),
+        concat!(
+            r#"[{"name":"libxml","sources":["dependency"],"origin":"builtin","#,
+            r#""version":"8.5.0","artifact":null},"#,
+            r#"{"name":"swoole","sources":["explicit"],"origin":"third_party","#,
+            r#""version":"6.0.2","artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","#,
+            r#""location":"https://example.com/swoole.tgz"}}]"#,
+        )
+    );
+    assert_eq!(extensions.as_slice()[0].origin(), ExtensionOrigin::Builtin);
+    assert_eq!(
+        extensions.as_slice()[1].origin(),
+        ExtensionOrigin::ThirdParty
+    );
+    assert_eq!(
+        extensions.as_slice()[1].artifact().unwrap().location(),
+        "https://example.com/swoole.tgz"
+    );
+    assert_eq!(
+        serde_json::from_str::<BuiltExtensions>(&serde_json::to_string(&extensions).unwrap())
+            .unwrap(),
+        extensions
+    );
+}
+
+#[test]
+fn built_extensions_are_sorted_and_reject_duplicates() {
+    let sorted = built(&["zlib", "curl", "mbstring"]);
+    let names = sorted
+        .iter()
+        .map(|extension| extension.name().as_str())
+        .collect::<Vec<_>>();
+
+    assert_eq!(names, ["curl", "mbstring", "zlib"]);
+    assert_eq!(sorted.len(), 3);
+    let curl = built(&["curl"]).as_slice()[0].clone();
+    assert!(matches!(
+        BuiltExtensions::new([curl.clone(), curl]),
+        Err(RuntimeProfileError::DuplicateExtension { name }) if name == "curl"
+    ));
+
+    let unsorted = r#"[
+        {"name":"zlib","sources":["baseline"],"origin":"builtin","version":null,"artifact":null},
+        {"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null}
+    ]"#;
+    assert!(serde_json::from_str::<BuiltExtensions>(unsorted).is_err());
+}
+
+#[test]
+fn built_extension_invariants_are_refused() {
+    assert!(matches!(
+        BuiltExtension::builtin(
+            name("curl"),
+            [ExtensionSource::Dependency, ExtensionSource::Baseline],
+            None
+        ),
+        Err(RuntimeProfileError::DependencyMixedWithRequest { name }) if name == "curl"
+    ));
+    assert!(matches!(
+        BuiltExtension::builtin(name("curl"), [], None),
+        Err(RuntimeProfileError::EmptyExtensionSources { .. })
+    ));
+    for version in ["", " 8.5.0", "8.5.0\n"] {
+        assert!(matches!(
+            BuiltExtension::builtin(
+                name("curl"),
+                [ExtensionSource::Baseline],
+                Some(version.to_string())
+            ),
+            Err(RuntimeProfileError::InvalidExtensionVersion { .. })
+        ));
+    }
+    assert!(matches!(
+        ExtensionArtifact::new("ABC", "https://example.com/a"),
+        Err(RuntimeProfileError::InvalidDigest { .. })
+    ));
+    for location in ["", " https://example.com/a", "https://example.com/a\n"] {
+        assert!(matches!(
+            ExtensionArtifact::new(DIGEST, location),
+            Err(RuntimeProfileError::InvalidExtensionArtifactLocation)
+        ));
+    }
+
+    let mismatched = [
+        r#"{"name":"curl","sources":["baseline"],"origin":"third_party","version":null,"artifact":null}"#,
+        concat!(
+            r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"#,
+            r#""artifact":{"sha256":"306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb","location":"x"}}"#
+        ),
+        r#"{"name":"curl","sources":["baseline","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
+        r#"{"name":"curl","sources":["explicit","baseline"],"origin":"builtin","version":null,"artifact":null}"#,
+        r#"{"name":"curl","sources":[],"origin":"builtin","version":null,"artifact":null}"#,
+        r#"{"name":"curl","sources":["baseline"],"origin":"builtin","version":null,"artifact":null,"extra":1}"#,
+    ];
+    for json in mismatched {
+        assert!(
+            serde_json::from_str::<BuiltExtension>(json).is_err(),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn requested_extensions_refuse_the_provider_only_dependency_source() {
+    let requested = r#"[{"name":"zlib","sources":["dependency"]}]"#;
+
+    assert!(serde_json::from_str::<ResolvedExtensions>(requested).is_err());
+    assert!(
+        serde_json::from_str::<ResolvedExtensions>(r#"[{"name":"zlib","sources":["baseline"]}]"#)
+            .is_ok()
+    );
+}
+
+#[test]
+fn profile_json_reports_the_index_of_an_invalid_extension() {
+    let metadata = RuntimeProfileMetadata::new(
+        "sha256:runtime",
+        "4".repeat(64),
+        "8.5.0",
+        RuntimeSapi::Embed,
+        ThreadModel::Nts,
+        RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+        built(&["curl", "mbstring"]),
+        RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
+        RuntimeArtifactDigests::new("a".repeat(64), "b".repeat(64)).unwrap(),
+        RuntimeProvenance::new("test").unwrap(),
+    )
+    .unwrap();
+    let json = metadata.to_json().unwrap();
+
+    assert!(matches!(
+        RuntimeProfileMetadata::from_json(&json.replace("\"mbstring\"", "\"MbString\"")),
+        Err(RuntimeProfileJsonError::Invalid(
+            RuntimeProfileError::InvalidResolvedExtension {
+                index: 1,
+                error: PhpExtensionNameError::InvalidCharacter { character: 'M' },
+                ..
+            }
+        ))
+    ));
+    assert_eq!(RuntimeProfileMetadata::from_json(&json).unwrap(), metadata);
 }

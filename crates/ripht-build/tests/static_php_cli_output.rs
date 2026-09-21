@@ -190,7 +190,7 @@ fn output_uses_exact_manifest_artifacts_and_resolution_policy() {
         output
             .resolved_extensions()
             .iter()
-            .map(|extension| (extension.name(), extension.sources()))
+            .map(|extension| (extension.name().as_str(), extension.sources()))
             .collect::<Vec<_>>(),
         vec![(
             "zlib",
@@ -430,12 +430,12 @@ fn output_accepts_and_records_implicit_static_dependencies() {
         output
             .resolved_extensions()
             .iter()
-            .map(|extension| (extension.name(), extension.sources()))
+            .map(|extension| (extension.name().as_str(), extension.sources()))
             .collect::<Vec<_>>(),
         vec![
             (
                 "curl",
-                &[ripht_runtime_manifest::ExtensionSource::Baseline][..]
+                &[ripht_runtime_manifest::ExtensionSource::Dependency][..]
             ),
             (
                 "zlib",

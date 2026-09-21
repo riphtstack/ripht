@@ -42,6 +42,42 @@ const DEFAULT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_RUNTIME_PROBE_SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 const DEFAULT_RUNTIME_PROBE_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
 
+/// Extensions the staged `bin/php` reports beyond the static closure.
+///
+/// The runtime probe requires the loaded set to equal the build lock's static
+/// closure plus these names, each lowercased with any `Zend ` prefix removed.
+/// They are the fixed core set of the PHP 8.5 source tree, present whatever the
+/// provider selects. Observed on PHP 8.5.10 with
+/// `bin/php -n -r 'echo json_encode(get_loaded_extensions());'`: 53 loaded
+/// names, which are these 12 plus a 41-name provider closure.
+///
+/// - `core`: the Zend engine module, reported as `Core`.
+/// - `date`, `hash`, `json`, `pcre`, `random`, `spl`, `standard`: extensions
+///   reported under these names by every observed build.
+/// - `reflection`: reported as `Reflection`.
+/// - `lexbor`, `uri`: the Lexbor library extension and the URI extension,
+///   reported by PHP 8.5 builds.
+/// - `opcache`: the Zend extension reported as `Zend OPcache`; the static
+///   runtime contract compiles it in (`HAVE_JIT 1`, `zend_jit.o`).
+///
+/// The embed SAPI's own `ripht` module (`ripht_module.c`) is not listed: the
+/// embed engine registers it, and this probe executes the CLI binary, which
+/// never reports it.
+pub(crate) const CORE_LOADED_EXTENSIONS: [&str; 12] = [
+    "core",
+    "date",
+    "hash",
+    "json",
+    "lexbor",
+    "opcache",
+    "pcre",
+    "random",
+    "reflection",
+    "spl",
+    "standard",
+    "uri",
+];
+
 const PATCHED_PHP_SOURCES: [&str; 12] = [
     "configure.ac",
     "build/php.m4",
@@ -151,6 +187,7 @@ pub struct StaticPhpCliPrefix {
     link_plan_sha256: String,
     directives_sha256: String,
     patched_files_sha256: String,
+    loaded_extensions: BTreeSet<String>,
 }
 
 /// Portable content identity of a validated static PHP prefix.
@@ -237,6 +274,15 @@ impl StaticPhpCliPrefix {
     /// Returns the digest of the PHP files targeted by provider patches.
     pub fn patched_files_sha256(&self) -> &str {
         &self.patched_files_sha256
+    }
+
+    /// Returns the extension names the staged `bin/php` reported when probed.
+    ///
+    /// Names are lowercase with any `Zend ` prefix removed. The probe requires
+    /// this set to equal the build lock's static closure plus the core
+    /// extensions PHP itself registers.
+    pub fn loaded_extensions(&self) -> &BTreeSet<String> {
+        &self.loaded_extensions
     }
 
     /// Returns the portable identity needed to reopen this exact prefix.
@@ -373,7 +419,8 @@ fn open_static_php_cli_prefix(
             found: php_version,
         });
     }
-    validate_runtime_executable(recipe, path, Some(&php_sha256), execution)?;
+    let loaded_extensions =
+        validate_runtime_executable(recipe, build_lock, path, Some(&php_sha256), execution)?;
     validate_configuration_layout(recipe, path)?;
 
     let (final_identity, final_tree_sha256) = capture_prefix_tree(path)
@@ -394,6 +441,7 @@ fn open_static_php_cli_prefix(
         link_plan_sha256,
         directives_sha256,
         patched_files_sha256,
+        loaded_extensions,
     })
 }
 
@@ -502,7 +550,8 @@ pub fn materialize_static_php_cli_prefix_with_execution(
             found: php_version,
         });
     }
-    validate_runtime_executable(recipe, prefix, None, execution)?;
+    let loaded_extensions =
+        validate_runtime_executable(recipe, build_lock, prefix, None, execution)?;
     validate_configuration_layout(recipe, prefix)?;
 
     let php_source = build_lock
@@ -592,6 +641,7 @@ pub fn materialize_static_php_cli_prefix_with_execution(
         link_plan_sha256,
         directives_sha256,
         patched_files_sha256,
+        loaded_extensions,
     })
 }
 
@@ -2684,10 +2734,11 @@ struct RuntimeProbe {
 
 fn validate_runtime_executable(
     recipe: &RuntimeRecipe,
+    build_lock: &RuntimeBuildLock,
     prefix: &Path,
     expected_sha256: Option<&str>,
     execution: &StaticPhpCliProbeExecution,
-) -> Result<(), StaticPhpCliPrefixError> {
+) -> Result<BTreeSet<String>, StaticPhpCliPrefixError> {
     let executable = PrivateExecutable::capture(&prefix.join("bin/php"), expected_sha256)?;
     let output = run_private_executable(
         &executable,
@@ -2724,17 +2775,23 @@ fn validate_runtime_executable(
                 .to_ascii_lowercase()
         })
         .collect::<BTreeSet<_>>();
-    if let Some(missing) = recipe
-        .extensions()
+    let expected = build_lock
+        .resolved_extensions()
         .iter()
-        .map(|extension| extension.name())
-        .find(|extension| !loaded.contains(*extension))
-    {
+        .map(|extension| extension.name().as_str())
+        .chain(CORE_LOADED_EXTENSIONS)
+        .collect::<BTreeSet<_>>();
+    if let Some(missing) = expected.iter().find(|name| !loaded.contains(**name)) {
         return Err(StaticPhpCliPrefixError::MissingRuntimeExtension {
-            extension: missing.to_string(),
+            extension: (*missing).to_string(),
         });
     }
-    Ok(())
+    if let Some(unexpected) = loaded.iter().find(|name| !expected.contains(name.as_str())) {
+        return Err(StaticPhpCliPrefixError::UnexpectedRuntimeExtension {
+            extension: unexpected.clone(),
+        });
+    }
+    Ok(loaded)
 }
 
 fn run_private_executable(
@@ -3545,10 +3602,18 @@ pub enum StaticPhpCliPrefixError {
         /// Rejected runtime detail.
         detail: String,
     },
-    /// The staged PHP executable omitted one extension required by the recipe.
+    /// The staged PHP executable omitted an extension from the build lock's
+    /// static closure or from the core extensions PHP itself registers.
     #[error("staged PHP runtime omitted required extension {extension:?}")]
     MissingRuntimeExtension {
         /// Missing canonical extension name.
+        extension: String,
+    },
+    /// The staged PHP executable reported an extension that is neither in the
+    /// build lock's static closure nor a core extension PHP itself registers.
+    #[error("staged PHP runtime reported unexpected extension {extension:?}")]
+    UnexpectedRuntimeExtension {
+        /// Unexpected canonical extension name.
         extension: String,
     },
     /// The materialized tree cannot be bound to an activation identity.
@@ -3608,6 +3673,7 @@ mod activation_tests {
             link_plan_sha256: sha256_file(&path.join("lib").join(LINK_PLAN)).unwrap(),
             directives_sha256: String::new(),
             patched_files_sha256: String::new(),
+            loaded_extensions: BTreeSet::new(),
         }
     }
 

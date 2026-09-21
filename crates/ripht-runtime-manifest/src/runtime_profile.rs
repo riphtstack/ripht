@@ -13,10 +13,17 @@ use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+use crate::php_extension::{
+    BuiltExtension, BuiltExtensionWire, BuiltExtensions, PhpExtensionName, PhpExtensionNameError,
+};
+
 /// Schema version for [`RuntimeProfileMetadata`].
-pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 4;
+pub const RUNTIME_PROFILE_METADATA_SCHEMA_VERSION: u32 = 5;
 
 /// The source that caused an extension to be present in a runtime profile.
+///
+/// Variant order is the serialized order of an extension's `sources` and is
+/// part of every runtime build-lock digest, so new variants are appended.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExtensionSource {
@@ -26,6 +33,9 @@ pub enum ExtensionSource {
     Composer,
     /// Requested explicitly by the host or project configuration.
     Explicit,
+    /// Compiled only because another selected extension needs it. No input
+    /// requested it; the provider added it to the static closure.
+    Dependency,
 }
 
 impl fmt::Display for ExtensionSource {
@@ -34,6 +44,7 @@ impl fmt::Display for ExtensionSource {
             Self::Baseline => "baseline",
             Self::Composer => "composer",
             Self::Explicit => "explicit",
+            Self::Dependency => "dependency",
         })
     }
 }
@@ -67,7 +78,7 @@ impl ExtensionInputs {
     /// returned collection is sorted lexicographically
     /// by canonical extension name, with sources sorted by [`ExtensionSource`].
     pub fn resolve(&self) -> Result<ResolvedExtensions, ExtensionResolutionError> {
-        let mut resolved = BTreeMap::<String, BTreeSet<ExtensionSource>>::new();
+        let mut resolved = BTreeMap::<PhpExtensionName, BTreeSet<ExtensionSource>>::new();
 
         for (source, names) in [
             (ExtensionSource::Baseline, &self.baseline),
@@ -92,10 +103,13 @@ impl ExtensionInputs {
     }
 }
 
-/// One extension name after source merging and canonicalization.
+/// One requested extension name after source merging and canonicalization.
+///
+/// This is a request, not a build result: it records which inputs asked for the
+/// extension. What a provider then compiled is a [`BuiltExtension`].
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct ResolvedExtension {
-    name: String,
+    name: PhpExtensionName,
     sources: Vec<ExtensionSource>,
 }
 
@@ -112,18 +126,13 @@ impl<'de> Deserialize<'de> for ResolvedExtension {
         D: Deserializer<'de>,
     {
         let wire = ResolvedExtensionWire::deserialize(deserializer)?;
-        let extension = Self {
-            name: wire.name,
-            sources: wire.sources,
-        };
-        validate_resolved_extension(&extension, 0).map_err(de::Error::custom)?;
-        Ok(extension)
+        Self::from_wire(wire, 0).map_err(de::Error::custom)
     }
 }
 
 impl ResolvedExtension {
-    /// Returns the canonical extension name without an `ext-` prefix.
-    pub fn name(&self) -> &str {
+    /// Returns the canonical extension name.
+    pub fn name(&self) -> &PhpExtensionName {
         &self.name
     }
 
@@ -131,9 +140,42 @@ impl ResolvedExtension {
     pub fn sources(&self) -> &[ExtensionSource] {
         &self.sources
     }
+
+    fn from_wire(wire: ResolvedExtensionWire, index: usize) -> Result<Self, RuntimeProfileError> {
+        let name = PhpExtensionName::new(wire.name.clone()).map_err(|error| {
+            RuntimeProfileError::InvalidResolvedExtension {
+                index,
+                name: wire.name,
+                error,
+            }
+        })?;
+
+        if wire.sources.is_empty() {
+            return Err(RuntimeProfileError::EmptyExtensionSources {
+                name: name.as_str().to_owned(),
+            });
+        }
+
+        if wire.sources.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(RuntimeProfileError::UnsortedOrDuplicateSources {
+                name: name.as_str().to_owned(),
+            });
+        }
+
+        if wire.sources.contains(&ExtensionSource::Dependency) {
+            return Err(RuntimeProfileError::DependencyRequested {
+                name: name.as_str().to_owned(),
+            });
+        }
+
+        Ok(Self {
+            name,
+            sources: wire.sources,
+        })
+    }
 }
 
-/// Deterministically ordered extension selections for a runtime profile.
+/// Deterministically ordered extensions requested by a runtime recipe.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct ResolvedExtensions(Vec<ResolvedExtension>);
@@ -176,59 +218,35 @@ impl ResolvedExtensions {
     }
 
     fn validate(&self) -> Result<(), RuntimeProfileError> {
-        let mut previous: Option<&str> = None;
-
-        for (index, extension) in self.0.iter().enumerate() {
-            validate_resolved_extension(extension, index)?;
-
-            if let Some(previous) = previous {
-                match previous.cmp(&extension.name) {
-                    std::cmp::Ordering::Equal => {
-                        return Err(RuntimeProfileError::DuplicateExtension {
-                            name: extension.name.clone(),
-                        });
-                    }
-                    std::cmp::Ordering::Greater => {
-                        return Err(RuntimeProfileError::ExtensionsNotSorted {
-                            previous: previous.to_string(),
-                            current: extension.name.clone(),
-                        });
-                    }
-                    std::cmp::Ordering::Less => {}
-                }
-            }
-
-            previous = Some(extension.name.as_str());
-        }
-
-        Ok(())
+        validate_sorted_unique_names(self.0.iter().map(|extension| extension.name.as_str()))
     }
 }
 
-fn validate_resolved_extension(
-    extension: &ResolvedExtension,
-    index: usize,
+/// Refuses duplicate names and names not in ascending order.
+pub(crate) fn validate_sorted_unique_names<'a>(
+    names: impl Iterator<Item = &'a str>,
 ) -> Result<(), RuntimeProfileError> {
-    validate_canonical_extension_name(&extension.name).map_err(|error| {
-        RuntimeProfileError::InvalidResolvedExtension {
-            index,
-            name: extension.name.clone(),
-            error,
-        }
-    })?;
+    let mut previous: Option<&str> = None;
 
-    if extension.sources.is_empty() {
-        return Err(RuntimeProfileError::EmptyExtensionSources {
-            name: extension.name.clone(),
-        });
-    }
-
-    for pair in extension.sources.windows(2) {
-        if pair[0] >= pair[1] {
-            return Err(RuntimeProfileError::UnsortedOrDuplicateSources {
-                name: extension.name.clone(),
-            });
+    for name in names {
+        if let Some(previous) = previous {
+            match previous.cmp(name) {
+                std::cmp::Ordering::Equal => {
+                    return Err(RuntimeProfileError::DuplicateExtension {
+                        name: name.to_owned(),
+                    });
+                }
+                std::cmp::Ordering::Greater => {
+                    return Err(RuntimeProfileError::ExtensionsNotSorted {
+                        previous: previous.to_owned(),
+                        current: name.to_owned(),
+                    });
+                }
+                std::cmp::Ordering::Less => {}
+            }
         }
+
+        previous = Some(name);
     }
 
     Ok(())
@@ -244,47 +262,24 @@ impl<'a> IntoIterator for &'a ResolvedExtensions {
 }
 
 /// Normalizes one extension name from an input source.
-pub fn normalize_extension_name(
+fn normalize_extension_name(
     source: ExtensionSource,
     raw_name: &str,
-) -> Result<String, ExtensionNameError> {
-    let trimmed = raw_name.trim();
-    let lower = trimmed.to_ascii_lowercase();
+) -> Result<PhpExtensionName, ExtensionNameError> {
+    let lower = raw_name.trim().to_ascii_lowercase();
     let name = match lower.strip_prefix("ext-") {
         Some(name) if source == ExtensionSource::Composer => name,
         Some(_) => return Err(ExtensionNameError::Prefixed { source }),
         None => &lower,
     };
 
-    if name.is_empty() {
-        return Err(ExtensionNameError::Empty { source });
-    }
-
-    for character in name.chars() {
-        if !(character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_') {
-            return Err(ExtensionNameError::InvalidCharacter { source, character });
+    PhpExtensionName::new(name).map_err(|error| match error {
+        PhpExtensionNameError::Empty => ExtensionNameError::Empty { source },
+        PhpExtensionNameError::Prefixed => ExtensionNameError::Prefixed { source },
+        PhpExtensionNameError::InvalidCharacter { character } => {
+            ExtensionNameError::InvalidCharacter { source, character }
         }
-    }
-
-    Ok(name.to_owned())
-}
-
-fn validate_canonical_extension_name(name: &str) -> Result<(), CanonicalExtensionNameError> {
-    if name.is_empty() {
-        return Err(CanonicalExtensionNameError::Empty);
-    }
-
-    for character in name.chars() {
-        if !(character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_') {
-            return Err(CanonicalExtensionNameError::InvalidCharacter { character });
-        }
-    }
-
-    if name.starts_with("ext-") {
-        return Err(CanonicalExtensionNameError::Prefixed);
-    }
-
-    Ok(())
+    })
 }
 
 /// Error returned when one input extension name is invalid.
@@ -326,37 +321,6 @@ impl fmt::Display for ExtensionNameError {
 }
 
 impl Error for ExtensionNameError {}
-
-/// Error describing a non-canonical extension entry in serialized metadata.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum CanonicalExtensionNameError {
-    /// The extension name is empty.
-    Empty,
-    /// The extension name contains a character outside `[a-z0-9_]`.
-    InvalidCharacter {
-        /// Invalid character in the canonical extension name.
-        character: char,
-    },
-    /// The serialized name incorrectly includes the `ext-` prefix.
-    Prefixed,
-}
-
-impl fmt::Display for CanonicalExtensionNameError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Empty => formatter.write_str("extension name is empty"),
-            Self::InvalidCharacter { character } => {
-                write!(
-                    formatter,
-                    "extension name contains invalid character {character:?}"
-                )
-            }
-            Self::Prefixed => formatter.write_str("canonical extension name has an ext- prefix"),
-        }
-    }
-}
-
-impl Error for CanonicalExtensionNameError {}
 
 /// Error returned while resolving extension inputs.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -808,7 +772,7 @@ pub struct RuntimeProfileMetadata {
     sapi: RuntimeSapi,
     thread_model: ThreadModel,
     target: RuntimeTargetTriple,
-    extensions: ResolvedExtensions,
+    extensions: BuiltExtensions,
     artifacts: RuntimeArtifacts,
     artifact_digests: RuntimeArtifactDigests,
     provenance: RuntimeProvenance,
@@ -824,7 +788,7 @@ struct RuntimeProfileMetadataWire {
     sapi: RuntimeSapi,
     thread_model: ThreadModel,
     target: RuntimeTargetTriple,
-    extensions: ResolvedExtensions,
+    extensions: BuiltExtensions,
     artifacts: RuntimeArtifacts,
     artifact_digests: RuntimeArtifactDigests,
     provenance: RuntimeProvenance,
@@ -850,7 +814,7 @@ impl RuntimeProfileMetadata {
         sapi: RuntimeSapi,
         thread_model: ThreadModel,
         target: RuntimeTargetTriple,
-        extensions: ResolvedExtensions,
+        extensions: BuiltExtensions,
         artifacts: RuntimeArtifacts,
         artifact_digests: RuntimeArtifactDigests,
         provenance: RuntimeProvenance,
@@ -925,8 +889,15 @@ impl RuntimeProfileMetadata {
                 "provenance",
             ])
             .map_err(RuntimeProfileJsonError::Json)?;
-        let extensions: Vec<ResolvedExtensionWire> =
+        let extensions: Vec<BuiltExtensionWire> =
             parse_required_profile_json(envelope.take("extensions"), "extensions")?;
+        let extensions = BuiltExtensions::from_ordered(
+            extensions
+                .into_iter()
+                .enumerate()
+                .map(|(index, extension)| BuiltExtension::from_wire(extension, index))
+                .collect::<Result<_, _>>()?,
+        )?;
         let wire = RuntimeProfileMetadataWire {
             schema_version: envelope.schema_version,
             runtime_fingerprint: parse_required_profile_json(
@@ -944,15 +915,7 @@ impl RuntimeProfileMetadata {
                 "thread_model",
             )?,
             target: parse_required_profile_json(envelope.take("target"), "target")?,
-            extensions: ResolvedExtensions(
-                extensions
-                    .into_iter()
-                    .map(|extension| ResolvedExtension {
-                        name: extension.name,
-                        sources: extension.sources,
-                    })
-                    .collect(),
-            ),
+            extensions,
             artifacts: parse_required_profile_json(envelope.take("artifacts"), "artifacts")?,
             artifact_digests: parse_required_profile_json(
                 envelope.take("artifact_digests"),
@@ -993,8 +956,8 @@ impl RuntimeProfileMetadata {
         &self.target
     }
 
-    /// Returns the canonical extension set.
-    pub fn extensions(&self) -> &ResolvedExtensions {
+    /// Returns the static extension closure the runtime was built with.
+    pub fn extensions(&self) -> &BuiltExtensions {
         &self.extensions
     }
 
@@ -1190,7 +1153,7 @@ pub enum RuntimeProfileError {
         /// Invalid extension name.
         name: String,
         /// Canonical-name validation failure.
-        error: CanonicalExtensionNameError,
+        error: PhpExtensionNameError,
     },
     /// An extension has no source information.
     EmptyExtensionSources {
@@ -1202,6 +1165,28 @@ pub enum RuntimeProfileError {
         /// Extension name without the `ext-` prefix.
         name: String,
     },
+    /// A requested extension carries the provider-only `dependency` source.
+    DependencyRequested {
+        /// Extension name without the `ext-` prefix.
+        name: String,
+    },
+    /// A built extension is a dependency and also carries a requesting source.
+    DependencyMixedWithRequest {
+        /// Extension name without the `ext-` prefix.
+        name: String,
+    },
+    /// A built extension's origin disagrees with whether it has an artifact.
+    ExtensionOriginMismatch {
+        /// Extension name without the `ext-` prefix.
+        name: String,
+    },
+    /// A built extension's version is empty, padded, or has control characters.
+    InvalidExtensionVersion {
+        /// Extension name without the `ext-` prefix.
+        name: String,
+    },
+    /// An extension artifact location is empty, padded, or has control characters.
+    InvalidExtensionArtifactLocation,
     /// Two extension entries have the same canonical name.
     DuplicateExtension {
         /// Extension name without the `ext-` prefix.
@@ -1247,6 +1232,25 @@ impl fmt::Display for RuntimeProfileError {
             Self::UnsortedOrDuplicateSources { name } => write!(
                 formatter,
                 "resolved extension {name:?} has unsorted or duplicate sources"
+            ),
+            Self::DependencyRequested { name } => write!(
+                formatter,
+                "requested extension {name:?} carries the provider-only dependency source"
+            ),
+            Self::DependencyMixedWithRequest { name } => write!(
+                formatter,
+                "built extension {name:?} is a dependency and also has a requesting source"
+            ),
+            Self::ExtensionOriginMismatch { name } => write!(
+                formatter,
+                "built extension {name:?} has an origin that disagrees with its artifact"
+            ),
+            Self::InvalidExtensionVersion { name } => write!(
+                formatter,
+                "built extension {name:?} has an empty, padded, or control-character version"
+            ),
+            Self::InvalidExtensionArtifactLocation => formatter.write_str(
+                "extension artifact location must be nonempty with no surrounding whitespace or control characters",
             ),
             Self::DuplicateExtension { name } => {
                 write!(formatter, "resolved extensions contain duplicate {name:?}")

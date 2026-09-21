@@ -12,9 +12,9 @@ use ripht::build::{
     RuntimeRecipe,
 };
 use ripht::runtime::{
-    ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
-    RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
-    RuntimeTargetTriple, ThreadModel,
+    BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
+    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
 use tempfile::tempdir;
@@ -110,6 +110,7 @@ fn metadata(
     worker_digest: &str,
     php_digest: &str,
     provider: &ProviderPin,
+    extensions: BuiltExtensions,
 ) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         "sha256:runtime",
@@ -118,7 +119,7 @@ fn metadata(
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
+        extensions,
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         RuntimeArtifactDigests::new(worker_digest, php_digest).unwrap(),
         RuntimeProvenance::new(provider.provider())
@@ -240,6 +241,22 @@ fn write_bundle_with_worker_markers(
     trace_marker: Option<&Path>,
     trace_config_marker: Option<&Path>,
 ) {
+    write_bundle_with_extensions(root, worker_marker, trace_marker, trace_config_marker, &[]);
+}
+
+/// Writes a bundle whose recipe requests `baseline` and whose build lock and
+/// profile record each requested extension as bundled with PHP 8.5.0.
+fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
+    write_bundle_with_extensions(root, None, None, None, baseline);
+}
+
+fn write_bundle_with_extensions(
+    root: &Path,
+    worker_marker: Option<&Path>,
+    trace_marker: Option<&Path>,
+    trace_config_marker: Option<&Path>,
+    baseline: &[&str],
+) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -262,7 +279,12 @@ fn write_bundle_with_worker_markers(
     let recipe = RuntimeRecipe::builder(
         "8.5.0",
         runtime_target.clone(),
-        ExtensionInputs::new().resolve().unwrap(),
+        ExtensionInputs {
+            baseline: baseline.iter().map(|name| name.to_string()).collect(),
+            ..ExtensionInputs::new()
+        }
+        .resolve()
+        .unwrap(),
     )
     .sapi(BuildSapi::Cli)
     .sapi(BuildSapi::Embed)
@@ -276,9 +298,19 @@ fn write_bundle_with_worker_markers(
         "1".repeat(64),
     )
     .unwrap();
-    let build_lock = RuntimeBuildLock::new(
+    let closure = BuiltExtensions::new(recipe.extensions().iter().map(|extension| {
+        BuiltExtension::builtin(
+            extension.name().clone(),
+            extension.sources().iter().copied(),
+            Some("8.5.0".to_string()),
+        )
+        .unwrap()
+    }))
+    .unwrap();
+    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
         &recipe,
         provider.clone(),
+        closure.clone(),
         vec![
             ResolvedArtifact::new(
                 "php",
@@ -372,6 +404,7 @@ exit "${RIPHT_TEST_PHP_EXIT:-0}"
         &worker_digest,
         &php_digest,
         &provider,
+        closure,
     );
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
@@ -457,6 +490,45 @@ fn extension_list_json_uses_a_leaf_local_flag() {
     let report = json_report(&output, "ext.list", true);
     assert!(report["data"]["extensions"].is_array());
     assert!(report["error"].is_null());
+}
+
+#[cfg(unix)]
+#[test]
+fn extension_list_renders_the_typed_records() {
+    let temp = tempdir().unwrap();
+    let store = temp.path().join("runtime/default");
+    let generation = store.join("generations/one");
+    fs::create_dir_all(&generation).unwrap();
+    write_bundle_with_baseline(&generation, &["mbstring", "curl"]);
+    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    let store = store.to_str().unwrap();
+
+    let text = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["ext", "list", "--runtime-store", store])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    assert_eq!(
+        String::from_utf8(text.stdout).unwrap(),
+        "curl (baseline) builtin 8.5.0\nmbstring (baseline) builtin 8.5.0\n"
+    );
+
+    let json = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["ext", "list", "--json", "--runtime-store", store])
+        .output()
+        .unwrap();
+    let report = json_report(&json, "ext.list", true);
+    assert_eq!(
+        report["data"]["extensions"][0],
+        serde_json::json!({
+            "name": "curl",
+            "sources": ["baseline"],
+            "origin": "builtin",
+            "version": "8.5.0",
+            "artifact": null
+        })
+    );
+    assert_eq!(report["data"]["extensions"].as_array().unwrap().len(), 2);
 }
 
 #[test]

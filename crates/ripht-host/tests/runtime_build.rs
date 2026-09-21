@@ -118,7 +118,7 @@ impl BuildFixture {
             RuntimeSapi::Embed,
             ThreadModel::Nts,
             self.recipe.target().clone(),
-            self.recipe.extensions().clone(),
+            build_lock.resolved_extensions().clone(),
             RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
             RuntimeArtifactDigests::new(sha256(worker), sha256(&php)).unwrap(),
             RuntimeProvenance::new(build_lock.provider().provider())
@@ -259,7 +259,9 @@ impl BuildFixture {
             "#!/bin/sh\n",
             "printf '%s' ",
             "'{\"php_version\":\"8.5.10\",\"sapi\":\"cli\",\"zts\":false,",
-            "\"extensions\":[\"swoole\"]}'\n",
+            "\"extensions\":[\"swoole\",\"Core\",\"date\",\"hash\",\"json\",",
+            "\"lexbor\",\"pcre\",\"random\",\"Reflection\",\"SPL\",\"standard\",",
+            "\"uri\",\"Zend OPcache\"]}'\n",
         );
         fs::write(buildroot.join("bin/php"), php).unwrap();
         fs::set_permissions(buildroot.join("bin/php"), fs::Permissions::from_mode(0o755)).unwrap();

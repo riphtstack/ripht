@@ -525,6 +525,15 @@ resolved inputs and PHP contract, exports the complete license bundle,
 materializes the static prefix, and atomically publishes a generation. Provider
 downloads remain explicit, digest-pinned build inputs.
 
+A build lock and a runtime profile record the extension closure the provider
+compiled as typed entries: the canonical name (`PhpExtensionName`), why it is
+present (`baseline`, `composer`, `explicit`, or `dependency` for an extension
+only another one needs), whether it is `builtin` (compiled from the PHP source
+tree) or `third_party` (compiled from its own digest-pinned artifact), and the
+version the provider recorded when it recorded one. After materializing a
+prefix, the provider probe requires the runtime's loaded extensions to equal
+that closure plus the core extensions PHP registers itself.
+
 ## Inspect and serve a runtime bundle
 
 Install the local CLI package; the installed binary is named `ripht`:
@@ -561,6 +570,9 @@ ripht runtime
 ```bash
 ripht ext list
 ```
+
+`ripht ext list` prints one line per closure entry, for example
+`swoole (explicit) third_party 6.0.2`; `--json` prints the same records.
 
 ```bash
 ripht ext check --app .

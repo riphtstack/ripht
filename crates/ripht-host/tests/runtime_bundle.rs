@@ -7,8 +7,9 @@ use ripht_build::{
     RuntimeRecipe,
 };
 use ripht_host::{
-    ExtensionInputs, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeBundle, RuntimeBundleError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    BuiltExtensions, ExtensionInputs, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeBundle,
+    RuntimeBundleError, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
+    RuntimeTargetTriple, ThreadModel,
 };
 use ripht_runtime_manifest::{ProviderPin, RuntimeLicenseEntry, RuntimeLicenseManifest};
 use sha2::{Digest, Sha256};
@@ -26,7 +27,7 @@ fn metadata(
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
+        BuiltExtensions::default(),
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         RuntimeArtifactDigests::new(
             "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",

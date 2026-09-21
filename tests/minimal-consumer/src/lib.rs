@@ -94,6 +94,31 @@ pub fn execution_error_source(
 pub fn accepts_runtime(_: ripht::runtime::RuntimeProfileMetadata) {}
 
 #[cfg(feature = "runtime")]
+/// Accepts the typed PHP extension records of a runtime profile.
+pub fn accepts_extension_records(
+    _: ripht::runtime::PhpExtensionName,
+    _: ripht::runtime::PhpExtensionNameError,
+    _: ripht::runtime::BuiltExtension,
+    _: ripht::runtime::BuiltExtensions,
+    _: ripht::runtime::ExtensionArtifact,
+    _: ripht::runtime::ExtensionOrigin,
+    _: ripht::runtime::ExtensionSource,
+) {
+}
+
+#[cfg(feature = "runtime")]
+/// Builds a canonical name and its records through facade-owned paths.
+pub fn extension_record(
+    name: &str,
+) -> Result<ripht::runtime::BuiltExtension, Box<dyn std::error::Error>> {
+    Ok(ripht::runtime::BuiltExtension::builtin(
+        ripht::runtime::PhpExtensionName::new(name)?,
+        [ripht::runtime::ExtensionSource::Dependency],
+        None,
+    )?)
+}
+
+#[cfg(feature = "runtime")]
 /// Preserves the runtime error source chain through the facade.
 pub fn runtime_error_source(
     error: &ripht::runtime::RuntimeProfileError,
@@ -129,6 +154,15 @@ pub fn accepts_runtime_build(
         ripht::build::RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
     );
 }
+
+#[cfg(feature = "build")]
+const _: fn(
+    &ripht::build::RuntimeRecipe,
+    ripht::runtime::ProviderPin,
+    ripht::runtime::BuiltExtensions,
+    Vec<ripht::build::ResolvedArtifact>,
+) -> Result<ripht::build::RuntimeBuildLock, ripht::build::RuntimeBuildLockCreateError> =
+    ripht::build::RuntimeBuildLock::new_with_resolved_extensions;
 
 #[cfg(feature = "build")]
 /// Accepts the reviewed provider bootstrap without a direct process dependency.

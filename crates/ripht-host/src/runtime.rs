@@ -353,7 +353,7 @@ impl WorkerCommand {
             profile
                 .extensions()
                 .iter()
-                .map(|extension| extension.name().to_owned())
+                .map(|extension| extension.name().to_string())
                 .collect(),
         )
         .expect("validated runtime profile must produce a canonical worker identity");

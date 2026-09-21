@@ -20,7 +20,7 @@ use ripht::advanced::serve::{
     WorkerCount, host_router, project_request,
 };
 use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
-use ripht::runtime::{ResolvedExtensions, RuntimeProfileMetadata};
+use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 use tower::ServiceExt;
@@ -232,7 +232,7 @@ struct RuntimeData<'a> {
 
 #[derive(Debug, Serialize)]
 struct ExtensionListData<'a> {
-    extensions: &'a ResolvedExtensions,
+    extensions: &'a BuiltExtensions,
 }
 
 #[derive(Debug, Serialize)]
@@ -645,7 +645,14 @@ fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Erro
                         .map(ToString::to_string)
                         .collect::<Vec<_>>()
                         .join(", ");
-                    println!("{} ({sources})", extension.name());
+                    let version = extension
+                        .version()
+                        .map_or_else(String::new, |version| format!(" {version}"));
+                    println!(
+                        "{} ({sources}) {}{version}",
+                        extension.name(),
+                        extension.origin()
+                    );
                 }
             }
             Ok(())
@@ -1363,7 +1370,7 @@ fn profile_message(profile: &RuntimeProfileMetadata) -> String {
             profile
                 .extensions()
                 .iter()
-                .map(|entry| entry.name())
+                .map(|entry| entry.name().as_str())
                 .collect::<Vec<_>>()
                 .join(", ")
         ),

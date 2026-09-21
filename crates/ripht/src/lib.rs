@@ -136,14 +136,16 @@ pub mod runtime {
     //! Stable provider-neutral PHP runtime identity and profile values.
 
     pub use ripht_runtime_manifest::{
-        ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
-        ExtensionNameError, ExtensionResolutionError, ExtensionSource, LicenseBundleError,
-        LicenseManifestCreateError, LicenseManifestError, LicenseManifestJsonError,
-        LicenseManifestProfileError, ProviderPin, RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION,
-        RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
-        RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest,
-        RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
-        RuntimeSapi, RuntimeTargetTriple, RuntimeTargetTripleError, ThreadModel,
+        ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
+        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin,
+        ExtensionResolutionError, ExtensionSource, LicenseBundleError, LicenseManifestCreateError,
+        LicenseManifestError, LicenseManifestJsonError, LicenseManifestProfileError,
+        PhpExtensionName, PhpExtensionNameError, ProviderPin,
+        RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION, RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
+        ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
+        RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileError, RuntimeProfileJsonError,
+        RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
+        RuntimeTargetTripleError, ThreadModel,
     };
 }
 

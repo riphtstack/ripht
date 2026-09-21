@@ -8,6 +8,7 @@
 
 mod build_contract;
 mod link_plan_gen;
+mod php_extension;
 mod runtime_license;
 mod runtime_profile;
 
@@ -23,16 +24,19 @@ pub use build_contract::{
     staged_link_plan_entry, validate_runtime_prefix, validate_static_runtime_contract,
 };
 pub use link_plan_gen::{GenerateError, archive_name, generate as generate_link_plan};
+pub use php_extension::{
+    BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionOrigin, PhpExtensionName,
+    PhpExtensionNameError,
+};
 pub use runtime_license::{
     LicenseBundleError, LicenseManifestCreateError, LicenseManifestError, LicenseManifestJsonError,
     LicenseManifestProfileError, ProviderPin, RUNTIME_LICENSE_MANIFEST_SCHEMA_VERSION,
     RuntimeLicenseEntry, RuntimeLicenseManifest,
 };
 pub use runtime_profile::{
-    ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
-    ExtensionNameError, ExtensionResolutionError, ExtensionSource,
-    RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
-    RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple,
-    RuntimeTargetTripleError, ThreadModel,
+    ArtifactReference, ArtifactReferenceError, ExtensionInputs, ExtensionNameError,
+    ExtensionResolutionError, ExtensionSource, RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
+    ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
+    RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
+    RuntimeSapi, RuntimeTargetTriple, RuntimeTargetTripleError, ThreadModel,
 };

@@ -6,9 +6,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use ripht::runtime::{
-    ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
-    RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
-    RuntimeTargetTriple, ThreadModel,
+    BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
+    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance,
+    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use ripht::{RunningServer, ServerControl, ShutdownPhase, ShutdownRequest};
 use ripht_build::{
@@ -146,7 +146,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
 
     let extensions = ExtensionInputs::new().resolve()?;
     let runtime_target = RuntimeTargetTriple::new(runtime_target_triple())?;
-    let recipe = RuntimeRecipe::builder(PHP_VERSION, runtime_target.clone(), extensions.clone())
+    let recipe = RuntimeRecipe::builder(PHP_VERSION, runtime_target.clone(), extensions)
         .sapi(BuildSapi::Embed)
         .package_source_policy(PackageSourcePolicy::PreferBinary)
         .build()?;
@@ -205,7 +205,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         runtime_target,
-        extensions,
+        BuiltExtensions::default(),
         RuntimeArtifacts::new("prefix", "worker", "php")?,
         RuntimeArtifactDigests::new(sha256(&worker), sha256(php))?,
         RuntimeProvenance::new(provider.provider())?

@@ -3,8 +3,8 @@
 use std::error::Error;
 
 use ripht_runtime_manifest::{
-    LicenseManifestError, ProviderPin, ResolvedExtensions, RuntimeProfileMetadata, RuntimeSapi,
-    RuntimeTargetTriple,
+    BuiltExtensions, ExtensionSource, LicenseManifestError, ProviderPin, RuntimeProfileMetadata,
+    RuntimeSapi, RuntimeTargetTriple,
 };
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
@@ -16,7 +16,7 @@ use crate::recipe::SchemaJsonObject;
 use crate::{PackageSourcePolicy, RuntimeRecipe, RuntimeRecipeJsonError};
 
 /// Schema version for [`RuntimeBuildLock`].
-pub const RESOLVED_BUILD_LOCK_SCHEMA_VERSION: u32 = 3;
+pub const RESOLVED_BUILD_LOCK_SCHEMA_VERSION: u32 = 4;
 
 /// How one provider artifact was resolved.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -193,7 +193,7 @@ pub struct RuntimeBuildLock {
     schema_version: u32,
     recipe_sha256: String,
     provider: ProviderPin,
-    resolved_extensions: ResolvedExtensions,
+    resolved_extensions: BuiltExtensions,
     artifacts: Vec<ResolvedArtifact>,
 }
 
@@ -203,7 +203,7 @@ struct RuntimeBuildLockWire {
     schema_version: u32,
     recipe_sha256: String,
     provider: ProviderPin,
-    resolved_extensions: ResolvedExtensions,
+    resolved_extensions: BuiltExtensions,
     artifacts: Vec<ResolvedArtifact>,
 }
 
@@ -244,20 +244,24 @@ impl<'de> Deserialize<'de> for RuntimeBuildLock {
 }
 
 impl RuntimeBuildLock {
-    /// Creates a lock and orders resolved artifacts by canonical name.
+    /// Creates a lock with an empty static extension closure and orders
+    /// resolved artifacts by canonical name.
+    ///
+    /// A recipe that requests any PHP extension needs the provider's closure
+    /// and is locked through [`Self::new_with_resolved_extensions`].
     pub fn new(
         recipe: &RuntimeRecipe,
         provider: ProviderPin,
         artifacts: Vec<ResolvedArtifact>,
     ) -> Result<Self, RuntimeBuildLockCreateError> {
-        Self::new_with_resolved_extensions(recipe, provider, recipe.extensions().clone(), artifacts)
+        Self::new_with_resolved_extensions(recipe, provider, BuiltExtensions::default(), artifacts)
     }
 
-    /// Creates a lock with the provider's exact resolved static extension set.
+    /// Creates a lock with the provider's exact static extension closure.
     pub fn new_with_resolved_extensions(
         recipe: &RuntimeRecipe,
         provider: ProviderPin,
-        resolved_extensions: ResolvedExtensions,
+        resolved_extensions: BuiltExtensions,
         mut artifacts: Vec<ResolvedArtifact>,
     ) -> Result<Self, RuntimeBuildLockCreateError> {
         let recipe_sha256 = recipe
@@ -303,6 +307,18 @@ impl RuntimeBuildLock {
             }
             if pair[0].name > pair[1].name {
                 return Err(RuntimeBuildLockError::ArtifactsNotSorted);
+            }
+        }
+        for extension in &self.resolved_extensions {
+            if let Some(reference) = extension.artifact()
+                && !self.artifacts.iter().any(|artifact| {
+                    artifact.sha256 == reference.sha256()
+                        && artifact.location == reference.location()
+                })
+            {
+                return Err(RuntimeBuildLockError::ExtensionArtifactNotLocked {
+                    extension: extension.name().to_string(),
+                });
             }
         }
         Ok(())
@@ -409,9 +425,8 @@ impl RuntimeBuildLock {
             serde_json::from_str(provider.get()).map_err(RuntimeBuildLockJsonError::Json)?;
         let artifacts: Vec<ResolvedArtifactJsonWire> =
             serde_json::from_str(artifacts.get()).map_err(RuntimeBuildLockJsonError::Json)?;
-        let resolved_extensions: ResolvedExtensions =
-            serde_json::from_str(resolved_extensions.get())
-                .map_err(RuntimeBuildLockJsonError::Json)?;
+        let resolved_extensions: BuiltExtensions = serde_json::from_str(resolved_extensions.get())
+            .map_err(RuntimeBuildLockJsonError::Json)?;
         let wire = RuntimeBuildLockWire {
             schema_version: envelope.schema_version,
             recipe_sha256,
@@ -454,8 +469,8 @@ impl RuntimeBuildLock {
         &self.provider
     }
 
-    /// Returns the provider's exact canonical static extension closure.
-    pub fn resolved_extensions(&self) -> &ResolvedExtensions {
+    /// Returns the provider's exact static extension closure.
+    pub fn resolved_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
@@ -485,6 +500,20 @@ impl RuntimeBuildLock {
             {
                 return Err(RuntimeBuildLockError::MissingRecipeExtension {
                     extension: extension.name().to_string(),
+                });
+            }
+        }
+        for resolved in &self.resolved_extensions {
+            let requested = recipe
+                .extensions()
+                .iter()
+                .find(|extension| extension.name() == resolved.name());
+            let expected = requested.map_or(&[ExtensionSource::Dependency][..], |extension| {
+                extension.sources()
+            });
+            if resolved.sources() != expected {
+                return Err(RuntimeBuildLockError::ExtensionSourcesMismatch {
+                    extension: resolved.name().to_string(),
                 });
             }
         }
@@ -625,6 +654,20 @@ pub enum RuntimeBuildLockError {
     #[error("resolved static extensions omit recipe extension {extension:?}")]
     MissingRecipeExtension {
         /// Missing canonical extension name.
+        extension: String,
+    },
+    /// A resolved extension's sources disagree with the recipe: a requested
+    /// extension keeps its requested sources and every other extension is a
+    /// dependency.
+    #[error("resolved extension {extension:?} records sources that disagree with the recipe")]
+    ExtensionSourcesMismatch {
+        /// Extension whose sources disagree.
+        extension: String,
+    },
+    /// A third-party extension names an artifact the lock does not contain.
+    #[error("resolved extension {extension:?} names an artifact absent from the build lock")]
+    ExtensionArtifactNotLocked {
+        /// Extension whose artifact is not locked.
         extension: String,
     },
     /// An artifact name is not canonical.

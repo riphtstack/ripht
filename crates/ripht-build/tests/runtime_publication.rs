@@ -14,9 +14,9 @@ use ripht_build::{
     RuntimePublicationStoreError, RuntimeRecipe, validate_runtime_publication_inputs,
 };
 use ripht_runtime_manifest::{
-    ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeLicenseEntry,
-    RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi,
-    RuntimeTargetTriple, ThreadModel,
+    BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
+    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance,
+    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 
 const ALPHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -859,7 +859,7 @@ fn profile() -> RuntimeProfileMetadata {
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
+        BuiltExtensions::default(),
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         RuntimeArtifactDigests::new("5".repeat(64), "6".repeat(64)).unwrap(),
         RuntimeProvenance::new("static-php-cli")

@@ -1,7 +1,7 @@
 use std::fs;
 
 use ripht_runtime_manifest::{
-    ArtifactReferenceError, ExtensionInputs, LicenseBundleError, LicenseManifestCreateError,
+    ArtifactReferenceError, BuiltExtensions, LicenseBundleError, LicenseManifestCreateError,
     LicenseManifestError, LicenseManifestProfileError, ProviderPin, RuntimeArtifactDigests,
     RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
     RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
@@ -44,7 +44,7 @@ fn profile(fingerprint: &str) -> RuntimeProfileMetadata {
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new("aarch64-apple-darwin").unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
+        BuiltExtensions::default(),
         RuntimeArtifacts::new("prefix", "bin/worker", "bin/php").unwrap(),
         RuntimeArtifactDigests::new("2".repeat(64), "3".repeat(64)).unwrap(),
         RuntimeProvenance::new("static-php-cli")

@@ -349,7 +349,7 @@ impl RuntimeRecipe {
         &self.sapis
     }
 
-    /// Returns the resolved PHP extension selection.
+    /// Returns the requested PHP extensions with the inputs that asked for each.
     pub fn extensions(&self) -> &ResolvedExtensions {
         &self.extensions
     }

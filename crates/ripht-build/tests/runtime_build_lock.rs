@@ -5,9 +5,35 @@ use ripht_build::{
     RuntimeBuildLockRecipeError, RuntimeRecipe,
 };
 use ripht_runtime_manifest::{
-    ExtensionInputs, ProviderPin, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    BuiltExtension, BuiltExtensions, ExtensionInputs, ExtensionSource, PhpExtensionName,
+    ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
+
+fn extension_name(name: &str) -> PhpExtensionName {
+    PhpExtensionName::new(name).unwrap()
+}
+
+/// Records each requested extension as bundled with PHP, keeping its request sources.
+fn closure(recipe: &RuntimeRecipe) -> BuiltExtensions {
+    BuiltExtensions::new(recipe.extensions().iter().map(|extension| {
+        BuiltExtension::builtin(
+            extension.name().clone(),
+            extension.sources().iter().copied(),
+            Some(recipe.php_version().to_string()),
+        )
+        .unwrap()
+    }))
+    .unwrap()
+}
+
+fn lock(
+    recipe: &RuntimeRecipe,
+    provider: ProviderPin,
+    artifacts: Vec<ResolvedArtifact>,
+) -> Result<RuntimeBuildLock, RuntimeBuildLockCreateError> {
+    RuntimeBuildLock::new_with_resolved_extensions(recipe, provider, closure(recipe), artifacts)
+}
 
 fn recipe(php_version: &str) -> RuntimeRecipe {
     RuntimeRecipe::builder(
@@ -73,7 +99,7 @@ fn profile(
         build_lock_sha256,
         target,
         provider_name,
-        recipe.extensions().clone(),
+        closure(recipe),
     )
 }
 
@@ -82,7 +108,7 @@ fn profile_with_extensions(
     build_lock_sha256: String,
     target: RuntimeTargetTriple,
     provider_name: &str,
-    extensions: ResolvedExtensions,
+    extensions: BuiltExtensions,
 ) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         "sha256:runtime",
@@ -105,7 +131,7 @@ fn profile_with_extensions(
 #[test]
 fn lock_records_exact_source_decisions_in_canonical_order() {
     let recipe = recipe("8.5.10");
-    let build_lock = RuntimeBuildLock::new(
+    let build_lock = lock(
         &recipe,
         provider(),
         vec![
@@ -132,7 +158,7 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
     let expected = format!(
         concat!(
             "{{\n",
-            "  \"schema_version\": 3,\n",
+            "  \"schema_version\": 4,\n",
             "  \"recipe_sha256\": \"{}\",\n",
             "  \"provider\": {{\n",
             "    \"provider\": \"static-php-cli\",\n",
@@ -147,13 +173,19 @@ fn lock_records_exact_source_decisions_in_canonical_order() {
             "      \"name\": \"curl\",\n",
             "      \"sources\": [\n",
             "        \"composer\"\n",
-            "      ]\n",
+            "      ],\n",
+            "      \"origin\": \"builtin\",\n",
+            "      \"version\": \"8.5.10\",\n",
+            "      \"artifact\": null\n",
             "    }},\n",
             "    {{\n",
             "      \"name\": \"swoole\",\n",
             "      \"sources\": [\n",
             "        \"baseline\"\n",
-            "      ]\n",
+            "      ],\n",
+            "      \"origin\": \"builtin\",\n",
+            "      \"version\": \"8.5.10\",\n",
+            "      \"artifact\": null\n",
             "    }}\n",
             "  ],\n",
             "  \"artifacts\": [\n",
@@ -192,7 +224,7 @@ fn lock_records_directory_tree_and_replay_archive_identities() {
         "4".repeat(64),
     )
     .unwrap();
-    let build_lock = RuntimeBuildLock::new(
+    let build_lock = lock(
         &recipe,
         provider(),
         vec![
@@ -232,7 +264,7 @@ fn lock_records_directory_tree_and_replay_archive_identities() {
 fn lock_refuses_another_recipe() {
     let first = recipe("8.5.10");
     let second = recipe("8.5.11");
-    let build_lock = RuntimeBuildLock::new(
+    let build_lock = lock(
         &first,
         provider(),
         vec![artifact("php", ResolvedArtifactKind::Source, '1')],
@@ -249,11 +281,11 @@ fn lock_refuses_another_recipe() {
 fn lock_rejects_empty_duplicate_or_noncanonical_artifacts() {
     let recipe = recipe("8.5.10");
     assert!(matches!(
-        RuntimeBuildLock::new(&recipe, provider(), vec![]).unwrap_err(),
+        lock(&recipe, provider(), vec![]).unwrap_err(),
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::EmptyArtifacts)
     ));
 
-    let duplicate = RuntimeBuildLock::new(
+    let duplicate = lock(
         &recipe,
         provider(),
         vec![
@@ -292,7 +324,7 @@ fn lock_rejects_empty_duplicate_or_noncanonical_artifacts() {
 #[test]
 fn lock_json_rejects_unknown_and_noncanonical_fields() {
     let recipe = recipe("8.5.10");
-    let build_lock = RuntimeBuildLock::new(
+    let build_lock = lock(
         &recipe,
         provider(),
         vec![artifact("php", ResolvedArtifactKind::Source, '1')],
@@ -329,7 +361,7 @@ fn lock_json_rejects_unknown_and_noncanonical_fields() {
 fn lock_resolution_enforces_source_policy_and_overrides() {
     let source_only = recipe_with_override(PackageSourcePolicy::SourceOnly);
     assert!(matches!(
-        RuntimeBuildLock::new(
+        lock(
             &source_only,
             provider(),
             vec![artifact("php", ResolvedArtifactKind::Binary, '1')],
@@ -338,7 +370,7 @@ fn lock_resolution_enforces_source_policy_and_overrides() {
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::BinaryForbidden { .. })
     ));
     assert!(matches!(
-        RuntimeBuildLock::new(
+        lock(
             &source_only,
             provider(),
             vec![artifact("zlib", ResolvedArtifactKind::Source, '2')],
@@ -349,7 +381,7 @@ fn lock_resolution_enforces_source_policy_and_overrides() {
 
     let prefer_binary = recipe_with_override(PackageSourcePolicy::PreferBinary);
     assert!(matches!(
-        RuntimeBuildLock::new(
+        lock(
             &prefer_binary,
             provider(),
             vec![artifact("php", ResolvedArtifactKind::Binary, '1')],
@@ -365,11 +397,11 @@ fn lock_resolution_enforces_source_policy_and_overrides() {
     )
     .unwrap();
     assert!(matches!(
-        RuntimeBuildLock::new(&prefer_binary, provider(), vec![wrong_location]).unwrap_err(),
+        lock(&prefer_binary, provider(), vec![wrong_location]).unwrap_err(),
         RuntimeBuildLockCreateError::Lock(RuntimeBuildLockError::SourceOverrideLocation { .. })
     ));
     assert!(matches!(
-        RuntimeBuildLock::new(
+        lock(
             &prefer_binary,
             provider(),
             vec![artifact("php", ResolvedArtifactKind::Source, '2')],
@@ -382,7 +414,7 @@ fn lock_resolution_enforces_source_policy_and_overrides() {
 #[test]
 fn lock_binds_the_emitted_runtime_profile() {
     let recipe = recipe("8.5.10");
-    let build_lock = RuntimeBuildLock::new(
+    let build_lock = lock(
         &recipe,
         provider(),
         vec![artifact("php", ResolvedArtifactKind::Source, '1')],
@@ -463,7 +495,7 @@ fn lock_binds_the_emitted_runtime_profile() {
     .package_source_policy(PackageSourcePolicy::PreferBinary)
     .build()
     .unwrap();
-    let cli_lock = RuntimeBuildLock::new(
+    let cli_lock = lock(
         &cli_recipe,
         provider(),
         vec![artifact("php", ResolvedArtifactKind::Source, '1')],
@@ -486,12 +518,26 @@ fn lock_binds_the_emitted_runtime_profile() {
 #[test]
 fn lock_records_and_validates_the_provider_extension_closure() {
     let recipe = recipe("8.5.10");
-    let resolved = ExtensionInputs {
-        baseline: vec!["implicit_dependency".into(), "swoole".into()],
-        composer_required: vec!["ext-curl".into()],
-        explicit_additions: vec![],
-    }
-    .resolve()
+    let resolved = BuiltExtensions::new([
+        BuiltExtension::builtin(
+            extension_name("curl"),
+            [ExtensionSource::Composer],
+            Some("8.5.10".to_string()),
+        )
+        .unwrap(),
+        BuiltExtension::builtin(
+            extension_name("implicit_dependency"),
+            [ExtensionSource::Dependency],
+            Some("8.5.10".to_string()),
+        )
+        .unwrap(),
+        BuiltExtension::builtin(
+            extension_name("swoole"),
+            [ExtensionSource::Baseline],
+            Some("8.5.10".to_string()),
+        )
+        .unwrap(),
+    ])
     .unwrap();
     let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
         &recipe,
@@ -506,7 +552,7 @@ fn lock_records_and_validates_the_provider_extension_closure() {
         build_lock
             .resolved_extensions()
             .iter()
-            .map(|extension| extension.name())
+            .map(|extension| extension.name().as_str())
             .collect::<Vec<_>>(),
         vec!["curl", "implicit_dependency", "swoole"]
     );
@@ -538,11 +584,12 @@ fn lock_records_and_validates_the_provider_extension_closure() {
         RuntimeBuildLockProfileError::ExtensionsMismatch
     ));
 
-    let incomplete = ExtensionInputs {
-        baseline: vec!["swoole".into()],
-        ..ExtensionInputs::new()
-    }
-    .resolve()
+    let incomplete = BuiltExtensions::new([BuiltExtension::builtin(
+        extension_name("swoole"),
+        [ExtensionSource::Baseline],
+        None,
+    )
+    .unwrap()])
     .unwrap();
     assert!(matches!(
         RuntimeBuildLock::new_with_resolved_extensions(
@@ -566,18 +613,19 @@ fn lock_json_rejects_prior_schema_and_duplicate_keys() {
         r#"{"schema_version":0,"future_field":true}"#,
         r#"{"schema_version":1}"#,
         r#"{"schema_version":2}"#,
+        r#"{"schema_version":3}"#,
     ] {
         assert!(matches!(
             RuntimeBuildLock::from_json(json).unwrap_err(),
             RuntimeBuildLockJsonError::Invalid(RuntimeBuildLockError::UnsupportedSchemaVersion {
-                found: 0..=2,
-                ..
+                found: 0..=3,
+                expected: 4,
             })
         ));
     }
 
     let recipe = recipe("8.5.10");
-    let build_lock = RuntimeBuildLock::new(
+    let build_lock = lock(
         &recipe,
         provider(),
         vec![artifact("php", ResolvedArtifactKind::Source, '1')],

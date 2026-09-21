@@ -9,14 +9,46 @@ use ripht_build::{
     StaticPhpCliPrefixError, activate_static_php_cli_prefix, materialize_static_php_cli_prefix,
 };
 use ripht_runtime_manifest::{
-    ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS, RuntimeTargetTriple,
-    inspect_link_plan_from_bytes,
+    BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, REQUIRED_PHP_HEADERS,
+    RuntimeTargetTriple, inspect_link_plan_from_bytes,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The extensions PHP 8.5.10 reports from `get_loaded_extensions()` beyond a
+/// provider's static closure, spelled as PHP reports them.
+const CORE_EXTENSIONS: [&str; 12] = [
+    "Core",
+    "date",
+    "hash",
+    "json",
+    "lexbor",
+    "pcre",
+    "random",
+    "Reflection",
+    "SPL",
+    "standard",
+    "uri",
+    "Zend OPcache",
+];
+
+/// A stand-in `bin/php` that prints one probe result listing `extensions` plus
+/// the core set.
+fn probe_script(extensions: &[&str]) -> String {
+    let names = extensions
+        .iter()
+        .chain(CORE_EXTENSIONS.iter())
+        .map(|name| format!("\"{name}\""))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    format!(
+        "#!/bin/sh\nprintf '%s' '{{\"php_version\":\"8.5.10\",\"sapi\":\"cli\",\"zts\":false,\"extensions\":[{names}]}}'\n"
+    )
+}
 
 fn recipe(target: &str) -> RuntimeRecipe {
     RuntimeRecipe::builder(
@@ -31,7 +63,17 @@ fn recipe(target: &str) -> RuntimeRecipe {
 }
 
 fn build_lock(recipe: &RuntimeRecipe) -> RuntimeBuildLock {
-    RuntimeBuildLock::new(
+    let closure = BuiltExtensions::new(recipe.extensions().iter().map(|extension| {
+        BuiltExtension::builtin(
+            extension.name().clone(),
+            extension.sources().iter().copied(),
+            Some("8.5.10".to_string()),
+        )
+        .unwrap()
+    }))
+    .unwrap();
+
+    RuntimeBuildLock::new_with_resolved_extensions(
         recipe,
         ProviderPin::new(
             "static-php-cli",
@@ -40,6 +82,7 @@ fn build_lock(recipe: &RuntimeRecipe) -> RuntimeBuildLock {
             DIGEST,
         )
         .unwrap(),
+        closure,
         vec![
             ResolvedArtifact::new(
                 "php-src",
@@ -72,14 +115,7 @@ impl Fixture {
         ] {
             fs::create_dir_all(directory).unwrap();
         }
-        fs::write(
-            buildroot.join("bin/php"),
-            concat!(
-                "#!/bin/sh\n",
-                "printf '%s' '{\"php_version\":\"8.5.10\",\"sapi\":\"cli\",\"zts\":false,\"extensions\":[]}'\n",
-            ),
-        )
-        .unwrap();
+        fs::write(buildroot.join("bin/php"), probe_script(&[])).unwrap();
         fs::set_permissions(buildroot.join("bin/php"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::write(
             buildroot.join("bin/php-config"),
@@ -381,14 +417,7 @@ fn proves_runtime_extensions_and_compiled_configuration() {
             ),
     )
     .unwrap();
-    fs::write(
-        buildroot.join("bin/php"),
-        concat!(
-            "#!/bin/sh\n",
-            "printf '%s' '{\"php_version\":\"8.5.10\",\"sapi\":\"cli\",\"zts\":false,\"extensions\":[\"curl\"]}'\n",
-        ),
-    )
-    .unwrap();
+    fs::write(buildroot.join("bin/php"), probe_script(&["curl"])).unwrap();
     fs::set_permissions(buildroot.join("bin/php"), fs::Permissions::from_mode(0o755)).unwrap();
     let recipe = RuntimeRecipe::builder(
         "8.5.10",

@@ -128,8 +128,9 @@ pub use ripht_php_protocol::{
     WorkerIdentity as WorkerIdentityFacts, WorkerRuntimeIdentity, WorkerRuntimeIdentityError,
 };
 pub use ripht_runtime_manifest::{
-    ArtifactReference, ArtifactReferenceError, CanonicalExtensionNameError, ExtensionInputs,
-    ExtensionNameError, ExtensionResolutionError, ExtensionSource,
+    ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,
+    ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionResolutionError,
+    ExtensionSource, PhpExtensionName, PhpExtensionNameError,
     RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,

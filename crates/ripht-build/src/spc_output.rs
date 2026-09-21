@@ -1,6 +1,6 @@
 //! Static PHP CLI output ingestion.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, Metadata as CapMetadata, MetadataExt, OpenOptions as CapOpenOptions};
-use ripht_runtime_manifest::{ExtensionInputs, ExtensionSource, ResolvedExtensions};
+use ripht_runtime_manifest::{
+    BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionSource, PhpExtensionName,
+    RuntimeProfileError,
+};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -56,13 +59,13 @@ pub fn read_static_php_cli_output(
         });
     }
     let php_version = pointer_string(&manifest, "/targets/php/version", &manifest_path)?;
-    let resolved_extensions = validate_php_target(recipe, &manifest, &manifest_path)?;
+    let selected_extensions = validate_php_target(recipe, &manifest, &manifest_path)?;
     let packages = manifest
         .get("packages")
         .and_then(Value::as_array)
         .ok_or_else(|| missing(&manifest_path, "packages"))?;
     let mut package_names = BTreeSet::new();
-    let mut package_extensions = BTreeSet::new();
+    let mut package_extensions = BTreeMap::<String, Option<String>>::new();
     let mut artifact_names = BTreeSet::new();
     for package in packages {
         let name = package
@@ -78,25 +81,30 @@ pub fn read_static_php_cli_output(
             .get("type")
             .and_then(Value::as_str)
             .ok_or_else(|| missing(&manifest_path, "packages[].type"))?;
-        if package_type == "php-extension" {
+        let extension = if package_type == "php-extension" {
             let extension = name.strip_prefix("ext-").ok_or_else(|| {
                 invalid(
                     &manifest_path,
                     format!("PHP extension package has invalid name {name:?}"),
                 )
             })?;
-            if !is_canonical_extension_name(extension) {
+            if PhpExtensionName::new(extension).is_err() {
                 return Err(invalid(
                     &manifest_path,
                     format!("PHP extension package has noncanonical name {name:?}"),
                 ));
             }
-            package_extensions.insert(extension.to_string());
-        }
+            Some(extension)
+        } else {
+            None
+        };
         let Some(artifact) = package.get("artifact") else {
             return Err(missing(&manifest_path, "packages[].artifact"));
         };
         if artifact.is_null() {
+            if let Some(extension) = extension {
+                package_extensions.insert(extension.to_string(), None);
+            }
             continue;
         }
         let artifact = artifact.as_str().ok_or_else(|| {
@@ -105,6 +113,9 @@ pub fn read_static_php_cli_output(
                 "packages[].artifact must be a string or null",
             )
         })?;
+        if let Some(extension) = extension {
+            package_extensions.insert(extension.to_string(), Some(artifact.to_string()));
+        }
         if !artifact_names.insert(artifact.to_string()) {
             return Err(StaticPhpCliOutputReadError::DuplicateArtifact {
                 artifact: artifact.to_string(),
@@ -118,15 +129,20 @@ pub fn read_static_php_cli_output(
         ));
     }
     validate_recipe_selections(recipe, &package_names)?;
-    let resolved_extension_names = resolved_extensions
+    let package_extension_names = package_extensions.keys().collect::<Vec<_>>();
+    let selected_extension_names = selected_extensions
         .iter()
-        .map(|extension| extension.name().to_string())
-        .collect::<BTreeSet<_>>();
-    if package_extensions != resolved_extension_names {
+        .map(|(name, _)| name.as_str())
+        .collect::<Vec<_>>();
+    if !package_extension_names
+        .iter()
+        .map(|name| name.as_str())
+        .eq(selected_extension_names.iter().copied())
+    {
         return Err(invalid(
             &manifest_path,
             format!(
-                "PHP extension packages differ from the static extension closure: packages {package_extensions:?}, static {resolved_extension_names:?}"
+                "PHP extension packages differ from the static extension closure: packages {package_extension_names:?}, static {selected_extension_names:?}"
             ),
         ));
     }
@@ -135,6 +151,7 @@ pub fn read_static_php_cli_output(
         .as_object()
         .ok_or_else(|| invalid(&cache_path, "download cache must be an object"))?;
     let mut artifacts = Vec::with_capacity(artifact_names.len());
+    let mut artifact_versions = BTreeMap::<String, String>::new();
     for name in artifact_names {
         let record = cache.get(&name).and_then(Value::as_object).ok_or_else(|| {
             StaticPhpCliOutputReadError::MissingCacheEntry {
@@ -147,6 +164,9 @@ pub fn read_static_php_cli_output(
             .get("cache_type")
             .and_then(Value::as_str)
             .ok_or_else(|| missing(&cache_path, "cache_type"))?;
+        if let Some(version) = entry.get("version").and_then(Value::as_str) {
+            artifact_versions.insert(name.clone(), version.to_string());
+        }
         let (relative, digest, replay_digest) = match cache_type {
             "archive" => {
                 let filename = entry
@@ -229,6 +249,15 @@ pub fn read_static_php_cli_output(
     )?;
     verify_ambient_directory(workspace, &workspace_directory, &workspace_snapshot)?;
 
+    let resolved_extensions = build_extension_closure(
+        selected_extensions,
+        &package_extensions,
+        &artifacts,
+        &artifact_versions,
+        php_version,
+        &manifest_path,
+    )?;
+
     Ok(StaticPhpCliOutput::new_validated(
         recipe
             .sha256()
@@ -241,11 +270,14 @@ pub fn read_static_php_cli_output(
     ))
 }
 
+/// Extensions the provider compiled statically, with why each is present.
+type SelectedExtensions = Vec<(PhpExtensionName, Vec<ExtensionSource>)>;
+
 fn validate_php_target(
     recipe: &RuntimeRecipe,
     manifest: &Value,
     path: &Path,
-) -> Result<ResolvedExtensions, StaticPhpCliOutputReadError> {
+) -> Result<SelectedExtensions, StaticPhpCliOutputReadError> {
     let version = pointer_string(manifest, "/targets/php/version", path)?;
     if version != recipe.php_version() {
         return Err(invalid(
@@ -296,66 +328,83 @@ fn validate_php_target(
         ));
     }
 
-    let mut resolved_inputs = ExtensionInputs::new();
+    let mut selected = SelectedExtensions::new();
     for extension in static_extensions {
-        if !is_canonical_extension_name(extension) {
-            return Err(invalid(
+        let name = PhpExtensionName::new(extension).map_err(|_| {
+            invalid(
                 path,
                 format!("noncanonical static PHP extension {extension:?}"),
-            ));
-        }
-        if let Some(requested) = recipe
+            )
+        })?;
+        let sources = match recipe
             .extensions()
             .iter()
-            .find(|requested| requested.name() == extension)
+            .find(|requested| requested.name() == &name)
         {
-            for source in requested.sources() {
-                match source {
-                    ExtensionSource::Baseline => {
-                        resolved_inputs.baseline.push(extension.to_string());
-                    }
-                    ExtensionSource::Composer => {
-                        resolved_inputs
-                            .composer_required
-                            .push(format!("ext-{extension}"));
-                    }
-                    ExtensionSource::Explicit => {
-                        resolved_inputs
-                            .explicit_additions
-                            .push(extension.to_string());
-                    }
-                }
-            }
-        } else {
-            resolved_inputs.baseline.push(extension.to_string());
-        }
+            Some(requested) => requested.sources().to_vec(),
+            None => vec![ExtensionSource::Dependency],
+        };
+        selected.push((name, sources));
     }
 
-    let resolved_extensions = resolved_inputs.resolve().map_err(|error| {
-        invalid(
-            path,
-            format!("invalid resolved static extension closure: {error}"),
-        )
-    })?;
     for extension in recipe.extensions().iter() {
-        if !resolved_extensions
-            .iter()
-            .any(|resolved| resolved.name() == extension.name())
-        {
+        if !selected.iter().any(|(name, _)| name == extension.name()) {
             return Err(StaticPhpCliOutputReadError::MissingRecipeExtension {
                 extension: extension.name().to_string(),
             });
         }
     }
 
-    Ok(resolved_extensions)
+    Ok(selected)
 }
 
-fn is_canonical_extension_name(extension: &str) -> bool {
-    !extension.is_empty()
-        && extension
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+/// Joins the selected closure with the artifacts and versions the provider resolved.
+///
+/// A package with no artifact of its own is compiled from the PHP source tree and
+/// takes the PHP version. A package with an artifact is third-party: it takes the
+/// artifact's digest and location from the resolved artifacts, and the version the
+/// download cache recorded for that artifact when the cache recorded one.
+fn build_extension_closure(
+    selected: SelectedExtensions,
+    package_artifacts: &BTreeMap<String, Option<String>>,
+    artifacts: &[ResolvedArtifact],
+    artifact_versions: &BTreeMap<String, String>,
+    php_version: &str,
+    path: &Path,
+) -> Result<BuiltExtensions, StaticPhpCliOutputReadError> {
+    let mut built = Vec::with_capacity(selected.len());
+    for (name, sources) in selected {
+        let extension = match package_artifacts
+            .get(name.as_str())
+            .and_then(Option::as_ref)
+        {
+            None => BuiltExtension::builtin(name, sources, Some(php_version.to_string())),
+            Some(artifact_name) => {
+                let artifact = artifacts
+                    .iter()
+                    .find(|artifact| artifact.name() == artifact_name)
+                    .ok_or_else(|| {
+                        invalid(
+                            path,
+                            format!(
+                                "PHP extension {name} names unresolved artifact {artifact_name:?}"
+                            ),
+                        )
+                    })?;
+                let reference = ExtensionArtifact::new(artifact.sha256(), artifact.location())
+                    .map_err(StaticPhpCliOutputReadError::Extension)?;
+                BuiltExtension::third_party(
+                    name,
+                    sources,
+                    artifact_versions.get(artifact_name).cloned(),
+                    reference,
+                )
+            }
+        }
+        .map_err(StaticPhpCliOutputReadError::Extension)?;
+        built.push(extension);
+    }
+    BuiltExtensions::new(built).map_err(StaticPhpCliOutputReadError::Extension)
 }
 
 fn validate_recipe_selections(
@@ -1282,6 +1331,9 @@ pub enum StaticPhpCliOutputReadError {
     /// One resolved artifact violates the build-lock contract.
     #[error(transparent)]
     Artifact(#[from] RuntimeBuildLockError),
+    /// One built extension record violates the runtime-profile contract.
+    #[error("invalid built extension record: {0}")]
+    Extension(#[source] RuntimeProfileError),
 }
 
 #[cfg(all(test, unix))]

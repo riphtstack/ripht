@@ -12,7 +12,7 @@ use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions as CapOpenOptions};
 use processkit::{Command, JobRunner, Outcome, OutputBufferPolicy, ProcessRunner};
-use ripht_runtime_manifest::{ProviderPin, ResolvedExtensions, RuntimeTargetTriple};
+use ripht_runtime_manifest::{BuiltExtensions, ProviderPin, RuntimeTargetTriple};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -327,7 +327,7 @@ pub struct StaticPhpCliOutput {
     provider_version: String,
     php_version: String,
     target: RuntimeTargetTriple,
-    resolved_extensions: ResolvedExtensions,
+    resolved_extensions: BuiltExtensions,
     artifacts: Vec<ResolvedArtifact>,
 }
 
@@ -337,7 +337,7 @@ impl StaticPhpCliOutput {
         provider_version: impl Into<String>,
         php_version: impl Into<String>,
         target: RuntimeTargetTriple,
-        resolved_extensions: ResolvedExtensions,
+        resolved_extensions: BuiltExtensions,
         artifacts: Vec<ResolvedArtifact>,
     ) -> Self {
         Self {
@@ -365,8 +365,9 @@ impl StaticPhpCliOutput {
         &self.target
     }
 
-    /// Returns the exact canonical static extension closure from the provider manifest.
-    pub fn resolved_extensions(&self) -> &ResolvedExtensions {
+    /// Returns the static extension closure from the provider manifest, with each
+    /// extension's provenance, origin, version, and artifact.
+    pub fn resolved_extensions(&self) -> &BuiltExtensions {
         &self.resolved_extensions
     }
 
@@ -1142,13 +1143,31 @@ fn reviewed_upstream_version(version: &str) -> &str {
 fn replay_matches(expected: &RuntimeBuildLock, found: &RuntimeBuildLock) -> bool {
     expected.recipe_sha256() == found.recipe_sha256()
         && expected.provider() == found.provider()
-        && expected.resolved_extensions() == found.resolved_extensions()
+        && replay_extensions_match(expected.resolved_extensions(), found.resolved_extensions())
         && expected.artifacts().len() == found.artifacts().len()
         && expected
             .artifacts()
             .iter()
             .zip(found.artifacts())
             .all(|(expected, found)| replay_artifact_matches(expected, found))
+}
+
+/// Compares two extension closures by identity.
+///
+/// A replay builds from locally staged copies of the locked artifacts, so the
+/// locations, the cache-recorded versions, and (for directory artifacts) the
+/// digest representation of a third-party extension's artifact differ from the
+/// original. The artifact list is matched separately by
+/// [`replay_artifact_matches`]; here only the name, sources, origin, and whether
+/// the extension has an artifact must agree.
+fn replay_extensions_match(expected: &BuiltExtensions, found: &BuiltExtensions) -> bool {
+    expected.len() == found.len()
+        && expected.iter().zip(found).all(|(expected, found)| {
+            expected.name() == found.name()
+                && expected.sources() == found.sources()
+                && expected.origin() == found.origin()
+                && expected.artifact().is_some() == found.artifact().is_some()
+        })
 }
 
 fn replay_artifact_matches(expected: &ResolvedArtifact, found: &ResolvedArtifact) -> bool {
@@ -2143,7 +2162,10 @@ fn render_craft(recipe: &RuntimeRecipe, source_locations: &BTreeMap<String, Stri
         "clean-build: true".to_string(),
         yaml_sequence(
             "extensions",
-            recipe.extensions().iter().map(|extension| extension.name()),
+            recipe
+                .extensions()
+                .iter()
+                .map(|extension| extension.name().as_str()),
         ),
         yaml_sequence("packages", recipe.packages().iter().map(String::as_str)),
         yaml_sequence(
@@ -2597,7 +2619,10 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use ripht_runtime_manifest::{ExtensionInputs, ProviderPin, RuntimeTargetTriple};
+    use ripht_runtime_manifest::{
+        BuiltExtension, BuiltExtensions, ExtensionArtifact, ExtensionInputs, ExtensionSource,
+        PhpExtensionName, ProviderPin, RuntimeTargetTriple,
+    };
     use sha2::{Digest, Sha256};
 
     #[cfg(target_os = "macos")]
@@ -2607,8 +2632,8 @@ mod tests {
     use super::{
         ProviderCommandExecution, ProviderCommandExecutionError, ProviderCommandOutcome,
         ProviderOutputError, ProviderPlanError, StaticPhpCliOutput, StaticPhpCliProvider,
-        reviewed_upstream_version, runtime_target_for_execution, static_php_cli_build_target,
-        static_php_cli_execution_target,
+        replay_extensions_match, reviewed_upstream_version, runtime_target_for_execution,
+        static_php_cli_build_target, static_php_cli_execution_target,
     };
     use crate::PackageSourcePolicy;
     use crate::spc_output::stage_directory_replay_archive;
@@ -2799,6 +2824,48 @@ mod tests {
     }
 
     #[test]
+    fn replay_compares_extension_identity_not_staged_artifact_details() {
+        let digest = "a".repeat(64);
+        let swoole = |location: &str, version: Option<&str>| {
+            BuiltExtensions::new([BuiltExtension::third_party(
+                PhpExtensionName::new("swoole").unwrap(),
+                [ExtensionSource::Explicit],
+                version.map(str::to_string),
+                ExtensionArtifact::new(&digest, location).unwrap(),
+            )
+            .unwrap()])
+            .unwrap()
+        };
+        let original = swoole("https://example.com/swoole.tgz", Some("6.0.2"));
+
+        assert!(replay_extensions_match(
+            &original,
+            &swoole("file:///stage/swoole.tgz", None)
+        ));
+
+        let bundled = BuiltExtensions::new([BuiltExtension::builtin(
+            PhpExtensionName::new("swoole").unwrap(),
+            [ExtensionSource::Explicit],
+            None,
+        )
+        .unwrap()])
+        .unwrap();
+        let dependency = BuiltExtensions::new([BuiltExtension::builtin(
+            PhpExtensionName::new("swoole").unwrap(),
+            [ExtensionSource::Dependency],
+            None,
+        )
+        .unwrap()])
+        .unwrap();
+        assert!(!replay_extensions_match(&original, &bundled));
+        assert!(!replay_extensions_match(&bundled, &dependency));
+        assert!(!replay_extensions_match(
+            &original,
+            &BuiltExtensions::default()
+        ));
+    }
+
+    #[test]
     fn reviewed_provider_build_metadata_is_not_required_from_upstream_output() {
         assert_eq!(
             reviewed_upstream_version("3.0.0-alpha1+ripht.1"),
@@ -2857,7 +2924,7 @@ mod tests {
             "3.0.0-alpha1+ripht.1",
             "8.5.10",
             runtime_target.clone(),
-            ExtensionInputs::new().resolve().unwrap(),
+            BuiltExtensions::default(),
             vec![artifact.clone()],
         );
         let build_lock = provider.build_lock(&recipe, output).unwrap();
@@ -2878,17 +2945,18 @@ mod tests {
             "3.0.0-alpha1+ripht.1",
             "8.5.10",
             runtime_target.clone(),
-            ExtensionInputs::new().resolve().unwrap(),
+            BuiltExtensions::default(),
             vec![artifact.clone()],
         );
         provider
             .validate_replay(&recipe, &build_lock, replay_output)
             .unwrap();
-        let changed_closure = ExtensionInputs {
-            baseline: vec!["implicit_dependency".into()],
-            ..ExtensionInputs::new()
-        }
-        .resolve()
+        let changed_closure = BuiltExtensions::new([BuiltExtension::builtin(
+            PhpExtensionName::new("implicit_dependency").unwrap(),
+            [ExtensionSource::Dependency],
+            None,
+        )
+        .unwrap()])
         .unwrap();
         let replay_output = StaticPhpCliOutput::new_validated(
             recipe.sha256().unwrap(),
@@ -2918,7 +2986,7 @@ mod tests {
             "3.0.0-alpha1+ripht.1",
             "8.5.10",
             runtime_target,
-            ExtensionInputs::new().resolve().unwrap(),
+            BuiltExtensions::default(),
             vec![artifact],
         );
         assert!(matches!(
@@ -3027,7 +3095,7 @@ mod tests {
             "3.0.0-alpha1",
             "8.5.10",
             runtime_target,
-            ExtensionInputs::new().resolve().unwrap(),
+            BuiltExtensions::default(),
             vec![
                 php,
                 ResolvedArtifact::new(

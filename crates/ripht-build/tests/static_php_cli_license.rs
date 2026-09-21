@@ -6,8 +6,8 @@ use ripht_build::{
     RuntimeRecipe, StaticPhpCliLicenseError, ingest_static_php_cli_licenses,
 };
 use ripht_runtime_manifest::{
-    ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileMetadata,
-    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
+    RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -52,7 +52,7 @@ impl Fixture {
             RuntimeSapi::Embed,
             ThreadModel::Nts,
             target,
-            ExtensionInputs::new().resolve().unwrap(),
+            BuiltExtensions::default(),
             RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
             RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
             RuntimeProvenance::new("static-php-cli")
@@ -351,7 +351,7 @@ fn import_rejects_foreign_profile_and_existing_destination() {
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(host_target()).unwrap(),
-        ExtensionInputs::new().resolve().unwrap(),
+        BuiltExtensions::default(),
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         RuntimeArtifactDigests::new("4".repeat(64), "5".repeat(64)).unwrap(),
         RuntimeProvenance::new("static-php-cli")
