@@ -51,14 +51,20 @@ impl ApplicationBundleBuilder {
 
     /// Writes the bundle archive to `out` and returns its identity and manifest.
     ///
+    /// The archive is streamed. Refusals found while scanning the tree write
+    /// nothing to `out`. After a `TreeChanged` refusal, or an I/O error while
+    /// reading the tree or writing `out`, `out` holds a partial archive that is
+    /// not a valid bundle: discard it.
+    ///
     /// # Errors
     ///
     /// Returns [`ApplicationBundleError::InvalidEntrypoint`] or
     /// [`ApplicationBundleError::EntrypointMissing`] when the entrypoint is not
     /// a regular file in the tree, and [`ApplicationBundleError::Tree`] for
     /// every refusal of the tree itself: unsupported entry kinds, hostile or
-    /// non-ASCII names, paths over 255 bytes, a file at the reserved manifest
-    /// path, exceeded limits, and a tree that changed while it was read.
+    /// non-ASCII names, paths that do not fit the ustar name and prefix fields,
+    /// a file at the reserved manifest path, exceeded limits, and a tree that
+    /// changed while it was read.
     #[cfg(unix)]
     pub fn write_to<W: Write>(&self, out: W) -> Result<ApplicationBundle, ApplicationBundleError> {
         use crate::tree_identity::{LeadingMember, ScannedTree, validate_file_path};

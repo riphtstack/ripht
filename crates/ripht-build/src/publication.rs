@@ -725,6 +725,12 @@ where
                 retained: true,
             };
 
+            if transaction.is_unrecorded()? {
+                transaction.remove("discard unrecorded publication transaction")?;
+
+                continue;
+            }
+
             let (intent, intent_binding) =
                 match read_intent(&transaction.directory, transaction.path()) {
                     Ok(intent) => intent,
@@ -1410,6 +1416,27 @@ impl PublicationTransaction {
 
     fn retain(&mut self) {
         self.retained = true;
+    }
+
+    /// Whether the writer that created this directory died before recording
+    /// anything: the directory is empty, or holds an empty `intent.json`.
+    ///
+    /// `begin_transaction` creates the directory, then `record` creates
+    /// `intent.json` and writes it whole, and nothing else enters the directory
+    /// until the intent is recorded. A directory in either state therefore
+    /// never named a generation and has nothing to resume.
+    fn is_unrecorded(&self) -> Result<bool, RuntimePublicationStoreError> {
+        match read_directory_names(&self.directory, &self.path)?.as_slice() {
+            [] => Ok(true),
+            [name] if name == "intent.json" => Ok(open_verified_file(
+                &self.directory,
+                name,
+                &self.path.join(name),
+                "publication intent",
+            )
+            .is_ok_and(|(_, snapshot)| snapshot.length == 0)),
+            _ => Ok(false),
+        }
     }
 
     fn verify_binding(&self) -> Result<(), RuntimePublicationStoreError> {

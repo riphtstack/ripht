@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use ripht::advanced::build::{reviewed_static_php_cli_provider, static_php_cli_execution_target};
 use serde_json::Value;
 
 mod support;
@@ -1107,8 +1108,15 @@ fn build_without_a_pin_holds_the_provider_to_the_reviewed_one() {
         .output()
         .unwrap();
     let report = json_report(&output, "runtime.build", false);
+    let target = static_php_cli_execution_target().unwrap();
+    let reviewed = reviewed_static_php_cli_provider(&target).unwrap();
+    let message = report["error"]["message"].as_str().unwrap();
 
     assert_eq!(report["error"]["code"], "provider_invalid");
+    assert!(
+        message.contains(&format!("expected {}", reviewed.pin().executable_sha256())),
+        "the refusal does not name the reviewed pin's digest: {message}"
+    );
     assert!(!fixture.fixture.store.exists());
     assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
 }
@@ -1185,6 +1193,52 @@ fn build_into_a_store_root_that_is_a_file_reports_a_store_failure() {
 
     assert_eq!(report["error"]["code"], "store_failed");
     assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn a_publisher_holding_the_store_lock_makes_gc_report_store_busy() {
+    let fixture = Fixture::new();
+
+    fixture.current("a");
+
+    let lock = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(fixture.store.join(".publication.lock"))
+        .unwrap();
+
+    lock.lock().unwrap();
+
+    let output = fixture.run(&["--json", "gc"]);
+    let report = json_report(&output, "runtime.gc", false);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["error"]["code"], "store_busy", "{report}");
+
+    lock.unlock().unwrap();
+
+    json_report(&fixture.run(&["--json", "gc"]), "runtime.gc", true);
+}
+
+#[test]
+fn an_unreadable_working_directory_is_reported_as_a_json_error() {
+    let fixture = Fixture::new();
+    let working = fixture.temp.path().join("vanishing");
+
+    fs::create_dir(&working).unwrap();
+
+    let output = Command::new("sh")
+        .current_dir(&working)
+        .env_remove("RIPHT_RUNTIME_STORE")
+        .args(["-c", r#"rmdir "$PWD" && exec "$@""#, "sh"])
+        .arg(env!("CARGO_BIN_EXE_ripht"))
+        .args(["runtime", "--json", "list"])
+        .output()
+        .unwrap();
+    let report = json_report(&output, "runtime.list", false);
+
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(report["error"]["code"], "config_invalid", "{report}");
 }
 
 #[test]

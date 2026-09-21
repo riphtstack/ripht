@@ -76,3 +76,21 @@ fn version_surface_is_stable() {
         "ripht 0.1.0-alpha.1\n"
     );
 }
+
+/// `--provider-pin` replaces the reviewed provider pin, so only builds with the
+/// `test-support` feature have it, and it is hidden from help there.
+#[test]
+#[cfg(not(feature = "test-support"))]
+fn the_default_build_has_no_provider_pin_flag() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .args(["runtime", "build", "--provider-pin", "pin.json"])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("unexpected argument '--provider-pin'")
+    );
+}

@@ -4,6 +4,7 @@
 //! itself. It never calls `Archive::unpack` or `Entry::unpack_in`, because
 //! `unpack_in` silently skips entries whose path contains `..`.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -14,13 +15,91 @@ use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt, P
 use tar::{Archive, Entry, EntryType};
 
 use super::archive::{BLOCK_BYTES, DIRECTORY_MODE, EXECUTABLE_MODE, FILE_MODE};
-use super::error::{TreeIdentityError, UnsupportedKind};
+use super::error::{TreeIdentityError, TreeLimit, UnsupportedKind};
 use super::path::{EntryKind, PathRegistry, TreeEntry, parse_archive_path};
 use super::scan::{EXECUTE_BITS, open_directory};
 use super::{Budget, TreeLimits, digest_directory};
 
 const COPY_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TRAILING_BYTES: u64 = 1024 * 1024;
+
+/// Archive bytes one entry may take beyond its content: the header, GNU
+/// long-name or PAX records, and block padding. An archive this crate writes
+/// needs under 1 KiB per entry; the rest is room for other writers' records.
+const ENTRY_FRAMING_BYTES: u64 = 4096;
+
+/// The archive path reported when the byte cap is crossed. No entry is to blame.
+const ARCHIVE_PATH: &str = "<archive>";
+
+/// Passes through at most `cap` bytes and fails when the stream holds more.
+///
+/// `tar::Archive::entries` reads a GNU long-name record or a PAX extended header
+/// into memory in full before the entry is returned, and `TreeLimits` counts file
+/// bytes only. Without this cap a header that claims a huge record makes the
+/// extractor buffer it. `exceeded` tells the caller that a read error is the cap,
+/// whatever error `tar` wraps it in.
+struct CappedReader<'a, R> {
+    inner: R,
+    cap: u64,
+    consumed: u64,
+    exceeded: &'a Cell<bool>,
+}
+
+impl<'a, R> CappedReader<'a, R> {
+    fn new(inner: R, cap: u64, exceeded: &'a Cell<bool>) -> Self {
+        Self {
+            inner,
+            cap,
+            consumed: 0,
+            exceeded,
+        }
+    }
+}
+
+impl<R: Read> Read for CappedReader<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.exceeded.get() {
+            return Err(io::Error::other("archive exceeds its byte cap"));
+        }
+
+        // One byte past the cap is enough to prove the stream is longer.
+        let window = usize::try_from(self.cap - self.consumed).map_or(buffer.len(), |room| {
+            room.saturating_add(1).min(buffer.len())
+        });
+        let read = self.inner.read(&mut buffer[..window])?;
+
+        self.consumed += read as u64;
+
+        if self.consumed > self.cap {
+            self.exceeded.set(true);
+
+            return Err(io::Error::other("archive exceeds its byte cap"));
+        }
+
+        Ok(read)
+    }
+}
+
+/// The most bytes an archive may hold under `limits`.
+fn archive_byte_cap(limits: &TreeLimits, leading: Option<&LeadingSpec<'_>>) -> u64 {
+    let framed_entries = (limits.max_entries as u64).saturating_add(1);
+
+    limits
+        .max_total_bytes
+        .saturating_add(framed_entries.saturating_mul(ENTRY_FRAMING_BYTES))
+        .saturating_add(leading.map_or(0, |spec| spec.max_bytes))
+        .saturating_add(MAX_TRAILING_BYTES)
+        .saturating_add(2 * BLOCK_BYTES as u64)
+}
+
+/// The error for a stream that crossed `cap`.
+fn archive_cap_error(cap: u64) -> TreeIdentityError {
+    TreeIdentityError::LimitExceeded {
+        limit: TreeLimit::ArchiveBytes,
+        maximum: cap,
+        path: ARCHIVE_PATH.to_owned(),
+    }
+}
 
 /// A tree written by an extraction.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,6 +147,7 @@ impl ExtractedTree {
 /// The result carries the canonical digest of what was written. On any
 /// failure everything written into `destination` is removed and the typed
 /// error is returned.
+#[cfg(test)]
 pub(crate) fn extract_archive<R: Read>(
     archive: R,
     destination: &Path,
@@ -76,7 +156,8 @@ pub(crate) fn extract_archive<R: Read>(
     extract(archive, destination, limits, None, None).map(|(_, tree)| tree)
 }
 
-/// Like [`extract_archive`] for an archive that starts with `leading`.
+/// Extracts `archive` into the empty directory `destination`, for an archive
+/// that starts with `leading`.
 ///
 /// The leading member's content is returned and is never written into
 /// `destination` or counted in the extracted tree. Its path stays reserved, so
@@ -97,6 +178,7 @@ pub(crate) fn extract_archive_with_leading<R: Read>(
 /// Like [`extract_archive`], and also removes the output and returns
 /// [`TreeIdentityError::DigestMismatch`] when the written tree does not have
 /// the `expected` canonical digest.
+#[cfg(test)]
 pub(crate) fn extract_archive_expecting<R: Read>(
     archive: R,
     destination: &Path,
@@ -121,18 +203,26 @@ pub(crate) fn read_leading_member<R: Read>(
     archive: R,
     spec: &LeadingSpec<'_>,
 ) -> Result<Vec<u8>, TreeIdentityError> {
-    let mut archive = Archive::new(archive);
+    let cap = spec.max_bytes.saturating_add(ENTRY_FRAMING_BYTES);
+    let exceeded = Cell::new(false);
+    let mut archive = Archive::new(CappedReader::new(archive, cap, &exceeded));
     let mut entries = archive.entries().map_err(TreeIdentityError::ArchiveRead)?;
-    let mut first = match entries.next() {
-        Some(entry) => entry.map_err(TreeIdentityError::ArchiveRead)?,
-        None => {
-            return Err(TreeIdentityError::LeadingMemberMissing {
-                name: spec.name.to_owned(),
-            });
-        }
+    let first = match entries.next() {
+        Some(entry) => entry.map_err(TreeIdentityError::ArchiveRead),
+        None => Err(TreeIdentityError::LeadingMemberMissing {
+            name: spec.name.to_owned(),
+        }),
     };
 
-    read_leading_bytes(&mut first, spec)
+    first
+        .and_then(|mut first| read_leading_bytes(&mut first, spec))
+        .map_err(|cause| {
+            if exceeded.get() {
+                archive_cap_error(cap)
+            } else {
+                cause
+            }
+        })
 }
 
 fn read_leading_bytes<R: Read>(
@@ -247,6 +337,32 @@ fn clear_directory(root: &Dir) -> io::Result<()> {
 }
 
 fn unpack_entries<R: Read>(
+    reader: R,
+    root: &Dir,
+    destination: &Path,
+    limits: &TreeLimits,
+    leading: Option<&LeadingSpec<'_>>,
+) -> Result<Unpacked, TreeIdentityError> {
+    let cap = archive_byte_cap(limits, leading);
+    let exceeded = Cell::new(false);
+
+    unpack_capped(
+        CappedReader::new(reader, cap, &exceeded),
+        root,
+        destination,
+        limits,
+        leading,
+    )
+    .map_err(|cause| {
+        if exceeded.get() {
+            archive_cap_error(cap)
+        } else {
+            cause
+        }
+    })
+}
+
+fn unpack_capped<R: Read>(
     reader: R,
     root: &Dir,
     destination: &Path,

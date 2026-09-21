@@ -18,41 +18,57 @@ use tempfile::TempDir;
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// The extensions PHP 8.5.10 reports from `get_loaded_extensions()` beyond a
-/// provider's static closure, spelled as PHP reports them.
-const CORE_EXTENSIONS: [&str; 12] = [
+/// The extensions PHP reports from `get_loaded_extensions()` beyond a
+/// provider's static closure on every version, spelled as PHP reports them.
+const CORE_EXTENSIONS: [&str; 10] = [
     "Core",
     "date",
     "hash",
     "json",
-    "lexbor",
     "pcre",
     "random",
     "Reflection",
     "SPL",
     "standard",
-    "uri",
     "Zend OPcache",
 ];
 
-/// A stand-in `bin/php` that prints one probe result listing `extensions` plus
-/// the core set.
-fn probe_script(extensions: &[&str]) -> String {
-    let names = extensions
+/// The two names PHP 8.5 reports in addition.
+const PHP_8_5_EXTENSIONS: [&str; 2] = ["lexbor", "uri"];
+
+/// A stand-in `bin/php` that prints one probe result for `version` listing
+/// exactly `loaded`.
+fn probe_script_for(version: &str, loaded: &[&str]) -> String {
+    let names = loaded
         .iter()
-        .chain(CORE_EXTENSIONS.iter())
         .map(|name| format!("\"{name}\""))
         .collect::<Vec<_>>()
         .join(",");
 
     format!(
-        "#!/bin/sh\nprintf '%s' '{{\"php_version\":\"8.5.10\",\"sapi\":\"cli\",\"zts\":false,\"extensions\":[{names}]}}'\n"
+        "#!/bin/sh\nprintf '%s' '{{\"php_version\":\"{version}\",\"sapi\":\"cli\",\"zts\":false,\"extensions\":[{names}]}}'\n"
     )
 }
 
+/// A stand-in `bin/php` for PHP 8.5.10 that lists `extensions` plus the core set.
+fn probe_script(extensions: &[&str]) -> String {
+    let loaded = extensions
+        .iter()
+        .chain(CORE_EXTENSIONS.iter())
+        .chain(PHP_8_5_EXTENSIONS.iter())
+        .copied()
+        .collect::<Vec<_>>();
+
+    probe_script_for("8.5.10", &loaded)
+}
+
 fn recipe(target: &str) -> RuntimeRecipe {
+    recipe_for("8.5.10", target)
+}
+
+fn recipe_for(version: &str, target: &str) -> RuntimeRecipe {
     RuntimeRecipe::builder(
-        "8.5.10",
+        version,
         RuntimeTargetTriple::new(target).unwrap(),
         ExtensionInputs::new().resolve().unwrap(),
     )
@@ -67,7 +83,7 @@ fn build_lock(recipe: &RuntimeRecipe) -> RuntimeBuildLock {
         BuiltExtension::builtin(
             extension.name().clone(),
             extension.sources().iter().copied(),
-            Some("8.5.10".to_string()),
+            Some(recipe.php_version().to_string()),
         )
         .unwrap()
     }))
@@ -87,7 +103,10 @@ fn build_lock(recipe: &RuntimeRecipe) -> RuntimeBuildLock {
             ResolvedArtifact::new(
                 "php-src",
                 ResolvedArtifactKind::Source,
-                "https://www.php.net/distributions/php-8.5.10.tar.xz",
+                format!(
+                    "https://www.php.net/distributions/php-{}.tar.xz",
+                    recipe.php_version()
+                ),
                 DIGEST,
             )
             .unwrap(),
@@ -454,6 +473,66 @@ fn proves_runtime_extensions_and_compiled_configuration() {
         },
     )
     .unwrap();
+}
+
+/// Materializes a Linux prefix for a PHP `version` whose `bin/php` reports
+/// exactly `loaded`.
+fn materialize_with_probe(
+    version: &str,
+    loaded: &[&str],
+) -> Result<StaticPhpCliPrefix, StaticPhpCliPrefixError> {
+    let fixture = Fixture::new("-Lplaceholder -lphp -lz -lstdc++ -lz -pthread");
+    let buildroot = fixture.workspace.join("buildroot");
+    let config = fs::read_to_string(buildroot.join("bin/php-config")).unwrap();
+
+    fs::write(
+        buildroot.join("bin/php-config"),
+        config.replace("-Lplaceholder", &format!("-L{}/lib", buildroot.display())),
+    )
+    .unwrap();
+    fs::write(
+        buildroot.join("include/php/main/php_version.h"),
+        format!("#define PHP_VERSION \"{version}\"\n"),
+    )
+    .unwrap();
+    fs::write(buildroot.join("bin/php"), probe_script_for(version, loaded)).unwrap();
+    fs::set_permissions(buildroot.join("bin/php"), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let recipe = recipe_for(version, "x86_64-unknown-linux-musl");
+
+    materialize_static_php_cli_prefix(
+        &recipe,
+        &build_lock(&recipe),
+        &fixture.workspace,
+        &fixture.destination("prefix"),
+        &StaticPhpCliPlatformInputs::Linux {
+            compiler_sha256: DIGEST.to_string(),
+        },
+    )
+}
+
+#[test]
+fn the_probe_expects_lexbor_and_uri_from_php_8_5_and_not_before() {
+    let core = CORE_EXTENSIONS.to_vec();
+    let with_8_5 = core
+        .iter()
+        .chain(PHP_8_5_EXTENSIONS.iter())
+        .copied()
+        .collect::<Vec<_>>();
+
+    materialize_with_probe("8.4.10", &core).unwrap();
+    materialize_with_probe("8.5.10", &with_8_5).unwrap();
+
+    assert!(matches!(
+        materialize_with_probe("8.4.10", &with_8_5),
+        Err(StaticPhpCliPrefixError::UnexpectedRuntimeExtension { extension })
+            if extension == "lexbor"
+    ));
+    assert!(matches!(
+        materialize_with_probe("8.5.10", &core),
+        Err(StaticPhpCliPrefixError::MissingRuntimeExtension { extension })
+            if extension == "lexbor"
+    ));
 }
 
 #[test]

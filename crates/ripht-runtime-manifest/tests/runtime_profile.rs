@@ -420,6 +420,34 @@ fn built(names: &[&str]) -> BuiltExtensions {
 }
 
 #[test]
+fn an_ordered_set_of_extension_names_answers_lookups_by_str() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let names = ["curl", "mbstring", "swoole"]
+        .into_iter()
+        .map(name)
+        .collect::<BTreeSet<_>>();
+
+    assert!(names.contains("swoole"));
+    assert!(names.contains("curl"));
+    assert!(!names.contains("redis"));
+    assert!(!names.contains("Swoole"));
+    assert_eq!(
+        names.get("mbstring").map(PhpExtensionName::as_str),
+        Some("mbstring")
+    );
+
+    let versions = names
+        .iter()
+        .cloned()
+        .zip(["8.5.10", "8.5.10", "6.0.0"])
+        .collect::<BTreeMap<_, _>>();
+
+    assert_eq!(versions.get("swoole"), Some(&"6.0.0"));
+    assert_eq!(versions.get("redis"), None);
+}
+
+#[test]
 fn extension_names_accept_only_the_canonical_spelling() {
     for accepted in ["curl", "pdo_mysql", "zlib2", "a_b", "0"] {
         assert_eq!(PhpExtensionName::new(accepted).unwrap().as_str(), accepted);

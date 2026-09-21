@@ -7,6 +7,8 @@ use super::ApplicationBundleLimits;
 use super::error::ApplicationBundleError;
 use super::id::ApplicationBundleId;
 use super::manifest::ApplicationManifest;
+#[cfg(unix)]
+use super::trust::require_trusted_entry;
 
 /// A directory that holds extracted application bundles.
 ///
@@ -32,6 +34,26 @@ use super::manifest::ApplicationManifest;
 ///
 /// A directory that already carries the identity's name is trusted and nothing
 /// is re-read unless the caller asks with [`verify`](ApplicationCache::verify).
+/// "Trusted" is conditional on the directory being private to the effective
+/// user; see the next section.
+///
+/// # The root must be private
+///
+/// A cache hit serves whatever directory carries the identity's name, and the
+/// identity is the public SHA-256 of the archive. On a root that another local
+/// user can write into, that user could plant `<root>/<identity>/` first and
+/// have the application they chose executed by the next caller. To close that:
+///
+/// - [`open`](ApplicationCache::open) creates a missing root with mode `0700`
+///   and refuses an existing root, following symlinks, that is not owned by the
+///   effective user or that group or others can write
+///   ([`ApplicationBundleError::CacheRootUntrusted`]).
+/// - Every cache hit `lstat`s the entry, without following symlinks, and
+///   refuses it unless it is a directory owned by the effective user that group
+///   and others cannot write ([`ApplicationBundleError::CacheEntryUntrusted`]).
+///
+/// Do not point two users at one root. Give each user a root under a directory
+/// only that user can enter, such as a per-user data directory.
 ///
 /// # The extracted tree is writable
 ///
@@ -96,12 +118,18 @@ impl ExtractedApplication {
 }
 
 impl ApplicationCache {
-    /// Opens the cache at `root`, creating the directory when it is absent.
+    /// Opens the cache at `root`, creating the directory with mode `0700` when
+    /// it is absent.
+    ///
+    /// The directory `root` resolves to must be owned by the effective user and
+    /// writable by neither group nor others; see the type documentation.
     ///
     /// # Errors
     ///
     /// Returns [`ApplicationBundleError::CacheRoot`] when the directory cannot
-    /// be created or new files cannot be written into it, and
+    /// be created or new files cannot be written into it,
+    /// [`ApplicationBundleError::CacheRootUntrusted`] when another user owns it
+    /// or group or others can write to it, and
     /// [`ApplicationBundleError::UnsupportedPlatform`] off Unix.
     pub fn open(
         root: impl Into<PathBuf>,
@@ -111,12 +139,7 @@ impl ApplicationCache {
         {
             let root = root.into();
 
-            super::stage::prepare_root(&root).map_err(|source| {
-                ApplicationBundleError::CacheRoot {
-                    path: root.clone(),
-                    source,
-                }
-            })?;
+            super::stage::prepare_root(&root)?;
 
             Ok(Self { root, limits })
         }
@@ -130,15 +153,15 @@ impl ApplicationCache {
     }
 
     /// Opens the cache at `preferred`, or at `fallback` when `preferred` is
-    /// read-only or otherwise unusable.
+    /// read-only, untrusted, or otherwise unusable.
     ///
     /// The caller supplies both roots; this crate resolves no default location.
     /// [`ApplicationCache::root`] reports which one was chosen.
     ///
     /// # Errors
     ///
-    /// Returns [`ApplicationBundleError::NoUsableCacheRoot`] when neither root
-    /// works, and [`ApplicationBundleError::UnsupportedPlatform`] off Unix.
+    /// Returns [`ApplicationBundleError::NoUsableCacheRoot`], carrying both
+    /// failures, when neither root works, and [`ApplicationBundleError::UnsupportedPlatform`] off Unix.
     pub fn open_with_fallback(
         preferred: impl Into<PathBuf>,
         fallback: impl Into<PathBuf>,
@@ -154,16 +177,14 @@ impl ApplicationCache {
                     root: preferred,
                     limits,
                 }),
-                Err(preferred_source) => match super::stage::prepare_root(&fallback) {
+                Err(preferred_cause) => match super::stage::prepare_root(&fallback) {
                     Ok(()) => Ok(Self {
                         root: fallback,
                         limits,
                     }),
-                    Err(fallback_source) => Err(ApplicationBundleError::NoUsableCacheRoot {
-                        preferred,
-                        preferred_source,
-                        fallback,
-                        fallback_source,
+                    Err(fallback_cause) => Err(ApplicationBundleError::NoUsableCacheRoot {
+                        preferred: Box::new(preferred_cause),
+                        fallback: Box::new(fallback_cause),
                     }),
                 },
             }
@@ -216,7 +237,9 @@ impl ApplicationCache {
     ///
     /// As [`ApplicationCache::extract`], plus
     /// [`ApplicationBundleError::IdentityMismatch`] when the archive is not the
-    /// bundle `id` names.
+    /// bundle `id` names, and [`ApplicationBundleError::CacheEntryUntrusted`]
+    /// when the directory named `id` is owned by another user or writable by
+    /// group or others.
     pub fn extract_expecting<R: Read>(
         &self,
         id: &ApplicationBundleId,
@@ -444,12 +467,19 @@ fn discard_after(
 }
 
 /// Whether a bundle directory already sits at `path`.
+///
+/// A directory that another user owns, or that group or others can write, is
+/// refused: a cache hit is served without re-reading it.
 #[cfg(unix)]
 fn is_published(path: &Path) -> Result<bool, ApplicationBundleError> {
     use std::io;
 
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => Ok(true),
+        Ok(metadata) if metadata.is_dir() => {
+            require_trusted_entry(path, &metadata)?;
+
+            Ok(true)
+        }
         Ok(_) => Err(ApplicationBundleError::CacheEntryNotDirectory {
             path: path.to_path_buf(),
         }),

@@ -94,6 +94,7 @@ impl<W: Write> Write for DigestWriter<W> {
 }
 
 /// Writes `entries` as an archive to `out` and hashes them in one pass.
+#[cfg(test)]
 pub(super) fn write_entries<W: Write>(
     root: &Dir,
     entries: &[TreeEntry],

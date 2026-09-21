@@ -98,6 +98,12 @@ pub enum TreeLimit {
     FileBytes,
     /// `max_total_bytes`.
     TotalBytes,
+    /// The bytes the archive itself may occupy: `max_total_bytes`, a fixed
+    /// allowance of framing per entry, and the leading member.
+    ///
+    /// `tar` reads long-name and extended-header records into memory whole, so
+    /// the archive stream is capped before it reaches `tar`.
+    ArchiveBytes,
 }
 
 impl fmt::Display for TreeLimit {
@@ -107,6 +113,7 @@ impl fmt::Display for TreeLimit {
             Self::Depth => "path depth",
             Self::FileBytes => "file size",
             Self::TotalBytes => "total size",
+            Self::ArchiveBytes => "archive size",
         })
     }
 }

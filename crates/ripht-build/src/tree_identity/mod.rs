@@ -35,8 +35,9 @@
 //! trailing `/`, size 0, mode `0755`), and files are `typeflag '0'` with mode
 //! `0755` when executable and `0644` otherwise. Every header carries uid 0,
 //! gid 0, mtime 0, empty uname and gname, and zero device numbers. Paths up to
-//! 100 bytes use the name field; longer paths, up to 255 bytes, are split at a
-//! `/` into prefix and name. Content is padded to a 512-byte boundary and the
+//! 100 bytes use the name field. A longer path is written only when a `/` splits
+//! it into a prefix of at most 155 bytes and a remainder of at most 100 bytes;
+//! any other path is refused. Content is padded to a 512-byte boundary and the
 //! archive ends with two zero blocks. `tar_sha256` is SHA-256 over those bytes.
 //!
 //! # Leading member
@@ -70,18 +71,22 @@ mod scanned;
 #[cfg(test)]
 mod tests;
 
-use std::io::{self, Write};
+use std::io;
+#[cfg(test)]
+use std::io::Write;
 use std::path::Path;
 
 use cap_std::fs::Dir;
 
-pub(crate) use archive::{LeadingMember, TreeArchiveIdentity};
+pub(crate) use archive::LeadingMember;
+#[cfg(test)]
+pub(crate) use archive::TreeArchiveIdentity;
 pub(crate) use copy::copy_tree;
 pub use error::{PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind};
-pub(crate) use extract::{
-    ExtractedTree, LeadingSpec, extract_archive, extract_archive_expecting,
-    extract_archive_with_leading, read_leading_member,
-};
+#[cfg(test)]
+pub(crate) use extract::{ExtractedTree, extract_archive, extract_archive_expecting};
+pub(crate) use extract::{LeadingSpec, extract_archive_with_leading, read_leading_member};
+#[cfg(test)]
 pub(crate) use path::{EntryKind, TreeEntry};
 pub(crate) use scanned::ScannedTree;
 
@@ -181,6 +186,10 @@ pub(super) fn digest_directory(
 ///
 /// Returns the archive digest, the canonical tree digest, and the entry
 /// count. Both digests are computed from the same bytes that were read.
+///
+/// Production callers hold a [`ScannedTree`] and write through it; this is the
+/// one-call form the tests use.
+#[cfg(test)]
 pub(crate) fn write_archive<W: Write>(
     root: &Path,
     limits: &TreeLimits,

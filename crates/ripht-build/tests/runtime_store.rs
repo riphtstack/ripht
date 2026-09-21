@@ -725,6 +725,115 @@ fn a_non_activating_transaction_that_declares_a_switch_is_retained() {
 }
 
 #[test]
+fn a_transaction_that_recorded_nothing_is_discarded_and_blocks_no_command() {
+    // The writer creates `transactions/.txn-*`, then `intent.json`, then writes
+    // it. A kill between those steps leaves an empty directory or an empty file.
+    for (label, intent) in [
+        ("empty-directory", None),
+        ("empty-intent", Some(Vec::new())),
+    ] {
+        let scratch = TestDirectory::new(label);
+        let root = scratch.path().join("store");
+        let store = store(&root);
+        let current = install_current(&store, &source(&scratch, "kept"));
+        let interrupted = |name: &str| {
+            let transaction = root.join("transactions").join(name);
+
+            fs::create_dir(&transaction).unwrap();
+
+            if let Some(bytes) = &intent {
+                fs::write(transaction.join("intent.json"), bytes).unwrap();
+            }
+
+            transaction
+        };
+
+        let transaction = interrupted(".txn-1-1");
+
+        assert_eq!(
+            store
+                .list(RuntimeVerification::Structural)
+                .unwrap()
+                .pending_transactions,
+            1,
+            "{label}"
+        );
+
+        store.gc(RuntimeGcOptions::default()).unwrap();
+
+        assert!(!transaction.exists(), "{label}: gc left the transaction");
+
+        let transaction = interrupted(".txn-1-2");
+        let outcome = store.select(&selector(&current)).unwrap();
+
+        assert_eq!(
+            outcome.disposition,
+            RuntimeSelectDisposition::AlreadyCurrent,
+            "{label}"
+        );
+        assert!(!transaction.exists(), "{label}: use left the transaction");
+
+        let transaction = interrupted(".txn-1-3");
+        let installed = install_unselected(&store, &source(&scratch, "second"));
+
+        assert_ne!(installed, current, "{label}");
+        assert!(
+            !transaction.exists(),
+            "{label}: install left the transaction"
+        );
+        assert_eq!(
+            store
+                .list(RuntimeVerification::Structural)
+                .unwrap()
+                .pending_transactions,
+            0,
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
+    for (label, intent, extra) in [
+        ("torn-intent", Some(&b"{\"schema_ver"[..]), None),
+        ("one-byte-intent", Some(&b"{"[..]), None),
+        ("empty-intent-with-stage", Some(&b""[..]), Some("stage")),
+        ("stage-without-intent", None, Some("stage")),
+    ] {
+        let scratch = TestDirectory::new(label);
+        let root = scratch.path().join("store");
+        let store = store(&root);
+
+        install_current(&store, &source(&scratch, "kept"));
+
+        let transaction = root.join("transactions/.txn-1-1");
+
+        fs::create_dir(&transaction).unwrap();
+
+        if let Some(bytes) = intent {
+            fs::write(transaction.join("intent.json"), bytes).unwrap();
+        }
+
+        if let Some(name) = extra {
+            fs::create_dir(transaction.join(name)).unwrap();
+        }
+
+        let error = store.gc(RuntimeGcOptions::default()).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                RuntimeStoreError::Storage(
+                    RuntimePublicationStoreError::TransactionRetained { .. }
+                )
+            ),
+            "{label}: {error:?}"
+        );
+        assert!(transaction.is_dir(), "{label}");
+    }
+}
+
+#[test]
 fn schema_one_intents_are_still_recovered_as_activating() {
     let scratch = TestDirectory::new("schema-one");
     let root = scratch.path().join("store");
@@ -946,6 +1055,46 @@ fn the_validator_rejects_structure_and_the_listing_reports_it() {
 }
 
 #[test]
+fn a_dry_run_leaves_out_an_unfrozen_generation_a_publisher_may_be_finishing() {
+    let scratch = TestDirectory::new("dry-run-unfrozen");
+    let root = scratch.path().join("store");
+    let store = store(&root);
+    let current = install_current(&store, &source(&scratch, "current"));
+    let stale = install_unselected(&store, &source(&scratch, "stale"));
+    let unfrozen = "1".repeat(64);
+    let unfrozen_path = fabricate(&root, &unfrozen, "unfrozen");
+
+    fs::set_permissions(&unfrozen_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let preview = store.gc(RuntimeGcOptions { dry_run: true }).unwrap();
+
+    assert_eq!(preview.retired, std::slice::from_ref(&stale));
+    assert!(
+        preview
+            .kept
+            .iter()
+            .all(|kept| kept.generation.as_str() != unfrozen)
+    );
+    assert!(unfrozen_path.is_dir());
+
+    let report = store.gc(RuntimeGcOptions::default()).unwrap();
+    let mut retired = report
+        .retired
+        .iter()
+        .map(|generation| generation.as_str().to_owned())
+        .collect::<Vec<_>>();
+
+    retired.sort();
+
+    let mut expected = vec![stale.as_str().to_owned(), unfrozen];
+
+    expected.sort();
+
+    assert_eq!(retired, expected);
+    assert!(root.join("generations").join(current.as_str()).is_dir());
+}
+
+#[test]
 fn unfrozen_and_damaged_entries_are_classified_and_never_selectable() {
     let scratch = TestDirectory::new("classify");
     let root = scratch.path().join("store");
@@ -1056,16 +1205,33 @@ fn a_tampered_current_is_recovered_through_lenient_select() {
 
 #[test]
 fn an_unusable_current_is_replaced_by_select_and_refuses_gc() {
-    for label in ["escaping-link", "regular-file"] {
+    for label in [
+        "escaping-link",
+        "regular-file",
+        "relative-link-outside-generations",
+        "relative-link-below-a-generation",
+    ] {
         let scratch = TestDirectory::new(label);
         let root = scratch.path().join("store");
         let store = store(&root);
         let healthy = install_unselected(&store, &source(&scratch, "healthy"));
 
-        if label == "escaping-link" {
-            std::os::unix::fs::symlink(scratch.path(), root.join("current")).unwrap();
-        } else {
-            fs::write(root.join("current"), b"not a link").unwrap();
+        match label {
+            "escaping-link" => {
+                std::os::unix::fs::symlink(scratch.path(), root.join("current")).unwrap();
+            }
+            "regular-file" => fs::write(root.join("current"), b"not a link").unwrap(),
+            "relative-link-outside-generations" => {
+                std::os::unix::fs::symlink(format!("other/{healthy}"), root.join("current"))
+                    .unwrap();
+            }
+            _ => {
+                std::os::unix::fs::symlink(
+                    format!("generations/{healthy}/prefix"),
+                    root.join("current"),
+                )
+                .unwrap();
+            }
         }
 
         let error = store.gc(RuntimeGcOptions::default()).unwrap_err();

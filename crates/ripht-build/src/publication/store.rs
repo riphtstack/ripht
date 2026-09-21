@@ -267,6 +267,13 @@ pub struct RuntimeGcOptions {
     /// resume pending transactions, and a transaction that would move `current`
     /// can change what a real collection keeps. [`RuntimeGcReport::pending_transactions`]
     /// counts them.
+    ///
+    /// Without the publisher lock, a generation that is not yet frozen may be one
+    /// a publisher is finishing, so a dry run leaves it out of the report instead
+    /// of listing it as retired. To tell whether each remaining generation is in
+    /// use, a dry run takes and at once releases an exclusive `flock` on its
+    /// directory; a lease acquired in that instant sees the lock, waits, and
+    /// retries.
     pub dry_run: bool,
 }
 
@@ -377,6 +384,23 @@ impl GenerationLease {
     /// The leased generation directory.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+#[cfg(all(test, unix))]
+impl GenerationLease {
+    /// The inode the lock is held on.
+    pub(super) fn locked_inode(&self) -> u64 {
+        use std::os::unix::fs::MetadataExt;
+
+        self._lock.metadata().unwrap().ino()
+    }
+
+    /// The descriptor that carries the lock.
+    pub(super) fn descriptor(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
+
+        self._lock.as_raw_fd()
     }
 }
 
@@ -511,11 +535,10 @@ pub enum RuntimeStoreError<E> {
 ///
 /// The store computes each generation's id itself: the canonical tree digest
 /// (`tree_sha256`) of the complete tree, lowercase hex. The caller's validator
-/// checks structure only and returns nothing. Generations published earlier
-/// through [`RuntimeGenerationPublisher`], whose validator returned the
-/// identity, may carry a different id. Consumer's
-/// `generation_tree_sha256` is one such id: it omits directories and the
-/// executable bit. [`RuntimeStore::list`] and [`RuntimeStore::show`] with
+/// checks structure only and returns nothing. A generation published through
+/// [`RuntimeGenerationPublisher`] with an identity-returning validator may carry
+/// a different id, because the publisher takes whatever identity the validator
+/// returns. [`RuntimeStore::list`] and [`RuntimeStore::show`] with
 /// [`RuntimeVerification::Full`] report the disagreement as
 /// [`RuntimeGenerationVerification::IdentityMismatch`], and
 /// [`RuntimeStore::select`] refuses such a generation.

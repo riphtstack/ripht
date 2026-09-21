@@ -18,13 +18,16 @@ use ripht_runtime_manifest::{
 };
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tempfile::TempDir;
+
+mod support;
+
+use support::{TempDirectory, tempdir};
 
 const PHP_VERSION: &str = "8.5.10";
 const PROVIDER_VERSION: &str = "3.0.0-alpha1+ripht.1";
 
 struct BuildFixture {
-    root: TempDir,
+    root: TempDirectory,
     workspace: PathBuf,
     provider: StaticPhpCliProvider,
     recipe: RuntimeRecipe,
@@ -32,7 +35,7 @@ struct BuildFixture {
 
 impl BuildFixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        let root = tempdir().unwrap();
         let workspace = root.path().join("workspace");
         let buildroot = workspace.join("buildroot");
         let downloads = workspace.join("downloads");

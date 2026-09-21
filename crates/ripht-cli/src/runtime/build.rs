@@ -7,6 +7,8 @@
 
 use std::error::Error;
 use std::fs;
+#[cfg(feature = "test-support")]
+use std::path::Path;
 use std::time::Duration;
 
 use ripht::advanced::build::{
@@ -70,35 +72,56 @@ impl Session {
         })
     }
 
-    /// Opens the provider executable against the pin the caller named, or the
-    /// reviewed pin for this host.
+    /// Opens the provider executable against the pin it must match.
     fn open_provider(&self, args: &BuildArgs) -> Result<StaticPhpCliProvider, Box<dyn Error>> {
         let invalid = |message: String| self.input_failure("provider_invalid", message);
-        let pin = match &args.provider_pin {
-            Some(path) => {
-                let text = fs::read_to_string(path).map_err(|error| {
-                    invalid(format!(
-                        "cannot read provider pin {}: {error}",
-                        path.display()
-                    ))
-                })?;
 
-                serde_json::from_str::<ProviderPin>(&text).map_err(|error| {
-                    invalid(format!("invalid provider pin {}: {error}", path.display()))
-                })?
-            }
-            None => {
-                let target = static_php_cli_execution_target()
-                    .map_err(|error| invalid(error.to_string()))?;
+        StaticPhpCliProvider::open(&args.provider, self.provider_pin(args)?)
+            .map_err(|error| invalid(error.to_string()))
+    }
 
-                reviewed_static_php_cli_provider(&target)
-                    .map_err(|error| invalid(error.to_string()))?
-                    .pin()
-                    .clone()
-            }
-        };
+    /// The pin the provider must match: the reviewed pin for this host.
+    ///
+    /// A build with the `test-support` feature accepts `--provider-pin`, which
+    /// replaces the reviewed pin so tests can use a fixture provider. No other
+    /// build has that flag, so an operator cannot substitute a pin.
+    #[cfg(feature = "test-support")]
+    fn provider_pin(&self, args: &BuildArgs) -> Result<ProviderPin, Box<dyn Error>> {
+        match &args.provider_pin {
+            Some(path) => self.read_pin_override(path),
+            None => self.reviewed_pin(),
+        }
+    }
 
-        StaticPhpCliProvider::open(&args.provider, pin).map_err(|error| invalid(error.to_string()))
+    #[cfg(not(feature = "test-support"))]
+    fn provider_pin(&self, _args: &BuildArgs) -> Result<ProviderPin, Box<dyn Error>> {
+        self.reviewed_pin()
+    }
+
+    /// The pin the maintainers reviewed for this host's execution target.
+    fn reviewed_pin(&self) -> Result<ProviderPin, Box<dyn Error>> {
+        let invalid = |message: String| self.input_failure("provider_invalid", message);
+        let target =
+            static_php_cli_execution_target().map_err(|error| invalid(error.to_string()))?;
+
+        Ok(reviewed_static_php_cli_provider(&target)
+            .map_err(|error| invalid(error.to_string()))?
+            .pin()
+            .clone())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn read_pin_override(&self, path: &Path) -> Result<ProviderPin, Box<dyn Error>> {
+        let invalid = |message: String| self.input_failure("provider_invalid", message);
+        let text = fs::read_to_string(path).map_err(|error| {
+            invalid(format!(
+                "cannot read provider pin {}: {error}",
+                path.display()
+            ))
+        })?;
+
+        serde_json::from_str::<ProviderPin>(&text)
+            .map_err(|error| invalid(format!("invalid provider pin {}: {error}", path.display())))
     }
 
     /// Captures the compiler and SDK identity the recipe's target needs.

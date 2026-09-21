@@ -531,8 +531,14 @@ digest, file count, entrypoint, required PHP extensions). The bundle identity is
 the SHA-256 of the archive bytes. It is unrelated to `ripht::RuntimeBundle`,
 which is a validated PHP runtime generation. `ApplicationCache` extracts a bundle
 into `<cache root>/<identity>` under a private stage and a no-replace rename, so
-concurrent and killed extractors never publish a partial tree. Only regular files
-and directories with ASCII names and paths of at most 255 bytes are bundled; the
+concurrent and killed extractors never publish a partial tree. The cache root is
+private to one user: it is created with mode `0700`, refused when another user
+owns it or group or others can write to it, and a cache hit is refused unless the
+entry is a directory that user owns and others cannot write, because a hit is
+served by name. Only regular files
+and directories with ASCII names are bundled, and a path over 100 bytes needs a `/`
+that leaves a prefix of at most 155 bytes and a remainder of at most 100 bytes (the
+ustar name and prefix fields), otherwise it is refused; the
 extracted directory is writable, so application state belongs elsewhere. Bundles
 are Unix only.
 
@@ -562,8 +568,11 @@ A build lock and a runtime profile record the extension closure the provider
 compiled as typed entries: the canonical name (`PhpExtensionName`), why it is
 present (`baseline`, `composer`, `explicit`, or `dependency` for an extension
 only another one needs), whether it is `builtin` (compiled from the PHP source
-tree) or `third_party` (compiled from its own digest-pinned artifact), and the
-version the provider recorded when it recorded one. After materializing a
+tree) or `third_party` (compiled from its own digest-pinned artifact), and a
+version. A `builtin` extension is one the provider output gives no artifact, and
+it is assigned the PHP version; that inference is unconfirmed for `swoole` and
+other PECL packages. A `third_party` extension takes the version the provider's
+download cache recorded for its artifact, when it recorded one. After materializing a
 prefix, the provider probe requires the runtime's loaded extensions to equal
 that closure plus the core extensions PHP registers itself.
 
@@ -644,7 +653,9 @@ ripht runtime gc --dry-run
   selector it shows the generation `current` names. A bare `ripht runtime` is
   `ripht runtime show`.
 - `gc [--dry-run]` deletes every generation that is neither `current` nor in
-  use; `--dry-run` reports what it would delete and changes nothing.
+  use; `--dry-run` reports what it would delete and changes nothing. A dry run
+  takes no publisher lock, so it leaves out a generation that is not yet frozen,
+  which a publisher may be finishing.
 
 A selector is a generation id or a unique prefix of at least 12 lowercase hex
 characters. `list --verify` and `show --verify` also run the structural check
@@ -740,10 +751,15 @@ run that already finished (`craft`, then `dump-license`). It takes:
 | `--worker PATH` | The worker executable the generation ships |
 | `--provider-output DIR` | The directory the run wrote: `buildroot/`, `downloads/`, `source/php-src/` |
 | `--license-export DIR` | The directory `dump-license` wrote |
-| `--provider PATH` | The Static PHP CLI executable that ran; its SHA-256 must equal the pin |
-| `--provider-pin FILE` | Optional `ProviderPin` JSON; the default is the reviewed pin for this host |
+| `--provider PATH` | The Static PHP CLI executable that ran; its SHA-256 must equal the reviewed pin for this host |
 | `--compiler PATH` | The C compiler the run used; on macOS its toolchain's `lib/clang/` sits beside its `bin/` |
 | `--sdk DIR` | The macOS SDK the run used; required for macOS runtimes and refused for Linux |
+
+`build` never executes `--provider`. It hashes the file and requires the digest to
+equal the reviewed pin for this host, which shows that the operator holds the
+reviewed executable and nothing about what the provider run did; the provider
+output is validated on its own. The pin cannot be replaced: the `--provider-pin`
+flag exists only in builds of `ripht-cli` with the `test-support` feature.
 
 Ripht does not produce a worker. A worker links the same `libphp.a` as the
 generation it ships in, and nothing in this workspace links a worker against a
@@ -770,8 +786,9 @@ same operation for a Rust caller.
 Reported failures carry these `--json` error codes: `recipe_invalid`,
 `provider_invalid`, `platform_invalid`, `worker_invalid`,
 `provider_output_invalid`, `prefix_invalid`, `license_invalid`,
-`runtime_build_failed`, and the store codes `store_failed`,
-`runtime_invalid`, and `runtime_tree_invalid`.
+`runtime_build_failed`, and the store codes `store_failed`, `store_busy` (another
+publisher holds the store's publication lock), `runtime_invalid`, and
+`runtime_tree_invalid`.
 
 ## Workspace map
 

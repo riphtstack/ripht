@@ -29,11 +29,7 @@ mod runtime_build;
 mod spc_license;
 mod spc_output;
 mod spc_prefix;
-// The archive writer and the extractor are consumed by `application_bundle`
-// and the tree digest and copy by `publication`; the rest is exercised by
-// its own tests.
 #[cfg(unix)]
-#[allow(dead_code, unused_imports)]
 mod tree_identity;
 
 pub use application_bundle::{

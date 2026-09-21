@@ -105,19 +105,32 @@ pub enum ApplicationBundleError {
         source: io::Error,
     },
 
-    /// Neither the preferred nor the fallback cache root is usable.
+    /// The cache root is not private to the effective user.
+    ///
+    /// The root must be owned by the effective user and writable by neither
+    /// group nor others. Another local user who can write into it could plant a
+    /// directory under a bundle identity.
     #[error(
-        "no usable cache root: {preferred} failed with {preferred_source}; {fallback} failed with {fallback_source}"
+        "cache root {path} is owned by uid {owner} with mode {mode:04o}; it must be owned by uid {effective_uid} and not writable by group or others"
     )]
+    CacheRootUntrusted {
+        /// The cache root.
+        path: PathBuf,
+        /// The user id that owns the directory.
+        owner: u32,
+        /// The permission bits of the directory.
+        mode: u32,
+        /// The effective user id of this process.
+        effective_uid: u32,
+    },
+
+    /// Neither the preferred nor the fallback cache root is usable.
+    #[error("no usable cache root: {preferred}; {fallback}")]
     NoUsableCacheRoot {
-        /// The preferred cache root.
-        preferred: PathBuf,
         /// Why the preferred root failed.
-        preferred_source: io::Error,
-        /// The fallback cache root.
-        fallback: PathBuf,
+        preferred: Box<ApplicationBundleError>,
         /// Why the fallback root failed.
-        fallback_source: io::Error,
+        fallback: Box<ApplicationBundleError>,
     },
 
     /// A path in the cache where a bundle directory belongs is not a directory.
@@ -125,6 +138,24 @@ pub enum ApplicationBundleError {
     CacheEntryNotDirectory {
         /// The occupied path.
         path: PathBuf,
+    },
+
+    /// A bundle directory in the cache is not private to the effective user.
+    ///
+    /// A cache hit is trusted by name, so a directory that is owned by another
+    /// user, or that group or others can write, is refused instead of served.
+    #[error(
+        "cache entry {path} is owned by uid {owner} with mode {mode:04o}; it must be owned by uid {effective_uid} and not writable by group or others"
+    )]
+    CacheEntryUntrusted {
+        /// The bundle directory.
+        path: PathBuf,
+        /// The user id that owns the directory.
+        owner: u32,
+        /// The permission bits of the directory.
+        mode: u32,
+        /// The effective user id of this process.
+        effective_uid: u32,
     },
 
     /// An operation failed and its partial output could not be removed.

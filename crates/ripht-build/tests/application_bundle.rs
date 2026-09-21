@@ -8,7 +8,7 @@
 
 use std::fs::{self, File};
 use std::io::{self, Cursor, Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -130,6 +130,10 @@ fn golden_bundle(scratch: &TestDirectory) -> (Vec<u8>, ApplicationBundle) {
     write_golden_tree(&source);
 
     build(&builder(&source))
+}
+
+fn mode_of(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().mode() & 0o7777
 }
 
 fn cache(directory: &TestDirectory) -> ApplicationCache {
@@ -1097,6 +1101,148 @@ fn a_file_at_the_bundle_path_is_not_taken_for_a_bundle() {
         cache.extract(Cursor::new(&bytes)),
         Err(ApplicationBundleError::CacheEntryNotDirectory { .. })
     ));
+    assert_eq!(stage_names(&cache), Vec::<String>::new());
+}
+
+#[test]
+fn a_new_cache_root_is_private_to_its_creator() {
+    let scratch = TestDirectory::new("root-mode");
+    let cache = cache(&scratch);
+
+    assert_eq!(mode_of(cache.root()), 0o700);
+}
+
+#[test]
+fn a_group_writable_cache_root_is_refused() {
+    let scratch = TestDirectory::new("group-root");
+    let root = scratch.join("cache");
+
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o770)).unwrap();
+
+    let error = ApplicationCache::open(&root, LIMITS).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ApplicationBundleError::CacheRootUntrusted { mode: 0o770, .. }
+        ),
+        "{error}"
+    );
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o702)).unwrap();
+
+    assert!(matches!(
+        ApplicationCache::open(&root, LIMITS),
+        Err(ApplicationBundleError::CacheRootUntrusted { mode: 0o702, .. })
+    ));
+
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(ApplicationCache::open(&root, LIMITS).is_ok());
+}
+
+#[test]
+fn a_cache_root_owned_by_another_user_is_refused() {
+    let scratch = TestDirectory::new("foreign-root");
+    let effective = fs::metadata(&scratch.path).unwrap().uid();
+    let root_directory = Path::new("/");
+
+    if fs::metadata(root_directory).unwrap().uid() == effective {
+        // The file system root belongs to this user, so no directory that
+        // another user owns is reachable without privileges.
+        return;
+    }
+
+    let error = ApplicationCache::open(root_directory, LIMITS).unwrap_err();
+
+    assert!(
+        matches!(
+            error,
+            ApplicationBundleError::CacheRootUntrusted { owner, effective_uid, .. }
+                if owner != effective && effective_uid == effective
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn an_untrusted_preferred_root_falls_back_and_reports_both_when_none_is_usable() {
+    let scratch = TestDirectory::new("untrusted-fallback");
+    let group_writable = scratch.join("shared");
+
+    fs::create_dir(&group_writable).unwrap();
+    fs::set_permissions(&group_writable, fs::Permissions::from_mode(0o775)).unwrap();
+
+    let fallback = scratch.join("private");
+    let cache = ApplicationCache::open_with_fallback(&group_writable, &fallback, LIMITS).unwrap();
+
+    assert_eq!(cache.root(), fallback);
+
+    let error =
+        ApplicationCache::open_with_fallback(&group_writable, &group_writable, LIMITS).unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            ApplicationBundleError::NoUsableCacheRoot { preferred, fallback }
+                if matches!(**preferred, ApplicationBundleError::CacheRootUntrusted { .. })
+                    && matches!(**fallback, ApplicationBundleError::CacheRootUntrusted { .. })
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_group_or_other_writable_entry_is_refused_on_a_cache_hit() {
+    let scratch = TestDirectory::new("writable-entry");
+    let (bytes, bundle) = golden_bundle(&scratch);
+    let cache = cache(&scratch);
+    let application = cache.extract(Cursor::new(&bytes)).unwrap();
+
+    for mode in [0o775, 0o757, 0o777] {
+        fs::set_permissions(application.root(), fs::Permissions::from_mode(mode)).unwrap();
+
+        let error = cache
+            .extract_expecting(bundle.id(), Cursor::new(Vec::new()))
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                ApplicationBundleError::CacheEntryUntrusted { mode: reported, .. }
+                    if reported == mode
+            ),
+            "{mode:o}: {error}"
+        );
+    }
+
+    fs::set_permissions(application.root(), fs::Permissions::from_mode(0o755)).unwrap();
+
+    let hit = cache
+        .extract_expecting(bundle.id(), Cursor::new(Vec::new()))
+        .unwrap();
+
+    assert_eq!(hit.disposition(), ExtractionDisposition::Reused);
+}
+
+#[test]
+fn a_planted_entry_is_refused_when_the_extractor_loses_the_publication_race() {
+    let scratch = TestDirectory::new("planted-loser");
+    let (bytes, bundle) = golden_bundle(&scratch);
+    let cache = cache(&scratch);
+    let planted = cache.path_of(bundle.id());
+
+    fs::create_dir(&planted).unwrap();
+    fs::write(planted.join("placeholder"), b"x").unwrap();
+    fs::set_permissions(&planted, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let error = cache.extract(Cursor::new(&bytes)).unwrap_err();
+
+    assert!(
+        matches!(error, ApplicationBundleError::CacheEntryUntrusted { .. }),
+        "{error}"
+    );
     assert_eq!(stage_names(&cache), Vec::<String>::new());
 }
 

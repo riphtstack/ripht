@@ -18,23 +18,38 @@ use sha2::{Digest, Sha256};
 
 use super::error::ApplicationBundleError;
 use super::id::ApplicationBundleId;
+use super::trust::require_trusted_root;
 
 const STAGE_PREFIX: &str = ".stage-";
 const LOCK_SUFFIX: &str = ".lock";
 const STAGE_MODE: u32 = 0o755;
+const ROOT_MODE: u32 = 0o700;
 const LOCK_MODE: u32 = 0o600;
 const CREATE_ATTEMPTS: usize = 16;
 
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Creates `root` when absent and proves it accepts new files.
-pub(super) fn prepare_root(root: &Path) -> io::Result<()> {
-    fs::create_dir_all(root)?;
+/// Creates `root` with mode `0700` when absent, requires it to be private to
+/// the effective user, and proves it accepts new files.
+pub(super) fn prepare_root(root: &Path) -> Result<(), ApplicationBundleError> {
+    let root_error = |source: io::Error| ApplicationBundleError::CacheRoot {
+        path: root.to_path_buf(),
+        source,
+    };
+
+    DirBuilder::new()
+        .recursive(true)
+        .mode(ROOT_MODE)
+        .create(root)
+        .map_err(root_error)?;
+
+    require_trusted_root(root)?;
 
     tempfile::Builder::new()
         .prefix(".probe-")
         .tempfile_in(root)
         .map(drop)
+        .map_err(root_error)
 }
 
 /// A private extraction directory and the lock that marks it live.

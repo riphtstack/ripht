@@ -3,8 +3,10 @@
 //! The public documentation lives on [`ApplicationBundle`] (archive layout,
 //! identity, refusals) and [`ApplicationCache`] (extraction protocol, limits).
 //! This module owns the bundle values and errors; `stage` holds the stage
-//! directories, their sidecar locks, and the sweep; the canonical tree digest,
-//! ustar writer, and hostile-safe extractor come from `tree_identity`.
+//! directories, their sidecar locks, and the sweep; `trust` decides whether the
+//! cache root and its entries are private to the effective user; the canonical
+//! tree digest, ustar writer, and hostile-safe extractor come from
+//! `tree_identity`.
 
 mod builder;
 mod cache;
@@ -13,6 +15,8 @@ mod id;
 mod manifest;
 #[cfg(unix)]
 mod stage;
+#[cfg(unix)]
+mod trust;
 
 pub use builder::ApplicationBundleBuilder;
 pub use cache::{ApplicationCache, ExtractedApplication, ExtractionDisposition};
@@ -38,9 +42,11 @@ pub use manifest::{APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, Appli
 /// size 0, mode `0755`) and every file is `typeflag '0'` with mode `0755` when
 /// any execute bit is set and `0644` otherwise. Every header carries uid 0,
 /// gid 0, mtime 0, empty uname and gname, and zero device numbers. A path of at
-/// most 100 bytes uses the name field; a longer path, up to 255 bytes, is split
-/// at a `/` into prefix and name. Content is padded to a 512-byte boundary and
-/// the archive ends with two zero blocks.
+/// most 100 bytes uses the name field. A longer path is written only when a `/`
+/// splits it into a prefix of at most 155 bytes and a remainder of at most 100
+/// bytes; a path with no such `/`, including any path with a component longer
+/// than 100 bytes, is refused. Content is padded to a 512-byte boundary and the
+/// archive ends with two zero blocks.
 ///
 /// Two builds of the same tree and description are byte-identical whatever
 /// order the files were created in and whatever their timestamps, owners, or
@@ -96,9 +102,9 @@ pub use manifest::{APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, Appli
 /// - Every path component must be ASCII. Other names are refused because no
 ///   Unicode normalization is available to detect names that differ only by
 ///   normalization form.
-/// - A path longer than 255 bytes cannot be written as a ustar header and is
-///   refused. Long names are not encoded as PAX records because the archive
-///   identity depends on the header format.
+/// - A path that does not fit the ustar name and prefix fields, as described in
+///   the archive layout above, is refused. Long names are not encoded as PAX
+///   records because the archive identity depends on the header format.
 ///
 /// The [`ApplicationBundleLimits`] passed to the builder and the cache bound
 /// entry count, path depth, file size, and total size.

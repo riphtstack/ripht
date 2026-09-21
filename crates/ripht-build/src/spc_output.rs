@@ -360,8 +360,10 @@ fn validate_php_target(
 
 /// Joins the selected closure with the artifacts and versions the provider resolved.
 ///
-/// A package with no artifact of its own is compiled from the PHP source tree and
-/// takes the PHP version. A package with an artifact is third-party: it takes the
+/// A package with no artifact of its own is inferred to be compiled from the PHP
+/// source tree, and is assigned the PHP version: nothing in the provider output
+/// states that, and the inference is unconfirmed for `swoole` and other PECL
+/// packages. A package with an artifact is third-party: it takes the
 /// artifact's digest and location from the resolved artifacts, and the version the
 /// download cache recorded for that artifact when the cache recorded one.
 fn build_extension_closure(

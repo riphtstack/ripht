@@ -31,11 +31,13 @@ use cap_std::fs::Dir;
 use super::lease::{is_not_found, require_local};
 use super::publishing::{identity_validator, publication_error};
 use super::reader::{
-    RETIRED_PREFIX, count_transactions, open_optional_child, open_root, read_pointer_view,
+    RETIRED_PREFIX, classify_generation, count_transactions, open_optional_child, open_root,
+    read_pointer_view,
 };
 use super::store::{
     RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
-    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeStoreError,
+    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeGenerationState,
+    RuntimeStoreError,
 };
 use super::{
     Acquisition, CurrentPointer, GENERATIONS_DIRECTORY, RuntimeGenerationId,
@@ -201,7 +203,7 @@ where
                 generation: id,
                 reason,
             }),
-            Collection::Vanished => {}
+            Collection::Vanished | Collection::InFlight => {}
         }
     }
 
@@ -214,6 +216,9 @@ enum Collection {
     Retired,
     Kept(RuntimeGcKeepReason),
     Vanished,
+
+    /// Not reported: a dry run found the generation unfrozen.
+    InFlight,
 }
 
 fn collect_generation(
@@ -233,6 +238,19 @@ fn collect_generation(
         }
         Err(error) => return Err(error),
     };
+
+    // A dry run holds no publisher lock, so an unfrozen generation may be one a
+    // publisher is finishing right now. A real collection holds the lock, and no
+    // publisher can be mid-publication, so it does not skip these.
+    if dry_run
+        && matches!(
+            classify_generation(generations, name, &path)?,
+            Some(RuntimeGenerationState::Publishing)
+        )
+    {
+        return Ok(Collection::InFlight);
+    }
+
     let lock = directory
         .try_clone()
         .map(Dir::into_std_file)

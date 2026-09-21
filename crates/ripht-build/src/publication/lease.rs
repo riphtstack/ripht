@@ -235,8 +235,6 @@ fn locks_entry(
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
-
     use super::*;
 
     fn set_up_store(names: &[&str]) -> (tempfile::TempDir, Dir) {
@@ -249,22 +247,6 @@ mod tests {
         let root = Dir::open_ambient_dir(directory.path(), cap_std::ambient_authority()).unwrap();
 
         (directory, root)
-    }
-
-    #[test]
-    fn a_lock_descriptor_does_not_survive_exec() {
-        let (directory, _) = set_up_store(&["a"]);
-        let file = File::open(directory.path().join("generations/a")).unwrap();
-        let cloned = file.try_clone().unwrap();
-
-        for descriptor in [file.as_raw_fd(), cloned.as_raw_fd()] {
-            // SAFETY: `descriptor` is open for the duration of this call, and
-            // `F_GETFD` reads a flag without changing the descriptor.
-            let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-
-            assert!(flags >= 0);
-            assert_ne!(flags & libc::FD_CLOEXEC, 0);
-        }
     }
 
     #[test]

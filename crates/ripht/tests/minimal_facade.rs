@@ -390,13 +390,55 @@ fn runtime_store_types_are_available_from_the_facade() {
     let _ = accepts_store;
 }
 
+/// A scratch directory that can be removed after it held a frozen generation.
+///
+/// A published generation is read-only, so `TempDir` alone leaves it behind.
+/// Drop restores write access to every directory first.
+#[cfg(all(feature = "build", unix))]
+struct ScratchWithFrozenTree(tempfile::TempDir);
+
+#[cfg(all(feature = "build", unix))]
+impl ScratchWithFrozenTree {
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+}
+
+#[cfg(all(feature = "build", unix))]
+impl Drop for ScratchWithFrozenTree {
+    fn drop(&mut self) {
+        fn thaw(path: &std::path::Path) -> std::io::Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+
+            let metadata = std::fs::symlink_metadata(path)?;
+
+            if !metadata.is_dir() {
+                return Ok(());
+            }
+
+            let mut permissions = metadata.permissions();
+
+            permissions.set_mode(permissions.mode() | 0o700);
+            std::fs::set_permissions(path, permissions)?;
+
+            for entry in std::fs::read_dir(path)? {
+                thaw(&entry?.path())?;
+            }
+
+            Ok(())
+        }
+
+        let _ = thaw(self.0.path());
+    }
+}
+
 #[cfg(all(feature = "build", unix))]
 #[test]
 fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
     use ripht::advanced::build::{RuntimeStore, RuntimeVerification};
     use ripht::build::{RuntimeCurrentPointer, RuntimeGenerationSelector};
 
-    let scratch = tempfile::tempdir().expect("scratch");
+    let scratch = ScratchWithFrozenTree(tempfile::tempdir().expect("scratch"));
     let source = scratch.path().join("runtime");
 
     std::fs::create_dir_all(source.join("prefix")).expect("source tree");

@@ -1,4 +1,4 @@
-Select the runtime generation that `current` names
+Point `current` at a runtime generation
 
 Usage: ripht runtime use [OPTIONS] <SELECTOR>
 

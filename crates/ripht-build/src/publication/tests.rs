@@ -316,6 +316,103 @@ fn a_lease_rejects_a_directory_that_was_renamed_after_it_was_locked() {
     );
 }
 
+/// A generation that is retired and published again between opening its
+/// directory and locking it leaves the lock on the retired inode. The lease must
+/// notice and lock the directory that `current` now names.
+#[test]
+fn a_lease_locks_the_inode_of_the_directory_current_names_now() {
+    use std::os::unix::fs::MetadataExt;
+
+    let scratch = Scratch::new("lease-reinstalled");
+    let store = open(&scratch.root());
+    let source = scratch.source("x");
+    let x = install(&store, &source, true);
+    let other = install(&store, &scratch.source("y"), false);
+    let mut steps = Vec::new();
+    let mut churned = false;
+    let lease = lease::acquire::<io::Error>(&scratch.root(), &mut |step| {
+        steps.push(step);
+
+        if step == LeaseStep::Opened && !churned {
+            churned = true;
+            store.select(&selector(&other)).unwrap();
+
+            let report = store.gc(RuntimeGcOptions::default()).unwrap();
+
+            assert_eq!(report.retired, std::slice::from_ref(&x));
+            assert_eq!(install(&store, &source, false), x);
+            store.select(&selector(&x)).unwrap();
+        }
+    })
+    .unwrap();
+    let published = scratch.root().join("generations").join(x.as_str());
+
+    assert_eq!(lease.generation(), &x);
+    assert_eq!(
+        lease.locked_inode(),
+        fs::metadata(&published).unwrap().ino()
+    );
+    assert_eq!(
+        steps,
+        [
+            LeaseStep::Opened,
+            LeaseStep::Locked,
+            LeaseStep::Opened,
+            LeaseStep::Locked
+        ]
+    );
+
+    let collector = File::open(&published).unwrap();
+
+    assert!(matches!(
+        collector.try_lock(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+}
+
+/// The descriptors that carry a lock are close-on-exec, so a worker started by
+/// the leasing process does not inherit it. Both come from a capability-based
+/// directory handle, so the check runs on those, not on a standard `File`.
+#[test]
+fn the_descriptors_that_carry_locks_are_close_on_exec() {
+    fn assert_close_on_exec(descriptor: std::os::fd::RawFd) {
+        // SAFETY: `descriptor` belongs to a value that is alive for this call,
+        // and `F_GETFD` reads a flag without changing the descriptor.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+
+        assert!(flags >= 0);
+        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+    }
+
+    let scratch = Scratch::new("lease-cloexec");
+    let store = open(&scratch.root());
+    let only = install(&store, &scratch.source("only"), true);
+    let lease = lease::acquire_current::<io::Error>(&scratch.root()).unwrap();
+
+    assert_close_on_exec(lease.descriptor());
+
+    let root = scratch.root();
+    let root_dir = cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+    let generations_path = root.join("generations");
+    let generations =
+        super::open_child_directory(&root_dir, "generations".as_ref(), &generations_path).unwrap();
+
+    match lease::lock_shared(
+        &generations,
+        only.as_str().as_ref(),
+        &generations_path.join(only.as_str()),
+    )
+    .unwrap()
+    {
+        lease::SharedLock::Held(file) => {
+            use std::os::fd::AsRawFd;
+
+            assert_close_on_exec(file.as_raw_fd());
+        }
+        _ => panic!("the generation is not locked by anyone else"),
+    }
+}
+
 #[test]
 fn a_lease_retries_while_a_collector_holds_the_directory() {
     let scratch = Scratch::new("lease-retry");

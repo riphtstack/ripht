@@ -127,6 +127,30 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   lease. `RuntimeBundleError::Lease` replaces `InvalidCurrentTarget`,
   `CurrentEscapesStore`, and `InvalidCurrentLayout`.
 
+- Typed extension records. The runtime profile records the extensions the
+  provider compiled into the static runtime as `BuiltExtension` values: a
+  `PhpExtensionName`, an `ExtensionOrigin` (`Builtin` when the extension is
+  compiled from the PHP source tree, `ThirdParty` when it has its own
+  digest-pinned `ExtensionArtifact`), why it is present (`ExtensionSource`,
+  which gains a `Dependency` variant for an extension only another one needs),
+  and a version. New exports: `PhpExtensionName`, `PhpExtensionNameError`,
+  `BuiltExtension`, `BuiltExtensions`, `ExtensionOrigin`, and
+  `ExtensionArtifact`. `PhpExtensionName` is the one validated spelling of an
+  extension name and replaces the extension-name validators the profile and the
+  provider reader each carried. It implements `Borrow<str>`, so a
+  `BTreeSet<PhpExtensionName>` answers `contains("swoole")`.
+- Breaking, alpha: `RuntimeProfileMetadata::extensions()` returns
+  `&BuiltExtensions` where it returned `&ResolvedExtensions`, and
+  `ResolvedExtension::name()` returns `&PhpExtensionName` where it returned
+  `&str`. `CanonicalExtensionNameError` is no longer exported, and
+  `normalize_extension_name` is private to `ripht-runtime-manifest`; construct a
+  `PhpExtensionName` and handle `PhpExtensionNameError` instead.
+- `RUNTIME_PROFILE_METADATA_SCHEMA_VERSION` is 5 (was 4) and the build lock
+  schema, `RESOLVED_BUILD_LOCK_SCHEMA_VERSION` in `ripht-build`, is 4 (was 3).
+  A profile or lock of another schema version is refused with
+  `UnsupportedSchemaVersion`, and every profile and lock digest changes, so a
+  runtime built before the bump is rebuilt rather than migrated.
+
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha
 and may change before a stable release.

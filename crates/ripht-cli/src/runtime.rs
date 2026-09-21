@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use ripht::advanced::build::{
-    RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeStore,
-    RuntimeStoreError, RuntimeVerification,
+    RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome,
+    RuntimePublicationStoreError, RuntimeStore, RuntimeStoreError, RuntimeVerification,
 };
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::build::{
@@ -60,7 +60,7 @@ enum RuntimeCommand {
     Install(InstallArgs),
     /// Build a runtime generation from a recipe and a finished provider run.
     Build(BuildArgs),
-    /// Select the runtime generation that `current` names.
+    /// Point `current` at a runtime generation.
     Use(UseArgs),
     /// Show one runtime generation, by default the current one.
     Show(ShowArgs),
@@ -105,9 +105,11 @@ struct InstallArgs {
 The recipe is the canonical runtime recipe JSON that `RuntimeRecipe::to_json` \
 writes; every generation holds one as ripht-recipe.json. The worker is any \
 executable file: Ripht does not produce one, and the command checks that it is \
-a non-empty executable, not that it links the generation's own libphp.a. The \
-provider's pin defaults to the reviewed pin for this host; --provider-pin \
-replaces it.
+a non-empty executable, not that it links the generation's own libphp.a.
+
+The provider is never executed. Its SHA-256 must equal the reviewed pin for \
+this host, which shows that you hold the reviewed executable and nothing about \
+what the provider run did; the provider output is validated on its own.
 
 Nothing is selected: build publishes the generation, then `ripht runtime use` \
 selects it. Building the same inputs again reports the existing generation. The \
@@ -129,8 +131,11 @@ struct BuildArgs {
     /// The Static PHP CLI executable that ran.
     #[arg(long, value_name = "PATH", help_heading = "Provider run")]
     provider: PathBuf,
-    /// Provider pin JSON, replacing the reviewed pin for this host.
-    #[arg(long, value_name = "FILE", help_heading = "Provider run")]
+    /// Provider pin JSON that replaces the reviewed pin; exists only in builds
+    /// with the `test-support` feature and is hidden from help so the help
+    /// text is the same in every build.
+    #[cfg(feature = "test-support")]
+    #[arg(long, value_name = "FILE", hide = true)]
     provider_pin: Option<PathBuf>,
     /// C compiler the provider run used.
     #[arg(long, value_name = "PATH", help_heading = "Provider run")]
@@ -207,23 +212,20 @@ impl Session {
         runtime_store: Option<PathBuf>,
         config_file: Option<&Path>,
     ) -> Result<Self, Box<dyn Error>> {
+        let invalid_config =
+            |message: String| command_error(json, label, "config_invalid", Some("config"), message);
+        let app_root = std::env::current_dir().map_err(|error| {
+            invalid_config(format!("cannot read the working directory: {error}"))
+        })?;
         let config = resolve_config(
-            &std::env::current_dir()?,
+            &app_root,
             config_file,
             ConfigOverrides {
                 runtime_store,
                 ..ConfigOverrides::default()
             },
         )
-        .map_err(|error| {
-            command_error(
-                json,
-                label,
-                "config_invalid",
-                Some("config"),
-                error.to_string(),
-            )
-        })?;
+        .map_err(|error| invalid_config(error.to_string()))?;
         let validator: Validator = load_bundle;
         let store = RuntimeStore::open(config.runtime_store_path(), validator)
             .map_err(|error| store_failure(json, label, &error))?;
@@ -459,6 +461,9 @@ fn failed_verification(entry: &RuntimeGenerationEntry) -> bool {
 /// Renders a store failure as the command's error, with a stable code.
 fn store_failure(json: bool, label: &'static str, error: &StoreError) -> Box<dyn Error> {
     let (code, message) = match error {
+        RuntimeStoreError::Storage(RuntimePublicationStoreError::PublisherBusy { .. }) => {
+            ("store_busy", error.to_string())
+        }
         RuntimeStoreError::Storage(_) => ("store_failed", error.to_string()),
         RuntimeStoreError::Validation { .. } => ("runtime_invalid", error.to_string()),
         #[cfg(unix)]

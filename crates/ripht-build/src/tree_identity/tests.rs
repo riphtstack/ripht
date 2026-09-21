@@ -1508,6 +1508,80 @@ impl Read for FailingReader {
     }
 }
 
+/// A header for a record of `size` bytes, followed by that many bytes that are
+/// never held in memory here.
+fn giant_record(typeflag: u8, size: u64) -> impl Read {
+    let header = encode_header(&HeaderSpec {
+        path: b"././@LongLink",
+        typeflag,
+        mode: 0o644,
+        size,
+        linkname: b"",
+    })
+    .unwrap();
+
+    Cursor::new(header.to_vec()).chain(io::repeat(b'a').take(size))
+}
+
+const SMALL_LIMITS: TreeLimits = TreeLimits {
+    max_entries: 4,
+    max_depth: 8,
+    max_file_bytes: 1024,
+    max_total_bytes: 1024,
+};
+
+#[test]
+fn a_giant_long_name_or_extended_header_record_is_capped_before_it_is_buffered() {
+    for (label, typeflag) in [("gnu long name", b'L'), ("pax extended header", b'x')] {
+        let destination = TestDirectory::new("giant-record");
+        let error = extract_archive(
+            giant_record(typeflag, 256 << 20),
+            destination.path(),
+            &SMALL_LIMITS,
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                TreeIdentityError::LimitExceeded {
+                    limit: TreeLimit::ArchiveBytes,
+                    ..
+                }
+            ),
+            "{label}: {error:?}"
+        );
+        assert!(names(destination.path()).is_empty(), "{label}");
+
+        let error =
+            read_leading_member(giant_record(typeflag, 256 << 20), &LEADING_SPEC).unwrap_err();
+
+        assert!(
+            matches!(
+                error,
+                TreeIdentityError::LimitExceeded {
+                    limit: TreeLimit::ArchiveBytes,
+                    ..
+                }
+            ),
+            "{label} leading: {error:?}"
+        );
+    }
+}
+
+#[test]
+fn an_archive_within_its_byte_cap_is_not_refused_for_size() {
+    let destination = TestDirectory::new("within-cap");
+    let mut bytes = gnu_long_file("a".repeat(200).as_bytes(), b"data");
+
+    bytes.extend(ok_entry());
+
+    let bytes = terminate(bytes);
+    let tree = extract_archive(Cursor::new(bytes), destination.path(), &SMALL_LIMITS).unwrap();
+
+    assert_eq!(tree.files, 2);
+}
+
 #[test]
 fn an_interrupted_stream_leaves_a_clean_destination() {
     let source = TestDirectory::new("interrupted-source");

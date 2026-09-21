@@ -3,13 +3,14 @@
 //! [`PhpExtensionName`] is the one validated spelling of an extension name.
 //! [`BuiltExtension`] is what a runtime provider reports for one extension in
 //! the static closure it compiled: why it is present, whether it is bundled with
-//! PHP or supplied by a separate artifact, the version the provider recorded,
-//! and the digest-pinned artifact when there is one.
+//! PHP or supplied by a separate artifact, its version, and the digest-pinned
+//! artifact when there is one.
 //!
 //! The requested selection carried by a runtime recipe stays a
 //! [`ResolvedExtensions`](crate::ResolvedExtensions); this module describes the
 //! result of building it.
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -79,6 +80,18 @@ impl fmt::Display for PhpExtensionName {
 
 impl AsRef<str> for PhpExtensionName {
     fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Lets an ordered collection of names answer a lookup by `&str`, for example
+/// `BTreeSet<PhpExtensionName>::contains("swoole")`.
+///
+/// `Eq` and `Ord` compare the inner string, so they agree with `str`'s, which is
+/// what [`Borrow`] requires. The type implements no `Hash`, so this serves
+/// `BTreeSet` and `BTreeMap` lookups only.
+impl Borrow<str> for PhpExtensionName {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }
@@ -250,8 +263,12 @@ impl<'de> Deserialize<'de> for BuiltExtension {
 impl BuiltExtension {
     /// Records an extension compiled from the PHP source tree.
     ///
-    /// `version` is what the provider recorded for the extension, or `None`
-    /// when it recorded nothing. Sources are sorted and de-duplicated.
+    /// `version` is the version the caller assigns, or `None`. The Static PHP
+    /// CLI reader in `ripht-build` assigns the PHP version to every package the
+    /// provider output gives no artifact, inferring from that missing artifact
+    /// that the package is compiled from the PHP source tree; the inference is
+    /// unconfirmed for `swoole` and other PECL packages. Sources are sorted and
+    /// de-duplicated.
     pub fn builtin(
         name: PhpExtensionName,
         sources: impl IntoIterator<Item = ExtensionSource>,
@@ -293,7 +310,11 @@ impl BuiltExtension {
         self.origin
     }
 
-    /// Returns the version the provider recorded, when it recorded one.
+    /// Returns the version stored for the extension, when there is one.
+    ///
+    /// For a built-in extension this is a version the builder assigned, not one
+    /// the extension reported; for a third-party extension it is the version the
+    /// provider's download cache recorded for its artifact.
     pub fn version(&self) -> Option<&str> {
         self.version.as_deref()
     }
