@@ -59,6 +59,7 @@
 //! so an NFC/NFD collision cannot be detected.
 
 mod archive;
+mod copy;
 mod digest;
 mod error;
 mod extract;
@@ -75,6 +76,7 @@ use std::path::Path;
 use cap_std::fs::Dir;
 
 pub(crate) use archive::{LeadingMember, TreeArchiveIdentity};
+pub(crate) use copy::copy_tree;
 pub use error::{PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind};
 pub(crate) use extract::{
     ExtractedTree, LeadingSpec, extract_archive, extract_archive_expecting,

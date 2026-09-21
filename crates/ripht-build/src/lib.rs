@@ -2,7 +2,8 @@
 
 //! Reproducible construction of static PHP runtimes.
 //!
-//! This crate owns construction inputs and provider execution, and the
+//! This crate owns construction inputs and provider execution, the
+//! content-addressed [`RuntimeStore`] of runtime generations, and the
 //! deterministic [`ApplicationBundle`] archive of an application's file tree
 //! with its content-addressed [`ApplicationCache`]. Product configuration
 //! remains with the consumer.
@@ -14,14 +15,18 @@ mod platform;
 mod provider;
 mod provider_bootstrap;
 mod provider_catalog;
+// The store operations are Unix-only; other targets compile the typed
+// `UnsupportedPlatform` paths and leave the rest unreferenced.
+#[cfg_attr(not(unix), allow(dead_code))]
 mod publication;
 mod recipe;
 mod rename_noreplace;
 mod spc_license;
 mod spc_output;
 mod spc_prefix;
-// The runtime store module does not consume it yet, so part of it is
-// unreferenced outside its tests.
+// The archive writer and the extractor are consumed by `application_bundle`
+// and the tree digest and copy by `publication`; the rest is exercised by
+// its own tests.
 #[cfg(unix)]
 #[allow(dead_code, unused_imports)]
 mod tree_identity;
@@ -63,10 +68,15 @@ pub use provider_catalog::{
     ReviewedProviderError, ReviewedStaticPhpCliProvider, reviewed_static_php_cli_provider,
 };
 pub use publication::{
-    RuntimeActivationMode, RuntimeGenerationId, RuntimeGenerationIdError,
-    RuntimeGenerationPublisher, RuntimeGenerationStage, RuntimeGenerationStore,
-    RuntimePublicationDisposition, RuntimePublicationError, RuntimePublicationInputsError,
-    RuntimePublicationOutcome, RuntimePublicationStoreError, validate_runtime_publication_inputs,
+    GenerationLease, RuntimeActivationMode, RuntimeCurrentPointer, RuntimeGcKeepReason,
+    RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport,
+    RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationIdError,
+    RuntimeGenerationPublisher, RuntimeGenerationSelector, RuntimeGenerationSelectorError,
+    RuntimeGenerationStage, RuntimeGenerationState, RuntimeGenerationStore,
+    RuntimeGenerationVerification, RuntimePublicationDisposition, RuntimePublicationError,
+    RuntimePublicationInputsError, RuntimePublicationOutcome, RuntimePublicationStoreError,
+    RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStore, RuntimeStoreError,
+    RuntimeStoreListing, RuntimeVerification, validate_runtime_publication_inputs,
 };
 pub use recipe::{
     BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RUNTIME_RECIPE_SCHEMA_VERSION,

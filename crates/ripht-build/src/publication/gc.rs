@@ -1,0 +1,451 @@
+//! Garbage collection: retire, thaw, delete.
+//!
+//! A frozen generation cannot be deleted in place, because its directories are
+//! read-only. Collection first renames a candidate to
+//! `generations/.retired-<id>-<n>` inside the writable `generations/` directory,
+//! then thaws the tree top-down (`u+w` on each directory), then deletes it
+//! bottom-up. The rename is in place because a cross-parent rename of a read-only
+//! directory fails with `EACCES` on macOS; nothing is ever moved under
+//! `transactions/`, because recovery treats every entry there as a publication.
+//!
+//! The exclusive `flock` on the candidate's inode is taken before the rename and
+//! held until the delete finishes, so a lease cannot be acquired on a generation
+//! that is being retired. A crash leaves the entry in one of these states, and the
+//! next collection finishes it under a fresh try-lock:
+//!
+//! | crash point | state left |
+//! |---|---|
+//! | before the rename | frozen `generations/<id>`; nothing to finish |
+//! | after the rename | frozen `generations/.retired-<id>-<n>` |
+//! | after the thaw | writable `generations/.retired-<id>-<n>` |
+//! | during the delete | partly emptied `generations/.retired-<id>-<n>` |
+
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use cap_std::fs::Dir;
+
+use super::lease::{is_not_found, require_local};
+use super::publishing::{identity_validator, publication_error};
+use super::reader::{
+    RETIRED_PREFIX, count_transactions, open_optional_child, open_root, read_pointer_view,
+};
+use super::store::{
+    RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
+    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeStoreError,
+};
+use super::{
+    Acquisition, CurrentPointer, GENERATIONS_DIRECTORY, RuntimeGenerationId,
+    RuntimeGenerationStore, RuntimePublicationStoreError, io_error, open_child_directory,
+    read_directory_names, sync_cap_directory, unsafe_path, verify_opened_directory,
+};
+
+/// The deepest directory nesting collection will thaw and delete.
+const COLLECTION_DEPTH_LIMIT: usize = 512;
+
+/// A point in a collection where a test can interrupt it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GcStep {
+    /// The candidate is locked and not yet renamed.
+    BeforeRename,
+
+    /// The candidate is renamed and still frozen.
+    AfterRename,
+
+    /// The candidate's directories are writable.
+    AfterThaw,
+
+    /// One entry of the candidate was deleted.
+    Deleting,
+}
+
+type Interrupt<'a> = &'a mut dyn FnMut(GcStep) -> io::Result<()>;
+
+/// Collects the store at `root`.
+pub(super) fn collect<V, E>(
+    root: &Path,
+    validator: &V,
+    options: RuntimeGcOptions,
+) -> Result<RuntimeGcReport, RuntimeStoreError<E>>
+where
+    V: Fn(&Path) -> Result<(), E>,
+{
+    collect_with(root, validator, options, &mut |_| Ok(()))
+}
+
+/// Like [`collect`], calling `interrupt` at each [`GcStep`]; an error from it
+/// abandons the collection where it stands.
+pub(super) fn collect_with<V, E>(
+    root: &Path,
+    validator: &V,
+    options: RuntimeGcOptions,
+    interrupt: Interrupt<'_>,
+) -> Result<RuntimeGcReport, RuntimeStoreError<E>>
+where
+    V: Fn(&Path) -> Result<(), E>,
+{
+    let Some(root_dir) = open_root(root)? else {
+        return Ok(RuntimeGcReport {
+            dry_run: options.dry_run,
+            current: RuntimeCurrentPointer::Absent,
+            retired: Vec::new(),
+            kept: Vec::new(),
+            leftovers: Vec::new(),
+            pending_transactions: 0,
+        });
+    };
+    let generations_path = root.join(GENERATIONS_DIRECTORY);
+    let publisher = if options.dry_run {
+        None
+    } else {
+        let store = RuntimeGenerationStore::open(root)?;
+
+        Some(
+            store
+                .try_publisher_with(identity_validator(validator), Acquisition::Lenient)
+                .map_err(publication_error)?,
+        )
+    };
+    let pending_transactions = if options.dry_run {
+        count_transactions(&root_dir, root)?
+    } else {
+        0
+    };
+    let (pointer, current) = read_pointer_view(&root_dir, root)?;
+    let protected = match &pointer {
+        CurrentPointer::Unusable(reason) => {
+            return Err(RuntimeStoreError::CurrentUnusable {
+                reason: reason.clone(),
+            });
+        }
+        CurrentPointer::Names(generation) => Some(generation.clone()),
+        CurrentPointer::Absent => None,
+    };
+    let mut report = RuntimeGcReport {
+        dry_run: options.dry_run,
+        current,
+        retired: Vec::new(),
+        kept: Vec::new(),
+        leftovers: Vec::new(),
+        pending_transactions,
+    };
+    let Some(generations) =
+        open_optional_child(&root_dir, GENERATIONS_DIRECTORY, &generations_path)?
+    else {
+        return Ok(report);
+    };
+
+    require_local(
+        &generations
+            .try_clone()
+            .map(Dir::into_std_file)
+            .map_err(|source| io_error("open generations directory", &generations_path, source))?,
+        &generations_path,
+    )?;
+
+    let mut names = read_directory_names(&generations, &generations_path)?;
+
+    names.sort();
+
+    for name in &names {
+        if name
+            .to_str()
+            .is_some_and(|name| name.starts_with(RETIRED_PREFIX))
+        {
+            let outcome = finish_leftover(
+                &generations,
+                &generations_path,
+                name,
+                options.dry_run,
+                interrupt,
+            )?;
+
+            if let Some(outcome) = outcome {
+                report.leftovers.push(RuntimeGcLeftover {
+                    name: name.to_string_lossy().into_owned(),
+                    outcome,
+                });
+            }
+        }
+    }
+
+    for name in &names {
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| RuntimeGenerationId::parse(name.to_owned()).ok())
+        else {
+            continue;
+        };
+
+        if protected.as_ref() == Some(&id) {
+            report.kept.push(RuntimeGcKept {
+                generation: id,
+                reason: RuntimeGcKeepReason::Current,
+            });
+
+            continue;
+        }
+
+        match collect_generation(
+            &generations,
+            &generations_path,
+            &id,
+            options.dry_run,
+            interrupt,
+        )? {
+            Collection::Retired => report.retired.push(id),
+            Collection::Kept(reason) => report.kept.push(RuntimeGcKept {
+                generation: id,
+                reason,
+            }),
+            Collection::Vanished => {}
+        }
+    }
+
+    drop(publisher);
+
+    Ok(report)
+}
+
+enum Collection {
+    Retired,
+    Kept(RuntimeGcKeepReason),
+    Vanished,
+}
+
+fn collect_generation(
+    generations: &Dir,
+    generations_path: &Path,
+    id: &RuntimeGenerationId,
+    dry_run: bool,
+    interrupt: Interrupt<'_>,
+) -> Result<Collection, RuntimePublicationStoreError> {
+    let name: &OsStr = id.as_str().as_ref();
+    let path = generations_path.join(id.as_str());
+    let directory = match open_child_directory(generations, name, &path) {
+        Ok(directory) => directory,
+        Err(error) if is_not_found(&error) => return Ok(Collection::Vanished),
+        Err(RuntimePublicationStoreError::UnsafePath { reason, .. }) => {
+            return Ok(Collection::Kept(RuntimeGcKeepReason::Unsafe { reason }));
+        }
+        Err(error) => return Err(error),
+    };
+    let lock = directory
+        .try_clone()
+        .map(Dir::into_std_file)
+        .map_err(|source| io_error("open generation directory", &path, source))?;
+
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            return Ok(Collection::Kept(RuntimeGcKeepReason::Leased));
+        }
+        Err(fs::TryLockError::Error(source)) => {
+            return Err(io_error("lock generation directory", &path, source));
+        }
+    }
+
+    if dry_run {
+        return Ok(Collection::Retired);
+    }
+
+    step(interrupt, GcStep::BeforeRename, &path)?;
+    verify_opened_directory(generations, name, &path, &directory, "generation directory")?;
+
+    let retired_name = next_retired_name(generations, generations_path, id)?;
+    let retired_path = generations_path.join(&retired_name);
+
+    generations
+        .rename(name, generations, &retired_name)
+        .map_err(|source| io_error("retire generation", &path, source))?;
+    sync_cap_directory(generations, generations_path)?;
+    step(interrupt, GcStep::AfterRename, &retired_path)?;
+
+    remove_retired(
+        generations,
+        generations_path,
+        &retired_name,
+        &directory,
+        interrupt,
+    )?;
+
+    // The exclusive lock is held to here, so no lease was taken during the delete.
+    drop(lock);
+
+    Ok(Collection::Retired)
+}
+
+/// Finishes a `.retired-*` entry that an interrupted collection left behind.
+///
+/// Returns `None` when the entry vanished.
+fn finish_leftover(
+    generations: &Dir,
+    generations_path: &Path,
+    name: &OsStr,
+    dry_run: bool,
+    interrupt: Interrupt<'_>,
+) -> Result<Option<RuntimeGcLeftoverOutcome>, RuntimePublicationStoreError> {
+    let path = generations_path.join(name);
+    let directory = match open_child_directory(generations, name, &path) {
+        Ok(directory) => directory,
+        Err(error) if is_not_found(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let lock = directory
+        .try_clone()
+        .map(Dir::into_std_file)
+        .map_err(|source| io_error("open retired generation", &path, source))?;
+
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => return Ok(Some(RuntimeGcLeftoverOutcome::Leased)),
+        Err(fs::TryLockError::Error(source)) => {
+            return Err(io_error("lock retired generation", &path, source));
+        }
+    }
+
+    if dry_run {
+        return Ok(Some(RuntimeGcLeftoverOutcome::WouldRemove));
+    }
+
+    remove_retired(generations, generations_path, name, &directory, interrupt)?;
+    drop(lock);
+
+    Ok(Some(RuntimeGcLeftoverOutcome::Removed))
+}
+
+/// Thaws and deletes the retired directory `name`, then removes its entry.
+fn remove_retired(
+    generations: &Dir,
+    generations_path: &Path,
+    name: &OsStr,
+    directory: &Dir,
+    interrupt: Interrupt<'_>,
+) -> Result<(), RuntimePublicationStoreError> {
+    let path = generations_path.join(name);
+
+    thaw_tree(directory, &path, 0)?;
+    step(interrupt, GcStep::AfterThaw, &path)?;
+    remove_contents(directory, &path, 0, interrupt)?;
+    generations
+        .remove_dir(name)
+        .map_err(|source| io_error("remove retired generation", &path, source))?;
+
+    sync_cap_directory(generations, generations_path)
+}
+
+/// Makes every directory in the tree owner-writable, parent before children.
+fn thaw_tree(
+    directory: &Dir,
+    path: &Path,
+    depth: usize,
+) -> Result<(), RuntimePublicationStoreError> {
+    if depth > COLLECTION_DEPTH_LIMIT {
+        return Err(unsafe_path(path, "retired generation is nested too deeply"));
+    }
+
+    let file = directory
+        .try_clone()
+        .map(Dir::into_std_file)
+        .map_err(|source| io_error("open retired directory", path, source))?;
+    let mode = file
+        .metadata()
+        .map_err(|source| io_error("inspect retired directory", path, source))?
+        .permissions()
+        .mode();
+
+    file.set_permissions(fs::Permissions::from_mode(mode | 0o700))
+        .map_err(|source| io_error("thaw retired directory", path, source))?;
+
+    for name in read_directory_names(directory, path)? {
+        let child_path = path.join(&name);
+        let metadata = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect retired entry", &child_path, source))?;
+
+        if metadata.file_type().is_dir() {
+            let child = open_child_directory(directory, &name, &child_path)?;
+
+            thaw_tree(&child, &child_path, depth + 1)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Deletes every entry under `directory`, children before parents.
+///
+/// A symbolic link is unlinked and never followed.
+fn remove_contents(
+    directory: &Dir,
+    path: &Path,
+    depth: usize,
+    interrupt: Interrupt<'_>,
+) -> Result<(), RuntimePublicationStoreError> {
+    if depth > COLLECTION_DEPTH_LIMIT {
+        return Err(unsafe_path(path, "retired generation is nested too deeply"));
+    }
+
+    for name in read_directory_names(directory, path)? {
+        let child_path = path.join(&name);
+        let metadata = directory
+            .symlink_metadata(&name)
+            .map_err(|source| io_error("inspect retired entry", &child_path, source))?;
+
+        if metadata.file_type().is_dir() {
+            let child = open_child_directory(directory, &name, &child_path)?;
+
+            remove_contents(&child, &child_path, depth + 1, interrupt)?;
+            directory
+                .remove_dir(&name)
+                .map_err(|source| io_error("remove retired directory", &child_path, source))?;
+        } else {
+            directory
+                .remove_file(&name)
+                .map_err(|source| io_error("remove retired file", &child_path, source))?;
+        }
+
+        step(interrupt, GcStep::Deleting, &child_path)?;
+    }
+
+    Ok(())
+}
+
+fn step(
+    interrupt: Interrupt<'_>,
+    step: GcStep,
+    path: &Path,
+) -> Result<(), RuntimePublicationStoreError> {
+    interrupt(step).map_err(|source| io_error("continue collection", path, source))
+}
+
+/// The first `.retired-<id>-<n>` name that is free in `generations/`.
+fn next_retired_name(
+    generations: &Dir,
+    generations_path: &Path,
+    id: &RuntimeGenerationId,
+) -> Result<OsString, RuntimePublicationStoreError> {
+    for sequence in 0_u32..1024 {
+        let name = OsString::from(format!("{RETIRED_PREFIX}{id}-{sequence}"));
+
+        match generations.symlink_metadata(&name) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(name),
+            Ok(_) => {}
+            Err(source) => {
+                return Err(io_error(
+                    "inspect retired name",
+                    &generations_path.join(&name),
+                    source,
+                ));
+            }
+        }
+    }
+
+    Err(unsafe_path(
+        generations_path,
+        "could not allocate a retired generation name",
+    ))
+}

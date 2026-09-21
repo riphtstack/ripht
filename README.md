@@ -261,8 +261,8 @@ owning crates.
 | `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
 | `ripht::advanced::extension` | `HostRegistry`, `PhpRegistry`, `MountPrefix`, `RouteMount`, `Router`, `routing`, the opt-in `HostControlExtension`, and the `native_functions`, `route_mounts`, and `worker_fingerprint` seams for a consumer that owns its worker or `ServerBuilder` |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
-| `ripht::build` | Provider-neutral recipes, resolved build locks, generation identities, and application bundle values (`ApplicationBundle`, `ApplicationBundleBuilder`, `ApplicationBundleId`, `ApplicationManifest`, `ApplicationBundleLimits`) |
-| `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, atomic generation publication, and content-addressed application bundle extraction (`ApplicationCache`) |
+| `ripht::build` | Provider-neutral recipes, resolved build locks, generation identities, runtime store result values (`RuntimeGenerationSelector`, `RuntimeGenerationEntry`, `RuntimeGenerationState`, `RuntimeStoreListing`, `RuntimeSelectOutcome`, `RuntimeGcReport`), and application bundle values (`ApplicationBundle`, `ApplicationBundleBuilder`, `ApplicationBundleId`, `ApplicationManifest`, `ApplicationBundleLimits`) |
+| `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, atomic generation publication, the content-addressed `RuntimeStore` with `GenerationLease` and garbage collection (`RuntimeGcOptions`), and content-addressed application bundle extraction (`ApplicationCache`) |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
 | `ripht::advanced::watch` | Filesystem watchers, event batches, relative paths, and content fingerprints |
 | `ripht::advanced::serve` | Custom init payloads, adapters, request resolution, routers, worker pools, host lifecycle, managed services, and service endpoints |
@@ -535,6 +535,22 @@ concurrent and killed extractors never publish a partial tree. Only regular file
 and directories with ASCII names and paths of at most 255 bytes are bundled; the
 extracted directory is writable, so application state belongs elsewhere. Bundles
 are Unix only.
+
+`RuntimeStore` manages the generations of one store root. It computes each
+generation's id as the canonical tree digest itself and takes only a structural
+validator, `Fn(&Path) -> Result<(), E>`. `list` and `show` read without taking the
+publisher lock, recovering, or deleting anything; a selector is a content id or a
+unique prefix of at least 12 lowercase hex characters. `install` publishes an
+already-built directory, with or without activating it, and holds the publisher
+lock only for the copy and the publication. `select` moves `current` to an existing
+generation, and replaces a corrupt `current`. `acquire_lease` takes a shared `flock`
+on the current generation's directory. `gc` retires every generation that is neither
+current nor leased by renaming it to `generations/.retired-<id>-<n>`, then thaws and
+deletes it; `RuntimeGcOptions { dry_run: true }` changes nothing. Leases and `gc` are
+refused on network filesystems. A worker that outlives its leasing host holds no
+lease, because `flock` descriptors are close-on-exec. Generations published through
+`RuntimeGenerationPublisher` with an identity-returning validator can carry a
+different id; `RuntimeVerification::Full` reports the mismatch. Unix only.
 
 A build lock and a runtime profile record the extension closure the provider
 compiled as typed entries: the canonical name (`PhpExtensionName`), why it is

@@ -156,6 +156,43 @@ pub fn accepts_runtime_build(
 }
 
 #[cfg(feature = "build")]
+/// Accepts the runtime store read values through facade-owned paths.
+pub fn accepts_runtime_store_read_values(
+    _: ripht::build::RuntimeCurrentPointer,
+    _: ripht::build::RuntimeGenerationEntry,
+    _: ripht::build::RuntimeGenerationSelector,
+    _: ripht::build::RuntimeGenerationSelectorError,
+    _: ripht::build::RuntimeGenerationState,
+    _: ripht::build::RuntimeGenerationVerification,
+    _: ripht::build::RuntimeStoreListing,
+) {
+}
+
+#[cfg(feature = "build")]
+/// Accepts the runtime store selection and collection values.
+pub fn accepts_runtime_store_write_values(
+    _: ripht::build::RuntimeGcKeepReason,
+    _: ripht::build::RuntimeGcKept,
+    _: ripht::build::RuntimeGcLeftover,
+    _: ripht::build::RuntimeGcLeftoverOutcome,
+    _: ripht::build::RuntimeGcReport,
+    _: ripht::build::RuntimeSelectDisposition,
+    _: ripht::build::RuntimeSelectOutcome,
+) {
+}
+
+#[cfg(feature = "build")]
+/// Accepts the runtime store, its lease, options, and error.
+pub fn accepts_runtime_store(
+    _: ripht::advanced::build::GenerationLease,
+    _: ripht::advanced::build::RuntimeGcOptions,
+    _: ripht::advanced::build::RuntimeStore<fn(&std::path::Path) -> Result<(), std::io::Error>>,
+    _: ripht::advanced::build::RuntimeStoreError<std::io::Error>,
+    _: ripht::advanced::build::RuntimeVerification,
+) {
+}
+
+#[cfg(feature = "build")]
 const _: fn(
     &ripht::build::RuntimeRecipe,
     ripht::runtime::ProviderPin,

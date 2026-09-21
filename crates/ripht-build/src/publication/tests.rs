@@ -1,0 +1,368 @@
+//! Tests that need an interruption point inside a collection or a lease.
+//!
+//! Interrupting a real operation is the only way to leave the store in the state
+//! a crash leaves it in, so these call the internal entry points that take a
+//! callback at each step.
+
+use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
+
+use super::gc::{self, GcStep};
+use super::lease::{self, LeaseStep};
+use super::{
+    RuntimeActivationMode, RuntimeGcOptions, RuntimeGenerationId, RuntimeGenerationSelector,
+    RuntimeStore, RuntimeStoreError, RuntimeVerification,
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+type Validator = fn(&Path) -> io::Result<()>;
+
+struct Scratch {
+    path: PathBuf,
+}
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "ripht-publication-unit-{label}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+
+        fs::create_dir(&path).unwrap();
+
+        Self { path }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.path.join("store")
+    }
+
+    fn source(&self, label: &str) -> PathBuf {
+        let path = self.path.join(format!("source-{label}"));
+
+        fs::create_dir_all(path.join("prefix/lib")).unwrap();
+        fs::write(path.join("prefix/lib/libphp.a"), label).unwrap();
+        fs::write(path.join("worker"), format!("worker-{label}")).unwrap();
+
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        thaw(&self.path);
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn thaw(path: &Path) {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return;
+    };
+
+    if metadata.file_type().is_symlink() {
+        return;
+    }
+
+    let mut permissions = metadata.permissions();
+
+    permissions.set_mode(permissions.mode() | 0o700);
+
+    let _ = fs::set_permissions(path, permissions);
+
+    if metadata.is_dir() {
+        for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+            thaw(&entry.path());
+        }
+    }
+}
+
+fn validate(path: &Path) -> io::Result<()> {
+    fs::metadata(path.join("prefix/lib/libphp.a")).map(|_| ())
+}
+
+fn open(root: &Path) -> RuntimeStore<Validator> {
+    RuntimeStore::open(root, validate as Validator).unwrap()
+}
+
+fn selector(generation: &RuntimeGenerationId) -> RuntimeGenerationSelector {
+    RuntimeGenerationSelector::from(generation)
+}
+
+fn install(store: &RuntimeStore<Validator>, source: &Path, current: bool) -> RuntimeGenerationId {
+    store
+        .install(
+            source,
+            current.then_some(RuntimeActivationMode::ReplaceCurrent),
+        )
+        .unwrap()
+        .generation
+}
+
+fn names(path: &Path) -> Vec<String> {
+    let mut names = fs::read_dir(path)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+
+    names.sort();
+
+    names
+}
+
+fn crash_at(target: GcStep, occurrence: usize) -> impl FnMut(GcStep) -> io::Result<()> {
+    let mut seen = 0;
+
+    move |step| {
+        if step != target {
+            return Ok(());
+        }
+
+        seen += 1;
+
+        if seen == occurrence {
+            Err(io::Error::other("simulated crash"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A store whose first generation was current and was then replaced.
+fn store_with_stale_generation(
+    label: &str,
+) -> (
+    Scratch,
+    RuntimeStore<Validator>,
+    RuntimeGenerationId,
+    RuntimeGenerationId,
+) {
+    let scratch = Scratch::new(label);
+    let store = open(&scratch.root());
+    let stale = install(&store, &scratch.source("stale"), true);
+    let current = install(&store, &scratch.source("current"), true);
+
+    (scratch, store, stale, current)
+}
+
+#[test]
+fn a_crash_at_each_retirement_step_leaves_a_state_the_next_collection_finishes() {
+    let cases = [
+        (GcStep::BeforeRename, 1),
+        (GcStep::AfterRename, 1),
+        (GcStep::AfterThaw, 1),
+        (GcStep::Deleting, 1),
+        (GcStep::Deleting, 3),
+    ];
+
+    for (step, occurrence) in cases {
+        let (scratch, store, stale, current) = store_with_stale_generation("crash");
+        let root = scratch.root();
+        let generations = root.join("generations");
+        let retired = generations.join(format!(".retired-{stale}-0"));
+        let error = gc::collect_with(
+            &root,
+            &(validate as Validator),
+            RuntimeGcOptions::default(),
+            &mut crash_at(step, occurrence),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, RuntimeStoreError::Storage(_)),
+            "{step:?}: {error:?}"
+        );
+
+        match step {
+            GcStep::BeforeRename => {
+                assert!(generations.join(stale.as_str()).is_dir());
+                assert!(!retired.exists());
+            }
+            GcStep::AfterRename => {
+                assert!(!generations.join(stale.as_str()).exists());
+                assert_eq!(
+                    fs::metadata(&retired).unwrap().permissions().mode() & 0o222,
+                    0
+                );
+            }
+            GcStep::AfterThaw => {
+                assert_ne!(
+                    fs::metadata(&retired).unwrap().permissions().mode() & 0o200,
+                    0
+                );
+                assert!(retired.join("worker").exists());
+            }
+            GcStep::Deleting => {
+                assert!(retired.join("worker").is_file());
+                assert!(!retired.join("prefix/lib/libphp.a").exists());
+                assert_eq!(retired.join("prefix").exists(), occurrence == 1);
+            }
+        }
+
+        assert!(
+            names(&root.join("transactions")).is_empty(),
+            "{step:?}: a retired entry must never sit under transactions/"
+        );
+
+        let listing = store.list(RuntimeVerification::Structural).unwrap();
+
+        assert!(listing.unrecognized.is_empty(), "{step:?}");
+        assert_eq!(
+            listing.generations.iter().any(|entry| entry.id == stale),
+            step == GcStep::BeforeRename,
+            "{step:?}"
+        );
+
+        store
+            .install(&scratch.source("while-interrupted"), None)
+            .unwrap();
+
+        let report = store.gc(RuntimeGcOptions::default()).unwrap();
+
+        assert!(!retired.exists(), "{step:?}");
+        assert!(!generations.join(stale.as_str()).exists(), "{step:?}");
+        assert!(generations.join(current.as_str()).is_dir(), "{step:?}");
+        assert_eq!(
+            report.retired.contains(&stale),
+            step == GcStep::BeforeRename,
+            "{step:?}"
+        );
+        assert_eq!(
+            report.leftovers.len(),
+            usize::from(step != GcStep::BeforeRename),
+            "{step:?}"
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_collection_releases_its_lock() {
+    let (scratch, store, stale, _current) = store_with_stale_generation("released");
+    let root = scratch.root();
+
+    gc::collect_with(
+        &root,
+        &(validate as Validator),
+        RuntimeGcOptions::default(),
+        &mut crash_at(GcStep::AfterRename, 1),
+    )
+    .unwrap_err();
+
+    let retired = File::open(root.join(format!("generations/.retired-{stale}-0"))).unwrap();
+
+    retired.try_lock().unwrap();
+    drop(retired);
+    store.gc(RuntimeGcOptions::default()).unwrap();
+}
+
+#[test]
+fn a_lease_rejects_a_generation_selected_away_from_after_it_was_locked() {
+    let scratch = Scratch::new("lease-reread");
+    let store = open(&scratch.root());
+    let first = install(&store, &scratch.source("first"), true);
+    let second = install(&store, &scratch.source("second"), false);
+    let mut steps = Vec::new();
+    let mut switched = false;
+    let lease = lease::acquire::<io::Error>(&scratch.root(), &mut |step| {
+        steps.push(step);
+
+        if step == LeaseStep::Locked && !switched {
+            switched = true;
+            store.select(&selector(&second)).unwrap();
+        }
+    })
+    .unwrap();
+
+    assert_eq!(lease.generation(), &second);
+    assert_eq!(
+        steps,
+        [
+            LeaseStep::Opened,
+            LeaseStep::Locked,
+            LeaseStep::Opened,
+            LeaseStep::Locked
+        ]
+    );
+    assert_ne!(lease.generation(), &first);
+}
+
+#[test]
+fn a_lease_rejects_a_directory_that_was_renamed_after_it_was_locked() {
+    let scratch = Scratch::new("lease-inode");
+    let store = open(&scratch.root());
+    let only = install(&store, &scratch.source("only"), true);
+    let generations = scratch.root().join("generations");
+    let error = lease::acquire::<io::Error>(&scratch.root(), &mut |step| {
+        if step == LeaseStep::Locked {
+            fs::rename(
+                generations.join(only.as_str()),
+                generations.join(format!(".retired-{only}-0")),
+            )
+            .unwrap();
+        }
+    })
+    .unwrap_err();
+
+    assert!(
+        matches!(error, RuntimeStoreError::GenerationMissing { ref generation } if generation == &only),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn a_lease_retries_while_a_collector_holds_the_directory() {
+    let scratch = Scratch::new("lease-retry");
+    let store = open(&scratch.root());
+    let only = install(&store, &scratch.source("only"), true);
+    let held = File::open(scratch.root().join("generations").join(only.as_str())).unwrap();
+
+    held.try_lock().unwrap();
+
+    thread::scope(|scope| {
+        let release = scope.spawn(|| {
+            thread::sleep(Duration::from_millis(40));
+            drop(held);
+        });
+        let lease = lease::acquire_current::<io::Error>(&scratch.root()).unwrap();
+
+        assert_eq!(lease.generation(), &only);
+        release.join().unwrap();
+    });
+}
+
+#[test]
+fn a_lease_gives_up_when_the_directory_stays_locked() {
+    let scratch = Scratch::new("lease-contended");
+    let store = open(&scratch.root());
+    let only = install(&store, &scratch.source("only"), true);
+    let held = File::open(scratch.root().join("generations").join(only.as_str())).unwrap();
+
+    held.try_lock().unwrap();
+
+    assert!(matches!(
+        lease::acquire_current::<io::Error>(&scratch.root()),
+        Err(RuntimeStoreError::LeaseContended)
+    ));
+}
+
+#[test]
+fn a_lease_refuses_an_unfrozen_current_generation() {
+    let scratch = Scratch::new("lease-unfrozen");
+    let store = open(&scratch.root());
+    let only = install(&store, &scratch.source("only"), true);
+    let path = scratch.root().join("generations").join(only.as_str());
+
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert!(matches!(
+        store.acquire_lease().unwrap_err(),
+        RuntimeStoreError::GenerationNotReady { .. }
+    ));
+}

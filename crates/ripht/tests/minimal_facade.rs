@@ -351,6 +351,75 @@ fn application_bundle_types_are_available_from_the_facade() {
     let _ = accepts_extractor;
 }
 
+#[cfg(feature = "build")]
+#[test]
+fn runtime_store_types_are_available_from_the_facade() {
+    type Validator = fn(&std::path::Path) -> Result<(), std::io::Error>;
+
+    fn accepts_read_values(
+        _: ripht::build::RuntimeCurrentPointer,
+        _: ripht::build::RuntimeGenerationEntry,
+        _: ripht::build::RuntimeGenerationSelector,
+        _: ripht::build::RuntimeGenerationSelectorError,
+        _: ripht::build::RuntimeGenerationState,
+        _: ripht::build::RuntimeGenerationVerification,
+        _: ripht::build::RuntimeStoreListing,
+    ) {
+    }
+    fn accepts_write_values(
+        _: ripht::build::RuntimeGcKeepReason,
+        _: ripht::build::RuntimeGcKept,
+        _: ripht::build::RuntimeGcLeftover,
+        _: ripht::build::RuntimeGcLeftoverOutcome,
+        _: ripht::build::RuntimeGcReport,
+        _: ripht::build::RuntimeSelectDisposition,
+        _: ripht::build::RuntimeSelectOutcome,
+    ) {
+    }
+    fn accepts_store(
+        _: ripht::advanced::build::GenerationLease,
+        _: ripht::advanced::build::RuntimeGcOptions,
+        _: ripht::advanced::build::RuntimeStore<Validator>,
+        _: ripht::advanced::build::RuntimeStoreError<std::io::Error>,
+        _: ripht::advanced::build::RuntimeVerification,
+    ) {
+    }
+
+    let _ = accepts_read_values;
+    let _ = accepts_write_values;
+    let _ = accepts_store;
+}
+
+#[cfg(all(feature = "build", unix))]
+#[test]
+fn a_runtime_store_installs_selects_and_lists_through_facade_paths() {
+    use ripht::advanced::build::{RuntimeStore, RuntimeVerification};
+    use ripht::build::{RuntimeCurrentPointer, RuntimeGenerationSelector};
+
+    let scratch = tempfile::tempdir().expect("scratch");
+    let source = scratch.path().join("runtime");
+
+    std::fs::create_dir_all(source.join("prefix")).expect("source tree");
+    std::fs::write(source.join("prefix/libphp.a"), b"archive").expect("archive");
+
+    let validator: fn(&std::path::Path) -> Result<(), std::io::Error> =
+        |path| std::fs::metadata(path.join("prefix/libphp.a")).map(|_| ());
+    let store = RuntimeStore::open(scratch.path().join("store"), validator).expect("store");
+    let installed = store.install(&source, None).expect("install");
+    let selector =
+        RuntimeGenerationSelector::parse(&installed.generation.as_str()[..12]).expect("selector");
+
+    store.select(&selector).expect("select");
+
+    let listing = store.list(RuntimeVerification::Full).expect("list");
+
+    assert_eq!(
+        listing.current,
+        RuntimeCurrentPointer::Selected(installed.generation)
+    );
+    assert_eq!(listing.generations.len(), 1);
+}
+
 #[cfg(all(feature = "build", unix))]
 #[test]
 fn an_application_bundle_round_trips_through_facade_paths() {

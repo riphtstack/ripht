@@ -20,7 +20,30 @@ use ripht_runtime_manifest::{LicenseManifestError, RuntimeLicenseManifest};
 
 use crate::{RuntimeBuildLock, RuntimeBuildLockError, directory_sync};
 
-const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 1;
+#[cfg(unix)]
+mod filesystem;
+#[cfg(unix)]
+mod gc;
+#[cfg(unix)]
+mod lease;
+#[cfg(unix)]
+mod publishing;
+#[cfg(unix)]
+mod reader;
+mod store;
+#[cfg(all(test, unix))]
+mod tests;
+
+pub use store::{
+    GenerationLease, RuntimeCurrentPointer, RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover,
+    RuntimeGcLeftoverOutcome, RuntimeGcOptions, RuntimeGcReport, RuntimeGenerationEntry,
+    RuntimeGenerationSelector, RuntimeGenerationSelectorError, RuntimeGenerationState,
+    RuntimeGenerationVerification, RuntimeSelectDisposition, RuntimeSelectOutcome, RuntimeStore,
+    RuntimeStoreError, RuntimeStoreListing, RuntimeVerification,
+};
+
+const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
+const LEGACY_PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 1;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
 const LOCK_FILE: &str = ".publication.lock";
@@ -87,7 +110,10 @@ pub struct RuntimePublicationOutcome {
     /// The generation selected by the caller-supplied validator.
     pub generation: RuntimeGenerationId,
 
-    /// The generation that was current before publication, when one existed.
+    /// The generation that was current before an activating publication, when one existed.
+    ///
+    /// It is always `None` for a publication that does not activate, which never
+    /// reads the current pointer.
     pub previous: Option<RuntimeGenerationId>,
 
     /// Whether the immutable generation directory was newly published or reused.
@@ -343,6 +369,22 @@ impl RuntimeGenerationStore {
     where
         V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
     {
+        self.try_publisher_with(validator, Acquisition::Strict)
+    }
+
+    /// Acquires publication authority, optionally without validating `current`.
+    ///
+    /// [`Acquisition::Lenient`] skips the revalidation of the current generation
+    /// after recovery, so a damaged `current` does not block the operations that
+    /// repair or collect around it.
+    fn try_publisher_with<V, E>(
+        &self,
+        validator: V,
+        acquisition: Acquisition,
+    ) -> Result<RuntimeGenerationPublisher<V>, RuntimePublicationError<E>>
+    where
+        V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
+    {
         ensure_managed_directory(&self.root, &self.directory, GENERATIONS_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, STAGING_DIRECTORY)?;
         ensure_managed_directory(&self.root, &self.directory, TRANSACTIONS_DIRECTORY)?;
@@ -374,11 +416,16 @@ impl RuntimeGenerationStore {
             _lock: lock,
             lock_identity,
             owner: UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed),
+            acquisition,
         };
 
         publisher.verify_lock_binding()?;
         publisher.recover()?;
-        let _ = publisher.current_generation()?;
+
+        if acquisition == Acquisition::Strict {
+            let _ = publisher.current_generation()?;
+        }
+
         publisher.remove_orphan_stages()?;
 
         Ok(publisher)
@@ -393,6 +440,17 @@ pub struct RuntimeGenerationPublisher<V> {
     _lock: File,
     lock_identity: FileSnapshot,
     owner: u64,
+    acquisition: Acquisition,
+}
+
+/// How much of the current generation a publisher trusts at acquisition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Acquisition {
+    /// Revalidate the current generation, and refuse a damaged one.
+    Strict,
+
+    /// Read the current pointer as text and never revalidate its generation.
+    Lenient,
 }
 
 impl<V> fmt::Debug for RuntimeGenerationPublisher<V> {
@@ -456,19 +514,43 @@ where
     /// Validates, durably publishes, and atomically activates a runtime stage.
     pub fn publish(
         &mut self,
-        mut stage: RuntimeGenerationStage,
+        stage: RuntimeGenerationStage,
         mode: RuntimeActivationMode,
+    ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
+        self.publish_inner(stage, Some(mode))
+    }
+
+    /// Validates and durably publishes a runtime stage without touching `current`.
+    ///
+    /// The generation becomes an immutable, frozen entry that a later selection
+    /// can activate. Publishing content that already exists as a valid generation
+    /// reuses it. The current pointer is not read, so the outcome's `previous` is
+    /// always `None`.
+    pub fn publish_without_activation(
+        &mut self,
+        stage: RuntimeGenerationStage,
+    ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
+        self.publish_inner(stage, None)
+    }
+
+    fn publish_inner(
+        &mut self,
+        mut stage: RuntimeGenerationStage,
+        mode: Option<RuntimeActivationMode>,
     ) -> Result<RuntimePublicationOutcome, RuntimePublicationError<E>> {
         self.verify_lock_binding()?;
         self.verify_stage_ownership(&stage)?;
         validate_tree_shape(stage.path())?;
 
         let generation = self.validate(stage.path())?;
-        let previous = self.current_generation()?;
+        let previous = match mode {
+            Some(_) => self.current_generation()?,
+            None => None,
+        };
 
         if let Some(current) = &previous
             && current != &generation
-            && mode == RuntimeActivationMode::Initialize
+            && mode == Some(RuntimeActivationMode::Initialize)
         {
             return Err(RuntimePublicationStoreError::CurrentGenerationExists {
                 root: self.root.clone(),
@@ -512,12 +594,21 @@ where
             RuntimePublicationDisposition::Published
         };
 
+        if mode.is_none() && generation_exists {
+            return Ok(RuntimePublicationOutcome {
+                generation,
+                previous,
+                disposition,
+            });
+        }
+
         let mut transaction = self.begin_transaction()?;
         let intent = PublicationIntent {
             schema_version: PUBLICATION_INTENT_SCHEMA_VERSION,
             generation: generation.as_str().to_owned(),
             previous: previous.as_ref().map(|value| value.as_str().to_owned()),
-            replace_current: mode == RuntimeActivationMode::ReplaceCurrent,
+            replace_current: mode == Some(RuntimeActivationMode::ReplaceCurrent),
+            activate: Some(mode.is_some()),
         };
 
         let intent_binding = transaction.record(&intent)?;
@@ -552,6 +643,61 @@ where
             generation,
             previous,
             disposition,
+        })
+    }
+
+    /// Activates an existing frozen generation without a stage.
+    ///
+    /// The outgoing `current` is read as text and never revalidated, so a damaged
+    /// pointer is replaced rather than refused. The target is shape-checked,
+    /// frozen-checked, and rehashed before a select-only transaction is recorded,
+    /// and a crash after that point is finished by [`Self::recover`].
+    fn select_existing(
+        &mut self,
+        generation: &RuntimeGenerationId,
+    ) -> Result<Selection, SelectionFailure<E>> {
+        self.verify_lock_binding()?;
+
+        let generation_path = self.generation_path(generation);
+
+        ensure_directory(
+            &generation_path,
+            "generation must be a non-symlink directory",
+        )?;
+        validate_tree_shape(&generation_path)?;
+        validate_tree_frozen(&generation_path)?;
+
+        let actual = self.validate(&generation_path)?;
+
+        if &actual != generation {
+            return Err(SelectionFailure::IdentityMismatch { actual });
+        }
+
+        let previous = read_current_pointer(&self.directory, &self.root)?;
+
+        if previous.names(generation) {
+            return Ok(Selection {
+                previous,
+                switched: false,
+            });
+        }
+
+        let mut transaction = self.begin_transaction()?;
+        let intent = PublicationIntent {
+            schema_version: PUBLICATION_INTENT_SCHEMA_VERSION,
+            generation: generation.as_str().to_owned(),
+            previous: previous.generation().map(|value| value.as_str().to_owned()),
+            replace_current: true,
+            activate: Some(true),
+        };
+        let intent_binding = transaction.record(&intent)?;
+
+        transaction.retain();
+        self.resume_transaction(&transaction, &intent, &intent_binding)?;
+
+        Ok(Selection {
+            previous,
+            switched: true,
         })
     }
 
@@ -648,6 +794,14 @@ where
             .into());
         }
 
+        if !intent.activates() && (previous.is_some() || intent.replace_current) {
+            return Err(RuntimePublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: "non-activating transaction declares a current switch".to_owned(),
+            }
+            .into());
+        }
+
         let generations = self.root.join(GENERATIONS_DIRECTORY);
         let generations_directory = open_child_directory(
             &self.directory,
@@ -727,24 +881,60 @@ where
 
         intent_binding.verify(&transaction.directory)?;
 
-        match self.current_generation()? {
-            Some(current) if current == generation => {}
-            current if current == previous => self.switch_current(transaction, &generation)?,
-            current => {
-                return Err(RuntimePublicationStoreError::TransactionRetained {
-                    path: transaction.path.clone(),
-                    reason: format!(
-                        "expected current generation {:?}, found {:?}",
-                        previous.as_ref().map(RuntimeGenerationId::as_str),
-                        current.as_ref().map(RuntimeGenerationId::as_str),
-                    ),
-                }
-                .into());
-            }
+        if intent.activates() {
+            self.activate_generation(
+                transaction,
+                &generation,
+                previous.as_ref(),
+                intent.replace_current,
+            )?;
         }
 
         intent_binding.verify(&transaction.directory)?;
         transaction.remove("finalize publication transaction")?;
+
+        Ok(())
+    }
+
+    /// Points `current` at `generation` when the pointer is where the intent expects.
+    ///
+    /// A strict publisher observes `current` through full revalidation. A lenient
+    /// publisher reads it as text, and it may then replace an unusable pointer
+    /// when the intent replaces `current`.
+    fn activate_generation(
+        &mut self,
+        transaction: &PublicationTransaction,
+        generation: &RuntimeGenerationId,
+        previous: Option<&RuntimeGenerationId>,
+        replace_current: bool,
+    ) -> Result<(), RuntimePublicationError<E>> {
+        let observed = match self.acquisition {
+            Acquisition::Strict => match self.current_generation()? {
+                Some(current) => CurrentPointer::Names(current),
+                None => CurrentPointer::Absent,
+            },
+            Acquisition::Lenient => read_current_pointer(&self.directory, &self.root)?,
+        };
+        let switch = match &observed {
+            CurrentPointer::Names(current) if current == generation => return Ok(()),
+            CurrentPointer::Names(current) => previous == Some(current),
+            CurrentPointer::Absent => previous.is_none(),
+            CurrentPointer::Unusable(_) => replace_current,
+        };
+
+        if !switch {
+            return Err(RuntimePublicationStoreError::TransactionRetained {
+                path: transaction.path.clone(),
+                reason: format!(
+                    "expected current generation {:?}, found {:?}",
+                    previous.map(RuntimeGenerationId::as_str),
+                    observed.generation().map(RuntimeGenerationId::as_str),
+                ),
+            }
+            .into());
+        }
+
+        self.switch_current(transaction, generation)?;
 
         Ok(())
     }
@@ -1033,6 +1223,13 @@ impl Drop for RuntimeGenerationStage {
     }
 }
 
+/// The durable record of one publication or selection.
+///
+/// Schema 2 adds `activate`, which is `false` for a publication that leaves
+/// `current` untouched. Schema 1 intents are still accepted and read as
+/// activating, because that was the only kind schema 1 could express; the field
+/// must be absent in a schema 1 intent and present in a schema 2 intent. Any other
+/// schema is refused as a retained transaction.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicationIntent {
@@ -1040,6 +1237,95 @@ struct PublicationIntent {
     generation: String,
     previous: Option<String>,
     replace_current: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    activate: Option<bool>,
+}
+
+impl PublicationIntent {
+    fn activates(&self) -> bool {
+        self.activate.unwrap_or(true)
+    }
+}
+
+/// The `current` pointer read as text, without validating its generation.
+enum CurrentPointer {
+    Absent,
+    Names(RuntimeGenerationId),
+    Unusable(String),
+}
+
+impl CurrentPointer {
+    fn generation(&self) -> Option<&RuntimeGenerationId> {
+        match self {
+            Self::Names(generation) => Some(generation),
+            Self::Absent | Self::Unusable(_) => None,
+        }
+    }
+
+    fn names(&self, generation: &RuntimeGenerationId) -> bool {
+        self.generation() == Some(generation)
+    }
+}
+
+/// Reads `current` as a symbolic link to `generations/<sha256>`.
+///
+/// A missing pointer is [`CurrentPointer::Absent`]; a pointer that is not such a
+/// link is [`CurrentPointer::Unusable`]. The named generation is not opened.
+fn read_current_pointer(
+    root: &Dir,
+    root_path: &Path,
+) -> Result<CurrentPointer, RuntimePublicationStoreError> {
+    let pointer = root_path.join(CURRENT_POINTER);
+    let metadata = match root.symlink_metadata(CURRENT_POINTER) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(CurrentPointer::Absent),
+        Err(source) => return Err(io_error("inspect current pointer", &pointer, source)),
+    };
+
+    if !metadata.file_type().is_symlink() {
+        return Ok(CurrentPointer::Unusable(
+            "current pointer must be a symbolic link".to_owned(),
+        ));
+    }
+
+    let target = match root.read_link(CURRENT_POINTER) {
+        Ok(target) => target,
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            return Ok(CurrentPointer::Unusable(format!(
+                "current pointer leaves the store: {error}"
+            )));
+        }
+        Err(source) => return Err(io_error("read current pointer", &pointer, source)),
+    };
+
+    Ok(match parse_current_target(&pointer, &target) {
+        Ok(generation) => CurrentPointer::Names(generation),
+        Err(error) => CurrentPointer::Unusable(error.to_string()),
+    })
+}
+
+/// A generation activated by [`RuntimeGenerationPublisher::select_existing`].
+struct Selection {
+    previous: CurrentPointer,
+    switched: bool,
+}
+
+/// Why a selection did not happen.
+enum SelectionFailure<E> {
+    Publication(RuntimePublicationError<E>),
+    IdentityMismatch { actual: RuntimeGenerationId },
+}
+
+impl<E> From<RuntimePublicationStoreError> for SelectionFailure<E> {
+    fn from(error: RuntimePublicationStoreError) -> Self {
+        Self::Publication(error.into())
+    }
+}
+
+impl<E> From<RuntimePublicationError<E>> for SelectionFailure<E> {
+    fn from(error: RuntimePublicationError<E>) -> Self {
+        Self::Publication(error)
+    }
 }
 
 struct PublicationTransaction {
@@ -1181,7 +1467,13 @@ fn read_intent(
         }
     })?;
 
-    if intent.schema_version != PUBLICATION_INTENT_SCHEMA_VERSION {
+    let schema_matches_fields = match intent.schema_version {
+        LEGACY_PUBLICATION_INTENT_SCHEMA_VERSION => intent.activate.is_none(),
+        PUBLICATION_INTENT_SCHEMA_VERSION => intent.activate.is_some(),
+        _ => false,
+    };
+
+    if !schema_matches_fields {
         return Err(unsafe_path(path, "unsupported publication intent schema"));
     }
 

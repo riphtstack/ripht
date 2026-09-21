@@ -171,9 +171,13 @@ pub mod build {
         ResolvedArtifactRepresentation, ReviewedProviderAcquisitionTools, ReviewedProviderCache,
         ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeBuildLock,
         RuntimeBuildLockCreateError, RuntimeBuildLockError, RuntimeBuildLockJsonError,
-        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeGenerationId,
-        RuntimeGenerationIdError, RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError,
-        RuntimeRecipeJsonError, SourceOverride, StaticPhpCliBootstrapError,
+        RuntimeBuildLockProfileError, RuntimeBuildLockRecipeError, RuntimeCurrentPointer,
+        RuntimeGcKeepReason, RuntimeGcKept, RuntimeGcLeftover, RuntimeGcLeftoverOutcome,
+        RuntimeGcReport, RuntimeGenerationEntry, RuntimeGenerationId, RuntimeGenerationIdError,
+        RuntimeGenerationSelector, RuntimeGenerationSelectorError, RuntimeGenerationState,
+        RuntimeGenerationVerification, RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError,
+        RuntimeRecipeJsonError, RuntimeSelectDisposition, RuntimeSelectOutcome,
+        RuntimeStoreListing, SourceOverride, StaticPhpCliBootstrapError,
         StaticPhpCliBootstrapExecution, StaticPhpCliBootstrapOutput,
         acquire_reviewed_static_php_cli_provider, reviewed_static_php_cli_provider,
     };
@@ -341,6 +345,11 @@ pub mod advanced {
     pub mod build {
         #[cfg(feature = "build")]
         pub use ripht_build::{ApplicationCache, ExtractedApplication, ExtractionDisposition};
+
+        #[cfg(feature = "build")]
+        pub use ripht_build::{
+            GenerationLease, RuntimeGcOptions, RuntimeStore, RuntimeStoreError, RuntimeVerification,
+        };
 
         #[cfg(feature = "build")]
         pub use ripht_build::{
