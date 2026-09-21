@@ -31,8 +31,22 @@ pub(crate) struct TreeArchiveIdentity {
     pub(crate) tar_sha256: String,
     /// Canonical tree digest of the archived tree, lowercase hex.
     pub(crate) tree_sha256: String,
-    /// Directories plus files in the archive.
+    /// Directories plus files in the archive, not counting a leading member.
     pub(crate) entries: u64,
+    /// Regular files in the archive, not counting a leading member.
+    pub(crate) files: u64,
+}
+
+/// A file written before every tree entry and outside the tree digest.
+///
+/// It is a regular file at the archive root with mode `0644`. The canonical
+/// tree digest never sees it, and the extractor returns its bytes instead of
+/// writing it into the destination.
+pub(crate) struct LeadingMember<'a> {
+    /// Archive path of the member; one path component.
+    pub(crate) name: &'a str,
+    /// Member content.
+    pub(crate) bytes: &'a [u8],
 }
 
 /// Fields of one ustar header.
@@ -85,14 +99,58 @@ pub(super) fn write_entries<W: Write>(
     entries: &[TreeEntry],
     out: W,
 ) -> Result<TreeArchiveIdentity, TreeIdentityError> {
+    write_entries_after(root, entries, None, out)
+}
+
+/// Like [`write_entries`], with `leading` written before the first entry.
+pub(super) fn write_entries_after<W: Write>(
+    root: &Dir,
+    entries: &[TreeEntry],
+    leading: Option<&LeadingMember<'_>>,
+    out: W,
+) -> Result<TreeArchiveIdentity, TreeIdentityError> {
     let mut tar = DigestWriter::new(out);
+
+    if let Some(leading) = leading {
+        write_leading(&mut tar, leading)?;
+    }
+
     let tree_sha256 = emit_tree(root, entries, Some(&mut tar))?;
+    let files = entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, EntryKind::File { .. }))
+        .count() as u64;
 
     Ok(TreeArchiveIdentity {
         tar_sha256: tar.sha256(),
         tree_sha256,
         entries: entries.len() as u64,
+        files,
     })
+}
+
+fn write_leading<W: Write>(
+    tar: &mut DigestWriter<W>,
+    leading: &LeadingMember<'_>,
+) -> Result<(), TreeIdentityError> {
+    let size = leading.bytes.len() as u64;
+    let block = encode_header(&HeaderSpec {
+        path: leading.name.as_bytes(),
+        typeflag: b'0',
+        mode: FILE_MODE,
+        size,
+        linkname: b"",
+    })
+    .map_err(|reason| TreeIdentityError::Unarchivable {
+        path: leading.name.to_owned(),
+        reason,
+    })?;
+    let padding = (BLOCK_BYTES - (leading.bytes.len() % BLOCK_BYTES)) % BLOCK_BYTES;
+
+    tar.write_all(&block)
+        .and_then(|()| tar.write_all(leading.bytes))
+        .and_then(|()| tar.write_all(&ZERO_BLOCKS[..padding]))
+        .map_err(TreeIdentityError::ArchiveWrite)
 }
 
 /// Reads every file once, hashing it into the canonical digest and, when

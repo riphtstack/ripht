@@ -39,6 +39,16 @@
 //! `/` into prefix and name. Content is padded to a 512-byte boundary and the
 //! archive ends with two zero blocks. `tar_sha256` is SHA-256 over those bytes.
 //!
+//! # Leading member
+//!
+//! An archive may start with one leading member: a regular file at the archive
+//! root with mode `0644`, written before the first tree entry. It is outside the
+//! tree. The digest never sees it, `ScannedTree::write_archive` refuses a tree
+//! that has an entry at its path in any ASCII case, and the extractor returns its
+//! bytes instead of writing it to the destination, so the destination holds
+//! exactly the tree that the digest describes. The archive digest still covers
+//! the leading member's bytes. The application bundle keeps its manifest here.
+//!
 //! # Refusals
 //!
 //! Only regular files and directories are accepted. Symlinks, hardlinked
@@ -54,6 +64,7 @@ mod error;
 mod extract;
 mod path;
 mod scan;
+mod scanned;
 
 #[cfg(test)]
 mod tests;
@@ -63,12 +74,14 @@ use std::path::Path;
 
 use cap_std::fs::Dir;
 
-pub(crate) use archive::TreeArchiveIdentity;
-pub(crate) use error::{
-    PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
+pub(crate) use archive::{LeadingMember, TreeArchiveIdentity};
+pub use error::{PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind};
+pub(crate) use extract::{
+    ExtractedTree, LeadingSpec, extract_archive, extract_archive_expecting,
+    extract_archive_with_leading, read_leading_member,
 };
-pub(crate) use extract::{ExtractedTree, extract_archive, extract_archive_expecting};
 pub(crate) use path::{EntryKind, TreeEntry};
+pub(crate) use scanned::ScannedTree;
 
 /// Bounds enforced while scanning a directory or extracting an archive.
 ///
@@ -138,6 +151,11 @@ impl<'a> Budget<'a> {
 
         Ok(())
     }
+}
+
+/// Validates `path` as a relative file path inside a tree and returns it.
+pub(crate) fn validate_file_path(path: &str) -> Result<String, TreeIdentityError> {
+    path::parse_archive_path(path.as_bytes(), false)
 }
 
 /// Canonical digest of the tree rooted at `root`.

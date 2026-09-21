@@ -150,7 +150,7 @@ retain their SAPI error types for existing callers.
 | `env` | Immutable OS-native environment resolution, provenance, selection, and redaction | No |
 | `run` | Embedded PHP execution | Yes |
 | `runtime` | Provider-neutral runtime metadata | No |
-| `build` | Runtime recipes and resolved build locks; advanced provider execution and atomic publication | No |
+| `build` | Runtime recipes and resolved build locks; application bundles; advanced provider execution, atomic publication, and bundle extraction | No |
 | `extension` | Statically linked Rust `EngineExtension` registry; `serve` adds host routes and `native-functions` adds PHP native functions | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
 | `watch` | Filesystem observation, path batching, debounce, and content fingerprints | No |
@@ -261,8 +261,8 @@ owning crates.
 | `ripht::advanced::environment` | Caller-ordered layers, dotenv inputs, selection, child-command projection, and redaction |
 | `ripht::advanced::extension` | `HostRegistry`, `PhpRegistry`, `MountPrefix`, `RouteMount`, `Router`, `routing`, the opt-in `HostControlExtension`, and the `native_functions`, `route_mounts`, and `worker_fingerprint` seams for a consumer that owns its worker or `ServerBuilder` |
 | `ripht::advanced::runtime` | Validated runtime bundles and worker launch values |
-| `ripht::build` | Provider-neutral recipes, resolved build locks, and generation identities |
-| `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, and atomic generation publication |
+| `ripht::build` | Provider-neutral recipes, resolved build locks, generation identities, and application bundle values (`ApplicationBundle`, `ApplicationBundleBuilder`, `ApplicationBundleId`, `ApplicationManifest`, `ApplicationBundleLimits`) |
+| `ripht::advanced::build` | Pinned provider execution, output ingestion, license export, static PHP prefix materialization, atomic generation publication, and content-addressed application bundle extraction (`ApplicationCache`) |
 | `ripht::advanced::process` | Process registries, launch, output, waits, and authenticated Unix failure transport |
 | `ripht::advanced::watch` | Filesystem watchers, event batches, relative paths, and content fingerprints |
 | `ripht::advanced::serve` | Custom init payloads, adapters, request resolution, routers, worker pools, host lifecycle, managed services, and service endpoints |
@@ -275,7 +275,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | Leaf crate | Use it directly for |
 |---|---|
 | `ripht-app` | Application tooling that needs Composer discovery or immutable environment resolution without the facade or PHP engine |
-| `ripht-build` | Custom provider tooling that needs recipes, locks, provider execution, license ingestion, prefix materialization, or generation publication without the facade |
+| `ripht-build` | Custom provider tooling that needs recipes, locks, provider execution, license ingestion, prefix materialization, generation publication, or application bundles without the facade |
 | `ripht-php-ast` | PHP tooling that needs byte-safe Mago projections, immutable indexes, or custom source-policy adapters without the facade |
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
@@ -524,6 +524,17 @@ The `build` feature defines provider-neutral recipes and immutable build locks.
 resolved inputs and PHP contract, exports the complete license bundle,
 materializes the static prefix, and atomically publishes a generation. Provider
 downloads remain explicit, digest-pinned build inputs.
+
+An `ApplicationBundle` packs an application's file tree into one deterministic,
+uncompressed tar archive whose first member is a canonical JSON manifest (tree
+digest, file count, entrypoint, required PHP extensions). The bundle identity is
+the SHA-256 of the archive bytes. It is unrelated to `ripht::RuntimeBundle`,
+which is a validated PHP runtime generation. `ApplicationCache` extracts a bundle
+into `<cache root>/<identity>` under a private stage and a no-replace rename, so
+concurrent and killed extractors never publish a partial tree. Only regular files
+and directories with ASCII names and paths of at most 255 bytes are bundled; the
+extracted directory is writable, so application state belongs elsewhere. Bundles
+are Unix only.
 
 A build lock and a runtime profile record the extension closure the provider
 compiled as typed entries: the canonical name (`PhpExtensionName`), why it is

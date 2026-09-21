@@ -1477,6 +1477,7 @@ fn the_digest_helper_reports_both_values() {
     let tree = ExtractedTree {
         tree_sha256: "a".repeat(64),
         entries: 1,
+        files: 1,
     };
 
     tree.require_tree_sha256(&"a".repeat(64)).unwrap();
@@ -1615,4 +1616,172 @@ fn concurrent_publishers_leave_one_winner_and_the_losers_reuse_it() {
         identity.tree_sha256
     );
     assert_eq!(names(root.path()), BTreeSet::from(["published".to_owned()]));
+}
+
+// ---------------------------------------------------------------------------
+// Leading member.
+// ---------------------------------------------------------------------------
+
+const LEADING_NAME: &str = "leading.json";
+
+fn leading_archive(root: &Path, content: &[u8]) -> (Vec<u8>, TreeArchiveIdentity) {
+    let tree = ScannedTree::open(root, &LIMITS).unwrap();
+    let mut bytes = Vec::new();
+    let identity = tree
+        .write_archive(
+            &LeadingMember {
+                name: LEADING_NAME,
+                bytes: content,
+            },
+            &mut bytes,
+        )
+        .unwrap();
+
+    (bytes, identity)
+}
+
+const LEADING_SPEC: LeadingSpec<'static> = LeadingSpec {
+    name: LEADING_NAME,
+    max_bytes: 1024,
+};
+
+#[test]
+fn a_leading_member_is_outside_the_tree_digest_and_the_extracted_tree() {
+    let source = TestDirectory::new("leading-source");
+    let destination = TestDirectory::new("leading-destination");
+
+    build_golden(source.path());
+
+    let (bytes, identity) = leading_archive(source.path(), b"{\"note\":1}");
+    let (leading, tree) = extract_archive_with_leading(
+        Cursor::new(bytes.clone()),
+        destination.path(),
+        &LIMITS,
+        &LEADING_SPEC,
+    )
+    .unwrap();
+
+    assert_eq!(leading, b"{\"note\":1}");
+    assert_eq!(identity.tree_sha256, GOLDEN_TREE_SHA256);
+    assert_eq!(tree.tree_sha256, GOLDEN_TREE_SHA256);
+    assert_eq!(tree.entries, 6);
+    assert_eq!(tree.files, 3);
+    assert_eq!(identity.files, 3);
+    assert!(!destination.join(LEADING_NAME).exists());
+    assert_ne!(identity.tar_sha256, GOLDEN_TAR_SHA256);
+    assert_eq!(
+        read_leading_member(Cursor::new(bytes), &LEADING_SPEC).unwrap(),
+        b"{\"note\":1}"
+    );
+}
+
+#[test]
+fn a_tree_with_an_entry_at_the_leading_path_is_refused() {
+    let source = TestDirectory::new("leading-reserved");
+
+    build_golden(source.path());
+    write_file(source.path(), "LEADING.json", b"{}", 0o644);
+
+    let tree = ScannedTree::open(source.path(), &LIMITS).unwrap();
+    let error = tree
+        .write_archive(
+            &LeadingMember {
+                name: LEADING_NAME,
+                bytes: b"{}",
+            },
+            io::sink(),
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, TreeIdentityError::ReservedPath { .. }));
+}
+
+#[test]
+fn a_tree_that_changes_after_its_digest_is_refused() {
+    let source = TestDirectory::new("leading-changed");
+
+    build_golden(source.path());
+
+    let tree = ScannedTree::open(source.path(), &LIMITS).unwrap();
+
+    fs::write(source.join("top.txt"), b"TOP").unwrap();
+
+    let error = tree
+        .write_archive(
+            &LeadingMember {
+                name: LEADING_NAME,
+                bytes: b"{}",
+            },
+            io::sink(),
+        )
+        .unwrap_err();
+
+    assert!(matches!(error, TreeIdentityError::TreeChanged { .. }));
+}
+
+#[test]
+fn an_archive_without_the_leading_member_first_is_refused() {
+    let destination = TestDirectory::new("leading-absent");
+    let mut bytes = raw(b"top.txt", b'0', 0o644, b"top");
+
+    bytes.extend_from_slice(&raw(LEADING_NAME.as_bytes(), b'0', 0o644, b"{}"));
+    bytes.extend_from_slice(&[0; 2 * BLOCK_BYTES]);
+
+    let error = extract_archive_with_leading(
+        Cursor::new(bytes.clone()),
+        destination.path(),
+        &LIMITS,
+        &LEADING_SPEC,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        TreeIdentityError::LeadingMemberMissing { .. }
+    ));
+    assert!(matches!(
+        read_leading_member(Cursor::new(bytes), &LEADING_SPEC),
+        Err(TreeIdentityError::LeadingMemberMissing { .. })
+    ));
+    assert!(names(destination.path()).is_empty());
+}
+
+#[test]
+fn the_leading_member_path_stays_reserved_during_extraction() {
+    let destination = TestDirectory::new("leading-twice");
+    let mut bytes = raw(LEADING_NAME.as_bytes(), b'0', 0o644, b"{}");
+
+    bytes.extend_from_slice(&raw(b"Leading.JSON", b'0', 0o644, b"{}"));
+    bytes.extend_from_slice(&[0; 2 * BLOCK_BYTES]);
+
+    let error = extract_archive_with_leading(
+        Cursor::new(bytes),
+        destination.path(),
+        &LIMITS,
+        &LEADING_SPEC,
+    )
+    .unwrap_err();
+
+    assert!(matches!(error, TreeIdentityError::CaseCollision { .. }));
+}
+
+#[test]
+fn an_oversized_leading_member_is_refused() {
+    let destination = TestDirectory::new("leading-large");
+    let mut bytes = raw(LEADING_NAME.as_bytes(), b'0', 0o644, &[b' '; 2048]);
+
+    bytes.extend_from_slice(&[0; 2 * BLOCK_BYTES]);
+
+    let error = extract_archive_with_leading(
+        Cursor::new(bytes),
+        destination.path(),
+        &LIMITS,
+        &LEADING_SPEC,
+    )
+    .unwrap_err();
+
+    assert!(matches!(
+        error,
+        TreeIdentityError::LeadingMemberTooLarge { maximum: 1024, .. }
+    ));
 }

@@ -326,3 +326,61 @@ fn bundle_types_are_available_from_the_advanced_modules() {
     let _ = accepts_link_plan;
     let _ = accepts_bundle_support;
 }
+
+#[cfg(feature = "build")]
+#[test]
+fn application_bundle_types_are_available_from_the_facade() {
+    fn accepts_values(
+        _: ripht::build::ApplicationBundle,
+        _: ripht::build::ApplicationBundleBuilder,
+        _: ripht::build::ApplicationBundleError,
+        _: ripht::build::ApplicationBundleId,
+        _: ripht::build::ApplicationBundleIdError,
+        _: ripht::build::ApplicationBundleLimits,
+        _: ripht::build::ApplicationManifest,
+    ) {
+    }
+    fn accepts_extractor(
+        _: ripht::advanced::build::ApplicationCache,
+        _: ripht::advanced::build::ExtractedApplication,
+        _: ripht::advanced::build::ExtractionDisposition,
+    ) {
+    }
+
+    let _ = accepts_values;
+    let _ = accepts_extractor;
+}
+
+#[cfg(all(feature = "build", unix))]
+#[test]
+fn an_application_bundle_round_trips_through_facade_paths() {
+    use std::io::Cursor;
+    use std::path::Path;
+
+    use ripht::advanced::build::{ApplicationCache, ExtractionDisposition};
+    use ripht::build::{ApplicationBundleBuilder, ApplicationBundleLimits};
+    use ripht::runtime::PhpExtensionName;
+
+    let limits = ApplicationBundleLimits {
+        max_entries: 1_000,
+        max_depth: 16,
+        max_file_bytes: 1 << 20,
+        max_total_bytes: 8 << 20,
+    };
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
+    let cache_root = tempfile::tempdir().expect("cache root");
+    let mut archive = Vec::new();
+    let bundle = ApplicationBundleBuilder::new(&fixture, "public/index.php", limits)
+        .php_extensions([PhpExtensionName::new("mbstring").expect("extension name")])
+        .write_to(&mut archive)
+        .expect("bundle");
+    let cache = ApplicationCache::open(cache_root.path().join("cache"), limits).expect("cache");
+    let extracted = cache.extract(Cursor::new(&archive)).expect("extraction");
+
+    assert_eq!(extracted.id(), bundle.id());
+    assert_eq!(extracted.disposition(), ExtractionDisposition::Published);
+    assert!(extracted.root().join("public/index.php").is_file());
+    cache
+        .verify(extracted.id(), bundle.manifest())
+        .expect("published tree matches its manifest");
+}

@@ -27,8 +27,25 @@ const MAX_TRAILING_BYTES: u64 = 1024 * 1024;
 pub(crate) struct ExtractedTree {
     /// Canonical digest of the destination directory after extraction.
     pub(crate) tree_sha256: String,
-    /// Directories plus files extracted.
+    /// Directories plus files extracted, not counting a leading member.
     pub(crate) entries: u64,
+    /// Regular files extracted, not counting a leading member.
+    pub(crate) files: u64,
+}
+
+/// A member the archive must start with; it is returned, not extracted.
+pub(crate) struct LeadingSpec<'a> {
+    /// Archive path of the member; one path component.
+    pub(crate) name: &'a str,
+    /// Largest content the member may declare, in bytes.
+    pub(crate) max_bytes: u64,
+}
+
+/// What the entries of an archive contributed.
+struct Unpacked {
+    entries: u64,
+    files: u64,
+    leading: Option<Vec<u8>>,
 }
 
 impl ExtractedTree {
@@ -56,7 +73,25 @@ pub(crate) fn extract_archive<R: Read>(
     destination: &Path,
     limits: &TreeLimits,
 ) -> Result<ExtractedTree, TreeIdentityError> {
-    extract(archive, destination, limits, None)
+    extract(archive, destination, limits, None, None).map(|(_, tree)| tree)
+}
+
+/// Like [`extract_archive`] for an archive that starts with `leading`.
+///
+/// The leading member's content is returned and is never written into
+/// `destination` or counted in the extracted tree. Its path stays reserved, so
+/// a later entry with the same path, or the same path in another case, is
+/// refused. An archive whose first entry is anything else fails with
+/// [`TreeIdentityError::LeadingMemberMissing`].
+pub(crate) fn extract_archive_with_leading<R: Read>(
+    archive: R,
+    destination: &Path,
+    limits: &TreeLimits,
+    leading: &LeadingSpec<'_>,
+) -> Result<(Vec<u8>, ExtractedTree), TreeIdentityError> {
+    let (bytes, tree) = extract(archive, destination, limits, Some(leading), None)?;
+
+    Ok((bytes.unwrap_or_default(), tree))
 }
 
 /// Like [`extract_archive`], and also removes the output and returns
@@ -68,20 +103,86 @@ pub(crate) fn extract_archive_expecting<R: Read>(
     limits: &TreeLimits,
     expected_tree_sha256: &str,
 ) -> Result<ExtractedTree, TreeIdentityError> {
-    extract(archive, destination, limits, Some(expected_tree_sha256))
+    extract(
+        archive,
+        destination,
+        limits,
+        None,
+        Some(expected_tree_sha256),
+    )
+    .map(|(_, tree)| tree)
+}
+
+/// Reads only the leading member of `archive`, without extracting anything.
+///
+/// Fails with [`TreeIdentityError::LeadingMemberMissing`] when the first entry
+/// is not that member.
+pub(crate) fn read_leading_member<R: Read>(
+    archive: R,
+    spec: &LeadingSpec<'_>,
+) -> Result<Vec<u8>, TreeIdentityError> {
+    let mut archive = Archive::new(archive);
+    let mut entries = archive.entries().map_err(TreeIdentityError::ArchiveRead)?;
+    let mut first = match entries.next() {
+        Some(entry) => entry.map_err(TreeIdentityError::ArchiveRead)?,
+        None => {
+            return Err(TreeIdentityError::LeadingMemberMissing {
+                name: spec.name.to_owned(),
+            });
+        }
+    };
+
+    read_leading_bytes(&mut first, spec)
+}
+
+fn read_leading_bytes<R: Read>(
+    entry: &mut Entry<'_, R>,
+    spec: &LeadingSpec<'_>,
+) -> Result<Vec<u8>, TreeIdentityError> {
+    if !entry.header().entry_type().is_file() || *entry.path_bytes() != *spec.name.as_bytes() {
+        return Err(TreeIdentityError::LeadingMemberMissing {
+            name: spec.name.to_owned(),
+        });
+    }
+
+    let size = entry.size();
+
+    if size > spec.max_bytes {
+        return Err(TreeIdentityError::LeadingMemberTooLarge {
+            name: spec.name.to_owned(),
+            maximum: spec.max_bytes,
+        });
+    }
+
+    let mut bytes = Vec::new();
+
+    entry
+        .by_ref()
+        .take(size)
+        .read_to_end(&mut bytes)
+        .map_err(TreeIdentityError::ArchiveRead)?;
+
+    if bytes.len() as u64 != size {
+        return Err(TreeIdentityError::TruncatedEntry {
+            path: spec.name.to_owned(),
+        });
+    }
+
+    Ok(bytes)
 }
 
 fn extract<R: Read>(
     archive: R,
     destination: &Path,
     limits: &TreeLimits,
+    leading: Option<&LeadingSpec<'_>>,
     expected: Option<&str>,
-) -> Result<ExtractedTree, TreeIdentityError> {
+) -> Result<(Option<Vec<u8>>, ExtractedTree), TreeIdentityError> {
     let root = open_directory(destination)?;
 
     require_empty(&root, destination)?;
 
-    match extract_into(archive, &root, destination, limits, expected) {
+    match extract_into(archive, &root, destination, limits, leading, expected) {
         Ok(tree) => Ok(tree),
         Err(cause) => match clear_directory(&root) {
             Ok(()) => Err(cause),
@@ -98,19 +199,21 @@ fn extract_into<R: Read>(
     root: &Dir,
     destination: &Path,
     limits: &TreeLimits,
+    leading: Option<&LeadingSpec<'_>>,
     expected: Option<&str>,
-) -> Result<ExtractedTree, TreeIdentityError> {
-    let entries = unpack_entries(archive, root, destination, limits)?;
+) -> Result<(Option<Vec<u8>>, ExtractedTree), TreeIdentityError> {
+    let unpacked = unpack_entries(archive, root, destination, limits, leading)?;
     let tree = ExtractedTree {
         tree_sha256: digest_directory(root, limits)?,
-        entries,
+        entries: unpacked.entries,
+        files: unpacked.files,
     };
 
     if let Some(expected) = expected {
         tree.require_tree_sha256(expected)?;
     }
 
-    Ok(tree)
+    Ok((unpacked.leading, tree))
 }
 
 fn require_empty(root: &Dir, destination: &Path) -> Result<(), TreeIdentityError> {
@@ -148,7 +251,8 @@ fn unpack_entries<R: Read>(
     root: &Dir,
     destination: &Path,
     limits: &TreeLimits,
-) -> Result<u64, TreeIdentityError> {
+    leading: Option<&LeadingSpec<'_>>,
+) -> Result<Unpacked, TreeIdentityError> {
     let mut unpacker = Unpacker {
         root,
         destination,
@@ -156,22 +260,41 @@ fn unpack_entries<R: Read>(
         budget: Budget::new(limits),
         buffer: vec![0_u8; COPY_BUFFER_BYTES],
         count: 0,
+        files: 0,
     };
     let mut archive = Archive::new(reader);
+    let mut leading_bytes = None;
 
     {
         let entries = archive.entries().map_err(TreeIdentityError::ArchiveRead)?;
 
-        for entry in entries {
+        for (index, entry) in entries.enumerate() {
             let mut entry = entry.map_err(TreeIdentityError::ArchiveRead)?;
 
-            unpacker.unpack(&mut entry)?;
+            match leading {
+                Some(spec) if index == 0 => {
+                    leading_bytes = Some(unpacker.take_leading(&mut entry, spec)?);
+                }
+                _ => unpacker.unpack(&mut entry)?,
+            }
         }
+    }
+
+    if let Some(spec) = leading
+        && leading_bytes.is_none()
+    {
+        return Err(TreeIdentityError::LeadingMemberMissing {
+            name: spec.name.to_owned(),
+        });
     }
 
     require_terminator(archive.into_inner())?;
 
-    Ok(unpacker.count)
+    Ok(Unpacked {
+        entries: unpacker.count,
+        files: unpacker.files,
+        leading: leading_bytes,
+    })
 }
 
 /// Requires the zero blocks that end a well-formed archive.
@@ -241,9 +364,28 @@ struct Unpacker<'a> {
     budget: Budget<'a>,
     buffer: Vec<u8>,
     count: u64,
+    files: u64,
 }
 
 impl Unpacker<'_> {
+    fn take_leading<R: Read>(
+        &mut self,
+        entry: &mut Entry<'_, R>,
+        spec: &LeadingSpec<'_>,
+    ) -> Result<Vec<u8>, TreeIdentityError> {
+        let bytes = read_leading_bytes(entry, spec)?;
+
+        self.registry.register(TreeEntry {
+            path: spec.name.to_owned(),
+            kind: EntryKind::File {
+                executable: false,
+                size: bytes.len() as u64,
+            },
+        })?;
+
+        Ok(bytes)
+    }
+
     fn unpack<R: Read>(&mut self, entry: &mut Entry<'_, R>) -> Result<(), TreeIdentityError> {
         let raw_path = entry.path_bytes().into_owned();
         let class = classify(entry.header().entry_type()).map_err(|kind| {
@@ -283,6 +425,7 @@ impl Unpacker<'_> {
                     kind: EntryKind::File { executable, size },
                 })?;
                 self.create_file(entry, &path, executable, size)?;
+                self.files += 1;
             }
         }
 

@@ -8,7 +8,7 @@ use thiserror::Error;
 
 /// Why a path or path component is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PathRefusal {
+pub enum PathRefusal {
     /// The path has no bytes.
     Empty,
     /// The path starts at the filesystem root.
@@ -47,7 +47,7 @@ impl fmt::Display for PathRefusal {
 
 /// Kind of entry that is neither a regular file nor a directory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UnsupportedKind {
+pub enum UnsupportedKind {
     /// Symbolic link.
     Symlink,
     /// Regular file with more than one hard link, or a hardlink archive entry.
@@ -89,7 +89,7 @@ impl fmt::Display for UnsupportedKind {
 
 /// Which bound in `TreeLimits` an input exceeded.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum TreeLimit {
+pub enum TreeLimit {
     /// `max_entries`.
     Entries,
     /// `max_depth`.
@@ -113,7 +113,7 @@ impl fmt::Display for TreeLimit {
 
 /// Why a valid tree cannot be written as a ustar archive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum UnarchivableReason {
+pub enum UnarchivableReason {
     /// The path cannot be split into a 155-byte prefix and a 100-byte name.
     PathTooLong,
     /// The file is larger than the 11-digit octal size field can hold.
@@ -131,60 +131,98 @@ impl fmt::Display for UnarchivableReason {
 
 /// Failure while scanning, archiving, or extracting a tree.
 #[derive(Debug, Error)]
-pub(crate) enum TreeIdentityError {
+pub enum TreeIdentityError {
     /// A filesystem operation failed.
     #[error("failed to {operation} {path}: {source}")]
     Io {
+        /// The operation that failed.
         operation: &'static str,
+        /// The path the operation named.
         path: PathBuf,
+        /// The underlying error.
         #[source]
         source: io::Error,
     },
 
     /// The scan or extraction root is not a plain directory.
     #[error("{path} is not a plain directory")]
-    UnsafeRoot { path: PathBuf },
+    UnsafeRoot {
+        /// The refused root.
+        path: PathBuf,
+    },
 
     /// An entry is neither a regular file nor a directory.
     #[error("unsupported {kind} at {path:?}")]
-    UnsupportedEntry { path: String, kind: UnsupportedKind },
+    UnsupportedEntry {
+        /// The entry path.
+        path: String,
+        /// What the entry is.
+        kind: UnsupportedKind,
+    },
 
     /// A path or path component is refused.
     #[error("invalid path {path:?}: {reason}")]
-    InvalidPath { path: String, reason: PathRefusal },
+    InvalidPath {
+        /// The refused path.
+        path: String,
+        /// Why it is refused.
+        reason: PathRefusal,
+    },
 
     /// Two paths differ only by ASCII case.
     #[error("path {path:?} differs from {existing:?} only by case")]
-    CaseCollision { path: String, existing: String },
+    CaseCollision {
+        /// The later path.
+        path: String,
+        /// The path already listed.
+        existing: String,
+    },
 
     /// The same path is listed twice.
     #[error("duplicate entry {path:?}")]
-    DuplicateEntry { path: String },
+    DuplicateEntry {
+        /// The repeated path.
+        path: String,
+    },
 
     /// An entry's parent directory is not listed before it.
     #[error("entry {path:?} has no listed parent directory")]
-    MissingParent { path: String },
+    MissingParent {
+        /// The entry path.
+        path: String,
+    },
 
     /// A directory archive entry declares content.
     #[error("directory entry {path:?} carries content")]
-    DirectoryWithContent { path: String },
+    DirectoryWithContent {
+        /// The directory path.
+        path: String,
+    },
 
     /// An input exceeds a configured bound.
     #[error("{limit} limit of {maximum} exceeded at {path:?}")]
     LimitExceeded {
+        /// The bound that was exceeded.
         limit: TreeLimit,
+        /// The configured maximum.
         maximum: u64,
+        /// The entry that crossed the bound.
         path: String,
     },
 
     /// A file changed between the scan and the read.
     #[error("{path:?} changed while it was read")]
-    ChangedDuringRead { path: String },
+    ChangedDuringRead {
+        /// The file path.
+        path: String,
+    },
 
     /// A valid tree cannot be represented as a ustar archive.
     #[error("cannot archive {path:?}: {reason}")]
     Unarchivable {
+        /// The entry path.
         path: String,
+        /// Why the entry does not fit.
         reason: UnarchivableReason,
     },
 
@@ -198,7 +236,10 @@ pub(crate) enum TreeIdentityError {
 
     /// The archive ends inside an entry's content.
     #[error("archive ends inside the content of {path:?}")]
-    TruncatedEntry { path: String },
+    TruncatedEntry {
+        /// The entry path.
+        path: String,
+    },
 
     /// The archive lacks the two zero blocks that end it.
     #[error("archive has no end-of-archive marker")]
@@ -210,16 +251,58 @@ pub(crate) enum TreeIdentityError {
 
     /// The extraction destination already contains entries.
     #[error("extraction destination {path} is not empty")]
-    DestinationNotEmpty { path: PathBuf },
+    DestinationNotEmpty {
+        /// The destination directory.
+        path: PathBuf,
+    },
 
     /// The extracted tree does not have the expected canonical digest.
     #[error("tree digest mismatch: expected {expected}, found {actual}")]
-    DigestMismatch { expected: String, actual: String },
+    DigestMismatch {
+        /// The digest the caller required.
+        expected: String,
+        /// The digest of the extracted tree.
+        actual: String,
+    },
+
+    /// The tree changed between its digest pass and its archive pass.
+    #[error("tree changed while it was archived: digest was {expected}, archived tree is {actual}")]
+    TreeChanged {
+        /// The digest taken before archiving.
+        expected: String,
+        /// The digest of the bytes that were archived.
+        actual: String,
+    },
+
+    /// The archive's first entry is not the required leading member.
+    #[error("archive does not start with the member {name:?}")]
+    LeadingMemberMissing {
+        /// The required member name.
+        name: String,
+    },
+
+    /// The leading member declares more content than the caller allows.
+    #[error("leading member {name:?} is larger than {maximum} bytes")]
+    LeadingMemberTooLarge {
+        /// The member name.
+        name: String,
+        /// The configured maximum.
+        maximum: u64,
+    },
+
+    /// A tree entry uses the path reserved for the archive's leading member.
+    #[error("path {path:?} is reserved for the archive's leading member")]
+    ReservedPath {
+        /// The reserved path.
+        path: String,
+    },
 
     /// Extraction failed and its partial output could not be removed.
     #[error("{cause}; removing partial output also failed: {cleanup}")]
     CleanupFailed {
+        /// The extraction failure.
         cause: Box<TreeIdentityError>,
+        /// The failure to remove the partial output.
         cleanup: io::Error,
     },
 }

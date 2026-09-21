@@ -2,9 +2,12 @@
 
 //! Reproducible construction of static PHP runtimes.
 //!
-//! This crate owns construction inputs and provider execution. Product
-//! configuration and application bundling remain with the consumer.
+//! This crate owns construction inputs and provider execution, and the
+//! deterministic [`ApplicationBundle`] archive of an application's file tree
+//! with its content-addressed [`ApplicationCache`]. Product configuration
+//! remains with the consumer.
 
+mod application_bundle;
 mod build_lock;
 mod directory_sync;
 mod platform;
@@ -17,12 +20,18 @@ mod rename_noreplace;
 mod spc_license;
 mod spc_output;
 mod spc_prefix;
-// Unreferenced outside its tests until the application bundle and runtime
-// store modules consume it.
+// The runtime store module does not consume it yet, so part of it is
+// unreferenced outside its tests.
 #[cfg(unix)]
 #[allow(dead_code, unused_imports)]
 mod tree_identity;
 
+pub use application_bundle::{
+    APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationBundle,
+    ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleId,
+    ApplicationBundleIdError, ApplicationBundleLimits, ApplicationCache, ApplicationManifest,
+    ExtractedApplication, ExtractionDisposition,
+};
 pub use build_lock::{
     RESOLVED_BUILD_LOCK_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
     ResolvedArtifactRepresentation, RuntimeBuildLock, RuntimeBuildLockCreateError,
@@ -71,4 +80,8 @@ pub use spc_prefix::{
     StaticPhpCliPrefixActivationError, StaticPhpCliPrefixBackup, StaticPhpCliPrefixError,
     StaticPhpCliPrefixIdentity, StaticPhpCliProbeExecution, activate_static_php_cli_prefix,
     materialize_static_php_cli_prefix, materialize_static_php_cli_prefix_with_execution,
+};
+#[cfg(unix)]
+pub use tree_identity::{
+    PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
 };

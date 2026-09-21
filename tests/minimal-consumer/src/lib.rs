@@ -174,6 +174,44 @@ pub fn accepts_provider_bootstrap(
 ) {
 }
 
+#[cfg(feature = "build")]
+/// Accepts application bundle values and the extractor through facade-owned paths.
+pub fn accepts_application_bundle(
+    _: ripht::build::ApplicationBundle,
+    _: ripht::build::ApplicationBundleBuilder,
+    _: ripht::build::ApplicationBundleError,
+    _: ripht::build::ApplicationBundleId,
+    _: ripht::build::ApplicationBundleIdError,
+    _: ripht::build::ApplicationBundleLimits,
+    _: ripht::build::ApplicationManifest,
+    _: ripht::advanced::build::ApplicationCache,
+    _: ripht::advanced::build::ExtractedApplication,
+    _: ripht::advanced::build::ExtractionDisposition,
+) {
+    let _ = (
+        ripht::build::APPLICATION_BUNDLE_SCHEMA,
+        ripht::build::APPLICATION_MANIFEST_MEMBER,
+    );
+}
+
+#[cfg(all(feature = "build", unix))]
+/// Accepts the refusal values an application bundle reports.
+pub fn accepts_bundle_refusals(
+    _: ripht::build::TreeIdentityError,
+    _: ripht::build::PathRefusal,
+    _: ripht::build::TreeLimit,
+    _: ripht::build::UnarchivableReason,
+    _: ripht::build::UnsupportedKind,
+) {
+}
+
+#[cfg(feature = "build")]
+const _: fn(
+    &ripht::build::ApplicationBundleBuilder,
+    &mut Vec<u8>,
+) -> Result<ripht::build::ApplicationBundle, ripht::build::ApplicationBundleError> =
+    |builder, out| builder.write_to(out);
+
 #[cfg(feature = "build-contract")]
 /// Accepts the dependency-light static PHP build contract.
 pub fn accepts_build_contract(

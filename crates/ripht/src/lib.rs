@@ -150,10 +150,23 @@ pub mod runtime {
 }
 
 /// Provider-neutral inputs and immutable records for reproducible static PHP runtime construction.
+///
+/// The application bundle values (`ApplicationBundle`, `ApplicationBundleBuilder`,
+/// `ApplicationBundleId`, `ApplicationManifest`, `ApplicationBundleLimits`) describe
+/// an application's file tree. They are unrelated to `ripht::RuntimeBundle`, which is a
+/// validated PHP runtime generation.
 #[cfg(feature = "build")]
 pub mod build {
+    #[cfg(unix)]
     pub use ripht_build::{
-        BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
+        PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
+    };
+
+    pub use ripht_build::{
+        APPLICATION_BUNDLE_SCHEMA, APPLICATION_MANIFEST_MEMBER, ApplicationBundle,
+        ApplicationBundleBuilder, ApplicationBundleError, ApplicationBundleId,
+        ApplicationBundleIdError, ApplicationBundleLimits, ApplicationManifest, BuildSapi,
+        PackageSourcePolicy, PhpConfigurationLayout, RESOLVED_BUILD_LOCK_SCHEMA_VERSION,
         RUNTIME_RECIPE_SCHEMA_VERSION, ResolvedArtifact, ResolvedArtifactKind,
         ResolvedArtifactRepresentation, ReviewedProviderAcquisitionTools, ReviewedProviderCache,
         ReviewedProviderError, ReviewedStaticPhpCliProvider, RuntimeBuildLock,
@@ -326,6 +339,9 @@ pub mod advanced {
         feature = "runtime-bundle"
     ))]
     pub mod build {
+        #[cfg(feature = "build")]
+        pub use ripht_build::{ApplicationCache, ExtractedApplication, ExtractionDisposition};
+
         #[cfg(feature = "build")]
         pub use ripht_build::{
             CapturedBuildTool, ProviderCommandCancellation, ProviderCommandExecution,

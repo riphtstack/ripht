@@ -58,6 +58,12 @@ harness = false
 required-features = ["serve"]
 
 [[test]]
+name = "application_bundle_serve"
+path = "tests/application_bundle_serve.rs"
+harness = false
+required-features = ["serve"]
+
+[[test]]
 name = "engine_extension_serve"
 path = "tests/engine_extension_serve.rs"
 harness = false
