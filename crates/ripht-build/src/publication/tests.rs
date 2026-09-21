@@ -366,3 +366,61 @@ fn a_lease_refuses_an_unfrozen_current_generation() {
         RuntimeStoreError::GenerationNotReady { .. }
     ));
 }
+
+/// Reading `current` while another thread switches it never fails.
+///
+/// The link is replaced by `rename` over an existing link, which is how the
+/// publisher switches it; the reader must see one of the two generations on
+/// every attempt.
+#[test]
+fn reading_current_while_it_is_switched_never_fails() {
+    let scratch = Scratch::new("readlink-race");
+    let root = scratch.root();
+    let generations = root.join("generations");
+
+    fs::create_dir_all(&generations).unwrap();
+
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+
+    for name in [&first, &second] {
+        fs::create_dir(generations.join(name)).unwrap();
+    }
+
+    std::os::unix::fs::symlink(format!("generations/{first}"), root.join("current")).unwrap();
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let switcher = {
+        let stop = std::sync::Arc::clone(&stop);
+        let root = root.clone();
+        let names = [first.clone(), second.clone()];
+
+        thread::spawn(move || {
+            let mut turn = 0_usize;
+
+            while !stop.load(Ordering::Relaxed) {
+                turn += 1;
+                let temporary = root.join("current.next");
+                let _ = fs::remove_file(&temporary);
+                std::os::unix::fs::symlink(format!("generations/{}", names[turn % 2]), &temporary)
+                    .unwrap();
+                fs::rename(&temporary, root.join("current")).unwrap();
+            }
+        })
+    };
+
+    let directory =
+        cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+
+    for _ in 0..20_000 {
+        let pointer = super::read_current_pointer(&directory, &root);
+
+        assert!(
+            matches!(pointer, Ok(super::CurrentPointer::Names(_))),
+            "reading a link that is being switched must not fail"
+        );
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    switcher.join().unwrap();
+}

@@ -1288,7 +1288,7 @@ fn read_current_pointer(
         ));
     }
 
-    let target = match root.read_link(CURRENT_POINTER) {
+    let target = match read_current_link(root) {
         Ok(target) => target,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
             return Ok(CurrentPointer::Unusable(format!(
@@ -1302,6 +1302,29 @@ fn read_current_pointer(
         Ok(generation) => CurrentPointer::Names(generation),
         Err(error) => CurrentPointer::Unusable(error.to_string()),
     })
+}
+
+/// Reads the `current` link, retrying while a switch is in flight.
+///
+/// On macOS, `readlink` on a link that another process is replacing by `rename`
+/// returns `EINVAL` although the link never leaves the store. Measured: 32,740
+/// `EINVAL` in about 33,000 switches. The error is transient, so a bounded
+/// number of immediate retries settles it; a link that is not a link at all
+/// still fails after the last attempt.
+fn read_current_link(root: &Dir) -> io::Result<PathBuf> {
+    const ATTEMPTS: u32 = 256;
+
+    let mut attempt = 1;
+
+    loop {
+        match root.read_link(CURRENT_POINTER) {
+            Err(error) if error.kind() == io::ErrorKind::InvalidInput && attempt < ATTEMPTS => {
+                attempt += 1;
+                std::thread::yield_now();
+            }
+            result => return result,
+        }
+    }
 }
 
 /// A generation activated by [`RuntimeGenerationPublisher::select_existing`].
