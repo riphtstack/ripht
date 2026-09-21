@@ -23,6 +23,26 @@ fn help_surfaces_are_stable() {
         &["runtime", "--help"],
         include_str!("snapshots/cli/runtime.txt"),
     );
+    assert_help(
+        &["runtime", "list", "--help"],
+        include_str!("snapshots/cli/runtime-list.txt"),
+    );
+    assert_help(
+        &["runtime", "install", "--help"],
+        include_str!("snapshots/cli/runtime-install.txt"),
+    );
+    assert_help(
+        &["runtime", "use", "--help"],
+        include_str!("snapshots/cli/runtime-use.txt"),
+    );
+    assert_help(
+        &["runtime", "show", "--help"],
+        include_str!("snapshots/cli/runtime-show.txt"),
+    );
+    assert_help(
+        &["runtime", "gc", "--help"],
+        include_str!("snapshots/cli/runtime-gc.txt"),
+    );
     assert_help(&["ext", "--help"], include_str!("snapshots/cli/ext.txt"));
     assert_help(
         &["ext", "list", "--help"],

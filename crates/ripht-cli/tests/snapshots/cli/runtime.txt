@@ -1,9 +1,17 @@
-Inspect the selected PHP runtime bundle
+Manage the installed PHP runtimes
 
-Usage: ripht runtime [OPTIONS]
+Usage: ripht runtime [OPTIONS] [COMMAND]
+
+Commands:
+  list     List the runtime generations in the store
+  install  Publish a prebuilt runtime generation without selecting it
+  use      Select the runtime generation that `current` names
+  show     Show one runtime generation, by default the current one
+  gc       Delete every generation that is neither current nor in use
+  help     Print this message or the help of the given subcommand(s)
 
 Options:
       --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
-      --runtime-store <RUNTIME_STORE>  Runtime store containing `current`
+      --runtime-store <RUNTIME_STORE>  Runtime store directory
       --json                           Emit machine-readable output
   -h, --help                           Print help

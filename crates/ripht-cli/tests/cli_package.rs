@@ -1,23 +1,15 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use ripht::advanced::build::REQUIRED_PHP_HEADERS;
-use ripht::build::{
-    BuildSapi, PackageSourcePolicy, ResolvedArtifact, ResolvedArtifactKind, RuntimeBuildLock,
-    RuntimeRecipe,
+mod support;
+
+use support::{
+    install_current_generation, json_report, tempdir, write_bundle, write_bundle_with_baseline,
+    write_bundle_with_trace_markers, write_bundle_with_worker_marker,
 };
-use ripht::runtime::{
-    BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
-    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
-    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
-};
-use sha2::{Digest, Sha256};
-use tempfile::tempdir;
 
 #[cfg(unix)]
 struct ExactChild {
@@ -72,382 +64,12 @@ impl Drop for ExactChild {
     }
 }
 
-fn json_report(output: &Output, command: &str, ok: bool) -> serde_json::Value {
-    assert!(
-        output.stderr.is_empty(),
-        "JSON mode emitted stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let keys = report
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>();
-    assert_eq!(
-        keys,
-        BTreeSet::from(["command", "data", "error", "ok", "schema", "schema_version"])
-    );
-    assert_eq!(report["schema"], "ripht.cli");
-    assert_eq!(report["schema_version"], 1);
-    assert_eq!(report["command"], command);
-    assert_eq!(report["ok"], ok);
-    if ok {
-        assert!(!report["data"].is_null());
-        assert!(report["error"].is_null());
-    } else {
-        assert!(!report["error"].is_null());
-        assert!(report["error"]["code"].is_string());
-        assert!(report["error"]["message"].is_string());
-    }
-    report
-}
-
-fn metadata(
-    build_lock_sha256: &str,
-    link_plan_digest: &str,
-    worker_digest: &str,
-    php_digest: &str,
-    provider: &ProviderPin,
-    extensions: BuiltExtensions,
-) -> RuntimeProfileMetadata {
-    RuntimeProfileMetadata::new(
-        "sha256:runtime",
-        build_lock_sha256,
-        "8.5.0",
-        RuntimeSapi::Embed,
-        ThreadModel::Nts,
-        RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
-        extensions,
-        RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
-        RuntimeArtifactDigests::new(worker_digest, php_digest).unwrap(),
-        RuntimeProvenance::new(provider.provider())
-            .unwrap()
-            .with_provider_version(provider.version())
-            .unwrap()
-            .with_link_plan_digest(link_plan_digest)
-            .unwrap(),
-    )
-    .unwrap()
-}
-
-fn compatible_runtime_target_triple() -> &'static str {
-    match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => "aarch64-apple-darwin",
-        ("x86_64", "macos") => "x86_64-apple-darwin",
-        ("aarch64", "linux") => "aarch64-unknown-linux-musl",
-        ("x86_64", "linux") => "x86_64-unknown-linux-musl",
-        _ => panic!("unsupported test target"),
-    }
-}
-
-fn provider_execution_target_triple() -> &'static str {
-    match (std::env::consts::ARCH, std::env::consts::OS, target_env()) {
-        ("aarch64", "macos", _) => "aarch64-apple-darwin",
-        ("x86_64", "macos", _) => "x86_64-apple-darwin",
-        ("aarch64", "linux", "musl") => "aarch64-unknown-linux-musl",
-        ("x86_64", "linux", "musl") => "x86_64-unknown-linux-musl",
-        ("aarch64", "linux", _) => "aarch64-unknown-linux-gnu",
-        ("x86_64", "linux", _) => "x86_64-unknown-linux-gnu",
-        _ => panic!("unsupported test target"),
-    }
-}
-
-fn target_env() -> &'static str {
-    if cfg!(target_env = "musl") {
-        "musl"
-    } else if cfg!(target_env = "gnu") {
-        "gnu"
-    } else {
-        ""
-    }
-}
-
-fn link_directives() -> Vec<String> {
-    let mut directives = vec!["rustc-link-search=native={prefix}/lib".to_string()];
-
-    match std::env::consts::OS {
-        "macos" => directives.extend([
-            "rustc-link-arg=-Wl,-force_load,{prefix}/lib/libphp.a".to_string(),
-            "rustc-link-lib=dylib=c++".to_string(),
-            "rustc-link-lib=framework=CoreFoundation".to_string(),
-            "rustc-link-lib=framework=CoreServices".to_string(),
-            "rustc-link-lib=framework=SystemConfiguration".to_string(),
-        ]),
-        "linux" => directives.extend([
-            "rustc-link-arg=-Wl,--whole-archive".to_string(),
-            "rustc-link-arg={prefix}/lib/libphp.a".to_string(),
-            "rustc-link-arg=-Wl,--no-whole-archive".to_string(),
-            "rustc-link-arg=-lstdc++".to_string(),
-            "rustc-link-lib=dylib=c".to_string(),
-            "rustc-link-lib=dylib=resolv".to_string(),
-        ]),
-        _ => directives.push("rustc-link-arg={prefix}/lib/libphp.a".to_string()),
-    }
-
-    directives
-}
-
-fn directives_sha256(directives: &[String]) -> String {
-    let mut digest = Sha256::new();
-    for directive in directives {
-        digest.update(directive);
-        digest.update(b"\n");
-    }
-    format!("{:x}", digest.finalize())
-}
-
-fn static_php_archive() -> Vec<u8> {
-    let mut archive = b"!<arch>\n".to_vec();
-
-    for name in ["zend_jit.o/", "swoole_stdext.o/"] {
-        let body = b"fixture";
-        let header = format!(
-            "{name:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-            0,
-            0,
-            0,
-            "100644",
-            body.len()
-        );
-        assert_eq!(header.len(), 60);
-        archive.extend_from_slice(header.as_bytes());
-        archive.extend_from_slice(body);
-
-        if !body.len().is_multiple_of(2) {
-            archive.push(b'\n');
-        }
-    }
-
-    archive
-}
-
-fn write_bundle(root: &Path) {
-    write_bundle_with_worker_markers(root, None, None, None);
-}
-
-fn write_bundle_with_worker_marker(root: &Path, worker_marker: Option<&Path>) {
-    write_bundle_with_worker_markers(root, worker_marker, None, None);
-}
-
-fn write_bundle_with_trace_markers(root: &Path, observer_marker: &Path, config_marker: &Path) {
-    write_bundle_with_worker_markers(root, None, Some(observer_marker), Some(config_marker));
-}
-
-fn write_bundle_with_worker_markers(
-    root: &Path,
-    worker_marker: Option<&Path>,
-    trace_marker: Option<&Path>,
-    trace_config_marker: Option<&Path>,
-) {
-    write_bundle_with_extensions(root, worker_marker, trace_marker, trace_config_marker, &[]);
-}
-
-/// Writes a bundle whose recipe requests `baseline` and whose build lock and
-/// profile record each requested extension as bundled with PHP 8.5.0.
-fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
-    write_bundle_with_extensions(root, None, None, None, baseline);
-}
-
-fn write_bundle_with_extensions(
-    root: &Path,
-    worker_marker: Option<&Path>,
-    trace_marker: Option<&Path>,
-    trace_config_marker: Option<&Path>,
-    baseline: &[&str],
-) {
-    fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
-    fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
-    fs::create_dir_all(root.join("prefix/lib")).unwrap();
-    // Header list comes from the contract, never restated — a local copy here
-    // is what broke when the contract gained `Zend/zend_observer.h`.
-    for header in REQUIRED_PHP_HEADERS {
-        let path = root.join("prefix/include/php").join(header);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, b"fixture").unwrap();
-    }
-    fs::write(
-        root.join("prefix/include/php/main/php_config.h"),
-        b"#define HAVE_JIT 1\n",
-    )
-    .unwrap();
-    let archive = static_php_archive();
-    fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
-    let archive_digest = format!("{:x}", Sha256::digest(&archive));
-    let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
-    let recipe = RuntimeRecipe::builder(
-        "8.5.0",
-        runtime_target.clone(),
-        ExtensionInputs {
-            baseline: baseline.iter().map(|name| name.to_string()).collect(),
-            ..ExtensionInputs::new()
-        }
-        .resolve()
-        .unwrap(),
-    )
-    .sapi(BuildSapi::Cli)
-    .sapi(BuildSapi::Embed)
-    .package_source_policy(PackageSourcePolicy::PreferBinary)
-    .build()
-    .unwrap();
-    let provider = ProviderPin::new(
-        "test-provider",
-        "1.0.0",
-        RuntimeTargetTriple::new(provider_execution_target_triple()).unwrap(),
-        "1".repeat(64),
-    )
-    .unwrap();
-    let closure = BuiltExtensions::new(recipe.extensions().iter().map(|extension| {
-        BuiltExtension::builtin(
-            extension.name().clone(),
-            extension.sources().iter().copied(),
-            Some("8.5.0".to_string()),
-        )
-        .unwrap()
-    }))
-    .unwrap();
-    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
-        &recipe,
-        provider.clone(),
-        closure.clone(),
-        vec![
-            ResolvedArtifact::new(
-                "php",
-                ResolvedArtifactKind::Source,
-                "https://example.com/php.tar.gz",
-                "2".repeat(64),
-            )
-            .unwrap(),
-        ],
-    )
-    .unwrap();
-    let build_lock_sha256 = build_lock.sha256().unwrap();
-    let directives = link_directives();
-    let link_plan_path = root.join("prefix/lib/ripht-link-plan.json");
-    fs::write(
-        &link_plan_path,
-        serde_json::json!({
-            "schema_version": 5,
-            "target": {
-                "os": runtime_target.os().unwrap(),
-                "arch": runtime_target.arch(),
-                "env": runtime_target.environment().unwrap_or_default()
-            },
-            "archives": [{
-                "path": "lib/libphp.a",
-                "sha256": archive_digest
-            }],
-            "directives": directives,
-            "directives_sha256": directives_sha256(&directives),
-            "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""},
-            "source_inputs": {
-                "php_version": "8.5.0",
-                "php_tarball": "php-8.5.0.tar.xz",
-                "php_tarball_hash": "fixture-upstream-digest",
-                "patched_files_sha256": "3".repeat(64),
-                "build_lock_sha256": &build_lock_sha256,
-                "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": "boost asm"
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
-    let smoke_binary = env!("CARGO_BIN_EXE_ripht-cli-test-worker").replace('\'', "'\\''");
-    let marker_line = worker_marker.map_or_else(String::new, |marker| {
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        format!("echo worker-started >> '{marker}'\n")
-    });
-    let trace_line = trace_marker.map_or_else(String::new, |marker| {
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        format!("printf '%s\\n' \"${{RIPHT_WORKER_FUNCTION_TRACING-unset}}\" >> '{marker}'\n")
-    });
-    let trace_config = trace_config_marker.map_or_else(String::new, |marker| {
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        format!("RIPHT_TEST_TRACE_CONFIG_MARKER='{marker}' ")
-    });
-    fs::write(
-        root.join("worker"),
-        format!(
-            "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.0 exec '{smoke_binary}' --worker normal\n"
-        ),
-    )
-    .unwrap();
-    fs::write(
-        root.join("php"),
-        br#"#!/bin/sh
-printf '%s\n' "$@" > "$RIPHT_TEST_PHP_ARGS"
-cat "$RIPHT_TEST_COMPOSER_OUTPUT"
-exit "${RIPHT_TEST_PHP_EXIT:-0}"
-"#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for path in [root.join("worker"), root.join("php")] {
-            let mut permissions = fs::metadata(&path).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(path, permissions).unwrap();
-        }
-    }
-    let worker_digest = format!(
-        "{:x}",
-        Sha256::digest(fs::read(root.join("worker")).unwrap())
-    );
-    let php_digest = format!("{:x}", Sha256::digest(fs::read(root.join("php")).unwrap()));
-    let runtime = metadata(
-        &build_lock_sha256,
-        &link_plan_digest,
-        &worker_digest,
-        &php_digest,
-        &provider,
-        closure,
-    );
-    let notice = b"PHP fixture license\n";
-    let notice_name = "php_LICENSE.txt";
-    let licenses = RuntimeLicenseManifest::new(
-        &runtime,
-        provider,
-        vec![
-            RuntimeLicenseEntry::new(
-                "php",
-                "PHP-3.01",
-                notice_name,
-                format!("{:x}", Sha256::digest(notice)),
-            )
-            .unwrap(),
-        ],
-    )
-    .unwrap();
-
-    fs::write(root.join("ripht-recipe.json"), recipe.to_json().unwrap()).unwrap();
-    fs::write(
-        root.join("ripht-build-lock.json"),
-        build_lock.to_json().unwrap(),
-    )
-    .unwrap();
-    fs::write(root.join("ripht-runtime.json"), runtime.to_json().unwrap()).unwrap();
-    fs::write(
-        root.join("ripht-licenses.json"),
-        licenses.to_json().unwrap(),
-    )
-    .unwrap();
-    fs::create_dir(root.join("notices")).unwrap();
-    fs::write(root.join("notices").join(notice_name), notice).unwrap();
-}
-
 #[cfg(unix)]
 #[test]
 fn runtime_json_uses_the_versioned_response_envelope() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .args([
@@ -470,10 +92,7 @@ fn runtime_json_uses_the_versioned_response_envelope() {
 fn extension_list_json_uses_a_leaf_local_flag() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
         .args([
@@ -497,10 +116,9 @@ fn extension_list_json_uses_a_leaf_local_flag() {
 fn extension_list_renders_the_typed_records() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle_with_baseline(&generation, &["mbstring", "curl"]);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, |generation| {
+        write_bundle_with_baseline(generation, &["mbstring", "curl"])
+    });
     let store = store.to_str().unwrap();
 
     let text = Command::new(env!("CARGO_BIN_EXE_ripht"))
@@ -592,10 +210,7 @@ fn runtime_inspection_flags_are_rejected_before_provider_execution() {
 fn doctor_json_reports_a_missing_lock_file() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
@@ -622,10 +237,7 @@ fn doctor_json_reports_a_missing_lock_file() {
 fn doctor_human_failures_use_stderr_without_profile_stdout() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
     fs::write(app.join("composer.json"), r#"{"require":{"ext-curl":"*"}}"#).unwrap();
@@ -653,10 +265,7 @@ fn doctor_human_failures_use_stderr_without_profile_stdout() {
 fn doctor_json_executes_the_application_probe() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -693,10 +302,7 @@ fn doctor_json_executes_the_application_probe() {
 fn doctor_uses_project_config_then_environment_then_one_run_flag() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("web")).unwrap();
@@ -804,10 +410,7 @@ fn doctor_json_reports_preflight_failures_as_json() {
 fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("web")).unwrap();
@@ -847,10 +450,7 @@ fn doctor_uses_custom_document_root_entry_and_accepts_application_error_status()
 fn doctor_rejects_a_php_status_projection_mismatch() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -883,10 +483,7 @@ fn doctor_rejects_a_php_status_projection_mismatch() {
 fn ext_check_runs_composer_through_the_runtime_php_artifact() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
@@ -964,10 +561,7 @@ fn ext_check_runs_composer_through_the_runtime_php_artifact() {
 fn ext_check_without_composer_metadata_is_not_applicable() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
 
@@ -995,10 +589,7 @@ fn ext_check_without_composer_metadata_is_not_applicable() {
 fn ext_check_json_reports_a_missing_lock() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
@@ -1031,10 +622,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
 
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(&app).unwrap();
@@ -1086,10 +674,7 @@ fn serve_json_redacts_external_composer_diagnostics() {
 fn serve_rejects_a_missing_lock_before_binding() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir(&app).unwrap();
@@ -1139,11 +724,10 @@ fn serve_rejects_a_missing_lock_before_binding() {
 fn serve_binds_before_starting_workers() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
     let worker_marker = temp.path().join("worker-started.log");
-    write_bundle_with_worker_marker(&generation, Some(&worker_marker));
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, |generation| {
+        write_bundle_with_worker_marker(generation, Some(&worker_marker))
+    });
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -1172,12 +756,11 @@ fn serve_binds_before_starting_workers() {
 fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
     let observer_marker = temp.path().join("trace-observer.log");
     let config_marker = temp.path().join("trace-config.jsonl");
-    write_bundle_with_trace_markers(&generation, &observer_marker, &config_marker);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, |generation| {
+        write_bundle_with_trace_markers(generation, &observer_marker, &config_marker)
+    });
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -1267,11 +850,10 @@ fn serve_trace_flags_override_config_and_reach_an_armed_worker_in_order() {
 fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
     let worker_marker = temp.path().join("worker-started.log");
-    write_bundle_with_worker_marker(&generation, Some(&worker_marker));
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, |generation| {
+        write_bundle_with_worker_marker(generation, Some(&worker_marker))
+    });
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();
@@ -1322,10 +904,7 @@ fn serve_uses_project_config_and_handles_sigterm_with_graceful_worker_shutdown()
 fn serve_starts_shutdown_before_an_active_request_finishes() {
     let temp = tempdir().unwrap();
     let store = temp.path().join("runtime/default");
-    let generation = store.join("generations/one");
-    fs::create_dir_all(&generation).unwrap();
-    write_bundle(&generation);
-    std::os::unix::fs::symlink("generations/one", store.join("current")).unwrap();
+    install_current_generation(&store, write_bundle);
 
     let app = temp.path().join("app");
     fs::create_dir_all(app.join("public")).unwrap();

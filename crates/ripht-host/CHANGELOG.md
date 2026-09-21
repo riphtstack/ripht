@@ -118,6 +118,15 @@ runtime. (Released under the name `ripht-server`; the crate was renamed to
   more than `MAX_EXTENSION_FINGERPRINT_LEN` (4096) bytes is refused by
   `WorkerReady::validate` with `ProtocolError::FieldTooLong`.
 
+- `RuntimeBundle::load_current` leases the generation `current` names before it
+  validates it: a shared `flock` on the generation directory that keeps
+  `RuntimeStore::gc` from retiring the generation while any clone of the bundle
+  is alive. It refuses a generation directory whose name is not 64 lowercase hex
+  characters and a tree that is not frozen read-only. The lock is on a
+  close-on-exec descriptor, so a worker that outlives its host runs without a
+  lease. `RuntimeBundleError::Lease` replaces `InvalidCurrentTarget`,
+  `CurrentEscapesStore`, and `InvalidCurrentLayout`.
+
 The published crate does not execute PHP by itself; the PHP bridge lives in
 the unpublished `ripht-php-worker` companion crate. The public API is alpha
 and may change before a stable release.

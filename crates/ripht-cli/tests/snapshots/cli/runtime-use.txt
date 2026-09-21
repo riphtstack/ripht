@@ -1,0 +1,12 @@
+Select the runtime generation that `current` names
+
+Usage: ripht runtime use [OPTIONS] <SELECTOR>
+
+Arguments:
+  <SELECTOR>  Generation id, or a unique prefix of at least 12 hex characters
+
+Options:
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --runtime-store <RUNTIME_STORE>  Runtime store directory
+      --json                           Emit machine-readable output
+  -h, --help                           Print help

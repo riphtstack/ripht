@@ -1,11 +1,13 @@
 //! Loading and validating one immutable PHP runtime bundle.
 
+use std::convert::Infallible;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -16,9 +18,9 @@ use crate::{
     WorkerCommand,
 };
 use ripht_build::{
-    RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
-    RuntimePublicationInputsError, RuntimeRecipe, RuntimeRecipeJsonError,
-    validate_runtime_publication_inputs,
+    GenerationLease, RuntimeBuildLock, RuntimeBuildLockJsonError, RuntimeBuildLockProfileError,
+    RuntimePublicationInputsError, RuntimeRecipe, RuntimeRecipeJsonError, RuntimeStore,
+    RuntimeStoreError, validate_runtime_publication_inputs,
 };
 use ripht_php_protocol::{WORKER_ENV, WORKER_TOKEN};
 use ripht_runtime_manifest::{
@@ -48,10 +50,31 @@ fn compatible_runtime_target_triple() -> &'static str {
 }
 
 /// A validated, immutable PHP runtime generation.
+///
+/// A bundle returned by [`RuntimeBundle::load_current`] holds a shared lease on
+/// its generation directory: an `flock` on the directory's inode that keeps
+/// `RuntimeStore::gc` from retiring the generation while any clone of the bundle
+/// is alive. Clones share one lease, and it is released when the last clone
+/// drops or the process exits. A bundle from [`RuntimeBundle::load`] names a
+/// path outside any store and holds no lease.
+///
+/// The host process holds the lease for as long as it keeps the bundle, so it
+/// must keep the bundle alive for as long as it runs workers from it. Workers
+/// are child processes that reload the generation by path and rely on the host's
+/// lease. The lock is held on a close-on-exec descriptor, so a worker never
+/// inherits it: a worker that outlives its host, for example after `SIGKILL` of
+/// the host, runs without a lease, and a later collection can retire the
+/// generation it was started from.
 #[derive(Clone, Debug)]
 pub struct RuntimeBundle {
     root: PathBuf,
     metadata: RuntimeProfileMetadata,
+    lease: Option<Arc<GenerationLease>>,
+}
+
+/// The store's validator when only the lease is taken, which never runs it.
+fn no_validation(_generation: &Path) -> Result<(), Infallible> {
+    Ok(())
 }
 
 impl RuntimeBundle {
@@ -76,12 +99,22 @@ impl RuntimeBundle {
 
         let build_lock = validate_generation_manifests(&root, &directory, &metadata)?;
 
-        let bundle = Self { root, metadata };
+        let bundle = Self {
+            root,
+            metadata,
+            lease: None,
+        };
         bundle.validate_artifacts(&directory, &build_lock)?;
         Ok(bundle)
     }
 
     /// Loads the generation selected by an immutable runtime store's `current` link.
+    ///
+    /// The generation is leased before it is validated, so it cannot be retired
+    /// between the two. `current` must be a relative link to
+    /// `generations/<64 lowercase hex characters>`, and that directory must be a
+    /// frozen, read-only tree; any other shape is refused. The returned bundle
+    /// and its clones keep the lease.
     pub fn load_current(store: impl AsRef<Path>) -> Result<Self, RuntimeBundleError> {
         let requested_store = store.as_ref().to_path_buf();
         let store =
@@ -89,34 +122,14 @@ impl RuntimeBundle {
                 path: requested_store,
                 source,
             })?;
-        let current = store.join("current");
-        let target = fs::read_link(&current).map_err(|source| RuntimeBundleError::Io {
-            path: current.clone(),
-            source,
-        })?;
-        if target.is_absolute() {
-            return Err(RuntimeBundleError::InvalidCurrentTarget(target));
-        }
+        let lease = RuntimeStore::open(&store, no_validation)
+            .and_then(|store| store.acquire_lease())
+            .map_err(RuntimeBundleError::Lease)?;
+        let mut bundle = Self::load(lease.path())?;
 
-        let generation = fs::canonicalize(&current).map_err(|source| RuntimeBundleError::Io {
-            path: current,
-            source,
-        })?;
-        if !generation.starts_with(&store) {
-            return Err(RuntimeBundleError::CurrentEscapesStore(generation));
-        }
-        let relative = generation
-            .strip_prefix(&store)
-            .expect("generation is beneath the canonical store")
-            .components()
-            .collect::<Vec<_>>();
-        if relative.len() != 2
-            || relative[0] != std::path::Component::Normal("generations".as_ref())
-        {
-            return Err(RuntimeBundleError::InvalidCurrentLayout(generation));
-        }
+        bundle.lease = Some(Arc::new(lease));
 
-        Self::load(generation)
+        Ok(bundle)
     }
 
     /// Returns the canonical generation directory.
@@ -158,11 +171,14 @@ impl RuntimeBundle {
         Ok(command)
     }
 
+    /// Loads the generation again and returns it with this bundle's lease.
     fn revalidate(&self) -> Result<Self, RuntimeBundleError> {
-        let current = Self::load(&self.root)?;
+        let mut current = Self::load(&self.root)?;
         if current.metadata != self.metadata {
             return Err(RuntimeBundleError::GenerationChanged(self.root.clone()));
         }
+
+        current.lease = self.lease.clone();
 
         Ok(current)
     }
@@ -802,12 +818,12 @@ pub enum RuntimeBundleError {
     },
     /// The worker file is not executable on a Unix host.
     NotExecutable(PathBuf),
-    /// The store's current link is absolute.
-    InvalidCurrentTarget(PathBuf),
-    /// The store's current link resolves outside the store.
-    CurrentEscapesStore(PathBuf),
-    /// The store's current link does not target exactly one generation.
-    InvalidCurrentLayout(PathBuf),
+    /// The store's current generation could not be leased.
+    ///
+    /// `current` is absent, is not a relative link to `generations/<sha256>`,
+    /// names a generation that is missing or not frozen, or the store is on a
+    /// network filesystem.
+    Lease(RuntimeStoreError<Infallible>),
     /// The generation's runtime profile changed after this bundle was loaded.
     GenerationChanged(PathBuf),
     /// A bundle artifact resolves outside the generation directory.
@@ -921,21 +937,7 @@ impl fmt::Display for RuntimeBundleError {
                 "runtime artifact is not executable: {}",
                 path.display()
             ),
-            Self::InvalidCurrentTarget(path) => write!(
-                formatter,
-                "runtime current target must be relative: {}",
-                path.display()
-            ),
-            Self::CurrentEscapesStore(path) => write!(
-                formatter,
-                "runtime current target escapes its store: {}",
-                path.display()
-            ),
-            Self::InvalidCurrentLayout(path) => write!(
-                formatter,
-                "runtime current target must be generations/<id>: {}",
-                path.display()
-            ),
+            Self::Lease(error) => write!(formatter, "runtime current generation: {error}"),
             Self::GenerationChanged(path) => write!(
                 formatter,
                 "runtime generation changed after validation: {}",
@@ -976,8 +978,66 @@ impl Error for RuntimeBundleError {
             Self::BuildIdentity(error) => Some(error),
             Self::PublicationIdentity(error) => Some(error),
             Self::LicenseBundle(error) => Some(error),
+            Self::Lease(error) => Some(error),
             Self::Runtime(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::test_support as support;
+    use super::*;
+
+    use ripht_build::{RuntimeActivationMode, RuntimeGcKeepReason, RuntimeGcOptions};
+
+    fn load_bundle(path: &Path) -> Result<(), RuntimeBundleError> {
+        RuntimeBundle::load(path).map(|_| ())
+    }
+
+    #[test]
+    fn revalidation_keeps_the_lease_of_the_bundle_it_came_from() {
+        let temp = support::tempdir().unwrap();
+        let store = RuntimeStore::open(temp.path(), load_bundle).unwrap();
+        let leased = support::install_generation(
+            temp.path(),
+            load_bundle,
+            Some(RuntimeActivationMode::Initialize),
+            |root| support::write_variant_bundle(root, "a"),
+        );
+        let bundle = RuntimeBundle::load_current(temp.path()).unwrap();
+
+        support::install_generation(
+            temp.path(),
+            load_bundle,
+            Some(RuntimeActivationMode::ReplaceCurrent),
+            |root| support::write_variant_bundle(root, "b"),
+        );
+
+        let revalidated = bundle.revalidate().unwrap();
+
+        drop(bundle);
+
+        let report = store.gc(RuntimeGcOptions::default()).unwrap();
+
+        assert!(report.retired.is_empty());
+        assert!(
+            report
+                .kept
+                .iter()
+                .any(|kept| kept.generation == leased && kept.reason == RuntimeGcKeepReason::Leased)
+        );
+
+        drop(revalidated);
+
+        assert_eq!(
+            store.gc(RuntimeGcOptions::default()).unwrap().retired,
+            [leased]
+        );
     }
 }

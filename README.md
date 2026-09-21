@@ -574,25 +574,79 @@ The CLI consumes a provider-built runtime store. Commands use
 
 ```text
 <store>/
-├── current ──▶ generations/<name>
-└── generations/
-    └── <name>/
-        ├── ripht-recipe.json
-        ├── ripht-build-lock.json
-        ├── ripht-runtime.json
-        ├── ripht-licenses.json
-        ├── notices/...
-        └── artifacts named by the metadata
+├── current ──▶ generations/<64-hex>
+├── generations/
+│   ├── <64-hex>/               frozen, read-only, named by its content digest
+│   │   ├── ripht-recipe.json
+│   │   ├── ripht-build-lock.json
+│   │   ├── ripht-runtime.json
+│   │   ├── ripht-licenses.json
+│   │   ├── notices/...
+│   │   └── artifacts named by the metadata
+│   └── .retired-<64-hex>-<n>/  generation `gc` is deleting; `list` and `show` hide it
+├── staging/                    trees being copied in before publication
+├── transactions/               install and use records, finished after a crash
+└── .publication.lock           held by `install`, `use`, and `gc` while they write
 ```
 
-`current` must be a relative link to one generation inside the store. Ripht
-validates the recipe, resolved build lock, provider identity, license notices,
-OS, architecture, embed SAPI, NTS thread model, artifact digests, executables,
-and static prefix before use.
+`current` must be a relative link to `generations/<64 lowercase hex characters>`,
+and that directory must be a frozen, read-only tree; `serve`, `doctor`, `ext`,
+and `runtime` with no subcommand refuse anything else. Ripht validates the
+recipe, resolved build lock, provider identity, license notices, OS,
+architecture, embed SAPI, NTS thread model, artifact digests, executables, and
+static prefix before use.
+
+`ripht runtime` manages the generations in one store:
 
 ```bash
-ripht runtime
+ripht runtime list
 ```
+
+```bash
+ripht runtime install ./built-runtime
+```
+
+```bash
+ripht runtime use 3f9ac01d7e42
+```
+
+```bash
+ripht runtime show
+```
+
+```bash
+ripht runtime gc --dry-run
+```
+
+- `list` prints `current` and every generation with its state: `ready`,
+  `publishing` (not frozen: a publication in progress, or a generation someone
+  made writable), or `damaged`. It reads without taking the lock, so it works
+  while another command is writing.
+- `install PATH` copies a directory holding a complete runtime generation into
+  the store and names it by the SHA-256 of its tree. It does not select it;
+  installing content that is already present reuses the generation.
+- `use SELECTOR` moves `current` to a ready generation with one atomic rename,
+  and replaces a `current` that is damaged.
+- `show [SELECTOR]` prints one generation and its runtime profile; with no
+  selector it shows the generation `current` names. A bare `ripht runtime` is
+  `ripht runtime show`.
+- `gc [--dry-run]` deletes every generation that is neither `current` nor in
+  use; `--dry-run` reports what it would delete and changes nothing.
+
+A selector is a generation id or a unique prefix of at least 12 lowercase hex
+characters. `list --verify` and `show --verify` also run the structural check
+and re-hash each ready generation, and exit 1 when one fails either check.
+`--runtime-store` and `--json` are valid before or after the subcommand. `--json` prints the `ripht.cli` envelope with the command names
+`runtime`, `runtime.list`, `runtime.install`, `runtime.use`, `runtime.show`,
+and `runtime.gc`. There is no `runtime build` command yet.
+
+A generation is in use while a process holds a lease on it. `serve`, `doctor`,
+and `ext` take a shared `flock` on the current generation's directory for as
+long as they keep its bundle, and `gc` skips a leased generation. The lock is
+close-on-exec, so a worker never inherits it: a worker that outlives the process
+that started it, for example after `SIGKILL` of that process, holds no lease.
+Leases and `gc` are refused on network filesystems. Only macOS and Linux are
+supported.
 
 ```bash
 ripht ext list
@@ -659,9 +713,9 @@ can use `ripht::config::ConfigBuilder` and inspect each value's source:
 cargo run -p ripht --example configuration --no-default-features --features app -- .
 ```
 
-There is no installed runtime build, download, install, or update CLI command
-yet. Provider tools use the Rust build facade; the installed CLI consumes a
-published runtime store.
+There is no installed runtime build or download command yet. Provider tools use
+the Rust build facade to construct a generation directory; `ripht runtime
+install` publishes it into a store.
 
 ## Workspace map
 

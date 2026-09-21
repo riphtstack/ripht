@@ -28,6 +28,7 @@ use tracing_subscriber::EnvFilter;
 
 mod composer;
 mod run;
+mod runtime;
 
 const DEFAULT_PROBE_PATH: &str = "/";
 /// Largest request body this binary accepts.
@@ -66,8 +67,8 @@ enum CommandKind {
     Run(run::RunArgs),
     /// Serve a PHP application.
     Serve(ServeArgs),
-    /// Inspect the selected PHP runtime bundle.
-    Runtime(Box<RuntimeArgs>),
+    /// Manage the installed PHP runtimes.
+    Runtime(Box<runtime::RuntimeArgs>),
     /// Inspect the extensions selected by a runtime bundle.
     Ext(ExtArgs),
     /// Validate the runtime bundle and application Composer platform.
@@ -122,16 +123,6 @@ enum LogFormat {
     Auto,
     Compact,
     Json,
-}
-
-#[derive(Debug, Args)]
-struct RuntimeArgs {
-    /// Runtime store containing `current`.
-    #[arg(long)]
-    runtime_store: Option<PathBuf>,
-    /// Emit machine-readable output.
-    #[arg(long)]
-    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -223,11 +214,6 @@ struct CliResponseError {
     code: &'static str,
     message: String,
     phase: Option<&'static str>,
-}
-
-#[derive(Debug, Serialize)]
-struct RuntimeData<'a> {
-    profile: &'a RuntimeProfileMetadata,
 }
 
 #[derive(Debug, Serialize)]
@@ -483,7 +469,7 @@ fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
             }
         }
         CommandKind::Runtime(args) => {
-            run_runtime(*args, config_file.as_deref()).map(|()| ExitCode::SUCCESS)
+            runtime::execute(*args, config_file.as_deref()).map(|()| ExitCode::SUCCESS)
         }
         CommandKind::Ext(args) => run_ext(args, config_file.as_deref()).map(|()| ExitCode::SUCCESS),
         CommandKind::Doctor(args) => {
@@ -557,47 +543,6 @@ fn resolve_log_format(format: LogFormat, stderr_is_terminal: bool) -> LogFormat 
     }
 }
 
-fn run_runtime(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
-    let config = resolve_config(
-        &std::env::current_dir()?,
-        config_file,
-        ConfigOverrides {
-            runtime_store: args.runtime_store,
-            ..ConfigOverrides::default()
-        },
-    )
-    .map_err(|error| {
-        command_error(
-            args.json,
-            "runtime",
-            "config_invalid",
-            Some("config"),
-            error.to_string(),
-        )
-    })?;
-    let bundle = RuntimeBundle::load_current(config.runtime_store_path()).map_err(|error| {
-        command_error(
-            args.json,
-            "runtime",
-            "runtime_load_failed",
-            None,
-            error.to_string(),
-        )
-    })?;
-    if args.json {
-        emit_json_response(
-            "runtime",
-            true,
-            Some(RuntimeData {
-                profile: bundle.metadata(),
-            }),
-            None,
-        )?;
-    } else {
-        print_profile(bundle.metadata());
-    }
-    Ok(())
-}
 fn run_ext(args: ExtArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
     match args.command {
         ExtCommand::List(args) => {
@@ -903,6 +848,8 @@ fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn 
             ..ConfigOverrides::default()
         },
     )?;
+    // The bundle holds the generation's lease, so it must stay in scope until
+    // the server has stopped.
     let bundle = RuntimeBundle::load_current(config.runtime_store_path())?;
     let composer = composer::check(&app, &bundle, args.composer_bin.as_deref(), args.dev);
     if !composer.is_satisfied() {

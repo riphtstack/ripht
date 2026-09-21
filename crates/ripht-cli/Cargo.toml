@@ -17,7 +17,7 @@ axum.workspace = true
 clap.workspace = true
 command-group.workspace = true
 http-body-util.workspace = true
-ripht = { workspace = true, features = ["runtime-bundle", "serve"] }
+ripht = { workspace = true, features = ["build", "runtime-bundle", "serve"] }
 ripht-php-protocol = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -27,7 +27,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-ripht = { workspace = true, features = ["build"] }
 ripht-php-protocol.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
@@ -44,4 +43,9 @@ required-features = ["test-support"]
 [[test]]
 name = "cli_package"
 path = "tests/cli_package.rs"
+required-features = ["test-support"]
+
+[[test]]
+name = "runtime_commands"
+path = "tests/runtime_commands.rs"
 required-features = ["test-support"]

@@ -1,0 +1,13 @@
+Show one runtime generation, by default the current one
+
+Usage: ripht runtime show [OPTIONS] [SELECTOR]
+
+Arguments:
+  [SELECTOR]  Generation id, or a unique prefix of at least 12 hex characters; default: current
+
+Options:
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --runtime-store <RUNTIME_STORE>  Runtime store directory
+      --verify                         Also run the structural validator on the generation and re-hash its tree
+      --json                           Emit machine-readable output
+  -h, --help                           Print help
