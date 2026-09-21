@@ -20,6 +20,8 @@ use thiserror::Error;
 
 #[cfg(unix)]
 use crate::tree_identity::{TreeIdentityError, TreeLimits};
+#[cfg(unix)]
+use crate::{RuntimeBuildError, RuntimeGenerationBuild};
 
 #[cfg(unix)]
 use super::{RUNTIME_TREE_DEPTH_LIMIT, RUNTIME_TREE_ENTRY_LIMIT, gc, lease, publishing, reader};
@@ -669,6 +671,31 @@ where
 
             Err(unsupported())
         }
+    }
+
+    /// Builds the generation `build` describes and publishes it as
+    /// [`RuntimeStore::install`] does.
+    ///
+    /// The generation tree is assembled first, in a scratch directory outside the
+    /// store, without the publisher lock and without creating the store root.
+    /// Only then is the finished tree copied into the store under the lock, so
+    /// [`RuntimeStore::select`], [`RuntimeStore::gc`], and [`RuntimeStore::list`]
+    /// are not held up while the provider output is validated and the prefix is
+    /// probed. A build that fails before the copy publishes nothing and leaves the
+    /// store as it was. Building the same inputs again reuses the generation.
+    ///
+    /// The store never runs a provider. `build.provider_output` is the directory a
+    /// finished provider run wrote, and `build.worker` is an executable the
+    /// caller supplies; see [`RuntimeGenerationBuild`].
+    #[cfg(unix)]
+    pub fn build(
+        &self,
+        build: &RuntimeGenerationBuild<'_>,
+        activation: Option<RuntimeActivationMode>,
+    ) -> Result<RuntimePublicationOutcome, RuntimeBuildError<E>> {
+        let tree = build.assemble()?;
+
+        Ok(self.install(tree.path(), activation)?)
     }
 
     /// Points `current` at the generation `selector` names.

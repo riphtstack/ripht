@@ -159,7 +159,8 @@ pub mod runtime {
 pub mod build {
     #[cfg(unix)]
     pub use ripht_build::{
-        PathRefusal, TreeIdentityError, TreeLimit, UnarchivableReason, UnsupportedKind,
+        PathRefusal, RuntimeGenerationTree, TreeIdentityError, TreeLimit, UnarchivableReason,
+        UnsupportedKind,
     };
 
     pub use ripht_build::{
@@ -350,6 +351,9 @@ pub mod advanced {
         pub use ripht_build::{
             GenerationLease, RuntimeGcOptions, RuntimeStore, RuntimeStoreError, RuntimeVerification,
         };
+
+        #[cfg(all(feature = "build", unix))]
+        pub use ripht_build::{RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild};
 
         #[cfg(feature = "build")]
         pub use ripht_build::{

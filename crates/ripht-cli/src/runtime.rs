@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
 use ripht::advanced::build::{
-    RuntimeGcOptions, RuntimePublicationDisposition, RuntimeStore, RuntimeStoreError,
-    RuntimeVerification,
+    RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome, RuntimeStore,
+    RuntimeStoreError, RuntimeVerification,
 };
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeBundleError};
 use ripht::build::{
@@ -27,6 +27,9 @@ use crate::{
     CliResponseError, JsonAlreadyRendered, command_error, emit_json_response, profile_message,
     resolve_config,
 };
+
+#[cfg(unix)]
+mod build;
 
 /// Manage the PHP runtime generations in a runtime store.
 ///
@@ -55,6 +58,8 @@ enum RuntimeCommand {
     List(ListArgs),
     /// Publish a prebuilt runtime generation without selecting it.
     Install(InstallArgs),
+    /// Build a runtime generation from a recipe and a finished provider run.
+    Build(BuildArgs),
     /// Select the runtime generation that `current` names.
     Use(UseArgs),
     /// Show one runtime generation, by default the current one.
@@ -69,6 +74,7 @@ impl RuntimeCommand {
         match self {
             Self::List(_) => "runtime.list",
             Self::Install(_) => "runtime.install",
+            Self::Build(_) => "runtime.build",
             Self::Use(_) => "runtime.use",
             Self::Show(_) => "runtime.show",
             Self::Gc(_) => "runtime.gc",
@@ -88,6 +94,50 @@ struct InstallArgs {
     /// Directory holding a complete runtime generation.
     #[arg(value_name = "PATH")]
     path: PathBuf,
+}
+
+// `runtime build` runs no provider. The provider run (`craft`, then
+// `dump-license`) has already finished, and these arguments name what it wrote
+// and what ran it.
+#[derive(Debug, Args)]
+#[cfg_attr(not(unix), allow(dead_code))]
+#[command(after_help = "\
+The recipe is the canonical runtime recipe JSON that `RuntimeRecipe::to_json` \
+writes; every generation holds one as ripht-recipe.json. The worker is any \
+executable file: Ripht does not produce one, and the command checks that it is \
+a non-empty executable, not that it links the generation's own libphp.a. The \
+provider's pin defaults to the reviewed pin for this host; --provider-pin \
+replaces it.
+
+Nothing is selected: build publishes the generation, then `ripht runtime use` \
+selects it. Building the same inputs again reports the existing generation. The \
+generation is assembled under the system temporary directory (TMPDIR) before it \
+is copied into the store.")]
+struct BuildArgs {
+    /// Runtime recipe JSON file.
+    #[arg(long, value_name = "FILE")]
+    recipe: PathBuf,
+    /// Worker executable the generation ships.
+    #[arg(long, value_name = "PATH")]
+    worker: PathBuf,
+    /// Directory the provider run wrote: buildroot/, downloads/, source/php-src/.
+    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
+    provider_output: PathBuf,
+    /// Directory the provider's license export wrote.
+    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
+    license_export: PathBuf,
+    /// The Static PHP CLI executable that ran.
+    #[arg(long, value_name = "PATH", help_heading = "Provider run")]
+    provider: PathBuf,
+    /// Provider pin JSON, replacing the reviewed pin for this host.
+    #[arg(long, value_name = "FILE", help_heading = "Provider run")]
+    provider_pin: Option<PathBuf>,
+    /// C compiler the provider run used.
+    #[arg(long, value_name = "PATH", help_heading = "Provider run")]
+    compiler: PathBuf,
+    /// macOS SDK directory the provider run used; macOS runtimes only.
+    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
+    sdk: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -142,6 +192,7 @@ pub(crate) fn execute(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(
         None => session.show(None, false),
         Some(RuntimeCommand::List(args)) => session.list(args.verify),
         Some(RuntimeCommand::Install(args)) => session.install(&args.path),
+        Some(RuntimeCommand::Build(args)) => session.build(&args),
         Some(RuntimeCommand::Use(args)) => session.select(&args.selector),
         Some(RuntimeCommand::Show(args)) => session.show(args.selector.as_deref(), args.verify),
         Some(RuntimeCommand::Gc(args)) => session.gc(args.dry_run),
@@ -244,24 +295,45 @@ impl Session {
             .store
             .install(source, None)
             .map_err(|error| self.fail(&error))?;
+
+        self.render_publication(&outcome, "installed")
+    }
+
+    /// Reports a generation that was published, or found already published.
+    fn render_publication(
+        &self,
+        outcome: &RuntimePublicationOutcome,
+        past_tense: &str,
+    ) -> Result<(), Box<dyn Error>> {
         let (disposition, text) = match outcome.disposition {
             RuntimePublicationDisposition::Published => {
-                ("published", format!("installed {}", outcome.generation))
+                ("published", format!("{past_tense} {}", outcome.generation))
             }
             RuntimePublicationDisposition::Reused => (
                 "reused",
-                format!("already installed {}", outcome.generation),
+                format!("already {past_tense} {}", outcome.generation),
             ),
         };
 
         self.render(
-            &InstallData {
+            &PublicationData {
                 generation: outcome.generation.as_str(),
                 disposition,
             },
             &text,
             None,
         )
+    }
+
+    #[cfg(not(unix))]
+    fn build(&self, _args: &BuildArgs) -> Result<(), Box<dyn Error>> {
+        Err(command_error(
+            self.json,
+            self.label,
+            "unsupported_platform",
+            None,
+            "runtime build is supported on macOS and Linux only".to_owned(),
+        ))
     }
 
     fn select(&self, selector: &str) -> Result<(), Box<dyn Error>> {
@@ -528,7 +600,7 @@ struct ShowData<'a> {
 }
 
 #[derive(Serialize)]
-struct InstallData<'a> {
+struct PublicationData<'a> {
     generation: &'a str,
     disposition: &'static str,
 }

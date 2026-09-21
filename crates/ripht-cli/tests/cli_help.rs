@@ -32,6 +32,10 @@ fn help_surfaces_are_stable() {
         include_str!("snapshots/cli/runtime-install.txt"),
     );
     assert_help(
+        &["runtime", "build", "--help"],
+        include_str!("snapshots/cli/runtime-build.txt"),
+    );
+    assert_help(
         &["runtime", "use", "--help"],
         include_str!("snapshots/cli/runtime-use.txt"),
     );

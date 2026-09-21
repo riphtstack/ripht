@@ -1,4 +1,4 @@
-//! `ripht runtime list|install|use|show|gc` against real, content-addressed stores.
+//! `ripht runtime list|install|build|use|show|gc` against real, content-addressed stores.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -16,8 +16,9 @@ use serde_json::Value;
 mod support;
 
 use support::{
-    TempDirectory, install_current_generation, install_unselected_generation, json_report,
-    open_store, tempdir, write_variant_bundle,
+    ProviderRun, TempDirectory, gated_php_script, install_current_generation,
+    install_unselected_generation, json_report, open_store, run_php_script, tempdir,
+    write_variant_bundle,
 };
 
 /// A temporary store, and the `ripht` commands that run against it.
@@ -902,14 +903,355 @@ fn gc_refuses_a_store_whose_current_is_unusable() {
     );
 }
 
-#[test]
-fn build_stays_an_unrecognized_subcommand() {
-    let fixture = Fixture::new();
-    let output = fixture.run(&["build"]);
+/// A fixture store and a finished fake provider run beside it.
+struct BuildFixture {
+    fixture: Fixture,
+    run: ProviderRun,
+}
 
-    assert_eq!(output.status.code(), Some(2));
-    assert!(output.stdout.is_empty());
-    assert!(!stderr(&output).is_empty());
+impl BuildFixture {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        let root = fixture.temp.path().join("run");
+
+        fs::create_dir(&root).unwrap();
+
+        let run = ProviderRun::write(&root);
+
+        Self { fixture, run }
+    }
+
+    /// `ripht runtime --runtime-store <store> [--json] build <run arguments>`,
+    /// with the build's scratch directory pointed at the run's own.
+    fn command(&self, json: bool) -> Command {
+        let mut command = ripht(self.fixture.temp.path());
+
+        command
+            .env("TMPDIR", &self.run.scratch)
+            .arg("runtime")
+            .arg("--runtime-store")
+            .arg(&self.fixture.store);
+
+        if json {
+            command.arg("--json");
+        }
+
+        command.arg("build").args(self.run.arguments());
+
+        command
+    }
+
+    fn json(&self, ok: bool) -> Value {
+        json_report(&self.command(true).output().unwrap(), "runtime.build", ok)
+    }
+
+    fn assert_refused(&self, code: &str) {
+        let output = self.command(true).output().unwrap();
+
+        assert_eq!(output.status.code(), Some(1));
+
+        let report = json_report(&output, "runtime.build", false);
+
+        assert_eq!(report["error"]["code"], code, "{report}");
+        assert!(report["data"].is_null());
+        assert!(
+            !self.fixture.store.exists(),
+            "a refused build created the store"
+        );
+        assert_eq!(self.run.scratch_entries(), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn build_publishes_a_generation_that_list_and_show_report_without_selecting_it() {
+    let fixture = BuildFixture::new();
+
+    let built = fixture.json(true);
+    let id = built["data"]["generation"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        keys(&built["data"]),
+        BTreeSet::from(["disposition", "generation"])
+    );
+    assert_eq!(built["data"]["disposition"], "published");
+    assert_eq!(id.len(), 64);
+    assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+
+    let listing = fixture.fixture.json("runtime.list", true, &["list"]);
+
+    assert_eq!(generation_ids(&listing), [id.as_str()]);
+    assert_eq!(listing["data"]["generations"][0]["state"], "ready");
+    assert_eq!(listing["data"]["generations"][0]["selected"], false);
+    assert_eq!(listing["data"]["current"]["status"], "absent");
+    assert!(!fixture.fixture.store.join("current").exists());
+
+    let shown = fixture
+        .fixture
+        .json("runtime.show", true, &["show", &id, "--verify"]);
+
+    assert_eq!(
+        shown["data"]["generation"]["verification"]["outcome"],
+        "verified"
+    );
+    assert_eq!(shown["data"]["profile"]["php_version"], "8.5.10");
+    assert!(
+        shown["data"]["profile"]["extensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|extension| extension["name"] == "swoole")
+    );
+}
+
+#[test]
+fn a_second_identical_build_reuses_the_generation_and_text_mode_says_so() {
+    let fixture = BuildFixture::new();
+
+    let first = fixture.json(true);
+    let id = first["data"]["generation"].as_str().unwrap();
+    let second = fixture.json(true);
+
+    assert_eq!(second["data"]["generation"], id);
+    assert_eq!(second["data"]["disposition"], "reused");
+
+    let text = fixture.command(false).output().unwrap();
+
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert_eq!(stdout(&text), format!("already built {id}\n"));
+    assert!(text.stderr.is_empty());
+    assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn a_first_build_in_text_mode_names_the_new_generation() {
+    let fixture = BuildFixture::new();
+
+    let text = fixture.command(false).output().unwrap();
+
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(stdout(&text).starts_with("built "));
+    assert_eq!(stdout(&text).trim_end().len(), "built ".len() + 64);
+    assert!(text.stderr.is_empty());
+}
+
+#[test]
+fn build_leaves_the_current_generation_alone() {
+    let fixture = BuildFixture::new();
+    let current = fixture.fixture.current("a");
+    let pointer = fixture.fixture.current_target();
+
+    let built = fixture.json(true);
+
+    assert_ne!(built["data"]["generation"], current.as_str());
+    assert_eq!(fixture.fixture.current_target(), pointer);
+
+    let listing = fixture.fixture.json("runtime.list", true, &["list"]);
+
+    assert_eq!(generation_ids(&listing).len(), 2);
+    assert_eq!(listing["data"]["current"]["generation"], current.as_str());
+}
+
+#[test]
+fn build_refuses_a_worker_that_is_missing_or_not_executable() {
+    let fixture = BuildFixture::new();
+
+    fs::set_permissions(&fixture.run.worker, fs::Permissions::from_mode(0o644)).unwrap();
+    fixture.assert_refused("worker_invalid");
+
+    fs::remove_file(&fixture.run.worker).unwrap();
+    fixture.assert_refused("worker_invalid");
+}
+
+#[test]
+fn build_refuses_a_recipe_that_cannot_be_read_or_parsed() {
+    let fixture = BuildFixture::new();
+
+    fs::write(&fixture.run.recipe, "{\"not\": \"a recipe\"}").unwrap();
+    fixture.assert_refused("recipe_invalid");
+
+    fs::remove_file(&fixture.run.recipe).unwrap();
+    fixture.assert_refused("recipe_invalid");
+}
+
+#[test]
+fn build_refuses_a_provider_whose_bytes_or_pin_do_not_match() {
+    let fixture = BuildFixture::new();
+
+    fs::write(&fixture.run.provider, b"#!/bin/sh\nexit 1\n").unwrap();
+    fixture.assert_refused("provider_invalid");
+
+    fs::write(&fixture.run.provider_pin, "not json").unwrap();
+    fixture.assert_refused("provider_invalid");
+
+    fs::remove_file(&fixture.run.provider_pin).unwrap();
+    fixture.assert_refused("provider_invalid");
+}
+
+#[test]
+fn build_without_a_pin_holds_the_provider_to_the_reviewed_one() {
+    let fixture = BuildFixture::new();
+    let mut arguments = fixture.run.arguments();
+    let pin = arguments
+        .iter()
+        .position(|argument| argument == "--provider-pin")
+        .unwrap();
+
+    arguments.drain(pin..pin + 2);
+
+    let output = ripht(fixture.fixture.temp.path())
+        .env("TMPDIR", &fixture.run.scratch)
+        .args(["runtime", "--json", "--runtime-store"])
+        .arg(&fixture.fixture.store)
+        .arg("build")
+        .args(arguments)
+        .output()
+        .unwrap();
+    let report = json_report(&output, "runtime.build", false);
+
+    assert_eq!(report["error"]["code"], "provider_invalid");
+    assert!(!fixture.fixture.store.exists());
+    assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn build_refuses_tampered_provider_output() {
+    let fixture = BuildFixture::new();
+    let manifest = fixture
+        .run
+        .provider_output
+        .join("buildroot/build-manifest.json");
+    let text = fs::read_to_string(&manifest).unwrap();
+
+    fs::write(
+        &manifest,
+        text.replace("\"schema-version\": 1", "\"schema-version\": 2"),
+    )
+    .unwrap();
+
+    fixture.assert_refused("provider_output_invalid");
+}
+
+#[test]
+fn build_refuses_a_prefix_that_loads_an_extension_outside_the_closure() {
+    let fixture = BuildFixture::new();
+
+    fixture.run.set_php(&run_php_script(&["swoole", "bcmath"]));
+
+    let output = fixture.command(true).output().unwrap();
+    let report = json_report(&output, "runtime.build", false);
+
+    assert_eq!(report["error"]["code"], "prefix_invalid");
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("bcmath")
+    );
+    assert!(!fixture.fixture.store.exists());
+    assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn build_refuses_a_license_export_without_its_summary() {
+    let fixture = BuildFixture::new();
+
+    fs::remove_file(fixture.run.license_export.join("SUMMARY.json")).unwrap();
+
+    fixture.assert_refused("license_invalid");
+}
+
+#[test]
+fn build_refuses_platform_inputs_that_do_not_fit_the_target() {
+    let mut fixture = BuildFixture::new();
+
+    if cfg!(target_os = "macos") {
+        fixture.run.sdk = None;
+    } else {
+        fixture.run.sdk = Some(fixture.run.root.clone());
+    }
+
+    fixture.assert_refused("platform_invalid");
+}
+
+#[test]
+fn build_into_a_store_root_that_is_a_file_reports_a_store_failure() {
+    let fixture = BuildFixture::new();
+
+    fs::create_dir_all(fixture.fixture.store.parent().unwrap()).unwrap();
+    fs::write(&fixture.fixture.store, "not a directory").unwrap();
+
+    let output = fixture.command(true).output().unwrap();
+    let report = json_report(&output, "runtime.build", false);
+
+    assert_eq!(report["error"]["code"], "store_failed");
+    assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn build_requires_its_inputs_and_takes_no_inspection_flags() {
+    let fixture = BuildFixture::new();
+
+    for extra in [
+        vec![],
+        vec!["--recipe", "recipe.json"],
+        vec!["--verify"],
+        vec!["--dry-run"],
+    ] {
+        let output = ripht(fixture.fixture.temp.path())
+            .args(["runtime", "build"])
+            .args(&extra)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!stderr(&output).is_empty());
+    }
+
+    let with_verify = fixture.command(false).arg("--verify").output().unwrap();
+
+    assert_eq!(with_verify.status.code(), Some(2));
+    assert!(with_verify.stdout.is_empty());
+    assert!(!fixture.fixture.store.exists());
+    assert_eq!(fixture.run.scratch_entries(), Vec::<String>::new());
+}
+
+#[test]
+fn a_build_killed_during_the_probe_leaves_the_store_untouched_and_only_scratch_behind() {
+    let fixture = BuildFixture::new();
+    let started = fixture.run.root.join("probe-started");
+    let release = fixture.run.root.join("probe-release");
+
+    fixture.run.set_php(&gated_php_script(&started, &release));
+
+    let mut child = fixture
+        .command(true)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+
+    while !started.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the probe never started"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    child.kill().unwrap();
+    child.wait().unwrap();
+    fs::write(&release, b"").unwrap();
+
+    assert!(!fixture.fixture.store.exists());
+
+    let residue = fixture.run.scratch_entries();
+
+    assert!(
+        residue.iter().any(|name| name.starts_with(".ripht-build-")),
+        "{residue:?}"
+    );
 }
 
 /// Every path under `root` with its mode, as the store's state.

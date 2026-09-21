@@ -189,19 +189,35 @@ fn json_command_load_failures_use_the_versioned_error_envelope() {
 #[test]
 fn runtime_inspection_flags_are_rejected_before_provider_execution() {
     for args in [
+        vec!["runtime", "--verify", "build"],
+        vec!["runtime", "build", "--verify"],
+        vec!["runtime", "--dry-run", "build"],
+        vec!["runtime", "build", "--dry-run"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
+            .args(&args)
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
+    }
+
+    for args in [
         vec!["runtime", "--json", "build"],
         vec!["runtime", "--runtime-store", "store", "build"],
         vec!["runtime", "build", "--json"],
         vec!["runtime", "build", "--runtime-store", "store"],
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_ripht"))
-            .args(args)
+            .args(&args)
             .output()
             .unwrap();
 
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty());
-        assert!(!output.stderr.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("required arguments"));
     }
 }
 

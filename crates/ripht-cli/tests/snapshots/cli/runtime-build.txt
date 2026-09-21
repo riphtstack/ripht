@@ -1,0 +1,23 @@
+Build a runtime generation from a recipe and a finished provider run
+
+Usage: ripht runtime build [OPTIONS] --recipe <FILE> --worker <PATH> --provider-output <DIR> --license-export <DIR> --provider <PATH> --compiler <PATH>
+
+Options:
+      --config <PATH>                  Configuration file; otherwise discover ripht.toml for this command
+      --recipe <FILE>                  Runtime recipe JSON file
+      --runtime-store <RUNTIME_STORE>  Runtime store directory
+      --json                           Emit machine-readable output
+      --worker <PATH>                  Worker executable the generation ships
+  -h, --help                           Print help
+
+Provider run:
+      --provider-output <DIR>  Directory the provider run wrote: buildroot/, downloads/, source/php-src/
+      --license-export <DIR>   Directory the provider's license export wrote
+      --provider <PATH>        The Static PHP CLI executable that ran
+      --provider-pin <FILE>    Provider pin JSON, replacing the reviewed pin for this host
+      --compiler <PATH>        C compiler the provider run used
+      --sdk <DIR>              macOS SDK directory the provider run used; macOS runtimes only
+
+The recipe is the canonical runtime recipe JSON that `RuntimeRecipe::to_json` writes; every generation holds one as ripht-recipe.json. The worker is any executable file: Ripht does not produce one, and the command checks that it is a non-empty executable, not that it links the generation's own libphp.a. The provider's pin defaults to the reviewed pin for this host; --provider-pin replaces it.
+
+Nothing is selected: build publishes the generation, then `ripht runtime use` selects it. Building the same inputs again reports the existing generation. The generation is assembled under the system temporary directory (TMPDIR) before it is copied into the store.

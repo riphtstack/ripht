@@ -542,7 +542,13 @@ validator, `Fn(&Path) -> Result<(), E>`. `list` and `show` read without taking t
 publisher lock, recovering, or deleting anything; a selector is a content id or a
 unique prefix of at least 12 lowercase hex characters. `install` publishes an
 already-built directory, with or without activating it, and holds the publisher
-lock only for the copy and the publication. `select` moves `current` to an existing
+lock only for the copy and the publication. `build` takes a
+`RuntimeGenerationBuild` (a recipe, the directory a finished provider run wrote,
+its license export, a pinned provider, its platform inputs, an explicit worker
+executable, and a scratch directory), assembles the generation tree in that
+scratch directory, and then calls `install`, so it holds no lock while it
+validates the provider output and probes the prefix. It runs no provider and
+produces no worker. `select` moves `current` to an existing
 generation, and replaces a corrupt `current`. `acquire_lease` takes a shared `flock`
 on the current generation's directory. `gc` retires every generation that is neither
 current nor leased by renaming it to `generations/.retired-<id>-<n>`, then thaws and
@@ -607,6 +613,10 @@ ripht runtime install ./built-runtime
 ```
 
 ```bash
+ripht runtime build --recipe recipe.json --worker ./worker --provider ./spc --provider-output ./spc-output --license-export ./spc-licenses --compiler /usr/bin/cc
+```
+
+```bash
 ripht runtime use 3f9ac01d7e42
 ```
 
@@ -625,6 +635,9 @@ ripht runtime gc --dry-run
 - `install PATH` copies a directory holding a complete runtime generation into
   the store and names it by the SHA-256 of its tree. It does not select it;
   installing content that is already present reuses the generation.
+- `build` turns a recipe and a finished provider run into a generation and
+  publishes it without selecting it; run `ripht runtime use` to select it.
+  Building the same inputs again reuses the generation. See below.
 - `use SELECTOR` moves `current` to a ready generation with one atomic rename,
   and replaces a `current` that is damaged.
 - `show [SELECTOR]` prints one generation and its runtime profile; with no
@@ -636,9 +649,10 @@ ripht runtime gc --dry-run
 A selector is a generation id or a unique prefix of at least 12 lowercase hex
 characters. `list --verify` and `show --verify` also run the structural check
 and re-hash each ready generation, and exit 1 when one fails either check.
-`--runtime-store` and `--json` are valid before or after the subcommand. `--json` prints the `ripht.cli` envelope with the command names
-`runtime`, `runtime.list`, `runtime.install`, `runtime.use`, `runtime.show`,
-and `runtime.gc`. There is no `runtime build` command yet.
+`--runtime-store` and `--json` are valid before or after the subcommand. `--json`
+prints the `ripht.cli` envelope with the command names `runtime`,
+`runtime.list`, `runtime.install`, `runtime.build`, `runtime.use`,
+`runtime.show`, and `runtime.gc`.
 
 A generation is in use while a process holds a lease on it. `serve`, `doctor`,
 and `ext` take a shared `flock` on the current generation's directory for as
@@ -713,9 +727,51 @@ can use `ripht::config::ConfigBuilder` and inspect each value's source:
 cargo run -p ripht --example configuration --no-default-features --features app -- .
 ```
 
-There is no installed runtime build or download command yet. Provider tools use
-the Rust build facade to construct a generation directory; `ripht runtime
-install` publishes it into a store.
+There is no runtime download command yet.
+
+### Build a runtime generation
+
+`ripht runtime build` runs no provider: it consumes the output of a Static PHP CLI
+run that already finished (`craft`, then `dump-license`). It takes:
+
+| Flag | Names |
+|---|---|
+| `--recipe FILE` | The canonical runtime recipe JSON that `RuntimeRecipe::to_json` writes; every generation holds one as `ripht-recipe.json` |
+| `--worker PATH` | The worker executable the generation ships |
+| `--provider-output DIR` | The directory the run wrote: `buildroot/`, `downloads/`, `source/php-src/` |
+| `--license-export DIR` | The directory `dump-license` wrote |
+| `--provider PATH` | The Static PHP CLI executable that ran; its SHA-256 must equal the pin |
+| `--provider-pin FILE` | Optional `ProviderPin` JSON; the default is the reviewed pin for this host |
+| `--compiler PATH` | The C compiler the run used; on macOS its toolchain's `lib/clang/` sits beside its `bin/` |
+| `--sdk DIR` | The macOS SDK the run used; required for macOS runtimes and refused for Linux |
+
+Ripht does not produce a worker. A worker links the same `libphp.a` as the
+generation it ships in, and nothing in this workspace links a worker against a
+generation's own prefix, so `--worker` takes any executable file that you built
+that way. The build checks that the file is a non-empty, executable, regular file
+and records its SHA-256 in the runtime profile. It does not check what the worker
+links or that it starts; `RuntimeBundle::load` checks the assembled tree when the
+store publishes it. The profile's runtime fingerprint is `sha256:` followed by the
+build-lock digest; the standard worker entry point in the `ripht` facade takes its
+runtime identity from the profile, and a custom worker must report the same
+fingerprint.
+
+The build validates the provider output against the recipe, resolves the build
+lock, materializes the static prefix, probes the staged `bin/php` (its loaded
+extensions must equal the lock's closure plus the core set), ingests the licenses,
+and writes the four `ripht-*.json` files and `notices/`. It assembles that tree
+under the system temporary directory (`TMPDIR`), outside the store, and takes the
+publisher lock only while it copies the finished tree into the store, so `use`,
+`gc`, and `list` are not held up. A build that fails before that copy publishes
+nothing and does not create the store; a killed build leaves a `.ripht-build-*`
+directory in the temporary directory and nothing in the store. `RuntimeStore::build` in `ripht-build` is the
+same operation for a Rust caller.
+
+Reported failures carry these `--json` error codes: `recipe_invalid`,
+`provider_invalid`, `platform_invalid`, `worker_invalid`,
+`provider_output_invalid`, `prefix_invalid`, `license_invalid`,
+`runtime_build_failed`, and the store codes `store_failed`,
+`runtime_invalid`, and `runtime_tree_invalid`.
 
 ## Workspace map
 

@@ -7,6 +7,9 @@
 //! deterministic [`ApplicationBundle`] archive of an application's file tree
 //! with its content-addressed [`ApplicationCache`]. Product configuration
 //! remains with the consumer.
+//!
+//! [`RuntimeStore::build`] turns a recipe and a finished provider run into a
+//! generation, with a caller-supplied worker executable. It runs no provider.
 
 mod application_bundle;
 mod build_lock;
@@ -21,6 +24,8 @@ mod provider_catalog;
 mod publication;
 mod recipe;
 mod rename_noreplace;
+#[cfg(unix)]
+mod runtime_build;
 mod spc_license;
 mod spc_output;
 mod spc_prefix;
@@ -82,6 +87,10 @@ pub use recipe::{
     BuildSapi, PackageSourcePolicy, PhpConfigurationLayout, RUNTIME_RECIPE_SCHEMA_VERSION,
     RuntimeRecipe, RuntimeRecipeBuilder, RuntimeRecipeError, RuntimeRecipeJsonError,
     SourceOverride,
+};
+#[cfg(unix)]
+pub use runtime_build::{
+    RuntimeAssemblyError, RuntimeBuildError, RuntimeGenerationBuild, RuntimeGenerationTree,
 };
 pub use spc_license::{StaticPhpCliLicenseError, ingest_static_php_cli_licenses};
 pub use spc_output::{StaticPhpCliOutputReadError, read_static_php_cli_output};
