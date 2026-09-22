@@ -24,7 +24,7 @@ struct FactContext<'a> {
 struct ParameterFactTarget<'a> {
     target_kind: &'static str,
     target_name: &'a str,
-    declaring_type: &'a str,
+    declaring_type: Option<&'a str>,
     parameter_name: &'a str,
     hint: Option<&'a Hint<'a>>,
 }
@@ -170,6 +170,10 @@ fn collect_statement_facts(
                     None,
                     facts,
                 );
+
+                for parameter in &function.parameter_list.parameters {
+                    collect_parameter_facts(source, None, &fqn, parameter, context.policy, facts);
+                }
             }
             _ => {}
         }
@@ -284,7 +288,7 @@ fn collect_method_facts(
     for parameter in &method.parameter_list.parameters {
         collect_parameter_facts(
             source,
-            declaring_type,
+            Some(declaring_type),
             &target_name,
             parameter,
             context.policy,
@@ -596,7 +600,7 @@ fn this_property_name(expression: &Expression<'_>) -> Option<String> {
 
 fn collect_parameter_facts(
     source: &AnalysisSource,
-    declaring_type: &str,
+    declaring_type: Option<&str>,
     target_name: &str,
     parameter: &FunctionLikeParameter<'_>,
     policy: &SourceFactPolicy,
@@ -753,7 +757,7 @@ fn collect_attribute_fact_for_parameter(
         attribute.span(),
         target.target_kind,
         target.target_name,
-        Some(target.declaring_type),
+        target.declaring_type,
         Some(target.parameter_name.to_string()),
         None,
         target
@@ -777,7 +781,7 @@ fn collect_attribute_fact_for_parameter(
             attribute.span(),
             target.target_kind,
             target.target_name,
-            Some(target.declaring_type),
+            target.declaring_type,
             Some(target.parameter_name.to_string()),
             None,
             target

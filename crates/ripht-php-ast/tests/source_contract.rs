@@ -451,6 +451,38 @@ fn default_fact_policy_does_not_assign_framework_meaning() {
 }
 
 #[test]
+fn bare_function_and_method_parameter_attributes_both_produce_attribute_facts() {
+    let payload = engine().parse(
+        br#"<?php
+        function handle(#[Check] Input $input): void {}
+        final class Work {
+            public function process(#[Check] Input $input): void {}
+        }"#,
+        Some("work.php"),
+    );
+
+    let parameter_attributes = payload
+        .source_facts
+        .iter()
+        .filter(|fact| fact.kind == "attribute" && fact.target_kind == "parameter")
+        .collect::<Vec<_>>();
+
+    assert_eq!(parameter_attributes.len(), 2);
+
+    let function_fact = parameter_attributes
+        .iter()
+        .find(|fact| fact.target_name == "handle")
+        .expect("function parameter attribute fact");
+    assert_eq!(function_fact.declaring_type, None);
+
+    let method_fact = parameter_attributes
+        .iter()
+        .find(|fact| fact.target_name == "Work::process")
+        .expect("method parameter attribute fact");
+    assert_eq!(method_fact.declaring_type.as_deref(), Some("Work"));
+}
+
+#[test]
 fn executable_method_classification_is_caller_defined() {
     let engine = SourceEngine::builder()
         .worker_count(NonZeroUsize::MIN)
