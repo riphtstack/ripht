@@ -87,7 +87,9 @@ fn mode_requirements_are_typed_and_independent() {
 #[test]
 fn invalid_runtime_identities_fail_before_plan_construction() {
     let alternate = RUNTIME_DIGEST.replacen("sha256:", "blake3:", 1);
-    assert!(RuntimeIdentity::new("8.5.9", alternate).is_ok());
+    assert!(RuntimeIdentity::new("8.5.9", alternate.clone()).is_ok());
+    assert!(RuntimeIdentity::new("8.6.0beta3", alternate.clone()).is_ok());
+    assert!(RuntimeIdentity::new("8.6.0RC1", alternate).is_ok());
     let uppercase_digest = RUNTIME_DIGEST
         .to_ascii_uppercase()
         .replacen("SHA256:", "sha256:", 1);
@@ -107,6 +109,9 @@ fn invalid_runtime_identities_fail_before_plan_construction() {
         "08.5",
         " 8.5",
         "8.99999999999999999999999999",
+        "8.6.0beta",
+        "8.6.0-beta3",
+        "8.6.0rc1",
     ] {
         assert_eq!(
             RuntimeIdentity::new(version, RUNTIME_DIGEST),

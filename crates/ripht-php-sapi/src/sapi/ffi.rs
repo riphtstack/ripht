@@ -236,7 +236,8 @@ pub struct zend_function_entry {
     pub handler: zif_handler,
     pub arg_info: *const c_void,
     pub num_args: u32,
-    pub flags: u32,
+    // `uint64_t` since PHP 8.6 (Zend/zend_API.h).
+    pub flags: u64,
     pub frameless_function_infos: *const c_void,
     pub doc_comment: *const c_char,
 }
@@ -358,25 +359,27 @@ pub struct sapi_request_info {
     pub proto_num: c_int,
 }
 
+/// The PHP 8.6 layout (main/SAPI.h): the flag fields sit beside `read_post_bytes`, and the
+/// header callback is a single `zend_fcall_info_cache`.
 #[repr(C)]
 pub struct sapi_globals_struct {
     pub server_context: *mut c_void,
     pub request_info: sapi_request_info,
     pub sapi_headers: sapi_headers_struct,
     pub read_post_bytes: i64,
+    // C `bool` in the header; `u8` has the same size and ABI and keeps existing callers unchanged.
     pub post_read: u8,
     pub headers_sent: u8,
+    pub sapi_started: bool,
+    pub options: c_int,
     pub global_stat: zend_stat_t,
     pub default_mimetype: *mut c_char,
     pub default_charset: *mut c_char,
     pub rfc1867_uploaded_files: *mut HashTable,
     pub post_max_size: i64,
-    pub options: c_int,
-    pub sapi_started: bool,
     pub global_request_time: c_double,
     pub known_post_content_types: HashTable,
-    pub callback_func: zval,
-    pub fci_cache: zend_fcall_info_cache,
+    pub send_header_fcc: zend_fcall_info_cache,
     pub request_parse_body_context: sapi_request_parse_body_context,
 }
 
@@ -940,6 +943,29 @@ mod bindgen_tests {
         bindgen_validation::_sapi_globals_struct,
         sapi_headers
     );
+
+    bindgen_offset_test!(
+        test_sapi_globals_request_parse_body_context,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        request_parse_body_context
+    );
+
+    #[test]
+    fn test_zend_function_entry_size() {
+        assert_eq!(
+            std::mem::size_of::<zend_function_entry>(),
+            std::mem::size_of::<bindgen_validation::_zend_function_entry>()
+        );
+    }
+
+    #[test]
+    fn test_sapi_globals_size() {
+        assert_eq!(
+            std::mem::size_of::<sapi_globals_struct>(),
+            std::mem::size_of::<bindgen_validation::_sapi_globals_struct>()
+        );
+    }
 
     bindgen_offset_test!(
         test_sapi_module_name,

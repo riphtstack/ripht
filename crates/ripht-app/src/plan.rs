@@ -260,10 +260,22 @@ fn valid_php_version(version: &str) -> bool {
         return false;
     }
 
-    components
-        .next()
-        .is_none_or(|component| parse_version_component(component).is_some())
-        && components.next().is_none()
+    components.next().is_none_or(valid_patch_component) && components.next().is_none()
+}
+
+/// A patch number, optionally followed by PHP's own prerelease suffix (`0beta3`, `0RC1`).
+fn valid_patch_component(component: &str) -> bool {
+    let digits = component.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = component.split_at(digits);
+
+    parse_version_component(number).is_some()
+        && (suffix.is_empty()
+            || ["alpha", "beta", "RC"].iter().any(|stage| {
+                suffix
+                    .strip_prefix(stage)
+                    .and_then(parse_version_component)
+                    .is_some_and(|serial| serial > 0)
+            }))
 }
 
 fn parse_version_component(component: &str) -> Option<u32> {

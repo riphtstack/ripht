@@ -82,10 +82,10 @@ const PHP_8_5_CORE_LOADED_EXTENSIONS: [&str; 2] = ["lexbor", "uri"];
 
 /// The extensions a `bin/php` of `php_version` reports beyond the static closure.
 ///
-/// Only PHP 8.5.10 was measured. Versions before 8.5 get the shared core set,
-/// which is that measurement minus the two names 8.5 added; it was not measured
-/// on any 8.4 build. Versions after 8.5, including 8.6, get the 8.5 set and are
-/// equally unmeasured, so a build that reports another name fails with
+/// Measured on PHP 8.5.10 and on 8.6.0beta3, which report the same set. Versions
+/// before 8.5 get the shared core set, which is that measurement minus the two
+/// names 8.5 added; it was not measured on any 8.4 build. Later versions get the
+/// same set, unmeasured, so a build that reports another name fails with
 /// [`StaticPhpCliPrefixError::UnexpectedRuntimeExtension`] until the set is
 /// measured for that version.
 pub(crate) fn core_loaded_extensions(php_version: &str) -> Vec<&'static str> {
@@ -4093,13 +4093,26 @@ mod core_extension_tests {
 
     #[test]
     fn php_8_5_and_later_add_lexbor_and_uri_to_the_core_set() {
-        for version in ["8.5.0", "8.5.10", "8.6.0", "9.0.0", "10.0.1"] {
+        for version in ["8.5.0", "8.5.10", "8.6.0", "8.6.0beta3", "9.0.0", "10.0.1"] {
             let names = core_loaded_extensions(version);
 
             assert_eq!(names.len(), 12, "{version}");
             assert!(names.contains(&"lexbor"), "{version}");
             assert!(names.contains(&"uri"), "{version}");
         }
+    }
+
+    /// What a PHP 8.6.0beta3 CLI reports with no extension beyond the core, measured
+    /// 2026-09-24 and filtered to the names outside a static closure.
+    #[test]
+    fn php_8_6_reports_the_measured_core_set() {
+        let mut names = core_loaded_extensions("8.6.0beta3");
+        names.sort_unstable();
+
+        assert_eq!(
+            names,
+            ["core", "date", "hash", "json", "lexbor", "opcache", "pcre", "random", "reflection", "spl", "standard", "uri"],
+        );
     }
 
     #[test]

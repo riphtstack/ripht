@@ -606,20 +606,42 @@ impl RuntimeRecipeBuilder {
     }
 }
 
+/// `major.minor.patch`, where the patch may carry PHP's own prerelease suffix (`8.6.0beta3`,
+/// `8.6.0RC1`): the form `PHP_VERSION` reports, with no separator before the suffix.
 fn validate_version(value: &str) -> Result<(), RuntimeRecipeError> {
     let components = value.split('.').collect::<Vec<_>>();
-    if components.len() != 3
-        || components.iter().any(|component| {
-            component.is_empty()
-                || !component.bytes().all(|byte| byte.is_ascii_digit())
-                || (component.len() > 1 && component.starts_with('0'))
-        })
-    {
+    let valid = components.len() == 3
+        && is_version_number(components[0])
+        && is_version_number(components[1])
+        && is_patch(components[2]);
+
+    if !valid {
         return Err(RuntimeRecipeError::InvalidPhpVersion {
             value: value.to_string(),
         });
     }
     Ok(())
+}
+
+fn is_version_number(component: &str) -> bool {
+    !component.is_empty()
+        && component.bytes().all(|byte| byte.is_ascii_digit())
+        && !(component.len() > 1 && component.starts_with('0'))
+}
+
+fn is_patch(component: &str) -> bool {
+    let digits = component.bytes().take_while(u8::is_ascii_digit).count();
+    let (number, suffix) = component.split_at(digits);
+
+    is_version_number(number) && (suffix.is_empty() || is_prerelease(suffix))
+}
+
+fn is_prerelease(suffix: &str) -> bool {
+    ["alpha", "beta", "RC"].iter().any(|stage| {
+        suffix
+            .strip_prefix(stage)
+            .is_some_and(|serial| is_version_number(serial) && serial != "0")
+    })
 }
 
 fn validate_names(field: &'static str, values: &[String]) -> Result<(), RuntimeRecipeError> {

@@ -187,7 +187,27 @@ fn malformed_or_noncanonical_recipe_is_refused() {
         assert!(matches!(error, RuntimeRecipeError::InvalidValue { .. }));
     }
 
+    for version in ["8.6.0beta3", "8.6.0RC1", "8.6.0alpha1", "8.5.10"] {
+        assert!(
+            RuntimeRecipe::builder(
+                version,
+                RuntimeTargetTriple::new("x86_64-unknown-linux-musl").unwrap(),
+                ExtensionInputs::new().resolve().unwrap(),
+            )
+            .sapi(BuildSapi::Embed)
+            .build()
+            .is_ok(),
+            "{version} is a version PHP reports"
+        );
+    }
+
     for version in [
+        "8.6.0beta",
+        "8.6.0beta0",
+        "8.6.0beta03",
+        "8.6.0-beta3",
+        "8.6.0rc1",
+        "8.6.0dev",
         "8.5",
         "8.5.x",
         "8.5.10-rc1",
