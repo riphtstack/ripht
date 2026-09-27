@@ -352,9 +352,16 @@ fn generate_bindgen_validation(php_prefix: &Path) {
         sapi_header.display()
     );
 
+    // Write only when the content differs. bindgen's CargoCallbacks emits a
+    // rerun-if-changed for this header, so rewriting it every run would bump its
+    // mtime and self-invalidate the build script — forcing a full recompile of
+    // this crate on every `cargo` invocation even with no source change.
     let wrapper_path = out_dir.join("bindgen_wrapper.h");
-    fs::write(&wrapper_path, wrapper_content)
-        .expect("Failed to write bindgen wrapper");
+    let wrapper_current = fs::read_to_string(&wrapper_path).ok();
+    if wrapper_current.as_deref() != Some(wrapper_content.as_str()) {
+        fs::write(&wrapper_path, &wrapper_content)
+            .expect("Failed to write bindgen wrapper");
+    }
 
     let bindings = bindgen::Builder::default()
         .header(wrapper_path.to_string_lossy())
