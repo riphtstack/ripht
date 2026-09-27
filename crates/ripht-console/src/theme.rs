@@ -1,0 +1,616 @@
+//! A tool's terminal identity, resolved for one terminal.
+//!
+//! **Most of this is fixed by the terminal, and the palette is built to fit
+//! inside that constraint.** Red, yellow, green and blue already mean error,
+//! warning, success and information to anyone who has used a shell, so the
+//! palette splits in two:
+//!
+//! - **Semantics are never branded.** Success is green, a warning yellow, an
+//!   error red, a note blue. A reader never has to learn a tool's colors.
+//! - **The brand lives in the chrome** — the rule down the left, headings, and
+//!   the mark glyphs — and is injected as a [`Brand`], never hardcoded here.
+//!
+//! Nothing here sets a background or a body color. A terminal's foreground is
+//! the reader's choice, and a tool that overrides it is unreadable on half the
+//! terminals in the world.
+
+use std::ffi::{OsStr, OsString};
+
+use anstyle::{AnsiColor, Color, RgbColor, Style};
+
+/// The neutral grey that carries offered-not-asserted detail on a dark ground.
+const MUTED: RgbColor = RgbColor(0x88, 0x88, 0x88);
+/// The same weight, one step darker, for a light ground.
+const MUTED_DARK: RgbColor = RgbColor(0x6E, 0x6E, 0x6E);
+/// The xterm-256 grey nearest [`MUTED`] on a dark ground.
+const MUTED_INDEXED_DARK: u8 = 244;
+/// The xterm-256 grey nearest [`MUTED_DARK`] on a light ground.
+const MUTED_INDEXED_LIGHT: u8 = 242;
+
+/// One rung of the chrome ladder, before a color is picked for a ground.
+///
+/// Named rather than passed as a color so the brand tables stay legible and a
+/// rung added without an entry is a compile error rather than a silent
+/// catch-all.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Ink {
+    /// The rule down the left of a block — the quietest brand rung.
+    Rule,
+    /// Headings and the names in a fact block.
+    Mark,
+    /// Whatever is happening right now — the brightest brand rung.
+    Accent,
+}
+
+impl Ink {
+    /// Position of this rung in a [`Brand`]'s rung arrays.
+    fn index(self) -> usize {
+        match self {
+            Self::Rule => 0,
+            Self::Mark => 1,
+            Self::Accent => 2,
+        }
+    }
+}
+
+/// An injected brand: the accent ladder and the mark glyphs a tool renders its
+/// chrome with.
+///
+/// A tool supplies one of these; this crate holds no product identity of its
+/// own. The ladder is three rungs — [`Ink::Rule`], [`Ink::Mark`],
+/// [`Ink::Accent`] — given per ground and per color depth. The grey used for
+/// muted detail, the dim/bold fallback at low depth, and the conventional
+/// semantic colors are universal and are not part of a brand.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Brand {
+    /// Full-depth RGB for `[Rule, Mark, Accent]` on a dark ground.
+    pub dark_rgb: [RgbColor; 3],
+    /// Full-depth RGB for `[Rule, Mark, Accent]` on a light ground.
+    pub light_rgb: [RgbColor; 3],
+    /// xterm-256 indices for `[Rule, Mark, Accent]` on a dark ground.
+    pub dark_indexed: [u8; 3],
+    /// xterm-256 indices for `[Rule, Mark, Accent]` on a light ground.
+    pub light_indexed: [u8; 3],
+    /// The mark's primary glyph, as `(unicode, ascii)`.
+    pub wedge: (&'static str, &'static str),
+    /// The mark's directional glyph, as `(unicode, ascii)`.
+    pub chevron: (&'static str, &'static str),
+    /// The mark's finished-well glyph, as `(unicode, ascii)`.
+    pub star: (&'static str, &'static str),
+}
+
+impl Default for Brand {
+    /// A neutral teal accent, distinct from the reserved four semantic colors.
+    ///
+    /// It is a usable placeholder, not an identity: a tool is expected to
+    /// replace it with its own accent and mark.
+    fn default() -> Self {
+        Self {
+            dark_rgb: [
+                RgbColor(0x2F, 0x6E, 0x78),
+                RgbColor(0x3C, 0x9A, 0xA8),
+                RgbColor(0x5F, 0xC8, 0xD6),
+            ],
+            light_rgb: [
+                RgbColor(0x2F, 0x6E, 0x78),
+                RgbColor(0x1F, 0x5B, 0x64),
+                RgbColor(0x14, 0x42, 0x49),
+            ],
+            dark_indexed: [30, 37, 80],
+            light_indexed: [30, 23, 24],
+            wedge: ("\u{25bc}", "v"),
+            chevron: ("\u{25b8}", ">"),
+            star: ("\u{2726}", "*"),
+        }
+    }
+}
+
+/// How much color depth the terminal supports.
+///
+/// The ladder stops one rung early: at sixteen colors, a brand accent can only
+/// become one of the reserved four, so the chrome drops color at that rung and
+/// keeps emphasis through dim and bold instead.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Depth {
+    /// Twenty-four bit. The brand renders exactly.
+    #[default]
+    Full,
+    /// Two hundred and fifty-six. The brand renders closely.
+    Indexed,
+    /// Sixteen or fewer, and the floor when the terminal reports nothing
+    /// useful. Chrome drops to dim; semantics still work.
+    Basic,
+}
+
+/// Whether the terminal can draw the mark's own glyphs.
+///
+/// Kept independent of color: a monochrome terminal may well be UTF-8, and a
+/// colorful one may not be.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Glyphs {
+    /// The terminal can draw the Unicode glyph set.
+    #[default]
+    Unicode,
+    /// The terminal is limited to ASCII fallbacks.
+    Ascii,
+}
+
+/// Which way the terminal's own background runs.
+///
+/// Independent of color depth, because the two do not travel together.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Ground {
+    /// A dark background — the safe floor when nothing narrows it.
+    #[default]
+    Dark,
+    /// A light background.
+    Light,
+}
+
+/// The palette and the glyph set, resolved for one terminal.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Theme {
+    /// The resolved color depth.
+    pub depth: Depth,
+    /// The resolved glyph set.
+    pub glyphs: Glyphs,
+    /// The resolved background direction.
+    pub ground: Ground,
+    /// The injected brand carried into the chrome.
+    pub brand: Brand,
+}
+
+impl Theme {
+    /// Builds a theme for a fixed terminal — used by layout and palette tests
+    /// that need a known terminal rather than the runner's.
+    pub fn new(depth: Depth, glyphs: Glyphs, ground: Ground, brand: Brand) -> Self {
+        Self {
+            depth,
+            glyphs,
+            ground,
+            brand,
+        }
+    }
+
+    /// Reads what the terminal reports and resolves depth, glyphs, and ground.
+    ///
+    /// `ground_override` names an environment variable a tool honors for an
+    /// explicit `light`/`dark` choice (for example `"RIPHT_THEME"`); pass
+    /// `None` to consult only the terminal's own `COLORFGBG` report. Whether
+    /// color is wanted at all is left to `anstream` at the surface, using the
+    /// same `anstyle_query` signals read here, so the two cannot disagree.
+    pub fn detect(brand: Brand, ground_override: Option<&str>) -> Self {
+        Self {
+            depth: detect_depth(),
+            glyphs: detect_glyphs(),
+            ground: detect_ground(ground_override),
+            brand,
+        }
+    }
+
+    // -- chrome: the injected brand, never one of the reserved four ----------
+
+    /// The rule down the left of a block.
+    pub fn rule(self) -> Style {
+        self.brand_style(Ink::Rule)
+    }
+
+    /// Headings, and the names in a fact block.
+    pub fn mark(self) -> Style {
+        self.brand_style(Ink::Mark)
+    }
+
+    /// Whatever is happening right now.
+    pub fn accent(self) -> Style {
+        self.brand_style(Ink::Accent)
+    }
+
+    /// Detail offered rather than asserted: paths, timings, counts.
+    pub fn muted(self) -> Style {
+        match self.depth {
+            Depth::Full => Style::new().fg_color(Some(Color::Rgb(match self.ground {
+                Ground::Dark => MUTED,
+                Ground::Light => MUTED_DARK,
+            }))),
+            Depth::Indexed => Style::new().fg_color(Some(Color::Ansi256(
+                match self.ground {
+                    Ground::Dark => MUTED_INDEXED_DARK,
+                    Ground::Light => MUTED_INDEXED_LIGHT,
+                }
+                .into(),
+            ))),
+            Depth::Basic => Style::new().dimmed(),
+        }
+    }
+
+    /// The reader's own foreground, deliberately unset.
+    pub fn body(self) -> Style {
+        Style::new()
+    }
+
+    // -- semantics: conventional at every depth ------------------------------
+
+    /// Something finished well.
+    pub fn success(self) -> Style {
+        Style::new().fg_color(Some(Color::Ansi(AnsiColor::Green)))
+    }
+
+    /// A note that is not a verdict.
+    pub fn info(self) -> Style {
+        Style::new().fg_color(Some(Color::Ansi(AnsiColor::Blue)))
+    }
+
+    /// Something that did not stop the run but should not be ignored.
+    pub fn warn(self) -> Style {
+        Style::new().fg_color(Some(Color::Ansi(AnsiColor::Yellow)))
+    }
+
+    /// Something that stopped the run.
+    pub fn error(self) -> Style {
+        Style::new().fg_color(Some(Color::Ansi(AnsiColor::Red)))
+    }
+
+    // -- glyphs --------------------------------------------------------------
+
+    /// The mark's primary glyph.
+    pub fn wedge(self) -> &'static str {
+        self.pick(self.brand.wedge)
+    }
+
+    /// The mark's directional glyph.
+    pub fn chevron(self) -> &'static str {
+        self.pick(self.brand.chevron)
+    }
+
+    /// The mark's finished-well glyph.
+    pub fn star(self) -> &'static str {
+        self.pick(self.brand.star)
+    }
+
+    /// The vertical rule glyph.
+    pub fn rule_glyph(self) -> &'static str {
+        self.glyph("\u{2502}", "|")
+    }
+
+    /// A subordinate line under the thing that names it.
+    pub fn child_glyph(self) -> &'static str {
+        self.glyph("\u{2514}\u{2500}", "`-")
+    }
+
+    /// The line that separates one stacked record from the next.
+    pub fn divider(self) -> &'static str {
+        self.glyph("\u{2500}", "-")
+    }
+
+    /// What stands in for the part that is not being shown.
+    pub fn ellipsis(self) -> &'static str {
+        self.glyph("\u{2026}", "...")
+    }
+
+    /// Something finished, and finished well — the mark's own star.
+    pub fn success_glyph(self) -> &'static str {
+        self.star()
+    }
+
+    /// Something worth saying that is not a verdict.
+    pub fn info_glyph(self) -> &'static str {
+        self.glyph("\u{2022}", "-")
+    }
+
+    /// Something that has not stopped the run, but should not be ignored.
+    pub fn warn_glyph(self) -> &'static str {
+        self.glyph("\u{25b2}", "!")
+    }
+
+    /// Something that stopped the run.
+    pub fn error_glyph(self) -> &'static str {
+        self.glyph("\u{2715}", "x")
+    }
+
+    fn glyph(self, unicode: &'static str, ascii: &'static str) -> &'static str {
+        self.pick((unicode, ascii))
+    }
+
+    fn pick(self, glyph: (&'static str, &'static str)) -> &'static str {
+        match self.glyphs {
+            Glyphs::Unicode => glyph.0,
+            Glyphs::Ascii => glyph.1,
+        }
+    }
+
+    /// A brand color, or the dim/bold fallback used when the terminal cannot
+    /// render it.
+    fn brand_style(self, ink: Ink) -> Style {
+        let rung = ink.index();
+        match self.depth {
+            Depth::Full => {
+                let rgb = match self.ground {
+                    Ground::Dark => self.brand.dark_rgb[rung],
+                    Ground::Light => self.brand.light_rgb[rung],
+                };
+                Style::new().fg_color(Some(Color::Rgb(rgb)))
+            }
+            Depth::Indexed => {
+                let index = match self.ground {
+                    Ground::Dark => self.brand.dark_indexed[rung],
+                    Ground::Light => self.brand.light_indexed[rung],
+                };
+                Style::new().fg_color(Some(Color::Ansi256(index.into())))
+            }
+            // Deliberately not a color. See the note on `Depth`.
+            Depth::Basic => match ink {
+                Ink::Rule => Style::new().dimmed(),
+                Ink::Mark | Ink::Accent => Style::new().bold(),
+            },
+        }
+    }
+}
+
+/// How much color depth the terminal supports — only *how much*; whether color
+/// is enabled at all is `anstream`'s decision at the surface.
+fn detect_depth() -> Depth {
+    depth_from(
+        anstyle_query::term_supports_color(),
+        anstyle_query::clicolor_force(),
+        std::env::var_os("COLORTERM"),
+        std::env::var_os("TERM"),
+    )
+}
+
+/// The rungs, determined from what the terminal reports. Separated from reading
+/// the environment so it is tested by passing values rather than by mutating
+/// the process environment, which races the C library that reads it too.
+fn depth_from(
+    supports_color: bool,
+    forced: bool,
+    colorterm: Option<OsString>,
+    term: Option<OsString>,
+) -> Depth {
+    if !supports_color && !forced {
+        return Depth::Basic;
+    }
+
+    if is_truecolor(colorterm.as_deref()) {
+        return Depth::Full;
+    }
+
+    let term = term
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+
+    if term.contains("direct") {
+        Depth::Full
+    } else if term.contains("256") {
+        Depth::Indexed
+    } else {
+        Depth::Basic
+    }
+}
+
+/// Whether the terminal reports twenty-four bit color, compared without case.
+fn is_truecolor(declared: Option<&OsStr>) -> bool {
+    let Some(declared) = declared else {
+        return false;
+    };
+    let declared = declared.to_string_lossy().to_ascii_lowercase();
+
+    declared == "truecolor" || declared == "24bit"
+}
+
+/// Which way the terminal's background runs. An explicit declaration outranks
+/// `COLORFGBG`, which goes stale the moment the reader switches theme.
+fn detect_ground(ground_override: Option<&str>) -> Ground {
+    ground_from(
+        ground_override.and_then(std::env::var_os),
+        std::env::var_os("COLORFGBG"),
+    )
+}
+
+fn ground_from(declared: Option<OsString>, colorfgbg: Option<OsString>) -> Ground {
+    if let Some(declared) = declared {
+        let declared = declared.to_string_lossy().trim().to_ascii_lowercase();
+
+        match declared.as_str() {
+            "light" => return Ground::Light,
+            "dark" => return Ground::Dark,
+            _ => {}
+        }
+    }
+
+    let Some(colorfgbg) = colorfgbg else {
+        return Ground::Dark;
+    };
+    let colorfgbg = colorfgbg.to_string_lossy().into_owned();
+
+    // Foreground first, background last, with an optional middle field:
+    // `15;0`, `0;15`, `12;default;7`. Only the background is read here.
+    let Some(background) = colorfgbg.rsplit(';').next() else {
+        return Ground::Dark;
+    };
+
+    match background.trim().parse::<u8>() {
+        Ok(0..=6 | 8) => Ground::Dark,
+        Ok(7 | 9..=15) => Ground::Light,
+        _ => Ground::Dark,
+    }
+}
+
+fn detect_glyphs() -> Glyphs {
+    let declared = ["LC_ALL", "LC_CTYPE", "LANG"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|value| value.to_string_lossy().into_owned())
+        .find(|value| !value.is_empty());
+
+    match declared {
+        Some(value) if value.to_ascii_uppercase().contains("UTF") => Glyphs::Unicode,
+        None => Glyphs::Unicode,
+        Some(_) => Glyphs::Ascii,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn depth(term: Option<&str>, colorterm: Option<&str>) -> Depth {
+        depth_from(
+            term.is_some_and(|term| term != "dumb"),
+            false,
+            colorterm.map(OsString::from),
+            term.map(OsString::from),
+        )
+    }
+
+    #[test]
+    fn a_sixteen_color_terminal_reaches_the_basic_rung() {
+        for term in ["xterm", "vt100", "linux", "ansi", "screen"] {
+            assert_eq!(depth(Some(term), None), Depth::Basic, "TERM={term}");
+        }
+    }
+
+    #[test]
+    fn a_two_hundred_and_fifty_six_color_terminal_reaches_the_indexed_rung() {
+        for term in ["xterm-256color", "screen-256color", "putty-256color"] {
+            assert_eq!(depth(Some(term), None), Depth::Indexed, "TERM={term}");
+        }
+    }
+
+    #[test]
+    fn a_direct_color_terminal_reaches_the_full_rung() {
+        for term in ["xterm-direct", "xterm-direct2", "screen.xterm-direct"] {
+            assert_eq!(depth(Some(term), None), Depth::Full, "TERM={term}");
+        }
+    }
+
+    #[test]
+    fn the_truecolor_claim_is_read_whatever_its_case() {
+        for declared in ["truecolor", "TrueColor", "TRUECOLOR", "24bit", "24BIT"] {
+            assert_eq!(depth(Some("xterm"), Some(declared)), Depth::Full);
+        }
+    }
+
+    #[test]
+    fn a_terminal_reporting_no_color_takes_the_floor() {
+        assert_eq!(depth(Some("dumb"), Some("truecolor")), Depth::Basic);
+        assert_eq!(depth(None, Some("truecolor")), Depth::Basic);
+    }
+
+    #[test]
+    fn forced_color_believes_the_terminals_own_claim() {
+        assert_eq!(
+            depth_from(false, true, Some(OsString::from("truecolor")), None),
+            Depth::Full,
+        );
+        assert_eq!(
+            depth_from(false, true, None, Some(OsString::from("xterm-256color"))),
+            Depth::Indexed,
+        );
+    }
+
+    fn ground(declared: Option<&str>, colorfgbg: Option<&str>) -> Ground {
+        ground_from(declared.map(OsString::from), colorfgbg.map(OsString::from))
+    }
+
+    #[test]
+    fn a_declaration_outranks_the_terminals_claim() {
+        assert_eq!(ground(Some("light"), Some("15;0")), Ground::Light);
+        assert_eq!(ground(Some("dark"), Some("0;15")), Ground::Dark);
+    }
+
+    #[test]
+    fn a_light_background_is_read_from_the_last_field() {
+        for claim in ["0;15", "0;7", "0;default;15", "12;default;7"] {
+            assert_eq!(ground(None, Some(claim)), Ground::Light, "{claim}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_claim_takes_the_dark_floor() {
+        for claim in [None, Some(""), Some("15;default"), Some("nonsense")] {
+            assert_eq!(ground(None, claim), Ground::Dark, "{claim:?}");
+        }
+    }
+
+    /// Body text is the reader's own foreground; overriding it makes the tool
+    /// unreadable on a background the palette did not anticipate.
+    #[test]
+    fn body_text_keeps_the_readers_own_color() {
+        assert!(Theme::default().body().get_fg_color().is_none());
+    }
+
+    /// Prominence has to climb in the same order whichever way the terminal
+    /// runs, or a heading reads as quieter than the rule beside it.
+    #[test]
+    fn the_ladder_keeps_its_order_on_both_grounds() {
+        let brand = Brand::default();
+        for ground in [Ground::Dark, Ground::Light] {
+            for depth in [Depth::Full, Depth::Indexed] {
+                let theme = Theme::new(depth, Glyphs::Unicode, ground, brand);
+                let rungs = [
+                    theme.rule().get_fg_color(),
+                    theme.mark().get_fg_color(),
+                    theme.accent().get_fg_color(),
+                ];
+                for (index, rung) in rungs.iter().enumerate() {
+                    assert!(
+                        !rungs[index + 1..].contains(rung),
+                        "{ground:?}/{depth:?} rung {index} repeats another",
+                    );
+                }
+            }
+        }
+    }
+
+    /// At the basic rung the chrome has dropped its color, so a ground cannot
+    /// change it and an accent never lands on a reserved semantic color.
+    #[test]
+    fn the_basic_rung_drops_color_regardless_of_ground() {
+        let dark = Theme::new(
+            Depth::Basic,
+            Glyphs::Unicode,
+            Ground::Dark,
+            Brand::default(),
+        );
+        let light = Theme::new(
+            Depth::Basic,
+            Glyphs::Unicode,
+            Ground::Light,
+            Brand::default(),
+        );
+
+        assert_eq!(dark.mark(), light.mark());
+        assert!(dark.mark().get_fg_color().is_none());
+        assert!(dark.rule().get_fg_color().is_none());
+    }
+
+    /// A reader who configured their own palette can still expect green to mean
+    /// success, whichever way the ground runs.
+    #[test]
+    fn semantics_do_not_move_with_the_ground() {
+        let dark = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default());
+        let light = Theme::new(
+            Depth::Full,
+            Glyphs::Unicode,
+            Ground::Light,
+            Brand::default(),
+        );
+
+        assert_eq!(dark.success(), light.success());
+        assert_eq!(dark.error(), light.error());
+    }
+
+    /// The glyph set follows the resolved [`Glyphs`], and an injected mark is
+    /// what a caller gets back.
+    #[test]
+    fn glyphs_degrade_to_ascii_together() {
+        let brand = Brand::default();
+        let unicode = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, brand);
+        let ascii = Theme::new(Depth::Full, Glyphs::Ascii, Ground::Dark, brand);
+
+        assert_eq!(unicode.wedge(), brand.wedge.0);
+        assert_eq!(ascii.wedge(), brand.wedge.1);
+        assert_eq!(ascii.ellipsis(), "...");
+    }
+}

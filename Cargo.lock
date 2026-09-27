@@ -1783,6 +1783,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ripht-console"
+version = "0.3.0-beta.1"
+dependencies = [
+ "anstyle",
+ "anstyle-query",
+]
+
+[[package]]
 name = "ripht-host"
 version = "0.3.0-beta.1"
 dependencies = [

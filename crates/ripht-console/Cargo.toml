@@ -1,0 +1,19 @@
+[package]
+name = "ripht-console"
+version = "0.3.0-beta.1"
+edition.workspace = true
+rust-version.workspace = true
+description = "Themed terminal rendering, content model, and prompts for Ripht-built tools"
+license = "MIT"
+repository = "https://github.com/jhavenz/ripht"
+homepage = "https://github.com/jhavenz/ripht"
+documentation = "https://docs.rs/ripht-console"
+keywords = ["terminal", "cli", "theme", "console", "ripht"]
+categories = ["command-line-interface"]
+
+[dependencies]
+anstyle.workspace = true
+anstyle-query.workspace = true
+
+[lints.rust]
+missing_docs = "warn"

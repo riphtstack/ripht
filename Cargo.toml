@@ -5,6 +5,7 @@ members = [
     "crates/ripht-cli",
     "crates/ripht-host",
     "crates/ripht-terminal",
+    "crates/ripht-console",
     "crates/ripht-php-ast",
     "xtask",
     "crates/ripht-php-sapi",
@@ -21,6 +22,7 @@ default-members = [
     "crates/ripht-cli",
     "crates/ripht-host",
     "crates/ripht-terminal",
+    "crates/ripht-console",
     "crates/ripht-php-ast",
     "crates/ripht-php-sapi",
     "crates/ripht-php-worker",
@@ -35,6 +37,9 @@ edition = "2024"
 rust-version = "1.95"
 
 [workspace.dependencies]
+anstream = "1.0"
+anstyle = "1.0"
+anstyle-query = "1.1"
 axum = "0.8"
 bitflags = "2.10"
 blake3 = "1.8.5"
