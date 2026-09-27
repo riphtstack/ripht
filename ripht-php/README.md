@@ -36,6 +36,7 @@ $results = new Runtime()->run(static fn (Context $c): array => $c->parallel([
 | `Wire` · `Registry` | project any `Projectable` to inert versioned data; rehydrate-or-`Refused` (gated) |
 | `Context::runProcess` | run a `Runnable` in a real sibling process; `Completion` projected back |
 | `SocketTransport` | a cancellable remote request over the reactor |
+| `Runtime\Channel` · `select` | bounded, backpressuring, cancellation-aware fiber-to-fiber streaming + fan-in |
 | `Interop\Revolt` | **opt-in** bridge to run existing Amp/React libraries (not the app surface) |
 
 The mechanism **catches**; the consumer **classifies**. ripht-php contains no `Unit`, outcome model,
@@ -69,6 +70,14 @@ cargo test --workspace -- --test-threads=1        # every stage gate (serial; no
 composer -d php run stan                           # PHPStan level max
 composer -d php run example                        # the plain, non-Consumer app
 ```
+
+## Examples
+
+Seven runnable, non-Consumer examples in `php/examples/` (`composer -d php run example:<name>`):
+`plain_app` (concurrent I/O + CPU) · `streaming` (Channel backpressure + select) · `worker_pool`
+(cross-process jobs + Registry gate + bootstrap) · `supervision` (the 4-case Completion + cancel) ·
+`capabilities` (DI by context + bindVerb) · `remote_call` (cancellable Transport) · `interop` (the
+opt-in Revolt bridge).
 
 ## Status
 

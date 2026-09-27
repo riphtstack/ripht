@@ -30,6 +30,14 @@ final class Scheduler
     /** @var array<int, \Fiber<mixed, mixed, mixed, mixed>> handle => fiber parked on that handle's readability */
     private array $fdParks = [];
 
+    /**
+     * Fibers parked on a non-timer/non-fd wait (a channel value/space), each with a
+     * cleanup closure that detaches it from its waiter list if its context cancels.
+     *
+     * @var \SplObjectStorage<\Fiber<mixed, mixed, mixed, mixed>, \Closure>
+     */
+    private \SplObjectStorage $blocked;
+
     /** @var list<\Throwable> defects the scheduler caught to protect the loop */
     private array $faults = [];
 
@@ -52,6 +60,7 @@ final class Scheduler
     {
         $this->reactor = $reactor ?? new Reactor();
         $this->contexts = new \SplObjectStorage();
+        $this->blocked = new \SplObjectStorage();
     }
 
     /**
@@ -133,6 +142,52 @@ final class Scheduler
     }
 
     /**
+     * Park the running fiber on a non-timer/non-fd wait (a channel value or space).
+     * `$onCancel` runs — once — if the context cancels or the scheduler deadlocks
+     * before the parker resumes it, to detach the fiber from its waiter list. The
+     * parker wakes it with `resumeBlocked`; a cancel/deadlock wakes it here as a
+     * thrown event. Returns the resume payload (a `Delivered` / `Closed` marker).
+     *
+     * @param \Closure(): void $onCancel  detach-from-waiter-list cleanup, run once on cancel/deadlock
+     */
+    public function parkBlocked(\Closure $onCancel): mixed
+    {
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('parkBlocked must run inside a scheduled fiber');
+        $this->blocked->offsetSet($fiber, $onCancel);
+        $signal = \Fiber::suspend();
+        if ($signal instanceof CancelSignal || $signal instanceof SchedulerFault) {
+            throw $signal;
+        }
+
+        return $signal;
+    }
+
+    /**
+     * Resume a blocked fiber normally with a payload (the parker — a channel peer —
+     * calls this). Its cancel cleanup is dropped without running.
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
+    public function resumeBlocked(\Fiber $fiber, mixed $payload): void
+    {
+        unset($this->blocked[$fiber]);
+        $this->ready[] = [$fiber, $payload];
+    }
+
+    /**
+     * Whether a parked fiber's context is cancelled — a channel peer skips such a
+     * waiter on delivery, leaving it for `wakeCancelled` (so a cancelled receiver
+     * never swallows a rendezvous value).
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
+    public function isFiberCancelled(\Fiber $fiber): bool
+    {
+        return $this->contextOf($fiber)?->cancelled() ?? false;
+    }
+
+    /**
      * Mint a connected socket pair (opaque read/write handles) on the reactor.
      *
      * @return array{read: int, write: int}
@@ -179,14 +234,14 @@ final class Scheduler
         $previous = self::$current;
         self::$current = $this;
         try {
-            while ($this->ready !== [] || $this->timers !== [] || $this->fdParks !== []) {
+            while ($this->ready !== [] || $this->parkedCount() > 0) {
                 while ($this->ready !== []) {
                     [$fiber, $value] = array_shift($this->ready);
                     $this->step($fiber, $value);
                 }
                 // The inner loop drained everything ready; if fibers are still
-                // parked, block until an event wakes one.
-                if ($this->timers !== [] || $this->fdParks !== []) {
+                // parked, block until an event wakes one (or resolve a deadlock).
+                if ($this->parkedCount() > 0) {
                     $this->waitForEvents();
                 }
             }
@@ -228,20 +283,39 @@ final class Scheduler
             return;
         }
 
-        // Timer-only (a wake may be a deadline with no timer due — then no timer
-        // fires and step (1) releases the deadlined fiber on the next turn).
-        if ($wake === null) {
+        // A timer due, or a deadline on a timer/blocked-parked fiber to wait for.
+        // (A pure deadline fires nothing here; step (1) releases it next turn.)
+        if ($wake !== null) {
+            if ($this->deterministic) {
+                $this->virtualNs = $wake;
+            } else {
+                $waitUs = intdiv($wake - $this->now(), 1_000);
+                if ($waitUs > 0) {
+                    usleep($waitUs);
+                }
+            }
+            $this->fireDueTimers($this->now());
+
             return;
         }
-        if ($this->deterministic) {
-            $this->virtualNs = $wake;
-        } else {
-            $waitUs = intdiv($wake - $this->now(), 1_000);
-            if ($waitUs > 0) {
-                usleep($waitUs);
-            }
+
+        // Nothing ready, no timer, no fd, no deadline anywhere — only blocked fibers
+        // that nothing can ever wake. That is a deadlock; fault them all so the tree
+        // drains through the normal HostFault teardown instead of hanging.
+        if ($this->blocked->count() > 0) {
+            $this->faultDeadlocked();
         }
-        $this->fireDueTimers($this->now());
+    }
+
+    /** Resume every blocked fiber with a `SchedulerFault('deadlock')` (unbreakable cycle). */
+    private function faultDeadlocked(): void
+    {
+        foreach (iterator_to_array($this->blocked) as $fiber) {
+            $onCancel = $this->blocked[$fiber];
+            unset($this->blocked[$fiber]);
+            $onCancel();
+            $this->ready[] = [$fiber, new SchedulerFault('deadlock')];
+        }
     }
 
     /**
@@ -275,6 +349,20 @@ final class Scheduler
             }
         }
 
+        // Snapshot before touching: detaching from an SplObjectStorage mid-foreach
+        // can skip entries. Run the cleanup (detach from the channel's waiter list)
+        // BEFORE enqueuing the cancel, so no peer sees a half-dead waiter.
+        foreach (iterator_to_array($this->blocked) as $fiber) {
+            $context = $this->contextOf($fiber);
+            if ($context !== null && $context->cancelled()) {
+                $onCancel = $this->blocked[$fiber];
+                unset($this->blocked[$fiber]);
+                $onCancel();
+                $this->ready[] = [$fiber, $this->cancelSignalFor($context)];
+                $woke = true;
+            }
+        }
+
         return $woke;
     }
 
@@ -302,8 +390,17 @@ final class Scheduler
         foreach ($this->fdParks as $fiber) {
             $consider($this->contextOf($fiber)?->deadlineAt());
         }
+        foreach (iterator_to_array($this->blocked) as $fiber) {
+            $consider($this->contextOf($fiber)?->deadlineAt());
+        }
 
         return $wake;
+    }
+
+    /** How many fibers are parked across all three registries (loop-liveness predicate). */
+    private function parkedCount(): int
+    {
+        return count($this->timers) + count($this->fdParks) + $this->blocked->count();
     }
 
     /** @return list<\Throwable> defects caught (a consumer's Frame classifies; scheduler safety only) */

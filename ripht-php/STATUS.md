@@ -15,6 +15,8 @@ Per-stage progress against the plan (C0–C8). Each stage is green before the ne
 | C6 | Cancellable Transport on `ripht_net_connect` | ✅ done | `cargo test --test stage_c6_transport` + `c6_transport.php` (local fixture); PHPStan max clean |
 | C7 | Plain-PHP generality example + opt-in Revolt interop | ✅ done | `cargo test --test stage_c7_generality` + `c7_generality.php` + `examples/plain_app.php`; PHPStan max clean |
 | C8 | Ratify proven surface + hand off + P1 native swap | ✅ done | SURFACE v1.4 proven (C1–C7) + ratified; `VERDICT.txt` + `README.md`; P1 swap recorded |
+| C9 | Channel / select streaming (same-scheduler) | ✅ done | `cargo test --test stage_c9_channel` + `c9_channel.php` (8 cases); PHPStan max @ 8.4 clean |
+| — | Example suite (7 examples, non-Consumer) | ✅ done | `cargo test --test stage_examples`; PHPStan max clean; `composer -d php run example:<name>` |
 
 ## C1 — proven (2026-09-27)
 
@@ -200,6 +202,41 @@ The owner asked for a cohesive control-flow layer with map/mapFailure convenienc
 No boundary move, so no both-sides ratification needed. If the framework ever wants something ON
 `Completion`, that returns as a SURFACE change for ratification — the default is to keep the value raw.
 This preserves the founding principle: the mechanism catches, the consumer classifies.
+
+## C9 — proven (2026-09-27)
+
+`Channel` / `select` — the streaming primitive, same-scheduler, no native (SURFACE v1.5):
+
+- **Backpressure + FIFO:** a capacity-1 channel parks a fast producer between sends until the consumer
+  drains; order preserved (`A,B,C`).
+- **Rendezvous:** a capacity-0 channel hands a value straight from sender to receiver.
+- **Fan-out:** one producer, three consumers — every value consumed once (`1..6 = 21`).
+- **`select` fan-in:** pull from whichever of two channels is ready, dropping each as it closes.
+- **`close`:** drains buffered values, THEN `receive` throws `ChannelClosed`; `send` on a closed channel
+  throws `SendOnClosed`; idempotent.
+- **Cancellation:** a fiber parked in `receive` under a deadline releases as `Cancelled(Deadline)`.
+- **Deadlock:** an all-blocked cycle nothing can wake settles as `HostFault('deadlock')`, never a hang.
+
+Mechanism: a third scheduler park class (`blocked`, an `SplObjectStorage` of `fiber → cancel-cleanup`),
+folded into `wakeCancelled`, `nextWakeNs`, and the run-loop predicate (`parkedCount`). Delivery skips a
+cancelled waiter (leaving it for `wakeCancelled`), resume payloads are marker objects (`Delivered` /
+`Closed`), and a truly unwakeable set is resumed with a `SchedulerFault('deadlock')` that `runFramed`
+maps to `HostFault`. `join`/`parallel` parents stay bare suspends (transitively tracked), never in
+`blocked`.
+
+## Example suite — proven (2026-09-27)
+
+Seven runnable, non-Consumer examples cover the whole surface (`cargo test --test stage_examples`; each
+also `composer -d php run example:<name>`):
+
+- `plain_app` — concurrent I/O + CPU pipeline (transparent scheduling).
+- `streaming` — `Channel` backpressure + `select` fan-in.
+- `worker_pool` — `runProcess` across processes + `Registry` gate + far-side `bootstrap` capability.
+- `supervision` — the 4-case `Completion` + deadline/sibling-fault cancel + `onReap`, branched as a
+  consumer would.
+- `capabilities` — hierarchical `provide`/`get`/`need` + subtree override + `bindVerb`.
+- `remote_call` — `SocketTransport` against a local fixture + deadline client-abort.
+- `interop` — the opt-in `Ripht\Interop\Revolt` bridge running an Amp coroutine.
 
 ## Honest boundary (unchanged from the plan)
 

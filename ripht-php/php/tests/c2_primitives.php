@@ -58,7 +58,9 @@ $assert(
 $ticks = 0;
 $cpu = new Runtime()->run(static function (Context $c) use (&$ticks): array {
     return $c->parallel([
-        static fn (Context $x): mixed => Cpu::run(300_000_000),
+        static function (Context $x): void {
+            Cpu::run(300_000_000);
+        },
         static function (Context $x) use (&$ticks): int {
             for ($i = 0; $i < 5; $i++) {
                 Time::sleep(0.001);

@@ -1,5 +1,8 @@
-# ripht-php SURFACE contract — v1.4 (ratified 2026-09-27, both sides; later changes ratified by both)
+# ripht-php SURFACE contract — v1.5 (ratified 2026-09-27, both sides; later changes ratified by both)
 
+> v1.5 (2026-09-27): `Channel`/`select` IMPLEMENTED (were stubs) — same-scheduler, no native; added
+> `SendOnClosed extends ChannelClosed`; a deadlocked all-blocked cycle settles as `HostFault('deadlock')`.
+> Cross-fork channels reserved. `Completion` unchanged.
 > v1.4 (2026-09-27): `Context::runProcess` gained `?callable $bootstrap` — the child's root context is
 > fresh (fd-safe: no inherited live capabilities), so a Runnable that needs capabilities gets them from a
 > far-side bootstrap that rebuilds fresh instances (the composition root, re-run in the child). Without
@@ -19,8 +22,8 @@
 
 The ratified PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app, Consumer,
 any framework). This file IS the boundary: consumers code to it, ripht-php implements it, both sides
-ratify any change. **v1.4 is proven end-to-end** — every interface here was exercised by a green stage
-(C1–C7); see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
+ratify any change. **v1.5 is proven end-to-end** — every interface here was exercised by a green stage
+(C1–C9) and the example suite; see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
 intent + the named decisions. All PHP is **PHPStan level `max`** (`php/phpstan.neon`), `declare(strict_types=1)`.
 
 ## The separation (non-negotiable)
@@ -153,6 +156,11 @@ when closed+drained), `close()`, `isClosed()`.
 - **Fan-in:** `Context::select(Channel ...$channels): SelectResult` — await the first ready channel;
   `SelectResult{channel, value, closed}`. Cancellation-aware. (Agent turns over many streams, a server
   across connections, worker result channels.)
+- **Implemented (v1.5), same-scheduler only.** In-memory FIFO buffer + fiber park/resume (no native): a
+  capacity-0 channel rendezvouses; `send` on a closed channel and a parked sender woken by `close` throw
+  `SendOnClosed` (extends `ChannelClosed`); `close` is idempotent and drains buffered values before
+  `receive` throws. An all-blocked cycle nothing can wake settles as `HostFault('deadlock')`, never a
+  hang. A channel spanning a `runProcess` fork is RESERVED (it would need a socketpair transport).
 
 ## Named boundary decisions
 

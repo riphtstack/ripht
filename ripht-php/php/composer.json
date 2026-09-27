@@ -32,7 +32,15 @@
         "stage:c55": "../target/debug/run_php tests/c55_runprocess.php",
         "stage:c6": "../target/debug/run_php tests/c6_transport.php",
         "stage:c7": "../target/debug/run_php tests/c7_generality.php",
-        "example": "../target/debug/run_php examples/plain_app.php"
+        "stage:c9": "../target/debug/run_php tests/c9_channel.php",
+        "example": "../target/debug/run_php examples/plain_app.php",
+        "example:plain_app": "../target/debug/run_php examples/plain_app.php",
+        "example:streaming": "../target/debug/run_php examples/streaming.php",
+        "example:worker_pool": "../target/debug/run_php examples/worker_pool.php",
+        "example:supervision": "../target/debug/run_php examples/supervision.php",
+        "example:capabilities": "../target/debug/run_php examples/capabilities.php",
+        "example:remote_call": "../target/debug/run_php examples/remote_call.php",
+        "example:interop": "../target/debug/run_php examples/interop.php"
     },
     "scripts-descriptions": {
         "app:smoke": "C0: bring up the engine and confirm the ripht_* native contract is registered.",
@@ -47,6 +55,14 @@
         "stage:c55": "Run the C5.5 cross-process execution stage script directly through the host binary.",
         "stage:c6": "Run the C6 cancellable-Transport stage script directly through the host binary.",
         "stage:c7": "Run the C7 generality + interop stage script directly through the host binary.",
-        "example": "Run the plain-PHP generality example app (not Consumer) through the host binary."
+        "stage:c9": "Run the C9 Channel/select streaming stage script directly through the host binary.",
+        "example": "Run the plain-PHP generality example app (not Consumer) through the host binary.",
+        "example:plain_app": "Concurrent I/O + CPU pipeline — transparent scheduling, no await.",
+        "example:streaming": "Channel producer/consumer with backpressure + select fan-in.",
+        "example:worker_pool": "runProcess across sibling processes + Registry gate + far-side bootstrap.",
+        "example:supervision": "The 4-case Completion + deadline/sibling-fault cancel + onReap.",
+        "example:capabilities": "Hierarchical provide/get/need + subtree override + bindVerb.",
+        "example:remote_call": "SocketTransport against a local fixture + deadline client-abort.",
+        "example:interop": "The opt-in Ripht\\Interop\\Revolt bridge running an Amp coroutine."
     }
 }

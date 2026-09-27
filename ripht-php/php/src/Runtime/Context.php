@@ -270,13 +270,21 @@ final class Context implements ContextContract
     /** @return Channel<mixed> */
     public function channel(int $capacity): Channel
     {
-        throw new \LogicException('Context::channel is implemented at the streaming stage');
+        return new namespace\Channel($this->scheduler, max(0, $capacity));
     }
 
     /** @param Channel<mixed> ...$channels */
     public function select(Channel ...$channels): SelectResult
     {
-        throw new \LogicException('Context::select is implemented at the streaming stage');
+        $concrete = [];
+        foreach ($channels as $channel) {
+            if (!$channel instanceof namespace\Channel) {
+                throw new \LogicException('Context::select requires channels created by Context::channel');
+            }
+            $concrete[] = $channel;
+        }
+
+        return namespace\Channel::select($concrete, $this->scheduler);
     }
 
     /**
@@ -504,6 +512,10 @@ final class Context implements ContextContract
             $child->cancel();
             $child->join();
             $completion = new HostFault($fault->getMessage(), null, $started, $this->scheduler->now());
+        } catch (SchedulerFault $fault) {
+            $child->cancel();
+            $child->join();
+            $completion = new HostFault($fault->reason, null, $started, $this->scheduler->now());
         } catch (\Throwable $defect) {
             $child->cancel();
             $child->join();

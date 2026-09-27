@@ -33,6 +33,11 @@ PROVEN (each stage green before the next; all PHPStan level max, clippy -D warni
         Ripht\Interop\Revolt runs an Amp coroutine.                     c7_generality.php + examples/plain_app.php
   C8    SURFACE v1.4 ratified + proven; handed to the framework session; P1 native-
         swap path recorded (below).
+  C9    Channel/select streaming (same-scheduler, no native): backpressure, capacity-0
+        rendezvous, fan-out, select fan-in, close/drain, SendOnClosed, deadline-cancel,
+        and an unwakeable cycle → HostFault(deadlock).                                c9_channel.php
+  --    Example suite: seven runnable non-Consumer examples cover the whole surface.  stage_examples.rs
+        (plain_app · streaming · worker_pool · supervision · capabilities · remote_call · interop)
 
 HONEST BOUNDARY
   - The ripht_* natives are SANDBOX-HOSTED in ripht-php-host today. P1 (the ripht
@@ -45,6 +50,8 @@ HONEST BOUNDARY
     loop. Unifying that loop with the ripht reactor needs a reserved
     ripht_fd_register(existing_fd) native (not built).
   - Identity on a Completion is null unless the work is a Projectable/Runnable.
+  - Channels are same-scheduler in v1; a channel spanning a runProcess fork is reserved
+    (it would need a socketpair transport).
 
 P1 HANDOFF (sandbox host -> ripht, zero PHP change)
   Today: ripht-php-host calls native::configure(config, &native::FUNCTIONS) to
