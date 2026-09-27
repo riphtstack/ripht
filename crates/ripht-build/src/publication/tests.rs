@@ -9,14 +9,19 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
+use cap_std::fs::Dir;
+
 use super::gc::{self, GcStep};
 use super::lease::{self, LeaseStep};
+use super::reader;
 use super::{
-    RuntimeActivationMode, RuntimeGcOptions, RuntimeGenerationId, RuntimeGenerationSelector,
-    RuntimeStore, RuntimeStoreError, RuntimeVerification,
+    GENERATIONS_DIRECTORY, RuntimeActivationMode, RuntimeGcOptions, RuntimeGenerationId,
+    RuntimeGenerationSelector, RuntimeGenerationVerification, RuntimeStore, RuntimeStoreError,
+    RuntimeVerification, open_child_directory,
 };
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -260,6 +265,93 @@ fn an_interrupted_collection_releases_its_lock() {
     retired.try_lock().unwrap();
     drop(retired);
     store.gc(RuntimeGcOptions::default()).unwrap();
+}
+
+/// Opens the `generations` directory the way `list`/`show` do, for a test
+/// that calls [`reader::verify`] directly.
+fn open_generations(root: &Path) -> (Dir, PathBuf) {
+    let generations_path = root.join("generations");
+    let root_dir = reader::open_root(root).unwrap().unwrap();
+    let generations =
+        open_child_directory(&root_dir, GENERATIONS_DIRECTORY.as_ref(), &generations_path).unwrap();
+
+    (generations, generations_path)
+}
+
+#[test]
+fn verify_reports_contended_while_a_collection_holds_the_shared_lock() {
+    let (scratch, _store, stale, _current) = store_with_stale_generation("verify-contended");
+    let root = scratch.root();
+    let collection_root = root.clone();
+    let (reached_tx, reached_rx) = mpsc::channel::<()>();
+    let (resume_tx, resume_rx) = mpsc::channel::<()>();
+
+    // `collect_generation` takes the candidate's exclusive `flock` before
+    // `GcStep::BeforeRename`, so pausing the collection there and letting the
+    // test thread call `reader::verify` in the meantime is a deterministic
+    // way to observe `SharedLock::Contended` without racing real timing.
+    let collection = thread::spawn(move || {
+        gc::collect_with(
+            &collection_root,
+            &(validate as Validator),
+            RuntimeGcOptions::default(),
+            &mut |step| {
+                if step == GcStep::BeforeRename {
+                    reached_tx.send(()).unwrap();
+                    resume_rx.recv().unwrap();
+                }
+
+                Ok(())
+            },
+        )
+    });
+
+    reached_rx.recv().unwrap();
+
+    let (generations, generations_path) = open_generations(&root);
+    let path = generations_path.join(stale.as_str());
+    let outcome = reader::verify(&generations, &stale, &path, &(validate as Validator)).unwrap();
+
+    resume_tx.send(()).unwrap();
+    let report = collection.join().unwrap().unwrap();
+
+    assert!(
+        matches!(
+            &outcome,
+            RuntimeGenerationVerification::Invalid { reason } if reason.contains("being retired")
+        ),
+        "{outcome:?}"
+    );
+    assert!(report.retired.contains(&stale));
+}
+
+#[test]
+fn verify_reports_vanished_after_a_collection_retires_the_generation() {
+    let (scratch, _store, stale, _current) = store_with_stale_generation("verify-vanished");
+    let root = scratch.root();
+
+    // Interrupting right after `GcStep::AfterRename` leaves `stale` renamed
+    // away from its original path but not yet deleted, the same shape a real
+    // collection leaves it in between the rename and the delete.
+    gc::collect_with(
+        &root,
+        &(validate as Validator),
+        RuntimeGcOptions::default(),
+        &mut crash_at(GcStep::AfterRename, 1),
+    )
+    .unwrap_err();
+
+    let (generations, generations_path) = open_generations(&root);
+    let path = generations_path.join(stale.as_str());
+    let outcome = reader::verify(&generations, &stale, &path, &(validate as Validator)).unwrap();
+
+    assert!(
+        matches!(
+            &outcome,
+            RuntimeGenerationVerification::Invalid { reason } if reason.contains("no longer exists")
+        ),
+        "{outcome:?}"
+    );
 }
 
 #[test]

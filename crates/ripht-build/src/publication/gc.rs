@@ -40,7 +40,7 @@ use super::store::{
     RuntimeStoreError,
 };
 use super::{
-    Acquisition, CurrentPointer, GENERATIONS_DIRECTORY, RuntimeGenerationId,
+    Acquisition, CurrentPointer, GENERATIONS_DIRECTORY, LockWait, RuntimeGenerationId,
     RuntimeGenerationStore, RuntimePublicationStoreError, io_error, open_child_directory,
     read_directory_names, sync_cap_directory, unsafe_path, verify_opened_directory,
 };
@@ -107,7 +107,11 @@ where
 
         Some(
             store
-                .try_publisher_with(identity_validator(validator), Acquisition::Lenient)
+                .try_publisher_with(
+                    identity_validator(validator),
+                    Acquisition::Lenient,
+                    LockWait::Immediate,
+                )
                 .map_err(publication_error)?,
         )
     };

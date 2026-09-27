@@ -561,6 +561,15 @@ pub enum RuntimeStoreError<E> {
 /// store and outside the lock, so [`RuntimeStore::select`] and
 /// [`RuntimeStore::gc`] are busy only for the copy.
 ///
+/// [`RuntimeStore::install`] and [`RuntimeStore::select`] retry a contended
+/// lock with bounded backoff, so two callers racing to publish or activate the
+/// same generation converge on one that does the work and one that reuses the
+/// result, instead of the loser failing at once. [`RuntimeStore::gc`] takes one
+/// non-blocking attempt and fails fast instead: collection must not block
+/// behind an install or a select that can run for minutes while it copies a
+/// runtime tree. [`RuntimeStore::list`] and [`RuntimeStore::show`] never take
+/// the lock at all.
+///
 /// # Leases and collection
 ///
 /// [`RuntimeStore::acquire_lease`] takes a shared `flock` on the current

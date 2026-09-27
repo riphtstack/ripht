@@ -21,7 +21,7 @@ use super::store::{
     RuntimeSelectOutcome, RuntimeStoreError,
 };
 use super::{
-    Acquisition, GENERATIONS_DIRECTORY, RuntimeActivationMode, RuntimeGenerationId,
+    Acquisition, GENERATIONS_DIRECTORY, LockWait, RuntimeActivationMode, RuntimeGenerationId,
     RuntimeGenerationIdError, RuntimeGenerationStore, RuntimePublicationError,
     RuntimePublicationOutcome, SelectionFailure, open_child_directory,
 };
@@ -83,8 +83,15 @@ where
         Some(_) => Acquisition::Strict,
         None => Acquisition::Lenient,
     };
+    // Bounded backoff: two callers installing the same content should
+    // converge on one `Published` and one `Reused`, not a losing caller
+    // failing at once with a busy store.
     let mut publisher = store
-        .try_publisher_with(identity_validator(validator), acquisition)
+        .try_publisher_with(
+            identity_validator(validator),
+            acquisition,
+            LockWait::Bounded,
+        )
         .map_err(publication_error)?;
     let stage = publisher.create_stage()?;
 
@@ -120,8 +127,16 @@ where
     };
     let generation = reader::resolve(&reader::generation_ids(&root_dir, root)?, selector)?;
     let store = RuntimeGenerationStore::open(root)?;
+    // `select` runs the same `try_publisher_with` machinery as `install` and
+    // gets the same bounded backoff, for the same reason: two callers racing
+    // to activate the same generation should converge on one `Switched` and
+    // one `AlreadyCurrent`, not a losing caller failing at once.
     let mut publisher = store
-        .try_publisher_with(identity_validator(validator), Acquisition::Lenient)
+        .try_publisher_with(
+            identity_validator(validator),
+            Acquisition::Lenient,
+            LockWait::Bounded,
+        )
         .map_err(publication_error)?;
     let generations_path = root.join(GENERATIONS_DIRECTORY);
     let generations =

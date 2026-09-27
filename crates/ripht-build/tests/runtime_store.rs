@@ -1761,3 +1761,52 @@ fn concurrent_select_gc_and_lease_keep_the_store_consistent() {
     );
     assert!(directory_names(&root.join("staging")).is_empty());
 }
+
+/// Two installers of the same content converge on one winner instead of a
+/// loser failing at once.
+///
+/// `hold_publisher` takes the store-wide lock before either installer starts,
+/// so both `install` calls are guaranteed to find it contended: the bounded
+/// backoff `install` retries with is what lets them wait it out instead of
+/// racing a lock that might already be free by the time they try it.
+#[test]
+fn two_installers_of_the_same_generation_both_succeed() {
+    let scratch = TestDirectory::new("install-race");
+    let root = scratch.path().join("store");
+    let store = store(&root);
+    let tree = source(&scratch, "race");
+    let held = hold_publisher(&root);
+
+    let outcomes = thread::scope(|scope| {
+        let first = scope.spawn(|| store.install(&tree, None));
+        let second = scope.spawn(|| store.install(&tree, None));
+
+        thread::sleep(Duration::from_millis(20));
+        drop(held);
+
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+
+    let dispositions = outcomes.map(|outcome| {
+        outcome
+            .unwrap_or_else(|error| panic!("install: {error:?}"))
+            .disposition
+    });
+
+    assert_eq!(
+        dispositions
+            .iter()
+            .filter(|disposition| **disposition == RuntimePublicationDisposition::Published)
+            .count(),
+        1,
+        "{dispositions:?}"
+    );
+    assert_eq!(
+        dispositions
+            .iter()
+            .filter(|disposition| **disposition == RuntimePublicationDisposition::Reused)
+            .count(),
+        1,
+        "{dispositions:?}"
+    );
+}

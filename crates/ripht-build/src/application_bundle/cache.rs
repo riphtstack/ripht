@@ -8,7 +8,9 @@ use super::error::ApplicationBundleError;
 use super::id::ApplicationBundleId;
 use super::manifest::ApplicationManifest;
 #[cfg(unix)]
-use super::trust::require_trusted_entry;
+use super::trust::open_trusted_entry;
+#[cfg(unix)]
+use cap_std::fs::Dir;
 
 /// A directory that holds extracted application bundles.
 ///
@@ -48,9 +50,12 @@ use super::trust::require_trusted_entry;
 ///   and refuses an existing root, following symlinks, that is not owned by the
 ///   effective user or that group or others can write
 ///   ([`ApplicationBundleError::CacheRootUntrusted`]).
-/// - Every cache hit `lstat`s the entry, without following symlinks, and
-///   refuses it unless it is a directory owned by the effective user that group
-///   and others cannot write ([`ApplicationBundleError::CacheEntryUntrusted`]).
+/// - Every cache hit `lstat`s the entry, without following symlinks, opens it,
+///   and compares the open back against the `lstat` by device and inode
+///   before trusting it: owned by the effective user, writable by neither
+///   group nor others, and the same directory that was checked
+///   ([`ApplicationBundleError::CacheEntryUntrusted`],
+///   [`ApplicationBundleError::CacheEntryChanged`]).
 ///
 /// Do not point two users at one root. Give each user a root under a directory
 /// only that user can enter, such as a per-user data directory.
@@ -266,13 +271,11 @@ impl ApplicationCache {
     ) -> Result<(), ApplicationBundleError> {
         #[cfg(unix)]
         {
-            use crate::tree_identity::{TreeIdentityError, tree_sha256};
+            use crate::tree_identity::{TreeIdentityError, digest_directory};
 
             let path = self.path_of(id);
-
-            require_directory(&path)?;
-
-            let actual = tree_sha256(&path, &self.limits.tree_limits())?;
+            let directory = require_directory(&path)?;
+            let actual = digest_directory(&directory, &self.limits.tree_limits())?;
 
             if actual != manifest.tree_sha256() {
                 return Err(TreeIdentityError::DigestMismatch {
@@ -282,7 +285,7 @@ impl ApplicationCache {
                 .into());
             }
 
-            require_entrypoint(&path, manifest.entrypoint())
+            require_entrypoint_in(&directory, &path, manifest.entrypoint())
         }
 
         #[cfg(not(unix))]
@@ -472,33 +475,23 @@ fn discard_after(
 /// refused: a cache hit is served without re-reading it.
 #[cfg(unix)]
 fn is_published(path: &Path) -> Result<bool, ApplicationBundleError> {
-    use std::io;
-
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            require_trusted_entry(path, &metadata)?;
-
-            Ok(true)
-        }
-        Ok(_) => Err(ApplicationBundleError::CacheEntryNotDirectory {
-            path: path.to_path_buf(),
-        }),
-        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(ApplicationBundleError::io("inspect", path, source)),
-    }
+    Ok(open_trusted_entry(path)?.is_some())
 }
 
+/// Opens the trusted directory at `path`, requiring one to be there.
+///
+/// The returned handle is the same open that decided trust, so a caller that
+/// reads through it is reading the directory that was checked, not a later,
+/// separate resolution of `path`.
 #[cfg(unix)]
-fn require_directory(path: &Path) -> Result<(), ApplicationBundleError> {
-    match is_published(path) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(ApplicationBundleError::io(
+fn require_directory(path: &Path) -> Result<Dir, ApplicationBundleError> {
+    open_trusted_entry(path)?.ok_or_else(|| {
+        ApplicationBundleError::io(
             "inspect",
             path,
             std::io::Error::from(std::io::ErrorKind::NotFound),
-        )),
-        Err(error) => Err(error),
-    }
+        )
+    })
 }
 
 /// Requires `entrypoint` to be a regular file under `root`.
@@ -519,5 +512,36 @@ fn require_entrypoint(root: &Path, entrypoint: &str) -> Result<(), ApplicationBu
             })
         }
         Err(source) => Err(ApplicationBundleError::io("inspect", path, source)),
+    }
+}
+
+/// Requires `entrypoint` to be a regular file in the already-opened `directory`.
+///
+/// Reads through `directory` instead of a fresh path resolution, so the file
+/// this checks is the same directory [`require_directory`] already verified
+/// is trusted. `root` names that directory only for the error path.
+#[cfg(unix)]
+fn require_entrypoint_in(
+    directory: &Dir,
+    root: &Path,
+    entrypoint: &str,
+) -> Result<(), ApplicationBundleError> {
+    use std::io;
+
+    match directory.symlink_metadata(entrypoint) {
+        Ok(metadata) if metadata.is_file() => Ok(()),
+        Ok(_) => Err(ApplicationBundleError::EntrypointMissing {
+            entrypoint: entrypoint.to_owned(),
+        }),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            Err(ApplicationBundleError::EntrypointMissing {
+                entrypoint: entrypoint.to_owned(),
+            })
+        }
+        Err(source) => Err(ApplicationBundleError::io(
+            "inspect",
+            root.join(entrypoint),
+            source,
+        )),
     }
 }

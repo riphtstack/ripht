@@ -319,7 +319,7 @@ where
 /// Runs the validator and re-hashes one ready generation under a shared lock.
 ///
 /// The lock keeps a collection from deleting the tree while it is read.
-fn verify<V, E>(
+pub(super) fn verify<V, E>(
     generations: &Dir,
     id: &RuntimeGenerationId,
     path: &Path,

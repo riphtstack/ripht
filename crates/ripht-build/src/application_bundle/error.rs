@@ -158,6 +158,15 @@ pub enum ApplicationBundleError {
         effective_uid: u32,
     },
 
+    /// A bundle directory changed between the trust check and the open that
+    /// followed it: the directory opened is not the directory that was
+    /// checked, by device and inode.
+    #[error("cache entry {path} changed between the trust check and the open")]
+    CacheEntryChanged {
+        /// The bundle directory.
+        path: PathBuf,
+    },
+
     /// An operation failed and its partial output could not be removed.
     #[error("{cause}; removing the stage also failed: {cleanup}")]
     CleanupFailed {

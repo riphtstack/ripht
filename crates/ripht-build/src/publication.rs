@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::ambient_authority;
@@ -52,6 +54,13 @@ const RUNTIME_TREE_DEPTH_LIMIT: usize = 128;
 const RUNTIME_TREE_ENTRY_LIMIT: usize = 16_384;
 const STAGING_DIRECTORY: &str = "staging";
 const TRANSACTIONS_DIRECTORY: &str = "transactions";
+
+/// Attempts for [`LockWait::Bounded`], matching the lease module's own
+/// bounded-backoff attempt count.
+const PUBLISHER_LOCK_ATTEMPTS: usize = 64;
+
+/// Backoff for [`LockWait::Bounded`], matching the lease module's own backoff.
+const PUBLISHER_LOCK_BACKOFF: Duration = Duration::from_millis(5);
 
 static UNIQUE_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -369,18 +378,21 @@ impl RuntimeGenerationStore {
     where
         V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
     {
-        self.try_publisher_with(validator, Acquisition::Strict)
+        self.try_publisher_with(validator, Acquisition::Strict, LockWait::Immediate)
     }
 
     /// Acquires publication authority, optionally without validating `current`.
     ///
     /// [`Acquisition::Lenient`] skips the revalidation of the current generation
     /// after recovery, so a damaged `current` does not block the operations that
-    /// repair or collect around it.
+    /// repair or collect around it. `lock_wait` decides how long a contended
+    /// publication lock is retried before reporting
+    /// [`RuntimePublicationStoreError::PublisherBusy`]; see [`LockWait`].
     fn try_publisher_with<V, E>(
         &self,
         validator: V,
         acquisition: Acquisition,
+        lock_wait: LockWait,
     ) -> Result<RuntimeGenerationPublisher<V>, RuntimePublicationError<E>>
     where
         V: FnMut(&Path) -> Result<RuntimeGenerationId, E>,
@@ -391,15 +403,15 @@ impl RuntimeGenerationStore {
 
         let (lock, lock_identity) = open_lock_file(&self.root, &self.directory)?;
 
-        match lock.try_lock() {
-            Ok(()) => {}
-            Err(fs::TryLockError::WouldBlock) => {
+        match acquire_publication_lock(&lock, lock_wait) {
+            Ok(true) => {}
+            Ok(false) => {
                 return Err(RuntimePublicationStoreError::PublisherBusy {
                     root: self.root.clone(),
                 }
                 .into());
             }
-            Err(fs::TryLockError::Error(source)) => {
+            Err(source) => {
                 return Err(
                     io_error("lock publication store", &self.root.join(LOCK_FILE), source).into(),
                 );
@@ -451,6 +463,54 @@ enum Acquisition {
 
     /// Read the current pointer as text and never revalidate its generation.
     Lenient,
+}
+
+/// How long [`RuntimeGenerationStore::try_publisher_with`] waits for a
+/// contended publication lock before reporting
+/// [`RuntimePublicationStoreError::PublisherBusy`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LockWait {
+    /// One non-blocking attempt.
+    ///
+    /// Garbage collection acquires the lock this way: a collection that
+    /// blocked behind an install or a select, either of which can run for
+    /// minutes while it copies a runtime tree, would hold up a caller that
+    /// only wants to retire generations that are neither current nor leased.
+    Immediate,
+
+    /// Bounded backoff, mirroring the lease module's own retry: up to
+    /// [`PUBLISHER_LOCK_ATTEMPTS`] attempts, [`PUBLISHER_LOCK_BACKOFF`] apart.
+    ///
+    /// Installation and selection acquire the lock this way, so two callers
+    /// racing to publish or activate the same generation converge on one
+    /// that does the work and one that reuses the result, instead of the
+    /// loser failing at once with a busy store.
+    Bounded,
+}
+
+/// Attempts the publication lock under `wait`, sleeping [`PUBLISHER_LOCK_BACKOFF`]
+/// between attempts.
+///
+/// Returns `Ok(true)` once the lock is held and `Ok(false)` when every attempt
+/// found it held by another publisher.
+fn acquire_publication_lock(lock: &File, wait: LockWait) -> io::Result<bool> {
+    let attempts = match wait {
+        LockWait::Immediate => 1,
+        LockWait::Bounded => PUBLISHER_LOCK_ATTEMPTS,
+    };
+
+    for attempt in 0..attempts {
+        match lock.try_lock() {
+            Ok(()) => return Ok(true),
+            Err(fs::TryLockError::WouldBlock) if attempt + 1 < attempts => {
+                thread::sleep(PUBLISHER_LOCK_BACKOFF);
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(source)) => return Err(source),
+        }
+    }
+
+    Ok(false)
 }
 
 impl<V> fmt::Debug for RuntimeGenerationPublisher<V> {
