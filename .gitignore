@@ -9,3 +9,10 @@ target/
 # Non-default cargo target dirs (e.g. a `.target-linux` cross-build root) are
 # build output like `target/`, just under another name.
 **/.target-*/
+
+# static-php-cli writes a bytecode cache and a `log/` next to its working
+# directory; running `spc` or `rphp runtime` from the repo root leaves these
+# behind. `log/` is not dot-prefixed, so the global ignore does not catch it.
+/log/
+.spc.cache.php
+.ripht/
