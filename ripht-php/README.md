@@ -1,0 +1,77 @@
+# ripht-php
+
+A general, PHP-native runtime library: **transparent, Swoole-style scheduling of I/O and CPU work over
+the Ripht (Rust) reactor — with no `async`/`await`** — plus a versioned value-projection carrier for
+crossing process/wire boundaries and capability-carrying execution contexts.
+
+It is its **own** library, framework-agnostic. A plain PHP app, Consumer, or any other framework are
+equally consumers. You write straight-line code; the scheduler does the interleaving.
+
+```php
+use Ripht\Contract\Context;
+use Ripht\Cpu;
+use Ripht\Io;
+use Ripht\Runtime\Runtime;
+use Ripht\Time;
+
+$results = new Runtime()->run(static fn (Context $c): array => $c->parallel([
+    static function (Context $x): string {
+        Time::sleep(0.02);      // parks the fiber; other fibers keep running — no await
+        Cpu::run(3_000_000);    // CPU work OFF the carrier thread
+        return 'done';
+    },
+    static fn (Context $x): string => Io::read($someHandle), // parks until readable
+]));
+// $results is a list of raw Completion values (Completed | Cancelled | Threw | HostFault)
+```
+
+## What it gives you
+
+| Surface | What |
+|---|---|
+| `Runtime` · `Runtime\Context` | the no-await scheduler + a structured-concurrency nursery (`spawn`, `parallel`) |
+| `Io` · `Cpu` · `Time` · `Net` | transparent primitives — each parks the fiber internally, no await |
+| `Contract\Completion` | the raw 4-case signal: `Completed` \| `Cancelled` \| `Threw` \| `HostFault` |
+| capability carry | hierarchical `provide`/`get`/`need`/`bindVerb` on the context (DI by subtree) |
+| `Wire` · `Registry` | project any `Projectable` to inert versioned data; rehydrate-or-`Refused` (gated) |
+| `Context::runProcess` | run a `Runnable` in a real sibling process; `Completion` projected back |
+| `SocketTransport` | a cancellable remote request over the reactor |
+| `Interop\Revolt` | **opt-in** bridge to run existing Amp/React libraries (not the app surface) |
+
+The mechanism **catches**; the consumer **classifies**. ripht-php contains no `Unit`, outcome model,
+`Frame`, or finishes — those are a framework's.
+
+## The two contracts
+
+- **[`SURFACE.md`](SURFACE.md)** — the ratified PHP seam between ripht-php and its consumers. Consumers
+  code to it; it is the boundary. Machine-checkable form: `php/src/Contract/*`.
+- **[`CONTRACT.md`](CONTRACT.md)** — the frozen `ripht_*` native floor between ripht and ripht-php.
+
+## Layout
+
+```
+ripht-php/
+  CONTRACT.md · SURFACE.md · STATUS.md · VERDICT.txt   the contracts + proof record
+  Cargo.toml · src/                                    the contract-first sandbox host (Rust)
+  php/composer.json                                    PSR-4 Ripht\  -> php/src
+  php/src/{Runtime,Native,Interop}/… · Io · Cpu · …    the library (mechanism only)
+  php/examples/plain_app.php                           a plain, non-Consumer generality demo
+  php/tests/ · tests/                                  PHP stage scripts + Rust integration gates
+```
+
+## Running it
+
+PHP floor **8.4+**. The library statically links a Ripht PHP build; a sandbox host registers the
+`ripht_*` native contract today (P1 will register it inside `ripht` itself — zero PHP change).
+
+```
+cargo test --workspace -- --test-threads=1        # every stage gate (serial; non-ZTS)
+composer -d php run stan                           # PHPStan level max
+composer -d php run example                        # the plain, non-Consumer app
+```
+
+## Status
+
+Contract-first build, C0–C8 green. See [`STATUS.md`](STATUS.md) for per-stage proof and
+[`VERDICT.txt`](VERDICT.txt) for the honest boundary (sandbox-hosted natives, fixture-only Transport,
+opt-in interop).

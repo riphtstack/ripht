@@ -1,0 +1,62 @@
+ripht-php — VERDICT
+===================
+
+WHAT IT IS
+  A general, PHP-native runtime library: transparent Swoole-style scheduling of I/O
+  and CPU work over the Ripht (Rust) reactor, with NO async/await; a versioned
+  value-projection carrier for crossing process/wire boundaries; capability-carrying
+  execution contexts. Framework-agnostic — a plain PHP app, Consumer, or any framework
+  are equally consumers. It is NOT built for Consumer.
+
+  Two ratified contracts bound the work:
+    CONTRACT.md  — the frozen ripht_* NATIVE floor (ripht <-> ripht-php).
+    SURFACE.md   — the PHP SEAM (ripht-php <-> consumers), v1.4, co-ratified with the
+                   framework session and proven end-to-end by C1-C7.
+
+PROVEN (each stage green before the next; all PHPStan level max, clippy -D warnings, fmt)
+  C0    Engine up + the 16-function ripht_* contract registered (sandbox host).      smoke.php
+  C0.5  SURFACE + Ripht\Contract\* interfaces published, versioned.                  c05_contract.php
+  C1    No-await scheduler + nursery: concurrency, Threw, maxInFlight, deterministic
+        ordering, structured close (no orphan).                                      c1_scheduler.php
+  C2    Transparent Io (park-on-readable, real socket) + Cpu (off-carrier offload).  c2_primitives.php
+  C3    Supervision: 4-case Completion (Completed/Cancelled/Threw/HostFault) +
+        cancel-as-event (deadline/sibling-fault release a parked fiber), onReap LIFO. c3_supervision.php
+  C4    Hierarchical capability-carry: up-chain resolve, subtree override, bindVerb.  c4_capabilities.php
+  C5    Wire/Registry carrier: any Projectable crosses a REAL fork, rehydrate-or-
+        refuse (gated), identity survives; wire-safe args enforced.                   c5_carrier.php
+  C5.5  Context::runProcess: a Runnable runs in a real sibling process (fresh far
+        context + bootstrap for rebuilt capabilities), Completion projected back,
+        Refused when ungranted; calling fiber parks.                                  c55_runprocess.php
+  C6    Cancellable Transport on ripht_net_connect: fixture request returns; a
+        deadline cancels an in-flight read as Cancelled(Deadline).                    c6_transport.php
+  C7    Generality: a PLAIN non-Consumer app runs concurrently, no await; opt-in
+        Ripht\Interop\Revolt runs an Amp coroutine.                     c7_generality.php + examples/plain_app.php
+  C8    SURFACE v1.4 ratified + proven; handed to the framework session; P1 native-
+        swap path recorded (below).
+
+HONEST BOUNDARY
+  - The ripht_* natives are SANDBOX-HOSTED in ripht-php-host today. P1 (the ripht
+    session) registers the SAME 16 functions inside ripht itself; the host is then
+    swapped out with ZERO change to the PHP library (it calls only ripht_* + PHP
+    stdlib). See "P1 HANDOFF" below.
+  - Transport is fixture-only (no live network calls). TLS in ripht_net_connect is
+    refused for now.
+  - Revolt interop is opt-in and NOT the app surface; it runs Amp on Revolt's own
+    loop. Unifying that loop with the ripht reactor needs a reserved
+    ripht_fd_register(existing_fd) native (not built).
+  - Identity on a Completion is null unless the work is a Projectable/Runnable.
+
+P1 HANDOFF (sandbox host -> ripht, zero PHP change)
+  Today: ripht-php-host calls native::configure(config, &native::FUNCTIONS) to
+  register the 16 ripht_* functions, then Engine::start(). The PHP library touches
+  natives ONLY through Ripht\Native\Reactor.
+  P1: ripht registers the same 16 functions (same names, arginfo, return shapes per
+  CONTRACT.md) from inside its own SAPI bring-up. Point the PHP library at that ripht
+  build and delete ripht-php-host. Nothing in php/src changes.
+
+VERIFY
+  cargo test --workspace -- --test-threads=1        # all stage gates (serial; non-ZTS)
+  composer -d php run stan                           # PHPStan level max
+  cargo clippy --workspace --all-targets --all-features -- -D warnings && cargo fmt --all --check
+  composer -d php run example                        # the plain, non-Consumer app
+  grep -rn -E "async\(|->await\(|Amp\\\\" php/src | grep -v src/Interop/   # MUST be empty

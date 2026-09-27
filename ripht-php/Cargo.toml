@@ -1,0 +1,35 @@
+[package]
+name = "ripht-php-host"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# The CONTRACT-FIRST sandbox host for the ripht-php library. It registers the
+# frozen `ripht_*` native contract (CONTRACT.md) and runs a PHP entrypoint, so
+# the PHP library (php/, namespace Ripht\) can be built and proven now. When the
+# ripht session's P1 registers these natives inside `ripht` itself, this host is
+# swapped out with ZERO change to the PHP library. Consumes `ripht` READ-ONLY.
+
+[lib]
+name = "ripht_php_host"
+path = "src/lib.rs"
+
+[[bin]]
+name = "smoke"
+path = "src/bin/smoke.rs"
+
+[[bin]]
+name = "run_php"
+path = "src/bin/run_php.rs"
+
+[dependencies]
+ripht = { path = "../crates/ripht", default-features = false, features = [
+    "run",
+    "native-functions",
+    "private-process-events",
+] }
+nix = { version = "0.31.3", features = ["process", "signal", "socket"] }
+polling = "3"
+libc = "0.2"
+
+[workspace]

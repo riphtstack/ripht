@@ -1,0 +1,6 @@
+# Standalone spike: mirror the workspace's build prefix so `cargo build/test/run`
+# link and run against the same static PHP prefix Consumer stages (Ripht consumes
+# the shared prefix; Consumer produces it). Relative to this crate directory.
+[env]
+RIPHT_PHP_SAPI_PREFIX = { value = "../../../Php/Consumer/libs/consumer/.ripht/php", relative = true }
+MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }

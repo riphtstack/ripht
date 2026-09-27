@@ -1,0 +1,9 @@
+parameters:
+    level: max
+    phpVersion: 80400
+    paths:
+        - src
+        - examples
+    treatPhpDocTypesAsCertain: true
+    scanFiles:
+        - stubs/ripht-natives.php

@@ -1,0 +1,141 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Ripht\Native;
+
+/**
+ * The ONLY place the `ripht_*` fd-reactor / offload natives are touched (the
+ * containment boundary named in SURFACE.md §12.1). It hands the Scheduler typed
+ * values and raises {@see ReactorFault} on any native refusal — no consumer, and
+ * nothing else in the library, ever calls a `ripht_*` function directly.
+ *
+ * Handles are opaque integers minted by the reactor; PHP never sees a raw fd.
+ * The thread-local poller is opened once, lazily.
+ */
+final class Reactor
+{
+    private bool $open = false;
+
+    private function ensureOpen(): void
+    {
+        if ($this->open) {
+            return;
+        }
+        $result = ripht_fd_open();
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_open: ' . ($result['reason'] ?? 'unknown'));
+        }
+        $this->open = true;
+    }
+
+    /**
+     * Mint a connected socket pair; returns its opaque read/write handles.
+     *
+     * @return array{read: int, write: int}
+     */
+    public function pipe(): array
+    {
+        $this->ensureOpen();
+        $result = ripht_fd_socketpair();
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_socketpair: ' . ($result['reason'] ?? 'unknown'));
+        }
+
+        return ['read' => $result['read'], 'write' => $result['write']];
+    }
+
+    /**
+     * Connect outbound in Rust and return the opaque reactor handle (arm/read/
+     * write/close apply, exactly like a socket-pair handle). TLS is not yet
+     * supported — a refusal there raises `ReactorFault`.
+     */
+    public function connect(string $host, int $port, bool $tls): int
+    {
+        $this->ensureOpen();
+        $result = ripht_net_connect($host, $port, $tls);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('net_connect: ' . ($result['reason'] ?? 'unknown'));
+        }
+
+        return $result['handle'];
+    }
+
+    public function arm(int $handle, bool $readable, bool $writable): void
+    {
+        $this->ensureOpen();
+        $result = ripht_fd_arm($handle, $readable, $writable);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_arm: ' . ($result['reason'] ?? 'unknown'));
+        }
+    }
+
+    public function disarm(int $handle): void
+    {
+        $result = ripht_fd_disarm($handle);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_disarm: ' . ($result['reason'] ?? 'unknown'));
+        }
+    }
+
+    /**
+     * Block until a handle is ready or the (nullable) relative-ns timeout elapses;
+     * `null` blocks indefinitely. Returns the readiness facts.
+     *
+     * @return list<array{handle: int, readable: bool, writable: bool}>
+     */
+    public function poll(?int $timeoutNs): array
+    {
+        $this->ensureOpen();
+        $result = ripht_fd_poll($timeoutNs);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_poll: ' . ($result['reason'] ?? 'unknown'));
+        }
+
+        return $result['events'];
+    }
+
+    public function read(int $handle, int $max): string
+    {
+        $result = ripht_fd_read($handle, $max);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_read: ' . ($result['reason'] ?? 'unknown'));
+        }
+
+        return $result['data'];
+    }
+
+    public function write(int $handle, string $data): int
+    {
+        $result = ripht_fd_write($handle, $data);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_write: ' . ($result['reason'] ?? 'unknown'));
+        }
+
+        return $result['written'];
+    }
+
+    public function close(int $handle): void
+    {
+        $result = ripht_fd_close($handle);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_close: ' . ($result['reason'] ?? 'unknown'));
+        }
+    }
+
+    /**
+     * Offload `$workUnits` iterations of a pure-Rust busy loop to a detached OS
+     * thread (OFF the carrier thread, never entering the engine). Returns the read
+     * handle that becomes readable when the thread finishes — arm + park on it.
+     */
+    public function offload(int $workUnits): int
+    {
+        $this->ensureOpen();
+        $result = ripht_offload_thread($workUnits);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('offload_thread: ' . ($result['reason'] ?? 'unknown'));
+        }
+
+        return $result['handle'];
+    }
+}

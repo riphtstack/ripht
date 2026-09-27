@@ -1,0 +1,675 @@
+//! The `ripht_reactor_*` native functions: thin, version-stamped wrappers over
+//! the process-events **capability** layer (opaque String handles), the layer
+//! that already refuses to hand PHP an fd/pid/pointer.
+//!
+//! Each handler follows the `host_control.rs` template: `native::invoke` wraps
+//! the body, contains panics, and writes a fallback on failure. A capability
+//! failure is returned as a *refusal value*, not an error — the boundary never
+//! throws.
+
+use std::ffi::c_void;
+use std::hint::black_box;
+use std::os::fd::AsRawFd;
+use std::thread;
+
+use ripht::advanced::execution::native::{
+    self, ArgInfo, Call, Function, NativeType, PhpValue, ReturnValue,
+};
+use std::time::Duration;
+
+use ripht::internals::process_events::capabilities;
+use ripht::internals::process_events::events::WakeStatus;
+use ripht::process::ProcessIdentity;
+
+use crate::protocol;
+use crate::reactor;
+
+/// The functions this spike registers. All data is `'static`, as PHP retains
+/// the name and arginfo pointers for the life of the process.
+pub static FUNCTIONS: [Function; 16] = [
+    // SAFETY: names and arginfo point to immutable static data; handlers use
+    // PHP's native calling convention.
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_reactor_wait".as_ptr(),
+            zif_reactor_wait,
+            WAIT_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
+    // --- G5 fd-readiness reactor (ripht_fd_*): int handles, distinct from the
+    //     capability ripht_reactor_* family above ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_open".as_ptr(),
+            zif_fd_open,
+            FD_NOARG.as_ptr().cast(),
+            0,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_socketpair".as_ptr(),
+            zif_fd_socketpair,
+            FD_NOARG.as_ptr().cast(),
+            0,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_arm".as_ptr(),
+            zif_fd_arm,
+            FD_ARM_ARGINFO.as_ptr().cast(),
+            3,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_disarm".as_ptr(),
+            zif_fd_disarm,
+            FD_ONE_INT_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_poll".as_ptr(),
+            zif_fd_poll,
+            FD_POLL_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_read".as_ptr(),
+            zif_fd_read,
+            FD_READ_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_write".as_ptr(),
+            zif_fd_write,
+            FD_WRITE_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fd_close".as_ptr(),
+            zif_fd_close,
+            FD_ONE_INT_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    // --- G7 honest limits: offload CPU work to a Rust thread, signalled back
+    //     through an offload socketpair the reactor already knows how to poll ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_offload_thread".as_ptr(),
+            zif_offload_thread,
+            OFFLOAD_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    // --- C6 outbound network: connect in Rust, hand PHP an opaque reactor handle ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_net_connect".as_ptr(),
+            zif_net_connect,
+            NET_CONNECT_ARGINFO.as_ptr().cast(),
+            3,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_reactor_watch".as_ptr(),
+            zif_reactor_watch,
+            WATCH_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_reactor_unwatch".as_ptr(),
+            zif_reactor_unwatch,
+            TWO_HANDLE_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_reactor_notify".as_ptr(),
+            zif_reactor_notify,
+            ONE_HANDLE_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_reactor_consume_work".as_ptr(),
+            zif_reactor_consume_work,
+            TWO_HANDLE_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_reactor_close".as_ptr(),
+            zif_reactor_close,
+            ONE_HANDLE_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+];
+
+// Row 0 is the return-type row; its second field is the count of *required*
+// parameters.
+static WAIT_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"waiter".as_ptr(), NativeType::String),
+    ArgInfo::nullable(c"timeout_ns".as_ptr(), NativeType::Int, true),
+];
+
+static WATCH_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 2),
+    ArgInfo::required(c"waiter".as_ptr(), NativeType::String),
+    ArgInfo::required(c"pid".as_ptr(), NativeType::Int),
+];
+
+static TWO_HANDLE_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 2),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::String),
+    ArgInfo::required(c"token".as_ptr(), NativeType::String),
+];
+
+static ONE_HANDLE_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::String),
+];
+
+// --- G7 offload arginfo ---
+static OFFLOAD_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"work_units".as_ptr(), NativeType::Int),
+];
+
+// --- C6 outbound-connect arginfo ---
+static NET_CONNECT_ARGINFO: [ArgInfo; 4] = [
+    ArgInfo::return_type(NativeType::Array, 3),
+    ArgInfo::required(c"host".as_ptr(), NativeType::String),
+    ArgInfo::required(c"port".as_ptr(), NativeType::Int),
+    ArgInfo::required(c"tls".as_ptr(), NativeType::Bool),
+];
+
+// --- G5 fd-readiness arginfo (int handles) ---
+static FD_NOARG: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+
+static FD_ONE_INT_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
+];
+
+static FD_ARM_ARGINFO: [ArgInfo; 4] = [
+    ArgInfo::return_type(NativeType::Array, 3),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
+    ArgInfo::required(c"readable".as_ptr(), NativeType::Bool),
+    ArgInfo::required(c"writable".as_ptr(), NativeType::Bool),
+];
+
+static FD_POLL_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 0),
+    ArgInfo::nullable(c"timeout_ns".as_ptr(), NativeType::Int, true),
+];
+
+static FD_READ_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 2),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
+    ArgInfo::required(c"max".as_ptr(), NativeType::Int),
+];
+
+static FD_WRITE_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 2),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
+    ArgInfo::required(c"data".as_ptr(), NativeType::String),
+];
+
+/// `ripht_reactor_wait(string $waiter, ?int $timeout_ns): array`
+///
+/// Blocks on the waiter until an event or the (optional, clamped) deadline, and
+/// returns a versioned `EventBatch` value — or a `refused` value if the
+/// capability layer declines (e.g. `wrong_thread`, which would prove the
+/// occupancy seam failed).
+unsafe extern "C" fn zif_reactor_wait(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let waiter = call.arg_value(1)?.string()?;
+                let requested = optional_int(call, 2)?;
+                let timeout = protocol::clamp_timeout(requested, call.execution_time_remaining());
+
+                Ok(match capabilities::wait(waiter, timeout) {
+                    Ok(events) => protocol::batch_value(&events),
+                    Err(error) => protocol::refused_value(error.reason()),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_reactor_watch(string $waiter, int $pid): array` → `{ok, token}` or a
+/// refusal.
+unsafe extern "C" fn zif_reactor_watch(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let waiter = call.arg_value(1)?.string()?;
+                let raw_pid = call.arg_value(2)?.int()?;
+
+                let Ok(pid) = u32::try_from(raw_pid) else {
+                    return Ok(protocol::refused_value("bad_pid"));
+                };
+
+                Ok(match ProcessIdentity::read(pid) {
+                    Ok(Some(identity)) => match capabilities::watch(waiter, identity) {
+                        Ok(token) => {
+                            protocol::ok_value([("token", PhpValue::from(token.as_str()))])
+                        }
+                        Err(error) => protocol::refused_value(error.reason()),
+                    },
+                    Ok(None) => protocol::refused_value("process_gone"),
+                    Err(_) => protocol::refused_value("identity_unavailable"),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_reactor_unwatch(string $waiter, string $token): array`
+unsafe extern "C" fn zif_reactor_unwatch(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let waiter = call.arg_value(1)?.string()?;
+                let token = call.arg_value(2)?.string()?;
+
+                Ok(match capabilities::unwatch(waiter, token) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(error) => protocol::refused_value(error.reason()),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_reactor_notify(string $sender): array` → `{ok, status}`
+unsafe extern "C" fn zif_reactor_notify(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let sender = call.arg_value(1)?.string()?;
+
+                Ok(match capabilities::notify(sender) {
+                    Ok(status) => protocol::ok_value([(
+                        "status",
+                        PhpValue::from(match status {
+                            WakeStatus::Signaled => "signaled",
+                            WakeStatus::AlreadyPending => "already_pending",
+                        }),
+                    )]),
+                    Err(error) => protocol::refused_value(error.reason()),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_reactor_consume_work(string $waiter, string $token): array`
+unsafe extern "C" fn zif_reactor_consume_work(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let waiter = call.arg_value(1)?.string()?;
+                let token = call.arg_value(2)?.string()?;
+
+                Ok(match capabilities::consume_work(waiter, token) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(error) => protocol::refused_value(error.reason()),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_reactor_close(string $handle): array`
+unsafe extern "C" fn zif_reactor_close(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.string()?;
+
+                Ok(match capabilities::close(handle) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(error) => protocol::refused_value(error.reason()),
+                })
+            },
+        )
+    };
+}
+
+/// Reads an optional integer argument at 1-based position `n`: absent or PHP
+/// `null` → `None`.
+fn optional_int(call: &Call<'_>, n: usize) -> native::NativeResult<Option<i64>> {
+    if call.num_args() < n as u32 {
+        return Ok(None);
+    }
+
+    let value = call.arg_value(n)?;
+    if value.is_null() {
+        Ok(None)
+    } else {
+        Ok(Some(value.int()?))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// G5 fd-readiness reactor natives (ripht_fd_*)
+// ---------------------------------------------------------------------------
+
+/// `ripht_fd_open(): array` — opens the thread-local poller (idempotent).
+unsafe extern "C" fn zif_fd_open(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |_call| {
+                Ok(match reactor::open() {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_socketpair(): array` → `{ok, read, write}` opaque int handles.
+unsafe extern "C" fn zif_fd_socketpair(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |_call| {
+                Ok(match reactor::socketpair() {
+                    Ok((read, write)) => protocol::ok_value([
+                        ("read", PhpValue::from(read as i64)),
+                        ("write", PhpValue::from(write as i64)),
+                    ]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_arm(int $handle, bool $readable, bool $writable): array`
+unsafe extern "C" fn zif_fd_arm(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let readable = call.arg_value(2)?.bool()?;
+                let writable = call.arg_value(3)?.bool()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                Ok(match reactor::arm(id, readable, writable) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_disarm(int $handle): array`
+unsafe extern "C" fn zif_fd_disarm(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                Ok(match reactor::disarm(id) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_poll(?int $timeout_ns): array` → `{ok, events:[{handle,readable,writable}]}`
+unsafe extern "C" fn zif_fd_poll(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let requested = optional_int(call, 1)?;
+                let timeout = requested.map(|ns| Duration::from_nanos(ns.max(0) as u64));
+                Ok(match reactor::poll(timeout) {
+                    Ok(events) => {
+                        let list = events
+                            .iter()
+                            .map(|readiness| {
+                                PhpValue::assoc([
+                                    ("handle", PhpValue::from(readiness.id as i64)),
+                                    ("readable", PhpValue::from(readiness.readable)),
+                                    ("writable", PhpValue::from(readiness.writable)),
+                                ])
+                            })
+                            .collect::<Vec<_>>();
+                        protocol::ok_value([("events", PhpValue::List(list))])
+                    }
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_read(int $handle, int $max): array` → `{ok, data}`
+unsafe extern "C" fn zif_fd_read(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let max = call.arg_value(2)?.int()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                let Ok(max) = usize::try_from(max) else {
+                    return Ok(protocol::refused_value("bad_max"));
+                };
+                Ok(match reactor::read(id, max) {
+                    Ok(bytes) => protocol::ok_value([("data", PhpValue::string(bytes))]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_write(int $handle, string $data): array` → `{ok, written}`
+unsafe extern "C" fn zif_fd_write(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let data = call.arg_value(2)?.bytes()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                Ok(match reactor::write(id, data) {
+                    Ok(written) => {
+                        protocol::ok_value([("written", PhpValue::from(written as i64))])
+                    }
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fd_close(int $handle): array`
+unsafe extern "C" fn zif_fd_close(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                Ok(match reactor::close(id) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_offload_thread(int $work_units): array` → `{ok, handle}`
+///
+/// Spawns a detached OS thread that runs `work_units` iterations of a pure-Rust
+/// busy loop and then writes one byte to an offload socketpair. The read handle
+/// is returned for PHP to arm with `onReadable`; the fiber suspends and the
+/// reactor keeps serving other timers/fibers while the CPU work runs OFF the
+/// carrier thread. The thread never enters the PHP engine, so the occupancy
+/// model is untouched — this is the non-ZTS escape hatch for CPU-bound work.
+unsafe extern "C" fn zif_offload_thread(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let units = call.arg_value(1)?.int()?.max(0) as u64;
+                let (read_id, write_fd) = match reactor::offload_pair() {
+                    Ok(pair) => pair,
+                    Err(reason) => return Ok(protocol::refused_value(&reason)),
+                };
+
+                thread::spawn(move || {
+                    let mut acc = 0_u64;
+                    for i in 0..units {
+                        acc = acc.wrapping_add(i.wrapping_mul(2_654_435_761));
+                    }
+                    black_box(acc);
+                    let byte = [1_u8];
+                    // SAFETY: write_fd is an owned, valid fd for this thread; one byte.
+                    // (The enclosing `unsafe` block extends lexically into this closure.)
+                    libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1);
+                    // write_fd drops here → the peer sees EOF/readable.
+                });
+
+                Ok(protocol::ok_value([(
+                    "handle",
+                    PhpValue::from(read_id as i64),
+                )]))
+            },
+        )
+    };
+}
+
+/// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
+///
+/// Connects outbound in Rust, registers the socket in the reactor, and returns an
+/// opaque handle (no raw fd to PHP) that behaves like a socketpair handle. TLS is
+/// refused for now (`tls_unsupported`); a bad port is refused (`bad_port`).
+unsafe extern "C" fn zif_net_connect(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let host = call.arg_value(1)?.string()?;
+                let raw_port = call.arg_value(2)?.int()?;
+                let tls = call.arg_value(3)?.bool()?;
+
+                if tls {
+                    return Ok(protocol::refused_value("tls_unsupported"));
+                }
+                let Ok(port) = u16::try_from(raw_port) else {
+                    return Ok(protocol::refused_value("bad_port"));
+                };
+
+                Ok(match reactor::connect(host, port) {
+                    Ok(handle) => protocol::ok_value([("handle", PhpValue::from(handle as i64))]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
