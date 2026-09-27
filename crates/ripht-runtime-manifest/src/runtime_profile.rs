@@ -125,11 +125,30 @@ impl ExtensionPreset {
     #[must_use]
     pub fn extensions(self) -> Vec<&'static str> {
         const BASIC: &[&str] = &[
-            "ctype", "filter", "mbstring", "openssl", "pdo", "pdo_sqlite", "sqlite3", "tokenizer",
+            "ctype",
+            "filter",
+            "mbstring",
+            "openssl",
+            "pdo",
+            "pdo_sqlite",
+            "sqlite3",
+            "tokenizer",
         ];
         const COMMON_EXTRA: &[&str] = &[
-            "bcmath", "curl", "dom", "fileinfo", "gd", "iconv", "opcache", "pdo_mysql", "phar",
-            "session", "simplexml", "sockets", "xml", "zlib",
+            "bcmath",
+            "curl",
+            "dom",
+            "fileinfo",
+            "gd",
+            "iconv",
+            "opcache",
+            "pdo_mysql",
+            "phar",
+            "session",
+            "simplexml",
+            "sockets",
+            "xml",
+            "zlib",
         ];
         const BULK_EXTRA: &[&str] = &[
             "bz2", "exif", "ffi", "gmp", "intl", "readline", "redis", "sodium", "zip",
@@ -157,11 +176,7 @@ impl ExtensionInputs {
     #[must_use]
     pub fn from_preset(preset: ExtensionPreset) -> Self {
         Self {
-            baseline: preset
-                .extensions()
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
+            baseline: preset.extensions().into_iter().map(str::to_owned).collect(),
             ..Self::new()
         }
     }
@@ -1407,7 +1422,10 @@ mod preset_tests {
             for name in inner {
                 assert!(outer.contains(name), "{name} missing from the wider tier");
             }
-            assert!(outer.windows(2).all(|w| w[0] < w[1]), "tier not sorted+unique");
+            assert!(
+                outer.windows(2).all(|w| w[0] < w[1]),
+                "tier not sorted+unique"
+            );
         }
         assert!(basic.windows(2).all(|w| w[0] < w[1]));
     }
@@ -1420,6 +1438,10 @@ mod preset_tests {
         assert!(inputs.baseline.iter().any(|name| name == "curl"));
 
         let resolved = inputs.resolve().expect("a preset resolves");
-        assert!(resolved.iter().any(|extension| extension.name() == "openssl"));
+        assert!(
+            resolved
+                .iter()
+                .any(|extension| extension.name() == "openssl")
+        );
     }
 }

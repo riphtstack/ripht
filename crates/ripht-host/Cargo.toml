@@ -1,12 +1,12 @@
 [package]
 name = "ripht-host"
-version = "0.1.0-alpha.1"
+version = "0.3.0-beta.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "PHP-first HTTP host and worker-pool runtime for embedded PHP applications"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/jhavenz/ripht-host"
+repository = "https://github.com/jhavenz/ripht"
 homepage = "https://github.com/jhavenz/ripht-host"
 documentation = "https://docs.rs/ripht-host"
 keywords = ["php", "http", "server", "worker-pool", "ripht"]

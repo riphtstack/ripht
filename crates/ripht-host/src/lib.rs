@@ -129,8 +129,8 @@ pub use ripht_php_protocol::{
 };
 pub use ripht_runtime_manifest::{
     ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions, ExtensionArtifact,
-    ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionPreset, ExtensionResolutionError,
-    ExtensionSource, PhpExtensionName, PhpExtensionNameError,
+    ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionPreset,
+    ExtensionResolutionError, ExtensionSource, PhpExtensionName, PhpExtensionNameError,
     RUNTIME_PROFILE_METADATA_SCHEMA_VERSION, ResolvedExtension, ResolvedExtensions,
     RuntimeArtifactDigests, RuntimeArtifacts, RuntimeProfileError, RuntimeProfileJsonError,
     RuntimeProfileMetadata, RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,

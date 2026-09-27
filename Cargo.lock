@@ -1711,7 +1711,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "ripht"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "axum",
  "ripht-app",
@@ -1731,7 +1731,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-app"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "percent-encoding",
  "serde_json",
@@ -1745,7 +1745,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-build"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -1764,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-cli"
-version = "0.1.0-alpha.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "axum",
  "clap",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-host"
-version = "0.1.0-alpha.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "axum",
  "blake3",
@@ -1827,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-ast"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "blake3",
  "bumpalo",
@@ -1845,7 +1845,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-protocol"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "http",
  "serde",
@@ -1854,7 +1854,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-sapi"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 dependencies = [
  "bindgen",
  "cc",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-php-worker"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "axum",
  "http",
@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-runtime-manifest"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -1914,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "ripht-terminal"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "crossterm",
  "crossterm_winapi",

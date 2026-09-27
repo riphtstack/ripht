@@ -1,6 +1,6 @@
 [package]
 name = "ripht-build"
-version = "0.1.0"
+version = "0.3.0-beta.1"
 edition.workspace = true
 rust-version.workspace = true
 description = "Reproducible PHP runtime construction for Ripht"

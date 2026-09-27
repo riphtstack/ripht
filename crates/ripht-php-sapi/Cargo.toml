@@ -1,10 +1,10 @@
 [package]
 name = "ripht-php-sapi"
-version = "0.2.0-beta.1"
+version = "0.3.0-beta.1"
 edition.workspace = true
 rust-version.workspace = true
 authors = ["Jonathan Havens <mail@jhavens.tech>"]
-repository = "https://github.com/jhavenz/ripht-php-sapi"
+repository = "https://github.com/jhavenz/ripht"
 homepage = "https://github.com/jhavenz/ripht-php-sapi"
 description = "Safe Rust bindings for embedding PHP via the embed SAPI, with web/CLI request APIs, response sinks, and native function registration"
 license = "MIT"
