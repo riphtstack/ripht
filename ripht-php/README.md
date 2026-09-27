@@ -65,6 +65,14 @@ ripht-php/
 PHP floor **8.4+**. The library statically links a Ripht PHP build; a sandbox host registers the
 `ripht_*` native contract today (P1 will register it inside `ripht` itself — zero PHP change).
 
+Point the build at your static PHP prefix (one containing `lib/libphp.a` + `include/php/`) — this is
+dev-local, not in VCS. Either export `RIPHT_PHP_SAPI_PREFIX`, or create a git-ignored `.cargo/config.toml`:
+
+```toml
+[env]
+RIPHT_PHP_SAPI_PREFIX = { value = "path/to/php/prefix", relative = true }
+```
+
 ```
 cargo test --workspace -- --test-threads=1        # every stage gate (serial; non-ZTS)
 composer -d php run stan                           # PHPStan level max
