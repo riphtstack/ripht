@@ -16,3 +16,8 @@ target/
 /log/
 .spc.cache.php
 .ripht/
+
+# Superseded local exploration spikes: proof-of-concept kept on disk, out of VCS
+# (the shipping library is ripht-php/). Their build outputs are already ignored above.
+/spikes/reactor-wait-bridge/
+/spikes/ripht-php-mvp/
