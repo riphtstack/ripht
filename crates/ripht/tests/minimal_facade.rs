@@ -143,11 +143,25 @@ fn terminal_types_are_available_from_the_facade() {
     fn accepts_facts(_: ripht::terminal::TerminalFacts) {}
     fn accepts_key(_: ripht::terminal::TerminalKeyEvent) {}
     fn accepts_mouse(_: ripht::terminal::TerminalMouseEvent) {}
+    fn accepts_config(_: ripht::terminal::TerminalInputConfig) {}
+    fn accepts_input_error(_: ripht::terminal::TerminalInputError) {}
+    fn accepts_state(_: ripht::terminal::TerminalInputState) {}
+    fn accepts_publish_error(_: ripht::terminal::PublishError) {}
+
+    #[cfg(any(unix, windows))]
+    fn accepts_input(_: ripht::terminal::TerminalInput) {}
 
     let _ = accepts_event;
     let _ = accepts_facts;
     let _ = accepts_key;
     let _ = accepts_mouse;
+    let _ = accepts_config;
+    let _ = accepts_input_error;
+    let _ = accepts_state;
+    let _ = accepts_publish_error;
+
+    #[cfg(any(unix, windows))]
+    let _ = accepts_input;
 }
 
 #[cfg(feature = "serve")]

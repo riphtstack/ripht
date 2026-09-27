@@ -1,12 +1,14 @@
-#![cfg(unix)]
-
 //! Native terminal capability, event, and restoration proof.
+
+#![cfg(unix)]
 
 use std::env;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
+use std::num::NonZeroUsize;
 use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -20,9 +22,12 @@ use nix::sys::termios::{InputFlags, LocalFlags, OutputFlags, SpecialCharacterInd
 use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use ripht_terminal::{
-    ColorCapability, EventFeedError, PublishOutcome, RawMode, ReceiveError, TerminalEvent,
-    TerminalFacts, TerminalKeyCode, TerminalKeyEvent, TerminalNamedKey, TerminalSignal,
-    TerminalSize, event_feed, inspect_terminal, measure_color, read_event,
+    AttachedTerminalFacts, ColorCapability, ForegroundStatus, KeyboardEnhancementFlags,
+    ProcessGroupId, PublishError, RawMode, ReceiveError, TerminalControlError, TerminalEvent,
+    TerminalFacts, TerminalInput, TerminalInputConfig, TerminalInputError, TerminalInputModes,
+    TerminalInputState, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
+    TerminalKeyEventState, TerminalKeyModifiers, TerminalNamedKey, TerminalSize, event_feed,
+    inspect_terminal, measure_color,
 };
 use rustix::process::{Signal as RustixSignal, getpid, kill_process};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
@@ -30,6 +35,8 @@ use signal_hook::iterator::Signals;
 
 const DEADLINE: Duration = Duration::from_secs(5);
 const FIXTURE_MODE: &str = "RIPHT_TERMINAL_FIXTURE_MODE";
+
+static_assertions::assert_not_impl_any!(TerminalInput: Send, Sync);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModeSnapshot {
@@ -257,13 +264,14 @@ fn set_size(fd: &File, rows: u16, columns: u16) -> io::Result<()> {
 
 #[test]
 fn bounded_feed_reports_capacity_deadline_and_closure() {
-    assert_eq!(event_feed(0).err(), Some(EventFeedError::ZeroCapacity));
+    let (sender, receiver) = event_feed(NonZeroUsize::MIN);
+    let event = TerminalEvent::Resize(TerminalSize::new(24, 80));
 
-    let (sender, receiver) = event_feed(1).expect("positive capacity should be accepted");
-    let event = TerminalEvent::Signal(TerminalSignal::Interrupt);
-
-    assert_eq!(sender.publish(event.clone()), PublishOutcome::Published);
-    assert_eq!(sender.publish(event.clone()), PublishOutcome::Full);
+    assert_eq!(sender.publish(event.clone()), Ok(()));
+    assert_eq!(
+        sender.publish(event.clone()),
+        Err(PublishError::Full(event.clone()))
+    );
     assert_eq!(receiver.receive_timeout(Duration::ZERO), Ok(event));
     assert_eq!(
         receiver.receive_timeout(Duration::ZERO),
@@ -272,9 +280,11 @@ fn bounded_feed_reports_capacity_deadline_and_closure() {
 
     drop(receiver);
 
+    let rejected = TerminalEvent::FocusLost;
+
     assert_eq!(
-        sender.publish(TerminalEvent::Signal(TerminalSignal::Terminate)),
-        PublishOutcome::Closed
+        sender.publish(rejected.clone()),
+        Err(PublishError::Closed(rejected))
     );
 }
 
@@ -300,6 +310,74 @@ fn color_measurement_is_explicit() {
         measure_color(Some(OsStr::new("dumb")), None, false),
         ColorCapability::None
     );
+    assert_eq!(
+        measure_color(None, Some(OsStr::new("truecolor")), false),
+        ColorCapability::TrueColor
+    );
+    assert_eq!(
+        measure_color(None, Some(OsStr::new("unknown")), false),
+        ColorCapability::None
+    );
+    assert_eq!(measure_color(None, None, false), ColorCapability::None);
+    assert_eq!(
+        measure_color(Some(OsStr::from_bytes(b"xterm-\xff")), None, false),
+        ColorCapability::Ansi16
+    );
+    assert_eq!(
+        measure_color(
+            Some(OsStr::new("xterm-256color")),
+            Some(OsStr::new("truecolor")),
+            true,
+        ),
+        ColorCapability::None
+    );
+}
+
+#[test]
+fn public_value_constructors_preserve_invariants() {
+    let config = TerminalInputConfig::default()
+        .with_mouse_capture()
+        .with_focus_events()
+        .with_bracketed_paste()
+        .with_keyboard_enhancements(KeyboardEnhancementFlags::REPORT_EVENT_TYPES);
+
+    assert_eq!(
+        config.modes(),
+        TerminalInputModes::MOUSE | TerminalInputModes::FOCUS | TerminalInputModes::BRACKETED_PASTE
+    );
+    assert_eq!(
+        config.keyboard(),
+        KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+    );
+
+    let event = TerminalKeyEvent::new(
+        TerminalKeyCode::Named(TerminalNamedKey::Enter),
+        TerminalKeyModifiers::CONTROL,
+        TerminalKeyEventKind::Press,
+        TerminalKeyEventState::KEYPAD,
+    );
+
+    assert_eq!(
+        event.code(),
+        TerminalKeyCode::Named(TerminalNamedKey::Enter)
+    );
+    assert_eq!(event.modifiers(), TerminalKeyModifiers::CONTROL);
+    assert_eq!(event.kind(), TerminalKeyEventKind::Press);
+    assert_eq!(event.state(), TerminalKeyEventState::KEYPAD);
+
+    let process_group = ProcessGroupId::new(7).expect("nonzero process group");
+    assert_eq!(ProcessGroupId::new(0), None);
+    assert_eq!(ProcessGroupId::new(-1), None);
+    let attached = AttachedTerminalFacts::new(
+        Some(TerminalSize::new(24, 80)),
+        ColorCapability::Ansi256,
+        ForegroundStatus::Foreground { process_group },
+    );
+    let facts = TerminalFacts::Attached(attached);
+
+    assert!(facts.is_terminal());
+    assert_eq!(facts.size(), Some(TerminalSize::new(24, 80)));
+    assert_eq!(facts.color(), ColorCapability::Ansi256);
 }
 
 #[test]
@@ -422,6 +500,18 @@ fn normal_error_and_panic_restore_the_terminal() -> io::Result<()> {
 }
 
 #[test]
+fn externally_active_raw_mode_is_rejected_without_claiming_it() -> io::Result<()> {
+    let mut fixture = PtyChild::spawn("external-raw", 24, 80)?;
+    let output = fixture.wait_for("EXTERNAL_RAW_REJECTED")?;
+    let status = fixture.wait_for_exit()?;
+
+    assert!(status.success(), "{status}; {output}");
+    assert_restored(&fixture.mode()?, &fixture.baseline);
+
+    Ok(())
+}
+
+#[test]
 fn handled_termination_signals_restore_the_terminal() -> io::Result<()> {
     for signal in [Signal::SIGINT, Signal::SIGTERM, Signal::SIGHUP] {
         let mut fixture = PtyChild::spawn("signal", 24, 80)?;
@@ -497,6 +587,7 @@ fn run_fixture(mode: &str) -> io::Result<()> {
         "normal" => exit_path(ExitPath::Normal),
         "error" => exit_path(ExitPath::Error),
         "panic" => exit_path(ExitPath::Panic),
+        "external-raw" => external_raw(),
         "signal" => signal_exit(),
         "suspend" => suspend(),
         _ => Err(io::Error::new(
@@ -504,6 +595,19 @@ fn run_fixture(mode: &str) -> io::Result<()> {
             "unknown terminal fixture mode",
         )),
     }
+}
+
+fn external_raw() -> io::Result<()> {
+    crossterm::terminal::enable_raw_mode()?;
+
+    let result = TerminalInput::open(TerminalInputConfig::default(), io::stdout());
+
+    crossterm::terminal::disable_raw_mode()?;
+
+    assert!(matches!(result, Err(TerminalInputError::ExternalRawMode)));
+
+    println!("EXTERNAL_RAW_REJECTED");
+    io::stdout().flush()
 }
 
 fn probe() -> io::Result<()> {
@@ -534,41 +638,56 @@ fn probe() -> io::Result<()> {
 }
 
 fn facts(facts: &TerminalFacts) -> String {
-    let size = facts.size.map_or_else(|| "none".to_owned(), size_string);
-    let foreground = facts
-        .foreground_process_group
-        .map_or_else(|| "none".to_owned(), |pid| pid.to_string());
-    let color = match facts.color {
+    let size = facts.size().map_or_else(|| "none".to_owned(), size_string);
+    let (foreground, owns_foreground) = match facts.foreground() {
+        Some(ForegroundStatus::Foreground { process_group }) => {
+            (process_group.get().to_string(), true)
+        }
+        Some(ForegroundStatus::Background {
+            foreground_process_group,
+            ..
+        }) => (foreground_process_group.get().to_string(), false),
+        Some(ForegroundStatus::Unsupported | ForegroundStatus::Unavailable) | None => {
+            ("none".to_owned(), false)
+        }
+        Some(_) => ("unknown".to_owned(), false),
+    };
+    let color = match facts.color() {
         ColorCapability::None => "none",
         ColorCapability::Ansi16 => "ansi16",
         ColorCapability::Ansi256 => "ansi256",
         ColorCapability::TrueColor => "truecolor",
+        _ => "unknown",
     };
 
     format!(
         "tty={} size={size} color={color} foreground={foreground} owns_foreground={}",
-        facts.is_terminal, facts.owns_foreground
+        facts.is_terminal(),
+        owns_foreground
     )
 }
 
 fn size_string(size: TerminalSize) -> String {
-    format!("{}x{}", size.rows, size.columns)
+    format!("{}x{}", size.rows(), size.columns())
 }
 
 fn events() -> io::Result<()> {
-    let mut raw = RawMode::enable()?;
+    let mut input = configured_input()?;
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
 
     ready()?;
 
     loop {
         if signals.pending().next().is_some() {
-            raw.restore()?;
+            input.restore().map_err(io::Error::other)?;
 
             return Ok(());
         }
 
-        match read_event(Duration::from_millis(10))? {
+        match input
+            .read(Duration::from_millis(10))
+            .map_err(io::Error::other)?
+        {
             Some(TerminalEvent::Key(event)) if is_end_of_input(event) => return Ok(()),
             Some(TerminalEvent::Key(event)) => {
                 println!("KEY {}", key_name(event));
@@ -583,12 +702,28 @@ fn events() -> io::Result<()> {
     }
 }
 
+fn configured_input() -> io::Result<TerminalInput> {
+    let config = TerminalInputConfig::default()
+        .with_mouse_capture()
+        .with_focus_events()
+        .with_bracketed_paste()
+        .with_keyboard_enhancements(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+        );
+    let stdout = io::stdout();
+    let control = File::from(stdout.as_fd().try_clone_to_owned()?);
+
+    TerminalInput::open(config, control).map_err(io::Error::other)
+}
+
 fn is_end_of_input(event: TerminalKeyEvent) -> bool {
-    event.code == TerminalKeyCode::Character('d') && event.modifiers.control
+    event.code() == TerminalKeyCode::Character('d')
+        && event.modifiers().contains(TerminalKeyModifiers::CONTROL)
 }
 
 fn key_name(event: TerminalKeyEvent) -> &'static str {
-    match event.code {
+    match event.code() {
         TerminalKeyCode::Named(TerminalNamedKey::Up) => "up",
         _ => "other",
     }
@@ -601,12 +736,18 @@ enum ExitPath {
 }
 
 fn exit_path(path: ExitPath) -> io::Result<()> {
-    let _raw = RawMode::enable()?;
+    let _input = configured_input()?;
     let duplicate = RawMode::enable()
         .err()
         .expect("one process cannot own two raw-mode guards");
 
-    assert_eq!(duplicate.kind(), io::ErrorKind::AlreadyExists);
+    assert!(matches!(duplicate, TerminalControlError::AlreadyOwned));
+
+    let duplicate_input = TerminalInput::open(TerminalInputConfig::default(), io::stdout())
+        .err()
+        .expect("raw-mode ownership should exclude terminal input");
+
+    assert!(matches!(duplicate_input, TerminalInputError::AlreadyOwned));
 
     ready()?;
     wait_for_release()?;
@@ -629,14 +770,14 @@ fn wait_for_release() -> io::Result<()> {
 }
 
 fn signal_exit() -> io::Result<()> {
-    let mut raw = RawMode::enable()?;
+    let mut input = configured_input()?;
     let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
 
     ready()?;
 
     loop {
         if let Some(signal) = signals.pending().next() {
-            raw.restore()?;
+            input.restore().map_err(io::Error::other)?;
             println!("SIGNAL {signal}");
             io::stdout().flush()?;
 
@@ -651,7 +792,8 @@ fn signal_exit() -> io::Result<()> {
 }
 
 fn suspend() -> io::Result<()> {
-    let mut raw = RawMode::enable()?;
+    let mut input = TerminalInput::open(TerminalInputConfig::default(), io::stdout())
+        .map_err(io::Error::other)?;
     let mut signals = Signals::new([SIGTSTP])?;
 
     ready()?;
@@ -660,11 +802,13 @@ fn suspend() -> io::Result<()> {
         for signal in signals.pending() {
             match signal {
                 SIGTSTP => {
-                    raw.restore()?;
+                    input.suspend().map_err(io::Error::other)?;
+                    assert_eq!(input.state(), TerminalInputState::Suspended);
                     println!("SUSPENDING");
                     io::stdout().flush()?;
                     kill_process(getpid(), RustixSignal::STOP)?;
-                    raw.reenter()?;
+                    input.resume().map_err(io::Error::other)?;
+                    assert_eq!(input.state(), TerminalInputState::Active);
                     println!("RESUMED");
                     io::stdout().flush()?;
                 }
@@ -673,7 +817,9 @@ fn suspend() -> io::Result<()> {
         }
 
         if matches!(
-            read_event(Duration::from_millis(10))?,
+            input
+                .read(Duration::from_millis(10))
+                .map_err(io::Error::other)?,
             Some(TerminalEvent::Key(event)) if is_end_of_input(event)
         ) {
             return Ok(());

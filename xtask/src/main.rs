@@ -36,7 +36,7 @@ const READINESS_ATTEMPTS: usize = 200;
 const READINESS_DELAY: Duration = Duration::from_millis(25);
 const MINIMAL_CONSUMER_MANIFEST: &str = "tests/minimal-consumer/Cargo.toml";
 const DOCS_CHECK_TARGET_DIR: &str = "target/xtask-docs-check";
-const PRODUCTION_PACKAGES: [(&str, &str); 10] = [
+const PRODUCTION_PACKAGES: [(&str, &str); 11] = [
     ("ripht", "crates/ripht/Cargo.toml"),
     ("ripht-app", "crates/ripht-app/Cargo.toml"),
     ("ripht-build", "crates/ripht-build/Cargo.toml"),
@@ -50,6 +50,7 @@ const PRODUCTION_PACKAGES: [(&str, &str); 10] = [
     ("ripht-php-sapi", "crates/ripht-php-sapi/Cargo.toml"),
     ("ripht-php-worker", "crates/ripht-php-worker/Cargo.toml"),
     ("ripht-host", "crates/ripht-host/Cargo.toml"),
+    ("ripht-terminal", "crates/ripht-terminal/Cargo.toml"),
 ];
 
 type DynResult<T> = Result<T, Box<dyn Error>>;
@@ -248,7 +249,7 @@ fn run_check_workspace() -> DynResult<()> {
     run_minimal_consumer_matrix(&workspace)?;
     run_pure_extension_gates(&workspace)?;
     eprintln!(
-        "workspace ok: facade, app, AST, build, CLI, protocol, manifest, SAPI, worker, and host"
+        "workspace ok: facade, app, AST, build, CLI, protocol, manifest, SAPI, worker, host, and terminal"
     );
     Ok(())
 }
@@ -450,6 +451,20 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             ],
         ),
         (
+            "terminal",
+            &["--no-default-features", "--features", "terminal"],
+            &[
+                "ripht-app",
+                "ripht-php-ast",
+                "ripht-host",
+                "axum",
+                "ripht-php-sapi",
+                "ripht-php-worker",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
+            ],
+        ),
+        (
             "build-contract",
             &["--no-default-features", "--features", "build-contract"],
             &[
@@ -552,6 +567,9 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
         let mut forbidden_packages = forbidden_packages.to_vec();
         if !matches!(name, "build" | "full" | "runtime-bundle" | "serve") {
             forbidden_packages.push("ripht-build");
+        }
+        if !matches!(name, "terminal" | "full") {
+            forbidden_packages.push("ripht-terminal");
         }
         assert_minimal_consumer_closure(workspace, &manifest, features, &forbidden_packages)?;
     }
@@ -673,6 +691,7 @@ fn assert_minimal_consumer_full_features(workspace: &Path, manifest: &Path) -> D
         "run",
         "runtime",
         "process",
+        "terminal",
         "watch",
     ] {
         if !features.iter().any(|feature| feature == required) {
@@ -1703,7 +1722,7 @@ mod tests {
         validate_workspace_layout(temp.path(), &borrowed).unwrap();
         let error =
             validate_workspace_layout(temp.path(), &borrowed[..borrowed.len() - 1]).unwrap_err();
-        assert!(error.to_string().contains("ripht-host"));
+        assert!(error.to_string().contains("ripht-terminal"));
     }
 
     #[test]

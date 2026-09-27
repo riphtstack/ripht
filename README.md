@@ -10,7 +10,7 @@ for native integration, or depend on a leaf crate to build a custom adapter.
 your Rust application
 ├─ ripht facade
 │  ├─ Engine (transitional)
-│  ├─ stable: app · ast · environment · execution · runtime · process
+│  ├─ stable: app · ast · environment · execution · runtime · process · terminal
 │  ├─ advanced: app · ast · environment · execution · runtime · build · process · watch · serve
 │  └─ internals: native PHP · private Process Events
 └─ specialist leaf crate
@@ -153,6 +153,7 @@ retain their SAPI error types.
 | `build` | Runtime recipes and resolved build locks; application bundles; advanced provider execution, atomic publication, and bundle extraction | No |
 | `extension` | Statically linked Rust `EngineExtension` registry; `serve` adds host routes and `native-functions` adds PHP native functions | No |
 | `process` | Exact process identity, launch, observation, output, and signaling | No |
+| `terminal` | Per-stream terminal facts, normalized input events, bounded delivery, and exact restoration | No |
 | `watch` | Filesystem observation, path batching, debounce, and content fingerprints | No |
 | `runtime-bundle` | Runtime metadata, bundle loading, and link-plan validation | No |
 | `build-contract` | Dependency-light static PHP build and link-plan contracts | No |
@@ -255,6 +256,7 @@ owning crates.
 | `ripht::extension` | Statically linked Rust extensions: `ExtensionSet`, `EngineExtension`, descriptors, and errors |
 | `ripht::runtime` | Runtime identity, extensions, target, artifacts, provenance, and validation |
 | `ripht::process` | Exact identity, process observation, sampling, topology, and signaling |
+| `ripht::terminal` | Per-stream facts, terminal input ownership, normalized events, bounded delivery, and restoration |
 | `ripht::advanced::execution` | Response sinks, cancellation, deadlines, hooks, executors, SAPI configuration, and native registration |
 | `ripht::advanced::app` | Caller-defined Composer lookup and structural entrypoint rules |
 | `ripht::advanced::ast` | Caller-defined traversal and structural-fact policy plus the JSON compatibility adapter |
@@ -279,6 +281,7 @@ Use a leaf crate when you need to assemble or replace the facade itself:
 | `ripht-php-ast` | PHP tooling that needs byte-safe Mago projections, immutable indexes, or custom source-policy adapters without the facade |
 | `ripht-php-sapi` | A replacement facade or adapter coupled to the complete SAPI namespace and release cycle |
 | `ripht-host` | Custom hosts using routing, pools, managed-service lifecycle, or exact-process operations |
+| `ripht-terminal` | Terminal-aware tools that need normalized facts, events, input modes, and restoration without PHP or the facade |
 | `ripht-php-worker` | A custom worker executable using Ripht's framed request and response bridge |
 | `ripht-php-protocol` | Transport code that needs protocol values without the host or PHP engine; worker protocol v7 (`PROTOCOL_VERSION` 7, `WORKER_TOKEN` `worker-v7`) |
 | `ripht-runtime-manifest` | Provider tooling that needs runtime metadata without the facade |
@@ -503,6 +506,10 @@ cargo test -p ripht --no-default-features --features full,private-process-events
 ## Provide static PHP
 
 The execution and serving features currently support macOS and Linux.
+
+The terminal feature has native macOS and Linux proof. Its Windows
+implementation is gated by the manual Windows Server 2022 workflow, covering
+the Windows console and ConPTY rather than the Windows Terminal application.
 
 Every selected prefix needs the PHP headers and static archive. It also needs a
 platform link-plan source:
@@ -804,7 +811,8 @@ crates/
 ├── ripht-php-ast/            PHP parsing and immutable source indexes
 ├── ripht-php-sapi/           PHP embed boundary
 ├── ripht-php-worker/         worker bootstrap
-└── ripht-host/               serving, pools, processes, and lifecycle
+├── ripht-host/               serving, pools, processes, and lifecycle
+└── ripht-terminal/           terminal facts, events, input modes, and restoration
 xtask/                        workspace verification
 tests/minimal-consumer/       independent external facade feature matrix
 ```

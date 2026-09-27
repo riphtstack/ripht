@@ -1916,12 +1916,14 @@ dependencies = [
 name = "ripht-terminal"
 version = "0.3.0-beta.1"
 dependencies = [
+ "bitflags",
  "crossterm",
- "crossterm_winapi",
  "nix 0.31.3",
  "rustix",
  "signal-hook",
+ "static_assertions",
  "terminal_size",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

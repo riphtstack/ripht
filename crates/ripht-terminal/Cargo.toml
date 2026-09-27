@@ -12,6 +12,7 @@ keywords = ["terminal", "tty", "events", "ripht"]
 categories = ["command-line-interface"]
 
 [dependencies]
+bitflags.workspace = true
 crossterm.workspace = true
 terminal_size.workspace = true
 
@@ -19,11 +20,20 @@ terminal_size.workspace = true
 rustix = { workspace = true, features = ["termios"] }
 
 [target.'cfg(windows)'.dependencies]
-crossterm_winapi.workspace = true
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 nix = { workspace = true, features = ["process", "term"] }
-signal-hook = "0.3.18"
+signal-hook.workspace = true
+static_assertions.workspace = true
 
 [lints.rust]
 missing_docs = "warn"

@@ -345,6 +345,38 @@ pub fn accepts_process(
 ) {
 }
 
+#[cfg(feature = "terminal")]
+/// Accepts terminal facts, events, configuration, and feed endpoints through the facade.
+pub fn accepts_terminal(
+    _: ripht::terminal::TerminalFacts,
+    _: ripht::terminal::TerminalEvent,
+    _: ripht::terminal::TerminalInputConfig,
+    _: ripht::terminal::EventSender,
+    _: ripht::terminal::EventReceiver,
+) {
+}
+
+#[cfg(all(feature = "terminal", any(unix, windows)))]
+/// Accepts terminal input control through the facade on supported platforms.
+pub fn accepts_terminal_input(_: ripht::terminal::TerminalInput) {}
+
+#[cfg(feature = "terminal")]
+/// Accepts terminal input errors through the facade.
+pub fn accepts_terminal_input_error(_: ripht::terminal::TerminalInputError) {}
+
+#[cfg(all(feature = "terminal", any(unix, windows)))]
+/// Measures one standard stream and consumes the accessors required by terminal clients.
+pub fn inspect_standard_output() -> ripht::terminal::TerminalFacts {
+    let facts = ripht::terminal::inspect_terminal(std::io::stdout(), None, None, false);
+    let _ = facts.is_terminal();
+
+    if let Some(size) = facts.size() {
+        let _ = (size.rows(), size.columns());
+    }
+
+    facts
+}
+
 #[cfg(feature = "watch")]
 /// Accepts filesystem observation through the advanced facade.
 pub fn accepts_watch(

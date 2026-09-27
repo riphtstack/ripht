@@ -214,15 +214,17 @@ pub mod process {
 #[cfg(feature = "terminal")]
 pub mod terminal {
     pub use ripht_terminal::{
-        ColorCapability, EventFeedError, EventReceiver, EventSender, PublishOutcome, ReceiveError,
-        TerminalEvent, TerminalFacts, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
+        AttachedTerminalFacts, ColorCapability, EventReceiver, EventSender, ForegroundStatus,
+        KeyboardEnhancementFlags, ProcessGroupId, PublishError, ReceiveError, TerminalEvent,
+        TerminalFacts, TerminalInputConfig, TerminalInputError, TerminalInputModes,
+        TerminalInputState, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
         TerminalKeyEventState, TerminalKeyModifiers, TerminalMediaKey, TerminalModifierKey,
         TerminalMouseButton, TerminalMouseEvent, TerminalMouseEventKind, TerminalNamedKey,
-        TerminalSignal, TerminalSize, event_feed, measure_color, read_event,
+        TerminalSize, UnsupportedInputMode, event_feed, measure_color,
     };
 
     #[cfg(any(unix, windows))]
-    pub use ripht_terminal::{RawMode, inspect_terminal};
+    pub use ripht_terminal::{RawMode, TerminalControlError, TerminalInput, inspect_terminal};
 }
 
 /// Stable immutable facts observed by a PHP host.

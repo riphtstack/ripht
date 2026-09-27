@@ -1,0 +1,66 @@
+name: Native Windows terminal proof
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  terminal-windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust 1.95
+        shell: pwsh
+        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
+
+      - name: Select Rust 1.95
+        shell: pwsh
+        run: rustup default 1.95.0
+
+      - name: Install and start sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+        with:
+          version: v0.16.0
+
+      - name: Record initial compiler-cache statistics
+        shell: pwsh
+        run: sccache --show-stats
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all --check
+
+      - name: Run native Crossterm console and ConPTY proof
+        shell: pwsh
+        run: cargo test --locked -p ripht-terminal --test native_windows -- --test-threads=1 --nocapture
+
+      - name: Run terminal crate tests
+        shell: pwsh
+        run: cargo test --locked -p ripht-terminal -- --test-threads=1
+
+      - name: Check terminal facade isolation
+        shell: pwsh
+        run: cargo check --locked -p ripht --no-default-features --features terminal
+
+      - name: Lint terminal crate
+        shell: pwsh
+        run: cargo clippy --locked -p ripht-terminal --all-targets -- -D warnings
+
+      - name: Lint terminal facade
+        shell: pwsh
+        run: cargo clippy --locked -p ripht --no-default-features --features terminal --all-targets -- -D warnings
+
+      - name: Record final compiler-cache statistics
+        if: always()
+        shell: pwsh
+        run: sccache --show-stats
