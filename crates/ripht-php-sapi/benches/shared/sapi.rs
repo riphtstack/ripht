@@ -3,15 +3,15 @@ use super::env::scripts_dir;
 use super::protocol::Method;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
-pub struct SapiBackend {
-    sapi: RiphtSapi,
-}
+pub struct SapiBackend;
 
 impl SapiBackend {
     pub fn new() -> Self {
-        Self {
-            sapi: RiphtSapi::instance(),
-        }
+        // Start the engine up front so the first measured execute does not pay
+        // for initialization.
+        RiphtSapi::start().expect("start PHP engine");
+
+        Self
     }
 }
 
@@ -53,7 +53,7 @@ impl Backend for SapiBackend {
         let ctx = builder
             .build(&script_path)
             .ok()?;
-        let result = self.sapi.execute(ctx).ok()?;
+        let result = RiphtSapi::execute(ctx).ok()?;
 
         Some(result.body().to_vec())
     }

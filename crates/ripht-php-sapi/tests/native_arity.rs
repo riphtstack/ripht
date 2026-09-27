@@ -1,7 +1,7 @@
 //! The required-argument count Rust declares is the one PHP reports.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
-//! the first `instance()`, and PHP boots once per process.
+//! the first `start()`, and PHP boots once per process.
 //!
 //! That count is not carried on the function entry. PHP overlays arginfo row 0
 //! with `zend_internal_function_info`, whose first field — occupying the same
@@ -98,13 +98,11 @@ fn php_reports_the_declared_required_argument_count() {
     TWO_CALLS.store(0, Ordering::Relaxed);
 
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
+        .expect("configure must precede the first start() in this binary");
     assert!(matches!(
         RiphtSapi::configure(SapiConfig::new()),
         Err(SapiError::AlreadyConfigured)
     ));
-
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_arity.php");
@@ -112,9 +110,8 @@ fn php_reports_the_declared_required_argument_count() {
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
-        .expect("native_arity.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("native_arity.php execution failed");
     assert_eq!(result.status_code(), 200);
 
     let body = result.body_string();

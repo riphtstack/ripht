@@ -16,9 +16,9 @@ Safe, pragmatic Rust bindings for embedding PHP via the embed SAPI.
 ## Execution model
 
 This crate embeds non-ZTS PHP: the engine keeps request state in process
-globals, so all PHP work happens on one thread — the thread that first calls
-`RiphtSapi::instance()`. Calls from any other thread fail with a typed
-`WrongThread` error rather than corrupting engine state. In async hosts,
+globals, so all PHP work happens on one thread at a time. Overlapping calls
+from another thread fail with a typed `WrongThread` error rather than
+corrupting engine state. In async hosts,
 dedicate one thread (or a single-threaded runtime) to PHP and route requests
 to it; requests execute one at a time. There are no plans to support ZTS
 builds.
@@ -87,7 +87,7 @@ runtime; whether the engine can trace at all does not.
 use ripht_php_sapi::{RiphtSapi, SapiConfig};
 
 RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
-let php = RiphtSapi::try_instance()?;
+RiphtSapi::start()?;
 # Ok::<(), Box<dyn std::error::Error>>(())
 ```
 
@@ -100,8 +100,8 @@ request without a restart:
 ```rust,no_run
 use ripht_php_sapi::{RiphtSapi, TracePatterns};
 
-let php = RiphtSapi::try_instance()?;
-php.set_trace_patterns(
+RiphtSapi::start()?;
+RiphtSapi::set_trace_patterns(
     &TracePatterns::new()
         .include("App\\*")
         .exclude("Illuminate\\Support\\Str::*"),
@@ -150,7 +150,7 @@ Simulate an HTTP request. This populates `$_GET`, `$_SERVER`, etc.
 ```rust,no_run
 use ripht_php_sapi::prelude::*;
 
-let sapi = RiphtSapi::instance();
+RiphtSapi::start().expect("start the PHP engine");
 let script = std::path::Path::new("index.php");
 
 let req = WebRequest::get()
@@ -159,7 +159,7 @@ let req = WebRequest::get()
     .build(&script)
     .expect("build failed");
 
-let res = sapi.execute(req).expect("execution failed");
+let res = RiphtSapi::execute(req).expect("execution failed");
 
 assert_eq!(res.status_code(), 200);
 println!("{}", res.body_string());
@@ -174,7 +174,7 @@ Use `WebRequest::new()` with any HTTP method. The `Method` enum implements `TryF
 ```rust,no_run
 use ripht_php_sapi::prelude::*;
 
-let sapi = RiphtSapi::instance();
+RiphtSapi::start().expect("start the PHP engine");
 let script = std::path::Path::new("api.php");
 
 let method_str = "pUt";
@@ -188,7 +188,7 @@ let req = WebRequest::new(method)
     .build(&script)
     .expect("build failed");
 
-let res = sapi.execute(req).expect("execution failed");
+let res = RiphtSapi::execute(req).expect("execution failed");
 
 println!("Status: {}", res.status_code());
 println!("Response: {}", res.body_string());
@@ -201,7 +201,7 @@ Run a script as if from the command line. This sets CLI-compatible `$argc`/`$arg
 ```rust,no_run
 use ripht_php_sapi::prelude::*;
 
-let sapi = RiphtSapi::instance();
+RiphtSapi::start().expect("start the PHP engine");
 let script = std::path::Path::new("script.php");
 
 let req = CliRequest::new()
@@ -210,7 +210,7 @@ let req = CliRequest::new()
     .build(&script)
     .expect("build failed");
 
-let res = sapi.execute(req).expect("execution failed");
+let res = RiphtSapi::execute(req).expect("execution failed");
 
 println!("{}", res.body_string());
 ```
@@ -238,12 +238,12 @@ impl ExecutionHooks for StreamHooks {
     }
 }
 
-let sapi = RiphtSapi::instance();
+RiphtSapi::start().expect("start the PHP engine");
 let ctx = WebRequest::get()
     .build("index.php")
     .expect("build failed");
 
-sapi.execute_with_hooks(ctx, StreamHooks).expect("execution failed");
+RiphtSapi::execute_with_hooks(ctx, StreamHooks).expect("execution failed");
 ```
 
 ### Sinks, deadlines, and reports

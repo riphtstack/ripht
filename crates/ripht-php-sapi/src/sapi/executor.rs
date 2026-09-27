@@ -96,22 +96,23 @@ impl From<SapiError> for ExecutionError {
     }
 }
 
-/// Borrowed execution surface of [`RiphtSapi`](super::RiphtSapi).
+/// Execution surface of [`RiphtSapi`](super::RiphtSapi).
 ///
-/// Same five execute methods as the handle, with identical semantics —
-/// obtain one via [`RiphtSapi::executor`](super::RiphtSapi::executor) when
-/// you want to check engine state once and execute many times.
-pub struct Executor<'sapi> {
-    sapi: &'sapi super::RiphtSapi,
+/// Same execute methods as the namespace, with identical semantics — obtain
+/// one via [`RiphtSapi::executor`](super::RiphtSapi::executor) when you want to
+/// start the engine once and execute many times. The private marker keeps
+/// the type `!Send`/`!Sync` and un-constructible outside `executor()`.
+pub struct Executor {
+    _marker: std::marker::PhantomData<*mut ()>,
 }
 
-impl<'sapi> Executor<'sapi> {
-    pub(super) fn new(
-        sapi: &'sapi super::RiphtSapi,
-    ) -> Result<Self, SapiError> {
-        sapi.engine_ready()?;
+impl Executor {
+    pub(super) fn new() -> Result<Self, SapiError> {
+        super::RiphtSapi::ensure_started()?;
 
-        Ok(Self { sapi })
+        Ok(Self {
+            _marker: std::marker::PhantomData,
+        })
     }
 
     /// Buffered execution — see [`RiphtSapi::execute`](super::RiphtSapi::execute).
@@ -175,9 +176,7 @@ impl<'sapi> Executor<'sapi> {
             _ => None,
         };
 
-        let _entry = self
-            .sapi
-            .enter_engine_scope()
+        let _entry = super::RiphtSapi::enter_engine_scope()
             .map_err(ExecutionError::from)?;
         let server_ctx = match sink {
             Some(sink) => ServerContext::from_context_with_sink(context, sink),
@@ -279,9 +278,7 @@ impl<'sapi> Executor<'sapi> {
         // Held for the whole execution: the engine is this thread's until the
         // guard drops, and the hand-off around `php_execute_script` lets PHP
         // call back in on whatever thread the host is using.
-        let _entry = self
-            .sapi
-            .enter_engine_scope()
+        let _entry = super::RiphtSapi::enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -359,9 +356,7 @@ impl<'sapi> Executor<'sapi> {
         // Held for the whole execution: the engine is this thread's until the
         // guard drops, and the hand-off around `php_execute_script` lets PHP
         // call back in on whatever thread the host is using.
-        let _entry = self
-            .sapi
-            .enter_engine_scope()
+        let _entry = super::RiphtSapi::enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
@@ -440,9 +435,7 @@ impl<'sapi> Executor<'sapi> {
         // Held for the whole execution: the engine is this thread's until the
         // guard drops, and the hand-off around `php_execute_script` lets PHP
         // call back in on whatever thread the host is using.
-        let _entry = self
-            .sapi
-            .enter_engine_scope()
+        let _entry = super::RiphtSapi::enter_engine_scope()
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {

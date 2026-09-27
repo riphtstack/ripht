@@ -13,15 +13,11 @@ use crate::{
     RuntimeMessage, RuntimeMode, RuntimeResult,
 };
 
-pub struct RiphtBufferedAdapter {
-    sapi: RiphtSapi,
-}
+pub struct RiphtBufferedAdapter;
 
 impl RiphtBufferedAdapter {
     pub fn new() -> Self {
-        Self {
-            sapi: RiphtSapi::instance(),
-        }
+        Self
     }
 }
 
@@ -47,7 +43,7 @@ impl RuntimeAdapter for RiphtBufferedAdapter {
             Err(err) => return request_failure(self, case, started_at, err),
         };
 
-        match self.sapi.execute(ctx) {
+        match RiphtSapi::execute(ctx) {
             Ok(result) => result_runtime(
                 self.name(),
                 self.mode(),
@@ -62,15 +58,11 @@ impl RuntimeAdapter for RiphtBufferedAdapter {
     }
 }
 
-pub struct RiphtStreamingAdapter {
-    sapi: RiphtSapi,
-}
+pub struct RiphtStreamingAdapter;
 
 impl RiphtStreamingAdapter {
     pub fn new() -> Self {
-        Self {
-            sapi: RiphtSapi::instance(),
-        }
+        Self
     }
 }
 
@@ -99,13 +91,11 @@ impl RuntimeAdapter for RiphtStreamingAdapter {
         let body = Rc::new(RefCell::new(Vec::new()));
         let captured_body = Rc::clone(&body);
 
-        let execution = self
-            .sapi
-            .execute_streaming(ctx, move |chunk| {
-                captured_body
-                    .borrow_mut()
-                    .extend_from_slice(chunk);
-            });
+        let execution = RiphtSapi::execute_streaming(ctx, move |chunk| {
+            captured_body
+                .borrow_mut()
+                .extend_from_slice(chunk);
+        });
 
         match execution {
             Ok(result) => result_runtime(
@@ -122,15 +112,11 @@ impl RuntimeAdapter for RiphtStreamingAdapter {
     }
 }
 
-pub struct RiphtHooksAdapter {
-    sapi: RiphtSapi,
-}
+pub struct RiphtHooksAdapter;
 
 impl RiphtHooksAdapter {
     pub fn new() -> Self {
-        Self {
-            sapi: RiphtSapi::instance(),
-        }
+        Self
     }
 }
 
@@ -158,9 +144,7 @@ impl RuntimeAdapter for RiphtHooksAdapter {
 
         let hooks = RecordingHooks::default();
         let state = hooks.state();
-        let execution = self
-            .sapi
-            .execute_with_hooks(ctx, hooks);
+        let execution = RiphtSapi::execute_with_hooks(ctx, hooks);
 
         match execution {
             Ok(result) => {
@@ -181,15 +165,11 @@ impl RuntimeAdapter for RiphtHooksAdapter {
     }
 }
 
-pub struct RiphtSinkAdapter {
-    sapi: RiphtSapi,
-}
+pub struct RiphtSinkAdapter;
 
 impl RiphtSinkAdapter {
     pub fn new() -> Self {
-        Self {
-            sapi: RiphtSapi::instance(),
-        }
+        Self
     }
 }
 
@@ -217,9 +197,7 @@ impl RuntimeAdapter for RiphtSinkAdapter {
 
         let sink = RecordingSink::new();
         let events = sink.clone();
-        let execution = self
-            .sapi
-            .execute_with_sink(ctx, sink);
+        let execution = RiphtSapi::execute_with_sink(ctx, sink);
 
         match execution {
             Ok(report) => report_runtime(
@@ -235,15 +213,11 @@ impl RuntimeAdapter for RiphtSinkAdapter {
     }
 }
 
-pub struct RiphtSinkWithOptionsAdapter {
-    sapi: RiphtSapi,
-}
+pub struct RiphtSinkWithOptionsAdapter;
 
 impl RiphtSinkWithOptionsAdapter {
     pub fn new() -> Self {
-        Self {
-            sapi: RiphtSapi::instance(),
-        }
+        Self
     }
 }
 
@@ -271,13 +245,11 @@ impl RuntimeAdapter for RiphtSinkWithOptionsAdapter {
 
         let sink = RecordingSink::new();
         let events = sink.clone();
-        let execution = self
-            .sapi
-            .execute_with_sink_and_options(
-                ctx,
-                sink,
-                ExecutionOptions::default(),
-            );
+        let execution = RiphtSapi::execute_with_sink_and_options(
+            ctx,
+            sink,
+            ExecutionOptions::default(),
+        );
 
         match execution {
             Ok(report) => report_runtime(

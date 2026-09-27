@@ -126,13 +126,12 @@ fn a_panicking_sink_destructor_does_not_replace_the_execution_error() {
         tracing_subscriber::registry().with(PanicOnEvent),
     );
 
-    let php = RiphtSapi::instance();
     let context = CliRequest::new()
         .build(php_script_path("hello.php"))
         .expect("build CLI request")
         .ini("this.ini.key.does.not.exist", "1");
 
-    let outcome = php.execute_with_sink(context, PanicOnDrop);
+    let outcome = RiphtSapi::execute_with_sink(context, PanicOnDrop);
 
     assert!(
         matches!(outcome, Err(ExecutionError::IniOverrideFailed { .. })),
@@ -145,7 +144,7 @@ fn a_panicking_sink_destructor_does_not_replace_the_execution_error() {
 
     // Reaching here at all proves the panic did not escape. The engine must
     // also still be usable, which is the guard's actual promise.
-    let second = php.execute(
+    let second = RiphtSapi::execute(
         CliRequest::new()
             .build(php_script_path("hello.php"))
             .expect("build CLI request"),

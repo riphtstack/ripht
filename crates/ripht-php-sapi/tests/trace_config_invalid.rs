@@ -14,7 +14,7 @@ fn excessive_automatic_trace_limit_fails_before_php_startup() {
     .expect("configuration should remain deferred until startup validation");
 
     assert!(matches!(
-        RiphtSapi::try_instance(),
+        RiphtSapi::start(),
         Err(SapiError::AutomaticTraceNodeLimitExceedsMaximum {
             requested: value,
             maximum: MAX_TRACE_NODES,

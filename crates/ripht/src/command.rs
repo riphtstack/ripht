@@ -338,10 +338,10 @@ impl PreparedCommand {
     /// # Errors
     ///
     /// Returns the SAPI execution error before a PHP exit status exists.
-    pub fn execute(self, engine: &Engine) -> Result<ExecutionResult, ExecutionError> {
+    pub fn execute(self) -> Result<ExecutionResult, ExecutionError> {
         match self {
-            Self::Script(context) => engine.execute(context),
-            Self::Native(command) => engine.execute_cli(command),
+            Self::Script(context) => Engine::execute(context),
+            Self::Native(command) => Engine::execute_cli(command),
         }
     }
 
@@ -350,17 +350,13 @@ impl PreparedCommand {
     /// # Errors
     ///
     /// Returns the SAPI execution error before a PHP exit status exists.
-    pub fn execute_streaming<F>(
-        self,
-        engine: &Engine,
-        on_output: F,
-    ) -> Result<ExecutionResult, ExecutionError>
+    pub fn execute_streaming<F>(self, on_output: F) -> Result<ExecutionResult, ExecutionError>
     where
         F: FnMut(&[u8]) + 'static,
     {
         match self {
-            Self::Script(context) => engine.execute_streaming(context, on_output),
-            Self::Native(command) => engine.execute_cli_streaming(command, on_output),
+            Self::Script(context) => Engine::execute_streaming(context, on_output),
+            Self::Native(command) => Engine::execute_cli_streaming(command, on_output),
         }
     }
 
@@ -373,13 +369,12 @@ impl PreparedCommand {
     /// Returns a typed execution or output-write error.
     pub fn execute_to_writer<W: Write + 'static>(
         self,
-        engine: &Engine,
         mut writer: W,
     ) -> Result<ExecutionResult, CommandExecutionError> {
         let output_error = Rc::new(RefCell::new(None));
         let callback_error = Rc::clone(&output_error);
         let result = self
-            .execute_streaming(engine, move |chunk| {
+            .execute_streaming(move |chunk| {
                 if callback_error.borrow().is_some() {
                     return;
                 }
@@ -400,11 +395,8 @@ impl PreparedCommand {
     /// # Errors
     ///
     /// Returns a typed execution or standard-output error.
-    pub fn execute_to_stdout(
-        self,
-        engine: &Engine,
-    ) -> Result<ExecutionResult, CommandExecutionError> {
-        self.execute_to_writer(engine, io::stdout())
+    pub fn execute_to_stdout(self) -> Result<ExecutionResult, CommandExecutionError> {
+        self.execute_to_writer(io::stdout())
     }
 }
 

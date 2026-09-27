@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use ripht_php_sapi::{RiphtSapi, WebRequest};
     use serde_json::json;
 
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
@@ -31,7 +31,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_body(body)
         .build(&script_path)?;
 
-    let result = sapi.execute(req)?;
+    let result = RiphtSapi::execute(req)?;
 
     println!("Status: {}", result.status_code());
 

@@ -66,8 +66,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "<?php echo 'The rust computed hash is: '.ripht_content_hash('native php bridge');",
     )?;
 
-    let result = RiphtSapi::instance()
-        .execute(WebRequest::get().build(&script_path)?)?;
+    let result = RiphtSapi::execute(WebRequest::get().build(&script_path)?)?;
 
     println!("{}", result.body_string());
 

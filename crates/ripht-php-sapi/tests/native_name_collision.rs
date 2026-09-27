@@ -1,7 +1,7 @@
 //! A native named like a PHP function fails engine startup with a typed error.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
-//! the first `instance()`, and PHP boots once per process.
+//! the first `start()`, and PHP boots once per process.
 //!
 //! PHP registers `sapi_module.additional_functions` all or none. A taken name
 //! makes `zend_register_functions` unregister every function it had added from
@@ -65,12 +65,12 @@ fn collided_name(error: Option<SapiError>) -> String {
 #[test]
 fn a_native_named_like_a_php_function_fails_engine_startup() {
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
+        .expect("configure must precede the first start() in this binary");
 
-    let first = RiphtSapi::try_instance().err();
+    let first = RiphtSapi::start().err();
     assert_eq!(collided_name(first), "strlen");
 
-    let second = RiphtSapi::try_instance().err();
+    let second = RiphtSapi::start().err();
     assert_eq!(collided_name(second), "strlen");
 
     assert!(matches!(

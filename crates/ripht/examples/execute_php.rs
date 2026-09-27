@@ -8,12 +8,12 @@ use std::path::PathBuf;
 use ripht::{Engine, execution::WebRequest, run};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Engine::try_instance()?;
+    Engine::start()?;
     let request = WebRequest::get()
         .with_uri("/hello?name=Rust")
         .with_header("Accept", "application/json")
         .build(example_script("request.php"))?;
-    let result = run(&engine, request)?;
+    let result = run(request)?;
     let body = result.body_string();
 
     println!("status: {}", result.status_code());

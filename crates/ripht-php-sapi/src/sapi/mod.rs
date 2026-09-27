@@ -200,7 +200,7 @@ impl Drop for EngineEntry {
 /// arriving on whatever thread the host is carrying it with.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EntryKind {
-    /// Starts or ends a span: `instance`, the `execute*` family, `shutdown`.
+    /// Starts or ends a span: `start`, the `execute*` family, `shutdown`.
     Outer,
     /// Arrives from inside PHP: native callbacks and request finalization.
     Inner,
@@ -346,7 +346,7 @@ unsafe fn foreign_native_function(
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum SapiError {
-    /// No engine exists yet — call [`RiphtSapi::instance`] first.
+    /// No engine exists yet — call [`RiphtSapi::start`] first.
     #[error("PHP engine not initialized")]
     NotInitialized,
 
@@ -356,7 +356,7 @@ pub enum SapiError {
 
     /// [`RiphtSapi::configure`] came after the engine already started.
     #[error(
-        "PHP engine already initialized — configure() must be called before instance()"
+        "PHP engine already initialized — configure() must be called before start()"
     )]
     AlreadyInitialized,
 
@@ -458,29 +458,46 @@ pub enum SapiError {
     WrongThread,
 }
 
-/// Handle to the embedded PHP engine. Initialize once, execute repeatedly.
+/// Namespace for the embedded PHP engine. Start once, execute repeatedly.
 ///
-/// Obtain one with [`instance`](Self::instance) (panicking) or
-/// [`try_instance`](Self::try_instance) (fallible). The handle is `!Send` —
-/// one handle stays local while the process-wide engine admits one caller at
-/// a time (see the crate docs' [thread model](crate#one-engine-one-caller-at-a-time)).
+/// The engine is a process-global singleton, so this is a namespace of
+/// associated functions rather than a value you hold: bring it up with
+/// [`start`](Self::start) (or [`start_with_isolated_ini`](Self::start_with_isolated_ini)),
+/// then call [`execute`](Self::execute) and friends directly. The process-wide
+/// engine admits one caller at a time (see the crate docs'
+/// [thread model](crate#one-engine-one-caller-at-a-time)).
 ///
 /// Pick an execute method with the crate docs'
 /// [decision table](crate#which-execute-method).
+///
+/// # Starting the engine
+///
+/// The execution methods ([`execute`](Self::execute) and family, and
+/// [`executor`](Self::executor)) start the engine on demand, so the simple path
+/// needs no explicit boot. The lifecycle methods do **not**: [`set_ini`](Self::set_ini),
+/// [`get_ini`](Self::get_ini), [`set_trace_patterns`](Self::set_trace_patterns),
+/// [`clear_trace_patterns`](Self::clear_trace_patterns), and
+/// [`set_trace_enabled`](Self::set_trace_enabled) require a prior
+/// [`start`](Self::start) and report [`SapiError::NotInitialized`] (or `None`
+/// for `get_ini`) otherwise. Configuring or tuning an engine that is not up yet
+/// is a sequencing bug, so it is refused rather than silently booting. The
+/// recommended startup idiom is `configure(…)? ; start()?`, which also surfaces
+/// an initialization failure with its full detail instead of flattening it into
+/// a later execution error.
 pub struct RiphtSapi {
     _marker: std::marker::PhantomData<*mut ()>,
 }
 
 impl RiphtSapi {
-    /// Apply custom SAPI configuration before the first [`RiphtSapi::instance()`] call.
+    /// Apply custom SAPI configuration before the first [`RiphtSapi::start()`] call.
     ///
     /// Must be called before PHP is initialized. Returns
     /// [`SapiError::AlreadyInitialized`] if PHP is already running or
     /// [`SapiError::AlreadyConfigured`] if `configure` was already called.
     ///
     /// Call this from a single thread during startup. `configure` and
-    /// `instance` are not internally synchronized against each other: a
-    /// `configure` racing a concurrent `instance` may be silently ignored
+    /// `start` are not internally synchronized against each other: a
+    /// `configure` racing a concurrent `start` may be silently ignored
     /// (the engine reads defaults before the config lands). This matches the
     /// non-ZTS, single-threaded-init contract of the crate.
     pub fn configure(config: SapiConfig) -> Result<(), SapiError> {
@@ -502,29 +519,29 @@ impl RiphtSapi {
         Self::configure(config.with_native_functions(functions))
     }
 
-    /// Returns the engine handle, initializing PHP on first call.
+    /// Starts the process-global PHP engine, initializing it on the first call.
     ///
-    /// # Panics
+    /// The engine is a process singleton: this is the one gate that brings it
+    /// up. `start` is idempotent against a healthy engine — a redundant call
+    /// observes the already-initialized engine and returns `Ok(())` — so
+    /// independent components may each call it defensively at startup. Set any
+    /// configuration through [`RiphtSapi::configure`] *before* the first
+    /// `start`; execution APIs also ensure the engine is started, so an
+    /// explicit `start` is optional for the simple path but recommended at
+    /// boot so an initialization failure is observed with full fidelity rather
+    /// than flattened into a later execution error.
     ///
-    /// Panics if initialization fails, if the engine has been shut down, or
-    /// if another execution currently occupies the engine. Use
-    /// [`RiphtSapi::try_instance`] for the fallible form.
-    #[must_use]
-    pub fn instance() -> Self {
-        Self::try_instance().expect("SAPI initialization failure")
-    }
-
-    /// Fallible form of [`RiphtSapi::instance`].
+    /// # Errors
     ///
     /// Returns [`SapiError::ShutDown`] after [`RiphtSapi::shutdown`] and
-    /// [`SapiError::WrongThread`] when another execution currently occupies
-    /// the engine. The `!Send` handle marker cannot prevent a second thread
-    /// from minting its own handle, so occupancy is enforced here.
-    pub fn try_instance() -> Result<Self, SapiError> {
+    /// [`SapiError::WrongThread`] when another execution currently occupies the
+    /// engine. Initialization failures (for example a native-function name
+    /// collision) surface here with their original detail.
+    pub fn start() -> Result<(), SapiError> {
         Self::init(false)
     }
 
-    /// Initializes PHP without ambient `PHPRC` or `PHP_INI_SCAN_DIR` selectors.
+    /// Starts the engine without ambient `PHPRC` or `PHP_INI_SCAN_DIR` selectors.
     ///
     /// A configured [`SapiConfig::ini_path`] still applies. The process
     /// environment is restored exactly after the first initialization attempt,
@@ -538,11 +555,26 @@ impl RiphtSapi {
     /// thread may read or write environment variables while the mask is active.
     /// PHP startup can terminate the process on a Zend bailout without an
     /// installed bailout target; this method does not alter that PHP contract.
-    pub unsafe fn try_instance_with_isolated_ini() -> Result<Self, SapiError> {
+    pub unsafe fn start_with_isolated_ini() -> Result<(), SapiError> {
         Self::init(true)
     }
 
-    fn init(isolate_ini: bool) -> Result<Self, SapiError> {
+    /// Ensures the engine is started, initializing it if it is not up yet.
+    ///
+    /// The warm path — an already-initialized, live engine — costs two atomic
+    /// loads through [`currently_ready`](Self::currently_ready) and never
+    /// touches the occupancy lock, so an execution that calls this before
+    /// claiming the engine does not nest engine entries. Only the cold path
+    /// runs [`start`](Self::start).
+    fn ensure_started() -> Result<(), SapiError> {
+        if Self::currently_ready().is_ok() {
+            return Ok(());
+        }
+
+        Self::start()
+    }
+
+    fn init(isolate_ini: bool) -> Result<(), SapiError> {
         if ENGINE_SHUT_DOWN.load(Ordering::Acquire) {
             return Err(SapiError::ShutDown);
         }
@@ -751,9 +783,7 @@ impl RiphtSapi {
         });
 
         match init_result {
-            Ok(()) => Ok(Self {
-                _marker: std::marker::PhantomData,
-            }),
+            Ok(()) => Ok(()),
             // Clone the original error instead of wrapping it redundantly.
             // The error already contains descriptive context.
             Err(e) => Err(e.clone()),
@@ -766,7 +796,7 @@ impl RiphtSapi {
     /// initialize, or is currently occupied by another execution. After
     /// shutdown, [`RiphtSapi::is_initialized`] returns `false`, execution
     /// APIs fail with [`ExecutionError::NotInitialized`], and
-    /// [`RiphtSapi::try_instance`] fails with [`SapiError::ShutDown`] — the
+    /// [`RiphtSapi::start`] fails with [`SapiError::ShutDown`] — the
     /// non-ZTS engine cannot restart in-process.
     pub fn shutdown() {
         if PHP_INIT_RESULT
@@ -796,6 +826,9 @@ impl RiphtSapi {
 
     /// Sets a PHP INI value on the engine's current INI state.
     ///
+    /// Requires a started engine ([`start`](Self::start)); unlike the execute
+    /// methods it does not start one on demand.
+    ///
     /// PHP's modified-INI bookkeeping may restore the previous value when
     /// a subsequent request shuts down — treat this as best-effort between
     /// requests, and prefer per-request overrides
@@ -804,14 +837,19 @@ impl RiphtSapi {
     ///
     /// # Errors
     ///
+    /// [`SapiError::NotInitialized`] before [`start`](Self::start);
     /// [`SapiError::InvalidIniKey`]/[`SapiError::InvalidIniValue`] for
     /// embedded null bytes; [`SapiError::IniSetFailed`] when PHP refuses
     /// the change (unknown key, or the entry is not changeable at runtime).
     pub fn set_ini(
-        &self,
         key: impl Into<Vec<u8>>,
         value: impl Into<Vec<u8>>,
     ) -> Result<(), SapiError> {
+        // As an associated function this can be reached before the engine is
+        // up; the Zend INI calls below would dereference an uninitialized
+        // engine. Refuse a dead engine instead.
+        Self::currently_ready()?;
+
         let k_str = key.into();
         let v_str = value.into();
 
@@ -850,8 +888,13 @@ impl RiphtSapi {
         }
     }
 
-    /// Reads a PHP INI value; `None` when the key is unknown.
-    pub fn get_ini(&self, key: &str) -> Option<String> {
+    /// Reads a PHP INI value; `None` when the key is unknown or the engine is
+    /// not started.
+    pub fn get_ini(key: &str) -> Option<String> {
+        // Reachable before the engine is up now that this is an associated
+        // function; a `zend_ini_string` call then would read a dead engine.
+        Self::currently_ready().ok()?;
+
         #[cfg(feature = "tracing")]
         trace!(ini_key = key, "Getting INI value");
 
@@ -871,15 +914,19 @@ impl RiphtSapi {
         }
     }
 
-    /// Borrows an [`Executor`] — the same execute methods without going
-    /// through the handle each call.
+    /// Returns an [`Executor`] — the same execute methods, started once and then
+    /// reused across several calls.
+    ///
+    /// Like the execute methods, this starts the engine on demand, so it does
+    /// not report `NotInitialized`.
     ///
     /// # Errors
     ///
-    /// [`SapiError::NotInitialized`], [`SapiError::ShutDown`], or
-    /// [`SapiError::WrongThread`] when the engine cannot execute.
-    pub fn executor(&self) -> Result<Executor<'_>, SapiError> {
-        Executor::new(self)
+    /// [`SapiError::ShutDown`] after [`shutdown`](Self::shutdown), or
+    /// [`SapiError::WrongThread`] when another thread occupies the engine.
+    /// A startup failure surfaces here with its original detail.
+    pub fn executor() -> Result<Executor, SapiError> {
+        Executor::new()
     }
 
     /// Runs a script and returns the complete, buffered response.
@@ -900,10 +947,9 @@ impl RiphtSapi {
     /// engine-state problems. A PHP-level failure (fatal error, non-zero
     /// `exit`) is **not** an `Err` — check the result's `exit_status`.
     pub fn execute(
-        &self,
         ctx: ExecutionContext,
     ) -> Result<ExecutionResult, ExecutionError> {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute(ctx)
     }
@@ -913,10 +959,9 @@ impl RiphtSapi {
     /// A PHP syntax/runtime failure returns an [`ExecutionResult`] with a
     /// nonzero exit status; source-preparation failures return an error.
     pub fn execute_cli(
-        &self,
         command: crate::CliCommand,
     ) -> Result<ExecutionResult, ExecutionError> {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute_cli(command)
     }
@@ -924,14 +969,13 @@ impl RiphtSapi {
     /// Runs a PHP CLI command and calls `on_output` with each output chunk.
     /// The returned [`ExecutionResult`] has an empty body.
     pub fn execute_cli_streaming<F>(
-        &self,
         command: crate::CliCommand,
         on_output: F,
     ) -> Result<ExecutionResult, ExecutionError>
     where
         F: FnMut(&[u8]) + 'static,
     {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute_cli_streaming(command, on_output)
     }
@@ -946,14 +990,13 @@ impl RiphtSapi {
     ///
     /// Same as [`execute`](Self::execute).
     pub fn execute_streaming<F>(
-        &self,
         ctx: ExecutionContext,
         on_output: F,
     ) -> Result<ExecutionResult, ExecutionError>
     where
         F: FnMut(&[u8]) + 'static,
     {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute_streaming(ctx, on_output)
     }
@@ -969,11 +1012,10 @@ impl RiphtSapi {
     ///
     /// Same as [`execute`](Self::execute).
     pub fn execute_with_hooks<H: ExecutionHooks + 'static>(
-        &self,
         ctx: ExecutionContext,
         hooks: H,
     ) -> Result<ExecutionResult, ExecutionError> {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute_with_hooks(ctx, hooks)
     }
@@ -989,14 +1031,13 @@ impl RiphtSapi {
     ///
     /// Same as [`execute`](Self::execute).
     pub fn execute_with_sink<S>(
-        &self,
         ctx: ExecutionContext,
         sink: S,
     ) -> Result<ExecutionReport, ExecutionError>
     where
         S: ResponseSink + 'static,
     {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute_with_sink(ctx, sink)
     }
@@ -1013,7 +1054,6 @@ impl RiphtSapi {
     /// [`ExecutionError::ControlAlreadyUsed`] when the options carry a
     /// control that already drove a request.
     pub fn execute_with_sink_and_options<S>(
-        &self,
         ctx: ExecutionContext,
         sink: S,
         options: ExecutionOptions,
@@ -1021,7 +1061,7 @@ impl RiphtSapi {
     where
         S: ResponseSink + 'static,
     {
-        self.executor()
+        Self::executor()
             .map_err(ExecutionError::from)?
             .execute_with_sink_and_options(ctx, sink, options)
     }
@@ -1032,7 +1072,7 @@ impl RiphtSapi {
     /// process that started without it cannot gain it. See
     /// [`SapiConfig::function_tracing`].
     #[must_use]
-    pub fn trace_capability(&self) -> bool {
+    pub fn trace_capability() -> bool {
         // SAFETY: reads a C static int; valid before and after boot.
         unsafe { ffi::ripht_tracer_registered() != 0 }
     }
@@ -1051,12 +1091,14 @@ impl RiphtSapi {
     /// tracing, so it would be surprising for the call to succeed and record
     /// nothing. Use [`Self::set_trace_enabled`] to pause without discarding the
     /// selection, and [`Self::clear_trace_patterns`] to stop entirely.
+    ///
+    /// Requires a started engine ([`start`](Self::start)); it does not start one
+    /// on demand and errors before the engine is up.
     pub fn set_trace_patterns(
-        &self,
         patterns: &crate::TracePatterns,
     ) -> Result<(), crate::TraceError> {
-        self.engine_ready()?;
-        if !self.trace_capability() {
+        Self::engine_ready()?;
+        if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
 
@@ -1103,9 +1145,11 @@ impl RiphtSapi {
     }
 
     /// Stops observing anything, and disarms recording.
-    pub fn clear_trace_patterns(&self) -> Result<(), crate::TraceError> {
-        self.engine_ready()?;
-        if !self.trace_capability() {
+    ///
+    /// Requires a started engine ([`start`](Self::start)).
+    pub fn clear_trace_patterns() -> Result<(), crate::TraceError> {
+        Self::engine_ready()?;
+        if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
         // SAFETY: as above.
@@ -1120,12 +1164,11 @@ impl RiphtSapi {
     ///
     /// Read in the engine's init handler, so a disarmed tracer installs no
     /// handlers at all rather than installing them and returning early.
-    pub fn set_trace_enabled(
-        &self,
-        enabled: bool,
-    ) -> Result<(), crate::TraceError> {
-        self.engine_ready()?;
-        if !self.trace_capability() {
+    ///
+    /// Requires a started engine ([`start`](Self::start)).
+    pub fn set_trace_enabled(enabled: bool) -> Result<(), crate::TraceError> {
+        Self::engine_ready()?;
+        if !Self::trace_capability() {
             return Err(crate::TraceError::NotRegistered);
         }
         // SAFETY: as above.
@@ -1134,7 +1177,7 @@ impl RiphtSapi {
     }
 
     /// Distinguishes why the engine cannot execute, for typed error paths.
-    pub(crate) fn engine_ready(&self) -> Result<(), SapiError> {
+    pub(crate) fn engine_ready() -> Result<(), SapiError> {
         Self::currently_ready()
     }
 
@@ -1147,7 +1190,7 @@ impl RiphtSapi {
     ///
     /// As [`engine_ready`](Self::engine_ready), plus
     /// [`SapiError::WrongThread`] when another thread is already inside.
-    pub(crate) fn enter_engine_scope(&self) -> Result<EngineEntry, SapiError> {
+    pub(crate) fn enter_engine_scope() -> Result<EngineEntry, SapiError> {
         Self::currently_ready()?;
         enter_engine(EntryKind::Outer)
     }
@@ -1155,8 +1198,8 @@ impl RiphtSapi {
     /// Checks a live engine without invoking lazy initialization.
     ///
     /// Native callbacks use this for request-local operations such as manual
-    /// trace sessions. Calling `try_instance` there would be wrong before boot:
-    /// it initializes PHP as a side effect instead of reporting that no engine
+    /// trace sessions. Calling `start` there would be wrong before boot: it
+    /// initializes PHP as a side effect instead of reporting that no engine
     /// exists yet.
     pub(crate) fn currently_ready() -> Result<(), SapiError> {
         if PHP_INIT_RESULT
@@ -1179,7 +1222,7 @@ impl RiphtSapi {
     /// This asks about the engine, not about the caller. Whether *this* thread
     /// may enter right now is a separate question with its own answer, since a
     /// host is free to move one execution between threads.
-    pub fn is_initialized(&self) -> bool {
+    pub fn is_initialized() -> bool {
         PHP_INIT_RESULT
             .get()
             .map(|result| result.is_ok())

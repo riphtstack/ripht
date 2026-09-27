@@ -1,7 +1,7 @@
 //! Engine boot with the function tracer's capability requested.
 //!
 //! This needs its own test binary. PHP boots once per process and cannot
-//! restart, and `RiphtSapi::configure` is refused once `instance()` has run —
+//! restart, and `RiphtSapi::configure` is refused once `start()` has run —
 //! so a capability that must be decided *before* `php_module_startup` can only
 //! be exercised in a binary that boots nowhere else. `tests/sapi.rs` boots with
 //! defaults, which is exactly the off-path this file is the counterpart to.
@@ -24,36 +24,27 @@ fn php_script_path(name: &str) -> PathBuf {
 
 /// The engine, configured once for this binary.
 ///
-/// `configure` is refused after the first `instance()` and refused twice, but
+/// `configure` is refused after the first `start()` and refused twice, but
 /// every test here needs the same engine — PHP boots once per process and
 /// cannot restart. So the first caller configures and the rest join.
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Keeps every tracer callback in this binary inside one exclusive test scope.
+///
+/// The engine is reached through [`RiphtSapi`] associated functions; this guard
+/// exists only to serialize the tracer callbacks across the binary's tests.
 struct TestEngine {
-    sapi: RiphtSapi,
     _guard: MutexGuard<'static, ()>,
-}
-
-impl std::ops::Deref for TestEngine {
-    type Target = RiphtSapi;
-
-    fn deref(&self) -> &Self::Target {
-        &self.sapi
-    }
 }
 
 fn engine() -> TestEngine {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let sapi = RiphtSapi::try_instance()
+    RiphtSapi::start()
         .expect("engine failed to start with function tracing requested");
 
-    TestEngine {
-        sapi,
-        _guard: guard,
-    }
+    TestEngine { _guard: guard }
 }
 
 fn configure_engine() {
@@ -74,7 +65,7 @@ fn configure_engine() {
 /// successful boot here means `zend_observer_fcall_register` genuinely ran
 /// inside MINIT. There is no weaker reading of this passing.
 fn engine_boots_with_function_tracing_requested() {
-    let php = engine();
+    let _engine = engine();
 
     // The registered-but-selecting-nothing path has to be indistinguishable
     // from an ordinary run. Nothing is selected yet, so every call declines in
@@ -84,8 +75,7 @@ fn engine_boots_with_function_tracing_requested() {
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("basic.php execution failed under a registered observer");
 
     assert_eq!(result.status_code(), 200);
@@ -98,14 +88,13 @@ fn engine_boots_with_function_tracing_requested() {
 }
 
 /// Runs the tracer fixture and returns the tree.
-fn trace_fixture(php: &RiphtSapi) -> FunctionTrace {
+fn trace_fixture() -> FunctionTrace {
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_target.php"))
         .expect("failed to build CLI request");
 
-    let mut result = php
-        .execute(exec)
-        .expect("trace_target.php execution failed");
+    let mut result =
+        RiphtSapi::execute(exec).expect("trace_target.php execution failed");
     assert_eq!(result.status_code(), 200);
     let trace = result
         .take_trace()
@@ -125,11 +114,11 @@ fn trace_fixture(php: &RiphtSapi) -> FunctionTrace {
 /// pops the wrong frame still yields plausible-looking names in a plausible
 /// order — only the parent/depth and containment invariants catch it.
 fn patterns_select_and_the_tree_is_well_formed() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
-    let trace = trace_fixture(&php);
+    let trace = trace_fixture();
 
     assert!(!trace.nodes().is_empty(), "nothing was recorded");
     assert!(!trace.is_truncated(), "{} calls dropped", trace.dropped());
@@ -201,17 +190,17 @@ fn patterns_select_and_the_tree_is_well_formed() {
 
 /// Selection changes between requests, in one process, with no restart.
 fn patterns_change_on_a_live_process() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
-    let wide = trace_fixture(&php)
-        .nodes()
-        .len();
+    let wide = trace_fixture().nodes().len();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\Inner::*"))
-        .expect("patterns");
-    let narrow = trace_fixture(&php);
+    RiphtSapi::set_trace_patterns(
+        &TracePatterns::new().include("Traced\\Inner::*"),
+    )
+    .expect("patterns");
+    let narrow = trace_fixture();
 
     assert!(
         narrow.nodes().len() < wide,
@@ -230,14 +219,14 @@ fn patterns_change_on_a_live_process() {
     );
 
     // Exclude wins over include.
-    php.set_trace_patterns(
+    RiphtSapi::set_trace_patterns(
         &TracePatterns::new()
             .include("Traced\\*")
             .exclude("Traced\\Inner::*"),
     )
     .expect("patterns");
     assert!(
-        trace_fixture(&php)
+        trace_fixture()
             .nodes()
             .iter()
             .all(|node| !node
@@ -252,23 +241,21 @@ fn patterns_change_on_a_live_process() {
 /// This is what proves the gate is in the init handler: a `begin`-side flag
 /// would still install handlers and pay full dispatch to do nothing.
 fn disarming_records_nothing() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
-    php.set_trace_enabled(false)
-        .expect("disarm");
+    RiphtSapi::set_trace_enabled(false).expect("disarm");
     assert!(
-        trace_fixture(&php)
+        trace_fixture()
             .nodes()
             .is_empty(),
         "a disarmed tracer recorded calls"
     );
 
-    php.set_trace_enabled(true)
-        .expect("arm");
+    RiphtSapi::set_trace_enabled(true).expect("arm");
     assert!(
-        !trace_fixture(&php)
+        !trace_fixture()
             .nodes()
             .is_empty(),
         "re-arming did not resume recording"
@@ -277,16 +264,12 @@ fn disarming_records_nothing() {
 
 /// One request's tree never bleeds into the next.
 fn requests_do_not_contaminate_each_other() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
-    let first = trace_fixture(&php)
-        .nodes()
-        .len();
-    let second = trace_fixture(&php)
-        .nodes()
-        .len();
+    let first = trace_fixture().nodes().len();
+    let second = trace_fixture().nodes().len();
 
     assert_eq!(
         first, second,
@@ -297,16 +280,17 @@ fn requests_do_not_contaminate_each_other() {
 /// Automatic execute sessions use the documented 4,096-node default rather
 /// than reserving the native 65,536-node ceiling.
 fn automatic_trace_sessions_stop_at_the_configured_default() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("AutomaticLimit\\*"))
-        .expect("patterns");
+    RiphtSapi::set_trace_patterns(
+        &TracePatterns::new().include("AutomaticLimit\\*"),
+    )
+    .expect("patterns");
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_automatic_limit.php"))
         .expect("failed to build automatic-limit fixture");
-    let mut result = php
-        .execute(exec)
-        .expect("automatic-limit fixture failed");
+    let mut result =
+        RiphtSapi::execute(exec).expect("automatic-limit fixture failed");
     let trace = result
         .take_trace()
         .expect("automatic tracing must attach a trace");
@@ -324,16 +308,17 @@ fn automatic_trace_sessions_stop_at_the_configured_default() {
 /// `lane_root`, proving the switch restored the child stack rather than merely
 /// clearing it.
 fn native_fibers_keep_their_frame_ownership_across_suspension() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("FiberTrace\\*"))
-        .expect("patterns");
+    RiphtSapi::set_trace_patterns(
+        &TracePatterns::new().include("FiberTrace\\*"),
+    )
+    .expect("patterns");
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_fiber.php"))
         .expect("failed to build Fiber trace fixture");
-    let mut result = php
-        .execute(exec)
-        .expect("Fiber trace fixture execution failed");
+    let mut result =
+        RiphtSapi::execute(exec).expect("Fiber trace fixture execution failed");
     assert_eq!(result.status_code(), 200);
     assert_eq!(result.body_string(), "between\nafter\n");
     let trace = result
@@ -385,22 +370,22 @@ fn native_fibers_keep_their_frame_ownership_across_suspension() {
 
 /// A malformed pattern is refused, and refusal leaves nothing half-applied.
 fn a_refused_pattern_clears_the_whole_set() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
 
     let bad = TracePatterns::new()
         .include("Traced\\*")
         .include("A".repeat(400));
     assert!(matches!(
-        php.set_trace_patterns(&bad),
+        RiphtSapi::set_trace_patterns(&bad),
         Err(TraceError::InvalidPattern(_))
     ));
 
     // Half a filter is worse than none, because it looks like it worked.
     assert!(
-        trace_fixture(&php)
+        trace_fixture()
             .nodes()
             .is_empty(),
         "a refused set left patterns applied"
@@ -415,17 +400,16 @@ fn a_refused_pattern_clears_the_whole_set() {
 /// the result still looks plausible, which is why it needs a test and not a
 /// careful reading.
 fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Deep\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Deep\\*"))
         .expect("patterns");
 
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_deep.php"))
         .expect("failed to build CLI request");
-    let mut result = php
-        .execute(exec)
-        .expect("trace_deep.php execution failed");
+    let mut result =
+        RiphtSapi::execute(exec).expect("trace_deep.php execution failed");
     assert_eq!(result.status_code(), 200);
     let trace = result
         .take_trace()
@@ -482,17 +466,16 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
 /// outer node while its children are still running — leaving a parent that
 /// finished before its own child.
 fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Flood\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Flood\\*"))
         .expect("patterns");
 
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_flood.php"))
         .expect("failed to build CLI request");
-    let mut result = php
-        .execute(exec)
-        .expect("trace_flood.php execution failed");
+    let mut result =
+        RiphtSapi::execute(exec).expect("trace_flood.php execution failed");
     assert_eq!(result.status_code(), 200);
     let trace = result
         .take_trace()
@@ -542,9 +525,9 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
 /// in the middle of the tree, which every structural check below rejects.
 #[cfg(feature = "tracer-test-hooks")]
 fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
-    let php = engine();
+    let _engine = engine();
 
-    php.set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include("Traced\\*"))
         .expect("patterns");
     // Two slots: the cycle's third class loses the interning race, and the
     // already-interned function beneath it records. Restored below so no other
@@ -556,9 +539,8 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     let exec: ExecutionContext = CliRequest::new()
         .build(php_script_path("trace_gap.php"))
         .expect("failed to build CLI request");
-    let mut result = php
-        .execute(exec)
-        .expect("trace_gap.php execution failed");
+    let mut result =
+        RiphtSapi::execute(exec).expect("trace_gap.php execution failed");
     assert_eq!(result.status_code(), 200);
     let trace = result
         .take_trace()
@@ -609,15 +591,14 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
 /// framework selection was told one of its perfectly good patterns was
 /// unparseable — and the whole selection was cleared on the way out.
 fn a_selection_past_the_ceiling_reports_the_ceiling() {
-    let php = engine();
+    let _engine = engine();
 
     let mut patterns = TracePatterns::new();
     for index in 0..=MAX_TRACE_PATTERNS {
         patterns = patterns.include(format!("App\\Batch{index}\\*"));
     }
 
-    let error = php
-        .set_trace_patterns(&patterns)
+    let error = RiphtSapi::set_trace_patterns(&patterns)
         .expect_err("one past the ceiling must be refused");
 
     assert!(
@@ -625,17 +606,16 @@ fn a_selection_past_the_ceiling_reports_the_ceiling() {
         "a full table must name the ceiling, not blame a pattern: {error:?}"
     );
 
-    php.clear_trace_patterns()
-        .expect("clear after the refusal");
+    RiphtSapi::clear_trace_patterns().expect("clear after the refusal");
 }
 
 /// And a genuinely malformed pattern still names itself.
 fn a_malformed_pattern_still_names_itself() {
-    let php = engine();
+    let _engine = engine();
 
-    let error = php
-        .set_trace_patterns(&TracePatterns::new().include(""))
-        .expect_err("an empty pattern must be refused");
+    let error =
+        RiphtSapi::set_trace_patterns(&TracePatterns::new().include(""))
+            .expect_err("an empty pattern must be refused");
 
     assert!(
         matches!(&error, TraceError::InvalidPattern(text) if text.is_empty()),

@@ -251,7 +251,6 @@ fn execute_with_resiliency_sink(
     let started_at = Instant::now();
     let control = Arc::new(ExecutionControl::default());
     let events = Arc::new(Mutex::new(Vec::new()));
-    let sapi = RiphtSapi::instance();
 
     let ctx = match build_request(scenario, sidecars) {
         Ok(ctx) => ctx,
@@ -273,7 +272,8 @@ fn execute_with_resiliency_sink(
         Arc::clone(&control),
         scenario.execution,
     );
-    let execution = sapi.execute_with_sink_and_options(ctx, sink, options);
+    let execution =
+        RiphtSapi::execute_with_sink_and_options(ctx, sink, options);
 
     match execution {
         Ok(report) => report_runtime(

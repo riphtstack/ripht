@@ -24,7 +24,7 @@ fn percent_encode(s: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join("encoding_gaunlet.php");
@@ -47,7 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_uri(format!("/?data={}", encoded))
             .build(&script)?;
 
-        let mut result = sapi.execute(req)?;
+        let mut result = RiphtSapi::execute(req)?;
 
         if let Ok(json) =
             serde_json::from_slice::<serde_json::Value>(&result.take_body())
@@ -73,7 +73,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_body(json_body.as_bytes().to_vec())
         .build(&script)?;
 
-    let result = sapi.execute(req)?;
+    let result = RiphtSapi::execute(req)?;
 
     let body_len = result.body().len();
     println!(

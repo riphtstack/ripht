@@ -12,7 +12,7 @@ pub fn maybe_run_worker() {
 }
 
 fn run_worker_loop() {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start().expect("start PHP engine");
 
     let stdin = io::stdin().lock();
     let stdout = io::stdout().lock();
@@ -33,7 +33,7 @@ fn run_worker_loop() {
             }
         };
 
-        let resp = handle_request(&sapi, req);
+        let resp = handle_request(req);
 
         if let Err(e) = write_message(&mut writer, &resp) {
             eprintln!("Worker: failed to write response: {}", e);
@@ -42,7 +42,7 @@ fn run_worker_loop() {
     }
 }
 
-fn handle_request(sapi: &RiphtSapi, req: Request) -> Response {
+fn handle_request(req: Request) -> Response {
     match req {
         Request::Exec {
             method,
@@ -50,7 +50,7 @@ fn handle_request(sapi: &RiphtSapi, req: Request) -> Response {
             uri,
             content_type,
             body,
-        } => execute_php(sapi, &script, method, uri, content_type, body),
+        } => execute_php(&script, method, uri, content_type, body),
 
         Request::Echo { size } => Response::Echo { size },
 
@@ -61,7 +61,6 @@ fn handle_request(sapi: &RiphtSapi, req: Request) -> Response {
 }
 
 fn execute_php(
-    sapi: &RiphtSapi,
     script: &str,
     method: Method,
     uri: Option<String>,
@@ -110,7 +109,7 @@ fn execute_php(
         }
     };
 
-    match sapi.execute(ctx) {
+    match RiphtSapi::execute(ctx) {
         Ok(result) => Response::Exec {
             status: result.status_code(),
             body: result.body().to_vec(),

@@ -71,7 +71,6 @@ fn script(name: &str) -> PathBuf {
 
 #[test]
 fn deadline_is_cooperative_not_preemptive() {
-    let sapi = RiphtSapi::instance();
     let sink = CollectingSink::default();
     let body = Arc::clone(&sink.body);
     let aborted = Arc::clone(&sink.aborted);
@@ -81,15 +80,14 @@ fn deadline_is_cooperative_not_preemptive() {
         .expect("request");
 
     let started = Instant::now();
-    let report = sapi
-        .execute_with_sink_and_options(
-            ctx,
-            sink,
-            ExecutionOptions::with_deadline(
-                Instant::now() + Duration::from_millis(100),
-            ),
-        )
-        .expect("execution proceeds despite the expired deadline");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        ctx,
+        sink,
+        ExecutionOptions::with_deadline(
+            Instant::now() + Duration::from_millis(100),
+        ),
+    )
+    .expect("execution proceeds despite the expired deadline");
     let elapsed = started.elapsed();
 
     // The busy loop ran to completion: nothing preempted the engine.

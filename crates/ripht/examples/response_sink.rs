@@ -64,14 +64,14 @@ impl ResponseSink for TransportSink {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Engine::try_instance()?;
+    Engine::start()?;
     let request = WebRequest::get().build(example_script("stream.php"))?;
     let state = Rc::new(RefCell::new(ResponseState::default()));
     let sink = TransportSink {
         state: Rc::clone(&state),
     };
     let options = ExecutionOptions::with_deadline(Instant::now() + Duration::from_secs(30));
-    let report = engine.execute_with_sink_and_options(request, sink, options)?;
+    let report = Engine::execute_with_sink_and_options(request, sink, options)?;
     let state = state.borrow();
 
     println!("status: {}", state.status.unwrap_or_default());

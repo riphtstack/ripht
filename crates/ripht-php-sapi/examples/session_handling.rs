@@ -7,14 +7,14 @@ use std::path::PathBuf;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join("session.php");
 
     let exec1 = WebRequest::get().build(&script_path)?;
-    let result1 = sapi.execute(exec1)?;
+    let result1 = RiphtSapi::execute(exec1)?;
 
     println!("First request - Status: {}", result1.status_code());
     println!("Response: {}", result1.body_string());
@@ -45,7 +45,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .with_raw_cookie_header(&cookie_val)
             .build(&script_path)?;
 
-        let result2 = sapi.execute(exec2)?;
+        let result2 = RiphtSapi::execute(exec2)?;
         println!("Second request - Status: {}", result2.status_code());
         println!("Response: {}", result2.body_string());
     } else {

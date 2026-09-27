@@ -17,7 +17,7 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     // A successful run. with_stdin() feeds PHP's request input stream —
     // the script reads it via php://input (the STDIN constant stays bound
@@ -29,7 +29,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_stdin("piped input\n")
         .build(script())?;
 
-    let result = php.execute(request)?;
+    let result = RiphtSapi::execute(request)?;
     print!("{}", result.body_string());
     assert_eq!(result.exit_status(), 0);
 
@@ -38,7 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_arg("--fail")
         .build(script())?;
 
-    let result = php.execute(request)?;
+    let result = RiphtSapi::execute(request)?;
     println!("exit status: {}", result.exit_status());
     assert_eq!(result.exit_status(), 3);
 

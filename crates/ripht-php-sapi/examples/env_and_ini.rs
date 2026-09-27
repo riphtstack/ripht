@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_ini("memory_limit", "64M")
         .build(&script_path)?;
 
-    let result = sapi.execute(exec)?;
+    let result = RiphtSapi::execute(exec)?;
 
     println!("Status: {}", result.status_code());
     println!("{}", result.body_string());

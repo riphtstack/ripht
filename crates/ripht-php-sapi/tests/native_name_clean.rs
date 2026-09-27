@@ -1,7 +1,7 @@
 //! A table with no collisions survives startup whole.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
-//! the first `instance()`, and PHP boots once per process.
+//! the first `start()`, and PHP boots once per process.
 //!
 //! The counterpart of `native_name_collision`: the startup verification must
 //! not reject a clean table, and PHP must hold both Ripht's
@@ -48,19 +48,16 @@ fn native_functions() -> &'static [Function] {
 #[test]
 fn a_clean_table_registers_every_function() {
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
+        .expect("configure must precede the first start() in this binary");
 
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
-
-    let result = php
-        .execute_cli(
-            CliRequest::new().build_inline(
-                b"echo (int) function_exists('ripht_clean_probe'), \
+    let result = RiphtSapi::execute_cli(
+        CliRequest::new().build_inline(
+            b"echo (int) function_exists('ripht_clean_probe'), \
               (int) function_exists('fastcgi_finish_request');"
-                    .to_vec(),
-            ),
-        )
-        .expect("inline command must execute");
+                .to_vec(),
+        ),
+    )
+    .expect("inline command must execute");
 
     assert_eq!(result.exit_status(), 0);
     assert_eq!(result.body(), b"11");

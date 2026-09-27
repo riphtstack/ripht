@@ -69,12 +69,12 @@ fn script(name: &str) -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     // A generous deadline: this request completes well inside it, and the
     // report shows a clean run.
     let ctx = WebRequest::get().build(script("sink_events.php"))?;
-    let report = sapi.execute_with_sink_and_options(
+    let report = RiphtSapi::execute_with_sink_and_options(
         ctx,
         PrintingSink::default(),
         ExecutionOptions::with_deadline(

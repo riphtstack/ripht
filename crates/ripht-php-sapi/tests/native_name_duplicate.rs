@@ -2,11 +2,11 @@
 //! starts.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
-//! the first `instance()`, and PHP boots once per process.
+//! the first `start()`, and PHP boots once per process.
 //!
 //! This is the resolve-time raise site, reached through the public path
-//! `native::configure` then `try_instance`. `SapiConfig::resolve` runs inside
-//! the first `try_instance`, ahead of `sapi_startup`, so the refusal never
+//! `native::configure` then `start`. `SapiConfig::resolve` runs inside
+//! the first `start`, ahead of `sapi_startup`, so the refusal never
 //! depends on PHP's function table. PHP would key both names to one entry and
 //! drop the whole table, Ripht's own `fastcgi_finish_request` included.
 
@@ -61,9 +61,9 @@ fn native_functions() -> &'static [Function] {
 #[test]
 fn two_natives_differing_only_in_case_are_refused_at_resolve() {
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
+        .expect("configure must precede the first start() in this binary");
 
-    let refused = RiphtSapi::try_instance().err();
+    let refused = RiphtSapi::start().err();
 
     // `reject_duplicate_native_names` reports the entry that repeats a name
     // already seen, which is the second spelling.
@@ -75,7 +75,7 @@ fn two_natives_differing_only_in_case_are_refused_at_resolve() {
     }
 
     assert!(matches!(
-        RiphtSapi::try_instance(),
+        RiphtSapi::start(),
         Err(SapiError::NativeFunctionCollision { .. })
     ));
 }

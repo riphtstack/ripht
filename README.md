@@ -127,18 +127,18 @@ The Rust side stays small:
 ```rust
 use ripht::{Engine, execution::WebRequest, run};
 
-let engine = Engine::try_instance()?;
+Engine::start()?;
 let script = "public/index.php";
 let request = WebRequest::get()
     .with_uri("/hello?name=Rust")
     .build(script)?;
-let response = run(&engine, request)?;
+let response = run(request)?;
 ```
 
 That call returns a typed `ExecutionResult` with the response status, headers,
 body, PHP exit status, and diagnostics. `run` reports overlapping execution as
-`ExecutionError::ConcurrentEntry`. `Engine::try_instance` and `Engine::execute`
-retain their SAPI error types for existing callers.
+`ExecutionError::ConcurrentEntry`. `Engine::start` and `Engine::execute`
+retain their SAPI error types.
 
 ## Pick the capability surface
 
@@ -396,7 +396,7 @@ panic aborts the process instead of returning a typed error.
 
 A native function whose name is already a PHP function (built-in or extension)
 fails engine startup with `SapiError::NativeFunctionCollision`, which
-`Engine::try_instance()` returns and which, in a worker,
+`Engine::start()` returns and which, in a worker,
 `run_application_worker_with` returns as a worker startup error. Swoole function
 names collide the same way by source reading, not measured. A consumer needs no
 direct `axum` dependency: use

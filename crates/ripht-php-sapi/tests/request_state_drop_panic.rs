@@ -78,10 +78,8 @@ fn options() -> ExecutionOptions {
 fn a_panicking_state_destructor_leaves_the_engine_usable() {
     STATE_DROPS.store(0, Ordering::SeqCst);
 
-    let php = RiphtSapi::instance();
-
     let normal = catch_unwind(AssertUnwindSafe(|| {
-        php.execute_with_sink_and_options(
+        RiphtSapi::execute_with_sink_and_options(
             request()
                 .build(script())
                 .expect("valid request"),
@@ -97,7 +95,7 @@ fn a_panicking_state_destructor_leaves_the_engine_usable() {
     assert_eq!(STATE_DROPS.load(Ordering::SeqCst), 1);
 
     let early = catch_unwind(AssertUnwindSafe(|| {
-        php.execute_with_sink_and_options(
+        RiphtSapi::execute_with_sink_and_options(
             request()
                 .build(script())
                 .expect("valid request")
@@ -113,7 +111,7 @@ fn a_panicking_state_destructor_leaves_the_engine_usable() {
     );
     assert_eq!(STATE_DROPS.load(Ordering::SeqCst), 2);
 
-    let after = php.execute(
+    let after = RiphtSapi::execute(
         request()
             .build(script())
             .expect("valid request"),

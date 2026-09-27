@@ -15,7 +15,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt::init();
 
     info!("Initializing SAPI...");
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // - INFO: Lifecycle milestones
     // - DEBUG: Request details and status
     // - TRACE: Internal plumbing and data flow
-    let result = sapi.execute(exec)?;
+    let result = RiphtSapi::execute(exec)?;
 
     info!("Done. Status: {}", result.status_code());
 

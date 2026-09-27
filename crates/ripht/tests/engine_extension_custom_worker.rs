@@ -92,9 +92,9 @@ fn a_consumer_that_owns_its_worker_configures_the_sapi_from_the_registry() {
 
     fs::write(&script, "<?php echo ripht_custom_worker();").expect("write the script");
 
-    let engine = Engine::try_instance().expect("initialize the engine");
+    Engine::start().expect("initialize the engine");
     let request = WebRequest::get().build(script).expect("build the request");
-    let result = ripht::run(&engine, request).expect("execute the script");
+    let result = ripht::run(request).expect("execute the script");
 
     assert_eq!(result.exit_status(), 0);
     assert!(!result.has_errors());

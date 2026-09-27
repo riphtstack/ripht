@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join("memory_intensive.php");
@@ -27,7 +27,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let exec = WebRequest::get()
             .with_uri(format!("/?{}", query))
             .build(&script)?;
-        let result = sapi.execute(exec)?;
+        let result = RiphtSapi::execute(exec)?;
 
         if let Ok(json) =
             serde_json::from_slice::<serde_json::Value>(&result.body())
@@ -50,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let exec = WebRequest::get()
             .with_uri("/?action=allocate&size=3000")
             .build(&script)?;
-        let result = sapi.execute(exec)?;
+        let result = RiphtSapi::execute(exec)?;
 
         if let Ok(json) =
             serde_json::from_slice::<serde_json::Value>(&result.body())

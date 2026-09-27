@@ -164,19 +164,19 @@ fn trace_native_functions() -> &'static [Function] {
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn begin_case(pattern: &str) -> (MutexGuard<'static, ()>, RiphtSapi) {
+fn begin_case(pattern: &str) -> MutexGuard<'static, ()> {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
+    RiphtSapi::start().expect("engine failed to start");
 
     // SAFETY: the test lock serializes every request in this binary, and no
     // trace session is intentionally retained across `begin_case`.
     unsafe { ripht_tracer_reset() };
-    php.set_trace_patterns(&TracePatterns::new().include(pattern))
+    RiphtSapi::set_trace_patterns(&TracePatterns::new().include(pattern))
         .expect("patterns");
 
-    (guard, php)
+    guard
 }
 
 fn configure_engine() {
@@ -190,17 +190,16 @@ fn configure_engine() {
     .expect("carrier configuration must precede engine initialization");
 }
 
-fn run_fixture(php: &RiphtSapi, name: &str) -> String {
+fn run_fixture(name: &str) -> String {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join(name);
-    let mut result = php
-        .execute(
-            CliRequest::new()
-                .build(script)
-                .expect("trace fixture must build"),
-        )
-        .expect("trace fixture failed");
+    let mut result = RiphtSapi::execute(
+        CliRequest::new()
+            .build(script)
+            .expect("trace fixture must build"),
+    )
+    .expect("trace fixture failed");
 
     assert_eq!(result.status_code(), 200);
     assert!(
@@ -211,28 +210,25 @@ fn run_fixture(php: &RiphtSapi, name: &str) -> String {
 }
 
 fn inactive_fibers_need_no_trace_session() {
-    let (_guard, php) = begin_case("InactiveTrace\\*");
+    let _guard = begin_case("InactiveTrace\\*");
 
-    assert_eq!(
-        run_fixture(&php, "trace_inactive_fibers.php"),
-        "inactive=2\n"
-    );
+    assert_eq!(run_fixture("trace_inactive_fibers.php"), "inactive=2\n");
 }
 
 fn independent_manual_sessions_remain_fiber_scoped() {
-    let (_guard, php) = begin_case("SessionTrace\\*");
+    let _guard = begin_case("SessionTrace\\*");
 
     assert_eq!(
-        run_fixture(&php, "trace_sessions.php"),
+        run_fixture("trace_sessions.php"),
         "two=SessionTrace\\two|calls=1|dropped=0|unbalanced=0\none=SessionTrace\\one_enter>SessionTrace\\one_after|calls=2|dropped=0|unbalanced=0\ndiscard=first,unknown\n"
     );
 }
 
 fn child_fiber_records_when_storage_is_available() {
-    let (_guard, php) = begin_case("LazyFiberTrace\\*");
+    let _guard = begin_case("LazyFiberTrace\\*");
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_success.php"),
+        run_fixture("trace_lazy_success.php"),
         "success=LazyFiberTrace\\parent_call>LazyFiberTrace\\child_call|calls=2|dropped=0|unbalanced=0\n"
     );
 }

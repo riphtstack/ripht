@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use ripht::{Engine, execution::CliRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let engine = Engine::try_instance()?;
+    Engine::start()?;
     let script = example_script("cli.php");
     let request = CliRequest::new()
         .with_arg("build")
@@ -16,7 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_env("GREETING", "hello from Rust")
         .with_stdin("piped input\n")
         .build(&script)?;
-    let result = engine.execute(request)?;
+    let result = Engine::execute(request)?;
     let body = result.body_string();
 
     print!("{body}");
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let failed = CliRequest::new().with_arg("--fail").build(script)?;
-    let result = engine.execute(failed)?;
+    let result = Engine::execute(failed)?;
 
     println!("second exit status: {}", result.exit_status());
     if result.exit_status() != 3 {

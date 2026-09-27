@@ -13,7 +13,7 @@ use ripht_php_sapi::{
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("We'll filter out X-Powered-By header as a demo.\n");
     println!("--- Lifecycle Events ---\n");
 
-    let result = sapi.execute_with_hooks(exec, hooks)?;
+    let result = RiphtSapi::execute_with_hooks(exec, hooks)?;
     let headers = result.all_headers();
 
     println!("\n--- Final Result ---\n");

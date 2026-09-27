@@ -207,8 +207,7 @@ echo json_encode([
     let previous_panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
 
-    let result =
-        RiphtSapi::instance().execute(WebRequest::get().build(&script_path)?);
+    let result = RiphtSapi::execute(WebRequest::get().build(&script_path)?);
 
     std::panic::set_hook(previous_panic_hook);
 

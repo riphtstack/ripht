@@ -107,8 +107,8 @@ mod private_php_worker {
         // The bootstrap owns engine startup, so a worker that cannot start its
         // engine never announces itself ready.
         PhpWorker::new(|_init: DemoInit| {
+            RiphtSapi::start()?;
             Ok::<_, BootstrapError>(WorkerEngine {
-                sapi: RiphtSapi::try_instance()?,
                 runtime: WorkerRuntimeIdentity::try_new("fixture:php-host", "fixture", Vec::new())?,
             })
         })

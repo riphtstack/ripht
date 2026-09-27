@@ -41,20 +41,18 @@ fn shutdown_exit_request(marker_path: &Path, code: i32) -> ExecutionContext {
 }
 
 fn execute_streaming_collect(
-    php: &RiphtSapi,
     exec: ExecutionContext,
 ) -> (ripht_php_sapi::ExecutionResult, Vec<u8>) {
     let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let chunks_clone = Arc::clone(&chunks);
 
-    let result = php
-        .execute_streaming(exec, move |chunk| {
-            chunks_clone
-                .lock()
-                .unwrap()
-                .push(chunk.to_vec());
-        })
-        .expect("streaming request execution failed");
+    let result = RiphtSapi::execute_streaming(exec, move |chunk| {
+        chunks_clone
+            .lock()
+            .unwrap()
+            .push(chunk.to_vec());
+    })
+    .expect("streaming request execution failed");
 
     let body = chunks
         .lock()
@@ -516,14 +514,14 @@ impl ExecutionHooks for ScriptStatusHooks {
 }
 
 fn execute_hello_php() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php.execute(exec);
+    let result = RiphtSapi::execute(exec);
 
     match result {
         Ok(resp) => {
@@ -539,7 +537,7 @@ fn execute_hello_php() {
 }
 
 fn fastcgi_finish_request_finalizes_response_once() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish.php");
     let result_path = std::env::temp_dir().join(format!(
         "ripht-fastcgi-finish-{}-{}.json",
@@ -558,9 +556,8 @@ fn fastcgi_finish_request_finalizes_response_once() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("fastcgi_finish.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("fastcgi_finish.php execution failed");
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
         .expect("finalized response body should be valid JSON");
@@ -592,7 +589,7 @@ fn fastcgi_finish_request_finalizes_response_once() {
 }
 
 fn fastcgi_finish_request_continues_after_finish() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let marker_path = std::env::temp_dir().join(format!(
         "ripht-fastcgi-finish-{}-{}.json",
@@ -611,8 +608,7 @@ fn fastcgi_finish_request_continues_after_finish() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("fastcgi_finish_marker.php execution failed");
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
@@ -632,7 +628,7 @@ fn fastcgi_finish_request_continues_after_finish() {
 }
 
 fn fastcgi_finish_request_discards_late_output_and_headers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
     let marker_path = std::env::temp_dir().join(format!(
         "ripht-fastcgi-finish-{}-{}.json",
@@ -651,8 +647,7 @@ fn fastcgi_finish_request_discards_late_output_and_headers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("fastcgi_finish_late_output.php execution failed");
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
@@ -679,7 +674,7 @@ fn fastcgi_finish_request_discards_late_output_and_headers() {
 }
 
 fn fastcgi_finish_request_finalizes_output_handlers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
     let marker_path = std::env::temp_dir().join(format!(
@@ -699,8 +694,7 @@ fn fastcgi_finish_request_finalizes_output_handlers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("fastcgi_finish_final_output_handler.php execution failed");
 
     assert_eq!(result.body_string(), "before|final");
@@ -719,7 +713,7 @@ fn fastcgi_finish_request_finalizes_output_handlers() {
 }
 
 fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_duplicate_buffers.php");
     let marker_path = sidecar_path("fastcgi-finish-duplicate-buffers");
     let _ = std::fs::remove_file(&marker_path);
@@ -734,8 +728,7 @@ fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("fastcgi_finish_duplicate_buffers.php execution failed");
 
     assert_eq!(result.body_string(), "before");
@@ -754,7 +747,7 @@ fn duplicate_fastcgi_finish_does_not_drain_new_buffers() {
 }
 
 fn host_sink_observes_headers_body_flush_finish_in_order() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -762,9 +755,11 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink(exec, RecordingSink::new(Arc::clone(&events)))
-        .expect("execute_with_sink() failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("execute_with_sink() failed");
 
     assert_eq!(report.status_code, 200);
     assert!(report.php_success);
@@ -797,7 +792,7 @@ fn host_sink_observes_headers_body_flush_finish_in_order() {
 }
 
 fn host_sink_observes_finish_before_post_finish_marker() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let marker_path = std::env::temp_dir().join(format!(
         "ripht-fastcgi-finish-{}-{}.json",
@@ -818,15 +813,14 @@ fn host_sink_observes_finish_before_post_finish_marker() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink(
-            exec,
-            RecordingSink::with_marker_probe(
-                Arc::clone(&events),
-                marker_path.clone(),
-            ),
-        )
-        .expect("execute_with_sink() failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::with_marker_probe(
+            Arc::clone(&events),
+            marker_path.clone(),
+        ),
+    )
+    .expect("execute_with_sink() failed");
 
     assert!(report.finalized_early);
 
@@ -852,7 +846,7 @@ fn host_sink_observes_finish_before_post_finish_marker() {
 }
 
 fn execute_with_sink_reports_early_finish_and_final_output() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
     let marker_path = std::env::temp_dir().join(format!(
@@ -874,9 +868,11 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink(exec, RecordingSink::new(Arc::clone(&events)))
-        .expect("execute_with_sink() failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("execute_with_sink() failed");
 
     assert!(report.php_success);
     assert!(report.finalized_early);
@@ -904,7 +900,7 @@ fn execute_with_sink_reports_early_finish_and_final_output() {
 }
 
 fn host_sink_discards_late_output_and_headers_after_finish() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
     let marker_path = std::env::temp_dir().join(format!(
         "ripht-fastcgi-finish-{}-{}.json",
@@ -925,9 +921,11 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink(exec, RecordingSink::new(Arc::clone(&events)))
-        .expect("execute_with_sink() failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("execute_with_sink() failed");
 
     assert!(report.finalized_early);
     assert!(
@@ -964,7 +962,7 @@ fn host_sink_discards_late_output_and_headers_after_finish() {
 }
 
 fn execute_with_sink_preserves_php_messages() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("errors.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -972,9 +970,11 @@ fn execute_with_sink_preserves_php_messages() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink(exec, RecordingSink::new(Arc::clone(&events)))
-        .expect("execute_with_sink() failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("execute_with_sink() failed");
 
     assert!(report.php_success);
     assert!(!report.messages.is_empty());
@@ -986,7 +986,7 @@ fn execute_with_sink_preserves_php_messages() {
 }
 
 fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
@@ -995,16 +995,15 @@ fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            RecordingSink::with_write_result(
-                Arc::clone(&events),
-                SinkResult::Closed,
-            ),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        RecordingSink::with_write_result(
+            Arc::clone(&events),
+            SinkResult::Closed,
+        ),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(!report.aborted);
@@ -1031,7 +1030,7 @@ fn host_sink_closed_write_reports_client_closed_and_aborts_sink() {
 }
 
 fn execute_with_sink_and_options_uses_default_options() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -1039,13 +1038,12 @@ fn execute_with_sink_and_options_uses_default_options() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            RecordingSink::new(Arc::clone(&events)),
-            ExecutionOptions::default(),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+        ExecutionOptions::default(),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(!report.aborted);
@@ -1063,7 +1061,7 @@ fn execute_with_sink_and_options_uses_default_options() {
 }
 
 fn reused_execution_control_returns_error_before_sink_delivery() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let first_events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let second_events =
@@ -1074,13 +1072,12 @@ fn reused_execution_control_returns_error_before_sink_delivery() {
         .build(&script_path)
         .expect("failed to build first WebRequest");
 
-    let first_report = php
-        .execute_with_sink_and_options(
-            first_exec,
-            RecordingSink::new(Arc::clone(&first_events)),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect("first execute_with_sink_and_options() failed");
+    let first_report = RiphtSapi::execute_with_sink_and_options(
+        first_exec,
+        RecordingSink::new(Arc::clone(&first_events)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect("first execute_with_sink_and_options() failed");
 
     assert!(first_report.php_success);
 
@@ -1088,13 +1085,12 @@ fn reused_execution_control_returns_error_before_sink_delivery() {
         .build(&script_path)
         .expect("failed to build second WebRequest");
 
-    let error = php
-        .execute_with_sink_and_options(
-            second_exec,
-            RecordingSink::new(Arc::clone(&second_events)),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect_err("reused ExecutionControl should fail");
+    let error = RiphtSapi::execute_with_sink_and_options(
+        second_exec,
+        RecordingSink::new(Arc::clone(&second_events)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect_err("reused ExecutionControl should fail");
 
     assert!(matches!(error, ExecutionError::ControlAlreadyUsed));
     assert!(
@@ -1106,7 +1102,7 @@ fn reused_execution_control_returns_error_before_sink_delivery() {
 }
 
 fn script_not_found_does_not_consume_execution_control() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let missing_path = php_script_path("missing-control-preflight.php");
     let missing_events =
@@ -1114,13 +1110,12 @@ fn script_not_found_does_not_consume_execution_control() {
     let valid_events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
 
-    let missing_error = php
-        .execute_with_sink_and_options(
-            ExecutionContext::script(&missing_path),
-            RecordingSink::new(Arc::clone(&missing_events)),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect_err("missing script should fail before claiming control");
+    let missing_error = RiphtSapi::execute_with_sink_and_options(
+        ExecutionContext::script(&missing_path),
+        RecordingSink::new(Arc::clone(&missing_events)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect_err("missing script should fail before claiming control");
 
     assert!(matches!(missing_error, ExecutionError::ScriptNotFound(_)));
     assert!(
@@ -1134,13 +1129,12 @@ fn script_not_found_does_not_consume_execution_control() {
         .build(&script_path)
         .expect("failed to build valid WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            valid_exec,
-            RecordingSink::new(Arc::clone(&valid_events)),
-            ExecutionOptions::with_control(control),
-        )
-        .expect("valid request should still be able to use control");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        valid_exec,
+        RecordingSink::new(Arc::clone(&valid_events)),
+        ExecutionOptions::with_control(control),
+    )
+    .expect("valid request should still be able to use control");
 
     assert!(report.php_success);
     assert!(
@@ -1153,7 +1147,7 @@ fn script_not_found_does_not_consume_execution_control() {
 }
 
 fn delivery_callback_can_cancel_request() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("control_probe.php");
     let marker_path = sidecar_path("delivery-callback-can-cancel-request");
     let _ = std::fs::remove_file(&marker_path);
@@ -1170,13 +1164,12 @@ fn delivery_callback_can_cancel_request() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            CancellingSink::new(Arc::clone(&events), Arc::clone(&control)),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        CancellingSink::new(Arc::clone(&events), Arc::clone(&control)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(report.aborted);
@@ -1211,7 +1204,7 @@ fn delivery_callback_can_cancel_request() {
 }
 
 fn deadline_exceeded_sets_deadline_abort_reason() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
@@ -1220,14 +1213,13 @@ fn deadline_exceeded_sets_deadline_abort_reason() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            RecordingSink::new(Arc::clone(&events)),
-            ExecutionOptions::with_control(Arc::clone(&control))
-                .deadline(Instant::now() - Duration::from_secs(1)),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+        ExecutionOptions::with_control(Arc::clone(&control))
+            .deadline(Instant::now() - Duration::from_secs(1)),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(report.aborted);
@@ -1254,7 +1246,7 @@ fn deadline_exceeded_sets_deadline_abort_reason() {
 }
 
 fn cancel_or_deadline_does_not_skip_request_shutdown() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("control_probe.php");
     let marker_path = sidecar_path("deadline-does-not-skip-shutdown");
     let _ = std::fs::remove_file(&marker_path);
@@ -1270,15 +1262,14 @@ fn cancel_or_deadline_does_not_skip_request_shutdown() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            RecordingSink::new(Arc::clone(&events)),
-            ExecutionOptions::with_deadline(
-                Instant::now() - Duration::from_secs(1),
-            ),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+        ExecutionOptions::with_deadline(
+            Instant::now() - Duration::from_secs(1),
+        ),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(report.aborted);
@@ -1296,7 +1287,7 @@ fn cancel_or_deadline_does_not_skip_request_shutdown() {
 }
 
 fn post_finish_host_cancel_reports_abort_reason() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let marker_path = sidecar_path("post-finish-host-cancel");
     let _ = std::fs::remove_file(&marker_path);
@@ -1313,16 +1304,12 @@ fn post_finish_host_cancel_reports_abort_reason() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            CancellingSink::on_finish(
-                Arc::clone(&events),
-                Arc::clone(&control),
-            ),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        CancellingSink::on_finish(Arc::clone(&events), Arc::clone(&control)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(report.finalized_early);
@@ -1362,7 +1349,7 @@ fn post_finish_host_cancel_reports_abort_reason() {
 }
 
 fn post_finish_deadline_reports_deadline_reason() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_marker.php");
     let marker_path = sidecar_path("post-finish-deadline");
     let _ = std::fs::remove_file(&marker_path);
@@ -1379,13 +1366,12 @@ fn post_finish_deadline_reports_deadline_reason() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            DeadliningSink::new(Arc::clone(&events), Arc::clone(&control)),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        DeadliningSink::new(Arc::clone(&events), Arc::clone(&control)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(report.finalized_early);
@@ -1425,7 +1411,7 @@ fn post_finish_deadline_reports_deadline_reason() {
 }
 
 fn client_closed_then_host_cancel_preserves_both_states() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
     let control = Arc::new(ExecutionControl::default());
@@ -1434,16 +1420,12 @@ fn client_closed_then_host_cancel_preserves_both_states() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink_and_options(
-            exec,
-            ClosingCancellingSink::new(
-                Arc::clone(&events),
-                Arc::clone(&control),
-            ),
-            ExecutionOptions::with_control(Arc::clone(&control)),
-        )
-        .expect("execute_with_sink_and_options() failed");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        exec,
+        ClosingCancellingSink::new(Arc::clone(&events), Arc::clone(&control)),
+        ExecutionOptions::with_control(Arc::clone(&control)),
+    )
+    .expect("execute_with_sink_and_options() failed");
 
     assert!(report.php_success);
     assert!(report.client_closed);
@@ -1465,7 +1447,7 @@ fn client_closed_then_host_cancel_preserves_both_states() {
 }
 
 fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -1473,15 +1455,14 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let report = php
-        .execute_with_sink(
-            exec,
-            RecordingSink::with_finish_result(
-                Arc::clone(&events),
-                SinkResult::Abort,
-            ),
-        )
-        .expect("execute_with_sink() failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::with_finish_result(
+            Arc::clone(&events),
+            SinkResult::Abort,
+        ),
+    )
+    .expect("execute_with_sink() failed");
 
     assert!(report.php_success);
     assert!(report.aborted);
@@ -1501,7 +1482,7 @@ fn host_sink_abort_finish_reports_sink_failure_and_aborts_sink() {
 }
 
 fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish.php");
     let marker_path = sidecar_path("streaming-fastcgi-finish");
     let _ = std::fs::remove_file(&marker_path);
@@ -1516,7 +1497,7 @@ fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let (result, body) = execute_streaming_collect(&php, exec);
+    let (result, body) = execute_streaming_collect(exec);
     let body = String::from_utf8_lossy(&body);
 
     assert_eq!(result.status_code(), 200);
@@ -1539,7 +1520,7 @@ fn execute_streaming_fastcgi_finish_delivers_pre_finish_output() {
 }
 
 fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
     let marker_path = sidecar_path("streaming-late-output");
     let _ = std::fs::remove_file(&marker_path);
@@ -1554,7 +1535,7 @@ fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let (result, body) = execute_streaming_collect(&php, exec);
+    let (result, body) = execute_streaming_collect(exec);
     let body = String::from_utf8_lossy(&body);
 
     assert!(result.body().is_empty());
@@ -1584,7 +1565,7 @@ fn execute_streaming_fastcgi_finish_discards_late_output_and_headers() {
 }
 
 fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
     let marker_path = sidecar_path("streaming-final-output-handler");
@@ -1600,7 +1581,7 @@ fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let (result, body) = execute_streaming_collect(&php, exec);
+    let (result, body) = execute_streaming_collect(exec);
 
     assert!(result.body().is_empty());
     assert_eq!(String::from_utf8_lossy(&body), "before|final");
@@ -1618,14 +1599,14 @@ fn execute_streaming_fastcgi_finish_finalizes_output_handlers() {
 }
 
 fn execute_streaming_sink_events_flush_does_not_finish() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let (result, body) = execute_streaming_collect(&php, exec);
+    let (result, body) = execute_streaming_collect(exec);
 
     assert_eq!(result.status_code(), 200);
     assert!(result.body().is_empty());
@@ -1633,16 +1614,14 @@ fn execute_streaming_sink_events_flush_does_not_finish() {
 }
 
 fn execute_remains_buffered_compatible_after_sink_api() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("hello.php execution failed");
+    let result = RiphtSapi::execute(exec).expect("hello.php execution failed");
 
     assert_eq!(result.status_code(), 200);
     assert!(
@@ -1653,7 +1632,7 @@ fn execute_remains_buffered_compatible_after_sink_api() {
 }
 
 fn post_request_works() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("post_form.php");
 
     let exec = WebRequest::post()
@@ -1662,9 +1641,8 @@ fn post_request_works() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("POST request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("POST request execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -1675,7 +1653,7 @@ fn post_request_works() {
 }
 
 fn cli_request_populates_argv_and_argc_like_php_cli() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv.php");
 
     let exec = CliRequest::new()
@@ -1685,9 +1663,8 @@ fn cli_request_populates_argv_and_argc_like_php_cli() {
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
-        .expect("cli_argv.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("cli_argv.php execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -1719,7 +1696,7 @@ fn cli_request_populates_argv_and_argc_like_php_cli() {
 /// therefore had to narrow it lossily to say it, and PHP received U+FFFD where
 /// the caller had given a stray byte.
 fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv_bytes.php");
 
     let exec = CliRequest::new()
@@ -1728,9 +1705,8 @@ fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
-        .expect("cli_argv_bytes.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("cli_argv_bytes.php execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -1752,16 +1728,15 @@ fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
 }
 
 fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv.php");
 
     let exec = CliRequest::new()
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
-        .expect("cli_argv.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("cli_argv.php execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -1779,7 +1754,7 @@ fn cli_request_populates_script_only_argv_without_leaking_prior_args() {
 }
 
 fn cli_request_preserves_the_callers_working_directory() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv.php");
     let caller_dir = std::env::current_dir().expect("current directory");
     let expected_dir =
@@ -1789,9 +1764,8 @@ fn cli_request_preserves_the_callers_working_directory() {
         .with_working_dir(&caller_dir)
         .build(&script_path)
         .expect("failed to build CLI request");
-    let result = php
-        .execute(exec)
-        .expect("cli_argv.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("cli_argv.php execution failed");
     let json: serde_json::Value = serde_json::from_str(&result.body_string())
         .expect("failed to parse response body as JSON");
 
@@ -1804,7 +1778,7 @@ fn cli_request_preserves_the_callers_working_directory() {
 }
 
 fn cli_request_executes_extensionless_shebang_script_like_php_cli() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = std::env::temp_dir().join(format!(
         "ripht-shebang-{}-{}",
         std::process::id(),
@@ -1837,9 +1811,8 @@ echo json_encode([
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
-        .expect("shebang script execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("shebang script execution failed");
     let canonical_script_path = std::fs::canonicalize(&script_path)
         .unwrap_or_else(|_| script_path.clone());
     let canonical_script_dir = canonical_script_path
@@ -1881,16 +1854,15 @@ echo json_encode([
 }
 
 fn web_request_does_not_populate_cli_argv_or_argc() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("cli_argv.php web execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("cli_argv.php web execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -1908,7 +1880,7 @@ fn web_request_does_not_populate_cli_argv_or_argc() {
 }
 
 fn stress_sequential_requests() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     for i in 0..1000 {
@@ -1917,8 +1889,7 @@ fn stress_sequential_requests() {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let result = php
-            .execute(exec)
+        let result = RiphtSapi::execute(exec)
             .unwrap_or_else(|_| panic!("request {} execution failed", i));
 
         assert_eq!(
@@ -1931,15 +1902,14 @@ fn stress_sequential_requests() {
 }
 
 fn stress_large_output() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("large_output.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("large output request execution failed");
 
     assert!(
@@ -1950,7 +1920,7 @@ fn stress_large_output() {
 }
 
 fn stress_mixed_methods() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
     let get_script = php_script_path("get_params.php");
     let post_script = php_script_path("post_form.php");
@@ -1962,11 +1932,9 @@ fn stress_mixed_methods() {
                 .build(&get_script)
                 .expect("failed to build GET WebRequest");
 
-            let result = php
-                .execute(exec)
-                .unwrap_or_else(|_| {
-                    panic!("GET request {} execution failed", i)
-                });
+            let result = RiphtSapi::execute(exec).unwrap_or_else(|_| {
+                panic!("GET request {} execution failed", i)
+            });
 
             assert_eq!(result.status_code(), 200);
         } else {
@@ -1977,11 +1945,9 @@ fn stress_mixed_methods() {
                 .build(&post_script)
                 .expect("failed to build POST WebRequest");
 
-            let result = php
-                .execute(exec)
-                .unwrap_or_else(|_| {
-                    panic!("POST request {} execution failed", i)
-                });
+            let result = RiphtSapi::execute(exec).unwrap_or_else(|_| {
+                panic!("POST request {} execution failed", i)
+            });
 
             assert_eq!(result.status_code(), 200);
         }
@@ -1989,7 +1955,7 @@ fn stress_mixed_methods() {
 }
 
 fn test_context_isolation_between_requests() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("server_vars.php");
 
     for i in 0..5 {
@@ -2000,8 +1966,7 @@ fn test_context_isolation_between_requests() {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let result = php
-            .execute(exec)
+        let result = RiphtSapi::execute(exec)
             .unwrap_or_else(|_| panic!("request {} execution failed", i));
 
         assert_eq!(result.status_code(), 200);
@@ -2019,7 +1984,7 @@ fn test_context_isolation_between_requests() {
 }
 
 fn test_cstring_pointer_validity_during_execution() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("post_form.php");
 
     let query_string = "foo=bar&baz=qux";
@@ -2031,15 +1996,14 @@ fn test_cstring_pointer_validity_during_execution() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("POST request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("POST request execution failed");
 
     assert_eq!(result.status_code(), 200);
 }
 
 fn test_post_data_bounds_with_real_script() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("large_input.php");
 
     let test_sizes = vec![0, 1, 100, 1024, 10 * 1024, 100 * 1024, 1024 * 1024];
@@ -2052,11 +2016,9 @@ fn test_post_data_bounds_with_real_script() {
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let result = php
-            .execute(exec)
-            .unwrap_or_else(|_| {
-                panic!("request with {} bytes execution failed", size)
-            });
+        let result = RiphtSapi::execute(exec).unwrap_or_else(|_| {
+            panic!("request with {} bytes execution failed", size)
+        });
 
         assert_eq!(result.status_code(), 200);
 
@@ -2082,15 +2044,14 @@ fn test_post_data_bounds_with_real_script() {
 /// version on every response. Asserted against a real response rather than the
 /// config, because the config only records the intent.
 fn responses_do_not_announce_the_php_version() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("headers.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
-    let result = php
-        .execute(exec)
-        .expect("headers.php request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("headers.php request execution failed");
 
     assert_eq!(
         result.header_val("X-Powered-By"),
@@ -2100,16 +2061,15 @@ fn responses_do_not_announce_the_php_version() {
 }
 
 fn test_header_parsing_with_real_php_headers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("headers.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("headers.php request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("headers.php request execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -2141,16 +2101,15 @@ fn test_header_parsing_with_real_php_headers() {
 }
 
 fn test_error_handling_with_errors_script() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("errors.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("errors.php request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("errors.php request execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -2175,7 +2134,7 @@ fn test_error_handling_with_errors_script() {
 }
 
 fn test_state_isolation_after_errors() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let bad_exec = WebRequest::get().build("/nonexistent/path.php");
@@ -2186,24 +2145,21 @@ fn test_state_isolation_after_errors() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let good_result = php
-        .execute(good_exec)
+    let good_result = RiphtSapi::execute(good_exec)
         .expect("request after error path should succeed");
 
     assert_eq!(good_result.status_code(), 200);
 }
 
 fn test_sapi_initializes() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
-    assert!(php.is_initialized());
+    assert!(RiphtSapi::is_initialized());
 
     let exec = CliRequest::new()
         .build(php_script_path("config_probe.php"))
         .expect("failed to build SAPI identity probe");
-    let result = php
-        .execute(exec)
-        .expect("SAPI identity probe failed");
+    let result = RiphtSapi::execute(exec).expect("SAPI identity probe failed");
 
     assert!(
         result
@@ -2222,26 +2178,26 @@ fn test_file_not_found() {
 }
 
 fn test_get_ini_display_errors() {
-    let php = RiphtSapi::instance();
-    let _ = php.set_ini("display_errors", "0");
+    RiphtSapi::start().expect("engine failed to start");
+    let _ = RiphtSapi::set_ini("display_errors", "0");
 
-    assert_eq!(php.get_ini("display_errors"), Some("0".into()));
+    assert_eq!(RiphtSapi::get_ini("display_errors"), Some("0".into()));
 }
 
 fn test_get_ini_nonexistent() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
-    let value = php.get_ini("this_ini_key_does_not_exist_12345");
+    let value = RiphtSapi::get_ini("this_ini_key_does_not_exist_12345");
     assert!(value.is_none(), "Non-existent INI should return None");
 }
 
 fn test_set_ini_and_get_ini() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
-    let result = php.set_ini("memory_limit", "256M");
+    let result = RiphtSapi::set_ini("memory_limit", "256M");
     assert!(result.is_ok(), "set_ini should succeed for valid INI key");
 
-    let value = php.get_ini("memory_limit");
+    let value = RiphtSapi::get_ini("memory_limit");
     assert!(value.is_some(), "memory_limit should be readable after set");
     assert_eq!(
         value.unwrap(),
@@ -2251,9 +2207,9 @@ fn test_set_ini_and_get_ini() {
 }
 
 fn test_set_ini_invalid_key() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
-    let result = php.set_ini("key\0with\0nulls", "value");
+    let result = RiphtSapi::set_ini("key\0with\0nulls", "value");
     assert!(
         result.is_err(),
         "set_ini should fail for key with null bytes"
@@ -2261,9 +2217,9 @@ fn test_set_ini_invalid_key() {
 }
 
 fn test_set_ini_invalid_value() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
-    let result = php.set_ini("memory_limit", "value\0with\0nulls");
+    let result = RiphtSapi::set_ini("memory_limit", "value\0with\0nulls");
     assert!(
         result.is_err(),
         "set_ini should fail for value with null bytes"
@@ -2271,10 +2227,10 @@ fn test_set_ini_invalid_value() {
 }
 
 fn test_execution_error_script_not_found() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
     let ctx = ExecutionContext::script("/nonexistent/path/to/script.php");
-    let result = php.execute(ctx);
+    let result = RiphtSapi::execute(ctx);
 
     assert!(
         result.is_err(),
@@ -2289,7 +2245,7 @@ fn test_execution_error_script_not_found() {
 }
 
 fn test_multipart_upload_basic() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("file_upload.php");
 
     let boundary = "boundary123";
@@ -2310,8 +2266,7 @@ test_value\r\n\
         .build(&script_path)
         .expect("failed to build multipart WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("multipart POST request execution failed");
     assert_eq!(result.status_code(), 200);
 
@@ -2329,7 +2284,7 @@ test_value\r\n\
 }
 
 fn test_multipart_upload_with_file() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("file_upload.php");
 
     let boundary = {
@@ -2365,9 +2320,8 @@ A test file\r\n\
         .build(&script_path)
         .expect("failed to build file upload WebRequest");
 
-    let result = php
-        .execute(exec)
-        .expect("file upload request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("file upload request execution failed");
     assert_eq!(result.status_code(), 200);
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
@@ -2405,7 +2359,7 @@ A test file\r\n\
 }
 
 fn test_multipart_upload_temp_file_creation() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("file_upload.php");
 
     let boundary = "boundary456";
@@ -2430,8 +2384,7 @@ Content-Type: text/plain\r\n\
         .build(&script_path)
         .expect("failed to build temp file upload WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("temp file upload request execution failed");
     assert_eq!(result.status_code(), 200);
 
@@ -2484,14 +2437,13 @@ Content-Type: text/plain\r\n\
 }
 
 fn test_session_basic() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("session.php");
 
     let exec1 = WebRequest::get()
         .build(&script_path)
         .expect("failed to build first session WebRequest");
-    let result1 = php
-        .execute(exec1)
+    let result1 = RiphtSapi::execute(exec1)
         .expect("first session request execution failed");
     assert_eq!(result1.status_code(), 200);
 
@@ -2532,8 +2484,7 @@ fn test_session_basic() {
             .with_raw_cookie_header(&cookie_val)
             .build(&script_path)
             .expect("failed to build second session WebRequest");
-        let result2 = php
-            .execute(exec2)
+        let result2 = RiphtSapi::execute(exec2)
             .expect("second session request execution failed");
 
         let body2 = result2.body_string();
@@ -2547,34 +2498,32 @@ fn test_session_basic() {
 }
 
 fn test_head_request_method() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let exec = WebRequest::head()
         .build(&script_path)
         .expect("failed to build HEAD WebRequest");
-    let result = php
-        .execute(exec)
-        .expect("HEAD request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("HEAD request execution failed");
 
     assert_eq!(result.status_code(), 200);
 }
 
 fn test_options_request_method() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let exec = WebRequest::options()
         .build(&script_path)
         .expect("failed to build OPTIONS WebRequest");
-    let result = php
-        .execute(exec)
-        .expect("OPTIONS request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("OPTIONS request execution failed");
     assert_eq!(result.status_code(), 200);
 }
 
 fn test_streaming_sse_output() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("streaming.php");
 
     let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
@@ -2583,14 +2532,13 @@ fn test_streaming_sse_output() {
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build streaming WebRequest");
-    let result = php
-        .execute_streaming(exec, move |chunk| {
-            chunks_clone
-                .lock()
-                .unwrap()
-                .push(chunk.to_vec());
-        })
-        .expect("SSE streaming request execution failed");
+    let result = RiphtSapi::execute_streaming(exec, move |chunk| {
+        chunks_clone
+            .lock()
+            .unwrap()
+            .push(chunk.to_vec());
+    })
+    .expect("SSE streaming request execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -2626,28 +2574,26 @@ fn test_streaming_sse_output() {
 }
 
 fn exit_status_reports_php_exit_code() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
 
     let exec = WebRequest::get()
         .with_uri("/shutdown_behavior.php?action=exit_code")
         .build(&script_path)
         .expect("failed to build exit-code WebRequest");
-    let result = php
-        .execute(exec)
-        .expect("exit-code request execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("exit-code request execution failed");
 
     assert_eq!(result.status_code(), 200);
     assert_eq!(result.exit_status(), 42);
 }
 
 fn exit_status_reports_shutdown_exit_code() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let marker_path = sidecar_path("buffered-shutdown-exit");
     let _ = std::fs::remove_file(&marker_path);
 
-    let result = php
-        .execute(shutdown_exit_request(&marker_path, 77))
+    let result = RiphtSapi::execute(shutdown_exit_request(&marker_path, 77))
         .expect("shutdown-exit request execution failed");
 
     assert_eq!(result.status_code(), 200);
@@ -2663,14 +2609,12 @@ fn exit_status_reports_shutdown_exit_code() {
 }
 
 fn streaming_exit_status_reports_shutdown_exit_code() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let marker_path = sidecar_path("streaming-shutdown-exit");
     let _ = std::fs::remove_file(&marker_path);
 
-    let (result, body) = execute_streaming_collect(
-        &php,
-        shutdown_exit_request(&marker_path, 78),
-    );
+    let (result, body) =
+        execute_streaming_collect(shutdown_exit_request(&marker_path, 78));
 
     assert_eq!(result.status_code(), 200);
     assert_eq!(result.exit_status(), 78);
@@ -2685,17 +2629,16 @@ fn streaming_exit_status_reports_shutdown_exit_code() {
 }
 
 fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let marker_path = sidecar_path("sink-shutdown-exit");
     let _ = std::fs::remove_file(&marker_path);
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
-    let report = php
-        .execute_with_sink(
-            shutdown_exit_request(&marker_path, 79),
-            RecordingSink::new(Arc::clone(&events)),
-        )
-        .expect("shutdown-exit sink request execution failed");
+    let report = RiphtSapi::execute_with_sink(
+        shutdown_exit_request(&marker_path, 79),
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("shutdown-exit sink request execution failed");
 
     assert_eq!(report.status_code, 200);
     assert_eq!(report.exit_status, 79);
@@ -2726,19 +2669,18 @@ fn execute_with_sink_reports_shutdown_exit_as_php_failure() {
 }
 
 fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let marker_path = sidecar_path("hooks-shutdown-exit");
     let _ = std::fs::remove_file(&marker_path);
     let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
 
-    let result = php
-        .execute_with_hooks(
-            shutdown_exit_request(&marker_path, 80),
-            ScriptStatusHooks {
-                statuses: Arc::clone(&statuses),
-            },
-        )
-        .expect("shutdown-exit hooks request execution failed");
+    let result = RiphtSapi::execute_with_hooks(
+        shutdown_exit_request(&marker_path, 80),
+        ScriptStatusHooks {
+            statuses: Arc::clone(&statuses),
+        },
+    )
+    .expect("shutdown-exit hooks request execution failed");
 
     assert_eq!(result.status_code(), 200);
     assert_eq!(result.exit_status(), 80);
@@ -2754,7 +2696,7 @@ fn execute_with_hooks_reports_shutdown_exit_in_final_result() {
 }
 
 fn execute_with_hooks_reports_fatal_script_failure() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
     let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
 
@@ -2762,14 +2704,13 @@ fn execute_with_hooks_reports_fatal_script_failure() {
         .with_uri("/shutdown_behavior.php?action=fatal")
         .build(&script_path)
         .expect("failed to build fatal hooks WebRequest");
-    let result = php
-        .execute_with_hooks(
-            exec,
-            ScriptStatusHooks {
-                statuses: Arc::clone(&statuses),
-            },
-        )
-        .expect("fatal hooks request execution failed");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        ScriptStatusHooks {
+            statuses: Arc::clone(&statuses),
+        },
+    )
+    .expect("fatal hooks request execution failed");
 
     assert_eq!(result.status_code(), 200);
     assert_ne!(result.exit_status(), 0);
@@ -2777,7 +2718,7 @@ fn execute_with_hooks_reports_fatal_script_failure() {
 }
 
 fn streaming_exit_status_reports_php_fatal_error() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
     let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
     let captured_chunks = Arc::clone(&chunks);
@@ -2786,14 +2727,13 @@ fn streaming_exit_status_reports_php_fatal_error() {
         .with_uri("/shutdown_behavior.php?action=fatal")
         .build(&script_path)
         .expect("failed to build fatal streaming WebRequest");
-    let result = php
-        .execute_streaming(exec, move |chunk| {
-            captured_chunks
-                .lock()
-                .unwrap()
-                .push(chunk.to_vec());
-        })
-        .expect("fatal streaming request execution failed");
+    let result = RiphtSapi::execute_streaming(exec, move |chunk| {
+        captured_chunks
+            .lock()
+            .unwrap()
+            .push(chunk.to_vec());
+    })
+    .expect("fatal streaming request execution failed");
 
     assert_eq!(result.status_code(), 200);
     assert_ne!(result.exit_status(), 0);
@@ -2812,7 +2752,7 @@ fn streaming_exit_status_reports_php_fatal_error() {
 }
 
 fn execute_with_sink_reports_php_failure_for_fatal_error() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
     let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
 
@@ -2820,9 +2760,11 @@ fn execute_with_sink_reports_php_failure_for_fatal_error() {
         .with_uri("/shutdown_behavior.php?action=fatal")
         .build(&script_path)
         .expect("failed to build fatal sink WebRequest");
-    let report = php
-        .execute_with_sink(exec, RecordingSink::new(Arc::clone(&events)))
-        .expect("fatal sink request execution failed");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("fatal sink request execution failed");
 
     assert_eq!(report.status_code, 200);
     assert_ne!(report.exit_status, 0);
@@ -2848,7 +2790,7 @@ fn execute_with_sink_reports_php_failure_for_fatal_error() {
 }
 
 fn test_streaming_large_output() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("large_output.php");
 
     let chunks = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
@@ -2857,14 +2799,13 @@ fn test_streaming_large_output() {
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build large output streaming WebRequest");
-    let result = php
-        .execute_streaming(exec, move |chunk| {
-            chunks_clone
-                .lock()
-                .unwrap()
-                .push(chunk.to_vec());
-        })
-        .expect("large output streaming request execution failed");
+    let result = RiphtSapi::execute_streaming(exec, move |chunk| {
+        chunks_clone
+            .lock()
+            .unwrap()
+            .push(chunk.to_vec());
+    })
+    .expect("large output streaming request execution failed");
 
     assert_eq!(result.status_code(), 200);
 
@@ -2894,8 +2835,7 @@ fn test_streaming_large_output() {
     let exec2 = WebRequest::get()
         .build(&script_path)
         .expect("failed to build non-streaming WebRequest");
-    let result2 = php
-        .execute(exec2)
+    let result2 = RiphtSapi::execute(exec2)
         .expect("non-streaming large output request execution failed");
     assert!(
         result2.body().len() >= 1024 * 1024,
@@ -2909,7 +2849,7 @@ fn test_streaming_large_output() {
 // access to internal FFI types.
 
 fn test_header_edge_cases_duplicate_set_cookie_headers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("header_edge_cases.php");
 
     let exec = WebRequest::get()
@@ -2917,8 +2857,7 @@ fn test_header_edge_cases_duplicate_set_cookie_headers() {
         .build(&script_path)
         .expect("failed to build header edge cases WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("header edge cases (duplicate) request execution failed");
 
     let set_cookies = result.header_vals("Set-Cookie");
@@ -2947,7 +2886,7 @@ fn test_header_edge_cases_duplicate_set_cookie_headers() {
 }
 
 fn test_header_edge_cases_header_remove() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("header_edge_cases.php");
 
     let exec = WebRequest::get()
@@ -2955,8 +2894,7 @@ fn test_header_edge_cases_header_remove() {
         .build(&script_path)
         .expect("failed to build header remove WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("header edge cases (remove) request execution failed");
 
     assert!(
@@ -2974,7 +2912,7 @@ fn test_header_edge_cases_header_remove() {
 }
 
 fn test_status_codes_and_redirect_location_header() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
 
     let status_script = php_script_path("status_codes.php");
     let exec_201 = WebRequest::get()
@@ -2982,8 +2920,7 @@ fn test_status_codes_and_redirect_location_header() {
         .build(&status_script)
         .expect("failed to build status 201 WebRequest");
 
-    let result_201 = php
-        .execute(exec_201)
+    let result_201 = RiphtSapi::execute(exec_201)
         .expect("status_codes.php (201) request execution failed");
     assert_eq!(result_201.status_code(), 201);
 
@@ -2992,8 +2929,7 @@ fn test_status_codes_and_redirect_location_header() {
         .build(&status_script)
         .expect("failed to build status 307 WebRequest");
 
-    let result_307 = php
-        .execute(exec_307)
+    let result_307 = RiphtSapi::execute(exec_307)
         .expect("status_codes.php (307) request execution failed");
     assert_eq!(result_307.status_code(), 307);
 
@@ -3003,8 +2939,7 @@ fn test_status_codes_and_redirect_location_header() {
         .build(&redirect_script)
         .expect("failed to build redirect WebRequest");
 
-    let result_redirect = php
-        .execute(exec_redirect)
+    let result_redirect = RiphtSapi::execute(exec_redirect)
         .expect("redirect_handling.php request execution failed");
 
     assert_eq!(result_redirect.status_code(), 301);
@@ -3020,15 +2955,14 @@ fn test_status_codes_and_redirect_location_header() {
 }
 
 fn test_binary_output_byte_integrity() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("binary_output.php");
 
     let exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build binary output WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("binary output request execution failed");
 
     assert_eq!(result.body().len(), 256, "Expected 256 bytes");
@@ -3038,7 +2972,7 @@ fn test_binary_output_byte_integrity() {
 }
 
 fn test_webrequest_shaping_via_superglobals() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("superglobals.php");
 
     let body = b"raw-body-123".to_vec();
@@ -3056,8 +2990,7 @@ fn test_webrequest_shaping_via_superglobals() {
         .build(&script_path)
         .expect("failed to build superglobals WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("superglobals.php request execution failed");
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
@@ -3082,7 +3015,7 @@ fn test_webrequest_shaping_via_superglobals() {
 }
 
 fn execute_with_hooks_calls_output_once_with_final_body() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
     let outputs = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
 
@@ -3090,15 +3023,14 @@ fn execute_with_hooks_calls_output_once_with_final_body() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute_with_hooks(
-            exec,
-            OutputCaptureHooks {
-                outputs: Arc::clone(&outputs),
-                action: OutputAction::Continue,
-            },
-        )
-        .expect("execute_with_hooks() failed");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        OutputCaptureHooks {
+            outputs: Arc::clone(&outputs),
+            action: OutputAction::Continue,
+        },
+    )
+    .expect("execute_with_hooks() failed");
 
     let outputs = outputs.lock().unwrap();
     assert_eq!(outputs.len(), 1);
@@ -3111,7 +3043,7 @@ fn execute_with_hooks_calls_output_once_with_final_body() {
 }
 
 fn execute_with_hooks_observes_php_flush_once() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
     let flushes = Arc::new(std::sync::Mutex::new(0));
 
@@ -3119,21 +3051,20 @@ fn execute_with_hooks_observes_php_flush_once() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute_with_hooks(
-            exec,
-            FlushCaptureHooks {
-                flushes: Arc::clone(&flushes),
-            },
-        )
-        .expect("execute_with_hooks() failed");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        FlushCaptureHooks {
+            flushes: Arc::clone(&flushes),
+        },
+    )
+    .expect("execute_with_hooks() failed");
 
     assert_eq!(result.body(), b"alphaomega");
     assert_eq!(*flushes.lock().unwrap(), 1);
 }
 
 fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("fastcgi_finish_late_output.php");
     let marker_path = sidecar_path("hooks-late-output");
     let _ = std::fs::remove_file(&marker_path);
@@ -3149,15 +3080,14 @@ fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute_with_hooks(
-            exec,
-            OutputCaptureHooks {
-                outputs: Arc::clone(&outputs),
-                action: OutputAction::Done,
-            },
-        )
-        .expect("execute_with_hooks() failed");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        OutputCaptureHooks {
+            outputs: Arc::clone(&outputs),
+            action: OutputAction::Done,
+        },
+    )
+    .expect("execute_with_hooks() failed");
 
     assert!(result.body().is_empty());
     assert!(
@@ -3191,7 +3121,7 @@ fn execute_with_hooks_fastcgi_finish_discards_late_output_and_headers() {
 }
 
 fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path =
         php_script_path("fastcgi_finish_final_output_handler.php");
     let marker_path = sidecar_path("hooks-final-output-handler");
@@ -3208,15 +3138,14 @@ fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
         .build(&script_path)
         .expect("failed to build WebRequest");
 
-    let result = php
-        .execute_with_hooks(
-            exec,
-            OutputCaptureHooks {
-                outputs: Arc::clone(&outputs),
-                action: OutputAction::Continue,
-            },
-        )
-        .expect("execute_with_hooks() failed");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        OutputCaptureHooks {
+            outputs: Arc::clone(&outputs),
+            action: OutputAction::Continue,
+        },
+    )
+    .expect("execute_with_hooks() failed");
 
     let outputs = outputs.lock().unwrap();
     assert_eq!(outputs.len(), 1);
@@ -3236,7 +3165,7 @@ fn execute_with_hooks_fastcgi_finish_finalizes_output_handlers() {
 }
 
 fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("headers.php");
 
     struct FilterAndCaptureHooks {
@@ -3263,14 +3192,13 @@ fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
         .build(&script_path)
         .expect("failed to build hooks test WebRequest");
 
-    let result = php
-        .execute_with_hooks(
-            exec,
-            FilterAndCaptureHooks {
-                captured: Arc::clone(&captured),
-            },
-        )
-        .expect("execute_with_hooks() failed");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        FilterAndCaptureHooks {
+            captured: Arc::clone(&captured),
+        },
+    )
+    .expect("execute_with_hooks() failed");
 
     assert!(
         result.body().is_empty(),
@@ -3302,7 +3230,7 @@ fn test_execute_with_hooks_can_filter_headers_and_handle_output() {
 }
 
 fn test_env_vars_visible_via_getenv() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("env_vars.php");
 
     let exec = WebRequest::get()
@@ -3310,8 +3238,7 @@ fn test_env_vars_visible_via_getenv() {
         .build(&script_path)
         .expect("failed to build env vars WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("env_vars.php request execution failed");
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
@@ -3322,14 +3249,13 @@ fn test_env_vars_visible_via_getenv() {
 }
 
 fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("ini_overrides.php");
 
     let base_exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build baseline INI WebRequest");
-    let base_result = php
-        .execute(base_exec)
+    let base_result = RiphtSapi::execute(base_exec)
         .expect("ini_overrides.php baseline request execution failed");
 
     let base_json: serde_json::Value =
@@ -3353,8 +3279,7 @@ fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
         .build(&script_path)
         .expect("failed to build INI override WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("ini_overrides.php override request execution failed");
 
     let json: serde_json::Value = serde_json::from_slice(&result.body())
@@ -3378,8 +3303,7 @@ fn test_request_scoped_ini_overrides_apply_and_do_not_leak() {
     let after_exec = WebRequest::get()
         .build(&script_path)
         .expect("failed to build follow-up INI WebRequest");
-    let after_result = php
-        .execute(after_exec)
+    let after_result = RiphtSapi::execute(after_exec)
         .expect("ini_overrides.php follow-up request execution failed");
 
     let after_json: serde_json::Value =
@@ -3404,7 +3328,7 @@ fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
         }
     }
 
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let exec = WebRequest::get()
@@ -3417,7 +3341,7 @@ fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
     // the unwind path.
     let unwound =
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _ = php.execute_with_hooks(exec, PanickingStartHooks);
+            let _ = RiphtSapi::execute_with_hooks(exec, PanickingStartHooks);
         }));
     assert!(
         unwound.is_err(),
@@ -3428,8 +3352,7 @@ fn host_hook_panic_unwinds_to_caller_and_engine_recovers() {
         .build(&script_path)
         .expect("failed to build follow-up WebRequest");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("engine should execute normally after a host hook panic");
     assert!(
         result
@@ -3453,7 +3376,7 @@ fn php_driven_flush_hook_panic_is_contained_and_recorded() {
         }
     }
 
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("sink_events.php");
 
     let exec = WebRequest::get()
@@ -3463,8 +3386,7 @@ fn php_driven_flush_hook_panic_is_contained_and_recorded() {
     // `flush()` in the script drives PHP back into the SAPI flush callback,
     // so the panic is contained at that boundary instead of unwinding, and
     // the request runs to completion.
-    let result = php
-        .execute_with_hooks(exec, PanickingFlushHooks)
+    let result = RiphtSapi::execute_with_hooks(exec, PanickingFlushHooks)
         .expect("request should complete despite the on_flush panic");
 
     assert_eq!(result.body(), b"alphaomega");
@@ -3509,7 +3431,7 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
         }
     }
 
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
     let exec = WebRequest::get()
@@ -3518,9 +3440,11 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
 
     // The sink's write runs inside the SAPI unbuffered-write callback, so
     // the panic is contained at that boundary and the request completes.
-    let report = php
-        .execute_with_sink(exec, PanickingWriteSink { finished: false })
-        .expect("request should complete despite the sink write panic");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        PanickingWriteSink { finished: false },
+    )
+    .expect("request should complete despite the sink write panic");
 
     assert!(
         report
@@ -3539,15 +3463,14 @@ fn sink_write_panic_is_contained_and_recorded_on_report() {
 /// module can leave startup reporting success while everything registered from
 /// MINIT silently never works. Ask PHP directly instead.
 fn module_entry_is_registered_with_the_engine() {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("module_registered.php");
 
     let exec = CliRequest::new()
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
+    let result = RiphtSapi::execute(exec)
         .expect("module_registered.php execution failed");
 
     assert_eq!(result.status_code(), 200);

@@ -34,12 +34,10 @@ fn php_script(name: &str) -> PathBuf {
 fn recursively_panicking_callback_payload_is_abandoned_and_php_continues() {
     PAYLOAD_DROPS.store(0, Ordering::Relaxed);
 
-    let php = RiphtSapi::instance();
     let request = WebRequest::get()
         .build(php_script("sink_events.php"))
         .expect("valid flush request");
-    let result = php
-        .execute_with_hooks(request, RecursivePanicHooks)
+    let result = RiphtSapi::execute_with_hooks(request, RecursivePanicHooks)
         .expect("PHP execution after callback panic");
 
     assert_eq!(result.body(), b"alphaomega");
@@ -49,9 +47,8 @@ fn recursively_panicking_callback_payload_is_abandoned_and_php_continues() {
     let recovery = WebRequest::get()
         .build(php_script("hello.php"))
         .expect("valid recovery request");
-    let recovery = php
-        .execute(recovery)
-        .expect("PHP recovery execution");
+    let recovery =
+        RiphtSapi::execute(recovery).expect("PHP recovery execution");
 
     assert!(
         recovery

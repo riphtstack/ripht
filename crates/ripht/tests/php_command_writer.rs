@@ -23,13 +23,13 @@ impl Write for RefusingWriter {
 
 #[test]
 fn writer_failure_is_typed_and_the_engine_finishes_the_request() {
-    let engine = Engine::configure(
+    Engine::configure(
         SapiConfig::new()
             .sapi_name("cli")
             .pretty_name("Command Line Interface"),
     )
-    .map(|()| Engine::instance())
     .expect("configure PHP CLI engine");
+    Engine::start().expect("start PHP CLI engine");
     let cwd = std::env::current_dir().expect("working directory");
     let action = CommandAction::Inline {
         code: "echo 'first'; flush(); echo 'second';".into(),
@@ -38,7 +38,7 @@ fn writer_failure_is_typed_and_the_engine_finishes_the_request() {
     let prepared = action.prepare(&cwd).expect("prepare inline command");
 
     assert!(matches!(
-        prepared.execute_to_writer(&engine, RefusingWriter),
+        prepared.execute_to_writer(RefusingWriter),
         Err(CommandExecutionError::Output(error))
             if error.kind() == io::ErrorKind::BrokenPipe
     ));
@@ -50,7 +50,7 @@ fn writer_failure_is_typed_and_the_engine_finishes_the_request() {
     .prepare(&cwd)
     .expect("prepare next command");
     let result = next
-        .execute_to_writer(&engine, io::sink())
+        .execute_to_writer(io::sink())
         .expect("subsequent execution works");
     assert_eq!(result.exit_status(), 0);
 }

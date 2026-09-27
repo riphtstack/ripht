@@ -130,7 +130,7 @@ fn execute_ripht_cli(case: &GauntletCase) -> RuntimeResult {
         }
     };
 
-    match RiphtSapi::instance().execute(ctx) {
+    match RiphtSapi::execute(ctx) {
         Ok(result) => RuntimeResult {
             runtime: "ripht".to_string(),
             mode: RuntimeMode::RiphtBuffered,

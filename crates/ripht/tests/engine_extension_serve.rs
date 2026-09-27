@@ -475,7 +475,7 @@ async fn reports_an_occupied_port_as_a_host_failure(
 ///
 /// The worker binary is this executable, and the application environment
 /// selects the colliding extension set. PHP refuses the additional-function
-/// table when it holds a taken name, so `RiphtSapi::try_instance` returns
+/// table when it holds a taken name, so `RiphtSapi::start` returns
 /// `SapiError::NativeFunctionCollision`, and the worker exits before it announces
 /// readiness. The pool's startup timeout is longer than
 /// `COLLIDING_START_BOUND`, so a `start` that returns inside the bound noticed

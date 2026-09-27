@@ -118,8 +118,8 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
             .function_tracing(trace_observer_requested()),
     )?;
     PhpWorker::new(|_init: TestInit| {
+        RiphtSapi::start().expect("engine failed to start");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine {
-            sapi: RiphtSapi::instance(),
             runtime: WorkerRuntimeIdentity::try_new("fixture:php-trace", "fixture", Vec::new())?,
         })
     })

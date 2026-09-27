@@ -111,6 +111,20 @@
   byte-identical with an unchanged exported-symbol set. A raw string delimited
   by `r#"` ends at the byte sequence `"#`, which C code containing it would
   have closed silently.
+- **`RiphtSapi` is now a namespace, not a handle.** Execution, INI, and trace
+  operations are associated functions (`RiphtSapi::execute(ctx)`,
+  `RiphtSapi::set_ini(…)`, …) rather than methods on a minted value. The
+  execution methods and `RiphtSapi::executor()` start the engine on demand; the
+  INI and trace methods require a prior `RiphtSapi::start()` and report
+  `NotInitialized` (or `None` for `get_ini`) otherwise. `Executor` no longer
+  carries a lifetime parameter.
+
+### Removed
+- **`RiphtSapi::instance()`, `RiphtSapi::try_instance()`, and
+  `RiphtSapi::try_instance_with_isolated_ini()`** — replaced by
+  `RiphtSapi::start()` and `RiphtSapi::start_with_isolated_ini()`, which return
+  `Result<(), SapiError>` instead of a handle. Configure with
+  `RiphtSapi::configure(…)?` (unchanged), then `RiphtSapi::start()?`.
 
 ### Fixed
 - **A native function whose name is already a PHP function (built-in or

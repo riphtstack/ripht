@@ -4,7 +4,7 @@
 //! startup: the SAPI name (`php_sapi_name()`), pretty name, `SERVER_SOFTWARE`,
 //! module-level INI entries, and `php.ini` discovery behavior. Apply it via
 //! [`super::RiphtSapi::configure`] before the first
-//! [`super::RiphtSapi::instance`] call. The defaults below are live at
+//! [`super::RiphtSapi::start`] call. The defaults below are live at
 //! module startup.
 
 use std::collections::HashSet;
@@ -84,7 +84,7 @@ pub fn validate_ini_directive(
 
 /// SAPI identity and PHP startup configuration.
 ///
-/// Apply before the first [`super::RiphtSapi::instance()`] call via
+/// Apply before the first [`super::RiphtSapi::start()`] call via
 /// [`super::RiphtSapi::configure()`]. Everything here is read once at
 /// engine startup; INI entries are parsed at the end of module startup
 /// and override any discovered `php.ini`. Omitting configuration keeps
@@ -116,7 +116,7 @@ pub fn validate_ini_directive(
 ///         .ini_entry("memory_limit", "256M")
 ///         .ignore_php_ini(true),
 /// )
-/// .expect("configure before first instance()");
+/// .expect("configure before first start()");
 /// ```
 ///
 /// Native function registration lives behind the explicit
@@ -291,11 +291,11 @@ impl SapiConfig {
 
     /// Registers the per-function tracer when the engine starts.
     ///
-    /// Must be set before the first [`RiphtSapi::instance`] call, because the
+    /// Must be set before the first [`RiphtSapi::start`] call, because the
     /// registration window is a module MINIT inside `php_module_startup`. A
     /// process that starts without it cannot gain it later.
     ///
-    /// [`RiphtSapi::instance`]: crate::RiphtSapi::instance
+    /// [`RiphtSapi::start`]: crate::RiphtSapi::start
     #[must_use]
     pub fn function_tracing(mut self, enabled: bool) -> Self {
         self.function_tracing = enabled;

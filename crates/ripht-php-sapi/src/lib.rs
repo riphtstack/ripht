@@ -11,16 +11,22 @@
 //! ```no_run
 //! use ripht_php_sapi::{RiphtSapi, WebRequest};
 //!
-//! let php = RiphtSapi::instance();
+//! RiphtSapi::start().expect("start the PHP engine");
 //!
 //! let request = WebRequest::get()
 //!     .with_uri("/api/users?id=42")
 //!     .build("/var/www/index.php")
 //!     .expect("valid request");
 //!
-//! let result = php.execute(request).expect("execution");
+//! let result = RiphtSapi::execute(request).expect("execution");
 //! println!("{}: {}", result.status_code(), result.body_string());
 //! ```
+//!
+//! Execution starts the engine on demand, so the simple path above needs no
+//! explicit boot. Lifecycle operations — [`SapiConfig`] via
+//! [`RiphtSapi::configure`], INI, and tracing — do not: configure before the
+//! first start, then `RiphtSapi::start()?`, then set INI or trace patterns.
+//! See [`RiphtSapi`] for the full contract.
 //!
 //! Building the crate needs a static PHP prefix
 //! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
@@ -77,13 +83,13 @@
 //! the registration window is a module MINIT inside `php_module_startup`, so a
 //! process that starts without the capability cannot gain it later, and
 //! declining to register is the only genuinely free option. Configure it before
-//! the first [`RiphtSapi::instance`] call:
+//! the first [`RiphtSapi::start`] call:
 //!
 //! ```no_run
 //! use ripht_php_sapi::{RiphtSapi, SapiConfig};
 //!
 //! RiphtSapi::configure(SapiConfig::new().function_tracing(true))?;
-//! let php = RiphtSapi::try_instance()?;
+//! RiphtSapi::start()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
@@ -98,8 +104,8 @@
 //! ```no_run
 //! use ripht_php_sapi::{RiphtSapi, TracePatterns};
 //!
-//! let php = RiphtSapi::try_instance()?;
-//! php.set_trace_patterns(
+//! RiphtSapi::start()?;
+//! RiphtSapi::set_trace_patterns(
 //!     &TracePatterns::new()
 //!         .include("App\\*")
 //!         .include("Illuminate\\Database\\*")
@@ -130,7 +136,7 @@
 //!         .function_tracing(true)
 //!         .automatic_trace_sessions(false),
 //! )?;
-//! let _php = RiphtSapi::try_instance()?;
+//! RiphtSapi::start()?;
 //!
 //! # unsafe extern "C" fn host_request(
 //! #     execute_data: *mut std::ffi::c_void,

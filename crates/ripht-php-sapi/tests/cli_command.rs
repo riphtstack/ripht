@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 
 use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
-fn engine() -> RiphtSapi {
+fn engine() {
     static CONFIGURED: OnceLock<()> = OnceLock::new();
     CONFIGURED.get_or_init(|| {
         RiphtSapi::configure(
@@ -21,7 +21,7 @@ fn engine() -> RiphtSapi {
         .expect("CLI configuration must be valid");
     });
 
-    RiphtSapi::try_instance().expect("PHP must initialize")
+    RiphtSapi::start().expect("PHP must initialize");
 }
 
 struct StdinReplacement {
@@ -85,50 +85,49 @@ fn descriptors() -> BTreeSet<i32> {
 
 #[test]
 fn native_cli_modes_use_real_php_sources() {
-    let php = engine();
+    engine();
 
-    let inline = php
-        .execute_cli(
-            CliRequest::new()
-                .with_arg(vec![0xff, 0x80])
-                .build_inline(
-                    b"echo __FILE__, '|', $argv[0], '|', bin2hex($argv[1]);"
-                        .to_vec(),
-                ),
-        )
-        .expect("inline command must execute");
+    let inline = RiphtSapi::execute_cli(
+        CliRequest::new()
+            .with_arg(vec![0xff, 0x80])
+            .build_inline(
+                b"echo __FILE__, '|', $argv[0], '|', bin2hex($argv[1]);"
+                    .to_vec(),
+            ),
+    )
+    .expect("inline command must execute");
     assert_eq!(inline.exit_status(), 0);
     assert_eq!(inline.body(), b"Command line code|Standard input code|ff80");
 
     let chunks = Rc::new(RefCell::new(Vec::new()));
     let captured = Rc::clone(&chunks);
-    let streaming = php
-        .execute_cli_streaming(
-            CliRequest::new()
-                .build_inline(b"echo 'one'; flush(); echo 'two';".to_vec()),
-            move |bytes| {
-                captured
-                    .borrow_mut()
-                    .extend_from_slice(bytes)
-            },
-        )
-        .expect("streaming command must execute");
+    let streaming = RiphtSapi::execute_cli_streaming(
+        CliRequest::new()
+            .build_inline(b"echo 'one'; flush(); echo 'two';".to_vec()),
+        move |bytes| {
+            captured
+                .borrow_mut()
+                .extend_from_slice(bytes)
+        },
+    )
+    .expect("streaming command must execute");
     assert_eq!(streaming.exit_status(), 0);
     assert!(streaming.body().is_empty());
     assert_eq!(&*chunks.borrow(), b"onetwo");
 
-    let exited = php
-        .execute_cli(CliRequest::new().build_inline(b"exit(42);".to_vec()))
-        .expect("PHP exit is an execution result");
+    let exited = RiphtSapi::execute_cli(
+        CliRequest::new().build_inline(b"exit(42);".to_vec()),
+    )
+    .expect("PHP exit is an execution result");
     assert_eq!(exited.exit_status(), 42);
 
-    let syntax_error = php
-        .execute_cli(CliRequest::new().build_inline(b"echo (".to_vec()))
-        .expect("PHP syntax error is an execution result");
+    let syntax_error = RiphtSapi::execute_cli(
+        CliRequest::new().build_inline(b"echo (".to_vec()),
+    )
+    .expect("PHP syntax error is an execution result");
     assert_eq!(syntax_error.exit_status(), 255);
 
-    let info = php
-        .execute_cli(CliRequest::new().build_info())
+    let info = RiphtSapi::execute_cli(CliRequest::new().build_info())
         .expect("info command must execute");
     assert_eq!(info.exit_status(), 0);
     assert!(
@@ -136,8 +135,7 @@ fn native_cli_modes_use_real_php_sources() {
             .contains("PHP Version")
     );
 
-    let modules = php
-        .execute_cli(CliRequest::new().build_modules())
+    let modules = RiphtSapi::execute_cli(CliRequest::new().build_modules())
         .expect("modules command must execute");
     assert_eq!(modules.exit_status(), 0);
     assert!(
@@ -153,27 +151,25 @@ fn native_cli_modes_use_real_php_sources() {
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/hello.php");
-    let lint = php
-        .execute_cli(
-            CliRequest::new()
-                .build_lint(&path)
-                .expect("lint fixture must exist"),
-        )
-        .expect("lint command must execute");
+    let lint = RiphtSapi::execute_cli(
+        CliRequest::new()
+            .build_lint(&path)
+            .expect("lint fixture must exist"),
+    )
+    .expect("lint command must execute");
     assert_eq!(lint.exit_status(), 0);
     assert!(
         lint.body_string()
             .contains("No syntax errors detected in")
     );
 
-    stdin_source_and_lint_preserve_host_descriptor(&php);
+    stdin_source_and_lint_preserve_host_descriptor();
 }
 
-fn stdin_source_and_lint_preserve_host_descriptor(php: &RiphtSapi) {
+fn stdin_source_and_lint_preserve_host_descriptor() {
     {
         let _stdin = StdinReplacement::with_source(b"<?php echo \"\xff\";");
-        let result = php
-            .execute_cli(CliRequest::new().build_stdin())
+        let result = RiphtSapi::execute_cli(CliRequest::new().build_stdin())
             .expect("stdin source must execute");
         assert_eq!(result.exit_status(), 0);
         assert_eq!(result.body(), [0xff]);
@@ -185,8 +181,7 @@ fn stdin_source_and_lint_preserve_host_descriptor(php: &RiphtSapi) {
     let before = descriptors();
     for _ in 0..12 {
         let _stdin = StdinReplacement::with_source(b"<?php echo 'ok';");
-        let result = php
-            .execute_cli(CliRequest::new().build_stdin())
+        let result = RiphtSapi::execute_cli(CliRequest::new().build_stdin())
             .expect("repeated stdin source must execute");
         assert_eq!(result.body(), b"ok");
     }
@@ -194,8 +189,7 @@ fn stdin_source_and_lint_preserve_host_descriptor(php: &RiphtSapi) {
 
     {
         let _stdin = StdinReplacement::with_source(b"<?php function () {");
-        let lint = php
-            .execute_cli(CliRequest::new().build_lint_stdin())
+        let lint = RiphtSapi::execute_cli(CliRequest::new().build_lint_stdin())
             .expect("syntax failure is a PHP result");
         assert_eq!(lint.exit_status(), 255);
         assert!(

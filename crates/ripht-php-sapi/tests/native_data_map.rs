@@ -89,18 +89,16 @@ fn native_functions() -> &'static [Function] {
 #[test]
 fn exact_stdclass_maps_roundtrip_and_unsupported_values_are_refused() {
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
+        .expect("configure must precede the first start() in this binary");
 
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_data_map.php");
     let exec = CliRequest::new()
         .build(&script_path)
         .expect("failed to build CLI request");
 
-    let result = php
-        .execute(exec)
-        .expect("native_data_map.php execution failed");
+    let result =
+        RiphtSapi::execute(exec).expect("native_data_map.php execution failed");
     assert_eq!(result.status_code(), 200);
 
     let body = result.body_string();

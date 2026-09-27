@@ -2,7 +2,7 @@
 //! inside a native.
 //!
 //! Its own test binary with one `#[test]`: registering host natives requires
-//! `SapiConfig` before the first `instance()`, and PHP boots once per process.
+//! `SapiConfig` before the first `start()`, and PHP boots once per process.
 //!
 //! The timer cases park a native, which is the one thing that can kill this
 //! process: once `max_execution_time` plus `hard_timeout` (default 2 s) have
@@ -305,7 +305,6 @@ fn script(name: &str) -> PathBuf {
 
 /// One request through the options path: the parsed body and the report.
 fn run(
-    php: &RiphtSapi,
     script_name: &str,
     max_execution_time: Option<&str>,
     options: ExecutionOptions,
@@ -318,15 +317,14 @@ fn run(
 
     let sink = CollectingSink::default();
     let body = Arc::clone(&sink.body);
-    let report = php
-        .execute_with_sink_and_options(
-            request
-                .build(script(script_name))
-                .expect("valid request"),
-            sink,
-            options,
-        )
-        .expect("execution");
+    let report = RiphtSapi::execute_with_sink_and_options(
+        request
+            .build(script(script_name))
+            .expect("valid request"),
+        sink,
+        options,
+    )
+    .expect("execution");
     let bytes = body
         .lock()
         .expect("body lock")
@@ -344,11 +342,10 @@ fn microseconds(value: &serde_json::Value, key: &str) -> i64 {
         .unwrap_or_else(|| panic!("{key} is not an integer in {value}"))
 }
 
-fn state_visible_and_dropped_with_the_request(php: &RiphtSapi) {
+fn state_visible_and_dropped_with_the_request() {
     MARKER_DROPS.store(0, Ordering::SeqCst);
 
     let (body, report) = run(
-        php,
         "native_request_state.php",
         None,
         ExecutionOptions::default()
@@ -370,7 +367,6 @@ fn state_visible_and_dropped_with_the_request(php: &RiphtSapi) {
     assert_eq!(MARKER_DROPS.load(Ordering::SeqCst), 1);
 
     let (body, report) = run(
-        php,
         "native_request_state.php",
         None,
         ExecutionOptions::default()
@@ -382,11 +378,10 @@ fn state_visible_and_dropped_with_the_request(php: &RiphtSapi) {
     assert_eq!(MARKER_DROPS.load(Ordering::SeqCst), 2);
 }
 
-fn state_is_absent_when_not_set_or_another_type(php: &RiphtSapi) {
+fn state_is_absent_when_not_set_or_another_type() {
     MARKER_DROPS.store(0, Ordering::SeqCst);
 
     let (body, _) = run(
-        php,
         "native_request_state.php",
         None,
         ExecutionOptions::default(),
@@ -396,7 +391,6 @@ fn state_is_absent_when_not_set_or_another_type(php: &RiphtSapi) {
     assert_eq!(body["unrelated"], "none");
 
     let (body, _) = run(
-        php,
         "native_request_state.php",
         None,
         ExecutionOptions::default().with_request_state(Arc::new(Unrelated)),
@@ -409,7 +403,7 @@ fn state_is_absent_when_not_set_or_another_type(php: &RiphtSapi) {
     let sink = CollectingSink::default();
     let body = Arc::clone(&sink.body);
 
-    php.execute_with_sink(
+    RiphtSapi::execute_with_sink(
         WebRequest::get()
             .build(script("native_request_state.php"))
             .expect("valid request"),
@@ -427,7 +421,7 @@ fn state_is_absent_when_not_set_or_another_type(php: &RiphtSapi) {
     assert_eq!(parsed["label"], "none");
 }
 
-fn attaching_the_same_type_replaces_the_first(php: &RiphtSapi) {
+fn attaching_the_same_type_replaces_the_first() {
     MARKER_DROPS.store(0, Ordering::SeqCst);
 
     let options = ExecutionOptions::default()
@@ -440,15 +434,14 @@ fn attaching_the_same_type_replaces_the_first(php: &RiphtSapi) {
         "the replaced value drops when it is replaced"
     );
 
-    let (body, _) = run(php, "native_request_state.php", None, options);
+    let (body, _) = run("native_request_state.php", None, options);
 
     assert_eq!(body["label"], "second");
     assert_eq!(MARKER_DROPS.load(Ordering::SeqCst), 2);
 }
 
-fn remaining_time_follows_the_limit_php_armed(php: &RiphtSapi) {
+fn remaining_time_follows_the_limit_php_armed() {
     let (body, report) = run(
-        php,
         "native_time_limit.php",
         Some("2"),
         ExecutionOptions::default(),
@@ -482,7 +475,6 @@ fn remaining_time_follows_the_limit_php_armed(php: &RiphtSapi) {
     assert!(after_raise > before);
 
     let (body, report) = run(
-        php,
         "native_time_limit.php",
         Some("0"),
         ExecutionOptions::default(),
@@ -501,10 +493,9 @@ fn remaining_time_follows_the_limit_php_armed(php: &RiphtSapi) {
 
 /// `EG(timeout_seconds)` keeps the INI value as written, but PHP arms no timer
 /// for a negative value or one above 999999999, so neither is a limit.
-fn a_limit_php_never_arms_reads_as_none(php: &RiphtSapi) {
+fn a_limit_php_never_arms_reads_as_none() {
     for seconds in ["-1", "1000000000"] {
         let (body, report) = run(
-            php,
             "native_time_limit.php",
             Some(seconds),
             ExecutionOptions::default(),
@@ -525,12 +516,9 @@ fn a_limit_php_never_arms_reads_as_none(php: &RiphtSapi) {
     }
 }
 
-fn a_parked_native_bounded_by_the_reading_returns_before_the_limit(
-    php: &RiphtSapi,
-) {
+fn a_parked_native_bounded_by_the_reading_returns_before_the_limit() {
     let started = Instant::now();
     let (body, report) = run(
-        php,
         "native_time_park.php",
         Some("2"),
         ExecutionOptions::default(),
@@ -553,13 +541,12 @@ fn a_parked_native_bounded_by_the_reading_returns_before_the_limit(
 #[test]
 fn natives_read_request_state_and_remaining_time() {
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
+        .expect("configure must precede the first start() in this binary");
 
-    remaining_time_follows_the_limit_php_armed(&php);
-    a_limit_php_never_arms_reads_as_none(&php);
-    a_parked_native_bounded_by_the_reading_returns_before_the_limit(&php);
-    state_visible_and_dropped_with_the_request(&php);
-    state_is_absent_when_not_set_or_another_type(&php);
-    attaching_the_same_type_replaces_the_first(&php);
+    remaining_time_follows_the_limit_php_armed();
+    a_limit_php_never_arms_reads_as_none();
+    a_parked_native_bounded_by_the_reading_returns_before_the_limit();
+    state_visible_and_dropped_with_the_request();
+    state_is_absent_when_not_set_or_another_type();
+    attaching_the_same_type_replaces_the_first();
 }

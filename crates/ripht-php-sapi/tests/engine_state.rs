@@ -134,15 +134,13 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
                 SapiConfig::default().sapi_name("embed"),
                 park_native(),
             )
-            .expect("configure should precede the first instance");
+            .expect("configure should precede the first start");
 
-            let php =
-                RiphtSapi::try_instance().expect("engine should initialize");
+            RiphtSapi::start().expect("engine should initialize");
             let exec = WebRequest::get()
                 .build(php_script_path("hello.php"))
                 .expect("failed to build WebRequest");
-            let result = php
-                .execute(exec)
+            let result = RiphtSapi::execute(exec)
                 .expect("first carrier request should succeed");
             assert!(result.body_string().contains("Hello"));
 
@@ -153,16 +151,14 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
             let exec = WebRequest::get()
                 .build(php_script_path("engine_occupancy.php"))
                 .expect("failed to build parking request");
-            let parked = php
-                .execute(exec)
+            let parked = RiphtSapi::execute(exec)
                 .expect("parking request should complete");
             assert!(parked.body_string().contains("parked"));
 
             let exec = WebRequest::get()
                 .build(php_script_path("stack_probe.php"))
                 .expect("failed to build stack probe request");
-            let result = php
-                .execute(exec)
+            let result = RiphtSapi::execute(exec)
                 .expect("stack probe should complete as a PHP-level failure");
             assert!(
                 !result.body_string().contains("unreachable"),
@@ -178,18 +174,16 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
             let exec = WebRequest::get()
                 .build(php_script_path("hello.php"))
                 .expect("failed to build recovery WebRequest");
-            let result = php
-                .execute(exec)
+            let result = RiphtSapi::execute(exec)
                 .expect("execute after the overlap probe should succeed");
             assert!(result.body_string().contains("Hello"));
 
-            let executor = php
-                .executor()
+            let executor = RiphtSapi::executor()
                 .expect("executor should be available before shutdown");
 
             RiphtSapi::shutdown();
             assert!(
-                !php.is_initialized(),
+                !RiphtSapi::is_initialized(),
                 "is_initialized should be false after shutdown"
             );
 
@@ -204,12 +198,10 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
                 "execute after shutdown should fail with ShutDown, got {error:?}"
             );
 
-            let error = RiphtSapi::try_instance()
-                .err()
-                .expect("try_instance after shutdown should fail");
+            let error = RiphtSapi::start().expect_err("start after shutdown should fail");
             assert!(
                 matches!(error, SapiError::ShutDown),
-                "try_instance after shutdown should fail with ShutDown, got {error:?}"
+                "start after shutdown should fail with ShutDown, got {error:?}"
             );
 
             RiphtSapi::shutdown();
@@ -229,11 +221,11 @@ fn engine_rejects_overlap_and_recovers_on_its_carrier() {
         "carrier should have parked inside the engine"
     );
 
-    let foreign_instance = RiphtSapi::try_instance().err();
+    let foreign_start = RiphtSapi::start().err();
     assert!(
-        matches!(foreign_instance, Some(SapiError::WrongThread)),
-        "try_instance while the carrier is inside the engine should fail with \
-         WrongThread, got {foreign_instance:?}"
+        matches!(foreign_start, Some(SapiError::WrongThread)),
+        "start while the carrier is inside the engine should fail with \
+         WrongThread, got {foreign_start:?}"
     );
 
     RELEASE.store(true, Ordering::Release);

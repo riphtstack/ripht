@@ -59,10 +59,10 @@ fn other_failures_preserve_typed_sources() {
 
 #[test]
 fn run_collects_the_buffered_php_result() {
-    let engine = Engine::try_instance().expect("initialize PHP engine");
+    Engine::start().expect("initialize PHP engine");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/php/request.php");
     let request = WebRequest::get().build(script).expect("build PHP request");
-    let result = run(&engine, request).expect("execute PHP script");
+    let result = run(request).expect("execute PHP script");
 
     assert_eq!(result.exit_status(), 0);
     assert_eq!(

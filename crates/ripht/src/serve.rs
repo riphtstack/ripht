@@ -218,10 +218,9 @@ pub fn run_application_worker_with(
             php_extensions,
         )?;
 
-        Ok(ripht_php_worker::WorkerEngine {
-            sapi: ripht_php_sapi::RiphtSapi::try_instance()?,
-            runtime,
-        })
+        ripht_php_sapi::RiphtSapi::start()?;
+
+        Ok(ripht_php_worker::WorkerEngine { runtime })
     })
     .extension_fingerprint(fingerprint::worker_fingerprint(extensions))
     .serve()

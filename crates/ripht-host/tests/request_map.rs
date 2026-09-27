@@ -196,8 +196,8 @@ fn verify_dynamic_shutdown_relay_bridge() -> Result<(), Box<dyn std::error::Erro
             Ok(Some(shutdown_relay(format!("sample-{sample}"))))
         })?;
     let sink = session.take_sink()?;
-    let report = RiphtSapi::instance()
-        .execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
+    let report =
+        RiphtSapi::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
     let completed = completed_request(10, identity)?;
     session.complete(report, completed)?;
 
@@ -243,8 +243,8 @@ fn verify_dynamic_shutdown_relay_bridge() -> Result<(), Box<dyn std::error::Erro
             }
         })?;
     let sink = session.take_sink()?;
-    let report = RiphtSapi::instance()
-        .execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
+    let report =
+        RiphtSapi::execute_with_sink(ripht_php_sapi::ExecutionContext::script(&early), sink)?;
     let completed = completed_request(11, identity)?;
     let error = session.complete(report, completed).unwrap_err();
 
@@ -451,7 +451,7 @@ fn execute_response_probe(
         |limit| WorkerResponseSession::with_buffer_limit(writer.clone(), 9, identity, limit),
     );
     let sink = session.take_sink()?;
-    let report = RiphtSapi::instance().execute_with_sink_and_options(
+    let report = RiphtSapi::execute_with_sink_and_options(
         ripht_php_sapi::ExecutionContext::script(script),
         sink,
         options,
@@ -706,7 +706,7 @@ where
 
     let (script, options) = request.into_payload_and_options();
     let sink = FinishSignalSink::new(finish_tx);
-    let report = RiphtSapi::instance().execute_with_sink_and_options(
+    let report = RiphtSapi::execute_with_sink_and_options(
         ripht_php_sapi::ExecutionContext::script(script),
         sink,
         options,
@@ -733,8 +733,8 @@ fn worker() -> Result<(), Box<dyn std::error::Error>> {
     // The same loop the engine ships, so this exercises what production runs
     // rather than a second implementation that happens to agree with it.
     PhpWorker::new(|_init: TestInit| {
+        RiphtSapi::start().expect("engine failed to start");
         Ok::<_, WorkerRuntimeIdentityError>(WorkerEngine {
-            sapi: RiphtSapi::instance(),
             runtime: WorkerRuntimeIdentity::try_new("fixture:request-map", "fixture", Vec::new())?,
         })
     })
@@ -919,7 +919,7 @@ fn verify_modern_php_projection(
             }
         }))?;
         let expected_host = authority.unwrap_or("h3.test:9443");
-        let mut result = RiphtSapi::instance().execute(execution_context(&frame)?)?;
+        let mut result = RiphtSapi::execute(execution_context(&frame)?)?;
         let mapped: Value = serde_json::from_slice(&result.take_body())?;
         assert_eq!(mapped["server"]["host"], expected_host);
         assert_eq!(mapped["server"]["te"], Value::Null);

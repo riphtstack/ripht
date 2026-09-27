@@ -1,7 +1,7 @@
 //! Engine configuration with `SapiConfig`: SAPI identity, startup INI, and
 //! how it differs from per-request overrides.
 //!
-//! `SapiConfig` applies once, before the first `RiphtSapi::instance()` —
+//! `SapiConfig` applies once, before the first `RiphtSapi::start()` —
 //! it owns startup-consumed settings (`output_buffering`,
 //! `variables_order`, ...) that per-request `.with_ini()` overrides cannot
 //! change. Per-request overrides suit runtime-read settings and are
@@ -19,7 +19,7 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Configure BEFORE the first instance() — this is engine startup state.
+    // Configure BEFORE the first start() — this is engine startup state.
     RiphtSapi::configure(
         SapiConfig::new()
             .sapi_name("embed")
@@ -27,24 +27,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .ignore_php_ini(true),
     )?;
 
-    let php = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     // A per-request override rides along with one request only.
     let request = WebRequest::get()
         .with_ini("user_agent", "ripht-demo/1.0")
         .build(script())?;
 
-    print!(
-        "{}",
-        php.execute(request)?
-            .body_string()
-    );
+    print!("{}", RiphtSapi::execute(request)?.body_string());
 
     // The next request runs without it — overrides are restored.
     let request = WebRequest::get().build(script())?;
-    let body = php
-        .execute(request)?
-        .body_string();
+    let body = RiphtSapi::execute(request)?.body_string();
     assert!(body.contains("per-request:   \n"), "override was restored");
 
     println!("config and ini ok");

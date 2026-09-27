@@ -66,15 +66,15 @@ fn script(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn engine() -> RiphtSapi {
-    RiphtSapi::try_instance().expect("engine failed to start")
+fn engine() {
+    RiphtSapi::start().expect("engine failed to start");
 }
 
 /// The count is the whole point, so it is asserted at a scale where a leak
 /// cannot hide in noise. Two hundred requests of a script that does nothing
 /// would have shown 605 descriptors before the fix.
 fn two_hundred_requests_leave_the_table_where_they_found_it() {
-    let php = engine();
+    engine();
     let path = script("descriptor_plain.php");
     let booted = census();
 
@@ -82,9 +82,7 @@ fn two_hundred_requests_leave_the_table_where_they_found_it() {
         let request = CliRequest::new()
             .build(&path)
             .expect("build failed");
-        let result = php
-            .execute(request)
-            .expect("execute failed");
+        let result = RiphtSapi::execute(request).expect("execute failed");
 
         assert_eq!(result.status_code(), 200, "request {round} failed");
     }
@@ -104,7 +102,7 @@ fn two_hundred_requests_leave_the_table_where_they_found_it() {
 /// wrong. A reclamation that only runs on the happy path is a reclamation that
 /// does not run.
 fn every_ending_leaves_the_table_where_it_found_it() {
-    let php = engine();
+    engine();
     let booted = census();
 
     // A fatal needs a limit it can actually reach; the default would take far
@@ -131,7 +129,7 @@ fn every_ending_leaves_the_table_where_it_found_it() {
                 .with_ini("memory_limit", "8M")
                 .build(&path)
                 .expect("build failed");
-            let _ = php.execute(request);
+            let _ = RiphtSapi::execute(request);
         }
 
         let after = census();
@@ -151,15 +149,13 @@ fn every_ending_leaves_the_table_where_it_found_it() {
 /// — this same code would close the process's real standard streams, and the
 /// symptom would be output silently vanishing rather than an error.
 fn the_process_keeps_its_own_standard_streams() {
-    let php = engine();
+    engine();
     let path = script("descriptor_closes_std.php");
 
     let request = CliRequest::new()
         .build(&path)
         .expect("build failed");
-    let result = php
-        .execute(request)
-        .expect("execute failed");
+    let result = RiphtSapi::execute(request).expect("execute failed");
 
     assert_eq!(result.body_string(), "closed");
 
@@ -179,9 +175,7 @@ fn the_process_keeps_its_own_standard_streams() {
     let request = CliRequest::new()
         .build(script("descriptor_plain.php"))
         .expect("build failed");
-    let result = php
-        .execute(request)
-        .expect("execute failed");
+    let result = RiphtSapi::execute(request).expect("execute failed");
 
     assert_eq!(
         result.body_string(),
@@ -237,7 +231,7 @@ impl ResponseSink for CountingSink {
 /// `execute` would have proved the fix on the one path a long-lived worker
 /// never takes.
 fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
-    let php = engine();
+    engine();
     let path = script("descriptor_plain.php");
     let booted = census();
 
@@ -245,9 +239,9 @@ fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
         let request = WebRequest::get()
             .build(&path)
             .expect("build failed");
-        let report = php
-            .execute_with_sink(request, CountingSink::default())
-            .expect("execute_with_sink failed");
+        let report =
+            RiphtSapi::execute_with_sink(request, CountingSink::default())
+                .expect("execute_with_sink failed");
 
         assert_eq!(report.status_code, 200, "request {round} failed");
     }
@@ -270,13 +264,11 @@ fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
 /// first half is what an over-eager reclamation would break, and it would break
 /// it in the middle of user code.
 fn a_scripts_own_file_is_usable_for_the_whole_request() {
-    let php = engine();
+    engine();
     let request = CliRequest::new()
         .build(script("descriptor_own_file.php"))
         .expect("build failed");
-    let result = php
-        .execute(request)
-        .expect("execute failed");
+    let result = RiphtSapi::execute(request).expect("execute failed");
 
     assert_eq!(
         result.body_string(),

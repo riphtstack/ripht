@@ -25,36 +25,32 @@ fn stock_php() -> Option<PathBuf> {
     Some(binary)
 }
 
-fn reflect(engine: &Engine, target: ReflectionTarget, name: OsString) -> (i32, Vec<u8>) {
+fn reflect(target: ReflectionTarget, name: OsString) -> (i32, Vec<u8>) {
     let command = CommandAction::Reflection { target, name }
         .prepare(Path::new("."))
         .expect("prepare reflection command");
-    let result = command.execute(engine).expect("execute reflection command");
+    let result = command.execute().expect("execute reflection command");
 
     (result.exit_status(), result.body().to_vec())
 }
 
 #[test]
 fn reflection_modes_match_php_cli_output_and_failure_shapes() {
-    let engine = Engine::configure(
+    Engine::configure(
         SapiConfig::new()
             .sapi_name("cli")
             .pretty_name("Command Line Interface")
             .phpinfo_as_text(true),
     )
-    .map(|()| Engine::instance())
     .expect("configure PHP CLI engine");
+    Engine::start().expect("start PHP CLI engine");
 
-    let (status, function) = reflect(&engine, ReflectionTarget::Function, "strlen".into());
+    let (status, function) = reflect(ReflectionTarget::Function, "strlen".into());
     assert_eq!(status, 0);
     assert!(function.starts_with(b"Function [ <internal:Core> function strlen ]"));
     assert!(function.ends_with(b"}\n\n"));
 
-    let (status, method) = reflect(
-        &engine,
-        ReflectionTarget::Function,
-        "DateTime::format".into(),
-    );
+    let (status, method) = reflect(ReflectionTarget::Function, "DateTime::format".into());
     assert_eq!(status, 0);
     assert!(method.starts_with(b"Method [ <internal:date"));
     assert!(
@@ -68,44 +64,32 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
             .any(|window| window == b"Deprecated")
     );
 
-    let (status, class) = reflect(&engine, ReflectionTarget::Class, "Exception".into());
+    let (status, class) = reflect(ReflectionTarget::Class, "Exception".into());
     assert_eq!(status, 0);
     assert!(class.starts_with(b"Class [ <internal:Core> class Exception"));
 
-    let (status, extension) = reflect(&engine, ReflectionTarget::Extension, "date".into());
+    let (status, extension) = reflect(ReflectionTarget::Extension, "date".into());
     assert_eq!(status, 0);
     assert!(extension.starts_with(b"Extension [ <persistent> extension"));
 
-    let (status, zend_extension) = reflect(
-        &engine,
-        ReflectionTarget::ZendExtension,
-        "Zend OPcache".into(),
-    );
+    let (status, zend_extension) = reflect(ReflectionTarget::ZendExtension, "Zend OPcache".into());
     assert_eq!(status, 0);
     assert!(zend_extension.starts_with(b"Zend Extension [ Zend OPcache"));
 
-    let (status, module_info) = reflect(&engine, ReflectionTarget::ExtensionInfo, "DATE".into());
+    let (status, module_info) = reflect(ReflectionTarget::ExtensionInfo, "DATE".into());
     assert_eq!(status, 0);
     assert!(module_info.starts_with(b"\ndate\n\ndate/time support => enabled"));
     assert!(!module_info.starts_with(b"Extension ["));
 
-    let (status, main_info) = reflect(&engine, ReflectionTarget::ExtensionInfo, "main".into());
+    let (status, main_info) = reflect(ReflectionTarget::ExtensionInfo, "main".into());
     assert_eq!(status, 0);
     assert!(main_info.starts_with(b"\nDirective => Local Value => Master Value\n"));
 
-    let (status, missing) = reflect(
-        &engine,
-        ReflectionTarget::ExtensionInfo,
-        "missing_module".into(),
-    );
+    let (status, missing) = reflect(ReflectionTarget::ExtensionInfo, "missing_module".into());
     assert_eq!(status, 1);
     assert_eq!(missing, b"Extension 'missing_module' not present.\n");
 
-    let (status, missing) = reflect(
-        &engine,
-        ReflectionTarget::Function,
-        "missing_function".into(),
-    );
+    let (status, missing) = reflect(ReflectionTarget::Function, "missing_function".into());
     assert_eq!(status, 1);
     assert_eq!(
         missing,
@@ -113,7 +97,6 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
     );
 
     let (status, missing_method) = reflect(
-        &engine,
         ReflectionTarget::Function,
         "DateTime::missing_method".into(),
     );
@@ -124,7 +107,6 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
     );
 
     let (status, injection) = reflect(
-        &engine,
         ReflectionTarget::Function,
         r#"strlen"); echo "INJECTED"; //"#.into(),
     );
@@ -140,7 +122,7 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
         use std::os::unix::ffi::OsStringExt;
 
         let name = OsString::from_vec(vec![b'f', 0xff, b'o']);
-        let (status, output) = reflect(&engine, ReflectionTarget::Function, name);
+        let (status, output) = reflect(ReflectionTarget::Function, name);
 
         assert_eq!(status, 1);
         assert!(output.windows(3).any(|window| window == [b'f', 0xff, b'o']));

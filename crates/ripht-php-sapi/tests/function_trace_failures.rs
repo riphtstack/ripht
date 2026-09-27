@@ -233,11 +233,11 @@ fn trace_native_functions() -> &'static [Function] {
 
 static TEST_LOCK: Mutex<()> = Mutex::new(());
 
-fn begin_case() -> (MutexGuard<'static, ()>, RiphtSapi) {
+fn begin_case() -> MutexGuard<'static, ()> {
     let guard = TEST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
+    RiphtSapi::start().expect("engine failed to start");
 
     // SAFETY: this binary's lock excludes concurrent requests and test-hook
     // mutation. Reset releases retained sessions before counters are cleared.
@@ -246,10 +246,12 @@ fn begin_case() -> (MutexGuard<'static, ()>, RiphtSapi) {
         ripht_tracer_test_reset_fiber_storage_metrics();
     }
     assert_storage_metrics(0, 0, 0, 0);
-    php.set_trace_patterns(&TracePatterns::new().include("LazyFiberTrace\\*"))
-        .expect("patterns");
+    RiphtSapi::set_trace_patterns(
+        &TracePatterns::new().include("LazyFiberTrace\\*"),
+    )
+    .expect("patterns");
 
-    (guard, php)
+    guard
 }
 
 fn configure_engine() {
@@ -263,17 +265,16 @@ fn configure_engine() {
     .expect("carrier configuration must precede engine initialization");
 }
 
-fn run_fixture(php: &RiphtSapi, name: &str) -> String {
+fn run_fixture(name: &str) -> String {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join(name);
-    let mut result = php
-        .execute(
-            CliRequest::new()
-                .build(script)
-                .expect("failure fixture must build"),
-        )
-        .expect("failure fixture failed");
+    let mut result = RiphtSapi::execute(
+        CliRequest::new()
+            .build(script)
+            .expect("failure fixture must build"),
+    )
+    .expect("failure fixture failed");
 
     assert_eq!(result.status_code(), 200);
     assert!(
@@ -284,82 +285,79 @@ fn run_fixture(php: &RiphtSapi, name: &str) -> String {
 }
 
 fn stack_allocation_failure_counts_each_lost_call() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_fail_stack.php"),
+        run_fixture("trace_lazy_fail_stack.php"),
         "fail-stack=LazyFiberTrace\\parent_call|calls=2|dropped=1|unbalanced=0\n"
     );
     assert_storage_metrics(1, 1, 1, 0);
 }
 
 fn ancestor_allocation_failure_releases_partial_storage() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_fail_ancestor.php"),
+        run_fixture("trace_lazy_fail_ancestor.php"),
         "fail-ancestor=LazyFiberTrace\\parent_call|calls=2|dropped=1|unbalanced=0\n"
     );
     assert_storage_metrics(1, 1, 1, 0);
 }
 
 fn repeated_callbacks_on_failed_storage_report_every_loss() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_repeated_failures.php"),
+        run_fixture("trace_lazy_repeated_failures.php"),
         "repeat-stack=LazyFiberTrace\\parent_call|calls=4|dropped=3|unbalanced=0\nrepeat-ancestor=LazyFiberTrace\\parent_call|calls=4|dropped=3|unbalanced=0\n"
     );
     assert_storage_metrics(2, 2, 2, 0);
 }
 
 fn destroying_failed_fiber_keeps_session_usable() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_cleanup.php"),
+        run_fixture("trace_lazy_cleanup.php"),
         "cleanup=LazyFiberTrace\\parent_call>LazyFiberTrace\\child_call|calls=3|dropped=1|unbalanced=0\n"
     );
     assert_storage_metrics(2, 2, 1, 0);
 }
 
 fn finish_detaches_a_suspended_failed_fiber() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_finish_suspended.php"),
+        run_fixture("trace_lazy_finish_suspended.php"),
         "finish=LazyFiberTrace\\parent_call|calls=2|dropped=1|unbalanced=0\nnext=LazyFiberTrace\\next_parent>LazyFiberTrace\\next_child|calls=2|dropped=0|unbalanced=0\n"
     );
     assert_storage_metrics(3, 3, 1, 0);
 }
 
 fn discard_detaches_a_suspended_failed_fiber() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_discard_suspended.php"),
+        run_fixture("trace_lazy_discard_suspended.php"),
         "discard=released\nnext=LazyFiberTrace\\next_parent>LazyFiberTrace\\next_child|calls=2|dropped=0|unbalanced=0\n"
     );
     assert_storage_metrics(3, 3, 1, 0);
 }
 
 fn reset_detaches_a_suspended_failed_fiber() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
     assert_eq!(
-        run_fixture(&php, "trace_lazy_reset_suspended.php"),
+        run_fixture("trace_lazy_reset_suspended.php"),
         "reset=unknown\nnext=LazyFiberTrace\\next_parent>LazyFiberTrace\\next_child|calls=2|dropped=0|unbalanced=0\n"
     );
     assert_storage_metrics(3, 3, 1, 0);
 }
 
 fn reset_releases_a_stranded_recording_session() {
-    let (_guard, php) = begin_case();
+    let _guard = begin_case();
 
-    assert_eq!(
-        run_fixture(&php, "trace_stranded_session.php"),
-        "stranded\n"
-    );
+    assert_eq!(run_fixture("trace_stranded_session.php"), "stranded\n");
     assert_storage_metrics(1, 0, 0, 2);
 
     // SAFETY: the test lock excludes concurrent tracer access. The fixture

@@ -712,7 +712,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_read_post_bounds() {
-        let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
         let post_data = b"test data".to_vec();
@@ -723,9 +722,8 @@ pub(crate) mod tests {
             .build(&script_path)
             .expect("failed to build POST WebRequest");
 
-        let _result = php
-            .execute(exec)
-            .expect("POST request execution failed");
+        let _result =
+            RiphtSapi::execute(exec).expect("POST request execution failed");
 
         unsafe {
             let mut buffer = vec![0u8; 100];
@@ -753,16 +751,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_send_headers_invalid_status() {
-        let php = RiphtSapi::instance();
-
         let script_path = php_script_path("hello.php");
 
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = php
-            .execute(exec)
+        let _result = RiphtSapi::execute(exec)
             .expect("hello.php request execution failed");
 
         unsafe {
@@ -796,14 +791,12 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_header_parsing_whitespace() {
-        let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
-        let _result = php
-            .execute(exec)
+        let _result = RiphtSapi::execute(exec)
             .expect("hello.php request execution failed");
 
         unsafe {
@@ -823,15 +816,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_header_parsing_no_colon() {
-        let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = php
-            .execute(exec)
+        let _result = RiphtSapi::execute(exec)
             .expect("hello.php request execution failed");
 
         unsafe {
@@ -861,15 +852,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_header_parsing_colon_at_start() {
-        let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = php
-            .execute(exec)
+        let _result = RiphtSapi::execute(exec)
             .expect("hello.php request execution failed");
 
         unsafe {
@@ -899,15 +888,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_header_parsing_empty_value() {
-        let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = php
-            .execute(exec)
+        let _result = RiphtSapi::execute(exec)
             .expect("hello.php request execution failed");
 
         unsafe {
@@ -942,15 +929,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_header_parsing_colon_at_end() {
-        let php = RiphtSapi::instance();
         let script_path = php_script_path("hello.php");
 
         let exec = WebRequest::get()
             .build(&script_path)
             .expect("failed to build WebRequest");
 
-        let _result = php
-            .execute(exec)
+        let _result = RiphtSapi::execute(exec)
             .expect("hello.php request execution failed");
 
         unsafe {

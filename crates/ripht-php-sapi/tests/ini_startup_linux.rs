@@ -37,15 +37,15 @@ fn first_startup_ignores_ambient_ini_and_restores_selectors() {
 
         // SAFETY: The dedicated child runs this one test with no concurrent
         // process-environment readers or writers during PHP initialization.
-        let sapi = unsafe { RiphtSapi::try_instance_with_isolated_ini() }
+        unsafe { RiphtSapi::start_with_isolated_ini() }
             .expect("isolated PHP startup");
 
         assert_eq!(std::env::var_os("PHPRC"), phprc);
         assert_eq!(std::env::var_os("PHP_INI_SCAN_DIR"), scan_dir);
 
-        let result = sapi
-            .execute(ExecutionContext::script(PathBuf::from(script)))
-            .expect("PHP ini inspection");
+        let result =
+            RiphtSapi::execute(ExecutionContext::script(PathBuf::from(script)))
+                .expect("PHP ini inspection");
         let body = result
             .body_str()
             .expect("UTF-8 PHP output");

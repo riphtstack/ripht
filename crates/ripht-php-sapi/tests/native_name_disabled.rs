@@ -1,7 +1,7 @@
 //! A native that `disable_functions` removes stays absent without an error.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
-//! the first `instance()`, and PHP boots once per process.
+//! the first `start()`, and PHP boots once per process.
 //!
 //! This proves the skip documented on `native::configure`: the startup check
 //! looks each configured name up after registration, finds nothing for a
@@ -55,19 +55,16 @@ fn a_disabled_native_is_skipped_and_the_engine_starts() {
             .ini_entry("disable_functions", "ripht_disabled_probe"),
         native_functions(),
     )
-    .expect("configure must precede the first instance() in this binary");
+    .expect("configure must precede the first start() in this binary");
 
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
-
-    let result = php
-        .execute_cli(
-            CliRequest::new().build_inline(
-                b"echo (int) function_exists('ripht_disabled_probe'), \
+    let result = RiphtSapi::execute_cli(
+        CliRequest::new().build_inline(
+            b"echo (int) function_exists('ripht_disabled_probe'), \
               (int) function_exists('fastcgi_finish_request');"
-                    .to_vec(),
-            ),
-        )
-        .expect("inline command must execute");
+                .to_vec(),
+        ),
+    )
+    .expect("inline command must execute");
 
     assert_eq!(result.exit_status(), 0);
     assert_eq!(result.body(), b"01");

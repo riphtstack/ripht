@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
     let shutdown = php_script_path("shutdown_behavior.php");
     let exception = php_script_path("exception_handling.php");
     let hello = php_script_path("hello.php");
@@ -28,7 +28,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let exec = WebRequest::get()
             .with_uri(format!("/?{}", query))
             .build(script)?;
-        let result = sapi.execute(exec)?;
+        let result = RiphtSapi::execute(exec)?;
         println!(
             "{:.<30} {} ({})",
             name,
@@ -43,7 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\nRecovery check:");
     let exec = WebRequest::get().build(&hello)?;
-    let result = sapi.execute(exec)?;
+    let result = RiphtSapi::execute(exec)?;
     println!(
         "  Post-error request: {} - {}",
         result.status_code(),

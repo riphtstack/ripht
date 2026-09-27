@@ -17,7 +17,7 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let php = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     // Any http::Request works — from axum, hyper, or built by hand.
     let request = http::Request::builder()
@@ -30,7 +30,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Method, URI (query string included), headers (as HTTP_* server
     // vars), and body all map across automatically.
     let ctx = from_http_request(request, script())?;
-    let result = php.execute(ctx)?;
+    let result = RiphtSapi::execute(ctx)?;
 
     // ...and back: status, headers, and body as an http::Response.
     let response = result.into_http_response();

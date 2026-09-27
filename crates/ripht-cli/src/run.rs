@@ -44,15 +44,16 @@ pub(super) fn execute(
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
     let startup = configure(startup, trace_enabled)?;
-    let php = Engine::configure(startup).map(|()| Engine::instance())?;
+    Engine::configure(startup)?;
+    Engine::start()?;
 
     if let Some(trace) = trace {
-        php.set_trace_patterns(&trace.into_patterns())?;
+        Engine::set_trace_patterns(&trace.into_patterns())?;
     }
 
     let working_dir = std::env::current_dir()?;
     let prepared = action.prepare(&working_dir)?;
-    let result = prepared.execute_to_stdout(&php)?;
+    let result = prepared.execute_to_stdout()?;
 
     if trace_enabled {
         let mut stderr = io::stderr().lock();

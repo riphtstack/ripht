@@ -16,7 +16,7 @@ fn generate_boundary() -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
@@ -46,7 +46,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_body(body)
         .build(&script_path)?;
 
-    let result = sapi.execute(exec)?;
+    let result = RiphtSapi::execute(exec)?;
 
     if result.status_code() == 200 {
         println!("File uploaded successfully");

@@ -115,9 +115,10 @@ pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
 
 /// Execute one PHP request and collect its buffered result.
 ///
-/// The engine must be configured and initialized before this call. For
-/// streaming output, lifecycle hooks, and response sinks, use the engine's
-/// corresponding methods directly.
+/// Configure the engine through [`Engine::configure`] and start it with
+/// [`Engine::start`] before this call; execution also starts the engine on
+/// demand. For streaming output, lifecycle hooks, and response sinks, use the
+/// [`Engine`] namespace methods directly.
 ///
 /// # Errors
 ///
@@ -125,10 +126,9 @@ pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
 /// PHP. Other SAPI execution failures retain their typed source error.
 #[cfg(feature = "run")]
 pub fn run(
-    engine: &Engine,
     context: execution::ExecutionContext,
 ) -> Result<execution::ExecutionResult, ExecutionError> {
-    engine.execute(context).map_err(ExecutionError::from)
+    Engine::execute(context).map_err(ExecutionError::from)
 }
 
 #[cfg(feature = "runtime")]

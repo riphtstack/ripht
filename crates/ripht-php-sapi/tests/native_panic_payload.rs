@@ -90,17 +90,15 @@ fn recursively_panicking_payload_is_abandoned_and_php_continues() {
     RECOVERY_CALLS.store(0, Ordering::Relaxed);
 
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
-    let php = RiphtSapi::try_instance().expect("engine failed to start");
+        .expect("configure must precede the first start() in this binary");
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/native_panic_payload.php");
     let request = CliRequest::new()
         .build(script)
         .expect("valid request");
 
-    let result = php
-        .execute(request)
-        .expect("PHP execution after native panic");
+    let result =
+        RiphtSapi::execute(request).expect("PHP execution after native panic");
 
     assert_eq!(result.body_string().trim(), "contained:alive");
     assert_eq!(PAYLOAD_DROPS.load(Ordering::Relaxed), 0);

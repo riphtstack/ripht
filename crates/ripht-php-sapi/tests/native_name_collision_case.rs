@@ -1,7 +1,7 @@
 //! A native whose name differs from a PHP function only in ASCII case collides.
 //!
 //! Its own test binary: registering host natives requires `SapiConfig` before
-//! the first `instance()`, and PHP boots once per process.
+//! the first `start()`, and PHP boots once per process.
 //!
 //! PHP lowercases ASCII when it keys `CG(function_table)`, so `STRLEN` is the
 //! name `strlen` holds. The startup check looks each configured name up
@@ -50,9 +50,9 @@ fn native_functions() -> &'static [Function] {
 #[test]
 fn a_native_named_like_a_php_function_in_another_case_fails_engine_startup() {
     native::configure(SapiConfig::new(), native_functions())
-        .expect("configure must precede the first instance() in this binary");
+        .expect("configure must precede the first start() in this binary");
 
-    match RiphtSapi::try_instance().err() {
+    match RiphtSapi::start().err() {
         Some(SapiError::NativeFunctionCollision { name }) => {
             assert_eq!(name, "STRLEN");
         }

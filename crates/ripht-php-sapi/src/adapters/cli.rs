@@ -467,16 +467,13 @@ pub(crate) mod tests {
     pub(crate) fn test_cli_execution_captures_messages() {
         use crate::RiphtSapi;
 
-        let sapi = RiphtSapi::instance();
         let script_path = php_script_path("error_log_test.php");
 
         let ctx = CliRequest::new()
             .build(&script_path)
             .expect("failed to build CLI request");
 
-        let result = sapi
-            .execute(ctx)
-            .expect("execution should succeed");
+        let result = RiphtSapi::execute(ctx).expect("execution should succeed");
 
         assert!(
             result

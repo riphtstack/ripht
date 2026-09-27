@@ -59,12 +59,12 @@ impl ResponseSink for EarlySink {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/early_finish_demo.php");
 
-    let report = sapi.execute_with_sink(
+    let report = RiphtSapi::execute_with_sink(
         WebRequest::get().build(script)?,
         EarlySink::default(),
     )?;

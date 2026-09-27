@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let sapi = RiphtSapi::instance();
+    RiphtSapi::start()?;
 
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
@@ -36,7 +36,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for (req, msg) in reqs {
         let ctx = req.build(&script)?;
-        let result = sapi.execute(ctx)?;
+        let result = RiphtSapi::execute(ctx)?;
 
         println!("{msg}");
         println!("{}\n", result.body_string());
