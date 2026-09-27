@@ -103,6 +103,70 @@ impl ExtensionInputs {
     }
 }
 
+/// A named starting extension set a developer can pick instead of naming each
+/// extension. Presets mirror static-php-cli's distribution tiers; a preset fills
+/// the [`ExtensionInputs::baseline`], to which explicit additions may still be
+/// added. The exact per-tier lists are Ripht's own curated mapping — verify them
+/// against the pinned spc build before relying on a preset for a shipped runtime.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExtensionPreset {
+    /// No extensions — a bare-core PHP build.
+    None,
+    /// Core essentials for scripting and simple apps.
+    Basic,
+    /// The common web set (Basic plus HTTP, database, image, opcache, XML).
+    Common,
+    /// The broad set (Common plus intl, zip, sodium, redis, and more).
+    Bulk,
+}
+
+impl ExtensionPreset {
+    /// The canonical extension names this preset contributes.
+    #[must_use]
+    pub fn extensions(self) -> Vec<&'static str> {
+        const BASIC: &[&str] = &[
+            "ctype", "filter", "mbstring", "openssl", "pdo", "pdo_sqlite", "sqlite3", "tokenizer",
+        ];
+        const COMMON_EXTRA: &[&str] = &[
+            "bcmath", "curl", "dom", "fileinfo", "gd", "iconv", "opcache", "pdo_mysql", "phar",
+            "session", "simplexml", "sockets", "xml", "zlib",
+        ];
+        const BULK_EXTRA: &[&str] = &[
+            "bz2", "exif", "ffi", "gmp", "intl", "readline", "redis", "sodium", "zip",
+        ];
+
+        let mut names: Vec<&'static str> = match self {
+            Self::None => return Vec::new(),
+            Self::Basic => BASIC.to_vec(),
+            Self::Common => BASIC.iter().chain(COMMON_EXTRA).copied().collect(),
+            Self::Bulk => BASIC
+                .iter()
+                .chain(COMMON_EXTRA)
+                .chain(BULK_EXTRA)
+                .copied()
+                .collect(),
+        };
+        names.sort_unstable();
+        names
+    }
+}
+
+impl ExtensionInputs {
+    /// Starts inputs from a preset baseline. Explicit additions can be pushed
+    /// onto [`ExtensionInputs::explicit_additions`] afterward.
+    #[must_use]
+    pub fn from_preset(preset: ExtensionPreset) -> Self {
+        Self {
+            baseline: preset
+                .extensions()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            ..Self::new()
+        }
+    }
+}
+
 /// One requested extension name after source merging and canonicalization.
 ///
 /// This is a request, not a build result: it records which inputs asked for the
@@ -1323,5 +1387,39 @@ impl Error for RuntimeProfileJsonError {
 impl From<RuntimeProfileError> for RuntimeProfileJsonError {
     fn from(error: RuntimeProfileError) -> Self {
         Self::Invalid(error)
+    }
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::{ExtensionInputs, ExtensionPreset};
+
+    #[test]
+    fn none_is_empty_and_tiers_are_nested_and_sorted() {
+        assert!(ExtensionPreset::None.extensions().is_empty());
+
+        let basic = ExtensionPreset::Basic.extensions();
+        let common = ExtensionPreset::Common.extensions();
+        let bulk = ExtensionPreset::Bulk.extensions();
+
+        // Each tier contains the smaller one, and each list is sorted + unique.
+        for (inner, outer) in [(&basic, &common), (&common, &bulk)] {
+            for name in inner {
+                assert!(outer.contains(name), "{name} missing from the wider tier");
+            }
+            assert!(outer.windows(2).all(|w| w[0] < w[1]), "tier not sorted+unique");
+        }
+        assert!(basic.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn from_preset_fills_the_baseline_and_resolves() {
+        let inputs = ExtensionInputs::from_preset(ExtensionPreset::Common);
+        assert!(inputs.composer_required.is_empty());
+        assert!(inputs.explicit_additions.is_empty());
+        assert!(inputs.baseline.iter().any(|name| name == "curl"));
+
+        let resolved = inputs.resolve().expect("a preset resolves");
+        assert!(resolved.iter().any(|extension| extension.name() == "openssl"));
     }
 }

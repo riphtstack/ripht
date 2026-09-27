@@ -34,7 +34,7 @@ pub use runtime_license::{
     RuntimeLicenseEntry, RuntimeLicenseManifest,
 };
 pub use runtime_profile::{
-    ArtifactReference, ArtifactReferenceError, ExtensionInputs, ExtensionNameError,
+    ArtifactReference, ArtifactReferenceError, ExtensionInputs, ExtensionNameError, ExtensionPreset,
     ExtensionResolutionError, ExtensionSource, RUNTIME_PROFILE_METADATA_SCHEMA_VERSION,
     ResolvedExtension, ResolvedExtensions, RuntimeArtifactDigests, RuntimeArtifacts,
     RuntimeProfileError, RuntimeProfileJsonError, RuntimeProfileMetadata, RuntimeProvenance,
