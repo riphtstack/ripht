@@ -327,13 +327,14 @@ fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
         b"#undef HAVE_JIT\n",
     )
     .expect("replace php_config.h");
-    let error = validate_static_runtime_contract(&prefix, true).expect_err("HAVE_JIT must be declared");
+    let error =
+        validate_static_runtime_contract(&prefix, true).expect_err("HAVE_JIT must be declared");
     assert!(error.contains("HAVE_JIT 1"), "{error}");
 
     write_php_config_header(&prefix);
     write_static_archive(&prefix, &["swoole_stdext.o"]);
-    let error =
-        validate_static_runtime_contract(&prefix, true).expect_err("the JIT object must be present");
+    let error = validate_static_runtime_contract(&prefix, true)
+        .expect_err("the JIT object must be present");
     assert!(error.contains("zend_jit.o"), "{error}");
 
     write_static_archive(&prefix, &["zend_jit.o"]);
