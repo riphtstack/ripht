@@ -318,27 +318,47 @@ fn prefix_validation_requires_complete_static_php_prefix() {
 fn static_runtime_contract_requires_compiled_jit_and_swoole_stdext() {
     let prefix = prefix("static-runtime");
 
-    validate_static_runtime_contract(&prefix).expect("static runtime contract");
+    validate_static_runtime_contract(&prefix, true).expect("static runtime contract");
     write_gnu_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
-    validate_static_runtime_contract(&prefix).expect("GNU long-name static runtime contract");
+    validate_static_runtime_contract(&prefix, true).expect("GNU long-name static runtime contract");
 
     fs::write(
         prefix.join("include/php/main/php_config.h"),
         b"#undef HAVE_JIT\n",
     )
     .expect("replace php_config.h");
-    let error = validate_static_runtime_contract(&prefix).expect_err("HAVE_JIT must be declared");
+    let error = validate_static_runtime_contract(&prefix, true).expect_err("HAVE_JIT must be declared");
     assert!(error.contains("HAVE_JIT 1"), "{error}");
 
     write_php_config_header(&prefix);
     write_static_archive(&prefix, &["swoole_stdext.o"]);
     let error =
-        validate_static_runtime_contract(&prefix).expect_err("the JIT object must be present");
+        validate_static_runtime_contract(&prefix, true).expect_err("the JIT object must be present");
     assert!(error.contains("zend_jit.o"), "{error}");
 
     write_static_archive(&prefix, &["zend_jit.o"]);
     let error =
-        validate_static_runtime_contract(&prefix).expect_err("Swoole stdext must be present");
+        validate_static_runtime_contract(&prefix, true).expect_err("Swoole stdext must be present");
+    assert!(error.contains("swoole_stdext.o"), "{error}");
+
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn static_runtime_contract_is_opt_in_for_swoole_free_builds() {
+    let prefix = prefix("static-runtime-swoole-free");
+
+    // A Swoole-free runtime: the stdext object is absent.
+    write_static_archive(&prefix, &["zend_jit.o"]);
+
+    // Not required (generic build / prefix consumption): accepted despite the
+    // missing member — the SAPI has no Swoole dependence.
+    validate_static_runtime_contract(&prefix, false)
+        .expect("a Swoole-free prefix is valid when the contract is not required");
+
+    // Required (Consumer product runtime): the missing member is still refused.
+    let error = validate_static_runtime_contract(&prefix, true)
+        .expect_err("the Swoole runtime contract still enforces when required");
     assert!(error.contains("swoole_stdext.o"), "{error}");
 
     let _ = fs::remove_dir_all(prefix);
@@ -351,7 +371,7 @@ fn static_runtime_contract_refuses_truncated_archive_members() {
     append_archive_member_header(&mut bytes, "zend_jit.o/", 1_000_000);
     fs::write(prefix.join("lib/libphp.a"), bytes).expect("truncated archive");
 
-    let error = validate_static_runtime_contract(&prefix)
+    let error = validate_static_runtime_contract(&prefix, true)
         .expect_err("a truncated archive member must be refused");
     assert!(error.contains("truncated member body"), "{error}");
 

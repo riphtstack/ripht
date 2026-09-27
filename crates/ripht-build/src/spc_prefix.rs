@@ -443,7 +443,7 @@ fn open_static_php_cli_prefix(
         });
     }
 
-    validate_static_runtime_contract(path)
+    validate_static_runtime_contract(path, recipe_requires_swoole(recipe))
         .map_err(StaticPhpCliPrefixError::InvalidRuntimeContract)?;
     let php_version = installed_php_version(path)?;
     if php_version != recipe.php_version() {
@@ -647,7 +647,7 @@ pub fn materialize_static_php_cli_prefix_with_execution(
             "new static PHP prefix provenance does not match its build lock".to_string(),
         ));
     }
-    validate_static_runtime_contract(prefix)
+    validate_static_runtime_contract(prefix, recipe_requires_swoole(recipe))
         .map_err(StaticPhpCliPrefixError::InvalidRuntimeContract)?;
     let php_sha256 = sha256_file(&prefix.join("bin/php"))?;
     let link_plan_sha256 = inspected.sha256().to_string();
@@ -3200,15 +3200,24 @@ fn copy_verified_executable(
     Ok(format!("{:x}", digest.finalize()))
 }
 
+/// Whether a build's own resolved extension set includes Swoole.
+///
+/// The static-runtime contract (`zend_jit.o` / `swoole_stdext.o` / `HAVE_JIT`)
+/// is a Consumer product-runtime concern, so a build enforces it only when it is
+/// actually building Swoole in. Consumer's recipe declares `swoole`, so it keeps the
+/// contract; a lean recipe that omits it is validated Swoole-free.
+fn recipe_requires_swoole(recipe: &RuntimeRecipe) -> bool {
+    recipe
+        .extensions()
+        .iter()
+        .any(|extension| extension.name() == "swoole")
+}
+
 fn swoole_coroutine_context(
     recipe: &RuntimeRecipe,
     prefix: &Path,
 ) -> Result<Option<&'static str>, StaticPhpCliPrefixError> {
-    let has_swoole = recipe
-        .extensions()
-        .iter()
-        .any(|extension| extension.name() == "swoole");
-    if !has_swoole {
+    if !recipe_requires_swoole(recipe) {
         return Ok(None);
     }
     let config = String::from_utf8(read_verified(

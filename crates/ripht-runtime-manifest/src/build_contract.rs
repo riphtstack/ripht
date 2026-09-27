@@ -436,7 +436,11 @@ fn validate_php_prefix_result(
     if php_include_dir(prefix).is_none() {
         return Err(PrefixValidationError::MissingHeaders);
     }
-    validate_static_runtime_contract(prefix)
+    // Prefix consumption/selection carries no recipe, and the SAPI does not
+    // depend on Swoole/stdext/JIT — a usable prefix needs only libphp.a, the
+    // headers, and a link plan. The Swoole runtime contract is enforced at
+    // build time, keyed on the recipe, not here.
+    validate_static_runtime_contract(prefix, false)
         .map_err(PrefixValidationError::StaticRuntimeContract)?;
 
     let input =
@@ -882,7 +886,21 @@ pub fn validate_runtime_prefix(
 /// Validates the compiled JIT and Swoole stdext relationship promised by the
 /// installed runtime. Whether JIT is enabled is an engine-state assertion and
 /// is intentionally verified by executing PHP rather than by reading ini.
-pub fn validate_static_runtime_contract(prefix: &Path) -> Result<(), String> {
+///
+/// The contract is opt-in via `require_swoole_runtime`. `ripht-php-sapi` has no
+/// runtime dependence on Swoole, stdext, or JIT — those objects are only
+/// whole-archive-linked, never called — so a generic Swoole-free prefix is
+/// valid. The requirement belongs to the Consumer product runtime, so a build keys
+/// it on whether its own resolved extension set includes `swoole`; a caller
+/// with no such set (prefix consumption/selection) passes `false`.
+pub fn validate_static_runtime_contract(
+    prefix: &Path,
+    require_swoole_runtime: bool,
+) -> Result<(), String> {
+    if !require_swoole_runtime {
+        return Ok(());
+    }
+
     let include_dir = php_include_dir(prefix).ok_or_else(|| {
         "RIPHT_STATIC_PHP_HEADERS_MISSING: required PHP headers are missing".to_string()
     })?;
