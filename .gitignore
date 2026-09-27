@@ -1,1 +1,11 @@
 target/
+
+# static-php-cli build output: the spc work dirs (.spc-work, .spc-noswoole, …)
+# and their `buildroot/` prefixes are generated artifacts (tens of thousands of
+# files), never source. The machine's global ignore does not cover them.
+**/.spc-*/
+**/buildroot/
+
+# Non-default cargo target dirs (e.g. a `.target-linux` cross-build root) are
+# build output like `target/`, just under another name.
+**/.target-*/
