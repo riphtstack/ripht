@@ -45,7 +45,7 @@ On macOS, the build derives a plan from `bin/php-config` when none is staged.
 A raw `make install` does not install compiler-rt, so a manual
 `./configure --enable-embed=static --prefix=…` prefix must be supplemented with
 the single archive reported by `clang -print-file-name=libclang_rt.osx.a`,
-copied into `<prefix>/lib/`. Consumer's StaticPHP prefix producer performs that
+copied into `<prefix>/lib/`. Ripht's static-PHP prefix producer performs that
 step during construction. Linux derivation is unavailable; its prefix producer
 must stage the current-name schema-5 plan.
 

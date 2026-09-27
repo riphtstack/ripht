@@ -890,7 +890,7 @@ pub fn validate_runtime_prefix(
 /// The contract is opt-in via `require_swoole_runtime`. `ripht-php-sapi` has no
 /// runtime dependence on Swoole, stdext, or JIT — those objects are only
 /// whole-archive-linked, never called — so a generic Swoole-free prefix is
-/// valid. The requirement belongs to the Consumer product runtime, so a build keys
+/// valid. The requirement belongs to a Swoole-bundling product runtime, so a build keys
 /// it on whether its own resolved extension set includes `swoole`; a caller
 /// with no such set (prefix consumption/selection) passes `false`.
 pub fn validate_static_runtime_contract(

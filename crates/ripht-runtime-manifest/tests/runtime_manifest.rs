@@ -357,7 +357,7 @@ fn static_runtime_contract_is_opt_in_for_swoole_free_builds() {
     validate_static_runtime_contract(&prefix, false)
         .expect("a Swoole-free prefix is valid when the contract is not required");
 
-    // Required (Consumer product runtime): the missing member is still refused.
+    // Required (a Swoole-bundling runtime): the missing member is still refused.
     let error = validate_static_runtime_contract(&prefix, true)
         .expect_err("the Swoole runtime contract still enforces when required");
     assert!(error.contains("swoole_stdext.o"), "{error}");

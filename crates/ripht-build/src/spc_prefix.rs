@@ -3203,8 +3203,8 @@ fn copy_verified_executable(
 /// Whether a build's own resolved extension set includes Swoole.
 ///
 /// The static-runtime contract (`zend_jit.o` / `swoole_stdext.o` / `HAVE_JIT`)
-/// is a Consumer product-runtime concern, so a build enforces it only when it is
-/// actually building Swoole in. Consumer's recipe declares `swoole`, so it keeps the
+/// is a product-runtime concern, so a build enforces it only when it is
+/// actually building Swoole in. A recipe that declares `swoole` keeps the
 /// contract; a lean recipe that omits it is validated Swoole-free.
 fn recipe_requires_swoole(recipe: &RuntimeRecipe) -> bool {
     recipe
