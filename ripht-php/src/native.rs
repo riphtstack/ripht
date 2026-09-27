@@ -1,15 +1,25 @@
-//! The `ripht_reactor_*` native functions: thin, version-stamped wrappers over
-//! the process-events **capability** layer (opaque String handles), the layer
-//! that already refuses to hand PHP an fd/pid/pointer.
+//! The `ripht_*` native functions this spike registers — 17 in all, across four
+//! families:
 //!
-//! Each handler follows the `host_control.rs` template: `native::invoke` wraps
-//! the body, contains panics, and writes a fallback on failure. A capability
-//! failure is returned as a *refusal value*, not an error — the boundary never
-//! throws.
+//! - **fd reactor** (`ripht_fd_*`): the spike-owned readiness reactor over opaque
+//!   integer handles ([`crate::reactor`]).
+//! - **offload** (`ripht_offload_thread`): hands CPU work to a Rust thread that
+//!   signals completion through a reactor-polled socketpair.
+//! - **net** (`ripht_net_connect`, `ripht_net_connect_result`): non-blocking
+//!   outbound connect, resolved through the reactor as an opaque handle.
+//! - **reactor capability** (`ripht_reactor_*`): version-stamped wrappers over the
+//!   process-events capability layer (opaque `String` handles), which already
+//!   refuses to hand PHP an fd/pid/pointer.
+//!
+//! Every handler shares one shape: [`native::invoke`] wraps the body, contains
+//! any panic, and writes a fallback value on failure. A failure is returned as a
+//! *refusal value*, not an error — the boundary never throws. All registration
+//! data ([`FUNCTIONS`] and its arginfo) is `'static`, because PHP retains the
+//! name and arginfo pointers for the life of the process.
 
 use std::ffi::c_void;
 use std::hint::black_box;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::thread;
 
 use ripht::advanced::execution::native::{
@@ -26,7 +36,7 @@ use crate::reactor;
 
 /// The functions this spike registers. All data is `'static`, as PHP retains
 /// the name and arginfo pointers for the life of the process.
-pub static FUNCTIONS: [Function; 16] = [
+pub static FUNCTIONS: [Function; 17] = [
     // SAFETY: names and arginfo point to immutable static data; handlers use
     // PHP's native calling convention.
     unsafe {
@@ -124,6 +134,14 @@ pub static FUNCTIONS: [Function; 16] = [
     },
     unsafe {
         Function::new_unchecked(
+            c"ripht_net_connect_result".as_ptr(),
+            zif_net_connect_result,
+            NET_CONNECT_RESULT_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
             c"ripht_reactor_watch".as_ptr(),
             zif_reactor_watch,
             WATCH_ARGINFO.as_ptr().cast(),
@@ -201,6 +219,11 @@ static NET_CONNECT_ARGINFO: [ArgInfo; 4] = [
     ArgInfo::required(c"host".as_ptr(), NativeType::String),
     ArgInfo::required(c"port".as_ptr(), NativeType::Int),
     ArgInfo::required(c"tls".as_ptr(), NativeType::Bool),
+];
+
+static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
 ];
 
 // --- G5 fd-readiness arginfo (int handles) ---
@@ -618,19 +641,7 @@ unsafe extern "C" fn zif_offload_thread(execute_data: *mut c_void, return_value:
                     Ok(pair) => pair,
                     Err(reason) => return Ok(protocol::refused_value(&reason)),
                 };
-
-                thread::spawn(move || {
-                    let mut acc = 0_u64;
-                    for i in 0..units {
-                        acc = acc.wrapping_add(i.wrapping_mul(2_654_435_761));
-                    }
-                    black_box(acc);
-                    let byte = [1_u8];
-                    // SAFETY: write_fd is an owned, valid fd for this thread; one byte.
-                    // (The enclosing `unsafe` block extends lexically into this closure.)
-                    libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1);
-                    // write_fd drops here → the peer sees EOF/readable.
-                });
+                spawn_offload(units, write_fd);
 
                 Ok(protocol::ok_value([(
                     "handle",
@@ -639,6 +650,37 @@ unsafe extern "C" fn zif_offload_thread(execute_data: *mut c_void, return_value:
             },
         )
     };
+}
+
+/// Spawns the detached offload worker: it runs `units` iterations of a pure-Rust
+/// busy loop OFF the carrier thread, then signals completion with one byte on
+/// `write_fd`. Kept a free function — not a closure nested in the handler's
+/// `unsafe { native::invoke(..) }` — so the raw send owns the smallest possible
+/// `unsafe` scope. The worker never enters the PHP engine, so occupancy is
+/// untouched.
+fn spawn_offload(units: u64, write_fd: OwnedFd) {
+    thread::spawn(move || {
+        let mut acc = 0_u64;
+        for i in 0..units {
+            acc = acc.wrapping_add(i.wrapping_mul(2_654_435_761));
+        }
+        black_box(acc);
+
+        // Signal completion with one byte. `send` (not `write`) so `MSG_NOSIGNAL`
+        // can suppress SIGPIPE on Linux if PHP already closed the read side; macOS
+        // relies on `SO_NOSIGPIPE`, set on the offload socketpair at creation (see
+        // reactor::offload_pair).
+        let byte = [1_u8];
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        // SAFETY: `write_fd` is an owned, valid fd for this thread; 1 byte.
+        let sent = unsafe { libc::send(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1, flags) };
+        // A negative return is a closed peer (EPIPE) — harmless: dropping `write_fd`
+        // below still delivers EOF/readable to the reactor.
+        let _ = sent;
+    });
 }
 
 /// `ripht_net_connect(string $host, int $port, bool $tls): array` → `{ok, handle}`
@@ -667,6 +709,36 @@ unsafe extern "C" fn zif_net_connect(execute_data: *mut c_void, return_value: *m
 
                 Ok(match reactor::connect(host, port) {
                     Ok(handle) => protocol::ok_value([("handle", PhpValue::from(handle as i64))]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_net_connect_result(int $handle): array` → `{ok: true}` once the connect
+/// initiated by `ripht_net_connect` has completed, or a refusal on failure.
+///
+/// The PHP side calls this after parking the handle on WRITABLE: `ripht_net_connect`
+/// → arm/park writable → `ripht_net_connect_result`. A bad handle is refused
+/// (`bad_handle`).
+unsafe extern "C" fn zif_net_connect_result(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                Ok(match reactor::connect_result(id) {
+                    Ok(()) => protocol::ok_value([]),
                     Err(reason) => protocol::refused_value(&reason),
                 })
             },

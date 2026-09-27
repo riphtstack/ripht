@@ -2,14 +2,16 @@
 
 declare(strict_types=1);
 
-// C5.5 — Context::runProcess(Runnable): real cross-process EXECUTION. A Runnable
-// runs in a forked sibling process (rehydrated far-side through the context's
-// Registry, gated), its Completion projects back, and an ungranted unit is Refused
-// and never runs. The calling fiber parks while the subprocess works.
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c55_runprocess -- --test-threads=1
-//   ./target/debug/run_php php/tests/c55_runprocess.php     # direct, no env vars needed
+/**
+ * C5.5 — Context::runProcess(Runnable): real cross-process EXECUTION. A Runnable
+ * runs in a forked sibling process (rehydrated far-side through the context's
+ * Registry, gated), its Completion projects back, and an ungranted unit is Refused
+ * and never runs. The calling fiber parks while the subprocess works.
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c55_runprocess -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c55_runprocess.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -27,7 +29,10 @@ use Ripht\Time;
 /** @return array{sum: int, pid: int} */
 final readonly class Adder implements Runnable
 {
-    public function __construct(public int $a, public int $b) {}
+    public function __construct(
+        public int $a,
+        public int $b,
+    ) {}
 
     /** @return array{sum: int, pid: int} */
     public function __invoke(Context $context): array
@@ -38,7 +43,9 @@ final readonly class Adder implements Runnable
 
 final readonly class Boom implements Runnable
 {
-    public function __construct(public string $note = 'boom') {}
+    public function __construct(
+        public string $note = 'boom',
+    ) {}
 
     public function __invoke(Context $context): mixed
     {
@@ -49,7 +56,10 @@ final readonly class Boom implements Runnable
 /** Uses the far-side scheduler: sleeps in its own Runtime, then returns — proving the child has a real runtime. */
 final readonly class SlowAdder implements Runnable
 {
-    public function __construct(public int $a, public int $b) {}
+    public function __construct(
+        public int $a,
+        public int $b,
+    ) {}
 
     public function __invoke(Context $context): int
     {
@@ -62,7 +72,9 @@ final readonly class SlowAdder implements Runnable
 /** A Runnable whose class the Registry does not declare — must be Refused, never run. */
 final readonly class Unlisted implements Runnable
 {
-    public function __construct(public string $marker = 'x') {}
+    public function __construct(
+        public string $marker = 'x',
+    ) {}
 
     public function __invoke(Context $context): string
     {
@@ -82,7 +94,9 @@ final class Doubler
 /** A Runnable that NEEDS a capability — works only when the child bootstrap provided it. */
 final readonly class NeedsDoubler implements Runnable
 {
-    public function __construct(public int $n) {}
+    public function __construct(
+        public int $n,
+    ) {}
 
     public function __invoke(Context $context): int
     {
@@ -103,7 +117,7 @@ $out = new Runtime()->run(static function (Context $c): array {
     $registry = new Registry();
     $registry->declare(Adder::class);
     $registry->declare(Boom::class);
-    // Unlisted intentionally NOT declared.
+    /** Unlisted intentionally NOT declared. */
     $c->provide($registry);
 
     return [
@@ -113,23 +127,25 @@ $out = new Runtime()->run(static function (Context $c): array {
     ];
 });
 
-// 1) A Runnable ran in a real sibling process; its Completion returned.
+/** 1) A Runnable ran in a real sibling process; its Completion returned. */
 $ok = $out['ok'];
 $assert($ok instanceof Completed, 'runProcess returns a Completed for a returning Runnable');
 $assert($ok instanceof Completed && is_array($ok->value) && $ok->value['sum'] === 42, 'the far-side computed the value (20+22)');
 $assert($ok instanceof Completed && is_array($ok->value) && $ok->value['pid'] !== $parentPid && $ok->value['pid'] !== 0, 'it ran in a DIFFERENT process');
 
-// 2) A throw crosses back as Threw with crossed_process provenance.
+/** 2) A throw crosses back as Threw with crossed_process provenance. */
 $threw = $out['threw'];
 $assert($threw instanceof Threw && $threw->class === 'RuntimeException', 'a far-side throw returns as Threw');
 $assert($threw instanceof Threw && ($threw->provenance['crossed_process'] ?? false) === true, 'the Threw is marked crossed_process');
 
-// 3) An ungranted Runnable is Refused and never ran.
+/** 3) An ungranted Runnable is Refused and never ran. */
 $refused = $out['refused'];
 $assert($refused instanceof Refused && $refused->reason === 'undeclared', 'an undeclared Runnable is Refused(undeclared), never run');
 
-// 4) The calling fiber PARKS during the subprocess: a ticker makes full progress
-//    while a 30ms far-side unit runs. And parallel runs several across processes.
+/**
+ * 4) The calling fiber PARKS during the subprocess: a ticker makes full progress
+ *    while a 30ms far-side unit runs. And parallel runs several across processes.
+ */
 $ticks = 0;
 $par = new Runtime()->run(static function (Context $c) use (&$ticks): array {
     $registry = new Registry();
@@ -153,8 +169,10 @@ $assert($crossed instanceof Completed && $crossed->value === 11, 'a far-side uni
 $assert($par[1] instanceof Completed && $par[1]->value === 5, 'the ticker completed all five ticks');
 $assert($ticks === 5, 'the ticker ran while runProcess parked (the carrier was not blocked)');
 
-// 5) Far-side capabilities: a Runnable that need()s a capability fails in the fresh
-//    child WITHOUT a bootstrap, and succeeds WHEN a bootstrap rebuilds it far-side.
+/**
+ * 5) Far-side capabilities: a Runnable that need()s a capability fails in the fresh
+ *    child WITHOUT a bootstrap, and succeeds WHEN a bootstrap rebuilds it far-side.
+ */
 $caps = new Runtime()->run(static function (Context $c): array {
     $registry = new Registry();
     $registry->declare(NeedsDoubler::class);

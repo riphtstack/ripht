@@ -10,8 +10,8 @@ WHAT IT IS
 
   Two ratified contracts bound the work:
     CONTRACT.md  — the frozen ripht_* NATIVE floor (ripht <-> ripht-php).
-    SURFACE.md   — the PHP SEAM (ripht-php <-> consumers), v1.4, co-ratified with the
-                   framework session and proven end-to-end by C1-C7.
+    SURFACE.md   — the PHP SEAM (ripht-php <-> consumers), v1.6, co-ratified with the
+                   framework session and proven end-to-end by C1-C10 + the Fixed-Findings round.
 
 PROVEN (each stage green before the next; all PHPStan level max, clippy -D warnings, fmt)
   C0    Engine up + the 16-function ripht_* contract registered (sandbox host).      smoke.php
@@ -38,6 +38,11 @@ PROVEN (each stage green before the next; all PHPStan level max, clippy -D warni
         and an unwakeable cycle → HostFault(deadlock).                                c9_channel.php
   --    Example suite: seven runnable non-Consumer examples cover the whole surface.  stage_examples.rs
         (plain_app · streaming · worker_pool · supervision · capabilities · remote_call · interop)
+  FIX   Fixed-Findings round (SURFACE v1.6): cancel-safe runProcess/Cpu (SIGKILL+reap,   c8_cancel_cleanup.php
+        no leak); non-blocking + deadline-cancellable connect (17 natives, +net_connect_result);
+        SIGPIPE-hardened writes; Completion property surface (CompletionStatus + $ok/$failed/…
+        hooks + durationNs + value()/valueOr()); parallelProcess (flat, no ->value->value);
+        Io writeAll/readAll/readExactly + Clock now/elapsed helpers.                    c10_io_robustness.php
 
 HONEST BOUNDARY
   - The ripht_* natives are SANDBOX-HOSTED in ripht-php-host today. P1 (the ripht

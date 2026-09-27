@@ -2,14 +2,16 @@
 
 declare(strict_types=1);
 
-// C6 — cancellable Transport over the reactor. A request connects (ripht_net_connect),
-// writes, and PARKS reading the response; the ambient context deadline cancels an
-// in-flight read as an event (client-abort). Proven against a LOCAL fixture TCP
-// server (a forked process) — no live calls.
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c6_transport -- --test-threads=1
-//   ./target/debug/run_php php/tests/c6_transport.php     # direct, no env vars needed
+/**
+ * C6 — cancellable Transport over the reactor. A request connects (ripht_net_connect),
+ * writes, and PARKS reading the response; the ambient context deadline cancels an
+ * in-flight read as an event (client-abort). Proven against a LOCAL fixture TCP
+ * server (a forked process) — no live calls.
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c6_transport -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c6_transport.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -55,14 +57,16 @@ $startFixture = static function (int $delayMs) use ($assert): array {
             fwrite($conn, 'PONG:' . trim((string) $req));
             fclose($conn);
         }
-        posix_kill(posix_getpid(), SIGKILL); // no PHP shutdown in the fixture fork
+        /** No PHP shutdown in the fixture fork. */
+        posix_kill(posix_getpid(), SIGKILL);
     }
-    fclose($server); // parent's listener copy; the fixture child keeps its own
+    /** Parent's listener copy; the fixture child keeps its own. */
+    fclose($server);
 
     return [$pid, $port];
 };
 
-// 1) A fixture request returns: connect, write, park-read the response.
+/** 1) A fixture request returns: connect, write, park-read the response. */
 [$pid1, $port1] = $startFixture(0);
 $ok = new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static fn (Context $x): array => new SocketTransport()->request(['host' => '127.0.0.1', 'port' => $port1, 'body' => 'PING']),
@@ -73,8 +77,10 @@ $assert(
     'a fixture request returns the response over the reactor',
 );
 
-// 2) A deadline cancels an in-flight request: the fixture delays 300ms, the 30ms
-//    deadline fires first, and the parked read releases as Cancelled(Deadline).
+/**
+ * 2) A deadline cancels an in-flight request: the fixture delays 300ms, the 30ms
+ *    deadline fires first, and the parked read releases as Cancelled(Deadline).
+ */
 [$pid2, $port2] = $startFixture(300);
 $t0 = hrtime(true);
 $cancelled = new Runtime()->run(static fn (Context $c): array => $c->withDeadline(0.03)->parallel([

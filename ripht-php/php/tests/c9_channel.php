@@ -2,14 +2,16 @@
 
 declare(strict_types=1);
 
-// C9 — Channel / select: the streaming primitive. Bounded buffer + backpressure,
-// capacity-0 rendezvous, fan-out, select fan-in, close/drain, send-on-closed,
-// deadline-cancels-a-parked-receive, and deadlock → HostFault. Same-scheduler,
-// no native. Straight-line, no async/await.
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c9_channel -- --test-threads=1
-//   ./target/debug/run_php php/tests/c9_channel.php     # direct, no env vars needed
+/**
+ * C9 — Channel / select: the streaming primitive. Bounded buffer + backpressure,
+ * capacity-0 rendezvous, fan-out, select fan-in, close/drain, send-on-closed,
+ * deadline-cancels-a-parked-receive, and deadlock → HostFault. Same-scheduler,
+ * no native. Straight-line, no async/await.
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c9_channel -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c9_channel.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -28,8 +30,10 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-// 1) Bounded buffer + backpressure + FIFO: a capacity-1 channel forces the producer
-//    to park between sends until the consumer drains; order is preserved.
+/**
+ * 1) Bounded buffer + backpressure + FIFO: a capacity-1 channel forces the producer
+ *    to park between sends until the consumer drains; order is preserved.
+ */
 $order = new Runtime()->run(static function (Context $c): array {
     $channel = $c->channel(1);
     $received = [];
@@ -46,7 +50,7 @@ $order = new Runtime()->run(static function (Context $c): array {
                     $received[] = $channel->receive();
                 }
             } catch (ChannelClosed) {
-                // drained
+                /** Drained. */
             }
         },
     ]);
@@ -55,7 +59,7 @@ $order = new Runtime()->run(static function (Context $c): array {
 });
 $assert($order === ['A', 'B', 'C'], 'a bounded channel preserves FIFO under backpressure (got: ' . implode(',', $order) . ')');
 
-// 2) capacity-0 rendezvous: send and receive hand off directly, no buffer.
+/** 2) capacity-0 rendezvous: send and receive hand off directly, no buffer. */
 $rendezvous = new Runtime()->run(static function (Context $c): mixed {
     $channel = $c->channel(0);
     $result = null;
@@ -70,7 +74,7 @@ $rendezvous = new Runtime()->run(static function (Context $c): mixed {
 });
 $assert($rendezvous === 'rendezvous', 'a capacity-0 channel rendezvouses a sender and receiver');
 
-// 3) Fan-out: one producer, three consumers; every value is consumed exactly once.
+/** 3) Fan-out: one producer, three consumers; every value is consumed exactly once. */
 $sum = new Runtime()->run(static function (Context $c): int {
     $channel = $c->channel(4);
     $total = 0;
@@ -89,7 +93,7 @@ $sum = new Runtime()->run(static function (Context $c): int {
                     $total += $channel->receive();
                 }
             } catch (ChannelClosed) {
-                // drained
+                /** Drained. */
             }
         };
     }
@@ -99,7 +103,7 @@ $sum = new Runtime()->run(static function (Context $c): int {
 });
 $assert($sum === 21, 'fan-out to three consumers drains every value once (1..6 = 21, got ' . $sum . ')');
 
-// 4) select fan-in: pull from whichever of two channels is ready, dropping each as it closes.
+/** 4) select fan-in: pull from whichever of two channels is ready, dropping each as it closes. */
 $fan = new Runtime()->run(static function (Context $c): array {
     $a = $c->channel(2);
     $b = $c->channel(2);
@@ -145,7 +149,7 @@ $fan = new Runtime()->run(static function (Context $c): array {
 });
 $assert($fan === ['a1', 'a2', 'b1'], 'select fans in across channels until each closes (got: ' . implode(',', $fan) . ')');
 
-// 5) close drains the buffer, THEN receive throws ChannelClosed.
+/** 5) close drains the buffer, THEN receive throws ChannelClosed. */
 $drain = new Runtime()->run(static function (Context $c): array {
     $channel = $c->channel(3);
     $channel->send('x');
@@ -165,7 +169,7 @@ $drain = new Runtime()->run(static function (Context $c): array {
 });
 $assert($drain['out'] === ['x', 'y'] && $drain['closedSeen'] === true, 'close drains the buffer then receive throws ChannelClosed');
 
-// 6) send on a closed channel throws SendOnClosed.
+/** 6) send on a closed channel throws SendOnClosed. */
 $sendClosed = new Runtime()->run(static function (Context $c): bool {
     $channel = $c->channel(1);
     $channel->close();
@@ -179,7 +183,7 @@ $sendClosed = new Runtime()->run(static function (Context $c): bool {
 });
 $assert($sendClosed === true, 'send on a closed channel throws SendOnClosed');
 
-// 7) A deadline releases a fiber parked in receive() → Cancelled(Deadline), no hang.
+/** 7) A deadline releases a fiber parked in receive() → Cancelled(Deadline), no hang. */
 $t0 = hrtime(true);
 $deadlined = new Runtime()->run(static fn (Context $c): array => $c->withDeadline(0.02)->parallel([
     static fn (Context $x): mixed => $x->channel(1)->receive(),
@@ -191,9 +195,10 @@ $assert(
 );
 $assert($elapsedMs < 500.0, "the parked receive released at the deadline, not hung (elapsed {$elapsedMs}ms)");
 
-// 8) An all-blocked cycle nothing can wake settles as HostFault('deadlock'), not a hang.
+/** 8) An all-blocked cycle nothing can wake settles as HostFault('deadlock'), not a hang. */
 $deadlock = new Runtime()->run(static fn (Context $c): array => $c->parallel([
-    static fn (Context $x): mixed => $x->channel(1)->receive(), // no producer, no deadline
+    /** No producer, no deadline. */
+    static fn (Context $x): mixed => $x->channel(1)->receive(),
 ]));
 $assert(
     $deadlock[0] instanceof HostFault && $deadlock[0]->reason === 'deadlock',

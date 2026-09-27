@@ -1,5 +1,14 @@
-# ripht-php SURFACE contract — v1.5 (ratified 2026-09-27, both sides; later changes ratified by both)
+# ripht-php SURFACE contract — v1.6 (ratified 2026-09-27, both sides; later changes ratified by both)
 
+> v1.6 (2026-09-27): `Completion` gains a PROPERTY introspection surface (owner-directed) — a
+> `CompletionStatus` enum (`$status` for `match`), boolean hooks `$ok/$failed/$cancelled/$threw/$hostFaulted`
+> derived from `$status`, `$durationNs`, and value-extraction methods `value()`/`valueOr()`; the marks
+> (`$identity/$startedNs/$endedNs`) are now read as PROPERTIES (the pass-through methods are gone). Added
+> `Context::parallelProcess` (flat `list<Completion|Refused>`, no wrapping — kills the `->value->value`
+> double-unwrap). `Net::connect` is now non-blocking + deadline-cancellable. `Io` gains
+> `writeAll`/`readAll`/`readExactly`; `Clock` gains `now`/`elapsedNs`/`elapsed`; `Io::accept` is RESERVED
+> (needs a listener native). This MOVES the boundary consumer signed as "keep Completion raw" — owner
+> authority; predicates read the CALL OUTCOME (mechanism), never the returned value (that stays policy).
 > v1.5 (2026-09-27): `Channel`/`select` IMPLEMENTED (were stubs) — same-scheduler, no native; added
 > `SendOnClosed extends ChannelClosed`; a deadlocked all-blocked cycle settles as `HostFault('deadlock')`.
 > Cross-fork channels reserved. `Completion` unchanged.
@@ -22,8 +31,8 @@
 
 The ratified PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app, Consumer,
 any framework). This file IS the boundary: consumers code to it, ripht-php implements it, both sides
-ratify any change. **v1.5 is proven end-to-end** — every interface here was exercised by a green stage
-(C1–C9) and the example suite; see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
+ratify any change. **v1.6 is proven end-to-end** — every interface here was exercised by a green stage
+(C1–C10) and the example suite; see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
 intent + the named decisions. All PHP is **PHPStan level `max`** (`php/phpstan.neon`), `declare(strict_types=1)`.
 
 ## The separation (non-negotiable)
@@ -76,23 +85,50 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
 
 Static facades over the ambient scheduler; the caller writes straight-line code:
 
-- `Io::read(int $handle, int $max = 65536): string` · `Io::write(int $handle, string $data): int` ·
-  `Io::accept(int $handle): int`.
+- `Io::read(int $handle, int $max = 65536): string` · `Io::write(int $handle, string $data): int` — the
+  single low-level ops (one call under-delivers on a full/non-blocking buffer). The full-guarantee helpers:
+  `Io::writeAll(int $handle, string $data): int` (writes EVERY byte, parking on writable for backpressure),
+  `Io::readAll(int $handle): string` (to EOF), `Io::readExactly(int $handle, int $len): string` (exactly
+  `$len` or throws on early EOF / negative length). `Io::accept(int $handle): int` is **RESERVED** — it
+  throws; a server accept loop needs a listener native the `ripht_*` floor does not yet provide.
 - `Cpu::run(int $workUnits): void` — offload CPU work (Rust-side work-units) OFF the carrier thread; the
   fiber parks until done (`ripht_offload_thread`). It takes work-UNITS, **never a PHP closure**: the
   engine is non-ZTS, so a closure cannot run off the carrier — accepting one and running it inline would
   silently freeze every fiber (the exact opposite of the contract). Off-carrier PHP work is
   `Context::runProcess(Runnable)` (process isolation). Cpu = off-carrier Rust; runProcess = off-carrier
   PHP; neither ever silently runs on the carrier.
-- `Time::sleep(float $seconds): void` (reactor timer) · `Clock::nowNs(): int` (monotonic).
-- `Net::connect(string $host, int $port, bool $tls = false): int` — an outbound reactor handle
-  (`ripht_net_connect`), then used with `Io`.
+- `Time::sleep(float $seconds): void` (reactor timer) · `Clock::nowNs(): int` (monotonic) ·
+  `Clock::now(): float` (seconds) · `Clock::elapsedNs(int $sinceNs): int` · `Clock::elapsed(int $sinceNs): float`.
+- `Net::connect(string $host, int $port, bool $tls = false): int` — an outbound reactor handle, then used
+  with `Io`. **Non-blocking + deadline-cancellable:** it parks on writability (the connect-complete signal)
+  and confirms the outcome, so a black-holed connect settles `Cancelled` on the context deadline instead of
+  hanging; a refused connection surfaces as `HostFault`. TLS is not yet supported.
 - Every primitive is **cancellation-aware**: a cancelled context releases a parked primitive as an
   event (never hangs — no poll).
 
 ## Completion — the raw signal (4-case tagged sum; consumer classifies)
 
-`Completion` (marker) with `identity(): ?string`, `startedNs(): int`, `endedNs(): int`, and variants:
+`Completion` is a value with a PROPERTY introspection surface (8.4 hooks) — no `instanceof` ladder to read
+an outcome:
+
+- **Marks (properties):** `?string $identity` · `int $startedNs` · `int $endedNs` · `int $durationNs`
+  (derived, `endedNs - startedNs`).
+- **Status (for `match`):** `CompletionStatus $status`, a pure enum with one case per variant —
+  `Completed | Cancelled | Threw | HostFault`. `match ($c->status) { … }` is the exhaustive read.
+- **Predicates (bool hooks, derived from `$status`):** `$ok` (Completed) · `$failed` (Threw|HostFault) ·
+  `$cancelled` · `$threw` · `$hostFaulted`.
+- **Value extraction (methods):** `value(): mixed` (the Completed value, else a `LogicException`) ·
+  `valueOr(mixed $default): mixed` (the Completed value, else the default). `$value` as a property lives
+  only on `Completed`; these read it off any variant without ceremony.
+
+> **Two-axis boundary marker (mechanism vs policy — do not erode).** These accessors report what the CALL
+> DID (the outcome axis: returned / cancelled / threw / host-faulted) — that is mechanism, so it belongs on
+> `Completion`. What a returned VALUE MEANS (a domain `Err`, retryability, an error category) is a DIFFERENT
+> axis — policy, the consumer's. A `Completed` whose value IS a consumer `Err` is `$ok === true` here and
+> lands in the consumer's Err channel there; both correct. So `$isErr`/`$errorCategory`/`$retryable` (which
+> read the value) must NEVER land on `Completion`. That is what keeps ripht-php from needing to know `Err`.
+
+The four variants (match with `instanceof` for variant-specific extras):
 
 - `Completed(mixed $value)` — success (T). Even a consumer's `Err` returned by the work arrives as
   `Completed($errValue)` — ripht-php doesn't know `Err`; the consumer inspects the value.
@@ -132,7 +168,12 @@ the honest home for running a PHP unit off the carrier:
 - `Context::runProcess(Runnable, ?callable $bootstrap = null): Completion|Refused` — project → cross →
   rehydrate far-side through the tier's `Registry` (gated) → invoke with a far context → project the
   `Completion` back; or `Refused` when the far tier didn't declare/grant it (never ran). The fiber parks
-  until done; cancellation-aware. Batch across processes via `parallel([fn($c) => $c->runProcess($a), …])`.
+  until done; cancellation-aware.
+- `Context::parallelProcess(list<Runnable> $works, ?callable $bootstrap = null): list<Completion|Refused>`
+  — run N Runnables across sibling processes concurrently and return the FLAT results (each element IS the
+  raw `runProcess` return, NOT wrapped in a `parallel`-style `Completed`). Prefer this over
+  `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
+  double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
   - **Far-side capabilities via `$bootstrap(Context $far): void`.** The child's root context is FRESH — it
     does NOT inherit the parent's live capabilities (a forked DB/socket handle corrupts). `$bootstrap`
     runs in the child on the fresh root BEFORE the Runnable and provides freshly REBUILT capabilities, so

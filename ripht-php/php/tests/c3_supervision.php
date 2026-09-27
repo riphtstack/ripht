@@ -2,11 +2,13 @@
 
 declare(strict_types=1);
 
-// C3 — supervision Context: the 4-case Completion + cancel-as-event.
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c3_supervision -- --test-threads=1
-//   ./target/debug/run_php php/tests/c3_supervision.php     # direct, no env vars needed
+/**
+ * C3 — supervision Context: the 4-case Completion + cancel-as-event.
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c3_supervision -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c3_supervision.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -27,12 +29,15 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-// A) HostFault is DISTINCT from Threw. A reactor refusal (arming an invalid
-//    handle) is host/infra, not the unit body — it surfaces as HostFault. Run in
-//    isolation so no sibling-fault cancellation muddies the classification.
+/**
+ * A) HostFault is DISTINCT from Threw. A reactor refusal (arming an invalid
+ *    handle) is host/infra, not the unit body — it surfaces as HostFault. Run in
+ *    isolation so no sibling-fault cancellation muddies the classification.
+ */
 $host = new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static function (Context $x): string {
-        return Io::read(999999); // invalid handle -> ReactorFault -> HostFault
+        /** Invalid handle -> ReactorFault -> HostFault. */
+        return Io::read(999999);
     },
 ]));
 $threw = new Runtime()->run(static fn (Context $c): array => $c->parallel([
@@ -46,9 +51,11 @@ $assert(
     'a unit-body throw surfaces as Threw',
 );
 
-// B) A deadline releases a parked fiber as an EVENT -> Cancelled(Deadline). The
-//    work parks on a 1s sleep under a 20ms deadline; it must wake at ~20ms, never
-//    hang for the full second.
+/**
+ * B) A deadline releases a parked fiber as an EVENT -> Cancelled(Deadline). The
+ *    work parks on a 1s sleep under a 20ms deadline; it must wake at ~20ms, never
+ *    hang for the full second.
+ */
 $t0 = hrtime(true);
 $deadlined = new Runtime()->run(static function (Context $c): array {
     return $c->withDeadline(0.02)->parallel([
@@ -66,12 +73,15 @@ $assert(
 );
 $assert($elapsedMs < 500.0, "the deadline fired (~20ms), the 1s sleep did not hang (elapsed {$elapsedMs}ms)");
 
-// C) A fault in parallel cancels live siblings: the throwing work is Threw, the
-//    parked sleeper releases as Cancelled(SiblingFault) — proving cancel-as-event
-//    reaches a fiber parked deep in a primitive.
+/**
+ * C) A fault in parallel cancels live siblings: the throwing work is Threw, the
+ *    parked sleeper releases as Cancelled(SiblingFault) — proving cancel-as-event
+ *    reaches a fiber parked deep in a primitive.
+ */
 $sib = new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static function (Context $x): string {
-        Time::sleep(1.0); // long sleeper; must be cancelled, not awaited
+        /** Long sleeper; must be cancelled, not awaited. */
+        Time::sleep(1.0);
 
         return 'never';
     },
@@ -87,7 +97,7 @@ $assert(
     'the live sibling released as Cancelled(SiblingFault)',
 );
 
-// D) onReap runs LIFO, is un-skippable even on a throw, and sees the completion.
+/** D) onReap runs LIFO, is un-skippable even on a throw, and sees the completion. */
 $order = [];
 $seen = null;
 new Runtime()->run(static function (Context $c) use (&$order, &$seen): array {
@@ -108,9 +118,9 @@ new Runtime()->run(static function (Context $c) use (&$order, &$seen): array {
 $assert($order === ['second', 'first'], 'onReap ran LIFO on the throw path (got: ' . implode(',', $order) . ')');
 $assert($seen instanceof Threw, 'onReap received the raw Threw completion');
 
-// E) Every Completion carries monotonic start/end marks.
+/** E) Every Completion carries monotonic start/end marks. */
 $assert(
-    $threw[0] instanceof Completion && $threw[0]->endedNs() >= $threw[0]->startedNs(),
+    $threw[0] instanceof Completion && $threw[0]->endedNs >= $threw[0]->startedNs,
     'a completion carries monotonic started/ended marks',
 );
 

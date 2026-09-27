@@ -4,15 +4,17 @@ declare(strict_types=1);
 
 namespace Ripht\Examples;
 
-// SUPERVISION — the 4-case Completion + cancel-as-event, non-Consumer. A batch runs
-// under a deadline: the slow work is cancelled (Cancelled(Deadline)); a throwing
-// work becomes Threw and cancels its live siblings (Cancelled(SiblingFault)); an
-// onReap hook runs on every path for cleanup. This is how a consumer branches the
-// raw Completion — the mechanism catches, the consumer classifies. No async/await.
-//
-// Run (from the ripht-php crate root):
-//   ./target/debug/run_php php/examples/supervision.php
-//   composer -d php run example:supervision
+/**
+ * SUPERVISION — the 4-case Completion + cancel-as-event, non-Consumer. A batch runs
+ * under a deadline: the slow work is cancelled (Cancelled(Deadline)); a throwing
+ * work becomes Threw and cancels its live siblings (Cancelled(SiblingFault)); an
+ * onReap hook runs on every path for cleanup. This is how a consumer branches the
+ * raw Completion — the mechanism catches, the consumer classifies. No async/await.
+ *
+ * Run (from the ripht-php crate root):
+ *   ./target/debug/run_php php/examples/supervision.php
+ *   composer -d php run example:supervision
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -36,16 +38,18 @@ function supervision_demo(): array
         default => 'hostfault',
     };
 
-    // A deadline cancels a slow work; onReap still runs on the cancel path.
+    /** A deadline cancels a slow work; onReap still runs on the cancel path. */
     $deadline = 'unknown';
     $reaped = 0;
     new Runtime()->run(static function (Context $c) use (&$deadline, &$reaped, $classify): void {
         $results = $c->withDeadline(0.02)->parallel([
             static function (Context $x) use (&$reaped): string {
                 $x->onReap(static function (Completion $_c) use (&$reaped): void {
-                    $reaped++; // runs even though this work is cancelled
+                    /** Runs even though this work is cancelled. */
+                    $reaped++;
                 });
-                Time::sleep(1.0); // far past the 20ms deadline
+                /** Far past the 20ms deadline. */
+                Time::sleep(1.0);
 
                 return 'never';
             },
@@ -53,13 +57,14 @@ function supervision_demo(): array
         $deadline = $classify($results[0]);
     });
 
-    // A fault in a batch cancels the live sibling.
+    /** A fault in a batch cancels the live sibling. */
     $thrower = 'unknown';
     $sibling = 'unknown';
     new Runtime()->run(static function (Context $c) use (&$thrower, &$sibling, $classify): void {
         $results = $c->parallel([
             static function (Context $x): string {
-                Time::sleep(1.0); // long sleeper — must be cancelled, not awaited
+                /** Long sleeper — must be cancelled, not awaited. */
+                Time::sleep(1.0);
 
                 return 'never';
             },

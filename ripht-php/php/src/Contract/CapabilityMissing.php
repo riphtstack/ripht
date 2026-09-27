@@ -12,8 +12,9 @@ namespace Ripht\Contract;
  */
 final class CapabilityMissing extends \RuntimeException
 {
-    public function __construct(public readonly string $capability)
-    {
+    public function __construct(
+        public readonly string $capability,
+    ) {
         parent::__construct("capability not provided to this context: {$capability}");
     }
 }

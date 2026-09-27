@@ -19,6 +19,12 @@ use std::time::Duration;
 use polling::{Event, Events, PollMode, Poller};
 
 thread_local! {
+    /// Cross-fork invariant: a forked child MUST NOT touch this reactor and must
+    /// `_exit`/be SIGKILLed rather than unwind. Never run the `OwnedFd`
+    /// destructors on fds inherited by the child — closing them would corrupt the
+    /// parent's connections. The parent's fd table and this thread-local memory
+    /// stay consistent across the fork because of copy-on-write and the child's
+    /// separate fd table; the child simply abandons both.
     static REACTOR: RefCell<Option<Reactor>> = const { RefCell::new(None) };
 }
 
@@ -63,6 +69,30 @@ fn with_reactor<R>(body: impl FnOnce(&mut Reactor) -> Result<R, String>) -> Resu
     })
 }
 
+/// Suppresses `SIGPIPE` for writes to `fd` so a closed peer can never kill the
+/// process (Swoole may reinstall the default disposition). On macOS this sets
+/// `SO_NOSIGPIPE` — nix exposes no wrapper for it, so it goes through `libc`
+/// directly. On Linux the same guarantee comes from `MSG_NOSIGNAL` on each
+/// `send`, so this is a deliberate no-op there.
+fn suppress_sigpipe(fd: &OwnedFd) {
+    #[cfg(target_os = "macos")]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: `fd` is owned and valid; SO_NOSIGPIPE expects a 4-byte int.
+        unsafe {
+            libc::setsockopt(
+                fd.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const on).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = fd;
+}
+
 /// Mints a UNIX stream socketpair; returns opaque `(read_id, write_id)` handles.
 pub fn socketpair() -> Result<(u64, u64), String> {
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
@@ -74,6 +104,8 @@ pub fn socketpair() -> Result<(u64, u64), String> {
         SockFlag::empty(),
     )
     .map_err(|error| format!("socketpair: {error}"))?;
+    suppress_sigpipe(&a);
+    suppress_sigpipe(&b);
 
     with_reactor(|reactor| {
         let id_a = reactor.next;
@@ -101,6 +133,8 @@ pub fn offload_pair() -> Result<(u64, OwnedFd), String> {
         SockFlag::empty(),
     )
     .map_err(|error| format!("offload_socketpair: {error}"))?;
+    suppress_sigpipe(&read_fd);
+    suppress_sigpipe(&write_fd);
 
     with_reactor(|reactor| {
         let read_id = reactor.next;
@@ -110,26 +144,92 @@ pub fn offload_pair() -> Result<(u64, OwnedFd), String> {
     })
 }
 
-/// Establishes an outbound TCP connection and registers it as an opaque reactor
-/// handle (arm/poll/read/write/close all apply). The connect is blocking — fine
-/// for the C6 local fixture; a non-blocking connect + park is a later refinement.
-/// The connected socket stays blocking, exactly like a socketpair handle: PHP only
-/// reads after a readable event, so the read has data. TLS is not yet supported.
+/// Initiates a non-blocking, deadline-cancellable outbound TCP connection and
+/// registers the socket as an opaque reactor handle (arm/poll/read/write/close
+/// all apply). The handle returns IMMEDIATELY — the connection may still be in
+/// flight — so the caller parks on WRITABLE and then calls [`connect_result`] to
+/// learn the outcome; a deadline that fires first cancels the connect simply by
+/// closing the handle. An immediate success (e.g. localhost returning `0`) is
+/// treated as connected. TLS is not yet supported.
+///
+/// DNS resolution is synchronous (blocking); IP-literal fixtures never reach a
+/// resolver, and async DNS is out of scope for the spike.
 pub fn connect(host: &str, port: u16) -> Result<u64, String> {
-    use std::net::TcpStream;
-    use std::os::fd::{FromRawFd, IntoRawFd};
+    use std::net::{SocketAddr, ToSocketAddrs};
 
-    let stream = TcpStream::connect((host, port)).map_err(|error| format!("connect: {error}"))?;
-    let raw = stream.into_raw_fd();
-    // SAFETY: `raw` is a fresh, owned fd from a connected TcpStream we just consumed.
-    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    use nix::errno::Errno;
+    use nix::sys::socket::{
+        AddressFamily, SockFlag, SockType, SockaddrIn, SockaddrIn6, connect as sys_connect, socket,
+    };
+
+    let addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|error| format!("resolve: {error}"))?
+        .next()
+        .ok_or_else(|| "resolve: no address".to_string())?;
+
+    let family = match addr {
+        SocketAddr::V4(_) => AddressFamily::Inet,
+        SocketAddr::V6(_) => AddressFamily::Inet6,
+    };
+    let fd = socket(family, SockType::Stream, SockFlag::empty(), None)
+        .map_err(|error| format!("socket: {error}"))?;
+    set_nonblocking(&fd)?;
+    suppress_sigpipe(&fd);
+
+    // Initiate; `EINPROGRESS` is the expected non-blocking case (still in flight),
+    // an immediate `Ok` means the peer accepted synchronously (localhost).
+    let initiated = match addr {
+        SocketAddr::V4(v4) => sys_connect(fd.as_raw_fd(), &SockaddrIn::from(v4)),
+        SocketAddr::V6(v6) => sys_connect(fd.as_raw_fd(), &SockaddrIn6::from(v6)),
+    };
+    match initiated {
+        Ok(()) | Err(Errno::EINPROGRESS) => {}
+        Err(error) => return Err(format!("connect: {error}")),
+    }
 
     with_reactor(|reactor| {
         let id = reactor.next;
         reactor.next += 1;
-        reactor.fds.insert(id, owned);
+        reactor.fds.insert(id, fd);
         Ok(id)
     })
+}
+
+/// Reports the outcome of a connect initiated by [`connect`], read from the
+/// socket's pending `SO_ERROR`: `Ok(())` once connected, `Err(reason)` on
+/// failure. Call it after a WRITABLE readiness event — before the socket is
+/// writable `SO_ERROR` is still `0` and this would report success prematurely.
+pub fn connect_result(id: u64) -> Result<(), String> {
+    use nix::sys::socket::{getsockopt, sockopt::SocketError};
+
+    with_reactor(|reactor| {
+        let fd = reactor
+            .fds
+            .get(&id)
+            .ok_or_else(|| "unknown_handle".to_string())?;
+        let pending =
+            getsockopt(fd, SocketError).map_err(|error| format!("getsockopt: {error}"))?;
+        if pending == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "connect_failed: {}",
+                std::io::Error::from_raw_os_error(pending)
+            ))
+        }
+    })
+}
+
+/// Puts an owned socket into non-blocking mode, preserving its other open-file
+/// flags. Used so [`connect`] can return before the connection completes.
+fn set_nonblocking(fd: &OwnedFd) -> Result<(), String> {
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    let current = fcntl(fd, FcntlArg::F_GETFL).map_err(|error| format!("fcntl_getfl: {error}"))?;
+    let flags = OFlag::from_bits_retain(current) | OFlag::O_NONBLOCK;
+    fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|error| format!("fcntl_setfl: {error}"))?;
+    Ok(())
 }
 
 /// Arms level-triggered readable/writable interest on a handle.
@@ -226,10 +326,18 @@ pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
             .fds
             .get(&id)
             .ok_or_else(|| "unknown_handle".to_string())?;
-        // SAFETY: fd is owned and valid; bytes is a valid slice.
-        let written = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+        // All reactor fds are sockets, so `send` applies; its flags carry the
+        // SIGPIPE guarantee a plain `write` cannot: `MSG_NOSIGNAL` on Linux, and
+        // `SO_NOSIGPIPE` (set at creation, see `suppress_sigpipe`) on macOS.
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        // SAFETY: `fd` is owned and valid; `bytes` is a valid slice of its length.
+        let written =
+            unsafe { libc::send(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), flags) };
         if written < 0 {
-            return Err(format!("write: {}", std::io::Error::last_os_error()));
+            return Err(format!("send: {}", std::io::Error::last_os_error()));
         }
         Ok(written as usize)
     })

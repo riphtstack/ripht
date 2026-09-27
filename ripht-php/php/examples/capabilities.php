@@ -4,15 +4,17 @@ declare(strict_types=1);
 
 namespace Ripht\Examples;
 
-// CAPABILITIES — hierarchical DI by context, non-Consumer. A composition root
-// provides capabilities on the root context; a child subtree overrides one for
-// itself only (the root is untouched); `bindVerb` hands back a verb with its
-// capabilities pre-resolved, so the call site passes only real arguments — no
-// service locator, no `get()` in userland. Straight-line, no async/await.
-//
-// Run (from the ripht-php crate root):
-//   ./target/debug/run_php php/examples/capabilities.php
-//   composer -d php run example:capabilities
+/**
+ * CAPABILITIES — hierarchical DI by context, non-Consumer. A composition root
+ * provides capabilities on the root context; a child subtree overrides one for
+ * itself only (the root is untouched); `bindVerb` hands back a verb with its
+ * capabilities pre-resolved, so the call site passes only real arguments — no
+ * service locator, no `get()` in userland. Straight-line, no async/await.
+ *
+ * Run (from the ripht-php crate root):
+ *   ./target/debug/run_php php/examples/capabilities.php
+ *   composer -d php run example:capabilities
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -48,22 +50,26 @@ function capabilities_demo(): array
     $out = ['root' => '', 'child' => '', 'root_after' => '', 'verb' => '', 'inherited' => ''];
 
     new Runtime()->run(static function (Context $root) use (&$out): void {
-        // Composition root: provide the process-lived capability once.
+        /** Composition root: provide the process-lived capability once. */
         $root->provide(new FormalGreeter());
 
-        // A helper resolves the capability from whatever context it is handed.
+        /** A helper resolves the capability from whatever context it is handed. */
         $greetFrom = static fn (Context $c, string $name): string => $c->need(Greeter::class)->greet($name);
 
         $child = $root->child();
-        $out['root'] = $greetFrom($root, 'Ada');            // FormalGreeter
-        $out['inherited'] = $greetFrom($child, 'Ada');      // inherited FormalGreeter
+        /** Resolves the root's FormalGreeter. */
+        $out['root'] = $greetFrom($root, 'Ada');
+        /** The child inherits the root's FormalGreeter. */
+        $out['inherited'] = $greetFrom($child, 'Ada');
 
-        // The child overrides the capability for its subtree only.
+        /** The child overrides the capability for its subtree only. */
         $child->provide(new CasualGreeter());
-        $out['child'] = $greetFrom($child, 'Ada');          // CasualGreeter (override)
-        $out['root_after'] = $greetFrom($root, 'Ada');      // still FormalGreeter (unaffected)
+        /** The child's own CasualGreeter override. */
+        $out['child'] = $greetFrom($child, 'Ada');
+        /** The root is unaffected — still FormalGreeter. */
+        $out['root_after'] = $greetFrom($root, 'Ada');
 
-        // bindVerb: the verb arrives pre-wired with Greeter; the caller passes only $name.
+        /** bindVerb: the verb arrives pre-wired with Greeter; the caller passes only $name. */
         $verb = $root->bindVerb(
             static fn (Greeter $greeter, string $name): string => $greeter->greet($name),
             [Greeter::class],

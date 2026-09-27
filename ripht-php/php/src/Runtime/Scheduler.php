@@ -17,7 +17,10 @@ use Ripht\Native\Reactor;
  *
  * `deterministic` mode replaces the real clock with a virtual one advanced to the
  * next timer when nothing else is ready, so tests get a reproducible order + a
- * settable clock.
+ * settable clock. Deterministic virtual time and real fd parks
+ * (`parkOnReadable`/`parkOnWritable`) are not meant to mix: virtual time only
+ * jumps to the next timer, never to a live handle's readiness, so a run that parks
+ * on a real fd must use the real clock.
  */
 final class Scheduler
 {
@@ -27,7 +30,15 @@ final class Scheduler
     /** @var list<array{0: int, 1: \Fiber<mixed, mixed, mixed, mixed>}> [dueNs, fiber] timer parks */
     private array $timers = [];
 
-    /** @var array<int, \Fiber<mixed, mixed, mixed, mixed>> handle => fiber parked on that handle's readability */
+    /**
+     * Handles a fiber is parked on, each carrying its interest so a poll wake only
+     * resumes a park when the readiness that fired matches what it waited for:
+     * `writable => false` is a readable park (`Io::read`, CPU offload, the
+     * runProcess reply), `writable => true` is a writable park (an in-flight
+     * `Net::connect`). One registry across both interests — no per-interest drift.
+     *
+     * @var array<int, array{fiber: \Fiber<mixed, mixed, mixed, mixed>, writable: bool}>
+     */
     private array $fdParks = [];
 
     /**
@@ -56,8 +67,10 @@ final class Scheduler
 
     private static ?self $current = null;
 
-    public function __construct(private readonly bool $deterministic = false, ?Reactor $reactor = null)
-    {
+    public function __construct(
+        private readonly bool $deterministic = false,
+        ?Reactor $reactor = null,
+    ) {
         $this->reactor = $reactor ?? new Reactor();
         $this->contexts = new \SplObjectStorage();
         $this->blocked = new \SplObjectStorage();
@@ -134,7 +147,29 @@ final class Scheduler
         $fiber = \Fiber::getCurrent()
             ?? throw new \LogicException('parkOnReadable must run inside a scheduled fiber');
         $this->reactor->arm($handle, true, false);
-        $this->fdParks[$handle] = $fiber;
+        $this->fdParks[$handle] = ['fiber' => $fiber, 'writable' => false];
+        $signal = \Fiber::suspend();
+        if ($signal instanceof CancelSignal) {
+            throw $signal;
+        }
+    }
+
+    /**
+     * Park the running fiber until `$handle` is WRITABLE, then return — the connect
+     * counterpart to {@see parkOnReadable}. An in-flight `Net::connect` returns its
+     * handle before the socket is connected; it arms the handle writable and parks
+     * here, and the poller resumes the fiber once the connect completes (writable),
+     * whereupon the caller confirms the outcome with `connectResult`. Cancel-aware
+     * by the same construction: a context deadline/cancel resumes it as a
+     * `CancelSignal`, so a black-holed connect releases on the deadline instead of
+     * hanging.
+     */
+    public function parkOnWritable(int $handle): void
+    {
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('parkOnWritable must run inside a scheduled fiber');
+        $this->reactor->arm($handle, false, true);
+        $this->fdParks[$handle] = ['fiber' => $fiber, 'writable' => true];
         $signal = \Fiber::suspend();
         if ($signal instanceof CancelSignal) {
             throw $signal;
@@ -221,6 +256,12 @@ final class Scheduler
         return $this->reactor->connect($host, $port, $tls);
     }
 
+    /** Confirm an in-flight connect's outcome; call after a writable park (throws `ReactorFault` on refusal). */
+    public function connectResult(int $handle): void
+    {
+        $this->reactor->connectResult($handle);
+    }
+
     /** Close a reactor handle (disarms first). */
     public function closeHandle(int $handle): void
     {
@@ -239,8 +280,10 @@ final class Scheduler
                     [$fiber, $value] = array_shift($this->ready);
                     $this->step($fiber, $value);
                 }
-                // The inner loop drained everything ready; if fibers are still
-                // parked, block until an event wakes one (or resolve a deadlock).
+                /**
+                 * The inner loop drained everything ready; if fibers are still
+                 * parked, block until an event wakes one (or resolve a deadlock).
+                 */
                 if ($this->parkedCount() > 0) {
                     $this->waitForEvents();
                 }
@@ -271,24 +314,41 @@ final class Scheduler
             $timeoutNs = $wake === null ? null : max(0, $wake - $this->now());
             foreach ($this->reactor->poll($timeoutNs) as $event) {
                 $handle = $event['handle'];
-                if (($event['readable'] || $event['writable']) && isset($this->fdParks[$handle])) {
-                    $fiber = $this->fdParks[$handle];
-                    unset($this->fdParks[$handle]);
-                    $this->reactor->disarm($handle);
-                    $this->ready[] = [$fiber, null];
+                if (!isset($this->fdParks[$handle])) {
+                    continue;
                 }
+                $park = $this->fdParks[$handle];
+                $ready = $park['writable'] ? $event['writable'] : $event['readable'];
+                if (!$ready) {
+                    continue;
+                }
+                unset($this->fdParks[$handle]);
+                $this->reactor->disarm($handle);
+                $this->ready[] = [$park['fiber'], null];
             }
             $this->fireDueTimers($this->now());
 
             return;
         }
 
-        // A timer due, or a deadline on a timer/blocked-parked fiber to wait for.
-        // (A pure deadline fires nothing here; step (1) releases it next turn.)
+        /**
+         * A timer due, or a deadline on a timer/blocked-parked fiber to wait for.
+         * (A pure deadline fires nothing here; step (1) releases it next turn.)
+         */
         if ($wake !== null) {
             if ($this->deterministic) {
                 $this->virtualNs = $wake;
             } else {
+                /**
+                 * INTERIM: a blind `usleep` bounded by the soonest timer/deadline.
+                 * Correct for the current event model — this branch is only reached
+                 * with no fd parked, and the loop does not yet consume process-events
+                 * (signal / child-exit / cross-fork notify), so there is nothing for a
+                 * kernel wait to interrupt it FOR. When the loop grows to react to
+                 * those, this must become a bounded reactor wait (a zero-fd
+                 * `poll(timeout)` or the reserved `ripht_reactor_wait` Unified-wait
+                 * native), so one kernel wait handles the timeout OR a lifecycle event.
+                 */
                 $waitUs = intdiv($wake - $this->now(), 1_000);
                 if ($waitUs > 0) {
                     usleep($waitUs);
@@ -299,9 +359,11 @@ final class Scheduler
             return;
         }
 
-        // Nothing ready, no timer, no fd, no deadline anywhere — only blocked fibers
-        // that nothing can ever wake. That is a deadlock; fault them all so the tree
-        // drains through the normal HostFault teardown instead of hanging.
+        /**
+         * Nothing ready, no timer, no fd, no deadline anywhere — only blocked fibers
+         * that nothing can ever wake. That is a deadlock; fault them all so the tree
+         * drains through the normal HostFault teardown instead of hanging.
+         */
         if ($this->blocked->count() > 0) {
             $this->faultDeadlocked();
         }
@@ -339,7 +401,8 @@ final class Scheduler
         }
         $this->timers = $keptTimers;
 
-        foreach ($this->fdParks as $handle => $fiber) {
+        foreach ($this->fdParks as $handle => $park) {
+            $fiber = $park['fiber'];
             $context = $this->contextOf($fiber);
             if ($context !== null && $context->cancelled()) {
                 unset($this->fdParks[$handle]);
@@ -349,9 +412,11 @@ final class Scheduler
             }
         }
 
-        // Snapshot before touching: detaching from an SplObjectStorage mid-foreach
-        // can skip entries. Run the cleanup (detach from the channel's waiter list)
-        // BEFORE enqueuing the cancel, so no peer sees a half-dead waiter.
+        /**
+         * Snapshot before touching: detaching from an SplObjectStorage mid-foreach
+         * can skip entries. Run the cleanup (detach from the channel's waiter list)
+         * BEFORE enqueuing the cancel, so no peer sees a half-dead waiter.
+         */
         foreach (iterator_to_array($this->blocked) as $fiber) {
             $context = $this->contextOf($fiber);
             if ($context !== null && $context->cancelled()) {
@@ -387,8 +452,8 @@ final class Scheduler
         foreach ($this->timers as [, $fiber]) {
             $consider($this->contextOf($fiber)?->deadlineAt());
         }
-        foreach ($this->fdParks as $fiber) {
-            $consider($this->contextOf($fiber)?->deadlineAt());
+        foreach ($this->fdParks as $park) {
+            $consider($this->contextOf($park['fiber'])?->deadlineAt());
         }
         foreach (iterator_to_array($this->blocked) as $fiber) {
             $consider($this->contextOf($fiber)?->deadlineAt());

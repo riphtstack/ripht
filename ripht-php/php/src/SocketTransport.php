@@ -13,9 +13,9 @@ use Ripht\Runtime\Scheduler;
  * response (straight-line, no await); other fibers run meanwhile. The ambient
  * context's deadline cancels an in-flight read as an event (client-abort) — the
  * park throws, `finally` closes the handle, and the calling work settles
- * `Cancelled`. Framework-agnostic: an HTTP client, jev, or any remote call rides
- * it. (A real HTTP codec lives above this; the fixture tests exercise the reactor
- * mechanics without a live call.)
+ * `Cancelled`. Framework-agnostic: an HTTP client, a classification API, or any
+ * remote call rides it. (A real HTTP codec lives above this; the fixture tests
+ * exercise the reactor mechanics without a live call.)
  */
 final class SocketTransport implements Transport
 {
@@ -30,18 +30,12 @@ final class SocketTransport implements Transport
         $handle = Net::connect($host, $port, $tls);
         try {
             if ($body !== '') {
-                Io::write($handle, $body);
-            }
-            $response = '';
-            while (true) {
-                $chunk = Io::read($handle, 65536); // parks; deadline-cancellable
-                if ($chunk === '') {
-                    break; // EOF — the peer closed after responding
-                }
-                $response .= $chunk;
+                /** Every byte, parking on backpressure. */
+                Io::writeAll($handle, $body);
             }
 
-            return ['body' => $response];
+            /** Read to EOF; deadline-cancellable. */
+            return ['body' => Io::readAll($handle)];
         } finally {
             $scheduler->closeHandle($handle);
         }

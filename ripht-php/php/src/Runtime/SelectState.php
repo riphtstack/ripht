@@ -16,7 +16,9 @@ final class SelectState
     public bool $claimed = false;
 
     /** @param list<Channel<mixed>> $channels */
-    public function __construct(private readonly array $channels) {}
+    public function __construct(
+        private readonly array $channels,
+    ) {}
 
     /** Claim this select once; returns false if another channel already won. */
     public function claim(): bool

@@ -53,8 +53,9 @@ final class Channel implements ChannelContract
         if ($this->closed) {
             throw new SendOnClosed('send on a closed channel');
         }
+        /** A waiting receiver takes the value directly — no buffering. */
         if ($this->deliverToReceiver(new Delivered($value), $value)) {
-            return; // handed straight to a waiting receiver
+            return;
         }
         if ($this->buffer->count() < $this->capacity) {
             $this->buffer->enqueue($value);
@@ -62,7 +63,7 @@ final class Channel implements ChannelContract
             return;
         }
 
-        // Backpressure: park the sender holding its value until a receiver takes it.
+        /** Backpressure: park the sender holding its value until a receiver takes it. */
         $fiber = \Fiber::getCurrent()
             ?? throw new \LogicException('Channel::send must run inside a scheduled fiber');
         $this->senders[] = ['fiber' => $fiber, 'value' => $value];
@@ -78,11 +79,12 @@ final class Channel implements ChannelContract
     {
         if (!$this->buffer->isEmpty()) {
             $value = $this->buffer->dequeue();
-            $this->admitNextSender(); // a freed slot lets a parked sender in
+            /** A freed slot lets a parked sender in. */
+            $this->admitNextSender();
             return $value;
         }
 
-        // Buffer empty: rendezvous with a live parked sender (covers capacity 0).
+        /** Buffer empty: rendezvous with a live parked sender (covers capacity 0). */
         $rendezvous = $this->takeFromSender();
         if ($rendezvous !== null) {
             return $rendezvous['value'];
@@ -107,8 +109,9 @@ final class Channel implements ChannelContract
 
     public function close(): void
     {
+        /** Idempotent: closing an already-closed channel is a no-op. */
         if ($this->closed) {
-            return; // idempotent
+            return;
         }
         $this->closed = true;
 
@@ -227,7 +230,8 @@ final class Channel implements ChannelContract
             }
             if ($receiver['select'] instanceof SelectState) {
                 if (!$receiver['select']->claim()) {
-                    continue; // another channel already won this select
+                    /** Another channel already won this select. */
+                    continue;
                 }
                 $receiver['select']->detachAll();
                 $this->scheduler->resumeBlocked($receiver['fiber'], new SelectResult($this, $rawValue, false));

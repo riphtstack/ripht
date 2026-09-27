@@ -25,8 +25,17 @@ final class Cpu
     {
         $scheduler = Scheduler::current();
         $handle = $scheduler->offload($workUnits);
-        $scheduler->parkOnReadable($handle);
-        $scheduler->fdRead($handle, 1); // drain the completion byte
-        $scheduler->closeHandle($handle);
+        try {
+            $scheduler->parkOnReadable($handle);
+            /** Drain the completion byte. */
+            $scheduler->fdRead($handle, 1);
+        } finally {
+            /**
+             * On a deadline/cancel the park throws before the byte is drained; the
+             * detached offload thread finishes and closes its own write end
+             * harmlessly, but the read handle is ours to release either way.
+             */
+            $scheduler->closeHandle($handle);
+        }
     }
 }

@@ -28,7 +28,7 @@ ripht = { path = "../crates/ripht", default-features = false, features = [
     "native-functions",
     "private-process-events",
 ] }
-nix = { version = "0.31.3", features = ["process", "signal", "socket"] }
+nix = { version = "0.31.3", features = ["process", "signal", "socket", "net"] }
 polling = "3"
 libc = "0.2"
 

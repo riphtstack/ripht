@@ -62,7 +62,8 @@ final class Context implements ContextContract
         $this->liveChildren++;
         $child = $this->newChild();
         $fiber = new \Fiber(function () use ($work, $child): void {
-            $this->runFramed($work, $child); // fire: completion dropped (supervision surfacing is C3)
+            /** Fire: completion dropped (supervision surfacing is C3). */
+            $this->runFramed($work, $child);
             $this->childCompleted();
         });
         $this->scheduler->enqueue($fiber);
@@ -80,7 +81,14 @@ final class Context implements ContextContract
         $limit = ($maxInFlight !== null && $maxInFlight > 0) ? min($maxInFlight, $total) : $total;
         $next = 0;
         $done = 0;
-        $parent = \Fiber::getCurrent();
+        /**
+         * `Runtime::run` always drives `$main` inside a fiber, so `parallel` runs
+         * inside one too; suspending the caller until the works settle only makes
+         * sense from a fiber. Without one the caller would get back a list of
+         * never-filled nulls falsely typed as completions — fail loudly instead.
+         */
+        $parent = \Fiber::getCurrent()
+            ?? throw new \LogicException('Context::parallel must run inside a scheduled fiber');
         $nursery = $this->newChild();
 
         $launch = function () use (&$launch, &$next, &$done, &$results, $total, $works, $nursery, $parent): void {
@@ -91,8 +99,10 @@ final class Context implements ContextContract
             $fiber = new \Fiber(function () use ($work, $child, $index, &$results, &$done, &$next, $total, $parent, $nursery, &$launch): void {
                 $completion = $this->runFramed($work, $child);
                 $results[$index] = $completion;
-                // A fault in one work tears the nursery down: live siblings release
-                // as Cancelled(SiblingFault), not-yet-started ones short-circuit.
+                /**
+                 * A fault in one work tears the nursery down: live siblings release
+                 * as Cancelled(SiblingFault), not-yet-started ones short-circuit.
+                 */
                 if ($completion instanceof Threw || $completion instanceof HostFault) {
                     $nursery->cancelWith(CancelCause::SiblingFault);
                 }
@@ -100,7 +110,7 @@ final class Context implements ContextContract
                 if ($next < $total) {
                     $launch();
                 }
-                if ($done === $total && $parent !== null) {
+                if ($done === $total) {
                     $this->scheduler->enqueue($parent);
                 }
             });
@@ -110,11 +120,13 @@ final class Context implements ContextContract
         for ($i = 0; $i < $limit; $i++) {
             $launch();
         }
-        if ($parent !== null) {
-            \Fiber::suspend();
-        }
+        \Fiber::suspend();
 
-        /** @var list<Completion> $results */
+        /**
+         * Every slot is filled by the time the last child resumes us above.
+         *
+         * @var list<Completion> $results
+         */
         return $results;
     }
 
@@ -207,12 +219,14 @@ final class Context implements ContextContract
 
     public function provide(object $value): ContextContract
     {
-        // Mutate-in-place, keyed by the CONCRETE class only. Interface and parent
-        // lookups resolve by instanceof at get()-time (below), so two capabilities
-        // that share an incidental interface (Stringable, a marker) can never
-        // clobber each other under a shared key. An operation-scoped capability
-        // MUST be provided on a child(), never on a longer-lived context — see
-        // SURFACE.md, capability-carry.
+        /**
+         * Mutate-in-place, keyed by the CONCRETE class only. Interface and parent
+         * lookups resolve by instanceof at get()-time (below), so two capabilities
+         * that share an incidental interface (Stringable, a marker) can never
+         * clobber each other under a shared key. An operation-scoped capability
+         * MUST be provided on a child(), never on a longer-lived context — see
+         * SURFACE.md, capability-carry.
+         */
         $this->provided[$value::class] = $value;
 
         return $this;
@@ -227,10 +241,12 @@ final class Context implements ContextContract
      */
     public function get(string $class): ?object
     {
-        // Resolve by assignability: a provided value counts when it IS-A `$class`,
-        // which covers an exact concrete-class request too. Never pre-keyed by
-        // interface (SURFACE.md capability-carry), so an incidental shared marker
-        // cannot make two capabilities clobber each other.
+        /**
+         * Resolve by assignability: a provided value counts when it IS-A `$class`,
+         * which covers an exact concrete-class request too. Never pre-keyed by
+         * interface (SURFACE.md capability-carry), so an incidental shared marker
+         * cannot make two capabilities clobber each other.
+         */
         foreach ($this->provided as $value) {
             if ($value instanceof $class) {
                 return $value;
@@ -328,14 +344,17 @@ final class Context implements ContextContract
         }
 
         if ($pid === 0) {
-            // CHILD: rehydrate-gated, run in a fresh Runtime, project the result back
-            // over the inherited write end, then hard-exit BEFORE any PHP shutdown.
+            /**
+             * CHILD: rehydrate-gated, run in a fresh Runtime, project the result back
+             * over the inherited write end, then hard-exit BEFORE any PHP shutdown.
+             */
             $rebuilt = $registry->rehydrate($wire);
             if ($rebuilt instanceof Runnable) {
                 $result = new Runtime()->run(
                     static function (ContextContract $far) use ($rebuilt, $bootstrap): Completion {
                         if ($bootstrap !== null) {
-                            $bootstrap($far); // rebuild fresh far-side capabilities on the root
+                            /** Rebuild fresh far-side capabilities on the root. */
+                            $bootstrap($far);
                         }
 
                         return $far->parallel(
@@ -352,17 +371,75 @@ final class Context implements ContextContract
                 );
             }
             new Reactor()->write($pipe['write'], $reply);
-            posix_kill(posix_getpid(), SIGKILL); // no engine shutdown in the fork
+            /** No engine shutdown in the fork. */
+            posix_kill(posix_getpid(), SIGKILL);
         }
 
-        // PARENT: park until the child replies, read it, reap the child, decode.
+        /** PARENT: park until the child replies, read it, reap the child, decode. */
         $scheduler->closeHandle($pipe['write']);
-        $scheduler->parkOnReadable($pipe['read']);
-        $reply = $scheduler->fdRead($pipe['read'], 65536);
+        try {
+            $scheduler->parkOnReadable($pipe['read']);
+            $reply = $scheduler->fdRead($pipe['read'], 65536);
+        } catch (\Throwable $error) {
+            /**
+             * A deadline/cancel (or any reactor fault) released the park before the
+             * child replied: the child may still be running with the read-end fd
+             * still open. Kill it, reap it, and close the fd before the throw
+             * unwinds — no leaked fd, no zombie, no child left running.
+             */
+            posix_kill($pid, SIGKILL);
+            pcntl_waitpid($pid, $status);
+            $scheduler->closeHandle($pipe['read']);
+
+            throw $error;
+        }
         $scheduler->closeHandle($pipe['read']);
         pcntl_waitpid($pid, $status);
 
         return $this->decodeReply($reply, $wire['id'], $started, $scheduler->now());
+    }
+
+    /**
+     * Run several `Runnable`s cross-process CONCURRENTLY — one fiber per work, each
+     * calling `runProcess`, all forked and in flight at once. Every fiber parks on
+     * its child's reply, so the subprocesses run in parallel; a done-counter resumes
+     * the calling fiber once the last reply lands. Results are positional and FLAT:
+     * each element is that work's raw `runProcess` return, with no `parallel`-style
+     * `Completed` wrapping.
+     *
+     * @param list<Runnable> $works
+     * @param (callable(ContextContract): void)|null $bootstrap
+     * @return list<Completion|Refused>
+     */
+    public function parallelProcess(array $works, ?callable $bootstrap = null): array
+    {
+        $total = count($works);
+        if ($total === 0) {
+            return [];
+        }
+
+        /** @var list<Completion|Refused|null> $results */
+        $results = array_fill(0, $total, null);
+        $done = 0;
+        $parent = \Fiber::getCurrent();
+
+        foreach ($works as $index => $work) {
+            $fiber = new \Fiber(function () use ($work, $bootstrap, $index, &$results, &$done, $total, $parent): void {
+                $results[$index] = $this->runProcess($work, $bootstrap);
+                $done++;
+                if ($done === $total && $parent !== null) {
+                    $this->scheduler->enqueue($parent);
+                }
+            });
+            $this->scheduler->enqueue($fiber);
+        }
+
+        if ($parent !== null) {
+            \Fiber::suspend();
+        }
+
+        /** @var list<Completion|Refused> $results */
+        return $results;
     }
 
     /** Project a settled Completion to a wire string (child side). */
@@ -387,7 +464,7 @@ final class Context implements ContextContract
         try {
             return json_encode($payload, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
-            // A non-wire-safe return value can't cross back — surface as HostFault.
+            /** A non-wire-safe return value can't cross back — surface as HostFault. */
             return json_encode(['kind' => 'hostfault', 'reason' => 'return_not_wire_safe'], JSON_THROW_ON_ERROR);
         }
     }
@@ -543,7 +620,7 @@ final class Context implements ContextContract
             try {
                 ($this->reapHooks[$i])($completion);
             } catch (\Throwable) {
-                // every hook attempted; failures swallowed at the mechanism level
+                /** Every hook attempted; failures swallowed at the mechanism level. */
             }
         }
         $this->reapHooks = [];

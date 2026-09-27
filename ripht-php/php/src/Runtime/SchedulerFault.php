@@ -14,8 +14,9 @@ namespace Ripht\Runtime;
  */
 final class SchedulerFault extends \RuntimeException
 {
-    public function __construct(public readonly string $reason)
-    {
+    public function __construct(
+        public readonly string $reason,
+    ) {
         parent::__construct('ripht: scheduler fault (' . $reason . ')');
     }
 }

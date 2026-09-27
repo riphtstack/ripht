@@ -123,4 +123,19 @@ interface Context
      * @param (callable(Context): void)|null $bootstrap
      */
     public function runProcess(Runnable $work, ?callable $bootstrap = null): Completion|Refused;
+
+    /**
+     * Run several `Runnable`s cross-process CONCURRENTLY — one `runProcess` per
+     * work, all in flight at once, the calling fiber parked until the last child
+     * replies. Results are positional and FLAT: each element is the raw
+     * `runProcess` return for that work (`Completion|Refused`), with no
+     * `parallel`-style `Completed` wrapping — so `$results[$i]->ok` and
+     * `$results[$i]->value` read the outcome directly. `$bootstrap` runs fresh in
+     * every child exactly as `runProcess` documents it.
+     *
+     * @param list<Runnable> $works
+     * @param (callable(Context): void)|null $bootstrap
+     * @return list<Completion|Refused>
+     */
+    public function parallelProcess(array $works, ?callable $bootstrap = null): array;
 }

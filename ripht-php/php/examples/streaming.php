@@ -4,15 +4,17 @@ declare(strict_types=1);
 
 namespace Ripht\Examples;
 
-// STREAMING — the Channel primitive, non-Consumer. A producer streams items into a
-// bounded channel; because the buffer is bounded it BACKPRESSURES the producer
-// (it parks until a consumer drains), so a fast producer can't outrun a slow
-// consumer or blow memory. Then `select` fans in across two channels, taking from
-// whichever is ready and dropping each as it closes. Straight-line, no async/await.
-//
-// Run (from the ripht-php crate root):
-//   ./target/debug/run_php php/examples/streaming.php
-//   composer -d php run example:streaming
+/**
+ * STREAMING — the Channel primitive, non-Consumer. A producer streams items into a
+ * bounded channel; because the buffer is bounded it BACKPRESSURES the producer
+ * (it parks until a consumer drains), so a fast producer can't outrun a slow
+ * consumer or blow memory. Then `select` fans in across two channels, taking from
+ * whichever is ready and dropping each as it closes. Straight-line, no async/await.
+ *
+ * Run (from the ripht-php crate root):
+ *   ./target/debug/run_php php/examples/streaming.php
+ *   composer -d php run example:streaming
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -30,14 +32,15 @@ function streaming_demo(): array
     $fanned = [];
 
     new Runtime()->run(static function (Context $c) use (&$streamedCount, &$streamedSum, &$fanned): void {
-        // 1) Bounded producer/consumer: capacity 2 backpressures the producer.
+        /** 1) Bounded producer/consumer: capacity 2 backpressures the producer. */
         $queue = $c->channel(2);
         /** @var list<int> $collected */
         $collected = [];
         $c->parallel([
             static function (Context $x) use ($queue): void {
                 for ($n = 1; $n <= 8; $n++) {
-                    $queue->send($n * $n); // parks here when the buffer is full
+                    /** Parks here when the buffer is full. */
+                    $queue->send($n * $n);
                 }
                 $queue->close();
             },
@@ -58,7 +61,7 @@ function streaming_demo(): array
         $streamedCount = count($collected);
         $streamedSum = array_sum($collected);
 
-        // 2) select fan-in: pull from whichever source is ready, drop each on close.
+        /** 2) select fan-in: pull from whichever source is ready, drop each on close. */
         $left = $c->channel(2);
         $right = $c->channel(2);
         $c->parallel([

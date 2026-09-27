@@ -16,6 +16,9 @@ use crate::native;
 /// Registers the `ripht_*` native contract and brings up the embed engine.
 /// Process-global and idempotent; call once per process, on the carrier thread.
 pub fn configure_and_start() {
+    // `max_execution_time=0` matches the CLI default, but is set explicitly: the
+    // reactor's `ripht_reactor_wait`/`ripht_fd_poll` may block indefinitely, and
+    // protocol::clamp_timeout treats an unbounded budget as `None` (see its doc).
     let config = SapiConfig::new()
         .sapi_name("cli")
         .ini_entry("max_execution_time", "0");
@@ -67,8 +70,16 @@ pub fn run_child(script_rel: &str, envs: &[(&str, &str)]) -> (String, i32) {
             loop {
                 // SAFETY: read_raw is the owned read end; chunk is a valid buffer.
                 let read = unsafe { libc::read(read_raw, chunk.as_mut_ptr().cast(), chunk.len()) };
-                if read <= 0 {
-                    break;
+                if read < 0 {
+                    // A signal- or would-block-interrupted read is retried; any
+                    // other error ends collection rather than masquerading as EOF.
+                    match std::io::Error::last_os_error().raw_os_error() {
+                        Some(libc::EINTR | libc::EAGAIN) => continue,
+                        _ => break,
+                    }
+                }
+                if read == 0 {
+                    break; // EOF: the child closed the write end.
                 }
                 collected.extend_from_slice(&chunk[..read as usize]);
             }
@@ -76,7 +87,8 @@ pub fn run_child(script_rel: &str, envs: &[(&str, &str)]) -> (String, i32) {
                 Ok(WaitStatus::Exited(_, code)) => code,
                 _ => 98,
             };
-            (String::from_utf8_lossy(&collected).trim().to_string(), code)
+            // Returned verbatim — the child's stdout is not trimmed.
+            (String::from_utf8_lossy(&collected).into_owned(), code)
         }
     }
 }

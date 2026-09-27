@@ -12,5 +12,7 @@ namespace Ripht\Runtime;
  */
 final readonly class Delivered
 {
-    public function __construct(public mixed $value = null) {}
+    public function __construct(
+        public mixed $value = null,
+    ) {}
 }

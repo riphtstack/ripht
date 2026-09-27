@@ -7,7 +7,7 @@ declare(strict_types=1);
 $contract = [
     'ripht_fd_open', 'ripht_fd_socketpair', 'ripht_fd_arm', 'ripht_fd_disarm',
     'ripht_fd_poll', 'ripht_fd_read', 'ripht_fd_write', 'ripht_fd_close',
-    'ripht_offload_thread', 'ripht_net_connect',
+    'ripht_offload_thread', 'ripht_net_connect', 'ripht_net_connect_result',
     'ripht_reactor_wait', 'ripht_reactor_watch', 'ripht_reactor_unwatch',
     'ripht_reactor_notify', 'ripht_reactor_consume_work', 'ripht_reactor_close',
 ];

@@ -2,14 +2,16 @@
 
 declare(strict_types=1);
 
-// C4 — hierarchical capability-carry: subtree-scoped provide/get (child inherits +
-// overrides; get resolves up the chain) + bindVerb root-PFA (a verb arrives
-// pre-wired, zero get() in userland). The terse-verb enabler, at the mechanism
-// level — no framework.
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c4_capabilities -- --test-threads=1
-//   ./target/debug/run_php php/tests/c4_capabilities.php     # direct, no env vars needed
+/**
+ * C4 — hierarchical capability-carry: subtree-scoped provide/get (child inherits +
+ * overrides; get resolves up the chain) + bindVerb root-PFA (a verb arrives
+ * pre-wired, zero get() in userland). The terse-verb enabler, at the mechanism
+ * level — no framework.
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c4_capabilities -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c4_capabilities.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -52,15 +54,15 @@ $out = new Runtime()->run(static function (Context $root) use ($labelFrom): arra
     $root->provide(new RootClock());
     $child = $root->child();
 
-    // 1) up-chain: the child inherits the root's capability before providing its own.
+    /** 1) up-chain: the child inherits the root's capability before providing its own. */
     $inherited = $labelFrom($child);
 
-    // 2) override: the child provides its own for its subtree; the root is untouched.
+    /** 2) override: the child provides its own for its subtree; the root is untouched. */
     $child->provide(new ChildClock());
     $atChild = $labelFrom($child);
     $atRoot = $labelFrom($root);
 
-    // 3) has()/need(): a probe is false and need() throws for a capability never provided.
+    /** 3) has()/need(): a probe is false and need() throws for a capability never provided. */
     $hasMissing = $root->has(\stdClass::class);
     $threwMissing = false;
     try {
@@ -69,8 +71,10 @@ $out = new Runtime()->run(static function (Context $root) use ($labelFrom): arra
         $threwMissing = true;
     }
 
-    // 4) bindVerb root-PFA: the verb arrives with Clock pre-resolved from the context
-    //    it was bound to — the caller passes only the real argument, zero get().
+    /**
+     * 4) bindVerb root-PFA: the verb arrives with Clock pre-resolved from the context
+     *    it was bound to — the caller passes only the real argument, zero get().
+     */
     $verb = static fn (Clock $clock, string $suffix): string => $clock->label() . $suffix;
     $boundAtRoot = $root->bindVerb($verb, [Clock::class])('!');
     $boundAtChild = $child->bindVerb($verb, [Clock::class])('!');

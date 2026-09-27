@@ -11,8 +11,12 @@ namespace Ripht\Contract;
  */
 enum CancelCause
 {
-    case Deadline;      // the context's deadline elapsed
-    case ParentCancel;  // an ancestor context was cancelled
-    case SiblingFault;  // a sibling in the same parallel faulted, cancelling this one
-    case Explicit;      // someone called cancel()
+    /** The context's deadline elapsed. */
+    case Deadline;
+    /** An ancestor context was cancelled. */
+    case ParentCancel;
+    /** A sibling in the same parallel faulted, cancelling this one. */
+    case SiblingFault;
+    /** Someone called cancel(). */
+    case Explicit;
 }

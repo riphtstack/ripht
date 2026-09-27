@@ -14,7 +14,9 @@ use Ripht\Contract\Runtime as RuntimeContract;
  */
 final class Runtime implements RuntimeContract
 {
-    public function __construct(private readonly bool $deterministic = false) {}
+    public function __construct(
+        private readonly bool $deterministic = false,
+    ) {}
 
     public static function deterministic(): self
     {
@@ -30,10 +32,12 @@ final class Runtime implements RuntimeContract
         $fiber = new \Fiber(function () use ($main, $root, $scheduler, &$result): void {
             $current = \Fiber::getCurrent();
             if ($current !== null) {
-                $scheduler->bindContext($current, $root); // so main's own parks are cancellable
+                /** So main's own parks are cancellable. */
+                $scheduler->bindContext($current, $root);
             }
             $result = $main($root);
-            $root->join(); // structured: the root awaits every child main spawned
+            /** Structured: the root awaits every child main spawned. */
+            $root->join();
         });
         $scheduler->enqueue($fiber);
         $scheduler->run();

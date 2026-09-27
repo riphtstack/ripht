@@ -41,3 +41,6 @@ function ripht_offload_thread(int $work_units): array {}
 
 /** @return array{ok: true, handle: int}|array{protocol: int, kind: string, reason: string} */
 function ripht_net_connect(string $host, int $port, bool $tls): array {}
+
+/** @return array{ok: true}|array{protocol: int, kind: string, reason: string} */
+function ripht_net_connect_result(int $handle): array {}

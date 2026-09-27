@@ -1,5 +1,37 @@
 # ripht-php build status
 
+Per-stage progress against the plan (C0–C8), then Channel/examples (C9/C10), then the Fixed-Findings round.
+
+## Fixed-Findings round — done (2026-09-27, SURFACE v1.6)
+
+The Full Implementation Review's six Important findings + minors/style + the owner's refinements, all
+landed and green (PHPStan level max @ 8.4 · clippy · fmt · full stage suite + examples):
+
+- **Cancel-safety (I1/I2):** `runProcess` and `Cpu::run` now clean up on cancel — `try/finally` closes the
+  reactor handle, and `runProcess` `SIGKILL`s + reaps its child (no leaked fd, no zombie, no orphan). New
+  `c8_cancel_cleanup` gate proves kill-and-reap + a black-hole connect deadline settling `Cancelled`.
+- **Non-blocking connect (I4):** `Net::connect` is non-blocking + deadline-cancellable (park-on-writable +
+  `ripht_net_connect_result` SO_ERROR check); a black-holed connect settles `Cancelled`, not a ~75s hang.
+  17 natives now (added `ripht_net_connect_result`).
+- **SIGPIPE hardening (I3):** offload/socket writes use `send`+`MSG_NOSIGNAL` / `SO_NOSIGPIPE` — a
+  closed-peer write can't kill the process.
+- **Rust hygiene:** avoidable `unsafe` removed (M1), offload write scoped to its own `unsafe` (M2), stale
+  `native.rs` header rewritten (M4), `run_child` EINTR/trim fixed (M6), cross-fork invariant documented.
+- **Completion property surface (owner):** `$status` enum + `$ok/$failed/$cancelled/$threw/$hostFaulted`
+  hooks + `$durationNs` + `value()`/`valueOr()`; marks are properties (pass-through methods gone).
+- **`parallelProcess` (owner):** flat `list<Completion|Refused>` — the `->value->value` double-unwrap is gone.
+- **API robustness (owner):** `Io::writeAll`/`readAll`/`readExactly`, `Clock::now`/`elapsedNs`/`elapsed`;
+  SocketTransport adopts them. New `c10_io_robustness` gate (2 MiB backpressure round-trip byte-exact).
+- **Style/docs:** strict comments (all `//` → `/** */`), F2 constructor-per-line, "jev" dropped from
+  general docblocks, CONTRACT refusal-shape/versioned-claim/native-header corrected, `Io::accept` marked
+  RESERVED, the timer-only `usleep` marked interim (first consumer of the reserved Unified-wait native).
+- **Deferred (recorded, not this round):** tests are verified by EXECUTION (the Rust stage gates), not
+  static-analyzed — a deliberate scope choice, noted in `php/phpstan.neon`. The consumer design backlog
+  (#1 Rust-owned forking … ripht-php-console) stays future work; `Cancelled` British spelling kept
+  (ratified surface name).
+
+---
+
 Per-stage progress against the plan (C0–C8). Each stage is green before the next.
 
 | Stage | What | State | Proof |

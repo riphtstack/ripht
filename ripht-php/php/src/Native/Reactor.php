@@ -12,6 +12,10 @@ namespace Ripht\Native;
  *
  * Handles are opaque integers minted by the reactor; PHP never sees a raw fd.
  * The thread-local poller is opened once, lazily.
+ *
+ * Ordering invariant: `read`/`write`/`disarm`/`close`/`connectResult` assume the
+ * poller is already open — it is opened by whichever of `pipe`/`connect`/`offload`
+ * minted the handle they operate on, so they do not re-open it themselves.
  */
 final class Reactor
 {
@@ -59,6 +63,21 @@ final class Reactor
         }
 
         return $result['handle'];
+    }
+
+    /**
+     * Confirm the outcome of a connect initiated by {@see connect}: reads the
+     * socket's pending `SO_ERROR` and raises `ReactorFault` if the connection
+     * failed. Call it only AFTER a writable readiness event on the handle — before
+     * the socket is writable `SO_ERROR` is still `0` and this would report a
+     * premature success.
+     */
+    public function connectResult(int $handle): void
+    {
+        $result = ripht_net_connect_result($handle);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('net_connect_result: ' . ($result['reason'] ?? 'unknown'));
+        }
     }
 
     public function arm(int $handle, bool $readable, bool $writable): void

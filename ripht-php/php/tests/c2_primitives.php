@@ -2,15 +2,17 @@
 
 declare(strict_types=1);
 
-// C2 — transparent primitives. Straight-line PHP (no async/await): Io::read PARKS
-// on a real socket and wakes when data arrives; Cpu::run offloads CPU work OFF the
-// carrier thread and the scheduler keeps serving other fibers while it runs.
-// (A stage test reaches Scheduler::current()->pipe() for a raw socket pair; real
-// apps get handles from Net/Channel at later stages.)
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c2_primitives -- --test-threads=1
-//   ./target/debug/run_php php/tests/c2_primitives.php     # direct, no env vars needed
+/**
+ * C2 — transparent primitives. Straight-line PHP (no async/await): Io::read PARKS
+ * on a real socket and wakes when data arrives; Cpu::run offloads CPU work OFF the
+ * carrier thread and the scheduler keeps serving other fibers while it runs.
+ * (A stage test reaches Scheduler::current()->pipe() for a raw socket pair; real
+ * apps get handles from Net/Channel at later stages.)
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c2_primitives -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c2_primitives.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -29,8 +31,10 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-// 1) Io: one fiber PARKS on read; a second writes after a delay; the reader wakes
-//    with the exact bytes — proving park-on-readable over a real socket, no await.
+/**
+ * 1) Io: one fiber PARKS on read; a second writes after a delay; the reader wakes
+ *    with the exact bytes — proving park-on-readable over a real socket, no await.
+ */
 $read = new Runtime()->run(static function (Context $c): array {
     $pipe = Scheduler::current()->pipe();
 
@@ -52,9 +56,11 @@ $assert(
     'Io::write returned the byte count',
 );
 
-// 2) Cpu: a heavy offload PARKS its fiber; a concurrent ticker keeps ticking on
-//    the reactor while the Rust thread computes — proving the CPU work ran OFF the
-//    carrier thread and the scheduler stayed live (no stall).
+/**
+ * 2) Cpu: a heavy offload PARKS its fiber; a concurrent ticker keeps ticking on
+ *    the reactor while the Rust thread computes — proving the CPU work ran OFF the
+ *    carrier thread and the scheduler stayed live (no stall).
+ */
 $ticks = 0;
 $cpu = new Runtime()->run(static function (Context $c) use (&$ticks): array {
     return $c->parallel([

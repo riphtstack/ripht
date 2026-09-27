@@ -2,13 +2,15 @@
 
 declare(strict_types=1);
 
-// C1 — the no-await scheduler + nursery. Straight-line code, zero async/await:
-// concurrency, Threw-on-throw, bounded concurrency, deterministic ordering, and
-// structured close (no orphan).
-//
-// Run (from the ripht-php crate root):
-//   cargo test --test stage_c1_scheduler -- --test-threads=1
-//   ./target/debug/run_php php/tests/c1_scheduler.php     # direct, no env vars needed
+/**
+ * C1 — the no-await scheduler + nursery. Straight-line code, zero async/await:
+ * concurrency, Threw-on-throw, bounded concurrency, deterministic ordering, and
+ * structured close (no orphan).
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c1_scheduler -- --test-threads=1
+ *   ./target/debug/run_php php/tests/c1_scheduler.php     # direct, no env vars needed
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -25,7 +27,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-// 1) Concurrency (real time): three 20ms sleeps run concurrently — ~one delay, not the sum. No await.
+/** 1) Concurrency (real time): three 20ms sleeps run concurrently — ~one delay, not the sum. No await. */
 $t0 = hrtime(true);
 $results = new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static function (Context $x): string { Time::sleep(0.02); return 'a'; },
@@ -42,13 +44,13 @@ $assert(
 );
 $assert($elapsedMs < 45.0, "ran concurrently, not serially (elapsed {$elapsedMs}ms; serial ~60ms)");
 
-// 2) A throwing work surfaces as Threw (a value), never crashes the scheduler.
+/** 2) A throwing work surfaces as Threw (a value), never crashes the scheduler. */
 $thrown = new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static function (Context $x): string { throw new \RuntimeException('boom'); },
 ]));
 $assert($thrown[0] instanceof Threw && $thrown[0]->class === 'RuntimeException', 'a throw becomes a Threw completion');
 
-// 3) Bounded concurrency: maxInFlight=1 runs the three 20ms sleeps serially (~60ms).
+/** 3) Bounded concurrency: maxInFlight=1 runs the three 20ms sleeps serially (~60ms). */
 $t1 = hrtime(true);
 new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static function (Context $x): string { Time::sleep(0.02); return 'a'; },
@@ -58,7 +60,7 @@ new Runtime()->run(static fn (Context $c): array => $c->parallel([
 $serialMs = (hrtime(true) - $t1) / 1_000_000;
 $assert($serialMs > 50.0, "maxInFlight=1 ran serially (elapsed {$serialMs}ms; concurrent would be ~20ms)");
 
-// 4) Deterministic ordering: virtual time fires timers by due order, reproducibly.
+/** 4) Deterministic ordering: virtual time fires timers by due order, reproducibly. */
 $order = [];
 (Runtime::deterministic())->run(static function (Context $c) use (&$order): array {
     return $c->parallel([
@@ -69,14 +71,14 @@ $order = [];
 });
 $assert($order === ['b', 'c', 'a'], 'deterministic completion order by due time (got: ' . implode(',', $order) . ')');
 
-// 5) Structured close: a bare spawn is awaited at the context's close — no orphan.
+/** 5) Structured close: a bare spawn is awaited at the context's close — no orphan. */
 $flag = 'not-run';
 new Runtime()->run(static function (Context $c) use (&$flag): void {
     $c->spawn(static function (Context $x) use (&$flag): void {
         Time::sleep(0.01);
         $flag = 'child-ran';
     });
-    // main returns immediately; the root close must await the spawned child.
+    /** Main returns immediately; the root close must await the spawned child. */
 });
 $assert($flag === 'child-ran', 'structured close awaited the spawned child (no orphan)');
 

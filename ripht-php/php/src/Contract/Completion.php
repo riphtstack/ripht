@@ -14,13 +14,42 @@ namespace Ripht\Contract;
  * never into a finish. Every variant carries the Projectable identity (when
  * present) and monotonic start/end marks.
  *
- * Marker interface; match with `instanceof` and read the variant's public props.
+ * The outcome reads through properties — `$c->status`, `$c->ok`, `$c->failed`,
+ * `$c->cancelled` — with no `instanceof` ladder; the value comes out through
+ * `value()`/`valueOr()`, with no `$c->value->value` double-unwrap. `instanceof`
+ * remains available for a consumer that wants the variant's own extra data
+ * (`Threw::$provenance`, `Cancelled::$cause`).
  */
 interface Completion
 {
-    public function identity(): ?string;
+    public ?string $identity { get; }
 
-    public function startedNs(): int;
+    public int $startedNs { get; }
 
-    public function endedNs(): int;
+    public int $endedNs { get; }
+
+    public int $durationNs { get; }
+
+    public CompletionStatus $status { get; }
+
+    public bool $ok { get; }
+
+    public bool $failed { get; }
+
+    public bool $cancelled { get; }
+
+    public bool $threw { get; }
+
+    public bool $hostFaulted { get; }
+
+    /** The value on success, else `$default` — the total, never-throwing reader. */
+    public function valueOr(mixed $default): mixed;
+
+    /**
+     * The value on success, for a call site that has already established success
+     * (checked `$ok`) and wants it without a default.
+     *
+     * @throws \LogicException when the completion is not `Completed`
+     */
+    public function value(): mixed;
 }

@@ -4,15 +4,17 @@ declare(strict_types=1);
 
 namespace Ripht\Examples;
 
-// REMOTE CALL — a cancellable request over the reactor, non-Consumer. `SocketTransport`
-// connects, writes, and PARKS reading the response while other fibers run; the
-// ambient context's deadline aborts an in-flight read as an event (client-abort).
-// Proven against a LOCAL fixture TCP server (a forked process) — no live calls.
-// Straight-line, no async/await.
-//
-// Run (from the ripht-php crate root):
-//   ./target/debug/run_php php/examples/remote_call.php
-//   composer -d php run example:remote_call
+/**
+ * REMOTE CALL — a cancellable request over the reactor, non-Consumer. `SocketTransport`
+ * connects, writes, and PARKS reading the response while other fibers run; the
+ * ambient context's deadline aborts an in-flight read as an event (client-abort).
+ * Proven against a LOCAL fixture TCP server (a forked process) — no live calls.
+ * Straight-line, no async/await.
+ *
+ * Run (from the ripht-php crate root):
+ *   ./target/debug/run_php php/examples/remote_call.php
+ *   composer -d php run example:remote_call
+ */
 
 require __DIR__ . '/../vendor/autoload.php';
 
@@ -48,7 +50,8 @@ function remote_call_fixture(int $delayMs): array
             fwrite($conn, 'PONG:' . trim((string) $request));
             fclose($conn);
         }
-        posix_kill(posix_getpid(), SIGKILL); // no PHP shutdown in the fixture fork
+        /** No PHP shutdown in the fixture fork. */
+        posix_kill(posix_getpid(), SIGKILL);
     }
     fclose($server);
 
@@ -60,7 +63,7 @@ function remote_call_fixture(int $delayMs): array
  */
 function remote_call_demo(): array
 {
-    // 1) A normal request returns the response over the reactor.
+    /** 1) A normal request returns the response over the reactor. */
     $response = '';
     [$okPid, $okPort] = remote_call_fixture(0);
     new Runtime()->run(static function (Context $c) use ($okPort, &$response): void {
@@ -72,7 +75,7 @@ function remote_call_demo(): array
     });
     pcntl_waitpid($okPid, $okStatus);
 
-    // 2) A slow endpoint under a tight deadline: the client aborts the in-flight read.
+    /** 2) A slow endpoint under a tight deadline: the client aborts the in-flight read. */
     $aborted = false;
     [$slowPid, $slowPort] = remote_call_fixture(300);
     new Runtime()->run(static function (Context $c) use ($slowPort, &$aborted): void {
