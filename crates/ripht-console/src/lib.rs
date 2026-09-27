@@ -27,4 +27,5 @@
 //!
 //! Body text is never repainted: a terminal's foreground is the reader's choice.
 
+pub mod element;
 pub mod theme;

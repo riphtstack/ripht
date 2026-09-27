@@ -1,0 +1,514 @@
+//! The content model a tool's output — and every prompt's render-intent — is built from.
+//!
+//! Deliberately small. A caller states its content (a heading, facts, a table, a status) and never
+//! its appearance. Nothing here carries color, terminal width, or presence detection; that belongs to
+//! the renderer. Keeping the two apart lets one value render as styled text or as JSON without the
+//! caller writing both — and lets a PHP prompt emit an `Element` tree as a render-intent that the Rust
+//! engine turns into bytes.
+//!
+//! The list of variants is meant to stay deliberate. When something does not fit, it is usually a
+//! table; `Child` exists only for subordinate body text under the element that names it.
+
+/// How a heading sits on the page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Level {
+    /// The one line naming what ran.
+    Title,
+    /// A named group inside it.
+    Section,
+}
+
+/// What a message means, independent of how it is colored.
+///
+/// The conventional terminal meanings are fixed here so a tool's accent color is never red, yellow,
+/// green, or blue: telling an error from a note must not require learning a palette. The engine owns
+/// the color for every tone, so no consumer ever names a hex.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Tone {
+    /// Something finished well.
+    Success,
+    /// A note that is not a verdict.
+    Info,
+    /// Something that did not stop the run but should not be ignored.
+    Warn,
+    /// Something that stopped the run.
+    Error,
+    /// Incidental, de-emphasized text — rendered in the universal grey.
+    Muted,
+    /// An interactive prompt marker — the one tone that reads as the brand accent.
+    Prompt,
+}
+
+/// How far a status tone reaches into the line.
+///
+/// Most statuses need only a colored marker. Dense diagnostic streams also color the location that
+/// identifies each record, leaving its rule code and message quieter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StatusEmphasis {
+    /// Color only the leading marker.
+    #[default]
+    Marker,
+    /// Color the subject that identifies the record as well.
+    Subject,
+}
+
+/// A verdict carried by a short structural separator.
+#[derive(Clone, Debug)]
+pub struct RuleStatus {
+    /// What the following block's verdict is.
+    pub tone: Tone,
+    /// The thing the verdict is about.
+    pub subject: String,
+    /// An optional secondary detail.
+    pub detail: Option<String>,
+}
+
+/// Which way a column's cells line up.
+///
+/// Numbers read wrong ragged, so a count or a size calls for `End` and everything else takes the
+/// default.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Align {
+    /// Left-aligned (the default).
+    #[default]
+    Start,
+    /// Right-aligned — for counts and sizes. Consumed by the renderer once it lands.
+    #[cfg_attr(not(test), allow(dead_code))]
+    End,
+}
+
+/// One column of a table: its header and how its cells line up.
+#[derive(Clone, Debug)]
+pub struct Column {
+    /// The column header.
+    pub label: String,
+    /// How the column's cells line up.
+    pub align: Align,
+}
+
+impl Column {
+    /// A start-aligned column with the given header.
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: flattened(label.into()),
+            align: Align::Start,
+        }
+    }
+
+    /// An end-aligned column, for counts and sizes.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn aligned_end(label: impl Into<String>) -> Self {
+        Self {
+            label: flattened(label.into()),
+            align: Align::End,
+        }
+    }
+}
+
+/// One piece of text, and whether it is primary or incidental.
+///
+/// `muted` marks incidental detail — a path, a duration, a count — as visual emphasis rather than a
+/// second severity level.
+#[derive(Clone, Debug)]
+pub struct Text {
+    /// The text itself.
+    pub text: String,
+    /// Whether the text is incidental detail.
+    pub muted: bool,
+}
+
+impl Text {
+    /// Primary text.
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: flattened(text.into()),
+            muted: false,
+        }
+    }
+
+    /// Incidental, de-emphasized text.
+    pub fn muted(text: impl Into<String>) -> Self {
+        Self {
+            text: flattened(text.into()),
+            muted: true,
+        }
+    }
+}
+
+/// Replaces control characters so a string measures and paints as the columns it occupies.
+///
+/// A cell is measured in display columns to lay out a table. A line break occupies two rows while
+/// measuring as one, misaligning every row below it; an escape sequence measures as several columns
+/// while painting none, or repaints the line. Both arrive here for real, since diagnostic messages are
+/// derived from a developer's own source. The replacements are plain ASCII: this runs before the theme
+/// is applied, so it cannot assume the terminal draws anything a plain terminal would not.
+pub(crate) fn flattened(text: String) -> String {
+    if !text.chars().any(is_control) {
+        return text;
+    }
+
+    text.chars()
+        .map(|character| match character {
+            // Whitespace that would move the cursor becomes whitespace that does not.
+            '\n' | '\r' | '\t' => ' ',
+            other if is_control(other) => '?',
+            other => other,
+        })
+        .collect()
+}
+
+fn is_control(character: char) -> bool {
+    character.is_control() || character == '\u{7f}'
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::new(text)
+    }
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::new(text)
+    }
+}
+
+/// Everything the engine can render.
+///
+/// Every string here reaches a terminal, so every string passes through [`flattened`] first (see
+/// [`Text`]). The constructors call it, but Rust cannot make an enum's public fields do the same — so
+/// the guarantee is applied where the element leaves for output, via [`Element::flattened`], not where
+/// it is built. A struct literal written later is covered without its author knowing any of this.
+#[derive(Clone, Debug)]
+pub enum Element {
+    /// A heading line.
+    Heading {
+        /// The heading text.
+        text: String,
+        /// How the heading sits on the page.
+        level: Level,
+    },
+    /// A block of name-and-value pairs.
+    Facts {
+        /// An optional block title.
+        title: Option<String>,
+        /// The name/value rows.
+        rows: Vec<(String, Text)>,
+    },
+    /// A columnar table.
+    Table {
+        /// The column headers + alignment.
+        columns: Vec<Column>,
+        /// The cell rows.
+        rows: Vec<Vec<Text>>,
+        /// Rows left out of this render — counted, not silently dropped, so a truncated table never
+        /// reads as complete.
+        hidden: usize,
+    },
+    /// One line about one thing: what it was, how it went, and what it cost.
+    Status {
+        /// The verdict.
+        tone: Tone,
+        /// How far the tone reaches into the line.
+        emphasis: StatusEmphasis,
+        /// The thing the status is about.
+        subject: String,
+        /// An optional secondary detail.
+        detail: Option<String>,
+    },
+    /// A titled list.
+    Listing {
+        /// An optional list title.
+        title: Option<String>,
+        /// The list items.
+        items: Vec<Text>,
+        /// Items left out of this render.
+        hidden: usize,
+    },
+    /// A subordinate body line under the element that names it.
+    Child {
+        /// The subordinate text.
+        text: Text,
+    },
+    /// A short visual separator, optionally carrying the verdict for the block that follows it.
+    Rule {
+        /// The optional verdict.
+        status: Option<RuleStatus>,
+    },
+    /// Something addressed to the person running the command, with an optional next step. The hint is
+    /// where "here is the command you want" belongs.
+    Message {
+        /// The verdict.
+        tone: Tone,
+        /// The message text.
+        text: String,
+        /// An optional next step (often a command to run).
+        hint: Option<String>,
+    },
+}
+
+impl Element {
+    /// A title heading.
+    pub fn title(text: impl Into<String>) -> Self {
+        Self::Heading {
+            text: flattened(text.into()),
+            level: Level::Title,
+        }
+    }
+
+    /// A section heading.
+    pub fn section(text: impl Into<String>) -> Self {
+        Self::Heading {
+            text: flattened(text.into()),
+            level: Level::Section,
+        }
+    }
+
+    /// A marker-emphasis status with no detail.
+    pub fn status(tone: Tone, subject: impl Into<String>) -> Self {
+        Self::Status {
+            tone,
+            emphasis: StatusEmphasis::Marker,
+            subject: flattened(subject.into()),
+            detail: None,
+        }
+    }
+
+    /// A message with no hint.
+    pub fn message(tone: Tone, text: impl Into<String>) -> Self {
+        Self::Message {
+            tone,
+            text: flattened(text.into()),
+            hint: None,
+        }
+    }
+
+    /// A subordinate body line.
+    pub fn child(text: impl Into<Text>) -> Self {
+        Self::Child { text: text.into() }
+    }
+
+    /// A plain separator.
+    pub fn rule() -> Self {
+        Self::Rule { status: None }
+    }
+
+    /// A separator carrying a verdict for the block that follows.
+    pub fn status_rule(tone: Tone, subject: impl Into<String>) -> Self {
+        Self::Rule {
+            status: Some(RuleStatus {
+                tone,
+                subject: flattened(subject.into()),
+                detail: None,
+            }),
+        }
+    }
+
+    /// The same message or status with the one command that would resolve it.
+    ///
+    /// Offering the exact line to run beats describing what the reader should go and find out.
+    pub fn hinting(self, hint: impl Into<String>) -> Self {
+        match self {
+            Self::Message { tone, text, .. } => Self::Message {
+                tone,
+                text,
+                hint: Some(flattened(hint.into())),
+            },
+            Self::Status {
+                tone,
+                emphasis,
+                subject,
+                ..
+            } => Self::Status {
+                tone,
+                emphasis,
+                subject,
+                detail: Some(flattened(hint.into())),
+            },
+            Self::Rule {
+                status: Some(status),
+            } => Self::Rule {
+                status: Some(RuleStatus {
+                    tone: status.tone,
+                    subject: status.subject,
+                    detail: Some(flattened(hint.into())),
+                }),
+            },
+            other => other,
+        }
+    }
+
+    /// The same element with every string it carries safe to print.
+    ///
+    /// Called once, as an element enters a report or a note — the only two paths to a terminal — so a
+    /// caller that built one field by field is covered. Idempotent and cheap on already-clean text.
+    // `allow(dead_code)` until the `report`/`surface` modules (which call this on the way to output)
+    // are promoted in this phase; it is not part of the public API.
+    #[allow(dead_code)]
+    pub(crate) fn flattened(self) -> Self {
+        fn text(value: Text) -> Text {
+            Text {
+                text: flattened(value.text),
+                muted: value.muted,
+            }
+        }
+
+        match self {
+            Self::Heading {
+                text: heading,
+                level,
+            } => Self::Heading {
+                text: flattened(heading),
+                level,
+            },
+            Self::Facts { title, rows } => Self::Facts {
+                title: title.map(flattened),
+                rows: rows
+                    .into_iter()
+                    .map(|(key, value)| (flattened(key), text(value)))
+                    .collect(),
+            },
+            Self::Table {
+                columns,
+                rows,
+                hidden,
+            } => Self::Table {
+                columns: columns
+                    .into_iter()
+                    .map(|column| Column {
+                        label: flattened(column.label),
+                        align: column.align,
+                    })
+                    .collect(),
+                rows: rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(text).collect())
+                    .collect(),
+                hidden,
+            },
+            Self::Status {
+                tone,
+                emphasis,
+                subject,
+                detail,
+            } => Self::Status {
+                tone,
+                emphasis,
+                subject: flattened(subject),
+                detail: detail.map(flattened),
+            },
+            Self::Listing {
+                title,
+                items,
+                hidden,
+            } => Self::Listing {
+                title: title.map(flattened),
+                items: items.into_iter().map(text).collect(),
+                hidden,
+            },
+            Self::Child { text: body } => Self::Child { text: text(body) },
+            Self::Rule { status } => Self::Rule {
+                status: status.map(|status| RuleStatus {
+                    tone: status.tone,
+                    subject: flattened(status.subject),
+                    detail: status.detail.map(flattened),
+                }),
+            },
+            Self::Message {
+                tone,
+                text: body,
+                hint,
+            } => Self::Message {
+                tone,
+                text: flattened(body),
+                hint: hint.map(flattened),
+            },
+        }
+    }
+
+    /// How this element reads, for the variants that carry an opinion about that.
+    ///
+    /// A heading or a table is neither good news nor bad, so this returns a value only for the
+    /// variants that carry a tone. Used by tests that check what output sounds like.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn tone(&self) -> Option<Tone> {
+        match self {
+            Self::Status { tone, .. } | Self::Message { tone, .. } => Some(*tone),
+            Self::Rule {
+                status: Some(status),
+            } => Some(status.tone),
+            _ => None,
+        }
+    }
+}
+
+/// A block of facts, built from pairs.
+pub fn facts<K, V>(title: Option<&str>, rows: impl IntoIterator<Item = (K, V)>) -> Element
+where
+    K: Into<String>,
+    V: Into<Text>,
+{
+    Element::Facts {
+        title: title.map(|title| flattened(title.to_owned())),
+        rows: rows
+            .into_iter()
+            .map(|(key, value)| (flattened(key.into()), value.into()))
+            .collect(),
+    }
+}
+
+/// A list, with nothing hidden.
+pub fn listing<I: Into<Text>>(title: Option<&str>, items: impl IntoIterator<Item = I>) -> Element {
+    Element::Listing {
+        title: title.map(|title| flattened(title.to_owned())),
+        items: items.into_iter().map(Into::into).collect(),
+        hidden: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Control characters that would move the cursor or repaint the line are neutralized before the
+    /// theme is applied — the guarantee every element relies on to measure as the columns it occupies.
+    #[test]
+    fn flattening_neutralizes_control_characters() {
+        assert_eq!(flattened("a\nb\tc".to_owned()), "a b c");
+        assert_eq!(flattened("x\u{1b}[31my".to_owned()), "x?[31my");
+        // Clean text is returned untouched (the cheap path).
+        assert_eq!(flattened("plain".to_owned()), "plain");
+    }
+
+    /// Constructors flatten on the way in; a field-by-field literal is caught by `Element::flattened`
+    /// on the way out.
+    #[test]
+    fn constructors_flatten_their_text() {
+        let Element::Message { text, .. } = Element::message(Tone::Error, "one\ntwo") else {
+            panic!("expected a message");
+        };
+        assert_eq!(text, "one two");
+    }
+
+    /// Only the tone-bearing variants report a tone.
+    #[test]
+    fn tone_is_reported_only_where_it_exists() {
+        assert_eq!(
+            Element::status(Tone::Success, "ok").tone(),
+            Some(Tone::Success)
+        );
+        assert_eq!(Element::title("heading").tone(), None);
+        assert_eq!(Element::rule().tone(), None);
+    }
+
+    /// `hinting` attaches the next step to a message, a status detail, or a status rule.
+    #[test]
+    fn hinting_attaches_the_next_step() {
+        let Element::Message { hint, .. } =
+            Element::message(Tone::Warn, "stale").hinting("run sync")
+        else {
+            panic!("expected a message");
+        };
+        assert_eq!(hint.as_deref(), Some("run sync"));
+    }
+}
