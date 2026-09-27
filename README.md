@@ -158,7 +158,7 @@ retain their SAPI error types.
 | `build-contract` | Dependency-light static PHP build and link-plan contracts | No |
 | `serve` | Execution, runtime metadata, host, pool, and worker APIs | Yes |
 | `native-functions` | Native PHP registration and owned PHP values under `ripht::advanced::execution::native` | Yes |
-| `private-process-events` | Consumer's checkpoint-private Process Events bridge under `ripht::internals` | No |
+| `private-process-events` | Low-level Process Events capability + event modules under `ripht::internals` (advanced) | No |
 | `consumer-links-static-php` | Transfer final static PHP link-plan emission to the binary consumer | Yes |
 | `full` | Stable and advanced capabilities plus native function authoring | Yes |
 
@@ -268,7 +268,7 @@ owning crates.
 | `ripht::advanced::serve` | Custom init payloads, adapters, request resolution, routers, worker pools, host lifecycle, managed services, and service endpoints |
 | `ripht::advanced::serve::worker` | Product-specific PHP worker bootstrap |
 | `ripht::internals::php::native` | Compatibility path to native registration internals; ordinary native hosts use `ripht::advanced::execution::native` |
-| `ripht::internals::process_events` | Checkpoint-private capability and event modules used by Consumer until the stable Process Events API lands |
+| `ripht::internals::process_events` | Low-level capability + event modules; the stable Process Events surface is `ripht::process` |
 
 Use a leaf crate when you need to assemble or replace the facade itself:
 
@@ -311,12 +311,13 @@ developers building a replacement facade or adapter:
 | [`native_function`](crates/ripht-php-sapi/examples/native_function.rs) | Static registration and a Rust callback called from PHP | `cargo run -p ripht-php-sapi --example native_function --locked --offline` |
 | [`native_bridge`](crates/ripht-php-sapi/examples/native_bridge.rs) | Typed scalars, byte strings, lists, maps, fallbacks, and panic containment | `cargo run -p ripht-php-sapi --example native_bridge --locked --offline` |
 
-Process Events remain a checkpoint-private Consumer capability. Consumer reaches the
-capability registry through `ripht::internals::process_events` with the
-`private-process-events` feature; these names are outside Ripht's stable API.
-Exact process identity and ordinary process operations use the stable and
-advanced facade tiers. The planned public Rust and typed PHP Process Events API
-remains roadmap work.
+Process Events — kernel-backed waiting on process exits, work notifications,
+signals, and deadlines — is published on the stable facade as `ripht::process`
+(`ProcessEventWait`, `WakeSender`, `EventBatch`, `wake_channel`, and the event
+and token types); it carries opaque tokens only, no raw descriptor, pid, or
+pointer. The low-level capability and event modules remain available under
+`ripht::internals::process_events` behind `private-process-events` for advanced
+hosts. The typed PHP `Ripht\ProcessEvents` companion is forthcoming.
 
 ## Register Rust extensions
 

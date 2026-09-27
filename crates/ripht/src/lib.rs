@@ -137,7 +137,7 @@ pub mod runtime {
 
     pub use ripht_runtime_manifest::{
         ArtifactReference, ArtifactReferenceError, BuiltExtension, BuiltExtensions,
-        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin,
+        ExtensionArtifact, ExtensionInputs, ExtensionNameError, ExtensionOrigin, ExtensionPreset,
         ExtensionResolutionError, ExtensionSource, LicenseBundleError, LicenseManifestCreateError,
         LicenseManifestError, LicenseManifestJsonError, LicenseManifestProfileError,
         PhpExtensionName, PhpExtensionNameError, ProviderPin,
@@ -186,7 +186,14 @@ pub mod build {
 
 #[cfg(feature = "process")]
 pub mod process {
-    //! Stable exact process identity, observation, and signaling values.
+    //! Stable process identity, observation, signaling, and Process Events.
+    //!
+    //! Process Events is a kernel-backed way to wait on process exits, work
+    //! notifications, signals, and deadlines from one synchronous, thread-bound
+    //! owner ([`ProcessEventWait`]), woken across a fork by a shareable
+    //! [`WakeSender`]. Facts arrive as a nonempty [`EventBatch`] of
+    //! [`ProcessEvent`]s. It carries opaque tokens only — no raw file
+    //! descriptor, pid, or pointer crosses this surface.
 
     pub use ripht_host::process::{
         ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, ProcessSignal,
@@ -195,6 +202,12 @@ pub mod process {
 
     #[cfg(unix)]
     pub use ripht_host::process::ProcessSignalOutcome;
+
+    pub use ripht_host::process::events::{
+        EventBatch, ObservedSignal, ProcessEvent, ProcessEventError, ProcessEventOptions,
+        ProcessEventWait, WakeReceiver, WakeSender, WakeStatus, WatchToken, WorkToken,
+        wake_channel,
+    };
 }
 
 /// Backend-neutral terminal facts, events, and restoration.
