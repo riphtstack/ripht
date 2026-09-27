@@ -32,7 +32,7 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Ratify `CONSOLE-SURFACE.md` to v1.0 | ✅ **done — frozen, both-signed** |
-| 2 | Rust render engine (`crates/ripht-console`) | 🔄 **in progress** — `theme` ✓ (`d20fc84`), `element` ✓ (`ddb3c3c`); **remaining: report → human → surface → terminal → live → help** |
+| 2 | Rust render engine (`crates/ripht-console`) | 🔄 **in progress** — `theme` ✓ (`d20fc84`), `element` ✓ (`ddb3c3c`), `report` ✓; **remaining: human → surface → terminal → live → help** |
 | 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ pending — depends on **Phase 2** (projects render-engine values), NOT on the reactor session |
 | 4 | Scaffold `ripht-php-console` PHP lib (`Contract/`, `Native/`, composer, phpstan, stubs) | ⏳ pending — startable now against the frozen surface |
 | 5 | Terminal-events + render-intent PHP surface | ⏳ pending — depends on Phase 3 (natives) |
@@ -40,13 +40,19 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 | 7 | Examples + native Windows proof | ⏳ pending |
 | 8 | consumer `Tui` integration + release unblock | ⏳ pending |
 
-## Dependency reality (no cross-session block)
+## Dependency reality (no cross-session block — confirmed by the reactor session 2026-09-27)
 
 - **Phases 2 + 4 are startable now** and independent of the other sessions.
 - **Phase 3** waits on **Phase 2** (the render engine it projects), not on the reactor session — the
-  ConsoleExtension lives in `crates/ripht`, touching none of ripht-php's native files.
-- **Phases 5–6** consume `ripht-php` at SURFACE v1.6 (the property-`Completion` form landing now); built
-  to the end-state surface, so the reactor session's in-flight sweep is not a blocker either.
+  ConsoleExtension lives in `crates/ripht`, touching none of ripht-php's native files. Confirmed by the
+  reactor session: disjoint trees, disjoint native namespaces (`ripht_console_*`/`ripht_term_*` vs its
+  17 `ripht_*`), no wait on its S7.
+- **Phases 5–6** consume `ripht-php` at SURFACE v1.6 (the property-`Completion` form, frozen); built to
+  the end-state surface, so the reactor session's in-flight sweep is not a blocker either.
+- **Build/test target:** the console lib runs under the **real `ripht` runtime** (a `crates/ripht` build
+  with the ConsoleExtension registered), NOT the ripht-php sandbox host — the sandbox registers only the
+  17 `ripht_*` natives. At P1, ripht's real registration replaces the sandbox; everything registers in
+  one place.
 
 ## Now / next
 

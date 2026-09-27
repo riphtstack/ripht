@@ -342,9 +342,6 @@ impl Element {
     ///
     /// Called once, as an element enters a report or a note — the only two paths to a terminal — so a
     /// caller that built one field by field is covered. Idempotent and cheap on already-clean text.
-    // `allow(dead_code)` until the `report`/`surface` modules (which call this on the way to output)
-    // are promoted in this phase; it is not part of the public API.
-    #[allow(dead_code)]
     pub(crate) fn flattened(self) -> Self {
         fn text(value: Text) -> Text {
             Text {
