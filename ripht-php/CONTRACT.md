@@ -1,7 +1,7 @@
 # The `ripht_*` native contract (the floor)
 
 The stable native surface ripht-php's PHP adapters (`Ripht\Native\*`) call. **Consumers never call
-these directly** — only ripht-php's adapters do (§12.1). Contract-first: the sandbox host
+these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering). Contract-first: the sandbox host
 (`ripht-php-host`) registers this set today; the ripht session's P1 registers the same set inside
 `ripht` later, and the host is swapped out with zero change to the PHP library.
 
@@ -385,8 +385,8 @@ a separate anti-replay layer, not the fingerprint's core job.
   neither the `ripht_reactor_*` process-events natives nor requires the conversion. A future consumer that
   DOES park on process-events (e.g. `crates/ripht` backing the fork handle with `ProcessEventWait`, or a
   bidirectional channel) must convert that branch to a bounded reactor wait. **Stub lockstep:** the 6
-  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen native set — 19 with
-  `ripht_process_run` and `ripht_std_stream`) but PHP-unconsumed today, so they are deliberately ABSENT from
+  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen native set — ~~19 with
+  `ripht_process_run` and `ripht_std_stream`~~ *(superseded 2026-09-28: the floor is 22 — see the native table)*) but PHP-unconsumed today, so they are deliberately ABSENT from
   `php/stubs/ripht-natives.php` (PHPStan-max stays green because they are named only in a Scheduler comment,
   never called). They MUST be added to the stub in the SAME change that first calls one, or PHPStan-max goes
   red on the first real call.

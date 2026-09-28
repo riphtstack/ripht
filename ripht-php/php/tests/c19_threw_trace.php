@@ -142,6 +142,27 @@ $assert(
 );
 
 /**
+ * 6) STRUCTURE-ONLY: every frame captured from a real `getTrace()` has EXACTLY the keys
+ *    `{file, line, function}`. `getTrace()` entries also carry `args`, `class`, `type`, and
+ *    `object`; none of them may reach a captured frame.
+ */
+$capturedKeySets = [];
+foreach ([$local, $crossed, $deepThrew] as $captured) {
+    if ($captured instanceof Threw) {
+        foreach ($captured->frames as $frame) {
+            $keys = array_keys($frame);
+            sort($keys);
+            $capturedKeySets[] = $keys;
+        }
+    }
+}
+$assert($capturedKeySets !== [], 'the structure-only check saw captured frames');
+$assert(
+    array_all($capturedKeySets, static fn (array $keys): bool => $keys === ['file', 'function', 'line']),
+    'every captured frame key set is exactly {file, line, function} (no args, class, type, or object)',
+);
+
+/**
  * 5) BACK-COMPAT: a `Threw` built with no frames arg (the two existing positional sites' shape)
  *    has `frames === []` and every reader still works.
  */
