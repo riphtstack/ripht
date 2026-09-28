@@ -46,6 +46,9 @@ work over stdin/stdout/stderr non-blocking and backpressured — the same treatm
   the open-file description, so the `O_NONBLOCK` set on the duplicate ALSO applies to the original
   0/1/2 — benign in the sandbox (PHP echo is SAPI-captured, never written to fd 1) and on the real host
   (the worker owns its private fd exclusively), but not a fd another consumer may still rely on blocking.
+  (3) Adoption is IRREVERSIBLE: closing the duplicate leaves `O_NONBLOCK` on the shared open-file
+  description as long as 0/1/2 reference it, so a std fd cannot be handed back blocking within the process
+  lifetime — adopt a std stream once, for good.
 
 **Binding note — application stdout ≠ transport stdout (the one place #9 can silently corrupt the
 transport):** the SANDBOX (`ripht-php-host`) dups the PROCESS std fds, which proves the mechanism. But
@@ -54,6 +57,11 @@ framed-transport stdout** — the worker protocol puts framed RESPONSES on inher
 that fd for application stdout would interleave app bytes into response frames (protocol breakage). The
 sandbox proves the mechanism; the real host (`crates/ripht`) does the private-fd binding. The PHP surface
 ({@see \Ripht\Std}) is identical across both — only what Rust hands `ripht_std_stream(1)` differs.
+The SAME rule binds STDERR (`ripht_std_stream(2)`): on the real host it MUST bind to a PRIVATE
+application-stderr fd, NEVER the inherited process stderr that Rust panics / `eprintln!` / libc diagnostics
+write to — because adopting a fd makes its shared open-file description non-blocking (fact 2 above), and a
+non-blocking diagnostic stderr can `EAGAIN`-DROP a panic message exactly under the buffer pressure when it
+is needed most. Diagnostics never route through an adopted fd.
 
 ## process-events wait (cancellation/lifecycle AS EVENTS — no poll)
 
