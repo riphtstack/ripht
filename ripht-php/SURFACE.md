@@ -44,7 +44,9 @@
 > `ripht_duplex_open(string endpoint): {ok, handle}` — a persistent bidirectional PHP↔Rust channel to a
 > NAMED endpoint (`Ripht\Duplex`: single-owner loop, no head-of-line blocking, coalesce-latest-or-lossless
 > outbound + lossless-bounded inbound, observable RAII close), with `Channel::offer(): bool` (non-blocking
-> send). An inbound handler (`Duplex::onEvent`) that THROWS tears the whole duplex down — resilience to a
+> send). `Duplex` and `Net` may throw `Ripht\Native\ReactorFault` — a host/infrastructure refusal (e.g.
+> `duplex_open: unknown_endpoint`, `inbound_overflow`), which supervision maps to a `HostFault` completion,
+> never a unit-body `Threw`; a caller outside supervision may catch it. An inbound handler (`Duplex::onEvent`) that THROWS tears the whole duplex down — resilience to a
 > bad frame is the consumer handler's job (recover inside it; let only unrecoverable state escape). Native floor 17→22 (`process_run`, `fingerprint_mint`/`verify`, `std_stream`, `duplex_open`).
 > **`Threw` trace (#4):** gains captured `file:line` `frames` at the catch — field-selected `{file, line,
 > function}`, `args`/`object` DROPPED (locations only, no value leak), capped at `MAX_FRAMES`, crossing the

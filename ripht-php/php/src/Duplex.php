@@ -36,8 +36,8 @@ use Ripht\Runtime\Scheduler;
  * is not reading and the socket buffer fills back to the endpoint).
  *
  * OBSERVABLE RAII: {@see close} stops the loop, closes the handle (the endpoint's handler
- * sees EOF and runs its own cleanup), and fires the registered close hook (console: leave
- * raw / alt-screen). Close is the finally-restore trigger.
+ * sees EOF and runs its own cleanup), and fires the registered close hook — consumer policy
+ * ripht never interprets. Far-side restore belongs to the endpoint handler, on its own thread.
  */
 final class Duplex
 {

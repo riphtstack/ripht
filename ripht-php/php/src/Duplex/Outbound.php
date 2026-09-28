@@ -14,7 +14,7 @@ enum Outbound
     /**
      * A single pending slot, REPLACED on each `emit` — a newer command supersedes an
      * unsent older one (drop stale), and `emit` never blocks. The right policy for a
-     * render/frame stream where only the latest state matters (console's transport).
+     * render/frame stream where only the latest state matters.
      */
     case CoalesceLatest;
 
