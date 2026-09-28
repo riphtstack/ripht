@@ -308,6 +308,12 @@ impl Theme {
         self.glyph("\u{2026}", "...")
     }
 
+    /// What stands in for each character of a masked (password) input. Engine-fixed like the
+    /// box-drawing glyphs — obscuring a secret is universal, not a brand decision.
+    pub fn mask_glyph(self) -> &'static str {
+        self.glyph("\u{2022}", "*")
+    }
+
     /// Something finished, and finished well. Brand-supplied (defaults to the star).
     pub fn success_glyph(self) -> &'static str {
         self.pick(self.brand.success)

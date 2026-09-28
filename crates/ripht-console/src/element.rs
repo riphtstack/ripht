@@ -257,6 +257,31 @@ pub enum Element {
         /// A monotonic frame counter; the engine renders it modulo the frame-set length.
         frame: usize,
     },
+    /// A determinate progress bar: a message and a completion ratio.
+    ///
+    /// The caller supplies only the ratio (reified state); the engine owns the bar width, the fill
+    /// glyphs and their ASCII fallback, the accent, and the percentage readout.
+    Progress {
+        /// What is progressing.
+        message: String,
+        /// Completion in `0.0..=1.0`; the engine clamps and renders the fill + percentage.
+        ratio: f64,
+    },
+    /// A single-line text input: a label and the current value with a cursor.
+    ///
+    /// The caller supplies the label, the value, and the cursor's character index (reified state);
+    /// the engine owns the prompt marker, the cursor glyph and its placement, and — when `mask` is
+    /// set — the mask glyph substituted for each character (a password field).
+    InputField {
+        /// The prompt label.
+        label: String,
+        /// The value entered so far.
+        value: String,
+        /// The cursor's position as a character index into `value` (`0..=value.chars().count()`).
+        cursor: usize,
+        /// Whether to mask the value (a password).
+        mask: bool,
+    },
 }
 
 impl Element {
@@ -305,6 +330,29 @@ impl Element {
         Self::Spinner {
             message: flattened(message.into()),
             frame,
+        }
+    }
+
+    /// A progress bar at a given completion ratio.
+    pub fn progress(message: impl Into<String>, ratio: f64) -> Self {
+        Self::Progress {
+            message: flattened(message.into()),
+            ratio,
+        }
+    }
+
+    /// A text input with the cursor at a character index; `mask` renders it as a password.
+    pub fn input(
+        label: impl Into<String>,
+        value: impl Into<String>,
+        cursor: usize,
+        mask: bool,
+    ) -> Self {
+        Self::InputField {
+            label: flattened(label.into()),
+            value: flattened(value.into()),
+            cursor,
+            mask,
         }
     }
 
@@ -443,6 +491,21 @@ impl Element {
             Self::Spinner { message, frame } => Self::Spinner {
                 message: flattened(message),
                 frame,
+            },
+            Self::Progress { message, ratio } => Self::Progress {
+                message: flattened(message),
+                ratio,
+            },
+            Self::InputField {
+                label,
+                value,
+                cursor,
+                mask,
+            } => Self::InputField {
+                label: flattened(label),
+                value: flattened(value),
+                cursor,
+                mask,
             },
         }
     }

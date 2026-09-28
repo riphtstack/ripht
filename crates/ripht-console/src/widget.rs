@@ -10,11 +10,20 @@
 
 use std::fmt::Write;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::terminal::Viewport;
 use crate::theme::Glyphs;
 
 /// Columns held back on the left, matching the report renderer's gutter.
 const GUTTER: &str = "  ";
+
+/// The default width of a progress bar's track, in cells, when the stream is unmeasured.
+const BAR_WIDTH: usize = 24;
+
+/// The progress-bar fill and track glyphs — a solid block over a light shade, ASCII `#` over `-`.
+const BAR_FILLED: (&str, &str) = ("\u{2588}", "#");
+const BAR_TRACK: (&str, &str) = ("\u{2591}", "-");
 
 /// The braille spinner cycle. Ten frames read as smooth rotation on a Unicode terminal.
 const SPINNER_UNICODE: [&str; 10] = [
@@ -40,6 +49,78 @@ pub(crate) fn render_spinner(out: &mut String, message: &str, frame: usize, view
     let accent = viewport.style(viewport.theme.accent());
 
     let _ = writeln!(out, "{GUTTER}{accent}{glyph}{accent:#}  {message}");
+}
+
+/// A determinate progress bar: `message [████░░░░]  42%`.
+///
+/// The caller gives only a ratio; the engine clamps it to `0..=1`, sizes the track to the stream
+/// width (capped at [`BAR_WIDTH`]), picks the fill/track glyphs for the resolved [`Glyphs`], accents
+/// the filled run, and appends the rounded percentage. The fill is rounded so a non-zero ratio always
+/// shows at least one cell and a ratio below full never shows a completely filled track.
+pub(crate) fn render_progress(out: &mut String, message: &str, ratio: f64, viewport: Viewport) {
+    let ratio = ratio.clamp(0.0, 1.0);
+    let width = viewport
+        .width
+        .map_or(BAR_WIDTH, |width| {
+            BAR_WIDTH.min(width.saturating_sub(GUTTER.len() + 8))
+        })
+        .max(1);
+    let mut filled = (ratio * width as f64).round() as usize;
+    if ratio > 0.0 && filled == 0 {
+        filled = 1;
+    }
+    if ratio < 1.0 && filled >= width {
+        filled = width - 1;
+    }
+
+    let (fill, track) = match viewport.theme.glyphs {
+        Glyphs::Unicode => (BAR_FILLED.0, BAR_TRACK.0),
+        Glyphs::Ascii => (BAR_FILLED.1, BAR_TRACK.1),
+    };
+    let accent = viewport.style(viewport.theme.accent());
+    let muted = viewport.style(viewport.theme.muted());
+    let percent = (ratio * 100.0).round() as u32;
+
+    let _ = writeln!(
+        out,
+        "{GUTTER}{message}  {accent}{}{accent:#}{muted}{}{muted:#}  {percent}%",
+        fill.repeat(filled),
+        track.repeat(width - filled),
+    );
+}
+
+/// A single-line text input: `> label  valu|e` (the cursor sits between graphemes).
+///
+/// The caller gives the label, value, and a cursor character-index; the engine draws the brand prompt
+/// marker, masks the value grapheme-by-grapheme when `mask` is set (a password), and places the brand
+/// cursor glyph at the cursor index. Grapheme-aware so a multi-byte value's cursor lands correctly.
+pub(crate) fn render_input(
+    out: &mut String,
+    label: &str,
+    value: &str,
+    cursor: usize,
+    mask: bool,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let prompt = viewport.style(theme.accent());
+    let marker = theme.prompt_glyph();
+    let cursor_glyph = theme.cursor_glyph();
+
+    let graphemes: Vec<&str> = value.graphemes(true).collect();
+    let at = cursor.min(graphemes.len());
+    let mut shown = String::new();
+    for (index, grapheme) in graphemes.iter().enumerate() {
+        if index == at {
+            shown.push_str(cursor_glyph);
+        }
+        shown.push_str(if mask { theme.mask_glyph() } else { grapheme });
+    }
+    if at == graphemes.len() {
+        shown.push_str(cursor_glyph);
+    }
+
+    let _ = writeln!(out, "{GUTTER}{prompt}{marker}{prompt:#} {label}  {shown}");
 }
 
 #[cfg(test)]
@@ -117,5 +198,127 @@ mod tests {
         let mut plain = String::new();
         render_spinner(&mut plain, "go", 0, viewport(Glyphs::Unicode, false));
         assert!(!plain.contains('\u{1b}'), "{plain:?}");
+    }
+
+    fn narrow(glyphs: Glyphs, width: usize) -> Viewport {
+        Viewport {
+            width: Some(width),
+            ..viewport(glyphs, false)
+        }
+    }
+
+    #[test]
+    fn a_progress_bar_fills_proportionally_with_a_percentage() {
+        let mut out = String::new();
+        // width 24, ratio 0.5 → 12 filled, 12 track, 50%.
+        render_progress(&mut out, "downloading", 0.5, narrow(Glyphs::Unicode, 40));
+
+        assert_eq!(
+            out,
+            format!(
+                "  downloading  {}{}  50%\n",
+                "\u{2588}".repeat(12),
+                "\u{2591}".repeat(12)
+            ),
+        );
+    }
+
+    /// The ratio is clamped, and the fill never lies: a non-zero ratio shows at least one cell, and
+    /// anything below full leaves at least one track cell (never a full bar until actually done).
+    #[test]
+    fn a_progress_bar_never_lies_about_completion() {
+        let mut over = String::new();
+        render_progress(&mut over, "x", 1.5, narrow(Glyphs::Unicode, 40));
+        assert!(over.contains("100%"), "{over:?}");
+        assert!(
+            !over.contains('\u{2591}'),
+            "full bar has no track: {over:?}"
+        );
+
+        let mut tiny = String::new();
+        render_progress(&mut tiny, "x", 0.001, narrow(Glyphs::Unicode, 40));
+        assert!(
+            tiny.contains('\u{2588}'),
+            "a nonzero ratio shows at least one cell: {tiny:?}"
+        );
+
+        let mut almost = String::new();
+        render_progress(&mut almost, "x", 0.999, narrow(Glyphs::Unicode, 40));
+        assert!(
+            almost.contains('\u{2591}'),
+            "below full keeps a track cell: {almost:?}"
+        );
+    }
+
+    #[test]
+    fn a_progress_bar_falls_back_to_ascii_hashes() {
+        let mut out = String::new();
+        render_progress(&mut out, "x", 0.5, narrow(Glyphs::Ascii, 40));
+
+        assert!(out.contains('#') && out.contains('-'), "{out:?}");
+        assert!(!out.contains('\u{2588}'), "{out:?}");
+    }
+
+    #[test]
+    fn an_input_field_shows_the_cursor_between_graphemes() {
+        let mut out = String::new();
+        render_input(
+            &mut out,
+            "name",
+            "grace",
+            2,
+            false,
+            viewport(Glyphs::Ascii, false),
+        );
+
+        // ASCII prompt marker ">", cursor "_" between "gr" and "ace".
+        assert_eq!(out, "  > name  gr_ace\n");
+    }
+
+    #[test]
+    fn an_input_cursor_sits_at_the_end_when_the_index_is_past_the_value() {
+        let mut out = String::new();
+        render_input(
+            &mut out,
+            "name",
+            "grace",
+            99,
+            false,
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(out, "  > name  grace_\n");
+    }
+
+    #[test]
+    fn a_masked_input_hides_every_character_but_still_shows_the_cursor() {
+        let mut out = String::new();
+        render_input(
+            &mut out,
+            "pass",
+            "secret",
+            6,
+            true,
+            viewport(Glyphs::Ascii, false),
+        );
+
+        // Six masked chars (ascii "*"), cursor at the end.
+        assert_eq!(out, "  > pass  ******_\n");
+    }
+
+    #[test]
+    fn an_input_cursor_is_grapheme_aware() {
+        let mut out = String::new();
+        // Cursor index 1 sits after the one flag grapheme, not inside its code points.
+        render_input(
+            &mut out,
+            "x",
+            "\u{1f1fa}\u{1f1f8}ok",
+            1,
+            false,
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(out, "  > x  \u{1f1fa}\u{1f1f8}_ok\n");
     }
 }

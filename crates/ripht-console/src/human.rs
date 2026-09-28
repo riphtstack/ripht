@@ -228,6 +228,17 @@ fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
         Element::Spinner { message, frame } => {
             crate::widget::render_spinner(out, message, *frame, viewport);
         }
+        Element::Progress { message, ratio } => {
+            crate::widget::render_progress(out, message, *ratio, viewport);
+        }
+        Element::InputField {
+            label,
+            value,
+            cursor,
+            mask,
+        } => {
+            crate::widget::render_input(out, label, value, *cursor, *mask, viewport);
+        }
     }
 }
 
