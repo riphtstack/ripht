@@ -12,6 +12,7 @@
 //! termination paths that do not run destructors, including `SIGKILL`,
 //! `std::process::abort`, and `std::process::exit`, cannot restore terminal state.
 
+mod alt_screen;
 mod event;
 mod facts;
 mod feed;
@@ -19,6 +20,7 @@ mod input;
 mod raw_mode;
 mod sys;
 
+pub use alt_screen::AltScreen;
 pub use event::{
     TerminalEvent, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind, TerminalKeyEventState,
     TerminalKeyModifiers, TerminalMediaKey, TerminalModifierKey, TerminalMouseButton,
