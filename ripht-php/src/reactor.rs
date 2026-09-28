@@ -388,6 +388,33 @@ pub fn spawn_socketpair() -> Result<(u64, OwnedFd), String> {
     Ok((id, child_end))
 }
 
+/// Mints a socketpair for a duplex endpoint (#2): end A is registered in the reactor
+/// and returned as an opaque handle for PHP to arm/park/read/write; end B is handed
+/// back as a raw `OwnedFd` for the named endpoint's handler thread. Both ends are
+/// full-duplex AF_UNIX stream sockets — the same socketpair every fd op already
+/// applies to. Unlike [`spawn_socketpair`], neither end is made `CLOEXEC`: the
+/// endpoint end stays in-process on a Rust thread, never crossing an `execve`.
+pub fn duplex_pair() -> Result<(u64, OwnedFd), String> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+
+    let (php_end, endpoint_end) = socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::empty(),
+    )
+    .map_err(|error| format!("duplex_socketpair: {error}"))?;
+    suppress_sigpipe(&php_end);
+    suppress_sigpipe(&endpoint_end);
+
+    with_reactor(|reactor| {
+        let id = reactor.next;
+        reactor.next += 1;
+        reactor.fds.insert(id, php_end);
+        Ok((id, endpoint_end))
+    })
+}
+
 /// Adopts an already-open raw fd (a socketpair end inherited across the fork's
 /// `execve`) into the child's reactor and returns its opaque handle, so the child's
 /// PHP reads the init frame and writes its reply through the same `ripht_fd_*`

@@ -1,4 +1,4 @@
-//! The `ripht_*` native functions this spike registers — 21 in all, across seven
+//! The `ripht_*` native functions this spike registers — 22 in all, across eight
 //! families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the spike-owned readiness reactor over opaque
@@ -16,6 +16,10 @@
 //! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
 //!   sibling over an inherited socketpair, returning `{ok, handle, pid}` — PHP writes
 //!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
+//! - **duplex** (`ripht_duplex_open`): opens a persistent bidirectional channel to a
+//!   NAMED Rust endpoint over one reactor handle, minting a socketpair and handing one
+//!   end to the endpoint's handler thread ([`crate::duplex`]). The endpoint registry is
+//!   generic (name → handler, OPAQUE frame bytes); ripht never interprets a frame.
 //! - **operation fingerprint** (`ripht_fingerprint_*`): a per-message HMAC-SHA256 MAC
 //!   over a PHP-canonicalized wire body — mint returns `{ok, fp}` or refuses
 //!   `secret_unavailable`; verify constant-time compares and returns `{ok}`,
@@ -41,13 +45,14 @@ use ripht::internals::process_events::capabilities;
 use ripht::internals::process_events::events::WakeStatus;
 use ripht::process::ProcessIdentity;
 
+use crate::duplex;
 use crate::fingerprint::{self, VerifyOutcome};
 use crate::protocol;
 use crate::reactor;
 
 /// The functions this spike registers. All data is `'static`, as PHP retains
 /// the name and arginfo pointers for the life of the process.
-pub static FUNCTIONS: [Function; 21] = [
+pub static FUNCTIONS: [Function; 22] = [
     // SAFETY: names and arginfo point to immutable static data; handlers use
     // PHP's native calling convention.
     unsafe {
@@ -212,6 +217,17 @@ pub static FUNCTIONS: [Function; 21] = [
             0,
         )
     },
+    // --- #2 duplex: open a persistent bidirectional channel to a NAMED Rust endpoint
+    //     over one reactor handle; the endpoint registry is generic (name → handler,
+    //     OPAQUE frame bytes) ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_duplex_open".as_ptr(),
+            zif_duplex_open,
+            DUPLEX_OPEN_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
     // --- P4 #7 operation fingerprint: HMAC-SHA256 mint + constant-time verify over a
     //     PHP-canonicalized wire body; Rust holds only the secret + primitive ---
     unsafe {
@@ -279,6 +295,12 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
 // --- P3 Rust-owned forking arginfo (no args: PHP builds the init frame and writes
 //     it over the returned handle) ---
 static PROCESS_RUN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+
+// --- #2 duplex-open arginfo (one required endpoint name) ---
+static DUPLEX_OPEN_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"endpoint".as_ptr(), NativeType::String),
+];
 
 // --- P4 #7 operation-fingerprint arginfo. The body is bytes (a canonical JSON
 //     document); read as bytes so the MAC is over the exact bytes PHP handed us ---
@@ -870,6 +892,32 @@ unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *m
                         ("handle", PhpValue::from(handle as i64)),
                         ("pid", PhpValue::from(pid)),
                     ]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_duplex_open(string $endpoint): array` → `{ok: true, handle: int}` or a
+/// refusal VALUE (`unknown_endpoint`, or a socketpair reason).
+///
+/// Mints a socketpair, registers the PHP end as an opaque reactor handle, and hands the
+/// other end to the NAMED endpoint's handler on a detached OS thread. The endpoint
+/// registry is generic (name → handler carrying OPAQUE frame bytes); ripht never
+/// interprets a frame's schema — the endpoint set and wire shape are consumer policy.
+unsafe extern "C" fn zif_duplex_open(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let endpoint = call.arg_value(1)?.string()?;
+
+                Ok(match duplex::open(endpoint) {
+                    Ok(handle) => protocol::ok_value([("handle", PhpValue::from(handle as i64))]),
                     Err(reason) => protocol::refused_value(&reason),
                 })
             },

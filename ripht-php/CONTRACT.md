@@ -204,6 +204,59 @@ surface) drops onto the same frames + child-boot steps. Field structure of `Repr
 `IdentityFacts` and the exact native arg encoding are under consumer + ripht/P1 review before the sandbox
 build.
 
+## duplex (`ripht_duplex_open`) — #2, IMPLEMENTED in the sandbox
+
+A PERSISTENT bidirectional PHP↔Rust channel over ONE reactor handle to a NAMED Rust endpoint. TWO
+INDEPENDENT framed streams (outbound commands + inbound events) are multiplexed on that handle. It is
+NOT request/reply — a command has no paired reply, and events arrive unsolicited. Console's render
+endpoint converges onto this as its transport later; the sandbox proves the mechanism against a test
+endpoint.
+
+- `ripht_duplex_open(string endpoint): {ok:true, handle:int}` — or a refusal VALUE
+  (`unknown_endpoint` for an unregistered name, or a socketpair reason). RUST does exactly this: look
+  the name up in the endpoint registry, mint an AF_UNIX socketpair, register the PHP end as an opaque
+  reactor `handle` (returned), and hand the OTHER end to the named endpoint's handler on a detached OS
+  thread. The handler runs OFF the carrier thread and never enters the PHP engine, so occupancy is
+  untouched (exactly like `ripht_offload_thread`).
+- **The `handle` is an ordinary reactor fd handle** — the SAME opaque handle a socketpair /
+  `ripht_net_connect` / `ripht_process_run` returns, operated by the existing `ripht_fd_arm` /
+  `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` / `ripht_fd_close` (no new handle-protocol
+  natives; `ripht_duplex_open` is the only addition). Its WAKE is fd-READINESS (the I/O poller).
+- **Endpoint registry = a GENERIC `name → handler` map carrying OPAQUE frame bytes.** ripht NEVER
+  knows a frame's schema and NEVER names a specific real endpoint — the endpoint set and the frame
+  wire are CONSUMER POLICY. On the real host, console's render endpoint registers via the
+  EngineExtension seam; the sandbox registers only a `"echo"` TEST endpoint that the c18 stage drives
+  (it acks each command, steadily emits events, can drain slowly, and touches a cleanup marker on EOF).
+- **The single-owner loop (PHP, {@see \Ripht\Duplex}).** Exactly ONE spawned fiber owns the handle;
+  two fibers cannot share it because the reactor's `arm` is last-arm-wins (non-additive) and a park is
+  one waiter per handle. The loop parks ONCE per turn on a COMBINED interest
+  ({@see \Ripht\Runtime\Scheduler::parkDuplex}: arm readable always, writable only when there is
+  pending) and services whichever side readied — readable → read + deliver an inbound event; writable →
+  one non-blocking outbound drain step. **NO HEAD-OF-LINE BLOCKING:** the readable branch runs
+  independently of the writable branch within a wake, and the writable branch NEVER loops to completion
+  (a partial write leaves the remainder for the next writable wake), so a full outbound never delays
+  inbound delivery. **DYNAMIC WRITABLE ARMING:** writable is armed only when there is pending, so a
+  perpetually-writable idle socket does not busy-wake under level-triggering; `emit` nudges a parked
+  idle loop to re-arm writable (`Scheduler::armDuplexWritable`). This is a Scheduler method over the
+  existing reactor — NO native or reactor change beyond `ripht_duplex_open`.
+- **Asymmetric backpressure ({@see \Ripht\Duplex\Policy}).** OUTBOUND is COALESCE_LATEST (one pending
+  slot, replaced on each emit — drop stale, non-blocking) OR LOSSLESS (a bounded FIFO; a full queue
+  PARKS `emit`, backpressure). INBOUND is ALWAYS lossless-bounded — an event is never coalesced or
+  dropped; the source is backpressured instead (the handler runs inline in the loop, so while it runs
+  the loop is not reading and the socket buffer fills back to the endpoint).
+- **MAC per-endpoint — OFF local, ON remote (forward hook, NOT built).** A local endpoint (writing the
+  private fd already means you are inside the process) leaves MAC off, the same reasoning as the
+  operation fingerprint below. A remote endpoint over untrusted transit would carry a `fp` on every
+  framed body; that path is reserved, not implemented here. The sandbox `echo` endpoint is local.
+- **Framing = the v7 `[u32-BE len][body]` codec** ({@see \Ripht\Runtime\Frame}), byte-identical to the
+  worker/fork envelope. On a PERSISTENT stream `Frame::tryTake` pops one complete frame at a time,
+  leaving a partial tail buffered; a length prefix past `Frame::MAX_BODY` (an absurd length / corrupt
+  stream) throws and the loop CLOSES the channel — a length-delimited stream carries no sync marker, so
+  a malformed frame cannot resync, only close.
+- **Observable RAII close.** `Duplex::close()` stops the loop, closes the handle (the endpoint's
+  handler sees EOF and runs its own cleanup), and fires the registered close hook (console: leave raw /
+  alt-screen). Close is the finally-restore trigger; both streams stop.
+
 ## Operation fingerprint (`ripht_fingerprint_*`) — P4 #7, IN REVIEW (design locked 2026-09-27)
 
 A per-message MAC on a projected wire — "OUR runtime minted this exact wire, unmodified." It is DISTINCT

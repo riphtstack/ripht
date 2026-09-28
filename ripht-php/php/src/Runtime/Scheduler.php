@@ -31,13 +31,14 @@ final class Scheduler
     private array $timers = [];
 
     /**
-     * Handles a fiber is parked on, each carrying its interest so a poll wake only
-     * resumes a park when the readiness that fired matches what it waited for:
-     * `writable => false` is a readable park (`Io::read`, CPU offload, the
-     * runProcess reply), `writable => true` is a writable park (an in-flight
-     * `Net::connect`). One registry across both interests — no per-interest drift.
+     * Handles a fiber is parked on, each carrying the interests it armed so a poll wake
+     * only resumes a park when a readiness that fired matches one it waited for. A
+     * single-interest park (`Io::read` readable, an in-flight `Net::connect` writable)
+     * sets one flag; the duplex loop's {@see parkDuplex} sets both, and the resume value
+     * reports which readied so the caller services inbound and outbound in one wake (no
+     * head-of-line blocking). One registry across all three — no per-interest drift.
      *
-     * @var array<int, array{fiber: \Fiber<mixed, mixed, mixed, mixed>, writable: bool}>
+     * @var array<int, array{fiber: \Fiber<mixed, mixed, mixed, mixed>, wantReadable: bool, wantWritable: bool}>
      */
     private array $fdParks = [];
 
@@ -159,7 +160,7 @@ final class Scheduler
         $fiber = \Fiber::getCurrent()
             ?? throw new \LogicException('parkOnReadable must run inside a scheduled fiber');
         $this->reactor->arm($handle, true, false);
-        $this->fdParks[$handle] = ['fiber' => $fiber, 'writable' => false];
+        $this->fdParks[$handle] = ['fiber' => $fiber, 'wantReadable' => true, 'wantWritable' => false];
         $signal = \Fiber::suspend();
         if ($signal instanceof CancelSignal) {
             throw $signal;
@@ -181,11 +182,60 @@ final class Scheduler
         $fiber = \Fiber::getCurrent()
             ?? throw new \LogicException('parkOnWritable must run inside a scheduled fiber');
         $this->reactor->arm($handle, false, true);
-        $this->fdParks[$handle] = ['fiber' => $fiber, 'writable' => true];
+        $this->fdParks[$handle] = ['fiber' => $fiber, 'wantReadable' => false, 'wantWritable' => true];
         $signal = \Fiber::suspend();
         if ($signal instanceof CancelSignal) {
             throw $signal;
         }
+    }
+
+    /**
+     * The single-owner duplex loop's COMBINED park: arm the handle readable (always)
+     * plus writable (only when `$armWritable`, i.e. the caller has pending outbound),
+     * park ONCE, and return which interests readied. Built entirely on the one
+     * fd-readiness reactor — no native or reactor change.
+     *
+     * Readable and writable are reported independently so the caller can service inbound
+     * and outbound in the SAME wake: a full outbound (writable not ready) never delays
+     * inbound delivery (no head-of-line blocking). Arming writable ONLY when there is
+     * pending is what stops a perpetually-writable idle socket from busy-waking under
+     * level-triggering. Cancel-aware by the same construction as the single-interest
+     * parks: a context deadline/cancel resumes it as a `CancelSignal`.
+     *
+     * @return array{readable: bool, writable: bool}
+     */
+    public function parkDuplex(int $handle, bool $armWritable): array
+    {
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('parkDuplex must run inside a scheduled fiber');
+        $this->reactor->arm($handle, true, $armWritable);
+        $this->fdParks[$handle] = ['fiber' => $fiber, 'wantReadable' => true, 'wantWritable' => $armWritable];
+        $signal = \Fiber::suspend();
+        if ($signal instanceof CancelSignal) {
+            throw $signal;
+        }
+
+        /** @var array{readable: bool, writable: bool} $signal */
+        return $signal;
+    }
+
+    /**
+     * Add WRITABLE interest to a duplex loop that is CURRENTLY parked readable-only,
+     * and re-arm the reactor — the emit-time nudge. When outbound goes from empty to
+     * pending while the single-owner loop sits parked (it armed writable only when it
+     * had pending), the loop would otherwise not wake to drain until the next readable
+     * event; this makes the level-triggered poll report the (already-)writable socket
+     * and resume the loop at once. A no-op when the handle is not parked (the loop is
+     * running and will re-evaluate its own arming on its next park) or already wants
+     * writable.
+     */
+    public function armDuplexWritable(int $handle): void
+    {
+        if (!isset($this->fdParks[$handle]) || $this->fdParks[$handle]['wantWritable']) {
+            return;
+        }
+        $this->fdParks[$handle]['wantWritable'] = true;
+        $this->reactor->arm($handle, true, true);
     }
 
     /**
@@ -330,13 +380,19 @@ final class Scheduler
                     continue;
                 }
                 $park = $this->fdParks[$handle];
-                $ready = $park['writable'] ? $event['writable'] : $event['readable'];
-                if (!$ready) {
+                $readable = $park['wantReadable'] && $event['readable'];
+                $writable = $park['wantWritable'] && $event['writable'];
+                if (!$readable && !$writable) {
                     continue;
                 }
                 unset($this->fdParks[$handle]);
                 $this->reactor->disarm($handle);
-                $this->ready[] = [$park['fiber'], null];
+                /**
+                 * The readiness is the resume value: {@see parkDuplex} reads it to learn
+                 * which interests fired; the single-interest parks ignore it (they check
+                 * only for a `CancelSignal`).
+                 */
+                $this->ready[] = [$park['fiber'], ['readable' => $readable, 'writable' => $writable]];
             }
             $this->fireDueTimers($this->now());
 

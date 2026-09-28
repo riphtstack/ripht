@@ -63,6 +63,17 @@ function ripht_net_connect_result(int $handle): array {}
 function ripht_process_run(): array {}
 
 /**
+ * Duplex (#2): open a persistent bidirectional channel to a NAMED Rust endpoint, minting
+ * a socketpair and handing one end to the endpoint's handler thread; returns the opaque
+ * reactor handle for the PHP end (`ripht_fd_arm`/`poll`/`read`/`write`/`close` all apply).
+ * The endpoint set and frame schema are consumer policy; ripht carries opaque bytes.
+ * Refuses `unknown_endpoint` for an unregistered name.
+ *
+ * @return array{ok: true, handle: int}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_duplex_open(string $endpoint): array {}
+
+/**
  * Operation fingerprint (P4 #7): mint a per-message HMAC over the canonical wire body.
  * Refuses `secret_unavailable` when no per-install secret is loaded (fail-closed).
  *

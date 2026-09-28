@@ -23,6 +23,16 @@ final class Frame
     /** The largest single reactor read; frames stream in across as many as needed. */
     private const int CHUNK = 65536;
 
+    /**
+     * The largest frame body accepted. A length prefix past this is a corrupt or hostile
+     * stream (an absurd length), not a real frame: a length-delimited stream carries no
+     * sync marker to skip to the next boundary, so the ONLY safe response is to close the
+     * channel — {@see tryTake} throws and the caller closes the handle. Generous enough
+     * (64 MiB) that no legitimate init/reply/duplex frame approaches it, so the guard only
+     * ever fires on corruption, never on a large-but-valid body.
+     */
+    public const int MAX_BODY = 67108864;
+
     /** Wrap a body in the length-prefixed envelope. */
     public static function encode(string $body): string
     {
@@ -30,22 +40,48 @@ final class Frame
     }
 
     /**
+     * Pop ONE complete length-delimited frame off the FRONT of `$buffer` (advancing it in
+     * place), or return `null` when a whole frame has not arrived yet. Safe to call
+     * repeatedly on a PERSISTENT (never-ending) stream — once per complete frame, leaving
+     * any partial tail buffered. A body length past {@see MAX_BODY} is a corrupt/hostile
+     * stream: it throws {@see ReactorFault} the instant the 4-byte header is seen (before
+     * buffering the absurd body), and the caller closes the handle — a length-delimited
+     * stream cannot resync mid-stream.
+     */
+    public static function tryTake(string &$buffer): ?string
+    {
+        if (strlen($buffer) < 4) {
+            return null;
+        }
+        /** @var array{1: int} $header */
+        $header = unpack('N', substr($buffer, 0, 4));
+        $bodyLen = $header[1];
+        if ($bodyLen > self::MAX_BODY) {
+            throw new ReactorFault("frame_too_large: {$bodyLen}");
+        }
+        $need = 4 + $bodyLen;
+        if (strlen($buffer) < $need) {
+            return null;
+        }
+        $body = substr($buffer, 4, $bodyLen);
+        $buffer = substr($buffer, $need);
+
+        return $body;
+    }
+
+    /**
      * Read exactly one length-prefixed frame from `$handle`, parking on readable
      * until the whole frame arrives. Returns the body, or `null` on EOF before a
-     * complete frame (the peer closed early).
+     * complete frame (the peer closed early). An absurd length prefix is a
+     * {@see ReactorFault} via {@see tryTake}, never an unbounded buffer or a wedge.
      */
     public static function read(Scheduler $scheduler, int $handle): ?string
     {
         $buffer = '';
-        $need = null;
         while (true) {
-            if ($need === null && strlen($buffer) >= 4) {
-                /** @var array{1: int} $header */
-                $header = unpack('N', substr($buffer, 0, 4));
-                $need = 4 + $header[1];
-            }
-            if ($need !== null && strlen($buffer) >= $need) {
-                return substr($buffer, 4, $need - 4);
+            $frame = self::tryTake($buffer);
+            if ($frame !== null) {
+                return $frame;
             }
             $scheduler->parkOnReadable($handle);
             $chunk = $scheduler->fdRead($handle, self::CHUNK);
