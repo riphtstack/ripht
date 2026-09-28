@@ -13,6 +13,10 @@ require __DIR__ . '/../vendor/autoload.php';
 use Ripht\Console\Prompt\Confirm;
 use Ripht\Console\Prompt\ConfirmState;
 use Ripht\Console\Prompt\Filtering;
+use Ripht\Console\Prompt\MultiSelect;
+use Ripht\Console\Prompt\MultiSelectState;
+use Ripht\Console\Prompt\Number;
+use Ripht\Console\Prompt\NumberState;
 use Ripht\Console\Prompt\Select;
 use Ripht\Console\Prompt\SelectState;
 use Ripht\Console\Terminal\KeyCode;
@@ -62,6 +66,39 @@ $selectSubmit = Select::reduce(new SelectState(1), new KeyEvent(KeyCode::Enter, 
 $check($selectSubmit->submitted, 'Select: Enter submits');
 $selectAbort = Select::reduce(new SelectState(), new KeyEvent(null, 'c', ctrl: true), $labels);
 $check($selectAbort->aborted, 'Select: Ctrl-C aborts');
+
+// --- MultiSelect ---------------------------------------------------------
+$toggleOn = MultiSelect::reduce(new MultiSelectState(), new KeyEvent(null, ' '), $labels);
+$check($toggleOn->selected === [0], 'MultiSelect: Space checks the active row (original index)');
+$toggleOff = MultiSelect::reduce($toggleOn, new KeyEvent(null, ' '), $labels);
+$check($toggleOff->selected === [], 'MultiSelect: Space again unchecks it');
+$downThenToggle = MultiSelect::reduce(
+    MultiSelect::reduce(new MultiSelectState(), new KeyEvent(KeyCode::Down, null), $labels),
+    new KeyEvent(null, ' '),
+    $labels,
+);
+$check($downThenToggle->selected === [1], 'MultiSelect: selection tracks the original index');
+// filter to "green" (original 1), then Space toggles the ORIGINAL index, not the filtered position
+$filtered = MultiSelect::reduce(new MultiSelectState(0, 'g'), new KeyEvent(null, ' '), $labels);
+$check($filtered->selected === [1], 'MultiSelect: Space under a filter checks the original index');
+$msSubmit = MultiSelect::reduce(new MultiSelectState(0, '', [0, 2]), new KeyEvent(KeyCode::Enter, null), $labels);
+$check($msSubmit->submitted && $msSubmit->selected === [0, 2], 'MultiSelect: Enter submits with selections intact');
+
+// --- Number --------------------------------------------------------------
+$typed5 = Number::reduce(new NumberState(''), new KeyEvent(null, '5'), null, null, 1.0);
+$check($typed5->value === '5', 'Number: typing a digit appends');
+$stepUp = Number::reduce(new NumberState('5'), new KeyEvent(KeyCode::Up, null), null, null, 1.0);
+$check($stepUp->value === '6', 'Number: Up steps by the step');
+$stepDown = Number::reduce(new NumberState('5'), new KeyEvent(KeyCode::Down, null), null, null, 1.0);
+$check($stepDown->value === '4', 'Number: Down steps down');
+$clampedUp = Number::reduce(new NumberState('5'), new KeyEvent(KeyCode::Up, null), null, 5.0, 1.0);
+$check($clampedUp->value === '5', 'Number: Up clamps at max');
+$numBack = Number::reduce(new NumberState('12'), new KeyEvent(KeyCode::Backspace, null), null, null, 1.0);
+$check($numBack->value === '1', 'Number: Backspace drops the last char');
+$nonNumeric = Number::reduce(new NumberState('1'), new KeyEvent(null, 'a'), null, null, 1.0);
+$check($nonNumeric->value === '1', 'Number: a non-numeric char is ignored');
+$numAbort = Number::reduce(new NumberState('1'), new KeyEvent(null, 'c', ctrl: true), null, null, 1.0);
+$check($numAbort->aborted, 'Number: Ctrl-C aborts');
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);
