@@ -32,6 +32,7 @@ pub mod human;
 pub mod json;
 pub mod report;
 pub mod schema;
+pub mod surface;
 pub mod terminal;
 pub mod theme;
 

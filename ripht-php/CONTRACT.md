@@ -59,6 +59,50 @@ P1 provides the same in `ripht`. (A coarser one-shot `ripht_net_request` doing c
 mirroring `ripht_offload_thread` — remains an optional future convenience; the connect-handle pair above is
 the general primitive that also serves streaming.)
 
+## Rust-owned forking (`ripht_process_run`) — P3, IN REVIEW (design locked 2026-09-27)
+
+Runs a `Runnable` in a REAL fresh sibling process. Unlike the retired `pcntl_fork` path (which
+copy-on-write-forked the running PHP heap), the child is a **fresh spawn with no parent heap** — so
+everything it needs is either RE-LOCATABLE (a named, autoloadable class-string) or crosses as
+projected DATA. Cross-platform: no `fork`.
+
+- `ripht_process_run(string autoload_path, string comproot_class, string runnable_wire, string crossed_wire, ?int deadline_ns): EventBatch`
+  — RUST: re-exec `current_exe` in a child-mode (NOT `php <script>` — guarantees the identical static
+  prefix + loaded extensions, incl. any `EngineExtension`), hand the child (over an inherited AF_UNIX
+  socketpair, fd number via an env var — the protocol-v7 private-fd pattern) the four inputs, register
+  the child with process-events and PARK the caller zero-poll; the child's final frame + exit arrive as
+  an `EventBatch`. The Context deadline cancels an in-flight run (the parked caller releases, the child
+  is killed + reaped). Rust owns spawn + transport + park; PHP owns locate + instantiate + rehydrate +
+  invoke + project.
+
+**Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):**
+1. `require <autoload_path>` — the autoload path is a SPAWN INPUT (the child needs it before the
+   comproot class can resolve), never a `HostFacts` field.
+2. resolve `comproot_class` (a `Ripht\Contract\Comproot` class-string) via the autoloader → instantiate.
+3. rehydrate `crossed_wire` → the NAMED crossed overrides, **allowlist-before-instantiate** (an unlisted
+   or non-`Projectable` class never autoloads → refusal frame). `null`/empty → no overrides.
+4. `$comproot($reproducingFacts, $crossed)` → the far `Env` (comproot sees ONLY the reproducing tier;
+   the identity tier is held here, never passed in). The reproducing tier — env (fork-reserved vars
+   stripped) AND the host-materialized `config` — is CAPTURED AT ROOT BOOT and reproduced in the child as
+   DATA; the child must NOT re-read config from disk (a file that changed between root-boot and fork would
+   make base `Env` diverge and break the deterministic re-run). `buildFingerprint` is the runtime/build
+   identity (static prefix + extension set), distinct from the `#7` operation fingerprint.
+5. rehydrate `runnable_wire` → the `Runnable`, same allowlist-before-instantiate gate (inline/anonymous
+   or unlisted class → refusal frame — only a named, autoloadable, allowlisted class can cross).
+6. run the `Runnable` under a scope carrying the far `Env`, project its `Completion` back over the
+   socket as the reply frame, hard-exit before any PHP shutdown.
+
+**Frame shapes** (versioned value protocol, refusal-as-value — same discipline as the rest of this
+file): the reply is a `Completion` frame (`{ok:true, kind: completed|threw|cancelled|hostfault, …}`) or
+a refusal VALUE (`{protocol, kind:'refused', class, reason}` — no `ok` key) when a class was unlisted /
+non-projectable / not-runnable, or when a NAMED crossed override was not `Projectable`+allowlisted.
+
+**Sandbox note:** `ripht-php-host` proves this by re-exec of `run_php` in a child-mode against the
+identical socketpair frame contract; ripht/P1's `crates/ripht` re-exec impl (the roadmap item Process Events
+surface) drops onto the same frames + child-boot steps. Field structure of `ReproducingFacts` /
+`IdentityFacts` and the exact native arg encoding are under consumer + ripht/P1 review before the sandbox
+build.
+
 ## Reserved (contract evolution — pin the shape, implement later)
 
 - **Unified wait:** one native returning fd-readiness OR a process/lifecycle event, so a deadline or a
