@@ -27,15 +27,20 @@
 //! that hand registrations to a worker or a `ServerBuilder` you own are in
 //! `ripht::advanced::extension`.
 //!
-//! A host also checks that its worker links the same native-function
-//! extensions it was configured with: the two sides compare a fingerprint of
-//! the [`Capability::PhpNative`] extensions during the worker handshake, and a
-//! difference in either direction stops startup.
+//! A host also checks that its worker links the same worker-side extensions
+//! it was configured with: the two sides compare a fingerprint of the
+//! [`Capability::PhpNative`] and [`Capability::Duplex`] extensions during the
+//! worker handshake, and a difference in either direction stops startup.
 
 mod descriptor;
 mod error;
 mod set;
 
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) mod duplex;
 pub(crate) mod fingerprint;
 #[cfg(feature = "serve")]
 pub(crate) mod host;

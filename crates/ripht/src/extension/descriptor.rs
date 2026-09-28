@@ -5,6 +5,12 @@ use super::error::ExtensionError;
 
 const MAX_NAME_LENGTH: usize = 64;
 
+/// The length rule, spelled out so it can be a `&'static str`. The assertion
+/// keeps the text and [`MAX_NAME_LENGTH`] from drifting apart.
+const TOO_LONG: &str = "must be at most 64 bytes";
+
+const _: () = assert!(MAX_NAME_LENGTH == 64, "TOO_LONG spells out MAX_NAME_LENGTH");
+
 /// Registry API revision that [`ExtensionDescriptor::new`] targets.
 ///
 /// An extension whose descriptor targets a different revision is refused before
@@ -31,7 +37,10 @@ impl ExtensionName {
         let name = name.into();
 
         match name_problem(&name) {
-            Some(reason) => Err(ExtensionError::InvalidName { name, reason }),
+            Some(reason) => Err(ExtensionError::InvalidName {
+                name,
+                reason: reason.to_string(),
+            }),
             None => Ok(Self(name)),
         }
     }
@@ -49,17 +58,21 @@ impl fmt::Display for ExtensionName {
     }
 }
 
-fn name_problem(name: &str) -> Option<String> {
+/// Returns the naming rule `name` breaks, or `None` when it is a valid name.
+///
+/// One rule serves every name the registry validates: extension names here, and
+/// duplex endpoint names in the duplex registry, which reports the same text.
+pub(super) fn name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
-        return Some("must not be empty".to_string());
+        return Some("must not be empty");
     }
 
     if name.len() > MAX_NAME_LENGTH {
-        return Some(format!("must be at most {MAX_NAME_LENGTH} bytes"));
+        return Some(TOO_LONG);
     }
 
     if !name.starts_with(|first: char| first.is_ascii_lowercase()) {
-        return Some("must start with a lowercase ASCII letter".to_string());
+        return Some("must start with a lowercase ASCII letter");
     }
 
     let allowed = |character: char| {
@@ -69,7 +82,7 @@ fn name_problem(name: &str) -> Option<String> {
     };
 
     if !name.chars().all(allowed) {
-        return Some("may contain only lowercase ASCII letters, digits, '-', and '_'".to_string());
+        return Some("may contain only lowercase ASCII letters, digits, '-', and '_'");
     }
 
     None
@@ -128,7 +141,8 @@ impl fmt::Display for ExtensionVersion {
 /// `Commands` and `Build` are reserved: no registry exists for them yet, so
 /// declaring either is refused with [`ExtensionError::UnsupportedCapability`].
 ///
-/// Capabilities order by declaration: `Host`, `PhpNative`, `Commands`, `Build`.
+/// Capabilities order by declaration: `Host`, `PhpNative`, `Commands`, `Build`,
+/// `Duplex`.
 /// [`CapabilitySet::iter`] yields them in that order, and a new capability is
 /// appended after the last one, so an existing order never changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -143,6 +157,9 @@ pub enum Capability {
     Commands,
     /// Reserved for build-time registration.
     Build,
+    /// Registers named duplex endpoints the worker's PHP can open (requires the
+    /// `native-functions` feature on Linux or macOS).
+    Duplex,
 }
 
 impl Capability {
@@ -154,6 +171,7 @@ impl Capability {
             Self::PhpNative => "php_native",
             Self::Commands => "commands",
             Self::Build => "build",
+            Self::Duplex => "duplex",
         }
     }
 }

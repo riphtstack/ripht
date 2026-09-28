@@ -66,6 +66,13 @@ pub struct Observation {
     /// declared.
     #[cfg(feature = "native-functions")]
     pub php_debug: Option<String>,
+    /// The `Debug` text of the duplex handle, taken only when `Duplex` was
+    /// declared.
+    #[cfg(all(
+        feature = "native-functions",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub duplex_debug: Option<String>,
 }
 
 #[cfg(feature = "extension")]
@@ -99,6 +106,16 @@ impl EngineExtension for Inspector {
             None
         };
 
+        #[cfg(all(
+            feature = "native-functions",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        let duplex_debug = if declared.contains(&Capability::Duplex) {
+            Some(format!("{:?}", registry.duplex()?))
+        } else {
+            None
+        };
+
         let earlier = self
             .seen
             .lock()
@@ -111,6 +128,11 @@ impl EngineExtension for Inspector {
                 host_debug,
                 #[cfg(feature = "native-functions")]
                 php_debug,
+                #[cfg(all(
+                    feature = "native-functions",
+                    any(target_os = "linux", target_os = "macos")
+                ))]
+                duplex_debug,
             });
 
         assert!(earlier.is_none(), "the extension registers once");

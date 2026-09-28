@@ -18,11 +18,12 @@ use support::{inner_code, inspect, name, refusal_of, set_of};
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
 /// Every capability, in declaration order.
-const IN_ORDER: [Capability; 4] = [
+const IN_ORDER: [Capability; 5] = [
     Capability::Host,
     Capability::PhpNative,
     Capability::Commands,
     Capability::Build,
+    Capability::Duplex,
 ];
 
 #[derive(Clone, Copy)]
@@ -482,6 +483,44 @@ fn refuses_php_natives_when_native_functions_are_not_compiled() {
     ));
 }
 
+/// `Duplex` needs `native-functions` and a platform with the worker's
+/// process-event layer, Linux or macOS.
+#[cfg(not(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+)))]
+#[test]
+fn refuses_duplex_when_it_is_not_compiled() {
+    let error = refusal([descriptor("alpha", 1).declares(Capability::Duplex)]);
+
+    assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert!(matches!(
+        &error,
+        ExtensionError::CapabilityNotCompiled { extension, capability, .. }
+            if *extension == name("alpha") && *capability == Capability::Duplex
+    ));
+    assert_eq!(
+        error.to_string(),
+        "extension alpha declares the duplex capability, which this build does not compile"
+    );
+}
+
+#[cfg(not(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+)))]
+#[test]
+fn an_uncompiled_duplex_capability_registers_nothing() {
+    let (outcome, registrations) =
+        build_beside_a_valid_extension([descriptor("alpha", 1).declares(Capability::Duplex)]);
+
+    assert_eq!(
+        outcome.expect_err("the set is refused").code(),
+        "extension.capability_not_compiled"
+    );
+    assert_eq!(registrations, 0);
+}
+
 #[test]
 fn a_valid_extension_registers_when_the_set_is_valid() {
     let (outcome, registrations) = build_beside_a_valid_extension([descriptor("alpha", 1)]);
@@ -854,6 +893,7 @@ fn capabilities_have_stable_lowercase_names() {
         (Capability::PhpNative, "php_native"),
         (Capability::Commands, "commands"),
         (Capability::Build, "build"),
+        (Capability::Duplex, "duplex"),
     ];
 
     for (capability, expected) in table {

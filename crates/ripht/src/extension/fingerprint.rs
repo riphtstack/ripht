@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::descriptor::{Capability, ExtensionName, ExtensionVersion};
+use super::descriptor::{Capability, CapabilitySet, ExtensionName, ExtensionVersion};
 use super::set::RegisteredExtensions;
 
 /// Separates the entries of a worker fingerprint.
@@ -13,17 +13,24 @@ const ENTRY_SEPARATOR: &str = ";";
 pub(crate) type LinkedNatives = BTreeSet<(ExtensionName, ExtensionVersion)>;
 
 impl RegisteredExtensions {
-    /// Collects the extensions that declare [`Capability::PhpNative`].
+    /// Collects the extensions that declare [`Capability::PhpNative`] or
+    /// [`Capability::Duplex`].
     ///
-    /// Only those must be linked into a worker: an extension that declares
-    /// nothing else, such as `Host`, changes nothing the worker runs.
+    /// Only those must be linked into a worker: native functions run on its PHP
+    /// threads, and duplex endpoint handlers are spawned inside it when its PHP
+    /// opens one. An extension that declares neither, such as a `Host`-only
+    /// one, changes nothing the worker runs.
     pub(crate) fn linked_natives(&self) -> LinkedNatives {
         self.descriptors()
             .iter()
-            .filter(|descriptor| descriptor.capabilities().contains(Capability::PhpNative))
+            .filter(|descriptor| runs_in_the_worker(descriptor.capabilities()))
             .map(|descriptor| (descriptor.name().clone(), descriptor.version()))
             .collect()
     }
+}
+
+fn runs_in_the_worker(capabilities: &CapabilitySet) -> bool {
+    capabilities.contains(Capability::PhpNative) || capabilities.contains(Capability::Duplex)
 }
 
 /// Renders `natives` as `name@major.minor.patch` entries joined by `;`.
@@ -35,14 +42,13 @@ pub(crate) fn render(natives: &LinkedNatives) -> String {
         .join(ENTRY_SEPARATOR)
 }
 
-/// Returns the fingerprint of the native-function extensions `registered` links
-/// into a worker.
+/// Returns the fingerprint of the extensions `registered` links into a worker.
 ///
-/// Each extension that declares
-/// [`Capability::PhpNative`] is rendered as `name@major.minor.patch`; the
-/// entries are sorted by name and joined with `;`. The string is empty when no
-/// extension declares it. An extension that declares only [`Capability::Host`]
-/// is not listed, because a worker does not run it.
+/// Each extension that declares [`Capability::PhpNative`] or
+/// [`Capability::Duplex`] is rendered as `name@major.minor.patch`; the entries
+/// are sorted by name and joined with `;`. The string is empty when no
+/// extension declares either. An extension that declares only
+/// [`Capability::Host`] is not listed, because a worker does not run it.
 ///
 /// Use this when your application owns its worker or its host. On the worker,
 /// pass the string to `PhpWorker::extension_fingerprint`, which announces it in

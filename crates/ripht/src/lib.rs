@@ -310,7 +310,8 @@ pub mod advanced {
 
     /// Capability registries handed to extensions while they register.
     ///
-    /// Holds the two registry handles (`HostRegistry`, `PhpRegistry`), the
+    /// Holds the registry handles (`HostRegistry`, `PhpRegistry`, and on Linux
+    /// and macOS `DuplexRegistry` with its `DuplexHandler`), the
     /// types extension routes and functions are written with (`MountPrefix`,
     /// `Router`, `routing`), the functions that give a consumer that owns its
     /// worker or its `ServerBuilder` what the registrations produced
@@ -327,6 +328,13 @@ pub mod advanced {
         // worker crate's host port, so it stays off the stable `extension` module.
         #[cfg(all(feature = "serve", feature = "native-functions"))]
         pub use crate::extension::host_control::HostControlExtension;
+
+        /// The duplex endpoint registry handle and the handler type it serves.
+        #[cfg(all(
+            feature = "native-functions",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        pub use crate::extension::duplex::{DuplexHandler, DuplexRegistry};
 
         /// The validated route prefix a mount is served under, its error, and
         /// the prefix-and-router pair the host consumes.

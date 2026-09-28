@@ -4,6 +4,11 @@ use std::fmt;
 use super::descriptor::{
     Capability, CapabilitySet, ExtensionDescriptor, ExtensionName, REGISTRY_API,
 };
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
@@ -95,6 +100,11 @@ pub(super) struct Registrations {
     host: HostRegistrations,
     #[cfg(feature = "native-functions")]
     php: PhpRegistrations,
+    #[cfg(all(
+        feature = "native-functions",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    duplex: DuplexRegistrations,
 }
 
 #[cfg(feature = "serve")]
@@ -122,6 +132,30 @@ impl ExtensionRegistry<'_> {
 impl RegisteredExtensions {
     pub(super) fn php_registrations(&self) -> &PhpRegistrations {
         &self.registrations.php
+    }
+}
+
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl ExtensionRegistry<'_> {
+    pub(super) fn duplex_parts(&mut self) -> (&ExtensionName, &mut DuplexRegistrations) {
+        (self.extension, &mut self.registrations.duplex)
+    }
+}
+
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl RegisteredExtensions {
+    #[expect(
+        dead_code,
+        reason = "the runtime floor is the first reader of duplex registrations"
+    )]
+    pub(super) fn duplex_registrations(&self) -> &DuplexRegistrations {
+        &self.registrations.duplex
     }
 }
 
@@ -281,6 +315,10 @@ fn check_capability(
     let compiled = match capability {
         Capability::Host => cfg!(feature = "serve"),
         Capability::PhpNative => cfg!(feature = "native-functions"),
+        Capability::Duplex => cfg!(all(
+            feature = "native-functions",
+            any(target_os = "linux", target_os = "macos")
+        )),
         Capability::Commands | Capability::Build => {
             return Err(ExtensionError::UnsupportedCapability {
                 extension: extension.clone(),
