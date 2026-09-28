@@ -11,6 +11,6 @@ namespace Ripht\Contract;
  */
 interface HasCapabilities
 {
-    /** @return list<string> */
+    /** @return list<Capability> */
     public function requiredCapabilities(): array;
 }

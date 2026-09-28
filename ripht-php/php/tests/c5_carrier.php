@@ -18,6 +18,7 @@ require __DIR__ . '/../vendor/autoload.php';
 use Ripht\Contract\HasCapabilities;
 use Ripht\Contract\IdentityKeyed;
 use Ripht\Contract\Projectable;
+use Ripht\Fixtures\FileCapability;
 use Ripht\Native\Fingerprint;
 use Ripht\Outcome\Refused;
 use Ripht\Registry;
@@ -39,9 +40,10 @@ final readonly class Secret implements Projectable, HasCapabilities
         public string $value,
     ) {}
 
+    /** @return list<FileCapability> */
     public function requiredCapabilities(): array
     {
-        return ['db'];
+        return [FileCapability::Read];
     }
 }
 
@@ -95,7 +97,7 @@ $ungrantedRegistry->declare(Secret::class);
 $ungranted = $ungrantedRegistry->rehydrate($secretWire);
 $assert($ungranted instanceof Refused && $ungranted->reason === 'ungranted', 'an ungranted capability is Refused(ungranted)');
 $grantedRegistry = new Registry();
-$grantedRegistry->declare(Secret::class, ['db']);
+$grantedRegistry->declare(Secret::class, [FileCapability::Read]);
 $granted = $grantedRegistry->rehydrate($secretWire);
 $assert($granted instanceof Secret && $granted->value === 's3cr3t', 'granting the capability lets it rehydrate');
 

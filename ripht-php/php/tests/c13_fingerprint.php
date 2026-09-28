@@ -17,6 +17,7 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\HasCapabilities;
 use Ripht\Contract\Projectable;
+use Ripht\Fixtures\FileCapability;
 use Ripht\Native\Fingerprint;
 use Ripht\Native\FingerprintCheck;
 use Ripht\Native\ReactorFault;
@@ -41,9 +42,10 @@ final readonly class CappedDoc implements Projectable, HasCapabilities
         public string $title,
     ) {}
 
+    /** @return list<FileCapability> */
     public function requiredCapabilities(): array
     {
-        return ['db'];
+        return [FileCapability::Read];
     }
 }
 
@@ -59,7 +61,7 @@ $refusedWith = static fn (object $result, string $reason): bool =>
 
 $registry = new Registry();
 $registry->declare(Doc::class);
-$registry->declare(CappedDoc::class, ['db']);
+$registry->declare(CappedDoc::class, [FileCapability::Read]);
 
 /** HAPPY PATH: an untampered projected wire verifies and rehydrates. */
 $doc = new Doc('hello', ['a', 'b']);
@@ -85,10 +87,17 @@ $tamperedArg = $wire;
 $tamperedArg['args']['title'] = 'HELLO-EDITED';
 $assert($refusedWith($registry->rehydrate($tamperedArg), 'fingerprint_invalid'), 'tamper: a flipped arg is Refused(fingerprint_invalid)');
 
-/** TAMPER (caps): add/alter caps on a captured wire → cap-escalation refuses. */
+/**
+ * TAMPER (caps): escalate a captured wire by appending a real extra token. The MAC
+ * binds `caps`, so even a well-formed escalation token refuses at verify before the
+ * far-side allowlist ever runs — proving the MAC, not just the Registry, closes it.
+ */
 $cappedWire = Wire::project(new CappedDoc('secret'));
 $tamperedCaps = $cappedWire;
-$tamperedCaps['caps'] = ['db', 'fs', 'net'];
+$tamperedCaps['caps'] = [
+    Wire::capabilityToken(FileCapability::Read),
+    Wire::capabilityToken(FileCapability::Write),
+];
 $assert($refusedWith($registry->rehydrate($tamperedCaps), 'fingerprint_invalid'), 'tamper: escalated caps are Refused(fingerprint_invalid)');
 
 /**

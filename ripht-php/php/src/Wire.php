@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht;
 
+use Ripht\Contract\Capability;
 use Ripht\Contract\HasCapabilities;
 use Ripht\Contract\IdentityKeyed;
 use Ripht\Contract\Projectable;
@@ -36,6 +37,23 @@ final class Wire
     {
         $args = self::constructorArgs($value);
 
+        /**
+         * Mint each required capability to its wire token, then SORT the token strings
+         * so the wire `caps` list is a deterministic function of the logical capability
+         * SET — independent of the order `requiredCapabilities()` returns. The order MUST
+         * be established here, at mint: {@see canonicalBody}'s recursive `ksort` sorts by
+         * KEY only, which is a no-op on a list's values, so a value sort here is what makes
+         * the MAC body stable. The wire `caps` stays `list<string>` — the MAC body shape
+         * is unmoved; only its typed API source (`list<Capability>`) changed.
+         */
+        $caps = [];
+        if ($value instanceof HasCapabilities) {
+            foreach ($value->requiredCapabilities() as $capability) {
+                $caps[] = self::capabilityToken($capability);
+            }
+            sort($caps);
+        }
+
         $body = [
             'v' => self::VERSION,
             'class' => $value::class,
@@ -43,7 +61,7 @@ final class Wire
             'id' => $value instanceof IdentityKeyed
                 ? $value->identityKey()
                 : self::derivedIdentity($value::class, $args),
-            'caps' => $value instanceof HasCapabilities ? $value->requiredCapabilities() : [],
+            'caps' => $caps,
         ];
 
         /**
@@ -55,6 +73,25 @@ final class Wire
         $body['fp'] = new Fingerprint()->mint(self::canonicalBody($body));
 
         return $body;
+    }
+
+    /**
+     * The wire token for a capability — `FQCN::CaseName`
+     * (e.g. `Ripht\Fixtures\FileCapability::Read`). THE single source of truth for
+     * the capability wire format: {@see project} mints tokens with it, and {@see
+     * Registry} serializes its GRANTED caps with it, so the mint-side and check-side
+     * bytes are byte-identical. That identity is a SECURITY requirement — a divergence
+     * would silently mis-match the capability gate.
+     *
+     * Uses `->name`, never `->value`: the {@see Capability} interface guarantees only
+     * `\UnitEnum`, so `->name` is the one identifier every implementer has (a pure enum
+     * has no `->value`; a backed one's token is still its case name, not its scalar).
+     * The FQCN prefix keeps it collision-free across two enums that each define a
+     * same-named case (e.g. both a `Read`).
+     */
+    public static function capabilityToken(Capability $cap): string
+    {
+        return $cap::class . '::' . $cap->name;
     }
 
     /**

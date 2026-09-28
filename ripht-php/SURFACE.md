@@ -220,7 +220,9 @@ The four variants (match with `instanceof` for variant-specific extras):
 ## Projection carrier (crosses ANY Projectable)
 
 - `Projectable` (marker) · `IdentityKeyed::identityKey(): string` (opt-in) ·
-  `HasCapabilities::requiredCapabilities(): list<string>` (opt-in).
+  `HasCapabilities::requiredCapabilities(): list<Capability>` (opt-in). A `Capability` is a CASE of an
+  enum implementing `Ripht\Contract\Capability` (which `extends \UnitEnum`), so a grant is type-checked,
+  not a magic string.
 - **Ctor args MUST be wire-safe** — scalar, null, or arrays of those. `Wire::project` validates and
   **throws** (at project-time, naming the offending arg) on anything else. **Wire is NON-RECURSIVE in
   v1**: it does not project a nested `Projectable` or value object, so a `Runnable`/`Projectable` carrying
@@ -228,12 +230,30 @@ The four variants (match with `instanceof` for variant-specific extras):
   re-resolve far-side — a deliberate decomposition, not a silent dead reference. (Recursive projection of
   a nested Projectable is a candidate for a later stage; left out of v1 to stay lean.)
 - `Wire::project(Projectable): array` — versioned `{v, class, args-by-name, id, caps}` (identity minted
-  from ctor args, ⟂ outcome).
-- `Registry::declare(class-string, list<string> $grantedCaps)` ·
+  from ctor args, ⟂ outcome). The API caps are `list<Capability>` but the **wire `caps` stays
+  `list<string>`** — each is minted to its token by `Wire::capabilityToken(Capability): string`
+  (`FQCN::CaseName`, from `->name`), then the token strings are **sorted** so the MAC body is a stable
+  function of the capability SET. **The fingerprint boundary is unmoved**: the MAC still authenticates a
+  `list<string>` and the Rust native is unchanged.
+- `Registry::declare(class-string, list<Capability> $grantedCaps)` ·
   `Registry::rehydrate(array): object` — the rebuilt object, or a `Refused(class, reason)` (also an
   object; the return type is `object` because PHP forbids `object|<class>` — branch on `instanceof
   Refused`). Allowlist = capability gate; version skew / undeclared / missing / not-projectable /
-  ungranted → `Refused` (a value; never instantiate, never throw).
+  ungranted → `Refused` (a value; never instantiate, never throw). **The cap check is STRING-LEVEL:**
+  each granted `Capability` is serialized to its token (same `Wire::capabilityToken`) and each wire token
+  is compared as an OPAQUE STRING — a Capability is NEVER instantiated from a wire token (no
+  `constant()`/reflection/`from()`), and caps are never stored on the rebuilt object, so an unknown or
+  forged token fails closed (`ungranted`).
+- **Forward note — `->name` is refactoring-visible and that is fine intra-fork, pre-launch.** The token
+  is `FQCN::CaseName` (minted from `->name`), so an IDE rename-symbol on a capability case silently
+  changes a SECURITY token (app-version skew). Fine while both sides are the SAME `current_exe` across a
+  fork — same enum, same names. **Deferred promotion trigger:** IF cross-version wire persistence is ever
+  added (stored/queued wires, remote spawn to a DIFFERENT binary, persisted grants), promote to
+  `Capability::wireToken(): string` on the interface, DEFAULTING to `$this::class . '::' . $this->name` —
+  which lets a consumer who needs a frozen cross-version token override it explicitly, decoupled from both
+  the case name and any backing value, while keeping pure-enum generality. `->name`-now IS exactly that
+  future default, so it composes forward with ZERO rework — not a stopgap. (No backed `->value` is
+  required; a pure enum has none, which is why the token is `->name`, not `->value`.)
 
 ## Cross-process execution (real fork — CPU/fault isolation)
 

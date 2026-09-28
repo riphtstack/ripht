@@ -316,6 +316,26 @@ wire (minus `fp`) and calls `ripht_fingerprint_verify` → `Refused('fingerprint
 `Refused('fingerprint_unavailable')` BEFORE any allowlist/construct gate. MAC'ing `caps` too closes
 cap-escalation on a captured wire (an attacker can't add caps), on top of the far Registry re-check.
 
+**Capabilities are typed enums on the API, opaque string tokens on the wire (#6) — and the far-side check
+NEVER instantiates a Capability from a wire token.** `HasCapabilities::requiredCapabilities()` and
+`Registry::declare` carry `list<Capability>` (a `Capability` is a CASE of an enum implementing
+`Ripht\Contract\Capability`, which `extends \UnitEnum`), but `Wire::project` mints each to a
+`FQCN::CaseName` token through the SINGLE shared `Wire::capabilityToken(Capability): string` (from
+`->name` — a pure enum has no `->value`, and the FQCN prefix keeps two enums that both define a `Read`
+collision-free), SORTS the token strings, and writes them as the wire's `list<string>` `caps`. **The MAC
+body shape is therefore UNMOVED and the Rust native still authenticates a `list<string>` — the fingerprint
+boundary does not move for this migration.** Mint and check MUST use that identical serialization or the
+gate silently mis-matches. **The far-side cap check stays STRING-LEVEL:** `Registry::rehydrate` serializes
+each GRANTED enum to its token with the same `Wire::capabilityToken` and compares each wire token as an
+OPAQUE STRING (`in_array($wireToken, $grantedTokens, true)`). It NEVER materializes a `Capability` from a
+wire token — no `constant()`, no `ReflectionEnum`, no `Enum::from()`/`::tryFrom()`/`::cases()` driven by
+the untrusted wire string, anywhere in the decode path — and caps are NEVER stored on the rebuilt object
+(nothing downstream to populate). This is allowlist-before-instantiate applied to caps: instantiating an
+enum the wire names would reopen the class-from-untrusted-input vector the allowlist exists to close, so an
+unknown, forged, or renamed token simply misses `in_array` → `Refused('ungranted')` (FAIL-CLOSED), even
+under a VALID MAC. If a real `list<Capability>` is ever needed far-side, rebuild it from the GRANTED
+(trusted, in-process) enums, never from the wire.
+
 **Secret = per-INSTALL, FAIL-CLOSED (security-critical):** the real per-install secret SOURCES THROUGH the
 config-secret handling this contract describes — it is a secret-tagged config value, NAMED in the
 `secretKeys` manifest that C2 carries beside `config_snapshot` in the fork init frame, materialized by the

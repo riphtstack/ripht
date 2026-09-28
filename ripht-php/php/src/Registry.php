@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht;
 
+use Ripht\Contract\Capability;
 use Ripht\Contract\Projectable;
 use Ripht\Native\Fingerprint;
 use Ripht\Native\FingerprintCheck;
@@ -22,15 +23,15 @@ use Ripht\Outcome\Refused;
  */
 final class Registry
 {
-    /** @var array<class-string, list<string>> declared class => the capabilities it is granted */
+    /** @var array<class-string, list<Capability>> declared class => the capabilities it is granted */
     private array $granted = [];
 
     /**
      * Allow `$class` to be rehydrated here, granting it `$grantedCaps`. (`declare`
      * is the ratified name; PHP 8 accepts a keyword as a method name.)
      *
-     * @param class-string $class
-     * @param list<string>  $grantedCaps
+     * @param class-string      $class
+     * @param list<Capability>  $grantedCaps
      */
     public function declare(string $class, array $grantedCaps = []): void
     {
@@ -81,8 +82,28 @@ final class Registry
         if (!array_key_exists($class, $this->granted)) {
             return new Refused($class, 'undeclared');
         }
-        foreach ($wire['caps'] ?? [] as $capability) {
-            if (!in_array($capability, $this->granted[$class], true)) {
+        /**
+         * THE capability gate — and it stays STRING-LEVEL by contract. Each GRANTED
+         * `Capability` is serialized to its wire token via {@see Wire::capabilityToken}
+         * (the mint-side function, so the bytes match); each incoming wire token is then
+         * compared as an OPAQUE STRING against that trusted, in-process set.
+         *
+         * NEVER instantiate a `Capability` FROM a wire token here — no `constant()`, no
+         * `ReflectionEnum`, no `Enum::from()`/`::tryFrom()`/`::cases()` driven by the
+         * untrusted wire string, anywhere in this decode path. Materializing an enum
+         * named by the wire would reopen the class-from-untrusted-input vector the
+         * allowlist exists to close; an unknown, forged, or renamed token simply misses
+         * `in_array` and refuses (fail-closed). If a real `list<Capability>` is ever
+         * needed far-side, rebuild it from the GRANTED (trusted) enums, never the wire.
+         *
+         * And caps are NEVER stored on the rehydrated object: they are gated here and
+         * DISCARDED — nothing downstream has a caps field to populate. That is the
+         * structural line to defend: if a future refactor is ever tempted to materialize
+         * an enum "for convenience," there must remain nothing on the object to hold it.
+         */
+        $grantedTokens = array_map(Wire::capabilityToken(...), $this->granted[$class]);
+        foreach ($wire['caps'] ?? [] as $wireToken) {
+            if (!in_array($wireToken, $grantedTokens, true)) {
                 return new Refused($class, 'ungranted');
             }
         }
