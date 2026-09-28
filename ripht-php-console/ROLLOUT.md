@@ -54,11 +54,41 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
   17 `ripht_*` natives. At P1, ripht's real registration replaces the sandbox; everything registers in
   one place.
 
+## Confirmed cross-session alignment (✅ all 3 sessions, 2026-09-27)
+
+Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findings-review` (core/reactor
+— authority on workspace/core shape), `consumer-unified-runtime-poc` (consumer/policy + watchdog).
+
+- **Workspace:** `ripht-php` = mechanism-only core; companion PHP libs are **siblings** depending on it
+  (`ripht-php-console` is a peer, not a subtree); one-way dependency layering; framework-agnostic.
+- **Native taxonomy (WHO-CALLS-IT):** core floor (reactor session's, called by `Ripht\Native\*`) vs
+  companion extensions (mine + host, via the EngineExtension seam — `ripht_console_*`/`ripht_term_*`); both
+  register in `crates/ripht` at P1.
+- **Ownership:** mine = `crates/ripht-console` (one crate, consumers = ripht-cli + this lib + Consumer) ·
+  `crates/ripht` `ConsoleExtension` · `ripht-php-console`. Reactor's = `ripht-php` core/host, SURFACE/
+  CONTRACT, the 4 core-floor natives. consumer `Tui` = policy consumer.
+- **Namespace:** `Ripht\Console\*` + `Ripht\Term\*` mine; `Ripht\Process\*` reactor's.
+- **Signals (scoped, prevents a handler conflict):** console interprets a signal ONLY while it owns the
+  terminal (raw mode) — `SIGWINCH`→resize, `Ctrl-C`→cancel only while a prompt owns raw mode (ISIG off,
+  ^C is a byte). Process-lifecycle signals (`SIGTERM`, cooked-mode `SIGINT`→graceful host shutdown) stay
+  core/host; the ConsoleExtension installs no global SIGINT handler; borrowed signals are RAII-returned on
+  exit.
+- **Duplex:** core-home permanently (reactor drives, their #2); I'm transport #1; co-design the shape
+  before their P6; my CONSOLE-SURFACE §5 v1 output path stays (no double-build).
+- **#5 capability:** opaque-carried-value (option b), resolution at dispatch via an explicit-factory
+  binder; the reactor session sends the ratified binder shape before P1b; my authority-half +
+  enum-`Capability` build is aligned.
+- **P1 runtime dependency:** Phase 5 integration-run needs `crates/ripht` holding the core floor + my
+  ConsoleExtension (P1, not S7). Phases 2–4 need no live host.
+
 ## Now / next
 
-- **Now:** Phase 2 — promote `report` then `human` (the pure `Element→String` renderer, the heart), then
-  `surface`/`terminal`/`live`/`help`. Finalize the render-intent wire bytes as the encoder lands.
-- **Parallel:** Phase 4 — scaffold the PHP `Contract/` mirror of the frozen surface.
+- **Now:** Phase 2 — `theme`/`element`/`report` done; promoting **`human`** next (the pure
+  `Element→String` renderer, the heart), then `surface`/`terminal`/`live`/`help`. Finalize the
+  render-intent wire bytes as the encoder lands (shared versioning/validation contract → route to consumer).
+- **Parallel:** Phase 4 — scaffold the PHP `Contract/` mirror of the frozen surface (flag any consumer
+  implication in a mirror type to consumer before it sets).
 
-_Full plan (this session's private planning artifact): the multi-phase console-library program. This
-file is the shared, project-local view of it._
+_Sentinel review: consumer holds the boundary + reactor-native review on this program; the full multi-phase
+plan is at `~/.claude/plans/ok-lets-begin-the-fuzzy-possum.md` (top "Ripht Console Library" program).
+This file is the shared, project-local view + true-north._
