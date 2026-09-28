@@ -25,6 +25,19 @@ interface Channel
     public function send(mixed $value): void;
 
     /**
+     * Try to send a value WITHOUT ever blocking: enqueue and return `true` when the
+     * bounded buffer (or a waiting receiver) can take it now, else return `false`. It
+     * NEVER parks and NEVER throws — a full buffer returns `false` (the caller decides
+     * to drop or retry), and a closed channel also returns `false` (a vanished
+     * consumer must not fault the sender). The non-blocking dual of `send`, for a
+     * producer that must make progress regardless of the consumer (progress reporting,
+     * latest-state telemetry).
+     *
+     * @param T $value
+     */
+    public function offer(mixed $value): bool;
+
+    /**
      * Receive the next value; PARKS if empty. Throws `ChannelClosed` once the
      * channel is closed AND drained.
      *

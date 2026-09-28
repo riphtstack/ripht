@@ -75,6 +75,26 @@ final class Channel implements ChannelContract
         }
     }
 
+    public function offer(mixed $value): bool
+    {
+        /** A closed sink DROPS rather than fault the producer — a vanished consumer never throws here. */
+        if ($this->closed) {
+            return false;
+        }
+        /** A waiting receiver takes the value directly — no buffering (covers capacity 0). */
+        if ($this->deliverToReceiver(new Delivered($value), $value)) {
+            return true;
+        }
+        if ($this->buffer->count() < $this->capacity) {
+            $this->buffer->enqueue($value);
+
+            return true;
+        }
+
+        /** Full with no waiting receiver: DROP and report it — never park, never throw. */
+        return false;
+    }
+
     public function receive(): mixed
     {
         if (!$this->buffer->isEmpty()) {

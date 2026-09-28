@@ -19,6 +19,7 @@ use Ripht\Outcome\Completed;
 use Ripht\Outcome\HostFault;
 use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
+use Ripht\Progress;
 use Ripht\Registry;
 use Ripht\Unwind;
 use Ripht\Wire;
@@ -72,6 +73,17 @@ final class Context implements ContextContract
 
     /** Whether this scope sets `$carried` itself, or defers to the nearest ancestor that does. */
     private bool $carriedSet = false;
+
+    /**
+     * The progress sink SET on THIS scope by `withProgress`, or null when this scope
+     * sets none and defers to the nearest ancestor that did ({@see progressSink}). The
+     * OUTPUT edge, dual to `$carried`'s input edge — resolved nearest-ancestor-first by
+     * walking the parent chain, so a deep descendant reports to the same sink with no
+     * re-threading, and a nested `withProgress` shadows it for its own subtree only.
+     *
+     * @var ?Channel<Progress>
+     */
+    private ?Channel $progress = null;
 
     private int $liveChildren = 0;
 
@@ -336,6 +348,73 @@ final class Context implements ContextContract
         }
 
         return $child;
+    }
+
+    /**
+     * Derive a child scope-tree node carrying `$sink` as its progress sink — the OUTPUT
+     * edge, dual to {@see withCarried}. It routes through {@see adoptScope}/{@see
+     * newChild}, so the node is supervised and inherits this scope's deadline and
+     * registry exactly as the carried/deadline derivers do; only the sink is set on it.
+     * The whole subtree spawned under the returned scope resolves the SAME sink through
+     * {@see progressSink} (parent-chain walk), so a deep descendant reports up with no
+     * re-threading, and a nested `withProgress` shadows it for its own subtree only.
+     * This scope is untouched. Unlike `withCarried`, it does NOT fire `onScopeDerived`:
+     * that hook's contract is carried-VALUE derivation tracing (its consumers read
+     * parent/child pairs as carried shadowing), and this is the orthogonal output axis
+     * — the same reason `withDeadline` derives a node without firing it.
+     *
+     * @param Channel<Progress> $sink
+     */
+    public function withProgress(Channel $sink): ContextContract
+    {
+        $child = $this->adoptScope($this->newChild());
+        $child->progress = $sink;
+
+        return $child;
+    }
+
+    /**
+     * Report one opaque update to the nearest inherited progress sink. Core STAMPS
+     * provenance — `spl_object_id($this)` is THIS reporting scope, so a work never
+     * constructs a `Progress` and cannot spoof `source`. Non-blocking by construction:
+     * it {@see Channel::offer}s and IGNORES the result, so a full or closed sink DROPS
+     * the update rather than park or fault the work (latest-state, not an audit log; an
+     * observer must never alter what it observes). NO-OP when unobserved — the guard
+     * returns before any `Progress` or `spl_object_id` cost.
+     */
+    public function report(mixed $body): void
+    {
+        $sink = $this->progressSink();
+        if ($sink === null) {
+            return;
+        }
+        $sink->offer(new Progress(spl_object_id($this), $body));
+    }
+
+    /**
+     * True iff an inherited progress sink exists. `report()` is already no-op-cheap when
+     * unobserved; this lets a work SKIP building an expensive `$body` when nobody reads.
+     */
+    public function observed(): bool
+    {
+        return $this->progressSink() !== null;
+    }
+
+    /**
+     * Resolve the progress sink NEAREST-ANCESTOR-first: this scope's own when
+     * `withProgress` set one, else the closest ancestor that did, else null. The output
+     * dual of {@see carried} — same parent-chain walk, so the sink inherits down the
+     * whole subtree and is shadowable by a derived subtree.
+     *
+     * @return ?Channel<Progress>
+     */
+    private function progressSink(): ?Channel
+    {
+        if ($this->progress !== null) {
+            return $this->progress;
+        }
+
+        return $this->parent?->progressSink();
     }
 
     /** @return Channel<mixed> */

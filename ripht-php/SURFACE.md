@@ -113,6 +113,30 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - **Registry is NOT a carried value** — it is a `Runtime` input (above), a separate axis, inherited
     immutable so a child can never widen the process-crossing allowlist. `runProcess` reads it from the
     context's inherited core field.
+  - Progress carry — the OUTPUT edge, DUAL to carried's input edge (opt-in, subtree-scoped):
+    `withProgress(Channel<Progress> $sink): Context` derives a child scope carrying an upward progress
+    sink · `report(mixed $body): void` reports one opaque update to the nearest inherited sink ·
+    `observed(): bool` is true iff a sink is inherited. The sink resolves nearest-ancestor-first exactly
+    like `carried()`, so it inherits down the WHOLE subtree with NO channel re-threading and a nested
+    `withProgress` shadows it for its own subtree. Where `carried()` flows a consumer's services DOWN for
+    the work to read, `report()` flows updates UP for a consumer reading `$sink` while the work runs.
+  - **`report()` is core-stamped, non-blocking, and drop-on-full.** Core builds
+    `new Progress(spl_object_id($this), $body)` and `offer()`s it — the work supplies only a `$body`,
+    never constructs a `Progress`, never touches the raw channel, and cannot spoof `source` (the shared
+    fan-in sink is write-only from the work's side). It NEVER blocks or faults the observed work: a full
+    or closed sink DROPS the update (latest-state, not an audit log — an observer must never alter what it
+    observes), and an unobserved scope makes `report()` a zero-cost no-op (the anti-hook-zoo property:
+    one opaque upward channel, never `onStep`/`onPercent`/`onMilestone`). `observed()` gates an expensive
+    `$body` a no-op would still cost to build. Unlike `withCarried`, `withProgress` does NOT fire
+    `onScopeDerived` (that hook traces carried-value derivation; progress is the orthogonal output axis,
+    as `withDeadline` also derives without firing it).
+  - **`Progress`** (`Ripht\Progress`, a top-level `final readonly` value beside `Io`/`Std`/`Duplex`):
+    `int $source` (the reporting scope's `spl_object_id`, a mechanism provenance discriminator) ·
+    `mixed $body` (fully opaque, consumer-owned). **Coroutine-scoped:** a live `Channel` cannot cross a
+    worker PROCESS, so `report()` works within coroutines today; a work in a worker process reporting
+    upward is a later transport hop. **Demux lifetime:** `spl_object_id` is recycled after a scope is
+    freed, so `source` is unique only among CONCURRENTLY-LIVE scopes — a consumer ties per-source state
+    to that source's scope completion or a recycled id will mis-map a later scope's updates.
 - **Structured concurrency by construction:** a context's close AWAITS/CANCELS every child it spawned.
   Orphan fibers are impossible; a context cannot report `Completed` while a child is live.
 
@@ -252,8 +276,9 @@ the honest home for running a PHP unit off the carrier:
 
 ## Channel — bounded fiber-to-fiber streaming (no native)
 
-`Channel<T>`: `send(T)` (parks on full — backpressure), `receive(): T` (parks on empty; `ChannelClosed`
-when closed+drained), `close()`, `isClosed()`.
+`Channel<T>`: `send(T)` (parks on full — backpressure), `offer(T): bool` (NON-blocking try-send: enqueue
+and return true, else false when full or closed; never parks, never throws), `receive(): T` (parks on
+empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 
 - **Created bound to a context:** `Context::channel(int $capacity): Channel` — the governing context's
   cancel releases every fiber parked on it (a connection's channel bound to the connection scope, an SSE

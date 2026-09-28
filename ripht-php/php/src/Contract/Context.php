@@ -6,6 +6,7 @@ namespace Ripht\Contract;
 
 use Ripht\Channel\SelectResult;
 use Ripht\Outcome\Refused;
+use Ripht\Progress;
 
 /**
  * The supervision context AND the nursery — the surface a consumer builds on.
@@ -76,6 +77,50 @@ interface Context
      * its own subtree only; this scope is untouched. The value stays opaque.
      */
     public function withCarried(mixed $value): Context;
+
+    /**
+     * Derive a real child scope carrying `$sink` as its progress sink — the OUTPUT
+     * edge, dual to `withCarried`'s input edge. Everything spawned under the returned
+     * scope, at ANY depth, reports UP to the same `$sink` with NO channel re-threading
+     * through intermediate call signatures (resolved nearest-ancestor-first, exactly
+     * like `carried()`; a nested `withProgress` shadows it for its own subtree). This
+     * scope is untouched. Opt-in: a scope with no `withProgress` in its ancestry is
+     * UNOBSERVED, and `report()` on it is a no-op.
+     *
+     * @param Channel<Progress> $sink the fan-in channel the consumer reads while the
+     *        work runs; a full sink DROPS the newest update rather than block the work
+     *        (latest-state semantics — size it and drain it promptly; see `report()`)
+     */
+    public function withProgress(Channel $sink): Context;
+
+    /**
+     * Report ONE opaque progress update to the nearest inherited progress sink. Core
+     * STAMPS provenance — it builds `new Progress(spl_object_id($this), $body)` and
+     * `offer()`s it — so a work supplies only a `body` and never constructs a
+     * `Progress`, never touches the raw channel, and cannot spoof `source` or receive
+     * another work's updates (the shared sink is write-only from the work's side).
+     *
+     * report() NEVER BLOCKS THE WORK: it is a non-blocking try-send that DROPS the
+     * update when the sink is full or closed (a stalled or vanished consumer — TUI
+     * closed, reader errored — never stalls the observed work). Turning on observation
+     * must not alter or halt what is observed. Progress is latest-state, not an audit
+     * log: a slow reader wants the newest update, so an intermediate drop is correct;
+     * every-update durability is a different primitive. NO-OP when this scope is
+     * unobserved (no inherited sink) — the zero-cost-when-unobserved property that keeps
+     * this a single opt-in channel, not a hook zoo.
+     *
+     * This is coroutine-scoped: a live `Channel` cannot cross a worker process, so a
+     * work reporting upward works within coroutines today; a work running in a separate
+     * worker process reporting up is a later transport hop.
+     */
+    public function report(mixed $body): void;
+
+    /**
+     * True iff an inherited progress sink exists. `report()` is already no-op-cheap
+     * when unobserved, but building an expensive `$body` is not — so a work guards the
+     * construction: `if ($c->observed()) { $c->report($costlyUpdate); }`.
+     */
+    public function observed(): bool;
 
     /**
      * Create a bounded channel GOVERNED by this context — cancelling the context
