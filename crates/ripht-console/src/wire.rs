@@ -1,0 +1,417 @@
+//! The render-intent wire decoder: the versioned `{v, elements}` value PHP's `Wire::encode` produces,
+//! turned back into an [`Element`] tree the engine renders.
+//!
+//! This is the Rust half of the wire contract — PHP `Ripht\Console\Render\Wire` is the encoder, and the
+//! field names here match it 1:1. Each element is read destructively and any leftover key is refused, so
+//! a wire the engine does not understand becomes an `Err(String)`, never a panic: the caller renders the
+//! reason as a diagnostic rather than dying inside a foreign frame. The in-process `ripht_console_render`
+//! native (Phase 3) will share this per-kind logic over PHP values; here the transport is a JSON pipe.
+
+use serde_json::{Map, Value};
+
+use crate::element::{
+    Align, Column, Element, Level, RuleStatus, StatusEmphasis, Text, Tone, TreeNode,
+};
+
+/// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
+pub const VERSION: u64 = 1;
+
+/// Decode a `{v, elements}` envelope into an [`Element`] tree.
+///
+/// A version the engine does not know is refused as a value (an `Err` the caller renders), the one
+/// guarantee Consumer's unversioned terminal wire could not make.
+pub fn decode(value: Value) -> Result<Vec<Element>, String> {
+    let Value::Object(mut envelope) = value else {
+        return Err("render wire must be an object".to_string());
+    };
+
+    match take(&mut envelope, "v")?.as_u64() {
+        Some(VERSION) => {}
+        Some(other) => {
+            return Err(format!(
+                "unsupported render wire version {other} (engine speaks {VERSION})"
+            ));
+        }
+        None => return Err("render wire version must be a non-negative integer".to_string()),
+    }
+
+    let Value::Array(elements) = take(&mut envelope, "elements")? else {
+        return Err("render wire `elements` must be a list".to_string());
+    };
+    finish(envelope)?;
+
+    elements.into_iter().map(element).collect()
+}
+
+/// One element: pull `kind`, decode its reified state, then refuse any field left unread.
+fn element(value: Value) -> Result<Element, String> {
+    let Value::Object(mut fields) = value else {
+        return Err("each render element must be an object".to_string());
+    };
+
+    let kind = string(take(&mut fields, "kind")?, "kind")?;
+    let element = match kind.as_str() {
+        "heading" => Element::Heading {
+            text: string(take(&mut fields, "text")?, "text")?,
+            level: level(take(&mut fields, "level")?)?,
+        },
+        "facts" => Element::Facts {
+            title: optional_string(fields.remove("title"), "title")?,
+            rows: facts_rows(take(&mut fields, "rows")?)?,
+        },
+        "table" => Element::Table {
+            columns: columns(take(&mut fields, "columns")?)?,
+            rows: rows_of_cells(take(&mut fields, "rows")?)?,
+            hidden: count(take(&mut fields, "hidden")?, "hidden")?,
+        },
+        "status" => Element::Status {
+            tone: tone(take(&mut fields, "tone")?)?,
+            subject: string(take(&mut fields, "subject")?, "subject")?,
+            detail: optional_string(fields.remove("detail"), "detail")?,
+            emphasis: emphasis(take(&mut fields, "emphasis")?)?,
+        },
+        "listing" => Element::Listing {
+            title: optional_string(fields.remove("title"), "title")?,
+            items: texts(take(&mut fields, "items")?)?,
+            hidden: count(take(&mut fields, "hidden")?, "hidden")?,
+        },
+        "child" => Element::Child {
+            text: text(take(&mut fields, "text")?)?,
+        },
+        "rule" => Element::Rule {
+            status: rule_status(fields.remove("status"))?,
+        },
+        "message" => Element::Message {
+            tone: tone(take(&mut fields, "tone")?)?,
+            text: string(take(&mut fields, "text")?, "text")?,
+            hint: optional_string(fields.remove("hint"), "hint")?,
+        },
+        "spinner" => Element::Spinner {
+            message: string(take(&mut fields, "message")?, "message")?,
+            frame: count(take(&mut fields, "frame")?, "frame")?,
+        },
+        "progress" => Element::Progress {
+            message: string(take(&mut fields, "message")?, "message")?,
+            ratio: number(take(&mut fields, "ratio")?, "ratio")?,
+        },
+        "input_field" => Element::InputField {
+            label: string(take(&mut fields, "label")?, "label")?,
+            value: string(take(&mut fields, "value")?, "value")?,
+            cursor: count(take(&mut fields, "cursor")?, "cursor")?,
+            mask: boolean(take(&mut fields, "mask")?, "mask")?,
+        },
+        "confirm" => Element::Confirm {
+            label: string(take(&mut fields, "label")?, "label")?,
+            value: boolean(take(&mut fields, "value")?, "value")?,
+        },
+        "choice_list" => Element::ChoiceList {
+            label: string(take(&mut fields, "label")?, "label")?,
+            items: strings(take(&mut fields, "items")?, "items")?,
+            active: count(take(&mut fields, "active")?, "active")?,
+            filter: optional_string(fields.remove("filter"), "filter")?,
+        },
+        "multi_choice_list" => Element::MultiChoiceList {
+            label: string(take(&mut fields, "label")?, "label")?,
+            items: strings(take(&mut fields, "items")?, "items")?,
+            active: count(take(&mut fields, "active")?, "active")?,
+            selected: indices(take(&mut fields, "selected")?, "selected")?,
+        },
+        "number_field" => Element::NumberField {
+            label: string(take(&mut fields, "label")?, "label")?,
+            value: string(take(&mut fields, "value")?, "value")?,
+            min: optional_number(fields.remove("min"), "min")?,
+            max: optional_number(fields.remove("max"), "max")?,
+            step: optional_number(fields.remove("step"), "step")?,
+        },
+        "path_field" => Element::PathField {
+            label: string(take(&mut fields, "label")?, "label")?,
+            value: string(take(&mut fields, "value")?, "value")?,
+            cursor: count(take(&mut fields, "cursor")?, "cursor")?,
+            completions: strings(take(&mut fields, "completions")?, "completions")?,
+        },
+        "tree" => Element::Tree {
+            nodes: tree_nodes(take(&mut fields, "nodes")?)?,
+            cursor: count(take(&mut fields, "cursor")?, "cursor")?,
+        },
+        other => return Err(format!("unknown render element kind: {other}")),
+    };
+
+    finish(fields)?;
+
+    Ok(element)
+}
+
+/// A `{text, muted}` pair — the wire's every user string travels as one so the engine can mute it.
+fn text(value: Value) -> Result<Text, String> {
+    let Value::Object(mut fields) = value else {
+        return Err("render text must be an object".to_string());
+    };
+    let body = string(take(&mut fields, "text")?, "text")?;
+    let muted = boolean(take(&mut fields, "muted")?, "muted")?;
+    finish(fields)?;
+
+    Ok(if muted {
+        Text::muted(body)
+    } else {
+        Text::new(body)
+    })
+}
+
+fn texts(value: Value) -> Result<Vec<Text>, String> {
+    array(value, "items")?.into_iter().map(text).collect()
+}
+
+fn facts_rows(value: Value) -> Result<Vec<(String, Text)>, String> {
+    array(value, "rows")?
+        .into_iter()
+        .map(|row| {
+            let Value::Object(mut fields) = row else {
+                return Err("facts row must be an object".to_string());
+            };
+            let key = string(take(&mut fields, "key")?, "key")?;
+            let value = text(take(&mut fields, "value")?)?;
+            finish(fields)?;
+            Ok((key, value))
+        })
+        .collect()
+}
+
+fn columns(value: Value) -> Result<Vec<Column>, String> {
+    array(value, "columns")?
+        .into_iter()
+        .map(|column| {
+            let Value::Object(mut fields) = column else {
+                return Err("table column must be an object".to_string());
+            };
+            let label = string(take(&mut fields, "label")?, "label")?;
+            let align = align(take(&mut fields, "align")?)?;
+            finish(fields)?;
+            Ok(match align {
+                Align::End => Column::aligned_end(label),
+                Align::Start => Column::new(label),
+            })
+        })
+        .collect()
+}
+
+fn rows_of_cells(value: Value) -> Result<Vec<Vec<Text>>, String> {
+    array(value, "rows")?
+        .into_iter()
+        .map(|row| array(row, "row")?.into_iter().map(text).collect())
+        .collect()
+}
+
+fn tree_nodes(value: Value) -> Result<Vec<TreeNode>, String> {
+    array(value, "nodes")?
+        .into_iter()
+        .map(|node| {
+            let Value::Object(mut fields) = node else {
+                return Err("tree node must be an object".to_string());
+            };
+            let node = TreeNode {
+                label: string(take(&mut fields, "label")?, "label")?,
+                depth: count(take(&mut fields, "depth")?, "depth")?,
+                expandable: boolean(take(&mut fields, "expandable")?, "expandable")?,
+                expanded: boolean(take(&mut fields, "expanded")?, "expanded")?,
+            };
+            finish(fields)?;
+            Ok(node)
+        })
+        .collect()
+}
+
+fn rule_status(value: Option<Value>) -> Result<Option<RuleStatus>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Object(mut fields)) => {
+            let status = RuleStatus {
+                tone: tone(take(&mut fields, "tone")?)?,
+                subject: string(take(&mut fields, "subject")?, "subject")?,
+                detail: optional_string(fields.remove("detail"), "detail")?,
+            };
+            finish(fields)?;
+            Ok(Some(status))
+        }
+        Some(_) => Err("rule status must be an object or null".to_string()),
+    }
+}
+
+fn tone(value: Value) -> Result<Tone, String> {
+    match string(value, "tone")?.as_str() {
+        "success" => Ok(Tone::Success),
+        "info" => Ok(Tone::Info),
+        "warn" => Ok(Tone::Warn),
+        "error" => Ok(Tone::Error),
+        "muted" => Ok(Tone::Muted),
+        "prompt" => Ok(Tone::Prompt),
+        other => Err(format!("unknown tone: {other}")),
+    }
+}
+
+fn level(value: Value) -> Result<Level, String> {
+    match string(value, "level")?.as_str() {
+        "title" => Ok(Level::Title),
+        "section" => Ok(Level::Section),
+        other => Err(format!("unknown heading level: {other}")),
+    }
+}
+
+fn align(value: Value) -> Result<Align, String> {
+    match string(value, "align")?.as_str() {
+        "start" => Ok(Align::Start),
+        "end" => Ok(Align::End),
+        other => Err(format!("unknown column alignment: {other}")),
+    }
+}
+
+fn emphasis(value: Value) -> Result<StatusEmphasis, String> {
+    match string(value, "emphasis")?.as_str() {
+        "marker" => Ok(StatusEmphasis::Marker),
+        "subject" => Ok(StatusEmphasis::Subject),
+        other => Err(format!("unknown status emphasis: {other}")),
+    }
+}
+
+/// Remove a required field by name, or report it missing.
+fn take(fields: &mut Map<String, Value>, name: &str) -> Result<Value, String> {
+    fields
+        .remove(name)
+        .ok_or_else(|| format!("missing render field: {name}"))
+}
+
+/// Any key left after every known field was removed is one the engine does not understand.
+fn finish(fields: Map<String, Value>) -> Result<(), String> {
+    match fields.keys().next() {
+        Some(key) => Err(format!("unknown render field: {key}")),
+        None => Ok(()),
+    }
+}
+
+fn array(value: Value, field: &str) -> Result<Vec<Value>, String> {
+    match value {
+        Value::Array(values) => Ok(values),
+        _ => Err(format!("render field {field} must be a list")),
+    }
+}
+
+fn string(value: Value, field: &str) -> Result<String, String> {
+    match value {
+        Value::String(value) => Ok(value),
+        _ => Err(format!("render field {field} must be a string")),
+    }
+}
+
+fn optional_string(value: Option<Value>, field: &str) -> Result<Option<String>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => string(value, field).map(Some),
+    }
+}
+
+fn boolean(value: Value, field: &str) -> Result<bool, String> {
+    match value {
+        Value::Bool(value) => Ok(value),
+        _ => Err(format!("render field {field} must be a boolean")),
+    }
+}
+
+fn count(value: Value, field: &str) -> Result<usize, String> {
+    value
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| format!("render field {field} must be a non-negative integer"))
+}
+
+fn number(value: Value, field: &str) -> Result<f64, String> {
+    value
+        .as_f64()
+        .ok_or_else(|| format!("render field {field} must be a number"))
+}
+
+fn optional_number(value: Option<Value>, field: &str) -> Result<Option<f64>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => number(value, field).map(Some),
+    }
+}
+
+fn strings(value: Value, field: &str) -> Result<Vec<String>, String> {
+    array(value, field)?
+        .into_iter()
+        .map(|value| string(value, field))
+        .collect()
+}
+
+fn indices(value: Value, field: &str) -> Result<Vec<usize>, String> {
+    array(value, field)?
+        .into_iter()
+        .map(|value| count(value, field))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_str(json: &str) -> Result<Vec<Element>, String> {
+        let value: Value = serde_json::from_str(json).map_err(|error| error.to_string())?;
+        decode(value)
+    }
+
+    #[test]
+    fn decodes_a_heading() {
+        let elements = decode_str(
+            r#"{"v":1,"elements":[{"kind":"heading","text":"Runtime","level":"title"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(&elements[0], Element::Heading { level: Level::Title, text } if text == "Runtime")
+        );
+    }
+
+    #[test]
+    fn decodes_every_widget_kind() {
+        // One of each widget variant, so a field-name drift between the PHP encoder and this decoder
+        // fails here rather than silently at render time.
+        let json = r#"{"v":1,"elements":[
+            {"kind":"spinner","message":"m","frame":3},
+            {"kind":"progress","message":"m","ratio":0.42},
+            {"kind":"input_field","label":"l","value":"v","cursor":1,"mask":false},
+            {"kind":"confirm","label":"l","value":true},
+            {"kind":"choice_list","label":"l","items":["a","b"],"active":0,"filter":null},
+            {"kind":"multi_choice_list","label":"l","items":["a","b"],"active":1,"selected":[0]},
+            {"kind":"number_field","label":"l","value":"4","min":1,"max":16,"step":1},
+            {"kind":"path_field","label":"l","value":"src/","cursor":4,"completions":["src/a"]},
+            {"kind":"tree","nodes":[{"label":"n","depth":0,"expandable":true,"expanded":true}],"cursor":0}
+        ]}"#;
+        assert_eq!(decode_str(json).unwrap().len(), 9);
+    }
+
+    #[test]
+    fn refuses_an_unknown_version_without_panicking() {
+        let error = decode_str(r#"{"v":99,"elements":[]}"#).unwrap_err();
+        assert!(error.contains("version 99"), "{error}");
+    }
+
+    #[test]
+    fn refuses_an_unknown_kind() {
+        let error = decode_str(r#"{"v":1,"elements":[{"kind":"widget9000"}]}"#).unwrap_err();
+        assert!(error.contains("widget9000"), "{error}");
+    }
+
+    #[test]
+    fn refuses_an_unknown_field() {
+        let error = decode_str(
+            r#"{"v":1,"elements":[{"kind":"confirm","label":"l","value":true,"extra":1}]}"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("unknown render field: extra"), "{error}");
+    }
+
+    #[test]
+    fn refuses_a_missing_field() {
+        let error =
+            decode_str(r#"{"v":1,"elements":[{"kind":"confirm","label":"l"}]}"#).unwrap_err();
+        assert!(error.contains("missing render field: value"), "{error}");
+    }
+}
