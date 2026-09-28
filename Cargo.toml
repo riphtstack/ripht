@@ -101,4 +101,6 @@ tokio-util = "0.7"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
 windows-sys = "0.61.2"

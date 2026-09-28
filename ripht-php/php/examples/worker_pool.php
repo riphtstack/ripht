@@ -6,11 +6,13 @@ namespace Ripht\Examples;
 
 /**
  * WORKER POOL — cross-process work, non-Consumer. Several `Runnable` jobs run in
- * real sibling processes (CPU/fault isolation). Each is gated by the context's
+ * real sibling processes (CPU/fault isolation). Each is gated by the Runtime's
  * `Registry` (an undeclared job is Refused, never run), and a far-side `bootstrap`
- * rebuilds the capability each job needs — the composition root, re-run fresh in
- * the child (a forked live handle would corrupt, so nothing is inherited). The
- * results come back as `Completion`s to classify. Straight-line, no async/await.
+ * DERIVES the child scope by carrying a freshly rebuilt dependency — the
+ * composition root, re-run in the child (a forked live handle would corrupt, so
+ * nothing is inherited). A job binds its typed dependency from the far scope's
+ * carried `WorkerEnv` at dispatch. The results come back as `Completion`s to classify.
+ * Straight-line, no async/await.
  *
  * Run (from the ripht-php crate root):
  *   ./target/debug/run_php php/examples/worker_pool.php
@@ -26,7 +28,7 @@ use Ripht\Contract\Runnable;
 use Ripht\Registry;
 use Ripht\Runtime\Runtime;
 
-/** A capability rebuilt fresh in each child by the bootstrap (never forked live). */
+/** A dependency rebuilt fresh in each child by the bootstrap (never forked live). */
 final class Multiplier
 {
     public function __construct(
@@ -39,7 +41,28 @@ final class Multiplier
     }
 }
 
-/** A job that needs the far-side capability — pure, wire-safe ctor args. */
+/**
+ * The consumer-owned environment carried on the far scope: an opaque `mixed` to
+ * core, a typed shape here. `of()` binds it from the scope's carried value at the
+ * dispatch boundary, failing loudly when the bootstrap never established one.
+ */
+final readonly class WorkerEnv
+{
+    public function __construct(
+        public Multiplier $multiplier,
+    ) {}
+
+    public static function of(Context $context): self
+    {
+        $carried = $context->carried();
+
+        return $carried instanceof self
+            ? $carried
+            : throw new \LogicException('the WorkerEnv was not established on this scope');
+    }
+}
+
+/** A job that binds its dependency from the far WorkerEnv — pure, wire-safe ctor args. */
 final readonly class ScaleJob implements Runnable
 {
     public function __construct(
@@ -48,7 +71,7 @@ final readonly class ScaleJob implements Runnable
 
     public function __invoke(Context $context): int
     {
-        return $context->need(Multiplier::class)->by($this->value);
+        return WorkerEnv::of($context)->multiplier->by($this->value);
     }
 }
 
@@ -68,16 +91,15 @@ function worker_pool_demo(): array
 {
     $results = [];
     $refused = false;
-    new Runtime()->run(static function (Context $c) use (&$results, &$refused): void {
-        $registry = new Registry();
-        $registry->declare(ScaleJob::class);
-        /** ForbiddenJob intentionally NOT declared. */
-        $c->provide($registry);
 
-        /** The composition root re-run in each child: rebuild fresh capabilities. */
-        $bootstrap = static function (Context $far): void {
-            $far->provide(new Multiplier(10));
-        };
+    $registry = new Registry();
+    $registry->declare(ScaleJob::class);
+    /** ForbiddenJob intentionally NOT declared. */
+
+    /** The Registry is a Runtime input now — the allowlist the whole tree inherits. */
+    new Runtime(registry: $registry)->run(static function (Context $c) use (&$results, &$refused): void {
+        /** The composition root re-run in each child: derive the scope carrying a fresh dependency. */
+        $bootstrap = static fn (Context $far): Context => $far->withCarried(new WorkerEnv(new Multiplier(10)));
 
         /**
          * Fan several jobs across sibling processes concurrently. parallelProcess

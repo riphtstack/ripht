@@ -67,11 +67,9 @@ if ($pidFile === false) {
     exit(1);
 }
 $t0 = hrtime(true);
-$results = new Runtime()->run(static function (Context $c) use ($pidFile): array {
-    $registry = new Registry();
-    $registry->declare(SlowPidWriter::class);
-    $c->provide($registry);
-
+$registry = new Registry();
+$registry->declare(SlowPidWriter::class);
+$results = new Runtime(registry: $registry)->run(static function (Context $c) use ($pidFile): array {
     return $c->withDeadline(0.15)->parallel([
         static fn (Context $x): mixed => $x->runProcess(new SlowPidWriter($pidFile)),
     ]);

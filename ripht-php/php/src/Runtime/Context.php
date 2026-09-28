@@ -6,7 +6,6 @@ namespace Ripht\Runtime;
 
 use Ripht\Contract\Cancelled;
 use Ripht\Contract\CancelCause;
-use Ripht\Contract\CapabilityMissing;
 use Ripht\Contract\Channel;
 use Ripht\Contract\Completed;
 use Ripht\Contract\Completion;
@@ -19,14 +18,22 @@ use Ripht\Contract\Threw;
 use Ripht\Native\Reactor;
 use Ripht\Native\ReactorFault;
 use Ripht\Registry;
+use Ripht\Unwind;
 use Ripht\Wire;
 
 /**
  * The supervision context + nursery (implements the ratified surface), on the
  * Scheduler. Straight-line, no await: `spawn` fires a nursery-bound fiber;
  * `parallel` waits by suspending the caller. Structured by construction — a
- * context awaits its children before it concludes (no orphans). Capability carry
- * is hierarchical.
+ * context awaits its children before it concludes (no orphans).
+ *
+ * A context carries ONE opaque value (see `carried`/`withCarried`): a `mixed`
+ * payload the consumer owns and types, resolved nearest-ancestor-first. Core never
+ * inspects, keys, or types it — the consumer binds its typed dependencies from
+ * `carried()` at dispatch through its own factory, and never reads `carried()`
+ * inside a unit body. The `Registry` is a separate, core-owned field: the
+ * process-crossing allowlist `runProcess` gates on, inherited immutably down the
+ * tree (a child can never widen it).
  *
  * Supervision (C3): every work settles as a raw `Completion` — `Completed` |
  * `Cancelled` | `Threw` (unit body) | `HostFault` (reactor/host, distinct). Cancel
@@ -43,8 +50,11 @@ final class Context implements ContextContract
     /** @var list<callable> LIFO teardown */
     private array $reapHooks = [];
 
-    /** @var array<class-string, object> */
-    private array $provided = [];
+    /** The opaque value carried on THIS scope; the consumer owns its type. */
+    private mixed $carried = null;
+
+    /** Whether this scope sets `$carried` itself, or defers to the nearest ancestor that does. */
+    private bool $carriedSet = false;
 
     private int $liveChildren = 0;
 
@@ -55,6 +65,8 @@ final class Context implements ContextContract
         private readonly Scheduler $scheduler,
         private readonly ?self $parent = null,
         private readonly ?int $deadlineAt = null,
+        private readonly ?Registry $registry = null,
+        private readonly ?\Closure $onScopeDerived = null,
     ) {}
 
     public function spawn(callable $work): void
@@ -140,13 +152,19 @@ final class Context implements ContextContract
         $at = $this->scheduler->now() + (int) (max(0.0, $seconds) * 1_000_000_000);
         $min = $this->deadlineAt === null ? $at : min($this->deadlineAt, $at);
 
-        return new self($this->scheduler, $this, $min);
+        return new self($this->scheduler, $this, $min, $this->registry, $this->onScopeDerived);
     }
 
-    /** A concrete child on the same scheduler, inheriting this context's deadline (internal, self-typed). */
+    /**
+     * A concrete child on the same scheduler, inheriting this context's deadline
+     * (internal, self-typed). The `Registry` and the derivation hook are COPIED into
+     * every child, never referenced through the parent: that is what makes the
+     * registry immutable down the chain — a child holds its own copy and has no way
+     * to widen the allowlist it inherited.
+     */
     private function newChild(): self
     {
-        return new self($this->scheduler, $this, $this->deadlineAt);
+        return new self($this->scheduler, $this, $this->deadlineAt, $this->registry, $this->onScopeDerived);
     }
 
     public function cancel(): void
@@ -217,70 +235,41 @@ final class Context implements ContextContract
         $this->reapHooks[] = $hook;
     }
 
-    public function provide(object $value): ContextContract
-    {
-        /**
-         * Mutate-in-place, keyed by the CONCRETE class only. Interface and parent
-         * lookups resolve by instanceof at get()-time (below), so two capabilities
-         * that share an incidental interface (Stringable, a marker) can never
-         * clobber each other under a shared key. An operation-scoped capability
-         * MUST be provided on a child(), never on a longer-lived context — see
-         * SURFACE.md, capability-carry.
-         */
-        $this->provided[$value::class] = $value;
-
-        return $this;
-    }
-
     /**
-     * @template T of object
-     *
-     * @param class-string<T> $class
-     *
-     * @return T|null
+     * The opaque value carried on this scope, resolved NEAREST-ANCESTOR-first: this
+     * scope's own value when it set one, otherwise the closest ancestor that did, or
+     * `null` when nothing on the chain carries anything. Core returns the payload
+     * untouched — it never inspects, keys, or types it. A consumer binds its typed
+     * dependencies from this value at DISPATCH (through its own factory) and never
+     * reads it inside a unit body.
      */
-    public function get(string $class): ?object
+    public function carried(): mixed
     {
-        /**
-         * Resolve by assignability: a provided value counts when it IS-A `$class`,
-         * which covers an exact concrete-class request too. Never pre-keyed by
-         * interface (SURFACE.md capability-carry), so an incidental shared marker
-         * cannot make two capabilities clobber each other.
-         */
-        foreach ($this->provided as $value) {
-            if ($value instanceof $class) {
-                return $value;
-            }
+        if ($this->carriedSet) {
+            return $this->carried;
         }
 
-        return $this->parent?->get($class);
-    }
-
-    /** @param class-string $class */
-    public function has(string $class): bool
-    {
-        return $this->get($class) !== null;
+        return $this->parent?->carried();
     }
 
     /**
-     * @template T of object
-     *
-     * @param class-string<T> $class
-     *
-     * @return T
+     * Derive a real child scope-tree node (via `newChild`, so it is supervised and
+     * inherits this scope's deadline, registry, and derivation hook) whose carried
+     * slot is SET to `$value`, then fire the tree's `onScopeDerived(parent, child)`
+     * hook so a derivation is observable. The child shadows this scope's carried
+     * value for its own subtree only; this scope is untouched. The value stays
+     * opaque — core never looks inside it.
      */
-    public function need(string $class): object
+    public function withCarried(mixed $value): ContextContract
     {
-        return $this->get($class) ?? throw new CapabilityMissing($class);
-    }
+        $child = $this->newChild();
+        $child->carried = $value;
+        $child->carriedSet = true;
+        if ($this->onScopeDerived !== null) {
+            ($this->onScopeDerived)($this, $child);
+        }
 
-    public function bindVerb(callable $verb, array $capabilities): callable
-    {
-        return function (mixed ...$args) use ($verb, $capabilities): mixed {
-            $resolved = array_map(fn (string $capability): object => $this->need($capability), $capabilities);
-
-            return $verb(...$resolved, ...$args);
-        };
+        return $child;
     }
 
     /** @return Channel<mixed> */
@@ -314,20 +303,22 @@ final class Context implements ContextContract
      * every other fiber keeps running while the subprocess works.
      *
      * The child's root context is FRESH — it deliberately does NOT inherit the
-     * parent's live capabilities (a forked DB/socket handle would corrupt). So a
-     * Runnable that needs capabilities gets them via `$bootstrap($far): void`, which
-     * runs in the child on the fresh root BEFORE the Runnable and provides freshly
-     * REBUILT capabilities (`$far->provide(Db::connect($dsn))`). The bootstrap is
-     * fork-inherited (not projected), so it must build fresh instances, never close
-     * over a live parent handle. This is the composition root re-run in the child.
+     * parent's live dependencies (a forked DB/socket handle would corrupt). So a
+     * Runnable that needs dependencies gets them via `$bootstrap($far): Context`,
+     * which runs in the child on the fresh root and DERIVES the far scope by
+     * carrying freshly REBUILT instances (`return $far->withCarried(new Env(...))`).
+     * The bootstrap is fork-inherited (not projected), so it must build fresh
+     * instances, never close over a live parent handle — the composition root, re-run
+     * in the child. It returns the scope the Runnable then runs under.
      *
-     * Requires a `Registry` capability on the context (the far tier's allowlist).
+     * Requires a `Registry` on the Runtime (the far tier's allowlist), inherited
+     * immutably onto this context.
      */
     public function runProcess(Runnable $work, ?callable $bootstrap = null): Completion|Refused
     {
-        $registry = $this->get(Registry::class);
+        $registry = $this->registry;
         if (!$registry instanceof Registry) {
-            throw new \LogicException('Context::runProcess requires a Registry capability on the context');
+            throw new \LogicException('Context::runProcess requires a Registry on the Runtime');
         }
 
         $scheduler = $this->scheduler;
@@ -352,12 +343,10 @@ final class Context implements ContextContract
             if ($rebuilt instanceof Runnable) {
                 $result = new Runtime()->run(
                     static function (ContextContract $far) use ($rebuilt, $bootstrap): Completion {
-                        if ($bootstrap !== null) {
-                            /** Rebuild fresh far-side capabilities on the root. */
-                            $bootstrap($far);
-                        }
+                        /** The bootstrap DERIVES the far scope (fresh rebuilt deps); no bootstrap runs on the bare root. */
+                        $scope = $bootstrap !== null ? $bootstrap($far) : $far;
 
-                        return $far->parallel(
+                        return $scope->parallel(
                             [static fn (ContextContract $inner): mixed => $rebuilt($inner)],
                         )[0];
                     },
@@ -408,7 +397,7 @@ final class Context implements ContextContract
      * `Completed` wrapping.
      *
      * @param list<Runnable> $works
-     * @param (callable(ContextContract): void)|null $bootstrap
+     * @param (callable(ContextContract): ContextContract)|null $bootstrap
      * @return list<Completion|Refused>
      */
     public function parallelProcess(array $works, ?callable $bootstrap = null): array
@@ -581,6 +570,15 @@ final class Context implements ContextContract
             $value = $work($child);
             $child->join();
             $completion = new Completed($value, null, $started, $this->scheduler->now());
+        } catch (Unwind $unwind) {
+            /**
+             * A control-flow early return, not a fault: unwind straight to here and
+             * settle as `Completed` — same as a normal return, so the children are
+             * AWAITED (not cancelled). Caught before `Throwable` so it never reads as
+             * `Threw`.
+             */
+            $child->join();
+            $completion = new Completed($unwind->value, null, $started, $this->scheduler->now());
         } catch (CancelSignal $signal) {
             $child->cancel();
             $child->join();

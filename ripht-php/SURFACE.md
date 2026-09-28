@@ -1,5 +1,19 @@
 # ripht-php SURFACE contract — v1.6 (ratified 2026-09-27, both sides; later changes ratified by both)
 
+> v1.7 (in progress, 2026-09-27): the ambient capability locator is REMOVED — `Context::provide`/`get`/
+> `has`/`need`/`bindVerb`, the `$provided` bag, and `CapabilityMissing` are gone (fix-forward, no shim).
+> They are superseded by an OPAQUE-CARRIER model: `Context::carried(): mixed` (nearest-ancestor
+> resolution) + `Context::withCarried(mixed): Context` (derive a child scope carrying a replacement).
+> Core never types/keys/inspects the payload; the consumer owns the typed `Env` shape and binds typed
+> dependencies from `carried()` AT DISPATCH through its own explicit factory (never `carried()` in a unit
+> body). Hierarchical override is preserved (a child scope shadows its parent for its subtree only), and
+> each `withCarried` fires a consumer-subscribed `onScopeDerived(parent, child)` hook (wired via the
+> `Runtime` constructor) so derivations are traceable. `Registry` moves off the capability bag onto
+> `Runtime(?Registry $registry = null)` — a core input, inherited IMMUTABLE down the chain (a child can
+> never widen the process-crossing allowlist). `runProcess`/`parallelProcess` `$bootstrap` becomes
+> `(callable(Context): Context)|null` — it DERIVES and RETURNS the far-side scope (the composition root
+> re-run, establishing the far `Env` via `withCarried`). `Completion` unchanged. Owner-directed #5;
+> designed with the framework session, verified by C1–C10 + examples green. (P9 cuts the formal v1.7.)
 > v1.6 (2026-09-27): `Completion` gains a PROPERTY introspection surface (owner-directed) — a
 > `CompletionStatus` enum (`$status` for `match`), boolean hooks `$ok/$failed/$cancelled/$threw/$hostFaulted`
 > derived from `$status`, `$durationNs`, and value-extraction methods `value()`/`valueOr()`; the marks
@@ -49,11 +63,15 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
                 depend on the PHP surface only; never call natives (§12.1)
 ```
 
-## Execution: Runtime · Context (nursery + supervision + capability carry)
+## Execution: Runtime · Context (nursery + supervision + scope carry)
 
 - `Runtime::run(callable(Context $root): mixed $main): mixed` — boot the scheduler, make the root
   Context, run `$main` as the root fiber, drive to completion. A deterministic construction (virtual
   time + controllable ordering) exists for reproducible tests.
+- `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null)`
+  — `$registry` is the process-crossing allowlist for `runProcess` (core input, seeded to the root
+  Context, inherited immutable); `$onScopeDerived` is the consumer's `(Context $parent, Context $child)`
+  sink for scope-derivation tracing, fired on every `withCarried`.
 - **Work-callable signature (pinned):** `spawn`/`parallel` invoke work as **`$work($childContext)`** —
   the child Context is PASSED (authority-by-parameter at the spawn boundary; work never closes over it).
 - `Context`:
@@ -63,21 +81,24 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - `child(): Context` · `withDeadline(float): Context` (min-only) · `cancel()` · `cancelled(): bool` ·
     `remaining(): float`.
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`.
-  - Capability carry (hierarchical, subtree-scoped): `provide(object): Context` ·
-    `get(string): ?object` (optional) · `has(string): bool` (probe) · `need(string): object` (required,
-    throws `CapabilityMissing`) · `bindVerb(callable, list<class-string>): callable` (root-PFA — a verb
-    arrives pre-wired, zero `get()` in userland).
-  - **`provide()` MUTATES the receiving context in place and returns it** (for chaining:
-    `$root->provide($http)->provide($db)`). It does NOT fork an immutable context. Consequence, and a
-    consumer contract: a capability scoped to an operation (per-request / per-turn) MUST be provided on a
-    `child()`, NEVER on a longer-lived context (the root) — providing an operation-scoped value on the
-    root leaks it to every operation.
-  - **Resolution is by concrete class key, then by `instanceof`.** `provide($v)` stores `$v` only under
-    `$v::class`. `get(T)` returns the exact-key match if present, else the first provided value that is
-    `instanceof T`, else resolves up the parent chain. Interfaces and parents are matched at `get()`-time,
-    never pre-keyed — so two capabilities that share an incidental interface can never overwrite each
-    other. Resolving a role interface (`get(HttpClient::class)`) stays precise; resolving an accidental
-    shared marker is simply not something any consumer does.
+  - Scope carry (hierarchical, subtree-scoped, OPAQUE): `carried(): mixed` — the value carried on this
+    scope, resolved from the nearest ancestor that set one (null if none) · `withCarried(mixed): Context`
+    — derive a child scope carrying a replacement value (shadows this scope for its subtree only; this
+    scope is untouched), firing `onScopeDerived`.
+  - **The value is OPAQUE to core** — core never types, keys, or inspects it. The consumer owns its type
+    (an `Env` struct is the idiom) and binds typed dependencies from it AT DISPATCH through its own
+    explicit factory: `$c->spawn(fn (Context $ch) => Unit::fromEnv($ch->carried())->run($ch))`. A unit
+    reads its own typed fields, NEVER `carried()` in its body — resolution happens at the dispatch edge,
+    not by ambient lookup. A single sanctioned `Env::of(Context): Env` unwrap is the one place `carried()`
+    is read (a consumer static-analysis rule enforces this; it is what keeps the model from decaying into
+    the removed locator).
+  - **Override is immutable derivation.** `withCarried($v)` returns a NEW child scope (a real supervised
+    node) — the parent is unchanged, so an operation-scoped value derived on a `child()`/`withCarried`
+    never leaks to a longer-lived scope. The consumer computes the replacement (e.g. a `clone`-with of its
+    `Env` shadowing one slot) and hands the resulting `mixed` to `withCarried`; core just carries it.
+  - **Registry is NOT a carried value** — it is a `Runtime` input (above), a separate axis, inherited
+    immutable so a child can never widen the process-crossing allowlist. `runProcess` reads it from the
+    context's inherited core field.
 - **Structured concurrency by construction:** a context's close AWAITS/CANCELS every child it spawned.
   Orphan fibers are impossible; a context cannot report `Completed` while a child is live.
 
@@ -174,12 +195,16 @@ the honest home for running a PHP unit off the carrier:
   raw `runProcess` return, NOT wrapped in a `parallel`-style `Completed`). Prefer this over
   `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
-  - **Far-side capabilities via `$bootstrap(Context $far): void`.** The child's root context is FRESH — it
-    does NOT inherit the parent's live capabilities (a forked DB/socket handle corrupts). `$bootstrap`
-    runs in the child on the fresh root BEFORE the Runnable and provides freshly REBUILT capabilities, so
-    a Runnable can `need(Db::class)` far-side. It is fork-inherited (not projected), so it must build
-    fresh instances and never close over a live parent handle — the composition root, re-run in the
-    child. Without it, only a capability-less (pure-compute) Runnable works across the fork.
+  - **Far-side scope via `$bootstrap(Context $far): Context`.** The child's root context is FRESH — it
+    carries nothing from the parent (a forked DB/socket handle corrupts). `$bootstrap` runs in the child
+    on the fresh root and RETURNS the far-side scope (typically `$far->withCarried(new Env(...))`) with
+    freshly REBUILT dependencies; the Runnable runs under the returned scope and binds them from
+    `carried()` at dispatch. It is fork-inherited (not projected), so it must build fresh instances and
+    never close over a live parent handle — the composition root, re-run in the child. Without it the
+    Runnable runs on the bare root (`carried()` is null), so only a dependency-less (pure-compute)
+    Runnable works across the fork. (`carried()` never auto-crosses a fork; the far scope is always
+    established explicitly here — a fork-safety marker making a live-instance override's crossing
+    detectable is reserved for the Rust-owned forking work.)
 - A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
   scalar/array), same as its ctor Args — a non-projectable object return can't cross. (This is what
   closes the "Decision-as-outcome crossing": a Projectable Decision returns cleanly as `Completed`.)

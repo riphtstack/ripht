@@ -82,7 +82,7 @@ final readonly class Unlisted implements Runnable
     }
 }
 
-/** A far-side capability a Runnable needs (rebuilt fresh in the child by a bootstrap). */
+/** A far-side dependency a Runnable needs (rebuilt fresh in the child by a bootstrap). */
 final class Doubler
 {
     public function of(int $n): int
@@ -91,7 +91,37 @@ final class Doubler
     }
 }
 
-/** A Runnable that NEEDS a capability — works only when the child bootstrap provided it. */
+/** The consumer's own fault when the far scope carries no Env — never an engine capability fault. */
+final class MissingDoubler extends \RuntimeException
+{
+    public static function notEstablished(): self
+    {
+        return new self('the far scope carried no Env');
+    }
+}
+
+/**
+ * The consumer-owned far environment: opaque `mixed` to core, typed here. `of()`
+ * binds it from the far scope's carried value; with no bootstrap the far `carried()`
+ * is null and this raises the consumer error rather than the engine's.
+ */
+final readonly class Env
+{
+    public function __construct(
+        public Doubler $doubler,
+    ) {}
+
+    public static function of(Context $context): self
+    {
+        $carried = $context->carried();
+
+        return $carried instanceof self
+            ? $carried
+            : throw MissingDoubler::notEstablished();
+    }
+}
+
+/** A Runnable that binds a dependency from the far Env — works only when a bootstrap carried it. */
 final readonly class NeedsDoubler implements Runnable
 {
     public function __construct(
@@ -100,7 +130,7 @@ final readonly class NeedsDoubler implements Runnable
 
     public function __invoke(Context $context): int
     {
-        return $context->need(Doubler::class)->of($this->n);
+        return Env::of($context)->doubler->of($this->n);
     }
 }
 
@@ -113,13 +143,12 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 
 $parentPid = getmypid() ?: 0;
 
-$out = new Runtime()->run(static function (Context $c): array {
-    $registry = new Registry();
-    $registry->declare(Adder::class);
-    $registry->declare(Boom::class);
-    /** Unlisted intentionally NOT declared. */
-    $c->provide($registry);
+$registry = new Registry();
+$registry->declare(Adder::class);
+$registry->declare(Boom::class);
+/** Unlisted intentionally NOT declared. */
 
+$out = new Runtime(registry: $registry)->run(static function (Context $c): array {
     return [
         'ok' => $c->runProcess(new Adder(20, 22)),
         'threw' => $c->runProcess(new Boom('cross-boom')),
@@ -147,11 +176,9 @@ $assert($refused instanceof Refused && $refused->reason === 'undeclared', 'an un
  *    while a 30ms far-side unit runs. And parallel runs several across processes.
  */
 $ticks = 0;
-$par = new Runtime()->run(static function (Context $c) use (&$ticks): array {
-    $registry = new Registry();
-    $registry->declare(SlowAdder::class);
-    $c->provide($registry);
-
+$slowRegistry = new Registry();
+$slowRegistry->declare(SlowAdder::class);
+$par = new Runtime(registry: $slowRegistry)->run(static function (Context $c) use (&$ticks): array {
     return $c->parallel([
         static fn (Context $x): mixed => $x->runProcess(new SlowAdder(5, 6)),
         static function (Context $x) use (&$ticks): int {
@@ -173,28 +200,24 @@ $assert($ticks === 5, 'the ticker ran while runProcess parked (the carrier was n
  * 5) Far-side capabilities: a Runnable that need()s a capability fails in the fresh
  *    child WITHOUT a bootstrap, and succeeds WHEN a bootstrap rebuilds it far-side.
  */
-$caps = new Runtime()->run(static function (Context $c): array {
-    $registry = new Registry();
-    $registry->declare(NeedsDoubler::class);
-    $c->provide($registry);
-
+$capsRegistry = new Registry();
+$capsRegistry->declare(NeedsDoubler::class);
+$caps = new Runtime(registry: $capsRegistry)->run(static function (Context $c): array {
     $withoutBootstrap = $c->runProcess(new NeedsDoubler(21));
     $withBootstrap = $c->runProcess(
         new NeedsDoubler(21),
-        static function (Context $far): void {
-            $far->provide(new Doubler());
-        },
+        static fn (Context $far): Context => $far->withCarried(new Env(new Doubler())),
     );
 
     return ['without' => $withoutBootstrap, 'with' => $withBootstrap];
 });
 $assert(
-    $caps['without'] instanceof Threw && $caps['without']->class === 'Ripht\\Contract\\CapabilityMissing',
-    'a capability-needing Runnable fails far-side without a bootstrap (fresh child has none)',
+    $caps['without'] instanceof Threw && $caps['without']->class === 'MissingDoubler',
+    'a dependency-needing Runnable fails far-side without a bootstrap (fresh child carries nothing)',
 );
 $assert(
     $caps['with'] instanceof Completed && $caps['with']->value === 42,
-    'a far-side bootstrap rebuilds the capability so the Runnable resolves it (21*2)',
+    'a far-side bootstrap carries the dependency so the Runnable binds it (21*2)',
 );
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";

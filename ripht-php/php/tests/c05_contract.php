@@ -21,7 +21,7 @@ use Ripht\Contract\Refused;
 use Ripht\Contract\Threw;
 
 $interfaces = ['Context', 'Completion', 'Projectable', 'Runnable', 'IdentityKeyed', 'HasCapabilities', 'Channel', 'Transport', 'Runtime'];
-$classes = ['Completed', 'Cancelled', 'Threw', 'HostFault', 'Refused', 'CapabilityMissing', 'ChannelClosed', 'SelectResult'];
+$classes = ['Completed', 'Cancelled', 'Threw', 'HostFault', 'Refused', 'ChannelClosed', 'SelectResult'];
 
 $failures = [];
 foreach ($interfaces as $i) {

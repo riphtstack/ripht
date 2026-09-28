@@ -16,6 +16,8 @@ anstream.workspace = true
 anstyle.workspace = true
 anstyle-query.workspace = true
 ripht-terminal.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
 
 [lints.rust]
 missing_docs = "warn"

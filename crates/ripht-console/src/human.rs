@@ -1,0 +1,1250 @@
+//! Turning elements into styled text.
+//!
+//! Returns a `String` rather than writing, so the layout is testable without a
+//! terminal and the `surface` module remains the one place that emits bytes.
+//! The viewport determines whether the destination accepts styling, so native
+//! callers receive the same plain bytes as `surface`'s `anstream`-backed
+//! writers.
+//!
+//! The look is a rule down the left with the content indented past it: legible
+//! at a glance, cheap to scan, and the same layout the interactive prompts
+//! draw, so a run that mixes the two looks like one tool.
+
+use std::fmt::Write;
+
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+use crate::element::{Align, Column, Element, Level, RuleStatus, StatusEmphasis, Text, Tone};
+use crate::terminal::Viewport;
+use crate::theme::Theme;
+
+/// Columns held back for the rule and its padding.
+const GUTTER: &str = "  ";
+const RULE_WIDTH: usize = 5;
+const STATUS_PREFIX_WIDTH: usize = 3;
+const UNMEASURED_CHILD_ROOM: usize = 88;
+
+/// A labelled value, broken to fit and indented under its own label.
+///
+/// Without this, a long value runs past the edge and the terminal breaks it
+/// wherever the edge falls, with no indent marking the continuation. Breaking
+/// here keeps the second line under the first, preferring a space so words
+/// stay whole; a value with no spaces (a path, a fully-qualified name) is
+/// broken wherever it runs out of room.
+fn fold(value: &str, room: usize) -> Vec<&str> {
+    let mut lines = Vec::new();
+
+    walk_fold(value, room, |start, end| lines.push(&value[start..end]));
+
+    lines
+}
+
+/// Shortens `value` to `width` display columns, ending in `ellipsis` when it had
+/// to cut.
+///
+/// Consumed by the byte-writing `surface` and the redrawable `live` region;
+/// held here beside `fold` so every width decision stays in one module.
+#[allow(dead_code)] // surface/live consume this as they land.
+pub(crate) fn truncate(value: &str, width: usize, ellipsis: &str) -> String {
+    if value.width() <= width {
+        return value.to_string();
+    }
+
+    let ellipsis_width = ellipsis.width();
+    if width == 0 || ellipsis_width > width {
+        return String::new();
+    }
+    if ellipsis_width == width {
+        return ellipsis.to_string();
+    }
+
+    let room = width - ellipsis_width;
+    let mut truncated = String::new();
+    for grapheme in value.graphemes(true) {
+        if truncated.width().saturating_add(grapheme.width()) > room {
+            break;
+        }
+
+        truncated.push_str(grapheme);
+    }
+    truncated.push_str(ellipsis);
+
+    truncated
+}
+
+/// Returns byte ranges whose ends are grapheme boundaries.
+///
+/// Display width and grapheme boundaries are separate concerns: `unicode-width`
+/// measures how a sequence occupies terminal columns, and `unicode-segmentation`
+/// finds where a user-perceived character can be cut. Measuring each candidate
+/// slice keeps the width rules for emoji sequences in one place and keeps a
+/// fold from splitting a ZWJ sequence or combining mark.
+fn fold_spans(value: &str, room: usize) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+
+    walk_fold(value, room, |start, end| lines.push((start, end)));
+
+    lines
+}
+
+fn walk_fold<F>(value: &str, room: usize, mut emit: F)
+where
+    F: FnMut(usize, usize),
+{
+    if room == 0 || value.width() <= room {
+        emit(0, value.len());
+        return;
+    }
+
+    let mut start = 0;
+    let mut space = None;
+    for (offset, grapheme) in value.grapheme_indices(true) {
+        let end = offset + grapheme.len();
+
+        if grapheme == " " {
+            // A space sitting at the head of a line is the break just taken.
+            if offset == start {
+                start = end;
+                continue;
+            }
+
+            // A space that does not fit is simply where the line ends, and it is
+            // consumed by the break rather than carried to the next line.
+            if value[start..end].width() > room {
+                emit_line(&mut emit, value, start, offset);
+                start = end;
+                space = None;
+                continue;
+            }
+
+            space = Some(offset);
+        }
+
+        if value[start..end].width() > room && offset != start {
+            // Break at the last space if the line has one; otherwise mid-word,
+            // because a word with no room anywhere is still better shown broken
+            // than run past the edge.
+            if let Some(at) = space.filter(|at| *at > start) {
+                emit_line(&mut emit, value, start, at);
+                start = at + 1;
+            }
+
+            // A break at a previous space may still leave text before the
+            // current grapheme. Give that text its own line before accepting
+            // the indivisible grapheme on a fresh line.
+            if start < offset && value[start..end].width() > room {
+                emit_line(&mut emit, value, start, offset);
+                start = offset;
+            }
+
+            space = None;
+        }
+    }
+
+    emit_line(&mut emit, value, start, value.len());
+}
+
+fn emit_line<F>(emit: &mut F, value: &str, start: usize, end: usize)
+where
+    F: FnMut(usize, usize),
+{
+    let trimmed = value[start..end].trim_end_matches(' ');
+
+    if !trimmed.is_empty() {
+        emit(start, start + trimmed.len());
+    }
+}
+
+/// Writes a label and its value, folded, with continuations under the value.
+fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewport: Viewport) {
+    let theme = viewport.theme;
+    let mark = viewport.style(theme.mark());
+    let style = value_style(value, viewport);
+    let indent = GUTTER.width() + widest + 2;
+    let room = viewport
+        .width
+        .map_or(usize::MAX, |width| width.saturating_sub(indent));
+    let gap = " ".repeat(widest.saturating_sub(label.width()));
+    let lines = fold(&value.text, room);
+    let hanging = if lines.len() > 1 {
+        " ".repeat(indent)
+    } else {
+        String::new()
+    };
+
+    for (line, text) in lines.into_iter().enumerate() {
+        if line == 0 {
+            let _ = writeln!(
+                out,
+                "{GUTTER}{mark}{label}{mark:#}{gap}  {style}{text}{style:#}"
+            );
+        } else {
+            let _ = writeln!(out, "{hanging}{style}{text}{style:#}");
+        }
+    }
+}
+
+/// Turns a tree of elements into styled text, laid out for `viewport`.
+///
+/// The one place layout happens. Whether the result carries ANSI styling is the
+/// viewport's decision, so a native caller and a terminal are handed the same
+/// bytes for the same content.
+pub fn render(elements: &[Element], viewport: Viewport) -> String {
+    let mut out = String::new();
+
+    for element in elements {
+        write_element(&mut out, element, viewport);
+    }
+
+    out
+}
+
+fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
+    match element {
+        Element::Heading { text, level } => write_heading(out, text, *level, viewport),
+        Element::Facts { title, rows } => write_facts(out, title.as_deref(), rows, viewport),
+        Element::Table {
+            columns,
+            rows,
+            hidden,
+        } => write_table(out, columns, rows, *hidden, viewport),
+        Element::Status {
+            tone,
+            emphasis,
+            subject,
+            detail,
+        } => write_status(out, *tone, *emphasis, subject, detail.as_deref(), viewport),
+        Element::Listing {
+            title,
+            items,
+            hidden,
+        } => write_listing(out, title.as_deref(), items, *hidden, viewport),
+        Element::Child { text } => write_child(out, text, viewport),
+        Element::Rule { status } => write_rule(out, status.as_ref(), viewport),
+        Element::Message { tone, text, hint } => {
+            write_message(out, *tone, text, hint.as_deref(), viewport);
+        }
+    }
+}
+
+fn write_heading(out: &mut String, text: &str, level: Level, viewport: Viewport) {
+    let theme = viewport.theme;
+    let mark = viewport.style(theme.mark());
+
+    match level {
+        Level::Title => {
+            out.push('\n');
+            let _ = writeln!(out, "{GUTTER}{mark}{} {text}{mark:#}\n", theme.chevron());
+        }
+        Level::Section => {
+            let _ = writeln!(out, "{GUTTER}{mark}{text}{mark:#}");
+        }
+    }
+}
+
+fn write_facts(out: &mut String, title: Option<&str>, rows: &[(String, Text)], viewport: Viewport) {
+    if let Some(title) = title {
+        write_heading(out, title, Level::Section, viewport);
+    }
+
+    let widest = rows
+        .iter()
+        .map(|(key, _)| key.width())
+        .max()
+        .unwrap_or_default();
+
+    for (key, value) in rows {
+        write_field(out, key, widest, value, viewport);
+    }
+}
+
+fn write_rule(out: &mut String, status: Option<&RuleStatus>, viewport: Viewport) {
+    let theme = viewport.theme;
+    let mark = viewport.style(theme.mark());
+    let rule = viewport.style(theme.rule());
+    let room = viewport
+        .width
+        .map_or(RULE_WIDTH, |width| width.saturating_sub(GUTTER.width() + 2));
+    let divider = theme.divider().repeat(RULE_WIDTH.min(room));
+
+    if divider.is_empty() && status.is_none() {
+        return;
+    }
+
+    if status.is_some() {
+        out.push('\n');
+    }
+
+    let _ = write!(
+        out,
+        "{GUTTER}{mark}{}{mark:#} {rule}{divider}{rule:#}",
+        theme.chevron()
+    );
+
+    let Some(status) = status else {
+        out.push('\n');
+
+        return;
+    };
+
+    let tone = tone_style(status.tone, viewport);
+    let muted = viewport.style(theme.muted());
+    let value = status
+        .detail
+        .as_ref()
+        .map(|detail| format!("{}  {detail}", status.subject))
+        .unwrap_or_else(|| status.subject.clone());
+    let subject_end = status.subject.len();
+    let detail_start = status.detail.as_ref().map(|_| status.subject.len() + 2);
+    let prefix_width = GUTTER.width() + theme.chevron().width() + 1 + divider.width() + 2;
+    let room = viewport
+        .width
+        .map_or(usize::MAX, |width| width.saturating_sub(prefix_width));
+
+    for (line, (start, end)) in fold_spans(&value, room).into_iter().enumerate() {
+        if line == 0 {
+            out.push_str("  ");
+        } else {
+            out.push_str(&" ".repeat(prefix_width));
+        }
+
+        let subject_split = subject_end.clamp(start, end);
+        if start < subject_split {
+            let _ = write!(out, "{tone}{}{tone:#}", &value[start..subject_split]);
+        }
+
+        let detail_split = detail_start.map_or(end, |offset| offset.clamp(start, end));
+        if subject_split < detail_split {
+            out.push_str(&value[subject_split..detail_split]);
+        }
+        if detail_split < end {
+            let _ = write!(out, "{muted}{}{muted:#}", &value[detail_split..end]);
+        }
+        out.push('\n');
+    }
+
+    out.push('\n');
+}
+
+fn write_table(
+    out: &mut String,
+    columns: &[Column],
+    rows: &[Vec<Text>],
+    hidden: usize,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let widths: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            rows.iter()
+                .filter_map(|row| row.get(index))
+                .map(|cell| cell.text.width())
+                .chain(std::iter::once(column.label.width()))
+                .max()
+                .unwrap_or_default()
+        })
+        .collect();
+
+    if !viewport.fits(grid_width(&widths)) {
+        return write_stacked(out, columns, rows, hidden, viewport);
+    }
+
+    let mark = viewport.style(theme.mark());
+    let mut header = String::new();
+
+    for (index, column) in columns.iter().enumerate() {
+        header.push_str(&pad(&column.label, widths[index], column.align));
+        header.push_str("  ");
+    }
+
+    let _ = writeln!(out, "{GUTTER}{mark}{}{mark:#}", header.trim_end());
+
+    // A left-aligned final column is written unpadded: its padding would be
+    // trailing spaces *inside* the styling, where trimming the assembled line
+    // cannot reach them, since the reset sequence sits after the padding, not
+    // before it. A right-aligned final column keeps its padding, since that
+    // padding is leading and does the aligning.
+    let last = columns.len().saturating_sub(1);
+    let ragged = columns
+        .last()
+        .is_some_and(|column| column.align == Align::Start);
+
+    for row in rows {
+        let mut line = String::new();
+
+        for (index, column) in columns.iter().enumerate() {
+            let cell = row.get(index);
+            let text = cell.map(|cell| cell.text.as_str()).unwrap_or_default();
+            let style = cell
+                .map(|cell| value_style(cell, viewport))
+                .unwrap_or_default();
+            let padded = if index == last && ragged {
+                text.to_owned()
+            } else {
+                pad(text, widths[index], column.align)
+            };
+            let _ = write!(line, "{style}{padded}{style:#}");
+
+            if index != last {
+                line.push_str("  ");
+            }
+        }
+
+        let _ = writeln!(out, "{GUTTER}{line}");
+    }
+
+    write_hidden(out, hidden, "row", viewport);
+}
+
+/// The columns a grid needs: the gutter, every column, and the gaps between.
+fn grid_width(widths: &[usize]) -> usize {
+    let gaps = widths.len().saturating_sub(1) * 2;
+
+    GUTTER.width() + widths.iter().sum::<usize>() + gaps
+}
+
+/// A table too wide for its terminal, as one record per row.
+///
+/// A column that overflows a grid takes every column after it with it,
+/// wrapping with no gutter or alignment. Stacking avoids this: each column
+/// label sits inline beside its value, one field per line, so nothing is
+/// shortened or dropped.
+///
+/// Column alignment does not carry over, since it compares a value against
+/// its neighbors above and below, and stacked rows have none.
+fn write_stacked(
+    out: &mut String,
+    columns: &[Column],
+    rows: &[Vec<Text>],
+    hidden: usize,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let widest = columns
+        .iter()
+        .map(|column| column.label.width())
+        .max()
+        .unwrap_or_default();
+
+    let rule = viewport.style(theme.rule());
+    let divider = theme.divider().repeat(divider_width(viewport));
+    let empty = Text::new("");
+
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 && !divider.is_empty() {
+            let _ = writeln!(out, "{GUTTER}{rule}{divider}{rule:#}");
+        }
+
+        // Indexed rather than zipped: a row with fewer cells than there are
+        // columns must still show the column, empty, or the reader cannot tell
+        // a missing value from a missing column.
+        for (position, column) in columns.iter().enumerate() {
+            let cell = row.get(position).unwrap_or(&empty);
+
+            write_field(out, &column.label, widest, cell, viewport);
+        }
+    }
+
+    write_hidden(out, hidden, "row", viewport);
+}
+
+/// How long the line between two records is.
+///
+/// Long enough to read as a separator and short enough not to read as a border.
+/// Below a handful of columns there is no room for either, and nothing is drawn.
+fn divider_width(viewport: Viewport) -> usize {
+    const PREFERRED: usize = 32;
+    const FLOOR: usize = 8;
+
+    let room = viewport
+        .width
+        .map_or(PREFERRED, |width| width.saturating_sub(GUTTER.width()));
+
+    if room < FLOOR { 0 } else { PREFERRED.min(room) }
+}
+
+fn write_status(
+    out: &mut String,
+    tone: Tone,
+    emphasis: StatusEmphasis,
+    subject: &str,
+    detail: Option<&str>,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let style = tone_style(tone, viewport);
+    let glyph = tone_glyph(tone, viewport.theme);
+    let muted = viewport.style(theme.muted());
+    let subject_style = match emphasis {
+        StatusEmphasis::Marker => viewport.style(theme.body()),
+        StatusEmphasis::Subject => style,
+    };
+    let value = detail
+        .map(|detail| format!("{subject}  {detail}"))
+        .unwrap_or_else(|| subject.to_owned());
+    let subject_end = subject.len();
+    let detail_start = detail.map(|_| subject.len() + 2);
+
+    for (line, (start, end)) in fold_spans(&value, body_room(viewport, STATUS_PREFIX_WIDTH))
+        .into_iter()
+        .enumerate()
+    {
+        if line == 0 {
+            let _ = write!(out, "{GUTTER}{style}{glyph}{style:#}  ");
+        } else {
+            out.push_str(&" ".repeat(GUTTER.width() + STATUS_PREFIX_WIDTH));
+        }
+
+        let subject_split = subject_end.clamp(start, end);
+        if start < subject_split {
+            let _ = write!(
+                out,
+                "{subject_style}{}{subject_style:#}",
+                &value[start..subject_split],
+            );
+        }
+
+        let detail_split = detail_start.map_or(end, |offset| offset.clamp(start, end));
+        if subject_split < detail_split {
+            out.push_str(&value[subject_split..detail_split]);
+        }
+        if detail_split < end {
+            let _ = write!(out, "{muted}{}{muted:#}", &value[detail_split..end]);
+        }
+
+        out.push('\n');
+    }
+}
+
+/// The columns left for a body after its marker and indent.
+fn body_room(viewport: Viewport, indent: usize) -> usize {
+    viewport.width.map_or(usize::MAX, |width| {
+        width.saturating_sub(GUTTER.width() + indent)
+    })
+}
+
+fn write_listing(
+    out: &mut String,
+    title: Option<&str>,
+    items: &[Text],
+    hidden: usize,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    if let Some(title) = title {
+        write_heading(out, title, Level::Section, viewport);
+    }
+
+    let rule = viewport.style(theme.rule());
+
+    let glyph = theme.rule_glyph();
+    let indent = GUTTER.width() + glyph.width() + 1;
+
+    for item in items {
+        let style = value_style(item, viewport);
+
+        for (line, text) in fold(&item.text, body_room(viewport, glyph.width() + 1))
+            .into_iter()
+            .enumerate()
+        {
+            if line == 0 {
+                let _ = writeln!(out, "{GUTTER}{rule}{glyph}{rule:#} {style}{text}{style:#}");
+            } else {
+                let _ = writeln!(out, "{}{style}{text}{style:#}", " ".repeat(indent));
+            }
+        }
+    }
+
+    write_hidden(out, hidden, "item", viewport);
+}
+
+fn write_child(out: &mut String, text: &Text, viewport: Viewport) {
+    let theme = viewport.theme;
+    let marker = theme.child_glyph();
+    let marker_style = viewport.style(theme.muted());
+    let style = value_style(text, viewport);
+    let leading = GUTTER.width() + 2;
+    let hanging = leading + marker.width() + 1;
+    let room = viewport
+        .width
+        .map_or(UNMEASURED_CHILD_ROOM, |width| width.saturating_sub(hanging));
+
+    for (line, body) in fold(&text.text, room).into_iter().enumerate() {
+        if line == 0 {
+            let _ = writeln!(
+                out,
+                "{}{marker_style}{marker}{marker_style:#} {style}{body}{style:#}",
+                " ".repeat(leading),
+            );
+        } else {
+            let _ = writeln!(out, "{}{style}{body}{style:#}", " ".repeat(hanging));
+        }
+    }
+}
+
+fn write_message(out: &mut String, tone: Tone, text: &str, hint: Option<&str>, viewport: Viewport) {
+    let theme = viewport.theme;
+    let style = tone_style(tone, viewport);
+    let glyph = tone_glyph(tone, viewport.theme);
+
+    for (line, folded) in fold(text, body_room(viewport, 4)).into_iter().enumerate() {
+        if line == 0 {
+            let _ = writeln!(out, "{GUTTER}{style}{glyph}{style:#}  {folded}");
+        } else {
+            let _ = writeln!(out, "{}{folded}", " ".repeat(GUTTER.width() + 4));
+        }
+    }
+
+    // The hint is left whole even when it runs past the edge, since it is a
+    // command to copy. A line break inside it would break the command, while
+    // a terminal wrapping it leaves the text intact.
+    if let Some(hint) = hint {
+        let accent = viewport.style(theme.accent());
+        let _ = writeln!(out, "{GUTTER}   {accent}{hint}{accent:#}");
+    }
+}
+
+/// What was left out, stated plainly.
+///
+/// A collapsed list that does not state so reads as the complete set, leading
+/// a reader to debug the wrong thing.
+fn write_hidden(out: &mut String, hidden: usize, noun: &str, viewport: Viewport) {
+    let theme = viewport.theme;
+    if hidden == 0 {
+        return;
+    }
+
+    let muted = viewport.style(theme.muted());
+    let plural = if hidden == 1 { "" } else { "s" };
+    let _ = writeln!(
+        out,
+        "{GUTTER}{muted}{} {hidden} more {noun}{plural}{muted:#}",
+        theme.ellipsis(),
+    );
+}
+
+fn pad(text: &str, width: usize, align: Align) -> String {
+    let padding = " ".repeat(width.saturating_sub(text.width()));
+
+    match align {
+        Align::Start => format!("{text}{padding}"),
+        Align::End => format!("{padding}{text}"),
+    }
+}
+
+fn value_style(value: &Text, viewport: Viewport) -> anstyle::Style {
+    if value.muted {
+        viewport.style(viewport.theme.muted())
+    } else {
+        viewport.style(viewport.theme.body())
+    }
+}
+
+/// The marker glyph for a tone.
+///
+/// `Muted` borrows the quiet note bullet and `Prompt` the brand's own
+/// directional mark: the two tones the render engine carries beyond the
+/// conventional four exist for prompts and incidental detail, so they read as
+/// chrome rather than as a fifth and sixth severity.
+fn tone_glyph(tone: Tone, theme: Theme) -> &'static str {
+    match tone {
+        Tone::Success => theme.success_glyph(),
+        Tone::Info => theme.info_glyph(),
+        Tone::Warn => theme.warn_glyph(),
+        Tone::Error => theme.error_glyph(),
+        Tone::Muted => theme.info_glyph(),
+        Tone::Prompt => theme.chevron(),
+    }
+}
+
+fn tone_style(tone: Tone, viewport: Viewport) -> anstyle::Style {
+    let theme = viewport.theme;
+    let style = match tone {
+        Tone::Success => theme.success(),
+        Tone::Info => theme.info(),
+        Tone::Warn => theme.warn(),
+        Tone::Error => theme.error(),
+        Tone::Muted => theme.muted(),
+        // A prompt marker reads as the brand accent, never one of the reserved four.
+        Tone::Prompt => theme.accent(),
+    };
+
+    viewport.style(style)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::element::{self, Column};
+    use crate::theme::{Brand, Depth, Glyphs, Ground};
+
+    fn plain() -> Viewport {
+        Viewport {
+            theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
+            color: false,
+            width: None,
+        }
+    }
+
+    /// A terminal of a known size. Ambient width would make every layout
+    /// assertion depend on the runner's window.
+    fn narrow(columns: usize) -> Viewport {
+        Viewport {
+            theme: plain().theme,
+            color: false,
+            width: Some(columns),
+        }
+    }
+
+    fn laid_out_in(elements: &[Element], viewport: Viewport) -> String {
+        strip(render(elements, viewport))
+    }
+
+    /// Text a developer's own source can produce must not move the cursor.
+    ///
+    /// A cell carrying a line break occupies two rows while measuring as one,
+    /// and every row below it comes out misaligned. Diagnostic messages are
+    /// derived from user source, so this is reachable rather than theoretical.
+    #[test]
+    fn a_cell_carrying_a_line_break_cannot_break_the_table() {
+        let rendered = laid_out(&[Element::Table {
+            columns: vec![Column::new("what"), Column::new("where")],
+            rows: vec![
+                vec![Text::new("first\nsecond"), Text::new("a")],
+                vec![Text::new("plain"), Text::new("b")],
+            ],
+            hidden: 0,
+        }]);
+
+        // Two rows and a header, not three rows and a header.
+        assert_eq!(rendered.lines().count(), 3, "{rendered:?}");
+        assert!(rendered.contains("first second"), "{rendered:?}");
+    }
+
+    /// An escape sequence in a cell measures as several columns and paints none,
+    /// or repaints the line it is on.
+    #[test]
+    fn a_cell_carrying_an_escape_cannot_repaint_the_line() {
+        let rendered = laid_out(&[element::facts(
+            None,
+            [("key", Text::new("value\u{1b}[31m"))],
+        )]);
+
+        assert!(!rendered.contains('\u{1b}'), "{rendered:?}");
+    }
+
+    /// A grid that will not fit turns ninety degrees rather than running past
+    /// the edge.
+    #[test]
+    fn a_table_too_wide_for_its_terminal_becomes_one_record_per_row() {
+        let table = Element::Table {
+            columns: vec![Column::new("kind"), Column::new("name"), Column::new("at")],
+            rows: vec![
+                vec![
+                    Text::new("class"),
+                    Text::new("App\\Domain\\Billing\\InvoiceLineItemRepository"),
+                    Text::new("12:1-88:2"),
+                ],
+                vec![
+                    Text::new("class"),
+                    Text::new("App\\Domain\\Billing\\CreditNoteRepository"),
+                    Text::new("91:1-140:2"),
+                ],
+            ],
+            hidden: 0,
+        };
+
+        let rendered = laid_out_in(&[table], narrow(40));
+        // What this actually checks: a line that runs past the edge is broken
+        // by the terminal, not by the renderer, and `lines()` never sees that
+        // break.
+        for line in rendered.lines() {
+            assert!(
+                line.width() <= 40,
+                "a {} column line on a 40 column terminal: {line:?}",
+                line.width(),
+            );
+        }
+
+        assert!(rendered.contains("kind"), "{rendered}");
+        assert!(rendered.contains("at"), "{rendered}");
+        // Broken across lines, never shortened.
+        let joined: String = rendered.lines().map(str::trim).collect::<Vec<_>>().join("");
+
+        assert!(
+            joined.contains("App\\Domain\\Billing\\InvoiceLineItemRepository"),
+            "a value was lost: {rendered}",
+        );
+        assert!(
+            rendered.contains("91:1-140:2"),
+            "a field was dropped: {rendered}"
+        );
+    }
+
+    /// A row that carries fewer cells than the table has columns still shows the
+    /// column. Otherwise a reader cannot tell a value that is missing from a
+    /// column that is.
+    #[test]
+    fn a_short_row_still_shows_every_column() {
+        let rendered = laid_out_in(
+            &[Element::Table {
+                columns: vec![Column::new("kind"), Column::new("name"), Column::new("at")],
+                rows: vec![vec![Text::new("class"), Text::new("Demo")]],
+                hidden: 0,
+            }],
+            narrow(30),
+        );
+
+        assert!(rendered.contains("at"), "a column vanished: {rendered}");
+    }
+
+    /// Facts overflow the way a stacked row does, and are far more common; a
+    /// project path in a heading block reaches this first.
+    #[test]
+    fn a_long_fact_is_broken_under_its_own_label() {
+        let rendered = laid_out_in(
+            &[element::facts(
+                None,
+                [("root", Text::new("/workspace/src/Domain/Invoices"))],
+            )],
+            narrow(30),
+        );
+
+        for line in rendered.lines() {
+            assert!(line.width() <= 30, "{line:?}");
+        }
+
+        // The continuation sits under the value, not under the label.
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert!(lines.len() > 1, "{rendered}");
+        assert!(lines[1].starts_with("        "), "{rendered}");
+    }
+
+    /// A crash, not a layout fault.
+    ///
+    /// When the character that overflows is itself the space, it was both the
+    /// break candidate and the character being placed: the cut landed on it and
+    /// the line restarted after it, so the width recount needed a range
+    /// starting one byte past its own end.
+    #[test]
+    fn a_space_landing_exactly_on_the_edge_does_not_panic() {
+        let value = "no composer.json in /workspace; \
+                     init adopts an existing Composer project";
+
+        // Every width, because which character lands on the edge determines
+        // whether the bug fires.
+        for room in 1..=value.width() {
+            let folded = fold(value, room);
+
+            assert!(folded.iter().all(|line| line.width() <= room), "{room}");
+        }
+    }
+
+    /// Nothing is lost to a break, whichever kind of break it was.
+    #[test]
+    fn folding_keeps_every_word() {
+        let value = "alpha bravo charlie delta echo foxtrot";
+
+        for room in 4..=value.width() {
+            let folded = fold(value, room);
+
+            assert_eq!(
+                folded.concat().replace(' ', ""),
+                value.replace(' ', ""),
+                "{room}",
+            );
+        }
+    }
+
+    #[test]
+    fn folding_preserves_non_breaking_space_at_a_forced_break() {
+        let folded = fold("a\u{a0}b", 2);
+
+        assert_eq!(folded, vec!["a\u{a0}", "b"]);
+    }
+
+    #[test]
+    fn status_folding_preserves_non_breaking_space_at_a_forced_break() {
+        let rendered = laid_out_in(&[Element::status(Tone::Info, "a\u{a0}b")], narrow(8));
+
+        assert!(rendered.contains("a\u{a0}"), "{rendered:?}");
+    }
+
+    /// A word with nowhere to break still has to fit. Paths and namespaced names
+    /// have no spaces at all.
+    #[test]
+    fn a_value_with_no_spaces_is_still_broken_to_fit() {
+        let folded = fold("aaaaaaaaaaaaaaaaaaaaaaaaa", 10);
+
+        assert!(folded.len() > 1);
+        assert!(folded.iter().all(|line| line.width() <= 10), "{folded:?}");
+        assert_eq!(folded.concat(), "aaaaaaaaaaaaaaaaaaaaaaaaa");
+    }
+
+    #[test]
+    fn folding_keeps_grapheme_clusters_together() {
+        let value = "alpha e\u{301} 👩‍💻 👍🏽 🇺🇸 #️⃣ omega";
+
+        for room in 1..=value.width() {
+            let folded = fold(value, room);
+
+            assert_eq!(
+                folded.concat().replace(' ', ""),
+                value.replace(' ', ""),
+                "{room}: {folded:?}",
+            );
+            assert!(
+                folded
+                    .iter()
+                    .all(|line| { line.width() <= room || line.graphemes(true).count() == 1 }),
+                "{room}: {folded:?}",
+            );
+
+            for cluster in ["e\u{301}", "👩‍💻", "👍🏽", "🇺🇸", "#️⃣"] {
+                assert_eq!(
+                    folded.iter().filter(|line| line.contains(cluster)).count(),
+                    1,
+                    "{room}: {cluster:?} was split in {folded:?}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_oversized_grapheme_stays_atomic_without_empty_lines() {
+        let folded = fold("x👩‍💻y", 1);
+
+        assert!(folded.iter().all(|line| !line.is_empty()), "{folded:?}");
+        assert_eq!(folded.concat(), "x👩‍💻y");
+        assert!(folded.contains(&"👩‍💻"), "{folded:?}");
+    }
+
+    #[test]
+    fn a_colored_status_folds_before_applying_detail_style() {
+        let elements =
+            [Element::status(Tone::Success, "finished 👩‍💻 e\u{301}")
+                .hinting("detail with 👍🏽 and 🇺🇸")];
+        let colored = render(
+            &elements,
+            Viewport {
+                theme: plain().theme,
+                color: true,
+                width: Some(24),
+            },
+        );
+        let plain = render(
+            &elements,
+            Viewport {
+                theme: plain().theme,
+                color: false,
+                width: Some(24),
+            },
+        );
+        let stripped = strip(colored.clone());
+
+        assert_eq!(stripped, plain);
+        assert!(colored.contains('\u{1b}'), "{colored:?}");
+        assert!(
+            stripped.lines().all(|line| line.width() <= 24),
+            "{stripped:?}"
+        );
+        assert!(stripped.contains("👩‍💻"), "{stripped:?}");
+        assert!(stripped.contains("e\u{301}"), "{stripped:?}");
+        assert!(stripped.contains("👍🏽"), "{stripped:?}");
+        assert!(stripped.contains("🇺🇸"), "{stripped:?}");
+    }
+
+    /// A hint is a command to copy. Breaking it produces a command that does not
+    /// run, where letting the terminal wrap it leaves the text intact.
+    #[test]
+    fn a_hint_is_never_broken() {
+        let hint = "ripht build --from-source --with-a-very-long-flag=value";
+        let rendered = laid_out_in(
+            &[Element::message(Tone::Error, "no runtime").hinting(hint)],
+            narrow(20),
+        );
+
+        assert!(rendered.contains(hint), "the hint was broken: {rendered}");
+    }
+
+    /// No measurement means no narrowing: a pipe or a file gets the unnarrowed
+    /// grid.
+    #[test]
+    fn an_unmeasured_destination_still_gets_a_grid() {
+        let table = Element::Table {
+            columns: vec![Column::new("kind"), Column::new("name")],
+            rows: vec![vec![
+                Text::new("class"),
+                Text::new("App\\Domain\\Billing\\InvoiceLineItemRepository"),
+            ]],
+            hidden: 0,
+        };
+
+        let rendered = laid_out(&[table]);
+        let lines: Vec<&str> = rendered.lines().collect();
+
+        // A header and one row, which is a grid.
+        assert_eq!(lines.len(), 2, "{rendered}");
+        assert!(lines[0].starts_with("  kind"), "{rendered}");
+    }
+
+    /// Rows held back are still reported once the table has turned.
+    #[test]
+    fn a_stacked_table_still_says_what_it_held_back() {
+        let table = Element::Table {
+            columns: vec![Column::new("kind"), Column::new("name")],
+            rows: vec![vec![
+                Text::new("class"),
+                Text::new("App\\Domain\\Billing\\InvoiceLineItemRepository"),
+            ]],
+            hidden: 4,
+        };
+
+        assert!(
+            laid_out_in(&[table], narrow(30)).contains("4 more rows"),
+            "the held-back count vanished when the table turned",
+        );
+    }
+
+    /// Layout, with the styling taken back off.
+    ///
+    /// The renderer always styles; the stream strips it when the destination
+    /// will not take it. A test about alignment has to strip styling the same
+    /// way, or it ends up testing color instead.
+    fn laid_out(elements: &[Element]) -> String {
+        laid_out_in(elements, plain())
+    }
+
+    fn strip(rendered: String) -> String {
+        let mut out = String::new();
+        let mut chars = rendered.chars();
+
+        while let Some(character) = chars.next() {
+            if character != '\u{1b}' {
+                out.push(character);
+
+                continue;
+            }
+
+            for escape in chars.by_ref() {
+                if escape.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        }
+
+        out
+    }
+
+    #[test]
+    fn facts_line_their_values_up() {
+        let rendered = laid_out(&[element::facts(
+            None,
+            [("version", "0.3.0"), ("php", "8.5.0")],
+        )]);
+
+        let lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(lines[0], "  version  0.3.0");
+        assert_eq!(lines[1], "  php      8.5.0");
+    }
+
+    #[test]
+    fn a_table_lines_its_columns_up_and_can_align_right() {
+        let rendered = laid_out(&[Element::Table {
+            columns: vec![Column::new("name"), Column::aligned_end("size")],
+            rows: vec![
+                vec![Text::new("swoole"), Text::new("12")],
+                vec![Text::new("pdo"), Text::new("4")],
+            ],
+            hidden: 0,
+        }]);
+
+        let lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(lines[0], "  name    size");
+        assert_eq!(lines[1], "  swoole    12");
+        assert_eq!(lines[2], "  pdo        4");
+    }
+
+    #[test]
+    fn a_collapsed_list_says_what_it_left_out() {
+        let rendered = render(
+            &[Element::Listing {
+                title: None,
+                items: vec![Text::new("src")],
+                hidden: 3,
+            }],
+            plain(),
+        );
+
+        assert!(rendered.contains("3 more items"), "{rendered}");
+    }
+
+    #[test]
+    fn one_hidden_row_is_not_pluralised() {
+        let rendered = laid_out(&[Element::Listing {
+            title: None,
+            items: vec![Text::new("src")],
+            hidden: 1,
+        }]);
+
+        assert!(rendered.contains("1 more item\n"), "{rendered}");
+    }
+
+    #[test]
+    fn a_child_line_is_indented_without_a_rule_glyph() {
+        let rendered = laid_out(&[Element::child("Cannot call method update() on User|null.")]);
+
+        assert!(
+            rendered.contains("    `- Cannot call method update() on User|null.\n"),
+            "{rendered}",
+        );
+        assert!(!rendered.contains("│"), "{rendered}");
+    }
+
+    #[test]
+    fn a_diagnostic_reads_as_one_metadata_and_message_record() {
+        let rendered = laid_out(&[
+            Element::Status {
+                tone: Tone::Error,
+                emphasis: StatusEmphasis::Subject,
+                subject: "app/Http/ProfileController.php:72:1".to_string(),
+                detail: Some("method.nonObject".to_string()),
+            },
+            Element::child("Cannot call method delete() on App\\Models\\User|null."),
+        ]);
+
+        assert_eq!(
+            rendered,
+            "  x  app/Http/ProfileController.php:72:1  method.nonObject\n    `- Cannot call method delete() on App\\Models\\User|null.\n",
+        );
+    }
+
+    #[test]
+    fn a_diagnostic_colors_only_its_location_with_the_error_tone() {
+        let elements = [Element::Status {
+            tone: Tone::Error,
+            emphasis: StatusEmphasis::Subject,
+            subject: "app/Http/ProfileController.php:72:1".to_string(),
+            detail: Some("method.nonObject".to_string()),
+        }];
+        let viewport = Viewport {
+            theme: plain().theme,
+            color: true,
+            width: None,
+        };
+        let rendered = render(&elements, viewport);
+        let error = viewport.style(viewport.theme.error());
+        let muted = viewport.style(viewport.theme.muted());
+
+        assert!(
+            rendered.contains(&format!(
+                "{error}app/Http/ProfileController.php:72:1{error:#}  {muted}method.nonObject{muted:#}",
+            )),
+            "{rendered:?}",
+        );
+    }
+
+    #[test]
+    fn a_rule_is_a_short_chevron_separator() {
+        let rendered = laid_out(&[Element::rule()]);
+
+        assert_eq!(rendered, "  > -----\n");
+    }
+
+    #[test]
+    fn a_rule_shrinks_with_a_narrow_terminal() {
+        let rendered = laid_out_in(&[Element::rule()], narrow(6));
+
+        assert_eq!(rendered, "  > --\n");
+    }
+
+    #[test]
+    fn a_diagnostic_rule_has_one_empty_line_on_each_side() {
+        let rendered = laid_out(&[Element::status_rule(Tone::Error, "5 error(s)")]);
+
+        assert_eq!(rendered, "\n  > -----  5 error(s)\n\n");
+    }
+
+    #[test]
+    fn a_diagnostic_rule_colors_the_verdict_without_a_second_error_glyph() {
+        let elements = [Element::status_rule(Tone::Error, "5 error(s)")];
+        let viewport = Viewport {
+            theme: plain().theme,
+            color: true,
+            width: None,
+        };
+        let rendered = render(&elements, viewport);
+        let error = viewport.style(viewport.theme.error());
+
+        assert!(
+            rendered.contains(&format!("{error}5 error(s){error:#}")),
+            "{rendered:?}",
+        );
+        assert_eq!(strip(rendered), "\n  > -----  5 error(s)\n\n");
+    }
+
+    #[test]
+    fn a_child_line_keeps_its_hanging_indent_when_folded() {
+        let rendered = laid_out_in(
+            &[Element::child(
+                "Template type T of method App\\Http\\Controllers\\Settings\\ProfileController::edit() is not referenced in a parameter.",
+            )],
+            narrow(64),
+        );
+        let lines = rendered.lines().collect::<Vec<_>>();
+
+        assert_eq!(
+            lines,
+            vec![
+                "    `- Template type T of method",
+                "       App\\Http\\Controllers\\Settings\\ProfileController::edit()",
+                "       is not referenced in a parameter.",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_message_can_carry_the_command_that_fixes_it() {
+        let rendered = render(
+            &[Element::message(Tone::Error, "no runtime found")
+                .hinting("ripht build --from-source")],
+            plain(),
+        );
+
+        assert!(rendered.contains("no runtime found"), "{rendered}");
+        assert!(rendered.contains("ripht build --from-source"), "{rendered}");
+    }
+
+    /// The two tones the engine carries beyond the conventional four still
+    /// render: a muted status reads as a quiet note, a prompt status as the
+    /// brand accent with its directional mark.
+    #[test]
+    fn the_muted_and_prompt_tones_render_as_chrome() {
+        let rendered = laid_out(&[
+            Element::status(Tone::Muted, "skipped"),
+            Element::status(Tone::Prompt, "pick one"),
+        ]);
+
+        assert!(rendered.contains("skipped"), "{rendered}");
+        assert!(rendered.contains("pick one"), "{rendered}");
+        // The prompt marker is the brand's directional glyph (ASCII `>` here).
+        assert!(rendered.contains("> "), "{rendered}");
+    }
+
+    /// Layout must not assume one byte is one column, or a table containing a
+    /// non-Latin name comes out ragged.
+    #[test]
+    fn column_widths_are_measured_in_display_columns() {
+        let rendered = laid_out(&[element::facts(None, [("名前", "a"), ("x", "b")])]);
+
+        let lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(lines[0], "  名前  a");
+        assert_eq!(lines[1], "  x     b");
+    }
+}

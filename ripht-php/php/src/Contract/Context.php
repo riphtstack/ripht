@@ -12,8 +12,9 @@ namespace Ripht\Contract;
  * suspending the caller (straight-line, no keyword). Structured by construction:
  * a context's close awaits/cancels every child it spawned (no orphan fibers).
  * Cancellation is a value delivered as an event; deadlines only tighten; `onReap`
- * teardown is LIFO, un-skippable, and sees the raw completion. Capability carry is
- * hierarchical (subtree-scoped).
+ * teardown is LIFO, un-skippable, and sees the raw completion. A scope carries one
+ * opaque, consumer-typed value, resolved nearest-ancestor-first and shadowable by a
+ * derived subtree (`carried`/`withCarried`); core never inspects it.
  */
 interface Context
 {
@@ -55,32 +56,23 @@ interface Context
     /** Register LIFO teardown; the hook receives the raw Completion. */
     public function onReap(callable $hook): void;
 
-    /** Pin a capability to this context's lifetime (subtree-scoped; children inherit/override). */
-    public function provide(object $value): Context;
-
-    /** Resolve an OPTIONAL capability provided here or on an ancestor, or null. */
-    public function get(string $class): ?object;
-
-    /** True if the capability is resolvable here or on an ancestor. */
-    public function has(string $class): bool;
+    /**
+     * The opaque value carried on this scope, resolved NEAREST-ANCESTOR-first: this
+     * scope's own value when it set one, otherwise the closest ancestor that did, or
+     * `null` when nothing on the chain carries anything. Core returns it untouched —
+     * it never inspects, keys, or types the payload. A consumer binds its typed
+     * dependencies from this value at DISPATCH (through its own factory) and never
+     * reads it inside a unit body.
+     */
+    public function carried(): mixed;
 
     /**
-     * Resolve a REQUIRED capability, or throw `CapabilityMissing` (a diagnosable
-     * config fault) — never a silent null-deref inside a verb.
-     *
-     * @template T of object
-     * @param class-string<T> $class
-     * @return T
+     * Derive a real child scope (supervised, inheriting deadline and registry) whose
+     * carried slot is SET to `$value`, and fire the tree's `onScopeDerived` hook so
+     * the derivation is observable. The child shadows this scope's carried value for
+     * its own subtree only; this scope is untouched. The value stays opaque.
      */
-    public function need(string $class): object;
-
-    /**
-     * Root-PFA-bind: return `$verb` with the named capabilities pre-resolved from
-     * this context, so callers invoke it with zero `get()` and no locator.
-     *
-     * @param list<class-string> $capabilities
-     */
-    public function bindVerb(callable $verb, array $capabilities): callable;
+    public function withCarried(mixed $value): Context;
 
     /**
      * Create a bounded channel GOVERNED by this context — cancelling the context
@@ -114,13 +106,14 @@ interface Context
      * (A durable pre-forked WorkerPool is a reserved optimization over this.)
      *
      * The far-side context is FRESH (it does not inherit the parent's live
-     * capabilities — a forked handle would corrupt). `$bootstrap(Context $far): void`
-     * runs in the child on that fresh root BEFORE the Runnable and provides freshly
-     * REBUILT capabilities, so a Runnable can `need()` them far-side. It is
-     * fork-inherited, so it must build fresh instances, never close over a live
-     * parent handle — the composition root, re-run in the child.
+     * dependencies — a forked handle would corrupt). `$bootstrap(Context $far): Context`
+     * runs in the child on that fresh root and RETURNS the far scope with its
+     * dependencies established via `withCarried` (freshly REBUILT instances — the
+     * composition root, re-run in the child). It is fork-inherited, so it must build
+     * fresh instances, never close over a live parent handle. The Runnable then runs
+     * under the returned scope and binds its typed dependencies from `carried()`.
      *
-     * @param (callable(Context): void)|null $bootstrap
+     * @param (callable(Context): Context)|null $bootstrap
      */
     public function runProcess(Runnable $work, ?callable $bootstrap = null): Completion|Refused;
 
@@ -130,11 +123,11 @@ interface Context
      * replies. Results are positional and FLAT: each element is the raw
      * `runProcess` return for that work (`Completion|Refused`), with no
      * `parallel`-style `Completed` wrapping — so `$results[$i]->ok` and
-     * `$results[$i]->value` read the outcome directly. `$bootstrap` runs fresh in
-     * every child exactly as `runProcess` documents it.
+     * `$results[$i]->value` read the outcome directly. `$bootstrap` derives the far
+     * scope fresh in every child exactly as `runProcess` documents it.
      *
      * @param list<Runnable> $works
-     * @param (callable(Context): void)|null $bootstrap
+     * @param (callable(Context): Context)|null $bootstrap
      * @return list<Completion|Refused>
      */
     public function parallelProcess(array $works, ?callable $bootstrap = null): array;
