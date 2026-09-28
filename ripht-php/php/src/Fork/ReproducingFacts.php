@@ -18,7 +18,7 @@ namespace Ripht\Fork;
  * re-exec'd, same cwd, same app env with the fork-reserved vars already stripped).
  * A future remote spawn revisits `os`/`arch`; local is identical.
  *
- * INVARIANT: the locally-derived fields (`env`, `cwd`, `os`, `arch`,
+ * INVARIANT: the locally-derived fields (`envVars`, `cwd`, `os`, `arch`,
  * `buildFingerprint`) are reproducing ONLY because they are immutable from
  * root-boot onward — the `#8` seal-after-boot principle. An app that mutates them
  * after boot (a `putenv()`, a `chdir()`) makes the child's fork-time-derived base
@@ -42,7 +42,7 @@ namespace Ripht\Fork;
 final readonly class ReproducingFacts
 {
     /**
-     * @param array<string, string> $env application environment, with the
+     * @param array<string, string> $envVars application environment, with the
      *        fork-reserved transport/child-mode vars already removed — the comproot
      *        cannot see them even here
      * @param array<string, mixed> $config host-materialized configuration, captured
@@ -51,7 +51,7 @@ final readonly class ReproducingFacts
     public function __construct(
         public string $buildFingerprint,
         public string $cwd,
-        public array $env,
+        public array $envVars,
         public array $config,
         public string $appRoot,
         public string $os,

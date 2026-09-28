@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
+use Ripht\Contract\Comproot;
 use Ripht\Contract\Context as ContextContract;
 use Ripht\Contract\Runtime as RuntimeContract;
 use Ripht\Registry;
@@ -54,15 +55,16 @@ final class Runtime implements RuntimeContract
             $this->configSnapshot,
             $this->autoloadPath,
         );
+        $scope = $this->bootScope($root);
         $result = null;
 
-        $fiber = new \Fiber(function () use ($main, $root, $scheduler, &$result): void {
+        $fiber = new \Fiber(function () use ($main, $root, $scope, $scheduler, &$result): void {
             $current = \Fiber::getCurrent();
             if ($current !== null) {
-                /** So main's own parks are cancellable. */
+                /** So main's own parks are cancellable — the bare root stays the arbiter. */
                 $scheduler->bindContext($current, $root);
             }
-            $result = $main($root);
+            $result = $main($scope);
             /** Structured: the root awaits every child main spawned. */
             $root->join();
         });
@@ -77,5 +79,43 @@ final class Runtime implements RuntimeContract
         $root->reapAsRoot();
 
         return $result;
+    }
+
+    /**
+     * The scope `$main` runs under. With a comproot on the Runtime, the ROOT mirrors a
+     * fork child: require the app autoloader (idempotent — a no-op at root, where the app
+     * is already loaded), build the SAME `ReproducingFacts` a fork would via the one
+     * shared {@see FactsBuilder}, invoke the comproot for the base `Env`, and derive a
+     * carried child for it — so the root has a base `Env` exactly as {@see ForkCore}
+     * gives a far unit one under `$host->withCarried($farEnv)`, while the bare root stays
+     * the supervision arbiter. With NO comproot, `$main` runs bare on the root and
+     * `carried()` is `null` — the legitimate no-comproot mode.
+     *
+     * A comproot class with no autoload path (or one that is not a `Comproot`) is a BOOT
+     * ERROR, never a silent fallback: the carried-`Env` model is the whole point of
+     * naming a comproot.
+     */
+    private function bootScope(Context $root): ContextContract
+    {
+        if ($this->comprootClass === null) {
+            return $root;
+        }
+        if ($this->autoloadPath === null) {
+            throw new \LogicException('Runtime with a comproot class requires an autoloadPath to boot the base Env');
+        }
+        require_once $this->autoloadPath;
+
+        $comprootClass = $this->comprootClass;
+        if (!class_exists($comprootClass)) {
+            throw new \LogicException('Runtime comproot class does not exist: ' . $comprootClass);
+        }
+        $comproot = new $comprootClass();
+        if (!$comproot instanceof Comproot) {
+            throw new \LogicException('Runtime comproot class is not a Comproot: ' . $comprootClass);
+        }
+
+        $baseEnv = $comproot(FactsBuilder::build($this->configSnapshot, $this->autoloadPath), null);
+
+        return $root->withCarried($baseEnv);
     }
 }

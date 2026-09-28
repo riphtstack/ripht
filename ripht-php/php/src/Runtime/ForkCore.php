@@ -9,7 +9,6 @@ use Ripht\Contract\Comproot;
 use Ripht\Contract\Context as ContextContract;
 use Ripht\Contract\RegistryProvider;
 use Ripht\Contract\Runnable;
-use Ripht\Fork\ReproducingFacts;
 use Ripht\Outcome\Refused;
 use Ripht\Registry;
 
@@ -34,12 +33,14 @@ use Ripht\Registry;
  */
 final class ForkCore
 {
-    /** The fork-reserved env vars, stripped from `ReproducingFacts::$env` so a comproot never sees them. */
-    public const string MARKER_ENV = 'RIPHT_FORK_CHILD';
-
-    public const string FD_ENV = 'RIPHT_FORK_CHILD_FD';
-
-    public const string HANDLE_ENV = 'RIPHT_FORK_CHILD_HANDLE';
+    /**
+     * Re-exported for the fork transport: {@see ForkChild} reads the inherited socket
+     * handle from this env var. The fork-reserved vars are OWNED by {@see FactsBuilder}
+     * (which strips them when building `ReproducingFacts::$envVars`); re-exporting the
+     * handle here keeps `ForkChild`'s reference resolving through a one-way
+     * ForkCore→FactsBuilder dependency, with no cycle back into the builder.
+     */
+    public const string HANDLE_ENV = FactsBuilder::HANDLE_ENV;
 
     /**
      * Rebuild the far world from a decoded init array and run its `Runnable` under a
@@ -84,7 +85,7 @@ final class ForkCore
             $crossed[] = $rebuilt;
         }
 
-        $farEnv = $comproot(self::facts($init, $autoloadPath), $crossed === [] ? null : $crossed);
+        $farEnv = $comproot(FactsBuilder::build($init['config_snapshot'] ?? [], $autoloadPath), $crossed === [] ? null : $crossed);
 
         $runnableWire = $init['runnable_wire'] ?? [];
         $rebuilt = $registry->rehydrate($runnableWire);
@@ -101,51 +102,5 @@ final class ForkCore
         return $scope->parallel(
             [static fn (ContextContract $inner): mixed => $rebuilt($inner)],
         )[0];
-    }
-
-    /**
-     * Assemble `ReproducingFacts`: the reproducing fields derived LOCALLY (identical by
-     * construction in a fresh child of the same binary, and equally the live values on
-     * the in-process path), plus the config snapshot the parent captured and passed —
-     * the one field that crosses as data because it is disk-read and not covered by the
-     * seal-after-boot immutability.
-     *
-     * @param array{config_snapshot?: array<string, mixed>} $init
-     */
-    private static function facts(array $init, string $autoloadPath): ReproducingFacts
-    {
-        return new ReproducingFacts(
-            buildFingerprint: self::buildFingerprint(),
-            cwd: getcwd() ?: '',
-            env: self::localEnv(),
-            config: $init['config_snapshot'] ?? [],
-            appRoot: dirname($autoloadPath),
-            os: PHP_OS_FAMILY,
-            arch: php_uname('m'),
-        );
-    }
-
-    /** The runtime/build identity — the static prefix plus the loaded extension set. */
-    private static function buildFingerprint(): string
-    {
-        $extensions = get_loaded_extensions();
-        sort($extensions);
-
-        return hash('xxh128', PHP_VERSION . '|' . implode(',', $extensions));
-    }
-
-    /**
-     * The application environment with the fork-reserved transport vars removed, so a
-     * comproot cannot read them even here. On the in-process path they are simply absent,
-     * so the strip is a harmless no-op.
-     *
-     * @return array<string, string>
-     */
-    private static function localEnv(): array
-    {
-        $env = getenv();
-        unset($env[self::MARKER_ENV], $env[self::FD_ENV], $env[self::HANDLE_ENV]);
-
-        return $env;
     }
 }
