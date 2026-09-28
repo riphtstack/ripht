@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.5 (2026-09-28, both sides)
+# CONSOLE-SURFACE — v1.6 (2026-09-28, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -52,8 +52,14 @@ owner**. Changes after v1.0 are ratified by both sides.
 > `enterAltScreen`, `leaveAltScreen`. PHP no longer controls the terminal (§8). The handler renders with
 > the frame-1 brand or refuses; when a consumer supplies no brand, PHP sends `Brand::default()` (the Ripht
 > theme). PHP's session halves are `Session\SessionWire` (config/render encoder, inbound decoder).
-> **Owed before Phase 3 draws in-process** (§5.1, "Environment"): the handler must read no process
-> environment.
+> ~~**Owed before Phase 3 draws in-process** (§5.1, "Environment"): the handler must read no process
+> environment.~~ — superseded 2026-09-28: delivered in v1.6.
+
+> **v1.6 (2026-09-28, core + boundary signed):** **the handler reads no process environment.** The config frame
+> gains `env`, the raw values of an 11-name allowlist that PHP reads with `getenv()` on its own thread; the
+> handler resolves them once at open (`ripht_console::facts`). Every byte the handler writes to fd 1 survives
+> a non-blocking fd 1, because PHP may have set `O_NONBLOCK` on the shared open file description. A background
+> process is refused the terminal. Known limitation: an external signal still skips the restore (§5.1).
 
 Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -222,7 +228,7 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 
 | Direction | Body | When |
 |---|---|---|
-| PHP → handler | `{"v":1,"mode":"inline"\|"alt","brand":{…}}` | first frame, exactly once |
+| PHP → handler | `{"v":1,"mode":"inline"\|"alt","brand":{…},"env":{…}}` (v1.6 adds `env`) | first frame, exactly once |
 | handler → PHP | `{"v":1,"ready":true}` | once the terminal is taken; PHP sends nothing more until it reads this |
 | PHP → handler | `{"v":1,"elements":[…]}` (the §10 wire) | any number; the handler draws the newest |
 | handler → PHP | `{"v":1,"event":{"kind":"key",…}}` · `{"kind":"resize",…}` | per terminal event |
@@ -242,6 +248,23 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 - **Off-tty fails closed.** The handler checks that fd 0 and fd 1 are terminals before it writes a single
   terminal byte. In a serving worker fd 1 is the host's response transport, so the handler refuses
   `terminal_unavailable` and never writes there.
+- **[v1.6] Foreground only.** The handler also refuses `terminal_unavailable` unless this process is the
+  foreground process group of fd 0 and fd 1 (`tcgetpgrp` on those same descriptors). So a background job
+  (`ripht run x.php &`) can't take raw mode from the shell. A fork child is refused one step earlier:
+  the host gives it stdin=`/dev/null`. A process moved to the background mid-session (Ctrl-Z, then
+  `bg`) is Phase 5 signals scope.
+- **[v1.6] Environment.** `env` carries exactly `TERM`, `COLORTERM`, `COLORFGBG`, `NO_COLOR`, `CLICOLOR`,
+  `CLICOLOR_FORCE`, `COLUMNS`, `LC_ALL`, `LC_CTYPE`, `LANG` and `RIPHT_THEME`. Each is `null` (unset) or a
+  string of at most 256 bytes; a missing or extra name is `config_invalid`. `SessionWire::config` reads them
+  with `getenv()` and sends an over-long value as `null`. The handler resolves them once at open with the
+  same rules the environment-reading path uses: color depth, glyph set, background, and whether to color.
+  `COLUMNS` overrides the measured width. The color decision follows anstream 1.0.0's automatic precedence
+  (pinned exactly, sources cited in `facts.rs`) **except `CI`**, which is not on the list. On a terminal
+  whose `TERM` advertises no color, `CI` turns color on in anstream but not in a session.
+- **[v1.6] fd 1 may be non-blocking.** Every byte the handler writes to fd 1 — repaints, cursor, and the
+  alternate-screen enter and leave — goes through `ripht_terminal::TerminalOutput`. It resumes from the
+  byte offset and waits for writability, bounded at 1 s. A write that exceeds the bound ends the session
+  `terminal_failed` after restore.
 - **Frame cap:** 16 MiB of body (below the generic 64 MiB `Frame::MAX_BODY`). `SessionWire::render` refuses a
   larger render before sending it.
 - **A bad render frame is drawn as a red diagnostic;** the session keeps running.
@@ -253,12 +276,17 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 - **Host assumption:** a write to a peer that has closed returns `EPIPE`. That relies on the host process
   ignoring `SIGPIPE`, which every Rust `main` does from startup. A host that restores the default `SIGPIPE`
   disposition would be killed instead.
-- **Environment — owed before Phase 3 draws in-process:** today each draw measures the viewport through
+- **[v1.6] KNOWN LIMITATION: signals skip the restore.** `ripht run` installs no signal handlers, so an
+  external SIGINT or SIGTERM kills the process without running the handler's `Drop`, and the terminal
+  stays raw or on the alternate screen. The `Drop` guards cover return, error and panic, not signals.
+  Ctrl-C typed in raw mode is a key event and is unaffected. The fix is the owner's signals model (Phase 5).
+- ~~**Environment — owed before Phase 3 draws in-process:** today each draw measures the viewport through
   `Viewport::of`, which reads `COLUMNS`, `CI`, `COLORTERM`, `TERM`, `COLORFGBG` and `RIPHT_THEME` from the
   process environment (`terminal.rs:83,121`, `theme.rs:392-479`). In-process that runs on the handler
   thread while PHP may call `putenv()`, which is an unsynchronized `getenv`/`setenv` race. Fix: PHP resolves
   those facts and sends them in the config frame; the handler reads no environment and takes width from
-  the terminal device and resize events. This adds fields to the config frame, so it is a v1.6 contract change.
+  the terminal device and resize events. This adds fields to the config frame, so it is a v1.6 contract change.~~
+  — superseded 2026-09-28: delivered in v1.6 (the Environment bullet above).
 
 
 ## §6 — Capability and Context dependency (churn-proof)
@@ -375,3 +403,7 @@ are ratified by both sides, same loop that took `ripht-php`'s SURFACE to v1.6.
 removal of the four `Console` terminal-control methods. The owner ratified the removal; the Consumer side
 has no callers of them. The core worker (endpoint wiring) and the boundary review (source gate on the
 handler, `142a0b8`) signed.
+
+**v1.6 — 2026-09-28.** The config frame's `env` allowlist, facts resolved once at open with no environment read on the
+handler thread, the foreground rule, resilient fd-1 output, and the signals limitation stated. Core (E1-C5)
+and the boundary review signed the plan (`.roadmap/plan-console-e1.md`); the boundary source gate is pending.

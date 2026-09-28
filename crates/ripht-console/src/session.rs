@@ -30,7 +30,7 @@
 //! with the writer's whole closing drain bounded in time, and the socket is shut down for both
 //! directions, which is what lets PHP observe the close and ends the reader thread.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::Shutdown;
@@ -44,14 +44,15 @@ use std::time::{Duration, Instant};
 
 use anstyle::RgbColor;
 use ripht_terminal::{
-    AltScreen, TerminalEvent, TerminalInput, TerminalInputConfig, TerminalKeyCode,
-    TerminalKeyEventKind, TerminalKeyModifiers, TerminalNamedKey,
+    AltScreen, ForegroundStatus, TerminalEvent, TerminalInput, TerminalInputConfig,
+    TerminalKeyCode, TerminalKeyEventKind, TerminalKeyModifiers, TerminalNamedKey, TerminalOutput,
+    inspect_terminal,
 };
 use serde_json::{Map, Value, json};
 
 use crate::element::{Element, Tone};
+use crate::facts::{ENV_NAMES, EnvSnapshot, Facts};
 use crate::human;
-use crate::report::Stream;
 use crate::terminal::Viewport;
 use crate::theme::Brand;
 use crate::wire;
@@ -89,6 +90,9 @@ const CLOSING_DRAIN: Duration = Duration::from_secs(1);
 const MAX_GLYPH: usize = 32;
 const MAX_GLYPHS: usize = 256;
 
+/// The longest value one environment variable may carry in the config.
+const MAX_ENV_VALUE: usize = 256;
+
 /// The longest refusal `detail`, in bytes.
 const MAX_DETAIL: usize = 200;
 
@@ -102,12 +106,15 @@ pub enum Mode {
 }
 
 /// The session config PHP sends as its first frame.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     /// The screen the session draws on.
     pub mode: Mode,
     /// The brand every frame of this session renders with.
     pub brand: Brand,
+    /// The environment values the session's terminal facts resolve from, read by PHP on its own
+    /// thread. The handler never reads the process environment (see [`crate::facts`]).
+    pub env: EnvSnapshot,
 }
 
 /// Why a session ended other than by PHP closing it. The token is what PHP matches on.
@@ -181,8 +188,8 @@ pub trait SessionTerminal {
     /// Returns why the terminal cannot be taken; the session refuses `terminal_unavailable`.
     fn open(&mut self, mode: Mode) -> Result<(), String>;
 
-    /// The viewport to render the next frame into, measured now.
-    fn viewport(&self, brand: Brand) -> Viewport;
+    /// The terminal's width in columns, measured now, or `None` when it cannot be measured.
+    fn width(&self) -> Option<usize>;
 
     /// Replaces what the previous call drew with `rendered`.
     ///
@@ -275,6 +282,10 @@ fn serve<T: SessionTerminal>(
         Err(_) => return Ok(()),
     };
 
+    // Resolved once, at open: the facts are a snapshot of the environment PHP read, never re-read.
+    let facts = Facts::resolve(&config.env, true);
+    let brand = config.brand;
+
     terminal
         .open(config.mode)
         .map_err(|detail| Refusal::new(RefusalCode::TerminalUnavailable, detail))?;
@@ -305,7 +316,7 @@ fn serve<T: SessionTerminal>(
 
         if let Some(body) = latest {
             shown = elements_of(&body);
-            draw(terminal, &shown, config.brand)?;
+            draw(terminal, &shown, facts, brand)?;
         }
 
         if closed {
@@ -321,7 +332,7 @@ fn serve<T: SessionTerminal>(
 
         let resize = matches!(event, TerminalEvent::Resize(_));
         if resize && !shown.is_empty() {
-            draw(terminal, &shown, config.brand)?;
+            draw(terminal, &shown, facts, brand)?;
         }
 
         if let Some(event) = encode_event(&event) {
@@ -334,9 +345,11 @@ fn serve<T: SessionTerminal>(
 fn draw<T: SessionTerminal>(
     terminal: &mut T,
     elements: &[Element],
+    facts: Facts,
     brand: Brand,
 ) -> Result<(), Refusal> {
-    let rendered = human::render(elements, terminal.viewport(brand));
+    let viewport = Viewport::from_facts(facts, brand, terminal.width());
+    let rendered = human::render(elements, viewport);
 
     terminal
         .draw(&rendered)
@@ -636,9 +649,35 @@ pub fn decode_config(value: Value) -> Result<Config, String> {
         _ => return Err("config.mode must be \"inline\" or \"alt\"".to_string()),
     };
     let brand = decode_brand(take(&mut fields, "brand")?)?;
+    let env = decode_env(take(&mut fields, "env")?)?;
     finish(fields, "config")?;
 
-    Ok(Config { mode, brand })
+    Ok(Config { mode, brand, env })
+}
+
+/// Decodes `config.env`: exactly the names in [`ENV_NAMES`], each `null` or a string of at most 256
+/// bytes. Errors name only the known variable, never a value or an extra key.
+fn decode_env(value: Value) -> Result<EnvSnapshot, String> {
+    let mut env = object(value, "config.env")?;
+    let mut values = BTreeMap::new();
+
+    for name in ENV_NAMES {
+        let value = match take(&mut env, name)? {
+            Value::Null => None,
+            Value::String(text) if text.len() <= MAX_ENV_VALUE => Some(text),
+            _ => {
+                return Err(format!(
+                    "config.env.{name} must be null or a string of at most {MAX_ENV_VALUE} bytes"
+                ));
+            }
+        };
+        values.insert(name, value);
+    }
+    finish(env, "config.env")?;
+
+    Ok(EnvSnapshot::from_lookup(|name| {
+        values.remove(name).flatten()
+    }))
 }
 
 /// Decodes a brand in the shape of PHP `Ripht\Console\Theme\Brand`: `{accent: {dark, light}, marks}`,
@@ -839,10 +878,14 @@ fn first_change(previous: &[String], next: &[&str]) -> usize {
 ///
 /// Field order is the teardown order. `alt` drops before `input`, so the alternate screen is left before
 /// raw mode (owned by the input session) is restored.
+///
+/// Every byte goes out through [`TerminalOutput`], never a plain `write_all`: fd 1's open file
+/// description is shared with PHP, which may have set it non-blocking, and a repaint or a restoring
+/// sequence cut short by `WouldBlock` would corrupt the screen or strand the terminal.
 struct Tty {
     alt: Option<AltScreen>,
     input: Option<TerminalInput>,
-    screen: console::Term,
+    output: TerminalOutput,
     cursor_hidden: bool,
     lines: Vec<String>,
 }
@@ -852,19 +895,23 @@ impl Tty {
         Self {
             alt: None,
             input: None,
-            screen: console::Term::stdout(),
+            output: TerminalOutput::default(),
             cursor_hidden: false,
             lines: Vec::new(),
         }
     }
+}
 
-    fn repaint(&self, rewind: usize, bytes: &str) -> io::Result<()> {
-        if rewind > 0 {
-            self.screen.move_cursor_up(rewind)?;
+/// Refuses a process that isn't in its terminal's foreground: a background job (`ripht run x.php &`)
+/// must not take raw mode away from the shell that owns the terminal. An unmeasurable status refuses
+/// too.
+fn require_foreground(status: Option<ForegroundStatus>) -> Result<(), String> {
+    match status {
+        Some(ForegroundStatus::Foreground { .. }) => Ok(()),
+        Some(ForegroundStatus::Background { .. }) => {
+            Err("the process is not in its terminal's foreground".to_string())
         }
-        self.screen.clear_to_end_of_screen()?;
-        self.screen.write_str(bytes)?;
-        self.screen.flush()
+        _ => Err("the terminal's foreground process group cannot be measured".to_string()),
     }
 }
 
@@ -875,6 +922,9 @@ impl SessionTerminal for Tty {
         if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
             return Err("stdin and stdout must both be terminals".to_string());
         }
+        // The same two descriptors the session reads and draws on, not a controlling-terminal lookup.
+        require_foreground(inspect_terminal(io::stdin(), None, None, false).foreground())?;
+        require_foreground(inspect_terminal(io::stdout(), None, None, false).foreground())?;
 
         let input = TerminalInput::open(TerminalInputConfig::default(), io::stdout())
             .map_err(|error| format!("terminal input: {error}"))?;
@@ -883,12 +933,12 @@ impl SessionTerminal for Tty {
         if mode == Mode::Alt {
             let alt = AltScreen::enter().map_err(|error| format!("alternate screen: {error}"))?;
             self.alt = Some(alt);
-            self.screen
+            self.output
                 .clear_screen()
                 .map_err(|error| error.to_string())?;
         }
 
-        self.screen
+        self.output
             .hide_cursor()
             .map_err(|error| error.to_string())?;
         self.cursor_hidden = true;
@@ -896,8 +946,11 @@ impl SessionTerminal for Tty {
         Ok(())
     }
 
-    fn viewport(&self, brand: Brand) -> Viewport {
-        Viewport::of(Stream::Answer, brand, Some("RIPHT_THEME"))
+    /// Measured on fd 1 with no environment policy: every environment input is `None`.
+    fn width(&self) -> Option<usize> {
+        inspect_terminal(io::stdout(), None, None, false)
+            .size()
+            .map(|size| usize::from(size.columns()))
     }
 
     /// Rewrites from the first changed line down. Raw mode turns off the terminal's newline translation,
@@ -912,7 +965,8 @@ impl SessionTerminal for Tty {
             bytes.push_str("\r\n");
         }
 
-        self.repaint(self.lines.len() - keep, &bytes)
+        self.output
+            .repaint(self.lines.len() - keep, &bytes)
             .map_err(|error| error.to_string())?;
         self.lines = next.into_iter().map(str::to_string).collect();
 
@@ -933,7 +987,7 @@ impl Drop for Tty {
     /// Shows the cursor only if `open` hid it, so a session that never took the terminal writes nothing.
     fn drop(&mut self) {
         if self.cursor_hidden {
-            let _ = self.screen.show_cursor();
+            let _ = self.output.show_cursor();
         }
     }
 }
@@ -942,10 +996,9 @@ impl Drop for Tty {
 mod tests {
     use std::sync::mpsc::RecvTimeoutError;
 
-    use ripht_terminal::{TerminalKeyEvent, TerminalKeyEventState, TerminalSize};
+    use ripht_terminal::{ProcessGroupId, TerminalKeyEvent, TerminalKeyEventState, TerminalSize};
 
     use super::*;
-    use crate::theme::{Depth, Glyphs, Ground, Theme};
 
     type Log = Arc<Mutex<Vec<String>>>;
     type Outcome = thread::Result<Result<(), Refusal>>;
@@ -986,12 +1039,8 @@ mod tests {
             Ok(())
         }
 
-        fn viewport(&self, brand: Brand) -> Viewport {
-            Viewport {
-                theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, brand),
-                color: false,
-                width: Some(80),
-            }
+        fn width(&self) -> Option<usize> {
+            Some(80)
         }
 
         fn draw(&mut self, rendered: &str) -> Result<(), String> {
@@ -1101,8 +1150,22 @@ mod tests {
         })
     }
 
+    /// Every allowlisted name, unset except the given ones.
+    fn env(pairs: &[(&str, &str)]) -> Value {
+        let mut env = serde_json::Map::new();
+        for name in ENV_NAMES {
+            let value = pairs
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| *value);
+            env.insert(name.to_string(), json!(value));
+        }
+        Value::Object(env)
+    }
+
+    /// A colorless, ascii terminal, so drawn text is plain and predictable.
     fn config(mode: &str) -> Value {
-        json!({"v": 1, "mode": mode, "brand": brand()})
+        json!({"v": 1, "mode": mode, "brand": brand(), "env": env(&[("TERM", "dumb"), ("LANG", "C")])})
     }
 
     fn render(text: &str) -> Value {
@@ -1392,6 +1455,98 @@ mod tests {
 
         assert_eq!(config.mode, Mode::Inline);
         assert_eq!(config.brand, Brand::default());
+    }
+
+    // E1-T1
+    #[test]
+    fn the_session_draw_path_reads_no_environment() {
+        let source = include_str!("session.rs");
+        let handler = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("the handler source precedes its tests");
+
+        for forbidden in [
+            "env::var",
+            "var_os",
+            "Viewport::of",
+            "Theme::detect",
+            "AutoStream",
+            "anstyle_query",
+        ] {
+            assert!(
+                !handler.contains(forbidden),
+                "the handler reaches `{forbidden}`"
+            );
+        }
+        assert!(
+            handler.contains("Viewport::from_facts"),
+            "the handler draws through the snapshot path"
+        );
+    }
+
+    // E1-T2 (session half; `facts::tests` covers the resolution)
+    #[test]
+    fn config_env_facts_reach_the_drawn_frame() {
+        let log = Log::default();
+        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+
+        let colorful = env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]);
+        php.send(&json!({"v": 1, "mode": "inline", "brand": brand(), "env": colorful}));
+        php.receive();
+        php.send(&render("done"));
+        php.close();
+        php.receive();
+        finished(&outcome).unwrap().unwrap();
+
+        let drawn = &draws(&log)[0];
+        assert!(
+            drawn.contains('\u{2714}'),
+            "unicode glyph from LANG: {drawn:?}"
+        );
+        assert!(drawn.contains("\u{1b}["), "color from TERM: {drawn:?}");
+    }
+
+    // E1-T3
+    #[test]
+    fn an_env_map_that_is_not_exactly_the_allowlist_is_refused() {
+        let mut extra = config("inline");
+        extra["env"]["SECRET_EXTRA_NAME"] = json!("x");
+        let mut missing = config("inline");
+        missing["env"].as_object_mut().unwrap().remove("LANG");
+        let mut long = config("inline");
+        long["env"]["TERM"] = json!("SECRET_VALUE_".repeat(30));
+
+        let details: Vec<String> = [extra, missing, long]
+            .into_iter()
+            .map(|value| decode_config(value).expect_err("refused"))
+            .collect();
+
+        assert_eq!(details[0], "unknown field in config.env");
+        assert_eq!(details[1], "missing field: LANG");
+        assert!(details[2].starts_with("config.env.TERM must be null or a string"));
+        assert!(details.iter().all(|detail| !detail.contains("SECRET")));
+    }
+
+    // E1-T5
+    #[test]
+    fn a_background_process_is_refused_the_terminal() {
+        let own = ProcessGroupId::new(100).unwrap();
+        let shell = ProcessGroupId::new(200).unwrap();
+
+        assert_eq!(
+            require_foreground(Some(ForegroundStatus::Foreground { process_group: own })),
+            Ok(())
+        );
+        assert!(
+            require_foreground(Some(ForegroundStatus::Background {
+                process_group: own,
+                foreground_process_group: shell,
+            }))
+            .is_err()
+        );
+        assert!(require_foreground(Some(ForegroundStatus::Unavailable)).is_err());
+        assert!(require_foreground(None).is_err());
     }
 
     // T14

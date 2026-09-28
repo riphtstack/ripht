@@ -397,7 +397,7 @@ fn detect_depth() -> Depth {
 /// The rungs, determined from what the terminal reports. Separated from reading
 /// the environment so it is tested by passing values rather than by mutating
 /// the process environment, which races the C library that reads it too.
-fn depth_from(
+pub(crate) fn depth_from(
     supports_color: bool,
     forced: bool,
     colorterm: Option<OsString>,
@@ -444,7 +444,7 @@ fn detect_ground(ground_override: Option<&str>) -> Ground {
     )
 }
 
-fn ground_from(declared: Option<OsString>, colorfgbg: Option<OsString>) -> Ground {
+pub(crate) fn ground_from(declared: Option<OsString>, colorfgbg: Option<OsString>) -> Ground {
     if let Some(declared) = declared {
         let declared = declared.to_string_lossy().trim().to_ascii_lowercase();
 
@@ -474,11 +474,17 @@ fn ground_from(declared: Option<OsString>, colorfgbg: Option<OsString>) -> Groun
 }
 
 fn detect_glyphs() -> Glyphs {
-    let declared = ["LC_ALL", "LC_CTYPE", "LANG"]
-        .iter()
-        .filter_map(std::env::var_os)
-        .map(|value| value.to_string_lossy().into_owned())
-        .find(|value| !value.is_empty());
+    glyphs_from(
+        ["LC_ALL", "LC_CTYPE", "LANG"]
+            .iter()
+            .map(|name| std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())),
+    )
+}
+
+/// The glyph set a locale declares: the first non-empty of `LC_ALL`, `LC_CTYPE`, `LANG`, in that
+/// order. Split from reading the environment so a caller can supply the values it already holds.
+pub(crate) fn glyphs_from(locale: impl IntoIterator<Item = Option<String>>) -> Glyphs {
+    let declared = locale.into_iter().flatten().find(|value| !value.is_empty());
 
     match declared {
         Some(value) if value.to_ascii_uppercase().contains("UTF") => Glyphs::Unicode,

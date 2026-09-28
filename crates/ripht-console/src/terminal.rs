@@ -12,6 +12,7 @@
 use anstyle::Style;
 use ripht_terminal::{TerminalFacts, inspect_terminal};
 
+use crate::facts::Facts;
 use crate::report::Stream;
 use crate::theme::{Brand, Theme};
 
@@ -42,6 +43,18 @@ impl Viewport {
             theme: Theme::detect(brand, ground_override),
             color: color_enabled(stream),
             width: width_of(stream),
+        }
+    }
+
+    /// The viewport for a terminal whose facts were resolved ahead of time — no environment is read.
+    ///
+    /// `device_width` is the terminal's measured column count; a declared `COLUMNS` in `facts` wins over
+    /// it, the same precedence as [`width_of`].
+    pub fn from_facts(facts: Facts, brand: Brand, device_width: Option<usize>) -> Self {
+        Self {
+            theme: Theme::new(facts.depth, facts.glyphs, facts.ground, brand),
+            color: facts.color,
+            width: facts.columns.or(device_width),
         }
     }
 
@@ -84,7 +97,7 @@ fn declared_width() -> Option<usize> {
 }
 
 /// Split from its environment so the parsing is provable without setting a variable other threads read.
-fn width_from(declared: Option<&std::ffi::OsStr>) -> Option<usize> {
+pub(crate) fn width_from(declared: Option<&std::ffi::OsStr>) -> Option<usize> {
     declared?
         .to_str()?
         .trim()

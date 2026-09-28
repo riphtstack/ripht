@@ -12,9 +12,11 @@ keywords = ["terminal", "cli", "theme", "console", "ripht"]
 categories = ["command-line-interface"]
 
 [dependencies]
-anstream.workspace = true
+# Pinned exactly: `facts::color_from` copies anstream's color precedence and cites these sources.
+# A version bump shows up here, next to that reason. Re-check `facts.rs` against the new source.
+anstream = "=1.0.0"
 anstyle.workspace = true
-anstyle-query.workspace = true
+anstyle-query = "=1.1.5"
 console.workspace = true
 ripht-terminal.workspace = true
 serde_json.workspace = true

@@ -22,7 +22,7 @@ use Ripht\Console\Theme\Swatch;
  * (`[u32-BE len][body]`) is the transport's job; every method here deals in one JSON body.
  *
  * ```text
- * PHP -> config    {"v":1,"mode":"inline"|"alt","brand":{…}}     config()
+ * PHP -> config    {"v":1,"mode":…,"brand":{…},"env":{…}}        config()
  * PHP <- ready     {"v":1,"ready":true}                          decode() -> Ready
  * PHP -> render …  {"v":1,"elements":[…]}                        render()
  * PHP <- event …   {"v":1,"event":{"kind":"key"|"resize",…}}     decode() -> TerminalEvent
@@ -41,8 +41,42 @@ final class SessionWire
     /** The largest body the handler accepts, in bytes; a larger render is refused before sending. */
     public const int MAX_FRAME = 16 * 1024 * 1024;
 
-    /** The body of the config frame, the first frame PHP sends on a session. */
-    public static function config(SessionMode $mode, Brand $brand): string
+    /**
+     * The environment variables the handler decides terminal facts from, in the order `config.env`
+     * carries them. Mirrors Rust `facts::ENV_NAMES`; the handler refuses a missing or extra name. `CI`
+     * is deliberately absent there too: the handler leaves color off for a colorless `TERM` even under a
+     * CI runner, where anstream would turn it on.
+     *
+     * @var list<non-empty-string>
+     */
+    public const array ENV_NAMES = [
+        'TERM',
+        'COLORTERM',
+        'COLORFGBG',
+        'NO_COLOR',
+        'CLICOLOR',
+        'CLICOLOR_FORCE',
+        'COLUMNS',
+        'LC_ALL',
+        'LC_CTYPE',
+        'LANG',
+        'RIPHT_THEME',
+    ];
+
+    /**
+     * The longest environment value sent, in bytes. The handler refuses a longer one, and none of
+     * {@see self::ENV_NAMES} has a meaningful value that long, so a longer value is sent as unset.
+     */
+    private const int MAX_ENV_VALUE = 256;
+
+    /**
+     * The body of the config frame, the first frame PHP sends on a session. The environment is read
+     * here, on PHP's own thread, because the handler never reads the process environment itself.
+     *
+     * @param array<string, ?string>|null $env every name in {@see self::ENV_NAMES} and no other, `null`
+     *                                         meaning unset; omitted, the process environment is read
+     */
+    public static function config(SessionMode $mode, Brand $brand, ?array $env = null): string
     {
         return json_encode([
             'v' => self::VERSION,
@@ -64,6 +98,7 @@ final class SessionWire
                     'cursor' => self::glyph($brand->marks->cursor),
                 ],
             ],
+            'env' => self::env($env),
         ], JSON_THROW_ON_ERROR);
     }
 
@@ -107,6 +142,51 @@ final class SessionWire
         self::finish($fields, 'frame');
 
         return $decoded;
+    }
+
+    /**
+     * `config.env`, keyed in {@see self::ENV_NAMES} order. A caller-supplied set with a missing or extra
+     * name is a caller bug, refused naming only the missing {@see self::ENV_NAMES} entries, never a key
+     * or value the caller supplied.
+     *
+     * @param array<string, ?string>|null $env
+     * @return array<string, ?string>
+     */
+    private static function env(?array $env): array
+    {
+        if ($env === null) {
+            $env = [];
+            foreach (self::ENV_NAMES as $name) {
+                $value = getenv($name);
+                $env[$name] = $value === false ? null : $value;
+            }
+        }
+
+        $missing = array_diff(self::ENV_NAMES, array_keys($env));
+        if ($missing !== []) {
+            throw new \InvalidArgumentException('env is missing ' . implode(', ', $missing));
+        }
+        if (count($env) !== count(self::ENV_NAMES)) {
+            throw new \InvalidArgumentException('env holds a name outside SessionWire::ENV_NAMES');
+        }
+
+        $sent = [];
+        foreach (self::ENV_NAMES as $name) {
+            $value = $env[$name];
+            $sent[$name] = $value !== null && self::sendable($value) ? $value : null;
+        }
+
+        return $sent;
+    }
+
+    /**
+     * Whether an environment value can travel: at most {@see self::MAX_ENV_VALUE} bytes, and valid UTF-8,
+     * because the frame is JSON and the handler reads strings. A value failing either is sent as unset;
+     * refusing it instead would stop a session from opening over a locale variable nobody can read.
+     */
+    private static function sendable(string $value): bool
+    {
+        return strlen($value) <= self::MAX_ENV_VALUE && preg_match('//u', $value) === 1;
     }
 
     /** @return array{rule: array{rgb: int, indexed: int}, mark: array{rgb: int, indexed: int}, accent: array{rgb: int, indexed: int}} */

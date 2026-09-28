@@ -70,5 +70,18 @@
         "ascii": "_"
       }
     }
+  },
+  "env": {
+    "TERM": "xterm-256color",
+    "COLORTERM": null,
+    "COLORFGBG": null,
+    "NO_COLOR": null,
+    "CLICOLOR": null,
+    "CLICOLOR_FORCE": null,
+    "COLUMNS": null,
+    "LC_ALL": null,
+    "LC_CTYPE": null,
+    "LANG": null,
+    "RIPHT_THEME": null
   }
 }

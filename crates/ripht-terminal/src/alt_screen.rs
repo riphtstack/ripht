@@ -82,7 +82,7 @@ impl AltScreen {
     /// Returns a typed ownership, poison, or backend error.
     pub fn enter() -> Result<Self, TerminalControlError> {
         let lease = AltScreenLease::acquire()?;
-        write_enter(&mut io::stdout())?;
+        emit(write_enter)?;
 
         Ok(Self {
             lease,
@@ -104,7 +104,7 @@ impl AltScreen {
     /// Returns the terminal-control error when leaving fails.
     pub fn leave(&mut self) -> Result<(), TerminalControlError> {
         if self.active {
-            write_leave(&mut io::stdout())?;
+            emit(write_leave)?;
             self.active = false;
         }
 
@@ -118,7 +118,7 @@ impl AltScreen {
     /// Returns the terminal-control error when re-entry fails.
     pub fn reenter(&mut self) -> Result<(), TerminalControlError> {
         if !self.active {
-            write_enter(&mut io::stdout())?;
+            emit(write_enter)?;
             self.active = true;
         }
 
@@ -131,6 +131,25 @@ impl Drop for AltScreen {
         if self.leave().is_err() {
             self.lease.poison();
         }
+    }
+}
+
+/// Sends one sequence to standard output. On Unix it goes through [`crate::TerminalOutput`], so a
+/// non-blocking fd 1 under backpressure still gets every byte — a leave that failed there would poison
+/// the lease and strand the terminal on the alternate screen.
+fn emit(sequence: fn(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    sequence(&mut bytes)?;
+
+    #[cfg(unix)]
+    {
+        crate::TerminalOutput::default().write_all(&bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut stdout = io::stdout();
+        stdout.write_all(&bytes)?;
+        stdout.flush()
     }
 }
 

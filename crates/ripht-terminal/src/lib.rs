@@ -17,6 +17,8 @@ mod event;
 mod facts;
 mod feed;
 mod input;
+#[cfg(unix)]
+mod output;
 mod raw_mode;
 mod sys;
 
@@ -35,4 +37,6 @@ pub use input::{
     KeyboardEnhancementFlags, TerminalInput, TerminalInputConfig, TerminalInputError,
     TerminalInputModes, TerminalInputState, UnsupportedInputMode,
 };
+#[cfg(unix)]
+pub use output::{DRAIN_BOUND, TerminalOutput};
 pub use raw_mode::{RawMode, TerminalControlError};

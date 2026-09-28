@@ -6,9 +6,11 @@ declare(strict_types=1);
  * SESSION WIRE — the PHP half of the console session protocol, checked against the Rust handler.
  *
  * The config body is compared, decoded, against the fixture the Rust handler's own tests decode, so a
- * drift on either side fails here. Inbound bodies are decoded into their objects, malformed ones must
- * throw a ConsoleFault whose message never echoes frame content, and an oversized render is refused
- * before it would reach the transport. No natives, no terminal.
+ * drift on either side fails here. Its env object holds exactly SessionWire::ENV_NAMES, a caller's bad
+ * env set throws without echoing it, and an over-long value is sent as unset. Inbound bodies are
+ * decoded into their objects, malformed ones must throw a ConsoleFault whose message never echoes frame
+ * content, and an oversized render is refused before it would reach the transport. No natives, no
+ * terminal.
  *
  * Run: ~/.ripht/php/bin/php php/tests/session_wire.php
  */
@@ -49,10 +51,70 @@ $refuses = static function (string $body, string $label) use ($check): void {
 
 $fixture = file_get_contents(__DIR__ . '/../../../crates/ripht-console/tests/fixtures/session-config.json');
 $check($fixture !== false, 'the Rust session-config fixture is readable');
+/** The fixture's environment: `TERM` set, every other name unset. */
+$fixtureEnv = array_fill_keys(SessionWire::ENV_NAMES, null);
+$fixtureEnv['TERM'] = 'xterm-256color';
 $check(
     json_decode((string) $fixture, true, 512, JSON_THROW_ON_ERROR)
-        === json_decode(SessionWire::config(SessionMode::Inline, Brand::default()), true, 512, JSON_THROW_ON_ERROR),
-    'config(Inline, Brand::default()) matches the Rust fixture 1:1',
+        === json_decode(
+            SessionWire::config(SessionMode::Inline, Brand::default(), $fixtureEnv),
+            true,
+            512,
+            JSON_THROW_ON_ERROR,
+        ),
+    'config(Inline, Brand::default(), fixture env) matches the Rust fixture 1:1',
+);
+
+$processEnv = json_decode(SessionWire::config(SessionMode::Inline, Brand::default()), true, 512, JSON_THROW_ON_ERROR);
+$check(
+    is_array($processEnv) && is_array($processEnv['env'] ?? null)
+        && array_keys($processEnv['env']) === SessionWire::ENV_NAMES
+        && array_all($processEnv['env'], static fn (mixed $value): bool => $value === null || is_string($value)),
+    'config() without env reads every ENV_NAMES name, in order, as null or a string',
+);
+
+/** Every bad env carries the word `sentinel`; the refusal must never repeat it. */
+$missingEnv = array_fill_keys(SessionWire::ENV_NAMES, 'sentinel_value');
+unset($missingEnv['LANG']);
+$badEnvs = [
+    'an env missing a name' => $missingEnv,
+    'an env with an extra name' => [
+        ...array_fill_keys(SessionWire::ENV_NAMES, 'sentinel_value'),
+        'SENTINEL_KEY' => 'sentinel_value',
+    ],
+];
+foreach ($badEnvs as $label => $badEnv) {
+    try {
+        SessionWire::config(SessionMode::Inline, Brand::default(), $badEnv);
+        $check(false, "{$label}: throws InvalidArgumentException");
+    } catch (\InvalidArgumentException $fault) {
+        $check(!str_contains($fault->getMessage(), 'sentinel'), "{$label}: reason does not echo the env");
+    }
+}
+
+$longEnv = [...$fixtureEnv, 'LANG' => str_repeat('x', 300)];
+$long = json_decode(
+    SessionWire::config(SessionMode::Inline, Brand::default(), $longEnv),
+    true,
+    512,
+    JSON_THROW_ON_ERROR,
+);
+$check(
+    is_array($long) && is_array($long['env'] ?? null)
+        && $long['env']['LANG'] === null && $long['env']['TERM'] === 'xterm-256color',
+    'a 300-byte env value is sent as null',
+);
+
+$badBytesEnv = [...$fixtureEnv, 'LANG' => "en_US.\xff\xfe"];
+$badBytes = json_decode(
+    SessionWire::config(SessionMode::Inline, Brand::default(), $badBytesEnv),
+    true,
+    512,
+    JSON_THROW_ON_ERROR,
+);
+$check(
+    is_array($badBytes) && is_array($badBytes['env'] ?? null) && $badBytes['env']['LANG'] === null,
+    'an env value that is not UTF-8 is sent as null instead of failing the config',
 );
 
 $alt = json_decode(SessionWire::config(SessionMode::Alt, Brand::default()), true, 512, JSON_THROW_ON_ERROR);
