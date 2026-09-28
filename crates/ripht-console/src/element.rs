@@ -245,6 +245,18 @@ pub enum Element {
         /// An optional next step (often a command to run).
         hint: Option<String>,
     },
+    /// An animated spinner: a message and a monotonic frame counter.
+    ///
+    /// The first of the interactive-widget variants. The caller (a PHP prompt over the reactor)
+    /// supplies only reified state — a message and a `frame` number it bumps on a frame clock; the
+    /// engine owns the frame glyph set and renders `frames[frame % frames.len()]`, so the animation
+    /// glyphs and their ASCII fallback never leave Rust.
+    Spinner {
+        /// What the spinner is waiting on.
+        message: String,
+        /// A monotonic frame counter; the engine renders it modulo the frame-set length.
+        frame: usize,
+    },
 }
 
 impl Element {
@@ -286,6 +298,14 @@ impl Element {
     /// A subordinate body line.
     pub fn child(text: impl Into<Text>) -> Self {
         Self::Child { text: text.into() }
+    }
+
+    /// A spinner at a given frame — the message and a monotonic frame counter.
+    pub fn spinner(message: impl Into<String>, frame: usize) -> Self {
+        Self::Spinner {
+            message: flattened(message.into()),
+            frame,
+        }
     }
 
     /// A plain separator.
@@ -419,6 +439,10 @@ impl Element {
                 tone,
                 text: flattened(body),
                 hint: hint.map(flattened),
+            },
+            Self::Spinner { message, frame } => Self::Spinner {
+                message: flattened(message),
+                frame,
             },
         }
     }

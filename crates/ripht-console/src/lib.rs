@@ -37,6 +37,7 @@ pub mod schema;
 pub mod surface;
 pub mod terminal;
 pub mod theme;
+mod widget;
 
 use crate::report::{Detail, Report};
 use crate::schema::Schema;

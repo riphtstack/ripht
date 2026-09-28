@@ -225,6 +225,9 @@ fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
         Element::Message { tone, text, hint } => {
             write_message(out, *tone, text, hint.as_deref(), viewport);
         }
+        Element::Spinner { message, frame } => {
+            crate::widget::render_spinner(out, message, *frame, viewport);
+        }
     }
 }
 
