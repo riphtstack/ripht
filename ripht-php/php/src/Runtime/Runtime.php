@@ -31,6 +31,16 @@ use Ripht\Registry;
  * The comproot never reads it — it is absent from `ReproducingFacts` — so it is threaded
  * onto the context and crossed beside `config_snapshot` in the fork init frame purely so
  * a fork child's future traces can redact too.
+ *
+ * `onTeardownFault` is the DUAL of `onScopeDerived`: a Runtime-level diagnostic sink,
+ * wired here and threaded onto the root context (inherited immutably down the whole tree,
+ * exactly like `onScopeDerived`). It receives the faulting scope's `spl_object_id` (an int
+ * discriminator, dual to {@see \Ripht\Progress}'s `$source`, NOT the live mid-teardown scope)
+ * and the teardown hook's swallowed fault as a recorded-value {@see \Ripht\Outcome\FaultSnapshot}
+ * (args-dropped, never the live throwable), so {@see Context::reap} records the fault instead of
+ * dropping it silently. It is observability only — teardown still attempts and completes every
+ * `onReap` hook, never rethrows, and the sink must record-and-return promptly (no block; see
+ * SURFACE.md).
  */
 final class Runtime implements RuntimeContract
 {
@@ -43,6 +53,7 @@ final class Runtime implements RuntimeContract
         private readonly bool $deterministic = false,
         private readonly ?Registry $registry = null,
         private readonly ?\Closure $onScopeDerived = null,
+        private readonly ?\Closure $onTeardownFault = null,
         private readonly ?string $comprootClass = null,
         private readonly array $configSnapshot = [],
         private readonly array $secretKeys = [],
@@ -63,6 +74,7 @@ final class Runtime implements RuntimeContract
             null,
             $this->registry,
             $this->onScopeDerived,
+            $this->onTeardownFault,
             $this->comprootClass,
             $this->configSnapshot,
             $this->secretKeys,

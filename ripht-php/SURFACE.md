@@ -82,10 +82,29 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
 - `Runtime::run(callable(Context $root): mixed $main): mixed` — boot the scheduler, make the root
   Context, run `$main` as the root fiber, drive to completion. A deterministic construction (virtual
   time + controllable ordering) exists for reproducible tests.
-- `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null)`
-  — `$registry` is the process-crossing allowlist for `runProcess` (core input, seeded to the root
-  Context, inherited immutable); `$onScopeDerived` is the consumer's `(Context $parent, Context $child)`
-  sink for scope-derivation tracing, fired on every `withCarried`.
+- `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
+  ?\Closure $onTeardownFault = null)` — `$registry` is the process-crossing allowlist for `runProcess`
+  (core input, seeded to the root Context, inherited immutable); `$onScopeDerived` is the consumer's
+  `(Context $parent, Context $child)` sink for scope-derivation tracing, fired on every `withCarried`;
+  `$onTeardownFault` is its DUAL — an `(int $scope, FaultSnapshot $fault, Completion $completion)`
+  diagnostic sink, seeded to the root and inherited immutable down the whole tree, that RECEIVES a
+  teardown hook's swallowed fault (see `onReap`). Observability only: it never changes teardown control
+  flow — every hook still runs and nothing is rethrown. **`onTeardownFault` MUST record-and-return
+  promptly; it must not block, park, yield, or perform blocking IO — teardown correctness depends on it**
+  (a blocking sink wedges the LIFO release of every remaining resource in the chain; ripht cannot force
+  non-blocking inside a consumer Closure, so this is a contract, not an enforced guard). `$fault` is a
+  recorded VALUE — `Ripht\Outcome\FaultSnapshot` (`$class`, `$message`, `$frames`), never the live
+  `\Throwable`: its frames come from the same `Threw::framesFrom` field-selection that DROPS argument
+  values, so a sink that logs/stores it cannot re-expose the secrets/PII the crossing dropped. `$scope`
+  is the faulting scope's `spl_object_id` — an int DISCRIMINATOR to correlate/group faults, dual to
+  `Progress`'s `$source`, NOT the live scope (which is mid-teardown and half-torn-down; handing it out
+  would let a consumer act on a destroying object). Like `Progress.source`, `spl_object_id` is recycled
+  on free, so `$scope` is unique only among CONCURRENTLY-LIVE scopes — correlate within the teardown
+  event, never as a stable global id. A diagnostic needing richer scope context (carried env, deadline,
+  tree position) PROJECTS those into `FaultSnapshot` as values at the catch — never receives the live
+  scope. A throw FROM the sink is contained and dropped — the one acceptable drop (completing teardown
+  outranks reporting a bug in the reporter, and there is no third level to escalate to). Null sink =
+  the original silent-swallow behavior.
 - **Work-callable signature (pinned):** `spawn`/`parallel` invoke work as **`$work($childContext)`** —
   the child Context is PASSED (authority-by-parameter at the spawn boundary; work never closes over it).
 - `Context`:
@@ -94,7 +113,11 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     raw completions positional, cancelled backfilled, **never throws**; optional bounded concurrency.
   - `child(): Context` · `withDeadline(float): Context` (min-only) · `cancel()` · `cancelled(): bool` ·
     `remaining(): float`.
-  - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`.
+  - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
+    always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
+    now RECORDED to the Runtime's `onTeardownFault` sink instead of being silently dropped (was: lost
+    at the mechanism level). Recording is observability only — it never alters teardown ordering or
+    completion, and with no sink wired the throw is still swallowed exactly as before.
   - Scope carry (hierarchical, subtree-scoped, OPAQUE): `carried(): mixed` — the value carried on this
     scope, resolved from the nearest ancestor that set one (null if none) · `withCarried(mixed): Context`
     — derive a child scope carrying a replacement value (shadows this scope for its subtree only; this

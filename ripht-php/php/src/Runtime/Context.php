@@ -16,6 +16,7 @@ use Ripht\Native\ReactorFault;
 use Ripht\Outcome\Cancelled;
 use Ripht\Outcome\CancelCause;
 use Ripht\Outcome\Completed;
+use Ripht\Outcome\FaultSnapshot;
 use Ripht\Outcome\HostFault;
 use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
@@ -101,6 +102,15 @@ final class Context implements ContextContract
      * @param list<string> $secretKeys the config keys whose values are secret — carried
      *        beside `configSnapshot` for redaction, never read by the comproot (it is not
      *        a `ReproducingFacts` field)
+     * @param ?\Closure(int, FaultSnapshot, Completion): void $onTeardownFault the Runtime-level
+     *        diagnostic sink for a teardown hook's swallowed fault — copied into every child like
+     *        `onScopeDerived`, so a deep child's teardown fault reaches the same sink. It receives
+     *        the faulting scope's `spl_object_id` (an int DISCRIMINATOR to correlate faults, dual to
+     *        {@see Progress}'s `$source` — NOT the live scope, which is mid-teardown and half-torn-down;
+     *        handing it out would let a consumer act on a destroying scope), the RECORDED-VALUE
+     *        {@see FaultSnapshot} (args-dropped, never the live throwable), and the completion being
+     *        reaped. Observability only: {@see reap} never rethrows, and the sink must record-and-return
+     *        promptly (see SURFACE.md: no block/park).
      */
     public function __construct(
         private readonly Scheduler $scheduler,
@@ -108,6 +118,7 @@ final class Context implements ContextContract
         private readonly ?int $deadlineAt = null,
         private readonly ?Registry $registry = null,
         private readonly ?\Closure $onScopeDerived = null,
+        private readonly ?\Closure $onTeardownFault = null,
         private readonly ?string $comprootClass = null,
         private readonly array $configSnapshot = [],
         private readonly array $secretKeys = [],
@@ -203,6 +214,7 @@ final class Context implements ContextContract
             $min,
             $this->registry,
             $this->onScopeDerived,
+            $this->onTeardownFault,
             $this->comprootClass,
             $this->configSnapshot,
             $this->secretKeys,
@@ -228,7 +240,8 @@ final class Context implements ContextContract
      * (internal, self-typed). The `Registry` and the derivation hook are COPIED into
      * every child, never referenced through the parent: that is what makes the
      * registry immutable down the chain — a child holds its own copy and has no way
-     * to widen the allowlist it inherited.
+     * to widen the allowlist it inherited. The teardown-fault sink is copied the same
+     * way, so a deep child's throwing `onReap` reaches the tree's one shared sink.
      */
     private function newChild(): self
     {
@@ -238,6 +251,7 @@ final class Context implements ContextContract
             $this->deadlineAt,
             $this->registry,
             $this->onScopeDerived,
+            $this->onTeardownFault,
             $this->comprootClass,
             $this->configSnapshot,
             $this->secretKeys,
@@ -754,8 +768,32 @@ final class Context implements ContextContract
         for ($i = count($this->reapHooks) - 1; $i >= 0; $i--) {
             try {
                 ($this->reapHooks[$i])($completion);
-            } catch (\Throwable) {
-                /** Every hook attempted; failures swallowed at the mechanism level. */
+            } catch (\Throwable $fault) {
+                /**
+                 * Record-don't-drop: teardown must attempt and complete EVERY remaining
+                 * hook, so a throwing hook is never rethrown — but its fault is handed to
+                 * the Runtime-level `onTeardownFault` sink instead of being lost. The live
+                 * throwable is projected to a {@see FaultSnapshot} BEFORE the sink sees it:
+                 * a recorded value, not a live `\Throwable`, so `getTrace()`'s argument
+                 * values (the ones the crossing drops) can't leak through a diagnostic that
+                 * logs or stores it. The scope is passed as its `spl_object_id` — an int
+                 * discriminator to correlate faults, NOT the live scope: this scope is
+                 * mid-teardown and half-torn-down, so handing it out would let the sink act
+                 * on a destroying object. Null sink = the original silent-swallow behavior.
+                 */
+                if ($this->onTeardownFault !== null) {
+                    try {
+                        ($this->onTeardownFault)(spl_object_id($this), FaultSnapshot::fromThrowable($fault), $completion);
+                    } catch (\Throwable) {
+                        /**
+                         * A throw from `onTeardownFault` is swallowed — the ONE acceptable
+                         * drop, because completing teardown outranks reporting a bug in the
+                         * reporter, and there is no third level to escalate to. Recursing
+                         * into the sink again would be infinite regress, and we are already
+                         * in degraded teardown handling another hook's fault.
+                         */
+                    }
+                }
             }
         }
         $this->reapHooks = [];
