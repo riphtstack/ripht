@@ -39,25 +39,19 @@ final class Confirm implements Prompt
 
     public function run(Context $ctx): bool
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = new ConfirmState($this->default);
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = new ConfirmState($this->default);
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive());
 
-            while (true) {
-                $this->console->render($this->view($state));
-                $state = self::reduce($state, $events->receive());
-
-                if ($state->submitted) {
-                    return $state->value;
-                }
-                if ($state->aborted) {
-                    $ctx->cancel();
-                }
+            if ($state->submitted) {
+                return $state->value;
             }
-        } finally {
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                $ctx->cancel();
+            }
         }
     }
 

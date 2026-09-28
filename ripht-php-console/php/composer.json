@@ -33,6 +33,7 @@
             "@php tests/input_reducer.php",
             "@php tests/prompt_reducers.php"
         ],
+        "test:wire": "@php tests/session_wire.php",
         "build:engine": "cargo build --manifest-path ../../Cargo.toml -p ripht-console --bin ripht-console-render",
         "example:elements": "@php examples/elements.php",
         "example:theming": "@php examples/theming.php",
@@ -52,6 +53,7 @@
     },
     "scripts-descriptions": {
         "test:reducers": "Run the pure prompt reducer tests (no natives).",
+        "test:wire": "Run the console session wire tests against the Rust handler fixture (no natives).",
         "build:engine": "Build the ripht-console-render engine binary the examples draw through.",
         "example:elements": "Draw an Element tree (headings, table, widgets) through the Rust engine.",
         "example:theming": "Draw a custom Brand's values + the chrome the theme system renders.",

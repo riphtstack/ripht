@@ -57,31 +57,25 @@ final class Select implements Prompt
     /** @return T */
     public function run(Context $ctx): mixed
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = new SelectState();
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = new SelectState();
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive(), $this->labels());
 
-            while (true) {
-                $this->console->render($this->view($state));
-                $state = self::reduce($state, $events->receive(), $this->labels());
-
-                if ($state->submitted) {
-                    $matches = Filtering::matches($this->labels(), $state->filter);
-                    if (isset($matches[$state->active])) {
-                        return $this->choices[$matches[$state->active]]->value;
-                    }
-                    // Enter with no match is a no-op — keep prompting.
-                    $state = new SelectState($state->active, $state->filter);
-                    continue;
+            if ($state->submitted) {
+                $matches = Filtering::matches($this->labels(), $state->filter);
+                if (isset($matches[$state->active])) {
+                    return $this->choices[$matches[$state->active]]->value;
                 }
-                if ($state->aborted) {
-                    $ctx->cancel();
-                }
+                // Enter with no match is a no-op — keep prompting.
+                $state = new SelectState($state->active, $state->filter);
+                continue;
             }
-        } finally {
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                $ctx->cancel();
+            }
         }
     }
 

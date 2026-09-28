@@ -6,7 +6,7 @@ namespace Ripht\Console\Examples;
 
 /**
  * CANCELLATION — one model, non-Consumer. A deadline and a Ctrl-C both surface as the SAME `Cancelled`
- * outcome, and the terminal is restored either way (raw mode left via `finally`). In a real app
+ * outcome, and the terminal is restored either way (the console session's handler restores it). In a real app
  * (Phase 5):
  *
  *   new Runtime()->run(static function (Context $c): void {

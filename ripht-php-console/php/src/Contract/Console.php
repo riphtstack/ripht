@@ -10,14 +10,21 @@ use Ripht\Contract\Context;
 
 /**
  * The terminal capability a prompt runs against — the one seam between the pure prompt components and
- * the native terminal. A component pulls a `Console` from its scope's carried value (`fromEnv`), reads
- * events off {@see Console::events()}, and emits render-intents through {@see Console::render()}; it
- * never touches a native directly.
+ * the terminal. A component pulls a `Console` from its scope's carried value (`fromEnv`), reads events
+ * off {@see Console::events()}, and emits render-intents through {@see Console::render()}; it never
+ * touches a native directly.
  *
- * The concrete implementation is native-backed (the Phase-3 `ConsoleExtension`: `ripht_term_*` feed the
- * event channel, `ripht_console_render` takes the encoded intent). This interface is all the components
- * depend on, so they build + unit-test against it with no runtime — the pure reducers need nothing but
- * synthetic {@see TerminalEvent}s, and only `run()` touches this seam.
+ * The concrete implementation opens ONE duplex session to the `"console"` endpoint through the generic
+ * `ripht_duplex_open` + `ripht_fd_write` natives — there are no console-specific natives. It sends
+ * {@see \Ripht\Console\Session\SessionWire::config()} first and waits for the handler's ready frame
+ * before sending anything else, then sends {@see \Ripht\Console\Session\SessionWire::render()} bodies
+ * and decodes inbound bodies with {@see \Ripht\Console\Session\SessionWire::decode()} into the event
+ * channel. Raw mode and the alternate screen are fixed at session open by the config's mode; the Rust
+ * handler enters them and restores them itself on every exit, so no prompt manages terminal modes.
+ *
+ * This interface is all the components depend on, so they build + unit-test against it with no
+ * runtime — the pure reducers need nothing but synthetic {@see TerminalEvent}s, and only `run()`
+ * touches this seam.
  */
 interface Console
 {
@@ -34,18 +41,6 @@ interface Console
 
     /** Clear the current live region before the next redraw. */
     public function clear(): void;
-
-    /** Enter raw mode (`ISIG` off, unbuffered) so keys arrive as events; restored by `leaveRaw`. */
-    public function enterRaw(): void;
-
-    /** Restore cooked mode. Must run on every exit path (a prompt uses `finally`). */
-    public function leaveRaw(): void;
-
-    /** Switch to the alternate screen buffer (full-screen widgets); restored by `leaveAltScreen`. */
-    public function enterAltScreen(): void;
-
-    /** Leave the alternate screen buffer, restoring the prior terminal contents. */
-    public function leaveAltScreen(): void;
 
     /** The brand the engine renders this prompt's chrome with. */
     public function brand(): Brand;

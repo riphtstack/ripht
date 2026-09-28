@@ -58,35 +58,29 @@ final class Tree implements Prompt
     /** @return T */
     public function run(Context $ctx): mixed
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = new TreeState();
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = new TreeState();
+        while (true) {
+            $rows = $this->flatten($this->items, $state->expanded);
+            $this->console->render($this->view($rows, $state->cursor));
 
-            while (true) {
-                $rows = $this->flatten($this->items, $state->expanded);
-                $this->console->render($this->view($rows, $state->cursor));
+            $descriptors = array_map(
+                static fn (array $row): array => ['id' => $row['id'], 'expandable' => $row['expandable']],
+                $rows,
+            );
+            $state = self::reduce($state, $events->receive(), $descriptors);
 
-                $descriptors = array_map(
-                    static fn (array $row): array => ['id' => $row['id'], 'expandable' => $row['expandable']],
-                    $rows,
-                );
-                $state = self::reduce($state, $events->receive(), $descriptors);
-
-                if ($state->submitted) {
-                    if (!isset($rows[$state->cursor])) {
-                        throw new ConsoleFault('tree submitted with no active node');
-                    }
-
-                    return $rows[$state->cursor]['value'];
+            if ($state->submitted) {
+                if (!isset($rows[$state->cursor])) {
+                    throw new ConsoleFault('tree submitted with no active node');
                 }
-                if ($state->aborted) {
-                    $ctx->cancel();
-                }
+
+                return $rows[$state->cursor]['value'];
             }
-        } finally {
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                $ctx->cancel();
+            }
         }
     }
 

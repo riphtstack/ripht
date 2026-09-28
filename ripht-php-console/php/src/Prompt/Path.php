@@ -51,26 +51,20 @@ final class Path implements Prompt
 
     public function run(Context $ctx): string
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = InputState::initial();
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = InputState::initial();
+        while (true) {
+            $this->console->render($this->view($state));
+            // Text editing reuses Input's reducer — Path only differs in what it shows.
+            $state = Input::reduce($state, $events->receive());
 
-            while (true) {
-                $this->console->render($this->view($state));
-                // Text editing reuses Input's reducer — Path only differs in what it shows.
-                $state = Input::reduce($state, $events->receive());
-
-                if ($state->submitted) {
-                    return $state->value;
-                }
-                if ($state->aborted) {
-                    $ctx->cancel();
-                }
+            if ($state->submitted) {
+                return $state->value;
             }
-        } finally {
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                $ctx->cancel();
+            }
         }
     }
 

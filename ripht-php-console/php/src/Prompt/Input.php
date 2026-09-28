@@ -49,29 +49,22 @@ final class Input implements Prompt
 
     public function run(Context $ctx): string
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = InputState::initial();
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = InputState::initial();
+        while (true) {
+            $this->console->render($this->view($state));
+            // Parks kernel-woken; a parent cancel or Ctrl-C-as-cancel unwinds this as a CancelSignal.
+            $state = self::reduce($state, $events->receive());
 
-            while (true) {
-                $this->console->render($this->view($state));
-                // Parks kernel-woken; a parent cancel or Ctrl-C-as-cancel unwinds this as a CancelSignal.
-                $state = self::reduce($state, $events->receive());
-
-                if ($state->submitted) {
-                    return $state->value;
-                }
-                if ($state->aborted) {
-                    // Ctrl-C in raw mode is a byte, not a signal (§8) — translate it to one cancellation
-                    // model. The cancel releases the next park as a CancelSignal → observed as Cancelled.
-                    $ctx->cancel();
-                }
+            if ($state->submitted) {
+                return $state->value;
             }
-        } finally {
-            // RAII: the terminal is restored on every exit — return, cancel, or fault (§8).
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                // Ctrl-C in raw mode is a byte, not a signal (§8) — translate it to one cancellation
+                // model. The cancel releases the next park as a CancelSignal → observed as Cancelled.
+                $ctx->cancel();
+            }
         }
     }
 

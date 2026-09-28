@@ -54,32 +54,26 @@ final class MultiSelect implements Prompt
     /** @return list<T> */
     public function run(Context $ctx): array
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = new MultiSelectState();
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = new MultiSelectState();
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive(), $this->labels());
 
-            while (true) {
-                $this->console->render($this->view($state));
-                $state = self::reduce($state, $events->receive(), $this->labels());
-
-                if ($state->submitted) {
-                    $chosen = [];
-                    foreach ($this->choices as $index => $choice) {
-                        if (in_array($index, $state->selected, true)) {
-                            $chosen[] = $choice->value;
-                        }
+            if ($state->submitted) {
+                $chosen = [];
+                foreach ($this->choices as $index => $choice) {
+                    if (in_array($index, $state->selected, true)) {
+                        $chosen[] = $choice->value;
                     }
+                }
 
-                    return $chosen;
-                }
-                if ($state->aborted) {
-                    $ctx->cancel();
-                }
+                return $chosen;
             }
-        } finally {
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                $ctx->cancel();
+            }
         }
     }
 

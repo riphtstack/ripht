@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.3 (2026-09-27, both sides)
+# CONSOLE-SURFACE — v1.5 (2026-09-28, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -42,9 +42,22 @@ owner**. Changes after v1.0 are ratified by both sides.
 > the Phase-3 in-process `ripht_console_render` native swaps in via the **same wire + same decoder**
 > (a PhpValue front-end over `wire.rs`), with no example change. The v1.3 wire contract is unchanged.
 
+> **v1.5 (2026-09-28, owner-ratified; core + boundary review signed):** the console is **one bidirectional
+> duplex endpoint**, `"console"`, served by `ripht_console::session::console_session` (`fn(OwnedFd)`,
+> `crates/ripht-console/src/session.rs`). PHP opens it with the generic `ripht_duplex_open` +
+> `ripht_fd_write`; there are **zero console-named natives**. Terminal control is **fixed at open**: the
+> first frame carries `{mode, brand}`, the handler takes raw mode (and the alternate screen) on its own tty
+> thread and answers ready, and its `Drop` guards restore the terminal on every exit, including a panic.
+> The session protocol is §5.1. Removed from `Contract\Console` (owner-approved): `enterRaw`, `leaveRaw`,
+> `enterAltScreen`, `leaveAltScreen`. PHP no longer controls the terminal (§8). The handler renders with
+> the frame-1 brand or refuses; when a consumer supplies no brand, PHP sends `Brand::default()` (the Ripht
+> theme). PHP's session halves are `Session\SessionWire` (config/render encoder, inbound decoder).
+> **Owed before Phase 3 draws in-process** (§5.1, "Environment"): the handler must read no process
+> environment.
+
 Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
-@ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at **SURFACE v1.6**.
+@ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at ~~**SURFACE v1.6**~~ — superseded 2026-09-28: **SURFACE v1.7**.
 
 ## The one test that decides every line
 
@@ -115,9 +128,14 @@ wrapper), and `MultiSelect<T>` returns `list<T>`. A prompt returning its bare va
 
 ## §2 — Terminal events as reactor input (zero-poll)
 
-Raw-mode stdin is a reactor fd source. The lib opens a **plain `Ripht\Channel`** carrying `TerminalEvent`,
+~~Raw-mode stdin is a reactor fd source. The lib opens a **plain `Ripht\Channel`** carrying `TerminalEvent`,
 fed by the reactor (over the `ripht_term_*` natives → `ripht-terminal`'s `event_feed`); a component parks
-on `receive()`, kernel-woken on the next event — no poll loop, no `usleep`. Plain channel so it composes
+on `receive()`, kernel-woken on the next event — no poll loop, no `usleep`.~~ — superseded 2026-09-28 (v1.5):
+the handler reads the terminal on its tty thread and sends each event as an event frame over the console
+duplex (§5.1); `SessionWire::decode` turns it into a `TerminalEvent`. The lib feeds those into a **plain
+`Ripht\Channel`**; a component parks on `receive()`, woken when the duplex fd is readable — no poll loop,
+no `usleep`. v1 sessions carry `KeyEvent` and `ResizeEvent` only; mouse, focus, paste and interrupt wait
+for Phase 5 and the signals model. Plain channel so it composes
 with `select` and concurrent background fibers under the same scope.
 
 **Shape (mirrors `ripht-php`'s `Completion`): a `TerminalEvent` interface + sealed variant classes**, each
@@ -171,8 +189,9 @@ The render-intent is **not a bespoke schema — it is the engine's `Element` con
 builds an `Element` tree (the `Ripht\Console\Contract` mirror) + state, and emits it as a **versioned
 wire value** via `Native\Renderer`; Rust decodes wire→`Element`→`human::render`→bytes (the decoder is
 `crates/ripht-console/src/wire.rs`, promoted from Consumer's `render/native.rs`). Transport today is a pipe
-to the compiled `ripht-console-render` binary; at Phase 3 it becomes the in-process `ripht_console_render`
-native over the same wire + decoder (§10, v1.4).
+to the compiled `ripht-console-render` binary; ~~at Phase 3 it becomes the in-process `ripht_console_render`
+native over the same wire + decoder (§10, v1.4).~~ — superseded 2026-09-28 (v1.5): at Phase 3 it becomes the
+`"console"` duplex endpoint (§5.1), whose handler runs the same `wire.rs` decoder on the frame bytes.
 
 ```php
 namespace Ripht\Console\Theme;   // concrete value type — NOT Contract/ (v1.2)
@@ -195,6 +214,52 @@ the **first concrete instance of the general PHP↔Rust duplex**. v1 does NOT re
 channel implemented; it DOES require the output frame shape to be a specialization of the general duplex —
 nothing console-only that gets torn out. The general channel + a browser/WASM transport land later as an
 extension, not a rewrite.
+
+### §5.1 — The console session protocol (v1.5)
+
+Frames are `[u32-BE len][body]` (the duplex layout, `ripht-php/CONTRACT.md`); every body is one JSON value.
+PHP builds and parses bodies only through `Session\SessionWire`.
+
+| Direction | Body | When |
+|---|---|---|
+| PHP → handler | `{"v":1,"mode":"inline"\|"alt","brand":{…}}` | first frame, exactly once |
+| handler → PHP | `{"v":1,"ready":true}` | once the terminal is taken; PHP sends nothing more until it reads this |
+| PHP → handler | `{"v":1,"elements":[…]}` (the §10 wire) | any number; the handler draws the newest |
+| handler → PHP | `{"v":1,"event":{"kind":"key",…}}` · `{"kind":"resize",…}` | per terminal event |
+| handler → PHP | `{"v":1,"refused":<code>,"detail":<text>}` | once, last, if the session ends for any reason PHP didn't start |
+
+- **Brand** in the config mirrors `Theme\Brand` 1:1: `accent.{dark,light}.{rule,mark,accent}.{rgb,indexed}`,
+  `marks.{wedge,chevron,star,success,error,warn,info,prompt,cursor}.{unicode,ascii}`. It is required; the
+  handler never falls back to a default. Glyphs are 1–32 bytes, and a process keeps at most 256 distinct
+  glyphs. `crates/ripht-console/tests/fixtures/session-config.json` is a valid config carrying
+  `Brand::default()`, tested on both sides.
+- **Why ready:** the duplex may coalesce PHP's outbound frames latest-wins. A render sent before the config
+  landed could replace it, so terminal control is bookended at open and never rides that lane.
+- **Refusal codes** (match `refused`, never `detail`): `config_invalid` · `terminal_unavailable` (stdin or
+  stdout is not a terminal, or the terminal is already owned — so a second concurrent session refuses) ·
+  `terminal_failed` · `stream_corrupt` · `peer_stalled` (PHP left 1024 event frames unread). `detail` is at
+  most 200 bytes and never echoes frame content.
+- **Off-tty fails closed.** The handler checks that fd 0 and fd 1 are terminals before it writes a single
+  terminal byte. In a serving worker fd 1 is the host's response transport, so the handler refuses
+  `terminal_unavailable` and never writes there.
+- **Frame cap:** 16 MiB of body (below the generic 64 MiB `Frame::MAX_BODY`). `SessionWire::render` refuses a
+  larger render before sending it.
+- **A bad render frame is drawn as a red diagnostic;** the session keeps running.
+- **PHP must keep draining events.** The handler never blocks its tty thread on PHP. Past 1024 unread
+  frames it ends the session `peer_stalled`.
+- **Teardown order, every end:** leave the alternate screen → restore raw mode → send the refusal (if any)
+  → `shutdown(Both)`. Everything still queued plus the refusal gets at most 1 s once closing begins. PHP
+  sees EOF only after the last byte, so it reads to EOF.
+- **Host assumption:** a write to a peer that has closed returns `EPIPE`. That relies on the host process
+  ignoring `SIGPIPE`, which every Rust `main` does from startup. A host that restores the default `SIGPIPE`
+  disposition would be killed instead.
+- **Environment — owed before Phase 3 draws in-process:** today each draw measures the viewport through
+  `Viewport::of`, which reads `COLUMNS`, `CI`, `COLORTERM`, `TERM`, `COLORFGBG` and `RIPHT_THEME` from the
+  process environment (`terminal.rs:83,121`, `theme.rs:392-479`). In-process that runs on the handler
+  thread while PHP may call `putenv()`, which is an unsynchronized `getenv`/`setenv` race. Fix: PHP resolves
+  those facts and sends them in the config frame; the handler reads no environment and takes width from
+  the terminal device and resize events. This adds fields to the config frame, so it is a v1.6 contract change.
+
 
 ## §6 — Capability and Context dependency (churn-proof)
 
@@ -223,9 +288,13 @@ Context→authority-only split lands on its own timeline without blocking consol
 
 - **Ctrl-C** in raw mode is read as a key event and TRANSLATED to Context cancellation — a parent-scope
   cancel and a Ctrl-C both surface as `Cancelled`. **One cancellation model.**
-- **Raw-mode + alt-screen restoration cannot be skipped:** the lib restores the cooked terminal (and
+- ~~**Raw-mode + alt-screen restoration cannot be skipped:** the lib restores the cooked terminal (and
   leaves the alternate buffer) on ANY exit (return, cancel, fault) via `finally`/`onReap`. A prompt that
-  leaves the terminal raw after a cancel is a defect.
+  leaves the terminal raw after a cancel is a defect.~~ — superseded 2026-09-28 (v1.5): **raw-mode + alt-screen
+  restoration cannot be skipped, and it is not PHP's job.** The console handler's `Drop` guards restore the
+  terminal on every exit — PHP closing the session, a refusal, a panic — on the tty thread that took it
+  (§5.1). PHP closes the session; it never restores the terminal. A terminal left raw after any exit is a
+  handler defect.
 - Deadlines only tighten.
 
 ## §9 — Render mode (default + optional override)
@@ -240,7 +309,8 @@ the lib owns:
   default for full-screen navigable Table/Tree/TUI.
 
 **Mode is a per-component mechanism default with an optional consumer override** where a component supports
-both (one enum param): layout is the lib's, display-context choice is the consumer's (a wizard step wants a
+both (one enum param). [v1.5] The mode is fixed for a session at open (`Session\SessionMode` in the config
+frame); changing mode means a new session: layout is the lib's, display-context choice is the consumer's (a wizard step wants a
 `Table` inline; a data browser wants it full-screen).
 
 ## §10 — The `Element` mirror + Tone set + render-intent wire (co-defined)
@@ -280,8 +350,10 @@ consumer ever needs a primitive the set lacks, that is a ratified addition here,
   rendered red diagnostic, never a panic) and **refuses an unknown `v` as a value** too. This extends
   Consumer's (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
   coverage its decoder lacked. **Landed [v1.4]:** `Render\Wire` encoder + the Rust `wire.rs` decoder +
-  the `ripht-console-render` binary, proven end-to-end over a pipe transport. The Phase-3
-  `ConsoleExtension` reuses `wire.rs` as a PhpValue front-end (no second decoder).
+  the `ripht-console-render` binary, proven end-to-end over a pipe transport. ~~The Phase-3
+  `ConsoleExtension` reuses `wire.rs` as a PhpValue front-end (no second decoder).~~ — superseded 2026-09-28
+  (v1.5): the console handler decodes the frame bytes with `wire.rs` itself; there is no PhpValue front-end
+  and no second decoder.
 
 The animation frame clock (Spinner/Progress re-emitting a frame each `Time::sleep(interval)`) is a
 **sanctioned rendering-cadence exception** to ripht-php's "wait on kernel events, never periodic timers"
@@ -298,3 +370,8 @@ signed off; the two previously-open items are closed — `TerminalEvent` shape =
 classes + `TerminalEventKind` enum (§2); the render-intent wire's consumer contract is versioned /
 validated-at-emit / refused-as-value, with the exact bytes the lib's to finalize (§10). Changes after v1.0
 are ratified by both sides, same loop that took `ripht-php`'s SURFACE to v1.6.
+
+**v1.5 — 2026-09-28.** The console duplex endpoint and its session protocol (§5.1), control fixed at open, and the
+removal of the four `Console` terminal-control methods. The owner ratified the removal; the Consumer side
+has no callers of them. The core worker (endpoint wiring) and the boundary review (source gate on the
+handler, `142a0b8`) signed.

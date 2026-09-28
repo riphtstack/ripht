@@ -49,25 +49,19 @@ final class Number implements Prompt
 
     public function run(Context $ctx): float
     {
-        $this->console->enterRaw();
+        $events = $this->console->events($ctx);
+        $state = new NumberState(self::format($this->default));
 
-        try {
-            $events = $this->console->events($ctx);
-            $state = new NumberState(self::format($this->default));
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive(), $this->min, $this->max, $this->step);
 
-            while (true) {
-                $this->console->render($this->view($state));
-                $state = self::reduce($state, $events->receive(), $this->min, $this->max, $this->step);
-
-                if ($state->submitted) {
-                    return self::clamp((float) $state->value, $this->min, $this->max);
-                }
-                if ($state->aborted) {
-                    $ctx->cancel();
-                }
+            if ($state->submitted) {
+                return self::clamp((float) $state->value, $this->min, $this->max);
             }
-        } finally {
-            $this->console->leaveRaw();
+            if ($state->aborted) {
+                $ctx->cancel();
+            }
         }
     }
 
