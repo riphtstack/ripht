@@ -635,6 +635,7 @@ final class Context implements ContextContract
                 null,
                 $started,
                 $this->scheduler->now(),
+                Threw::framesFrom($defect),
             );
         } finally {
             if ($fiber !== null) {

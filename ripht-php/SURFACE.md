@@ -183,8 +183,13 @@ The four variants (match with `instanceof` for variant-specific extras):
   `Completed($errValue)` — ripht-php doesn't know `Err`; the consumer inspects the value.
 - `Cancelled(CancelCause $cause, ?string $detail)` — supervisor stopped it. `CancelCause` =
   `Deadline | ParentCancel | SiblingFault | Explicit` (the scheduler knows why).
-- `Threw(string $class, string $message, array{crossed_process?, contract_violation?} $provenance)` —
-  the UNIT BODY threw; provenance is raw data for the consumer's classifier.
+- `Threw(string $class, string $message, array{crossed_process?, contract_violation?} $provenance, …,
+  list<array{file, line, function}> $frames = [])` — the UNIT BODY threw; provenance is raw data for the
+  consumer's classifier, and `$frames` are the captured `file:line` backtrace frames taken AT THE CATCH
+  (throw site first, then `getTrace()` outward, capped at `Threw::MAX_FRAMES = 50`). Optional/last, so the
+  positional construction sites are unaffected. `$frames` cross a fork verbatim; they are raw data for the
+  consumer's classifier/trace, never a classified fault. Read via `$threw->frames`; `err()` is unchanged
+  (`Class: message`, no frames).
 - `HostFault(string $reason)` — the SCHEDULER/REACTOR/HOST failed. **NOT a unit outcome** — the consumer
   routes it to supervision/shutdown, never into a finish.
 
@@ -268,6 +273,14 @@ when closed+drained), `close()`, `isClosed()`.
   same user) are **trusted** — ripht-php carries the message verbatim and does NOT redact (redaction is
   policy). **Redaction is a consumer-egress concern** (when the consumer logs/stores/error-tracks). If a
   future crossing is over an untrusted/remote wire, this decision is revisited at that boundary.
+- **Redaction of `Threw.frames` across a crossing:** identical decision, same axis as `Threw.message`. The
+  mechanism NEVER redacts frames; it captures `{file, line, function}` at the catch (throw site first, then
+  `getTrace()` outward, capped at `Threw::MAX_FRAMES`) and carries them verbatim across a trusted local
+  crossing. **Frames carry no values, only code locations** — the field mapper selects `file`/`line`/
+  `function` explicitly and DROPS `getTrace()`'s `args`/`object`, so no argument value, secret, or payload
+  ever rides in a frame. The consumer's egress tier for frames is therefore filesystem-layout/structure
+  disclosure only, strictly LOWER than `Threw.message` (which can carry interpolated secret values). The
+  consumer masks file paths at its own egress if its policy requires it.
 - **Catch vs classify:** ripht-php catches (scheduler safety + cross-process) and surfaces the 4-case
   `Completion`; the consumer classifies `Threw` into its own model and escalates `HostFault`.
 - **`HostFault` never enters a finish** — it's infrastructure, routed to supervision.

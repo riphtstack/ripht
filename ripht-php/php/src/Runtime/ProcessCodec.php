@@ -75,6 +75,7 @@ final class ProcessCodec
                 'kind' => 'threw',
                 'class' => $completion->class,
                 'message' => $completion->message,
+                'frames' => $completion->frames,
             ],
             $completion instanceof Cancelled => [
                 'kind' => 'cancelled',
@@ -118,7 +119,7 @@ final class ProcessCodec
         }
 
         try {
-            /** @var array{protocol?: int, kind?: string, value?: mixed, class?: string, message?: string, cause?: string, detail?: string|null, reason?: string} $data */
+            /** @var array{protocol?: int, kind?: string, value?: mixed, class?: string, message?: string, frames?: list<array{file: string, line: int, function: string}>, cause?: string, detail?: string|null, reason?: string} $data */
             $data = json_decode($body, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             return new HostFault('child_reply_corrupt', $identity, $started, $ended);
@@ -137,6 +138,7 @@ final class ProcessCodec
                 $identity,
                 $started,
                 $ended,
+                $data['frames'] ?? [],
             ),
             'cancelled' => new Cancelled(
                 self::causeFromName($data['cause'] ?? ''),
