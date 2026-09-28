@@ -78,8 +78,13 @@ Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findi
 - **#5 capability:** opaque-carried-value (option b), resolution at dispatch via an explicit-factory
   binder; the reactor session sends the ratified binder shape before P1b; my authority-half +
   enum-`Capability` build is aligned.
-- **P1 runtime dependency:** Phase 5 integration-run needs `crates/ripht` holding the core floor + my
-  ConsoleExtension (P1, not S7). Phases 2–4 need no live host.
+- **P1 consolidation is MINE (owner-locked 2026-09-27):** I own landing the core floor (the 17 + the
+  reactor session's 4 new core-floor natives: `ripht_process_run`/`ripht_fingerprint`/std-streams/duplex)
+  into `crates/ripht`, retiring the sandbox host, and implementing `ripht_process_run`'s forking there
+  (spawn fresh php → re-run comproot → deterministic base Env → fork-safe overrides only). The reactor
+  session owns the native SHAPE (CONTRACT.md, per-phase handoff). **Timing: P1 lands after console Phase 2
+  (render engine), before console Phase 5 (integration run); release cut last.** Phases 2–4 need no live
+  host; my `ConsoleExtension` registers alongside the core floor at P1.
 
 ## Now / next
 
