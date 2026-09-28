@@ -77,6 +77,19 @@ pub struct Brand {
     pub chevron: (&'static str, &'static str),
     /// The mark's finished-well glyph, as `(unicode, ascii)`.
     pub star: (&'static str, &'static str),
+    /// The finished-well marker, as `(unicode, ascii)`. Brand-supplied so a tool can
+    /// use its own tick; the semantic *color* (green) stays engine-owned.
+    pub success: (&'static str, &'static str),
+    /// The run-stopped marker, as `(unicode, ascii)`. Color (red) engine-owned.
+    pub error: (&'static str, &'static str),
+    /// The should-not-be-ignored marker, as `(unicode, ascii)`. Color (yellow) engine-owned.
+    pub warn: (&'static str, &'static str),
+    /// The not-a-verdict marker, as `(unicode, ascii)`. Color (blue) engine-owned.
+    pub info: (&'static str, &'static str),
+    /// The interactive-prompt marker a prompt draws beside its question, as `(unicode, ascii)`.
+    pub prompt: (&'static str, &'static str),
+    /// The insertion-point glyph a prompt draws, as `(unicode, ascii)`.
+    pub cursor: (&'static str, &'static str),
 }
 
 impl Default for Brand {
@@ -101,6 +114,14 @@ impl Default for Brand {
             wedge: ("\u{25bc}", "v"),
             chevron: ("\u{25b8}", ">"),
             star: ("\u{2726}", "*"),
+            // The semantic markers default to the engine's own set (success reuses the
+            // star, as Consumer's did); a brand overrides any of them, never the colors.
+            success: ("\u{2726}", "*"),
+            error: ("\u{2715}", "x"),
+            warn: ("\u{25b2}", "!"),
+            info: ("\u{2022}", "-"),
+            prompt: ("\u{25b8}", ">"),
+            cursor: ("\u{2588}", "_"),
         }
     }
 }
@@ -287,24 +308,34 @@ impl Theme {
         self.glyph("\u{2026}", "...")
     }
 
-    /// Something finished, and finished well — the mark's own star.
+    /// Something finished, and finished well. Brand-supplied (defaults to the star).
     pub fn success_glyph(self) -> &'static str {
-        self.star()
+        self.pick(self.brand.success)
     }
 
-    /// Something worth saying that is not a verdict.
+    /// Something worth saying that is not a verdict. Brand-supplied.
     pub fn info_glyph(self) -> &'static str {
-        self.glyph("\u{2022}", "-")
+        self.pick(self.brand.info)
     }
 
-    /// Something that has not stopped the run, but should not be ignored.
+    /// Something that has not stopped the run, but should not be ignored. Brand-supplied.
     pub fn warn_glyph(self) -> &'static str {
-        self.glyph("\u{25b2}", "!")
+        self.pick(self.brand.warn)
     }
 
-    /// Something that stopped the run.
+    /// Something that stopped the run. Brand-supplied.
     pub fn error_glyph(self) -> &'static str {
-        self.glyph("\u{2715}", "x")
+        self.pick(self.brand.error)
+    }
+
+    /// The marker a prompt draws beside its question. Brand-supplied.
+    pub fn prompt_glyph(self) -> &'static str {
+        self.pick(self.brand.prompt)
+    }
+
+    /// The insertion-point glyph a prompt draws. Brand-supplied.
+    pub fn cursor_glyph(self) -> &'static str {
+        self.pick(self.brand.cursor)
     }
 
     fn glyph(self, unicode: &'static str, ascii: &'static str) -> &'static str {
@@ -612,5 +643,49 @@ mod tests {
         assert_eq!(unicode.wedge(), brand.wedge.0);
         assert_eq!(ascii.wedge(), brand.wedge.1);
         assert_eq!(ascii.ellipsis(), "...");
+    }
+
+    /// The semantic marker GLYPHS are brand-supplied: a tool can substitute its own
+    /// success/error/warn/info/prompt/cursor without touching the engine.
+    #[test]
+    fn a_brand_supplies_the_semantic_marker_glyphs() {
+        let branded = Brand {
+            success: ("\u{2714}", "OK"),
+            error: ("\u{2718}", "ERR"),
+            ..Brand::default()
+        };
+        let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, branded);
+
+        assert_eq!(theme.success_glyph(), "\u{2714}");
+        assert_eq!(theme.error_glyph(), "\u{2718}");
+        // The ones not overridden fall back to the engine defaults.
+        assert_eq!(theme.warn_glyph(), Brand::default().warn.0);
+        assert_eq!(theme.prompt_glyph(), Brand::default().prompt.0);
+    }
+
+    /// A brand changes glyphs, never the conventional semantic COLORS: green stays
+    /// success, red stays error, whatever marker a brand draws them with.
+    #[test]
+    fn a_brand_never_moves_the_semantic_colors() {
+        let branded = Brand {
+            success: ("\u{2714}", "OK"),
+            ..Brand::default()
+        };
+        let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, branded);
+
+        assert_eq!(theme.success(), Theme::default().success());
+        assert_eq!(theme.error(), Theme::default().error());
+    }
+
+    /// The default brand preserves the engine's historical glyph values, so existing
+    /// output is byte-for-byte unchanged by the widening (success still reuses the star).
+    #[test]
+    fn the_default_brand_preserves_the_historical_glyphs() {
+        let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default());
+
+        assert_eq!(theme.success_glyph(), theme.star());
+        assert_eq!(theme.info_glyph(), "\u{2022}");
+        assert_eq!(theme.warn_glyph(), "\u{25b2}");
+        assert_eq!(theme.error_glyph(), "\u{2715}");
     }
 }
