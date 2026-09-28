@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.1 (2026-09-27, both sides)
+# CONSOLE-SURFACE — v1.2 (2026-09-27, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -12,7 +12,18 @@ owner**. Changes after v1.0 are ratified by both sides.
 > `runProcess` fork — a bug the new typing forbids at the type level. A prompt is an **in-process
 > component** invoked under `spawn`/`parallel`. Caught by the reactor session, ratified by consumer.
 
-Machine-checkable form: `php/src/Contract/*`. All PHP is `declare(strict_types=1)`, PHPStan **level max**
+> **v1.2 (2026-09-27, owner-directed):** organization — **`Contract/` holds interfaces (contracts)
+> ONLY.** Concrete value types and enums move to domain-grouped namespaces: terminal events + their
+> enums → `Ripht\Console\Terminal`; `Brand`/`AccentLadder`/`MarkGlyphs` → `Ripht\Console\Theme`; the
+> `Element` mirror + `Tone`/`Level`/`Align`/`Column`/`Text`/`RuleStatus` → `Ripht\Console\Render`;
+> prompt components → `Ripht\Console\Prompt`; native adapters → `Ripht\Console\Native`. `Contract/`
+> keeps only `TerminalEvent`, `Capability`, and the prompt/component interfaces. This is a Ripht-WIDE
+> convention (applies to `ripht-php` too — flagged to the reactor session). An interface may `use` a
+> concrete type it references (e.g. `TerminalEvent` → `Terminal\TerminalEventKind`); the rule governs
+> where a type is DEFINED, not what it references.
+
+Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
+interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
 @ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at **SURFACE v1.6**.
 
 ## The one test that decides every line
@@ -96,16 +107,24 @@ terminal events and completions with one idiom across both libs. A single class 
 fields would force null-checks the sealed form avoids.
 
 ```php
+// The CONTRACT — interface only:
 namespace Ripht\Console\Contract;
-
-enum TerminalEventKind { case Key; case Mouse; case Resize; case Focus; case Paste; case Interrupt; }
-
+use Ripht\Console\Terminal\TerminalEventKind;
 interface TerminalEvent { public TerminalEventKind $kind { get; } }
 
-final class KeyEvent       implements TerminalEvent { /* code + ctrl/alt/shift/meta + printable char */ }
-final class MouseEvent     implements TerminalEvent { /* button + press/release/drag + col/row */ }
-final class ResizeEvent    implements TerminalEvent { /* cols + rows */ }
-final class FocusEvent     implements TerminalEvent { /* gained/lost */ }
+// The concrete types + enums (Ripht\Console\Terminal):
+namespace Ripht\Console\Terminal;
+use Ripht\Console\Contract\TerminalEvent;
+
+enum TerminalEventKind { case Key; case Mouse; case Resize; case Focus; case Paste; case Interrupt; }
+enum KeyCode { case Enter; case Escape; /* … Tab/arrows/Home/End/PageUp-Down/F1-F12 */ }
+enum MouseButton { case Left; case Middle; case Right; case WheelUp; case WheelDown; }
+enum MouseAction { case Press; case Release; case Drag; case Move; }
+
+final class KeyEvent       implements TerminalEvent { /* ?KeyCode code XOR ?string char + ctrl/alt/shift/meta */ }
+final class MouseEvent     implements TerminalEvent { /* button + action + col/row */ }
+final class ResizeEvent    implements TerminalEvent { /* columns + rows */ }
+final class FocusEvent     implements TerminalEvent { /* gained */ }
 final class PasteEvent     implements TerminalEvent { /* text (bracketed — typed vs pasted) */ }
 final class InterruptEvent implements TerminalEvent { /* signal identity — §8 Ctrl-C→cancel */ }
 ```
@@ -134,7 +153,7 @@ wire value** via `Native\Renderer` (→ `ripht_console_render`); Rust decodes Ph
 `human::render`→bytes (the decoder is Consumer's promoted `render/native.rs`).
 
 ```php
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Theme;   // concrete value type — NOT Contract/ (v1.2)
 
 final readonly class Brand {
     public function __construct(
@@ -204,8 +223,9 @@ both (one enum param): layout is the lib's, display-context choice is the consum
 
 ## §10 — The `Element` mirror + Tone set + render-intent wire (co-defined)
 
-The PHP `Element` mirror TYPES live in `Ripht\Console\Contract` (mechanism vocabulary — consumer builds
-values, the types are the lib's). Mirrors the Rust engine's `element.rs`:
+The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanism vocabulary — NOT
+`Contract/` per v1.2; consumer builds values, the types are the lib's). Mirrors the Rust engine's
+`element.rs`:
 
 - `Element` variants: `Heading{level}` · `Facts` · `Table{columns,rows}` · `Status{tone,emphasis,subject,
   detail}` · `Listing` · `Child` · `Rule{status}` · `Message{tone,text,hint}`.

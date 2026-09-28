@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
+
+use Ripht\Console\Contract\TerminalEvent;
 
 /**
  * A mouse action at a terminal cell. `$column`/`$row` are 1-based cell coordinates as the

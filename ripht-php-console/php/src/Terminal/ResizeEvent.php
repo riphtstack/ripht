@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
+
+use Ripht\Console\Contract\TerminalEvent;
 
 /**
  * The terminal was resized to `$columns` x `$rows` cells. A prompt re-lays-out its region

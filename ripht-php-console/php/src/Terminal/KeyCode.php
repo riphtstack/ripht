@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
 
 /**
  * A named, non-printable key. A {@see KeyEvent} carries EITHER a `KeyCode` (a named key

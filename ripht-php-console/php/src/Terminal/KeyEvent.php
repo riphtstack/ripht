@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
+
+use Ripht\Console\Contract\TerminalEvent;
 
 /**
  * A key press: EITHER a named {@see KeyCode} (`$code` set, `$char` null) OR a printable

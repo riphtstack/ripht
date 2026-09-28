@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
+
+use Ripht\Console\Contract\TerminalEvent;
 
 /**
  * The terminal gained or lost focus (`$gained`). A prompt may dim its cursor or pause a

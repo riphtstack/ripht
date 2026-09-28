@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
+
+use Ripht\Console\Contract\TerminalEvent;
 
 /**
  * A bracketed paste: `$text` arrived as one pasted block rather than keystroke-by-keystroke.

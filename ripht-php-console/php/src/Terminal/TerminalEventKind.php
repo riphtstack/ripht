@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Console\Contract;
+namespace Ripht\Console\Terminal;
 
 /**
  * The variant tag for a {@see TerminalEvent}, so a consumer can branch with a `match`

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Contract;
 
+use Ripht\Console\Terminal\TerminalEventKind;
+
 /**
  * One event read from the terminal-event channel — a key, a mouse action, a resize, a
  * focus change, a paste, or an interrupt. The channel is a plain `Ripht\Channel` fed by
