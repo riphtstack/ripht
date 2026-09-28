@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Channel;
 
 /**
  * Thrown by `Channel::send()` when the channel is already closed — or when a

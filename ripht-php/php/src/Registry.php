@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Ripht;
 
 use Ripht\Contract\Projectable;
-use Ripht\Contract\Refused;
+use Ripht\Native\Fingerprint;
+use Ripht\Native\FingerprintCheck;
+use Ripht\Outcome\Refused;
 
 /**
  * The far-side inverse of {@see Wire}: an allowlist that decides whether a wire
@@ -14,8 +16,9 @@ use Ripht\Contract\Refused;
  * value asks for must have been granted, or rehydration returns a `Refused` VALUE.
  * It never instantiates a class it was not told to, and never throws on a refusal.
  *
- * Refusal reasons: `version_skew` · `undeclared` · `missing` · `not_projectable`
- * · `ungranted` · `rehydrate_failed`.
+ * Refusal reasons: `fingerprint_invalid` · `fingerprint_unavailable` ·
+ * `fingerprint_uncanonicalizable` · `version_skew` · `undeclared` · `missing` ·
+ * `not_projectable` · `ungranted` · `rehydrate_failed`.
  */
 final class Registry
 {
@@ -40,11 +43,37 @@ final class Registry
      * `Refused` (itself an object — the return type is `object` because PHP forbids
      * `object|<class>`; branch on `instanceof Refused`).
      *
-     * @param array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>} $wire
+     * @param array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string} $wire
      */
     public function rehydrate(array $wire): object
     {
         $class = $wire['class'] ?? '';
+
+        /**
+         * Operation-fingerprint verify FIRST — before any version/allowlist/construct
+         * gate. Recompute the canonical body from the RECEIVED wire (minus `fp`) and
+         * verify the MAC via the native, over the SAME parsed array that construction
+         * uses below (no re-parse between verify and construct — no TOCTOU). A forged,
+         * tampered, or replayed-with-different-args wire refuses here and never reaches
+         * construction. A body that cannot canonicalize refuses too — never a silent
+         * empty canon that would collide onto one MAC.
+         */
+        $fp = $wire['fp'] ?? null;
+        if (!is_string($fp)) {
+            return new Refused($class, 'fingerprint_invalid');
+        }
+        try {
+            $canonical = Wire::canonicalBody($wire);
+        } catch (\JsonException) {
+            return new Refused($class, 'fingerprint_uncanonicalizable');
+        }
+        $check = new Fingerprint()->verify($canonical, $fp);
+        if ($check === FingerprintCheck::SecretUnavailable) {
+            return new Refused($class, 'fingerprint_unavailable');
+        }
+        if ($check !== FingerprintCheck::Valid) {
+            return new Refused($class, 'fingerprint_invalid');
+        }
 
         if (($wire['v'] ?? 0) !== Wire::VERSION) {
             return new Refused($class, 'version_skew');

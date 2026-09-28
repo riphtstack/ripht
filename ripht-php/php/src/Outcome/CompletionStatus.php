@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
 
 /**
  * The classification of a settled Completion — one case per variant, so a

@@ -15,9 +15,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\CancelCause;
-use Ripht\Contract\Completed;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\CancelCause;
+use Ripht\Outcome\Completed;
 use Ripht\Contract\Context;
 use Ripht\Runtime\Runtime;
 use Ripht\SocketTransport;

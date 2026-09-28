@@ -59,27 +59,61 @@ P1 provides the same in `ripht`. (A coarser one-shot `ripht_net_request` doing c
 mirroring `ripht_offload_thread` — remains an optional future convenience; the connect-handle pair above is
 the general primitive that also serves streaming.)
 
-## Rust-owned forking (`ripht_process_run`) — P3, IN REVIEW (design locked 2026-09-27)
+## Rust-owned forking (`ripht_process_run`) — P3, IMPLEMENTED in the sandbox (2026-09-27); crates/ripht binds to THIS
 
 Runs a `Runnable` in a REAL fresh sibling process. Unlike the retired `pcntl_fork` path (which
 copy-on-write-forked the running PHP heap), the child is a **fresh spawn with no parent heap** — so
 everything it needs is either RE-LOCATABLE (a named, autoloadable class-string) or crosses as
 projected DATA. Cross-platform: no `fork`.
 
-- `ripht_process_run(string autoload_path, string comproot_class, string config_snapshot, string runnable_wire, string crossed_wire, ?int deadline_ns): EventBatch`
-  — RUST: re-exec `current_exe` in a child-mode (NOT `php <script>` — guarantees the identical static
-  prefix + loaded extensions, incl. any `EngineExtension`), hand the child (over an inherited AF_UNIX
-  socketpair, fd number via an env var — the protocol-v7 private-fd pattern) the inputs, register the
-  child with process-events and PARK THE CALLING FIBER zero-poll; the child's final frame + exit arrive
-  as an `EventBatch`. Rust owns spawn + transport + park; PHP owns locate + instantiate + rehydrate +
-  invoke + project.
-  - **PARK THE FIBER, never block the thread (mandatory):** the call suspends the calling coroutine and
-    the scheduler runs other PHP on the same thread while the child runs; the reactor resumes it on the
-    child's exit + final frame, and THEN it returns the `EventBatch`. Reads synchronous from PHP; underneath
-    it is a park on the Process-Events handle. A thread-blocking impl would deadlock the scheduler and
-    violate the occupancy state machine (the park is what yields so no two PHP executions overlap on a
-    thread). `deadline_ns` → the park's wait-with-timeout; a timeout returns a timed-out `EventBatch`
-    (refuse-as-value, never an exception across the boundary), and the child is killed + reaped.
+- `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
+  (`{protocol, kind:'refused', reason}`) on a spawn / current-exe failure. **The native takes NO payload
+  args and does NOT park.** RUST does exactly three things: mint an AF_UNIX socketpair, re-exec
+  `current_exe` in a child-mode (NOT `php <script>` — guarantees the identical static prefix + loaded
+  extensions, incl. any `EngineExtension`) with the child socket-end inherited (only the child-mode marker
+  + the fd NUMBER cross as env), and register the parent socket-end as an opaque reactor `handle`,
+  returning `{handle, pid}`.
+- **PHP owns the protocol around that handle** (`Context::runProcess` via `Ripht\Native\Forking`): write
+  the version-led init frame over `handle`, PARK the calling fiber on `handle` readable, read the reply
+  frame, decode it to a `Completion`, and reap `pid`. The park reuses the fd-readiness reactor
+  (`parkOnReadable`), so it yields to the scheduler and is deadline-cancel-aware (a deadline releases the
+  park → PHP kills + reaps the child). **`autoload_path`, `comproot_class`, `config_snapshot`,
+  `runnable_wire`, `crossed_wire` ALL travel in that init frame OVER THE SOCKET** — never argv/env
+  (`config_snapshot` can exceed `ARG_MAX`; argv payload leaks in `ps`).
+- **The `handle` is an ordinary reactor fd handle** — the SAME opaque handle a socketpair / `ripht_net_connect`
+  returns, operated by the existing `ripht_fd_arm` / `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` /
+  `ripht_fd_close` (no new handle-protocol natives; `ripht_process_run` is the only addition). **Its WAKE is
+  fd-READINESS (the I/O poller), NOT Process-Events — on BOTH the sandbox and `crates/ripht`** (confirmed
+  with ripht/P1). The child writes its reply → flushes → `_exit`, so the frame is READABLE on the parent
+  end slightly BEFORE the child exits; `parkOnReadable` wakes on "frame arrived" (data) OR "child died"
+  (EOF / read==0) in one primitive — covering the happy path AND crash-before-reply. An exit-wait
+  (`ProcessEventWait`) would be strictly worse (later, and can't distinguish frame-ready from not-yet-exited),
+  so it is NOT used to back the frame wake. Process-Events stays relevant only to a future ASYNC non-blocking
+  reap; today reaping is PHP-side `pcntl_waitpid` (a child that writes a valid frame then hangs pre-`_exit`
+  is a PHP-side `WNOHANG`-then-`SIGKILL` concern, not the native's). Rust owns spawn + fd-inheritance + the
+  handle; PHP owns the frame protocol + park + reap + locate/instantiate/rehydrate/invoke.
+- **Far-side allowlist source:** the child rebuilds its gating `Registry` by reading it off the comproot
+  when the comproot also implements `Ripht\Contract\RegistryProvider::registry(): Registry` (a comproot
+  without it → empty registry → every crossing `Refused`, a safe closed default). The parent's `Registry`
+  is NOT inherited (no heap); it is REBUILT far-side, allowlist-before-instantiate.
+
+  **Framing — REUSES the `ripht-php-worker` protocol v7 (byte-identical, zero new framing):**
+  - **Envelope = `[u32 big-endian length][body]`** (v7's exact frame; `worker_response.rs` frames as
+    `(body.len() as u32).to_be_bytes()`, the stream is length-prefixed). The `{ok,kind,…}` /
+    `{protocol,kind:'refused',…}` shapes below are the BODY; the u32-BE length is the envelope.
+  - **Version in BOTH directions + a lead handshake.** The parent's FIRST frame is version-led (like v7's
+    `init`); a child on a mismatched `protocol` refuses fast before interpreting any wire. BOTH reply frame
+    kinds carry `protocol` (a reader must not need to know ok-vs-refused to read the version).
+  - **Flush-before-hard-exit (child-boot step 6):** write reply → FLUSH the socket → `_exit()`. A buffered
+    reply dropped by `_exit()` would leave the parent parked to its deadline. The parent treats socket EOF
+    without a complete frame as a `HostFault` (child died pre-reply), never a hang.
+  - **PARK THE FIBER, never block the thread (mandatory):** PHP parks the calling fiber on `handle`
+    readable (via `parkOnReadable`), so the scheduler runs other PHP on the same thread while the child
+    runs, then resumes it when the reply frame arrives (c55 proves 5 ticker ticks complete during a far-side
+    unit). A thread-blocking impl would deadlock the scheduler and violate the occupancy state machine (the
+    park is what yields so no two PHP executions overlap on a thread). The Context DEADLINE cancels the park
+    (deadline-aware like every `parkOnReadable`); on cancel PHP `posix_kill`s + `pcntl_waitpid`s + closes the
+    handle (no zombie, no leaked fd). The native itself never parks — it returns `{handle, pid}` immediately.
   - **The reproducing tier is NOT passed whole — the child derives the identical-by-construction fields
     LOCALLY** (`buildFingerprint` from its own runtime, `cwd`/`os`/`arch` inherited, `env` minus the
     fork-reserved vars); passing them would invite a parent/child mismatch. **INVARIANT:** these are
@@ -93,15 +127,18 @@ projected DATA. Cross-platform: no `fork`.
     discipline as the wires — no live config object, no lazy disk callbacks). The child assembles
     `ReproducingFacts` = locally-derived fields + the passed `config_snapshot`; it NEVER touches config on
     disk.
-  - **Refusal placement splits by when it is knowable** (both refuse-as-value in the returned
-    `EventBatch`, never an exception over the socket, never silent base): `crossesFork()` false on a NAMED
-    `$cross` value → PARENT-SIDE fast-refuse BEFORE spawn (no wasted process); a non-autoloadable /
-    unlisted `Runnable` (or crossed override) class → CHILD-SIDE `Refused` (the allowlist lives in the
-    Registry the comproot rebuilds, known only after the child's comproot runs).
+  - **Refusal placement splits by when it is knowable** (both surface as `Refused` from `runProcess`, never
+    an exception over the socket, never silent base): `crossesFork()` false on a NAMED `$cross` value →
+    PARENT-SIDE fast-refuse in `runProcess` BEFORE the native spawns (no wasted process); a non-autoloadable
+    / unlisted `Runnable` (or crossed override) class → CHILD-SIDE refusal frame (the allowlist lives in the
+    Registry the comproot rebuilds via `RegistryProvider`, known only after the child's comproot runs).
 
 **Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):**
-1. `require <autoload_path>` — the autoload path is a SPAWN INPUT (the child needs it before the
-   comproot class can resolve), never a `HostFacts` field.
+0. open the inherited fd (from the env var), READ the parent's version-led init frame off the socket, and
+   verify `protocol` — a mismatch → refuse fast before interpreting any wire. The init frame carries
+   `autoload_path`, `comproot_class`, `config_snapshot`, `runnable_wire`, `crossed_wire`.
+1. `require <autoload_path>` — a SPAWN INPUT (the child needs it before the comproot class can resolve),
+   never a `HostFacts` field.
 2. resolve `comproot_class` (a `Ripht\Contract\Comproot` class-string) via the autoloader → instantiate.
 3. rehydrate `crossed_wire` → the NAMED crossed overrides, **allowlist-before-instantiate** (an unlisted
    or non-`Projectable` class never autoloads → refusal frame). `null`/empty → no overrides.
@@ -120,15 +157,88 @@ projected DATA. Cross-platform: no `fork`.
    socket as the reply frame, hard-exit before any PHP shutdown.
 
 **Frame shapes** (versioned value protocol, refusal-as-value — same discipline as the rest of this
-file): the reply is a `Completion` frame (`{ok:true, kind: completed|threw|cancelled|hostfault, …}`) or
-a refusal VALUE (`{protocol, kind:'refused', class, reason}` — no `ok` key) when a class was unlisted /
-non-projectable / not-runnable, or when a NAMED crossed override was not `Projectable`+allowlisted.
+file): the reply is a `Completion` frame (`{protocol, ok:true, kind: completed|threw|cancelled|hostfault,
+…}`) or a refusal VALUE (`{protocol, kind:'refused', class, reason}` — no `ok` key) when a class was
+unlisted / non-projectable / not-runnable, or when a NAMED crossed override was not `Projectable`+
+allowlisted. BOTH kinds carry `protocol` (version-readable without knowing ok-vs-refused).
 
 **Sandbox note:** `ripht-php-host` proves this by re-exec of `run_php` in a child-mode against the
 identical socketpair frame contract; ripht/P1's `crates/ripht` re-exec impl (the roadmap item Process Events
 surface) drops onto the same frames + child-boot steps. Field structure of `ReproducingFacts` /
 `IdentityFacts` and the exact native arg encoding are under consumer + ripht/P1 review before the sandbox
 build.
+
+## Operation fingerprint (`ripht_fingerprint_*`) — P4 #7, IN REVIEW (design locked 2026-09-27)
+
+A per-message MAC on a projected wire — "OUR runtime minted this exact wire, unmodified." It is DISTINCT
+from the Registry allowlist (which gates the op SHAPE, "class Foo may cross"): the MAC gives per-message
+integrity, so a wire that was injected onto an untrusted medium, or a captured legit wire REPLAYED with
+attacker-chosen args, is rejected. Load-bearing for UNTRUSTED TRANSIT (stored/queued jobs, remote spawn);
+marginal for the local private-fd fork (writing that fd already means you're inside our process). Applied
+UNIFORMLY — every projected wire carries `fp`.
+
+- `ripht_fingerprint_mint(string canonical_body): {ok:true, fp:string}` — or a refusal
+  (`{protocol, kind:'refused', reason:'secret_unavailable'}`) when no per-install secret is loaded
+  (FAIL-CLOSED — see below). RUST computes a MAC over the given bytes with the per-install secret.
+- `ripht_fingerprint_verify(string canonical_body, string fp): {ok:true} | {…kind:'refused', reason}` —
+  RUST recomputes the MAC over `canonical_body` and CONSTANT-TIME compares to `fp`: `{ok:true}` when it
+  matches, a refusal (`fingerprint_invalid`) when it does not, or `secret_unavailable` when no secret is
+  loaded. Never throws across the boundary.
+
+**What is MAC'd + canonicalization (PHP-side) — the canon MUST be INJECTIVE, not merely deterministic:**
+PHP owns wire-shaping, so PHP canonicalizes the FULL wire body EXCLUDING `fp` — `{v, class, args, id,
+caps}` — and passes those bytes to the native. **Injectivity is a security requirement, not a nicety:** if
+two DISTINCT bodies can canonicalize to the SAME bytes, a collision forges a wire without the secret. So
+the canon is a SINGLE `json_encode` of the recursively key-sorted typed structure (`ksort` at every array
+level, `JSON_THROW_ON_ERROR`) — NOT a delimiter concat (`class . '|' . …` blurs field boundaries:
+`class="Fo",args="oBar"` must never equal `class="Foo",args="Bar"`). JSON is self-delimiting (quotes on
+strings, brackets on arrays) and type-distinguishing (string `"1"` encodes as `"1"`, int `1` as `1`), so a
+single typed JSON document over the sorted structure is injective.
+
+**`json_encode` failure MUST refuse, never yield a silent empty canon:** `json_encode` returns `false` on
+NaN/Inf floats (which pass `is_scalar`/`assertWireSafe`), malformed UTF-8, an unencodable value, or depth
+overflow — and a silent empty/`false` canon would collide EVERY unencodable body to one MAC (forgeable). So
+the canon uses `JSON_THROW_ON_ERROR` (never `JSON_PARTIAL_OUTPUT_ON_ERROR`), fixed flags at both ends; a
+canon failure at VERIFY → `Refused('fingerprint_uncanonicalizable')` (never a passing empty-canon MAC), and
+at MINT → throws loud (project-time, like `assertWireSafe`). The canon is computed as array→JSON over the
+in-memory (decoded, key-sorted) PROJECTED args at BOTH ends — NEVER raw wire bytes at verify — so PHP's
+`"1"`→`1` array-key normalization applies identically at mint and verify (transparent to the MAC), and no
+live object ever reaches the canon input. (`Wire::derivedIdentity`'s
+`class . '|' . json_encode(args)` concat is NOT the form to reuse here — it is a concat and only
+identity-grade, not MAC-grade.) `id` is included: set once at project/mint, carried unchanged (never
+recomputed at verify), so immutable-on-the-wire. `v` is inside the body, so a wire always verifies under
+its own version. Rust holds ONLY the secret + the MAC primitive; it never sees the wire's structure.
+
+**MAC primitive — a KEYED MAC, never a naive hash:** the construction MUST be HMAC (recommend
+**HMAC-SHA256**) or an equivalent keyed MAC that is NOT vulnerable to length extension, with a
+CONSTANT-TIME verify comparison. A bare `hash(secret . body)` is FORBIDDEN — it is length-extension-attackable
+(an attacker appends bytes and extends the digest without the secret); HMAC's nested construction is immune.
+Exact primitive is impl's choice WITHIN that constraint.
+
+**Same-parsed-body invariant (no TOCTOU):** `Registry::rehydrate` verifies and constructs from the SAME
+already-parsed received wire structure — it MUST NOT re-parse or re-derive the body between verify and
+construct (else an attacker crafts input where the canon-for-verify differs from the structure-used-to-
+construct: verify passes on form A, construct runs form B). One received wire array, canonicalized once
+for verify, its `class`/`args` used directly for construct.
+
+**Wire + Registry integration (PHP):** `Wire::project` adds `fp` = `ripht_fingerprint_mint(canonical
+body)` to the produced wire. `Registry::rehydrate` FIRST recomputes the canonical body from the received
+wire (minus `fp`) and calls `ripht_fingerprint_verify` → `Refused('fingerprint_invalid')` /
+`Refused('fingerprint_unavailable')` BEFORE any allowlist/construct gate. MAC'ing `caps` too closes
+cap-escalation on a captured wire (an attacker can't add caps), on top of the far Registry re-check.
+
+**Secret = per-INSTALL, FAIL-CLOSED (security-critical):** a generated secret persisted OUTSIDE the binary
+(0600 key file), Rust-loaded at boot, sourced via the config-secret handling of spec-09 (a secret-tagged
+config value, crossing to the fork child on the private socketpair + the `secretKeys` manifest, Rust-held,
+never PHP). NOT per-build (that ships the secret inside the distributed binary → forgeable by the untrusted
+parties it targets). **There is NO hardcoded/default-secret fallback anywhere in the real path** — a
+missing secret makes mint/verify REFUSE all `fp`-required crossings (same closed-default posture as an
+empty Registry → all-Refused). The sandbox proves the MECHANISM with a fixed TEST secret that is test-only
+and MUST NEVER become a shipping default; the real 0600 key-file load lands in `crates/ripht`.
+
+**Reserved:** anti-replay. A per-message MAC stops forge + tamper but permits verbatim replay (resubmit an
+unchanged captured wire). If stored-job double-execution matters, add a nonce / one-time-id INTO the MAC —
+a separate anti-replay layer, not the fingerprint's core job.
 
 ## Reserved (contract evolution — pin the shape, implement later)
 
@@ -137,13 +247,16 @@ build.
   ripht-php's scheduler composes them — P1 may unify them behind one native). **First consumer:** the
   scheduler's timer-only wait branch (`Scheduler::waitForEvents`) currently uses a blind `usleep` bounded
   by the soonest timer/deadline — correct only because the loop does not yet consume the process-events
-  family; when it does (Rust-owned forking / a bidirectional channel), that branch must convert to a
-  bounded reactor wait so one kernel wait handles timeout OR a lifecycle event. **Stub lockstep:** the 6
-  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen 17) but PHP-unconsumed
-  today, so they are deliberately ABSENT from `php/stubs/ripht-natives.php` (PHPStan-max stays green because
-  they are named only in a Scheduler comment, never called). They MUST be added to the stub in the SAME
-  change that first calls one (the `usleep`→`ripht_reactor_wait` conversion), or PHPStan-max goes red on
-  the first real call.
+  family. NOTE: P3 Rust-owned forking did NOT trigger this — the sandbox parks the caller on the
+  fd-readiness reactor (`parkOnReadable` on the child socket-end handle) + `pcntl_waitpid`, so it consumes
+  neither the `ripht_reactor_*` process-events natives nor requires the conversion. A future consumer that
+  DOES park on process-events (e.g. `crates/ripht` backing the fork handle with `ProcessEventWait`, or a
+  bidirectional channel) must convert that branch to a bounded reactor wait. **Stub lockstep:** the 6
+  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen native set — 18 with
+  `ripht_process_run`) but PHP-unconsumed today, so they are deliberately ABSENT from
+  `php/stubs/ripht-natives.php` (PHPStan-max stays green because they are named only in a Scheduler comment,
+  never called). They MUST be added to the stub in the SAME change that first calls one, or PHPStan-max goes
+  red on the first real call.
 - **Monotonic clock native:** a ns clock for cross-process deadlines (today `hrtime(true)` suffices
   in-process; a shared cross-process epoch is a coordination add).
 

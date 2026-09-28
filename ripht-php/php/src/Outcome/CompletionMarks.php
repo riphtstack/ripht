@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
 
 /**
  * The derived accessors every Completion variant shares. Identity and the raw

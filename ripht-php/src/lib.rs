@@ -9,6 +9,7 @@
 //! This host is the contract-first bridge: when P1 registers these natives inside
 //! `ripht`, the host is swapped out with zero change to the PHP library.
 
+pub mod fingerprint;
 pub mod host;
 pub mod native;
 pub mod protocol;

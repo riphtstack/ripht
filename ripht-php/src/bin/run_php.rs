@@ -7,6 +7,12 @@ use std::path::PathBuf;
 use ripht_php_host::host;
 
 fn main() {
+    // A Rust-owned fork re-execs this binary with the child-boot marker set; that
+    // path reads its inputs off the inherited socket, never from argv.
+    if host::is_fork_child() {
+        host::run_fork_child();
+    }
+
     let script = std::env::args()
         .nth(1)
         .expect("usage: run_php <script.php> [KEY=VALUE ...]");

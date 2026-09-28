@@ -31,5 +31,11 @@ ripht = { path = "../crates/ripht", default-features = false, features = [
 nix = { version = "0.31.3", features = ["process", "signal", "socket", "net"] }
 polling = "3"
 libc = "0.2"
+# Operation fingerprint (P4 #7): a vetted HMAC over a canonical wire body. `hmac`'s
+# nested construction is length-extension-immune, and its `verify_slice` compares in
+# constant time (via `subtle`) — never a hand-rolled MAC or a `==` on the hex.
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
 
 [workspace]

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Fork;
 
 /**
  * Whether a process is the original root or a spawned fork child. Part of the

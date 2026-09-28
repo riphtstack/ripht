@@ -18,7 +18,7 @@ namespace Ripht\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Completed;
+use Ripht\Outcome\Completed;
 use Ripht\Contract\Context;
 use Ripht\Cpu;
 use Ripht\Runtime\Runtime;

@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
+
+use Ripht\Contract\Completion;
 
 /**
  * The SCHEDULER/REACTOR/HOST itself failed (poller error, fd exhaustion, native

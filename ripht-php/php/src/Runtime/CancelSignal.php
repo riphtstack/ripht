@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
-use Ripht\Contract\CancelCause;
+use Ripht\Outcome\CancelCause;
 
 /**
  * Delivered INTO a parked fiber as an event: the scheduler resumes a fiber whose

@@ -18,7 +18,7 @@ namespace Ripht\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\ChannelClosed;
+use Ripht\Channel\ChannelClosed;
 use Ripht\Contract\Context;
 use Ripht\Runtime\Runtime;
 

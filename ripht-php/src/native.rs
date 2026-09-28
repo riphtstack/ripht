@@ -1,4 +1,4 @@
-//! The `ripht_*` native functions this spike registers — 17 in all, across four
+//! The `ripht_*` native functions this spike registers — 20 in all, across six
 //! families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the spike-owned readiness reactor over opaque
@@ -10,6 +10,13 @@
 //! - **reactor capability** (`ripht_reactor_*`): version-stamped wrappers over the
 //!   process-events capability layer (opaque `String` handles), which already
 //!   refuses to hand PHP an fd/pid/pointer.
+//! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
+//!   sibling over an inherited socketpair, returning `{ok, handle, pid}` — PHP writes
+//!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
+//! - **operation fingerprint** (`ripht_fingerprint_*`): a per-message HMAC-SHA256 MAC
+//!   over a PHP-canonicalized wire body — mint returns `{ok, fp}` or refuses
+//!   `secret_unavailable`; verify constant-time compares and returns `{ok}`,
+//!   `fingerprint_invalid`, or `secret_unavailable` ([`crate::fingerprint`]).
 //!
 //! Every handler shares one shape: [`native::invoke`] wraps the body, contains
 //! any panic, and writes a fallback value on failure. A failure is returned as a
@@ -31,12 +38,13 @@ use ripht::internals::process_events::capabilities;
 use ripht::internals::process_events::events::WakeStatus;
 use ripht::process::ProcessIdentity;
 
+use crate::fingerprint::{self, VerifyOutcome};
 use crate::protocol;
 use crate::reactor;
 
 /// The functions this spike registers. All data is `'static`, as PHP retains
 /// the name and arginfo pointers for the life of the process.
-pub static FUNCTIONS: [Function; 17] = [
+pub static FUNCTIONS: [Function; 20] = [
     // SAFETY: names and arginfo point to immutable static data; handlers use
     // PHP's native calling convention.
     unsafe {
@@ -180,6 +188,34 @@ pub static FUNCTIONS: [Function; 17] = [
             1,
         )
     },
+    // --- P3 Rust-owned forking: spawn a fresh sibling, hand PHP the parent-end
+    //     handle + child pid; PHP owns the init frame, park, reply, and reap ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_process_run".as_ptr(),
+            zif_process_run,
+            PROCESS_RUN_ARGINFO.as_ptr().cast(),
+            0,
+        )
+    },
+    // --- P4 #7 operation fingerprint: HMAC-SHA256 mint + constant-time verify over a
+    //     PHP-canonicalized wire body; Rust holds only the secret + primitive ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fingerprint_mint".as_ptr(),
+            zif_fingerprint_mint,
+            FP_MINT_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_fingerprint_verify".as_ptr(),
+            zif_fingerprint_verify,
+            FP_VERIFY_ARGINFO.as_ptr().cast(),
+            2,
+        )
+    },
 ];
 
 // Row 0 is the return-type row; its second field is the count of *required*
@@ -224,6 +260,23 @@ static NET_CONNECT_ARGINFO: [ArgInfo; 4] = [
 static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
+];
+
+// --- P3 Rust-owned forking arginfo (no args: PHP builds the init frame and writes
+//     it over the returned handle) ---
+static PROCESS_RUN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+
+// --- P4 #7 operation-fingerprint arginfo. The body is bytes (a canonical JSON
+//     document); read as bytes so the MAC is over the exact bytes PHP handed us ---
+static FP_MINT_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"canonical_body".as_ptr(), NativeType::String),
+];
+
+static FP_VERIFY_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 2),
+    ArgInfo::required(c"canonical_body".as_ptr(), NativeType::String),
+    ArgInfo::required(c"fp".as_ptr(), NativeType::String),
 ];
 
 // --- G5 fd-readiness arginfo (int handles) ---
@@ -740,6 +793,91 @@ unsafe extern "C" fn zif_net_connect_result(
                 Ok(match reactor::connect_result(id) {
                     Ok(()) => protocol::ok_value([]),
                     Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_process_run(): array` → `{ok: true, handle: int, pid: int}` or a refusal.
+///
+/// Re-execs `current_exe` as a fresh sibling process (child-boot mode) over an
+/// inherited AF_UNIX socketpair, returning the parent-end reactor handle and the
+/// child pid. PHP writes the version-led init frame over the handle, parks on it for
+/// the child's reply frame, and reaps the pid — Rust owns only spawn, fd-inheritance,
+/// and the parent-end handle. Takes no arguments: the payload (autoload path,
+/// comproot class, config snapshot, and the projected wires) is PHP-built and travels
+/// over the socket, never argv/env.
+unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |_call| {
+                Ok(match crate::host::spawn_child() {
+                    Ok((handle, pid)) => protocol::ok_value([
+                        ("handle", PhpValue::from(handle as i64)),
+                        ("pid", PhpValue::from(pid)),
+                    ]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fingerprint_mint(string $canonical_body): array` → `{ok: true, fp: string}`
+/// or a refusal `{…reason: 'secret_unavailable'}` when no per-install secret is loaded
+/// (FAIL-CLOSED). The MAC is HMAC-SHA256 over the exact bytes PHP hands us; Rust never
+/// sees the wire's structure.
+unsafe extern "C" fn zif_fingerprint_mint(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let body = call.arg_value(1)?.bytes()?;
+
+                Ok(match fingerprint::mint(body) {
+                    Some(fp) => protocol::ok_value([("fp", PhpValue::from(fp.as_str()))]),
+                    None => protocol::refused_value("secret_unavailable"),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_fingerprint_verify(string $canonical_body, string $fp): array` →
+/// `{ok: true}` when a fresh MAC of the body matches `$fp` (CONSTANT-TIME compare), a
+/// refusal `fingerprint_invalid` when it does not, or `secret_unavailable` when no
+/// secret is loaded. Never throws across the boundary.
+unsafe extern "C" fn zif_fingerprint_verify(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let body = call.arg_value(1)?.bytes()?;
+                let fp = call.arg_value(2)?.string()?;
+
+                Ok(match fingerprint::verify(body, fp) {
+                    VerifyOutcome::Valid => protocol::ok_value([]),
+                    VerifyOutcome::Invalid => protocol::refused_value("fingerprint_invalid"),
+                    VerifyOutcome::SecretUnavailable => {
+                        protocol::refused_value("secret_unavailable")
+                    }
                 })
             },
         )

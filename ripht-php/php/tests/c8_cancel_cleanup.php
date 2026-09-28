@@ -20,34 +20,13 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\CancelCause;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\CancelCause;
 use Ripht\Contract\Context;
-use Ripht\Contract\Runnable;
-use Ripht\Registry;
+use Ripht\Fixtures\AppComproot;
+use Ripht\Fixtures\SlowPidWriter;
 use Ripht\Runtime\Runtime;
 use Ripht\SocketTransport;
-use Ripht\Time;
-
-/**
- * Records its own pid to a file the parent can read, then sleeps far longer than
- * the parent's deadline. The parent's deadline must fire first, kill this child,
- * and reap it — so this far-side sleep never runs to completion.
- */
-final readonly class SlowPidWriter implements Runnable
-{
-    public function __construct(
-        public string $pidFile,
-    ) {}
-
-    public function __invoke(Context $context): int
-    {
-        file_put_contents($this->pidFile, (string) (getmypid() ?: 0));
-        Time::sleep(3.0);
-
-        return 1;
-    }
-}
 
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
@@ -67,9 +46,12 @@ if ($pidFile === false) {
     exit(1);
 }
 $t0 = hrtime(true);
-$registry = new Registry();
-$registry->declare(SlowPidWriter::class);
-$results = new Runtime(registry: $registry)->run(static function (Context $c) use ($pidFile): array {
+$autoloadPath = __DIR__ . '/../vendor/autoload.php';
+$results = new Runtime(
+    registry: new AppComproot()->registry(),
+    comprootClass: AppComproot::class,
+    autoloadPath: $autoloadPath,
+)->run(static function (Context $c) use ($pidFile): array {
     return $c->withDeadline(0.15)->parallel([
         static fn (Context $x): mixed => $x->runProcess(new SlowPidWriter($pidFile)),
     ]);

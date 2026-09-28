@@ -12,12 +12,12 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\CancelCause;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\CancelCause;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
-use Ripht\Contract\HostFault;
-use Ripht\Contract\Threw;
+use Ripht\Outcome\HostFault;
+use Ripht\Outcome\Threw;
 use Ripht\Io;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;

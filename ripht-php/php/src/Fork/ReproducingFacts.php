@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Fork;
 
 /**
  * The REPRODUCING tier of a fork's host facts — everything that is IDENTICAL in

@@ -12,16 +12,17 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\CancelCause;
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\Completed;
-use Ripht\Contract\CompletionStatus;
-use Ripht\Contract\HostFault;
-use Ripht\Contract\Refused;
-use Ripht\Contract\Threw;
+use Ripht\Outcome\CancelCause;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\Completed;
+use Ripht\Outcome\CompletionStatus;
+use Ripht\Outcome\HostFault;
+use Ripht\Outcome\Refused;
+use Ripht\Outcome\Threw;
 
 $interfaces = ['Context', 'Completion', 'Projectable', 'Runnable', 'IdentityKeyed', 'HasCapabilities', 'Channel', 'Transport', 'Runtime'];
-$classes = ['Completed', 'Cancelled', 'Threw', 'HostFault', 'Refused', 'ChannelClosed', 'SelectResult'];
+$outcomeClasses = ['Completed', 'Cancelled', 'Threw', 'HostFault', 'Refused'];
+$channelClasses = ['ChannelClosed', 'SelectResult'];
 
 $failures = [];
 foreach ($interfaces as $i) {
@@ -29,8 +30,13 @@ foreach ($interfaces as $i) {
         $failures[] = "missing interface {$i}";
     }
 }
-foreach ($classes as $c) {
-    if (!class_exists("Ripht\\Contract\\{$c}")) {
+foreach ($outcomeClasses as $c) {
+    if (!class_exists("Ripht\\Outcome\\{$c}")) {
+        $failures[] = "missing class {$c}";
+    }
+}
+foreach ($channelClasses as $c) {
+    if (!class_exists("Ripht\\Channel\\{$c}")) {
         $failures[] = "missing class {$c}";
     }
 }
@@ -40,7 +46,7 @@ if (!enum_exists(CancelCause::class)) {
 if (!enum_exists(CompletionStatus::class)) {
     $failures[] = 'missing enum CompletionStatus';
 }
-if (!trait_exists('Ripht\\Contract\\CompletionMarks')) {
+if (!trait_exists('Ripht\\Outcome\\CompletionMarks')) {
     $failures[] = 'missing trait CompletionMarks';
 }
 

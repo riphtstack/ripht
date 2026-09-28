@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
 
 /**
  * The refusal VALUE from `Registry::rehydrate` — an undeclared class, a missing

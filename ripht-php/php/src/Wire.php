@@ -7,6 +7,7 @@ namespace Ripht;
 use Ripht\Contract\HasCapabilities;
 use Ripht\Contract\IdentityKeyed;
 use Ripht\Contract\Projectable;
+use Ripht\Native\Fingerprint;
 
 /**
  * Projects ANY `Projectable` into an inert, versioned wire value — the carrier
@@ -17,8 +18,11 @@ use Ripht\Contract\Projectable;
  * and records any declared required capabilities. It knows nothing about Units,
  * outcomes, or any framework concept; it is general.
  *
- * The produced shape: `{v, class, args, id, caps}`. `Registry::rehydrate` is the
- * far-side inverse, gated by an allowlist.
+ * The produced shape: `{v, class, args, id, caps, fp}`. `fp` is the operation
+ * fingerprint — a per-message MAC (P4 #7) over the canonical `{v, class, args, id,
+ * caps}` body, minted by the Rust native so a wire that was forged, tampered with, or
+ * replayed with attacker-chosen args is rejected at rehydration. `Registry::rehydrate`
+ * is the far-side inverse: it verifies `fp` FIRST, then applies the allowlist.
  */
 final class Wire
 {
@@ -26,13 +30,13 @@ final class Wire
     public const int VERSION = 1;
 
     /**
-     * @return array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>}
+     * @return array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}
      */
     public static function project(Projectable $value): array
     {
         $args = self::constructorArgs($value);
 
-        return [
+        $body = [
             'v' => self::VERSION,
             'class' => $value::class,
             'args' => $args,
@@ -41,6 +45,65 @@ final class Wire
                 : self::derivedIdentity($value::class, $args),
             'caps' => $value instanceof HasCapabilities ? $value->requiredCapabilities() : [],
         ];
+
+        /**
+         * Mint the operation fingerprint over the canonical body and stamp it on. Mint
+         * throws (via the Native adapter) when no secret is loaded or the body cannot
+         * canonicalize — a wire that cannot be authenticated must not cross, exactly as
+         * a non-wire-safe arg throws above. `fp` is never part of its own canon.
+         */
+        $body['fp'] = new Fingerprint()->mint(self::canonicalBody($body));
+
+        return $body;
+    }
+
+    /**
+     * The INJECTIVE canonical byte form of a wire body — the exact bytes the operation
+     * fingerprint MAC is computed over, at BOTH mint and verify, so the two are
+     * byte-identical. It is a SINGLE `json_encode` of the recursively key-sorted body
+     * (`ksort` at every array level), EXCLUDING `fp`. Injectivity is a security
+     * requirement: two DISTINCT bodies must never produce the same bytes, or a collision
+     * forges a wire without the secret. A single typed JSON document is injective — JSON
+     * is self-delimiting (quotes, brackets) and type-distinguishing (`"1"` is not `1`) —
+     * whereas a delimiter concat (`class . '|' . …`) blurs field boundaries and is only
+     * identity-grade (that is why {@see derivedIdentity} is NOT reused here).
+     *
+     * `json_encode` CAN fail — a NAN/INF float or a malformed-UTF-8 string passes the
+     * wire-safe scalar check yet is unencodable. `JSON_THROW_ON_ERROR` turns that into a
+     * loud `JsonException` rather than a silent empty canon that would collide every
+     * unencodable body onto one MAC; `JSON_PARTIAL_OUTPUT_ON_ERROR` (which would mask a
+     * failure into partial output) is deliberately never used. The flags are fixed and
+     * identical at both ends. The input is the in-memory (decoded) body, never raw wire
+     * bytes, so PHP's `"1"`-key normalization is identical at mint and verify.
+     *
+     * @param array<string, mixed> $body
+     *
+     * @throws \JsonException when the body carries an unencodable value.
+     */
+    public static function canonicalBody(array $body): string
+    {
+        unset($body['fp']);
+        self::ksortRecursive($body);
+
+        return json_encode($body, JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * Sort an array by key IN PLACE at every level, so `json_encode` produces one
+     * canonical byte sequence regardless of the order keys were inserted. Recurses into
+     * every nested array (the args map, the caps list, and any array-valued arg).
+     *
+     * @param array<array-key, mixed> $value
+     */
+    private static function ksortRecursive(array &$value): void
+    {
+        ksort($value);
+        foreach ($value as &$element) {
+            if (is_array($element)) {
+                self::ksortRecursive($element);
+            }
+        }
+        unset($element);
     }
 
     /**

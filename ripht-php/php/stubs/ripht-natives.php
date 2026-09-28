@@ -44,3 +44,29 @@ function ripht_net_connect(string $host, int $port, bool $tls): array {}
 
 /** @return array{ok: true}|array{protocol: int, kind: string, reason: string} */
 function ripht_net_connect_result(int $handle): array {}
+
+/**
+ * Rust-owned forking: spawn a fresh sibling process over an inherited socketpair and
+ * return the parent-end reactor handle plus the child pid. PHP writes the init frame
+ * over `handle`, parks on it for the reply, and reaps `pid`.
+ *
+ * @return array{ok: true, handle: int, pid: int}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_process_run(): array {}
+
+/**
+ * Operation fingerprint (P4 #7): mint a per-message HMAC over the canonical wire body.
+ * Refuses `secret_unavailable` when no per-install secret is loaded (fail-closed).
+ *
+ * @return array{ok: true, fp: string}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_fingerprint_mint(string $canonical_body): array {}
+
+/**
+ * Operation fingerprint (P4 #7): recompute the MAC over the canonical body and
+ * CONSTANT-TIME compare to `$fp`. `{ok: true}` on a match, else a refusal with reason
+ * `fingerprint_invalid` or `secret_unavailable`.
+ *
+ * @return array{ok: true}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_fingerprint_verify(string $canonical_body, string $fp): array {}

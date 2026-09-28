@@ -18,7 +18,8 @@ require __DIR__ . '/../vendor/autoload.php';
 use Ripht\Contract\HasCapabilities;
 use Ripht\Contract\IdentityKeyed;
 use Ripht\Contract\Projectable;
-use Ripht\Contract\Refused;
+use Ripht\Native\Fingerprint;
+use Ripht\Outcome\Refused;
 use Ripht\Registry;
 use Ripht\Wire;
 
@@ -98,9 +99,16 @@ $grantedRegistry->declare(Secret::class, ['db']);
 $granted = $grantedRegistry->rehydrate($secretWire);
 $assert($granted instanceof Secret && $granted->value === 's3cr3t', 'granting the capability lets it rehydrate');
 
-/** 4) Version skew → Refused. */
+/**
+ * 4) Version skew → Refused. The fingerprint is verified BEFORE the version gate, so a
+ *    version-skewed wire must still carry a VALID fp for its own (skewed) body to reach
+ *    the version check — re-mint over the v=999 body. (A skewed body with a stale fp is
+ *    tampering and refuses as `fingerprint_invalid`, covered by c13.)
+ */
 $skewed = $wire;
 $skewed['v'] = 999;
+unset($skewed['fp']);
+$skewed['fp'] = new Fingerprint()->mint(Wire::canonicalBody($skewed));
 $skew = $registry->rehydrate($skewed);
 $assert($skew instanceof Refused && $skew->reason === 'version_skew', 'a version skew is Refused(version_skew)');
 

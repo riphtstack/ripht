@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
 
 /**
  * WHY a unit cancelled — the scheduler knows, so it's mechanism, not policy.

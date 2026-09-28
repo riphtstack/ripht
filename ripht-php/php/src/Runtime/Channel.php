@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
+use Ripht\Channel\ChannelClosed;
+use Ripht\Channel\SelectResult;
+use Ripht\Channel\SendOnClosed;
 use Ripht\Contract\Channel as ChannelContract;
-use Ripht\Contract\ChannelClosed;
-use Ripht\Contract\SelectResult;
-use Ripht\Contract\SendOnClosed;
 
 /**
  * A bounded, backpressuring, cancellation-aware, select-able fiber-to-fiber channel

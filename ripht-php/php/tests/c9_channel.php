@@ -15,12 +15,12 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\CancelCause;
-use Ripht\Contract\ChannelClosed;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\CancelCause;
+use Ripht\Channel\ChannelClosed;
 use Ripht\Contract\Context;
-use Ripht\Contract\HostFault;
-use Ripht\Contract\SendOnClosed;
+use Ripht\Outcome\HostFault;
+use Ripht\Channel\SendOnClosed;
 use Ripht\Runtime\Runtime;
 
 $failures = [];

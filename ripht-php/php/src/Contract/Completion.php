@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Contract;
 
+use Ripht\Outcome\CompletionStatus;
+
 /**
  * The raw completion signal — a tagged sum, FOUR variants:
  *   Completed | Cancelled | Threw | HostFault.

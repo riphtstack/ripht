@@ -10,12 +10,24 @@
 > each `withCarried` fires a consumer-subscribed `onScopeDerived(parent, child)` hook (wired via the
 > `Runtime` constructor) so derivations are traceable. `Registry` moves off the capability bag onto
 > `Runtime(?Registry $registry = null)` — a core input, inherited IMMUTABLE down the chain (a child can
-> never widen the process-crossing allowlist). `runProcess`/`parallelProcess` `$bootstrap` becomes
-> `(callable(Context): Context)|null` — it DERIVES and RETURNS the far-side scope (the composition root
-> re-run, establishing the far `Env` via `withCarried`). Also adds `Ripht\Unwind` — `throw new Unwind($v)`
-> settles a work as `Completed($v)` (control-flow early return, caught before `Throwable`, children still
-> awaited). `Completion` unchanged. Owner-directed #5 + #3; designed with the framework session, verified by
-> C1–C11 + examples green. (P9 cuts the formal v1.7.)
+> never widen the process-crossing allowlist). **Rust-owned forking (#1):** `runProcess`/`parallelProcess`
+> DROP the closure `$bootstrap` and gain `list<Projectable> $cross = []` — a fork now SPAWNS a fresh
+> re-exec'd sibling (no `pcntl_fork`, no parent heap, cross-platform), so what crosses is NAMED explicitly
+> at the call (Projectable + Registry-allowlisted); the child re-runs a declared `Comproot` (a re-locatable
+> class-string on `Runtime(?string $comprootClass)`) to rebuild the far `Env` from `ReproducingFacts`
+> (host facts, config-snapshot injected, identity structurally excluded), merging the crossed overrides.
+> New `Contract` types: `Comproot`, `ReproducingFacts`/`IdentityFacts`, `ScopeCarrier` (`crossesFork()`),
+> `RegistryProvider` (the far allowlist source), `ForkRole`. Native surface: `ripht_process_run(): {handle,
+> pid}` (Rust owns spawn+fd; PHP owns the v7-framed init/reply protocol + park + reap), plus the operation
+> fingerprint (P4 #7) `ripht_fingerprint_mint(canonical_body): {fp}` / `ripht_fingerprint_verify(canonical_body,
+> fp): {ok}` (Rust holds only the per-install secret + HMAC-SHA256 primitive; touched only through the
+> `Ripht\Native\Fingerprint` adapter — `Wire::project` mints, `Registry::rehydrate` verifies first). **Also:**
+> `Ripht\Unwind` — `throw new Unwind($v)` settles a work `Completed($v)` (early return, caught before
+> `Throwable`, children awaited); `Completion` gains `err(): string` + `errOr(mixed): mixed` (per-variant
+> failure message, the outcome-axis mirror of `value()`/`valueOr()`; `valueOr`/`errOr` eval a callable
+> default lazily); and `onReap` now fires on a DERIVED scope node (`child`/`withCarried`/`withDeadline`),
+> cascaded LIFO when its creating scope reaps (was silently dropped). Owner-directed #5+#3+#1; designed with
+> the framework session, verified by C1–C12 + examples green. (P9 cuts the formal v1.7.)
 > v1.6 (2026-09-27): `Completion` gains a PROPERTY introspection surface (owner-directed) — a
 > `CompletionStatus` enum (`$status` for `match`), boolean hooks `$ok/$failed/$cancelled/$threw/$hostFaulted`
 > derived from `$status`, `$durationNs`, and value-extraction methods `value()`/`valueOr()`; the marks
@@ -143,6 +155,13 @@ an outcome:
 - **Value extraction (methods):** `value(): mixed` (the Completed value, else a `LogicException`) ·
   `valueOr(mixed $default): mixed` (the Completed value, else the default). `$value` as a property lives
   only on `Completed`; these read it off any variant without ceremony.
+- **Failure extraction (methods, the outcome-axis MIRROR of the above):** `err(): string` (a normalized
+  failure message — `Threw` → `class: message`, `Cancelled` → `cancelled: Cause (detail)`, `HostFault` →
+  `host fault: reason`; throws a `LogicException` on `Completed`, implemented per-variant so a new variant
+  must declare its own) · `errOr(mixed $default): mixed` (the failure message, else the default). It reads
+  the CALL's failure payload, NEVER the returned value's meaning (see the two-axis marker below); it is a
+  flattened string, deliberately NOT a monadic `E` (the three failure payloads differ; a typed `Result<T,E>`
+  is a consumer's to layer). `valueOr`/`errOr` evaluate a `callable` default lazily, handed the completion.
 - **`Ripht\Unwind` — the sanctioned early return (settles `Completed`, never `Threw`):**
   `throw new Ripht\Unwind($value)` from anywhere in a work unwinds straight to the supervision frame and
   settles that work as `Completed($value)` — the same outcome as returning `$value`, but reachable from
@@ -195,25 +214,31 @@ the honest home for running a PHP unit off the carrier:
 
 - `Runnable extends Projectable` — the unit of cross-process work: a `__invoke(Context): mixed` that also
   projects (a closure can't cross a fork, so it's a Projectable, not a callable).
-- `Context::runProcess(Runnable, ?callable $bootstrap = null): Completion|Refused` — project → cross →
-  rehydrate far-side through the tier's `Registry` (gated) → invoke with a far context → project the
-  `Completion` back; or `Refused` when the far tier didn't declare/grant it (never ran). The fiber parks
-  until done; cancellation-aware.
-- `Context::parallelProcess(list<Runnable> $works, ?callable $bootstrap = null): list<Completion|Refused>`
+- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; cross-platform). It has
+  nothing from the parent, so it re-runs a DECLARED composition root to rebuild its world: set
+  `Runtime(?string $comprootClass)` to a re-locatable `Ripht\Contract\Comproot` class-string. The child
+  autoloads it, calls `$comproot($reproducingFacts, $crossed)` → the far `Env`, and reads the far allowlist
+  off the same comproot when it implements `Ripht\Contract\RegistryProvider` (without it → empty registry →
+  every crossing `Refused`, a safe closed default). `ReproducingFacts` = host facts + the injected
+  `config_snapshot`; it structurally EXCLUDES process identity (`IdentityFacts`), so base `Env` reproduces.
+- `Context::runProcess(Runnable $work, list<Projectable> $cross = []): Completion|Refused` — project →
+  spawn a fresh re-exec'd child → rebuild the far `Env` via the comproot → rehydrate `$work` (Registry-
+  gated, allowlist-before-instantiate) → invoke under the far `Env` → project the `Completion` back; or
+  `Refused` when a class is unlisted/non-autoloadable or a NAMED `$cross` value can't cross. `$cross` names
+  what crosses EXPLICITLY at the call (each a `Projectable` + Registry-allowlisted — a runtime override
+  reaches the far subtree this way; `carried()` NEVER auto-crosses a fork). The calling fiber parks;
+  cancellation-aware (a deadline kills + reaps the child).
+- `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = []): list<Completion|Refused>`
   — run N Runnables across sibling processes concurrently and return the FLAT results (each element IS the
   raw `runProcess` return, NOT wrapped in a `parallel`-style `Completed`). Prefer this over
   `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
-  - **Far-side scope via `$bootstrap(Context $far): Context`.** The child's root context is FRESH — it
-    carries nothing from the parent (a forked DB/socket handle corrupts). `$bootstrap` runs in the child
-    on the fresh root and RETURNS the far-side scope (typically `$far->withCarried(new Env(...))`) with
-    freshly REBUILT dependencies; the Runnable runs under the returned scope and binds them from
-    `carried()` at dispatch. It is fork-inherited (not projected), so it must build fresh instances and
-    never close over a live parent handle — the composition root, re-run in the child. Without it the
-    Runnable runs on the bare root (`carried()` is null), so only a dependency-less (pure-compute)
-    Runnable works across the fork. (`carried()` never auto-crosses a fork; the far scope is always
-    established explicitly here — a fork-safety marker making a live-instance override's crossing
-    detectable is reserved for the Rust-owned forking work.)
+  - **Only a named, autoloadable, allowlisted class crosses.** An inline/anonymous `Runnable` (or `$cross`
+    value) has no resolvable class-string for the child's autoloader → `Refused` at projection. Refusal
+    splits by knowability: a `crossesFork()`-false `$cross` value → parent-side, before the spawn; an
+    unlisted class → child-side, after the comproot rebuilds the allowlist.
+  - **Refusal placement + fork-safety marker `ScopeCarrier::crossesFork(): bool`** is the consumer's intent
+    marker; the real gate is Projectable + Registry.
 - A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
   scalar/array), same as its ctor Args — a non-projectable object return can't cross. (This is what
   closes the "Decision-as-outcome crossing": a Projectable Decision returns cleanly as `Completed`.)

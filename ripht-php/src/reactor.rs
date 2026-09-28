@@ -343,6 +343,72 @@ pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
     })
 }
 
+/// Mints the socketpair for a Rust-owned fork: the PARENT end is registered in the
+/// reactor (returned as an opaque handle for PHP to arm/park/read/write) and made
+/// `CLOEXEC` so it never leaks into the spawned child; the CHILD end is returned as
+/// a raw `OwnedFd` deliberately left inheritable (no `CLOEXEC`) so it survives the
+/// child's `execve`. The caller passes the child end's fd number to the child via an
+/// env var and closes its own copy right after the spawn — leaving the child as the
+/// only holder of that end, so a child that dies pre-reply reaches the parent as EOF.
+pub fn spawn_socketpair() -> Result<(u64, OwnedFd), String> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+
+    let (parent_end, child_end) = socketpair(
+        AddressFamily::Unix,
+        SockType::Stream,
+        None,
+        SockFlag::empty(),
+    )
+    .map_err(|error| format!("spawn_socketpair: {error}"))?;
+    set_cloexec(&parent_end)?;
+    suppress_sigpipe(&parent_end);
+    suppress_sigpipe(&child_end);
+
+    let id = with_reactor(|reactor| {
+        let id = reactor.next;
+        reactor.next += 1;
+        reactor.fds.insert(id, parent_end);
+        Ok(id)
+    })?;
+    Ok((id, child_end))
+}
+
+/// Adopts an already-open raw fd (a socketpair end inherited across the fork's
+/// `execve`) into the child's reactor and returns its opaque handle, so the child's
+/// PHP reads the init frame and writes its reply through the same `ripht_fd_*`
+/// surface every other handle uses. Called once, on the carrier thread, in a
+/// freshly-spawned child that owns the descriptor.
+pub fn adopt(raw_fd: std::os::fd::RawFd) -> Result<u64, String> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: `raw_fd` is the child end the parent set inheritable and named in the
+    // fork-reserved env var; this child owns it exclusively after the spawn.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    suppress_sigpipe(&fd);
+
+    with_reactor(|reactor| {
+        let id = reactor.next;
+        reactor.next += 1;
+        reactor.fds.insert(id, fd);
+        Ok(id)
+    })
+}
+
+/// Sets `FD_CLOEXEC` on an owned descriptor (through `libc::fcntl`, the pattern the
+/// build provider already uses) so it is closed automatically at the next `execve`.
+fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
+    // SAFETY: `fd` is owned and valid; F_GETFD/F_SETFD only read or modify the
+    // descriptor flags, never memory.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+    if flags < 0 {
+        return Err(format!("fcntl_getfd: {}", std::io::Error::last_os_error()));
+    }
+    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(format!("fcntl_setfd: {}", std::io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
 /// Closes a handle (disarms then drops the fd).
 pub fn close(id: u64) -> Result<(), String> {
     with_reactor(|reactor| {

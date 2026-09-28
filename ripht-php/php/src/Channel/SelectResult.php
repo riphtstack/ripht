@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Channel;
+
+use Ripht\Contract\Channel;
 
 /**
  * The outcome of `Context::select()` — which channel became ready and the value

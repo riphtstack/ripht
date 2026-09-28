@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
+
+use Ripht\Contract\Completion;
 
 /**
  * The supervisor stopped the unit (deadline/cancel). A value, never a throw.

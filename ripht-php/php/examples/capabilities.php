@@ -20,6 +20,7 @@ namespace Ripht\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
 use Ripht\Runtime\Runtime;
 
@@ -92,11 +93,11 @@ final readonly class GreetUnit
 }
 
 /**
- * @return array{root: string, child: string, root_after: string}
+ * @return array{root: string, child: string, root_after: string, child_reaper: string}
  */
 function capabilities_demo(): array
 {
-    $out = ['root' => '', 'child' => '', 'root_after' => ''];
+    $out = ['root' => '', 'child' => '', 'root_after' => '', 'child_reaper' => ''];
 
     new Runtime()->run(static function (Context $root) use (&$out): void {
         $baseEnv = new GreetEnv(new FormalGreeter());
@@ -104,6 +105,12 @@ function capabilities_demo(): array
         $base = $root->withCarried($baseEnv);
         /** A child subtree derives its own scope, carrying an overriding GreetEnv. */
         $child = $base->withCarried($baseEnv->with(new CasualGreeter()));
+
+        /** onReap on a derived (carried) scope fires when that scope reaps — the hook
+         *  receives the scope's raw Completion (Completed on a clean drain). */
+        $child->onReap(function (Completion $completion) use (&$out): void {
+            $out['child_reaper'] = $completion->ok ? 'reaped' : 'reaped-nonok';
+        });
 
         /**
          * Dispatch binds the typed Greeter from the scope's carried GreetEnv at the

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Ripht\Contract;
 
+use Ripht\Channel\SelectResult;
+use Ripht\Outcome\Refused;
+
 /**
  * The supervision context AND the nursery — the surface a consumer builds on.
  *
@@ -95,27 +98,30 @@ interface Context
     public function select(Channel ...$channels): SelectResult;
 
     /**
-     * Execute a `Runnable` in a SEPARATE PROCESS (real fork — CPU/fault isolation):
-     * project it, cross the boundary, rehydrate far-side through the tier's
-     * `Registry` (gated), invoke it with a far-side context, and project its
-     * `Completion` back. Returns the `Completion` (so the consumer classifies it
-     * exactly like an in-process one), or `Refused` when the far tier did not
-     * declare/grant it (the command was never run). The calling fiber parks until
-     * the process finishes; cancellation-aware (the deadline aborts it). Compose N
-     * across processes by `parallel([fn($c) => $c->runProcess($a), ...])`.
-     * (A durable pre-forked WorkerPool is a reserved optimization over this.)
+     * Execute a `Runnable` in a REAL FRESH SIBLING PROCESS (a re-exec'd child with no
+     * parent heap — CPU/fault isolation): project it, spawn the sibling, and far-side
+     * the child re-locates the app's `Comproot` by class-string, rebuilds the base
+     * `Env` from `ReproducingFacts`, rehydrates the `Runnable` through the tier's
+     * `Registry` (gated, allowlist-before-instantiate), runs it under a scope carrying
+     * that `Env`, and projects its `Completion` back. Returns the `Completion` (so the
+     * consumer classifies it exactly like an in-process one), or `Refused` — either a
+     * PARENT-SIDE fast-refuse of a named `$cross` value that is not `Projectable` or
+     * whose `crossesFork()` is false (no process spawned), or a CHILD-SIDE refusal of a
+     * `Runnable`/crossed class the far `Registry` does not allow. The calling fiber
+     * parks until the sibling finishes; cancellation-aware (the deadline kills + reaps
+     * it). Compose N across processes by `parallel([fn($c) => $c->runProcess($a), ...])`.
      *
-     * The far-side context is FRESH (it does not inherit the parent's live
-     * dependencies — a forked handle would corrupt). `$bootstrap(Context $far): Context`
-     * runs in the child on that fresh root and RETURNS the far scope with its
-     * dependencies established via `withCarried` (freshly REBUILT instances — the
-     * composition root, re-run in the child). It is fork-inherited, so it must build
-     * fresh instances, never close over a live parent handle. The Runnable then runs
-     * under the returned scope and binds its typed dependencies from `carried()`.
+     * Nothing crosses implicitly. `$cross` NAMES the projected overrides the child's
+     * `Comproot` merges onto the base `Env`; each must be a `Projectable` the
+     * `Registry` allows, and — when it implements `ScopeCarrier` — declare
+     * `crossesFork() === true`. Everything else the child needs is re-locatable (the
+     * `Comproot` class-string) or derived locally (`ReproducingFacts`). A closure
+     * cannot cross a fresh spawn, which is why the far environment is a re-located
+     * `Comproot`, not a fork-inherited bootstrap.
      *
-     * @param (callable(Context): Context)|null $bootstrap
+     * @param list<Projectable> $cross
      */
-    public function runProcess(Runnable $work, ?callable $bootstrap = null): Completion|Refused;
+    public function runProcess(Runnable $work, array $cross = []): Completion|Refused;
 
     /**
      * Run several `Runnable`s cross-process CONCURRENTLY — one `runProcess` per
@@ -123,12 +129,12 @@ interface Context
      * replies. Results are positional and FLAT: each element is the raw
      * `runProcess` return for that work (`Completion|Refused`), with no
      * `parallel`-style `Completed` wrapping — so `$results[$i]->ok` and
-     * `$results[$i]->value` read the outcome directly. `$bootstrap` derives the far
-     * scope fresh in every child exactly as `runProcess` documents it.
+     * `$results[$i]->value` read the outcome directly. `$cross` names the projected
+     * overrides every child merges, exactly as `runProcess` documents.
      *
      * @param list<Runnable> $works
-     * @param (callable(Context): Context)|null $bootstrap
+     * @param list<Projectable> $cross
      * @return list<Completion|Refused>
      */
-    public function parallelProcess(array $works, ?callable $bootstrap = null): array;
+    public function parallelProcess(array $works, array $cross = []): array;
 }

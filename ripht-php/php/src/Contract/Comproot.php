@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Contract;
 
+use Ripht\Fork\ReproducingFacts;
+
 /**
  * The app's single composition root, as a RE-LOCATABLE declared class — the one
  * seam that builds the base capability environment a work runs under. It must be a

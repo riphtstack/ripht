@@ -4,19 +4,21 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\CancelCause;
+use Ripht\Channel\SelectResult;
 use Ripht\Contract\Channel;
-use Ripht\Contract\Completed;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context as ContextContract;
-use Ripht\Contract\HostFault;
-use Ripht\Contract\Refused;
+use Ripht\Contract\Projectable;
 use Ripht\Contract\Runnable;
-use Ripht\Contract\SelectResult;
-use Ripht\Contract\Threw;
-use Ripht\Native\Reactor;
+use Ripht\Contract\ScopeCarrier;
+use Ripht\Native\Forking;
 use Ripht\Native\ReactorFault;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\CancelCause;
+use Ripht\Outcome\Completed;
+use Ripht\Outcome\HostFault;
+use Ripht\Outcome\Refused;
+use Ripht\Outcome\Threw;
 use Ripht\Registry;
 use Ripht\Unwind;
 use Ripht\Wire;
@@ -50,6 +52,21 @@ final class Context implements ContextContract
     /** @var list<callable> LIFO teardown */
     private array $reapHooks = [];
 
+    /**
+     * The bare scope-tree children this scope created via `child`/`withCarried`/
+     * `withDeadline` (NOT the framed fibers `spawn`/`parallel` mint — those settle
+     * their own `Completion` through `runFramed`). A bare node has no run-framed
+     * reap of its own, so it exits — and fires its `onReap` teardown — when its
+     * CREATING scope reaps, cascaded LIFO from `reap`. That is what makes
+     * `$scope->onReap(...)` on a derived scope actually fire.
+     *
+     * @var list<self>
+     */
+    private array $scopeChildren = [];
+
+    /** Reaped once: guards the cascade against a double fire on any node. */
+    private bool $reaped = false;
+
     /** The opaque value carried on THIS scope; the consumer owns its type. */
     private mixed $carried = null;
 
@@ -61,12 +78,24 @@ final class Context implements ContextContract
     /** @var ?\Fiber<mixed, mixed, mixed, mixed> */
     private ?\Fiber $closer = null;
 
+    /**
+     * The registry, derivation hook, and the three fork inputs (comproot class,
+     * config snapshot, autoload path) are all COPIED into every child, never read
+     * through the parent — that is what makes them immutable down the chain, exactly
+     * as {@see newChild} documents for the registry.
+     *
+     * @param array<string, mixed> $configSnapshot the host-materialized config a fork
+     *        child's comproot consumes as data (never re-read from disk)
+     */
     public function __construct(
         private readonly Scheduler $scheduler,
         private readonly ?self $parent = null,
         private readonly ?int $deadlineAt = null,
         private readonly ?Registry $registry = null,
         private readonly ?\Closure $onScopeDerived = null,
+        private readonly ?string $comprootClass = null,
+        private readonly array $configSnapshot = [],
+        private readonly ?string $autoloadPath = null,
     ) {}
 
     public function spawn(callable $work): void
@@ -144,7 +173,7 @@ final class Context implements ContextContract
 
     public function child(): ContextContract
     {
-        return $this->newChild();
+        return $this->adoptScope($this->newChild());
     }
 
     public function withDeadline(float $seconds): ContextContract
@@ -152,7 +181,29 @@ final class Context implements ContextContract
         $at = $this->scheduler->now() + (int) (max(0.0, $seconds) * 1_000_000_000);
         $min = $this->deadlineAt === null ? $at : min($this->deadlineAt, $at);
 
-        return new self($this->scheduler, $this, $min, $this->registry, $this->onScopeDerived);
+        return $this->adoptScope(new self(
+            $this->scheduler,
+            $this,
+            $min,
+            $this->registry,
+            $this->onScopeDerived,
+            $this->comprootClass,
+            $this->configSnapshot,
+            $this->autoloadPath,
+        ));
+    }
+
+    /**
+     * Track a bare scope node so it reaps (and fires its `onReap`) when this scope
+     * reaps — the consumer-facing derivers (`child`/`withCarried`/`withDeadline`)
+     * route through here; the framed children of `spawn`/`parallel` do NOT (they reap
+     * through `runFramed` with their own `Completion`).
+     */
+    private function adoptScope(self $node): self
+    {
+        $this->scopeChildren[] = $node;
+
+        return $node;
     }
 
     /**
@@ -164,7 +215,16 @@ final class Context implements ContextContract
      */
     private function newChild(): self
     {
-        return new self($this->scheduler, $this, $this->deadlineAt, $this->registry, $this->onScopeDerived);
+        return new self(
+            $this->scheduler,
+            $this,
+            $this->deadlineAt,
+            $this->registry,
+            $this->onScopeDerived,
+            $this->comprootClass,
+            $this->configSnapshot,
+            $this->autoloadPath,
+        );
     }
 
     public function cancel(): void
@@ -262,7 +322,7 @@ final class Context implements ContextContract
      */
     public function withCarried(mixed $value): ContextContract
     {
-        $child = $this->newChild();
+        $child = $this->adoptScope($this->newChild());
         $child->carried = $value;
         $child->carriedSet = true;
         if ($this->onScopeDerived !== null) {
@@ -293,114 +353,117 @@ final class Context implements ContextContract
     }
 
     /**
-     * Run a `Runnable` in a REAL sibling process (fork — CPU/fault isolation, the
-     * honest home for off-carrier PHP). It projects the unit, crosses to a forked
-     * child over a reactor socket pair, and the child rehydrates it through the
-     * context's `Registry` (gated) and runs it in its OWN `Runtime` — so the far
-     * side gets a full scheduler + context and its `Completion` (Completed / Threw /
-     * Cancelled / HostFault) is projected back and returned here. An ungranted unit
-     * is `Refused` and NEVER runs. The calling fiber PARKS on the child's reply, so
-     * every other fiber keeps running while the subprocess works.
+     * Run a `Runnable` in a REAL FRESH SIBLING PROCESS (a re-exec'd child with no
+     * parent heap — CPU/fault isolation). The unit is projected, a sibling is spawned
+     * by the `ripht_process_run` native, and the parent hands the child everything it
+     * needs over the socket as a version-led init frame: the app autoload path, the
+     * comproot class-string, the captured config snapshot, and the projected wires
+     * (the `Runnable` plus the named crossed overrides). The child re-locates the
+     * comproot, rebuilds the base `Env`, rehydrates the `Runnable` through the
+     * comproot's `Registry` (gated), runs it, and projects its `Completion` back — read
+     * here, decoded, and returned. The calling fiber PARKS on the socket via the fd
+     * reactor, so every other fiber keeps running while the sibling works.
      *
-     * The child's root context is FRESH — it deliberately does NOT inherit the
-     * parent's live dependencies (a forked DB/socket handle would corrupt). So a
-     * Runnable that needs dependencies gets them via `$bootstrap($far): Context`,
-     * which runs in the child on the fresh root and DERIVES the far scope by
-     * carrying freshly REBUILT instances (`return $far->withCarried(new Env(...))`).
-     * The bootstrap is fork-inherited (not projected), so it must build fresh
-     * instances, never close over a live parent handle — the composition root, re-run
-     * in the child. It returns the scope the Runnable then runs under.
+     * Nothing is fork-inherited: a fresh spawn has no parent heap, so the far
+     * environment is a RE-LOCATED comproot (a class-string, never a closure) and the
+     * only per-call data that crosses is the NAMED `$cross` overrides. A `$cross` value
+     * that declares `crossesFork() === false` is a PARENT-SIDE fast-refuse (no process
+     * spawned); an unlisted `Runnable`/crossed class is a CHILD-SIDE `Refused` (its
+     * allowlist lives in the Registry the child's comproot rebuilds).
      *
-     * Requires a `Registry` on the Runtime (the far tier's allowlist), inherited
-     * immutably onto this context.
+     * Requires a `Registry`, a comproot class, and an autoload path on the Runtime,
+     * inherited immutably onto this context.
+     *
+     * @param list<Projectable> $cross
      */
-    public function runProcess(Runnable $work, ?callable $bootstrap = null): Completion|Refused
+    public function runProcess(Runnable $work, array $cross = []): Completion|Refused
     {
-        $registry = $this->registry;
-        if (!$registry instanceof Registry) {
+        if (!$this->registry instanceof Registry) {
             throw new \LogicException('Context::runProcess requires a Registry on the Runtime');
+        }
+        $comprootClass = $this->comprootClass;
+        if ($comprootClass === null) {
+            throw new \LogicException('Context::runProcess requires a comproot class on the Runtime');
+        }
+        $autoloadPath = $this->autoloadPath;
+        if ($autoloadPath === null) {
+            throw new \LogicException('Context::runProcess requires an autoload path on the Runtime');
+        }
+
+        /**
+         * PARENT-SIDE fast-refuse: a named override that declares it does not cross a
+         * fork is refused BEFORE any process is spawned (no wasted sibling). The
+         * Registry allowlist for both the overrides and the `Runnable` is enforced
+         * CHILD-SIDE, where the comproot's rebuilt Registry is authoritative.
+         */
+        foreach ($cross as $item) {
+            if ($item instanceof ScopeCarrier && !$item->crossesFork()) {
+                return new Refused($item::class, 'does_not_cross_fork');
+            }
         }
 
         $scheduler = $this->scheduler;
-        $wire = Wire::project($work);
+        $workWire = Wire::project($work);
+        $crossWires = array_map(static fn (Projectable $item): array => Wire::project($item), $cross);
         $started = $scheduler->now();
-        $pipe = $scheduler->pipe();
 
-        $pid = pcntl_fork();
-        if ($pid === -1) {
-            $scheduler->closeHandle($pipe['read']);
-            $scheduler->closeHandle($pipe['write']);
-
-            return new HostFault('fork_failed', $wire['id'], $started, $scheduler->now());
-        }
-
-        if ($pid === 0) {
-            /**
-             * CHILD: rehydrate-gated, run in a fresh Runtime, project the result back
-             * over the inherited write end, then hard-exit BEFORE any PHP shutdown.
-             */
-            $rebuilt = $registry->rehydrate($wire);
-            if ($rebuilt instanceof Runnable) {
-                $result = new Runtime()->run(
-                    static function (ContextContract $far) use ($rebuilt, $bootstrap): Completion {
-                        /** The bootstrap DERIVES the far scope (fresh rebuilt deps); no bootstrap runs on the bare root. */
-                        $scope = $bootstrap !== null ? $bootstrap($far) : $far;
-
-                        return $scope->parallel(
-                            [static fn (ContextContract $inner): mixed => $rebuilt($inner)],
-                        )[0];
-                    },
-                );
-                $reply = self::encodeCompletion(
-                    $result instanceof Completion ? $result : new HostFault('no_completion'),
-                );
-            } else {
-                $reply = self::encodeRefused(
-                    $rebuilt instanceof Refused ? $rebuilt : new Refused($wire['class'], 'not_runnable'),
-                );
-            }
-            new Reactor()->write($pipe['write'], $reply);
-            /** No engine shutdown in the fork. */
-            posix_kill(posix_getpid(), SIGKILL);
-        }
-
-        /** PARENT: park until the child replies, read it, reap the child, decode. */
-        $scheduler->closeHandle($pipe['write']);
         try {
-            $scheduler->parkOnReadable($pipe['read']);
-            $reply = $scheduler->fdRead($pipe['read'], 65536);
+            $spawn = new Forking()->run();
+        } catch (ReactorFault $fault) {
+            return new HostFault('spawn_failed: ' . $fault->getMessage(), $workWire['id'], $started, $scheduler->now());
+        }
+        $handle = $spawn['handle'];
+        $pid = $spawn['pid'];
+
+        $initBody = json_encode([
+            'protocol' => ProcessCodec::PROTOCOL,
+            'autoload_path' => $autoloadPath,
+            'comproot_class' => $comprootClass,
+            'config_snapshot' => $this->configSnapshot,
+            'runnable_wire' => $workWire,
+            'crossed_wire' => $crossWires,
+        ], JSON_THROW_ON_ERROR);
+
+        try {
+            /** Write the init frame, then park on the same handle for the reply frame. */
+            Frame::write($scheduler, $handle, $initBody);
+            $reply = Frame::read($scheduler, $handle);
         } catch (\Throwable $error) {
             /**
              * A deadline/cancel (or any reactor fault) released the park before the
-             * child replied: the child may still be running with the read-end fd
-             * still open. Kill it, reap it, and close the fd before the throw
+             * child replied: kill it, reap it, and close the handle before the throw
              * unwinds — no leaked fd, no zombie, no child left running.
              */
             posix_kill($pid, SIGKILL);
             pcntl_waitpid($pid, $status);
-            $scheduler->closeHandle($pipe['read']);
+            $scheduler->closeHandle($handle);
 
             throw $error;
         }
-        $scheduler->closeHandle($pipe['read']);
+        $scheduler->closeHandle($handle);
         pcntl_waitpid($pid, $status);
 
-        return $this->decodeReply($reply, $wire['id'], $started, $scheduler->now());
+        if ($reply === null) {
+            /** Socket EOF without a complete frame: the child died before replying. */
+            return new HostFault('child_no_reply', $workWire['id'], $started, $scheduler->now());
+        }
+
+        return ProcessCodec::decodeReply($reply, $workWire['id'], $started, $scheduler->now());
     }
 
     /**
      * Run several `Runnable`s cross-process CONCURRENTLY — one fiber per work, each
-     * calling `runProcess`, all forked and in flight at once. Every fiber parks on
-     * its child's reply, so the subprocesses run in parallel; a done-counter resumes
-     * the calling fiber once the last reply lands. Results are positional and FLAT:
-     * each element is that work's raw `runProcess` return, with no `parallel`-style
-     * `Completed` wrapping.
+     * calling `runProcess`, all spawned and in flight at once. Every fiber parks on
+     * its child's reply, so the siblings run in parallel; a done-counter resumes the
+     * calling fiber once the last reply lands. Results are positional and FLAT: each
+     * element is that work's raw `runProcess` return, with no `parallel`-style
+     * `Completed` wrapping. The same `$cross` overrides are handed to every child.
      *
      * @param list<Runnable> $works
-     * @param (callable(ContextContract): ContextContract)|null $bootstrap
+     * @param list<Projectable> $cross
      * @return list<Completion|Refused>
      */
-    public function parallelProcess(array $works, ?callable $bootstrap = null): array
+    public function parallelProcess(array $works, array $cross = []): array
     {
         $total = count($works);
         if ($total === 0) {
@@ -413,8 +476,8 @@ final class Context implements ContextContract
         $parent = \Fiber::getCurrent();
 
         foreach ($works as $index => $work) {
-            $fiber = new \Fiber(function () use ($work, $bootstrap, $index, &$results, &$done, $total, $parent): void {
-                $results[$index] = $this->runProcess($work, $bootstrap);
+            $fiber = new \Fiber(function () use ($work, $cross, $index, &$results, &$done, $total, $parent): void {
+                $results[$index] = $this->runProcess($work, $cross);
                 $done++;
                 if ($done === $total && $parent !== null) {
                     $this->scheduler->enqueue($parent);
@@ -429,89 +492,6 @@ final class Context implements ContextContract
 
         /** @var list<Completion|Refused> $results */
         return $results;
-    }
-
-    /** Project a settled Completion to a wire string (child side). */
-    private static function encodeCompletion(Completion $completion): string
-    {
-        $payload = match (true) {
-            $completion instanceof Completed => ['kind' => 'completed', 'value' => $completion->value],
-            $completion instanceof Threw => [
-                'kind' => 'threw',
-                'class' => $completion->class,
-                'message' => $completion->message,
-            ],
-            $completion instanceof Cancelled => [
-                'kind' => 'cancelled',
-                'cause' => $completion->cause->name,
-                'detail' => $completion->detail,
-            ],
-            $completion instanceof HostFault => ['kind' => 'hostfault', 'reason' => $completion->reason],
-            default => ['kind' => 'hostfault', 'reason' => 'unknown_completion'],
-        };
-
-        try {
-            return json_encode($payload, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            /** A non-wire-safe return value can't cross back — surface as HostFault. */
-            return json_encode(['kind' => 'hostfault', 'reason' => 'return_not_wire_safe'], JSON_THROW_ON_ERROR);
-        }
-    }
-
-    private static function encodeRefused(Refused $refused): string
-    {
-        return json_encode(
-            ['kind' => 'refused', 'class' => $refused->class, 'reason' => $refused->reason],
-            JSON_THROW_ON_ERROR,
-        );
-    }
-
-    /** Reconstruct the child's reply into a Completion|Refused (parent side). */
-    private function decodeReply(string $reply, string $identity, int $started, int $ended): Completion|Refused
-    {
-        if ($reply === '') {
-            return new HostFault('child_no_reply', $identity, $started, $ended);
-        }
-
-        try {
-            /** @var array{kind?: string, value?: mixed, class?: string, message?: string, cause?: string, detail?: string|null, reason?: string} $data */
-            $data = json_decode($reply, true, 512, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            return new HostFault('child_reply_corrupt', $identity, $started, $ended);
-        }
-
-        return match ($data['kind'] ?? '') {
-            'completed' => new Completed($data['value'] ?? null, $identity, $started, $ended),
-            'threw' => new Threw(
-                $data['class'] ?? 'Throwable',
-                $data['message'] ?? '',
-                ['contract_violation' => false, 'crossed_process' => true],
-                $identity,
-                $started,
-                $ended,
-            ),
-            'cancelled' => new Cancelled(
-                self::causeFromName($data['cause'] ?? ''),
-                $data['detail'] ?? null,
-                $identity,
-                $started,
-                $ended,
-            ),
-            'refused' => new Refused($data['class'] ?? '', $data['reason'] ?? 'refused'),
-            default => new HostFault($data['reason'] ?? 'child_reply_unknown', $identity, $started, $ended),
-        };
-    }
-
-    /** Map a CancelCause name back to its case (the enum is not backed), defaulting to Explicit. */
-    private static function causeFromName(string $name): CancelCause
-    {
-        foreach (CancelCause::cases() as $case) {
-            if ($case->name === $name) {
-                return $case;
-            }
-        }
-
-        return CancelCause::Explicit;
     }
 
     /** Await this context's spawned children (structured close). */
@@ -614,6 +594,29 @@ final class Context implements ContextContract
 
     private function reap(Completion $completion): void
     {
+        if ($this->reaped) {
+            return;
+        }
+        $this->reaped = true;
+
+        /**
+         * Cascade to the bare scope children FIRST, LIFO: each exits with this scope,
+         * so its teardown runs before this scope's own. A bare node carries no single
+         * value — it settles `Completed(null)` on a clean drain, or `Cancelled` when
+         * the tree was cancelled (deadline / explicit / ancestor), read from the node
+         * itself so a cancelled subtree's teardown sees the cause.
+         */
+        for ($i = count($this->scopeChildren) - 1; $i >= 0; $i--) {
+            $scope = $this->scopeChildren[$i];
+            $now = $this->scheduler->now();
+            $scope->reap(
+                $scope->cancelled()
+                    ? new Cancelled($scope->effectiveCancelCause() ?? CancelCause::Explicit, null, null, $now, $now)
+                    : new Completed(null, null, $now, $now),
+            );
+        }
+        $this->scopeChildren = [];
+
         for ($i = count($this->reapHooks) - 1; $i >= 0; $i--) {
             try {
                 ($this->reapHooks[$i])($completion);
@@ -622,5 +625,22 @@ final class Context implements ContextContract
             }
         }
         $this->reapHooks = [];
+    }
+
+    /**
+     * Close the root scope after the scheduler has drained every fiber: reap it (so
+     * its own `onReap` fires) and cascade to its bare scope-tree descendants. The
+     * root is not run-framed, so `Runtime::run` calls this once the loop returns —
+     * the structured close of the WHOLE tree. `Completed(null)` on a clean run, or
+     * `Cancelled` if the root was cancelled.
+     */
+    public function reapAsRoot(): void
+    {
+        $now = $this->scheduler->now();
+        $this->reap(
+            $this->cancelled()
+                ? new Cancelled($this->effectiveCancelCause() ?? CancelCause::Explicit, null, null, $now, $now)
+                : new Completed(null, null, $now, $now),
+        );
     }
 }

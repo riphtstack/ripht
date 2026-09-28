@@ -14,9 +14,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Completed;
+use Ripht\Outcome\Completed;
 use Ripht\Contract\Context;
-use Ripht\Contract\Threw;
+use Ripht\Outcome\Threw;
 use Ripht\Runtime\Runtime;
 use Ripht\Unwind;
 

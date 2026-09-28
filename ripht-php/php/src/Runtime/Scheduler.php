@@ -5,8 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Runtime;
 
 use Ripht\Clock;
-use Ripht\Contract\CancelCause;
 use Ripht\Native\Reactor;
+use Ripht\Outcome\CancelCause;
 
 /**
  * The engine — the Swoole-style reactor on raw PHP Fibers, NO async/await. It

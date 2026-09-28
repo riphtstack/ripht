@@ -18,11 +18,11 @@ namespace Ripht\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Contract\Cancelled;
-use Ripht\Contract\Completed;
+use Ripht\Outcome\Cancelled;
+use Ripht\Outcome\Completed;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
-use Ripht\Contract\Threw;
+use Ripht\Outcome\Threw;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
 

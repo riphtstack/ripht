@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
-namespace Ripht\Contract;
+namespace Ripht\Outcome;
+
+use Ripht\Contract\Completion;
 
 /**
  * Success (T): the unit returned a value. Unmarked at the value level; the consumer decides what T means.
