@@ -518,7 +518,14 @@ mod tests {
     fn an_input_cursor_is_code_point_indexed() {
         let mut out = String::new();
         // "café" is 4 code points (é is one); cursor index 3 sits before 'é'.
-        render_input(&mut out, "x", "caf\u{e9}", 3, false, viewport(Glyphs::Ascii, false));
+        render_input(
+            &mut out,
+            "x",
+            "caf\u{e9}",
+            3,
+            false,
+            viewport(Glyphs::Ascii, false),
+        );
 
         assert_eq!(out, "  > x  caf_\u{e9}\n");
     }
