@@ -19,6 +19,8 @@ use Ripht\Console\Prompt\Number;
 use Ripht\Console\Prompt\NumberState;
 use Ripht\Console\Prompt\Select;
 use Ripht\Console\Prompt\SelectState;
+use Ripht\Console\Prompt\Tree;
+use Ripht\Console\Prompt\TreeState;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
 
@@ -99,6 +101,24 @@ $nonNumeric = Number::reduce(new NumberState('1'), new KeyEvent(null, 'a'), null
 $check($nonNumeric->value === '1', 'Number: a non-numeric char is ignored');
 $numAbort = Number::reduce(new NumberState('1'), new KeyEvent(null, 'c', ctrl: true), null, null, 1.0);
 $check($numAbort->aborted, 'Number: Ctrl-C aborts');
+
+// --- Tree ----------------------------------------------------------------
+// visible rows: node 0 (a branch), node 1 (a leaf)
+$treeRows = [['id' => '0', 'expandable' => true], ['id' => '1', 'expandable' => false]];
+$treeDown = Tree::reduce(new TreeState(), new KeyEvent(KeyCode::Down, null), $treeRows);
+$check($treeDown->cursor === 1, 'Tree: Down moves the cursor');
+$treeExpand = Tree::reduce(new TreeState(0), new KeyEvent(KeyCode::Right, null), $treeRows);
+$check($treeExpand->expanded === ['0'], 'Tree: Right expands the active branch');
+$treeCollapse = Tree::reduce(new TreeState(0, ['0']), new KeyEvent(KeyCode::Left, null), $treeRows);
+$check($treeCollapse->expanded === [], 'Tree: Left collapses the active branch');
+$treeLeaf = Tree::reduce(new TreeState(1), new KeyEvent(KeyCode::Right, null), $treeRows);
+$check($treeLeaf->expanded === [], 'Tree: Right on a leaf is a no-op');
+$treeSpace = Tree::reduce(new TreeState(0), new KeyEvent(null, ' '), $treeRows);
+$check($treeSpace->expanded === ['0'], 'Tree: Space also expands');
+$treeSubmit = Tree::reduce(new TreeState(0), new KeyEvent(KeyCode::Enter, null), $treeRows);
+$check($treeSubmit->submitted, 'Tree: Enter submits');
+$treeAbort = Tree::reduce(new TreeState(), new KeyEvent(null, 'c', ctrl: true), $treeRows);
+$check($treeAbort->aborted, 'Tree: Ctrl-C aborts');
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);
