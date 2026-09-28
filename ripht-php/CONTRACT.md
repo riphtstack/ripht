@@ -66,14 +66,38 @@ copy-on-write-forked the running PHP heap), the child is a **fresh spawn with no
 everything it needs is either RE-LOCATABLE (a named, autoloadable class-string) or crosses as
 projected DATA. Cross-platform: no `fork`.
 
-- `ripht_process_run(string autoload_path, string comproot_class, string runnable_wire, string crossed_wire, ?int deadline_ns): EventBatch`
+- `ripht_process_run(string autoload_path, string comproot_class, string config_snapshot, string runnable_wire, string crossed_wire, ?int deadline_ns): EventBatch`
   — RUST: re-exec `current_exe` in a child-mode (NOT `php <script>` — guarantees the identical static
   prefix + loaded extensions, incl. any `EngineExtension`), hand the child (over an inherited AF_UNIX
-  socketpair, fd number via an env var — the protocol-v7 private-fd pattern) the four inputs, register
-  the child with process-events and PARK the caller zero-poll; the child's final frame + exit arrive as
-  an `EventBatch`. The Context deadline cancels an in-flight run (the parked caller releases, the child
-  is killed + reaped). Rust owns spawn + transport + park; PHP owns locate + instantiate + rehydrate +
+  socketpair, fd number via an env var — the protocol-v7 private-fd pattern) the inputs, register the
+  child with process-events and PARK THE CALLING FIBER zero-poll; the child's final frame + exit arrive
+  as an `EventBatch`. Rust owns spawn + transport + park; PHP owns locate + instantiate + rehydrate +
   invoke + project.
+  - **PARK THE FIBER, never block the thread (mandatory):** the call suspends the calling coroutine and
+    the scheduler runs other PHP on the same thread while the child runs; the reactor resumes it on the
+    child's exit + final frame, and THEN it returns the `EventBatch`. Reads synchronous from PHP; underneath
+    it is a park on the Process-Events handle. A thread-blocking impl would deadlock the scheduler and
+    violate the occupancy state machine (the park is what yields so no two PHP executions overlap on a
+    thread). `deadline_ns` → the park's wait-with-timeout; a timeout returns a timed-out `EventBatch`
+    (refuse-as-value, never an exception across the boundary), and the child is killed + reaped.
+  - **The reproducing tier is NOT passed whole — the child derives the identical-by-construction fields
+    LOCALLY** (`buildFingerprint` from its own runtime, `cwd`/`os`/`arch` inherited, `env` minus the
+    fork-reserved vars); passing them would invite a parent/child mismatch. **INVARIANT:** these are
+    reproducing ONLY because they are immutable from root-boot onward (the `#8` seal) — an app that mutates
+    them after boot (`putenv()`, `chdir()`) diverges the child's fork-time base from the parent's boot-time
+    base and breaks determinism. The ONE exception is `config_snapshot`: host-materialized configuration
+    passed as data, because it is disk-read and NOT covered by that immutability (the child must never
+    re-read config from disk). It is **captured at the CALL SITE** (per-call, not once at process start — a
+    hot-reloaded/long-lived parent hands each child the snapshot current at its spawn; the child is
+    deterministic w.r.t. the snapshot it was handed), and must be a **serialized deterministic blob** (same
+    discipline as the wires — no live config object, no lazy disk callbacks). The child assembles
+    `ReproducingFacts` = locally-derived fields + the passed `config_snapshot`; it NEVER touches config on
+    disk.
+  - **Refusal placement splits by when it is knowable** (both refuse-as-value in the returned
+    `EventBatch`, never an exception over the socket, never silent base): `crossesFork()` false on a NAMED
+    `$cross` value → PARENT-SIDE fast-refuse BEFORE spawn (no wasted process); a non-autoloadable /
+    unlisted `Runnable` (or crossed override) class → CHILD-SIDE `Refused` (the allowlist lives in the
+    Registry the comproot rebuilds, known only after the child's comproot runs).
 
 **Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):**
 1. `require <autoload_path>` — the autoload path is a SPAWN INPUT (the child needs it before the
@@ -81,12 +105,15 @@ projected DATA. Cross-platform: no `fork`.
 2. resolve `comproot_class` (a `Ripht\Contract\Comproot` class-string) via the autoloader → instantiate.
 3. rehydrate `crossed_wire` → the NAMED crossed overrides, **allowlist-before-instantiate** (an unlisted
    or non-`Projectable` class never autoloads → refusal frame). `null`/empty → no overrides.
-4. `$comproot($reproducingFacts, $crossed)` → the far `Env` (comproot sees ONLY the reproducing tier;
-   the identity tier is held here, never passed in). The reproducing tier — env (fork-reserved vars
-   stripped) AND the host-materialized `config` — is CAPTURED AT ROOT BOOT and reproduced in the child as
-   DATA; the child must NOT re-read config from disk (a file that changed between root-boot and fork would
-   make base `Env` diverge and break the deterministic re-run). `buildFingerprint` is the runtime/build
-   identity (static prefix + extension set), distinct from the `#7` operation fingerprint.
+4. `$comproot($reproducingFacts, $crossed)` → the far `Env`. **The comproot MUST be a PURE FUNCTION of
+   `(ReproducingFacts, crossed)`** — no ambient reads (no I/O, globals, clock, random, or process
+   identity); an ambient read is the `#8` violation. This is what makes two children given the same
+   `(facts, crossed)` produce the same far `Env` — required for correctness, retries, and eventual remote
+   spawn. The type gate keeps identity structurally out of `facts`; a separate static gate (consumer, `#8`)
+   enforces the side-effect-free + deterministic part. `$crossed` is the parent-projected, wire-carried,
+   rehydrated named override set — explicit data, no identity read, so it does not weaken the gate.
+   `buildFingerprint` is the runtime/build identity (static prefix + extension set), distinct from the
+   `#7` operation fingerprint.
 5. rehydrate `runnable_wire` → the `Runnable`, same allowlist-before-instantiate gate (inline/anonymous
    or unlisted class → refusal frame — only a named, autoloadable, allowlisted class can cross).
 6. run the `Runnable` under a scope carrying the far `Env`, project its `Completion` back over the

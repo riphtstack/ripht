@@ -108,6 +108,19 @@ fn terminal_facts(stream: Stream) -> TerminalFacts {
     }
 }
 
+/// Whether a person is on the other end to answer a prompt or watch a redraw.
+///
+/// Both ends of the interaction, not just one: input must be a terminal to type
+/// an answer, and commentary must be a terminal to draw it. `CI` set means a job
+/// is driving, so nothing waits on an answer that will never come — the check a
+/// live region and a prompt share to decide whether to redraw or fall back to a
+/// pipe-safe transcript.
+pub fn attended() -> bool {
+    std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && is_terminal(Stream::Commentary)
+        && std::env::var_os("CI").is_none()
+}
+
 fn color_enabled(stream: Stream) -> bool {
     let choice = match stream {
         Stream::Answer => anstream::AutoStream::choice(&std::io::stdout()),
