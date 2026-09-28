@@ -282,6 +282,32 @@ pub enum Element {
         /// Whether to mask the value (a password).
         mask: bool,
     },
+    /// A yes/no confirmation: a label and the current boolean choice.
+    ///
+    /// The caller supplies the label and the current value; the engine draws both options with the
+    /// selected one accented and the other muted.
+    Confirm {
+        /// The prompt label.
+        label: String,
+        /// The current choice (`true` = yes).
+        value: bool,
+    },
+    /// A single-choice list: a label, the (already-filtered) visible items, the active index, and the
+    /// current filter text.
+    ///
+    /// The reducer owns *which* items match the typed filter and the active index into them (that is
+    /// interaction state); the engine owns the marker, the highlight, and the layout. `items` is what
+    /// to show; `active` indexes into it; `filter` is shown in the header when present.
+    ChoiceList {
+        /// The prompt label.
+        label: String,
+        /// The visible items (already narrowed by the reducer's filter).
+        items: Vec<String>,
+        /// The highlighted item, indexed into `items`.
+        active: usize,
+        /// The current filter text, shown in the header when present.
+        filter: Option<String>,
+    },
 }
 
 impl Element {
@@ -353,6 +379,29 @@ impl Element {
             value: flattened(value.into()),
             cursor,
             mask,
+        }
+    }
+
+    /// A yes/no confirmation at its current choice.
+    pub fn confirm(label: impl Into<String>, value: bool) -> Self {
+        Self::Confirm {
+            label: flattened(label.into()),
+            value,
+        }
+    }
+
+    /// A single-choice list: the visible items, the active index, and an optional filter.
+    pub fn choice_list(
+        label: impl Into<String>,
+        items: impl IntoIterator<Item = String>,
+        active: usize,
+        filter: Option<String>,
+    ) -> Self {
+        Self::ChoiceList {
+            label: flattened(label.into()),
+            items: items.into_iter().map(flattened).collect(),
+            active,
+            filter: filter.map(flattened),
         }
     }
 
@@ -506,6 +555,21 @@ impl Element {
                 value: flattened(value),
                 cursor,
                 mask,
+            },
+            Self::Confirm { label, value } => Self::Confirm {
+                label: flattened(label),
+                value,
+            },
+            Self::ChoiceList {
+                label,
+                items,
+                active,
+                filter,
+            } => Self::ChoiceList {
+                label: flattened(label),
+                items: items.into_iter().map(flattened).collect(),
+                active,
+                filter: filter.map(flattened),
             },
         }
     }

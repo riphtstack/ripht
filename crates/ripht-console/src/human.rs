@@ -239,6 +239,24 @@ fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
         } => {
             crate::widget::render_input(out, label, value, *cursor, *mask, viewport);
         }
+        Element::Confirm { label, value } => {
+            crate::widget::render_confirm(out, label, *value, viewport);
+        }
+        Element::ChoiceList {
+            label,
+            items,
+            active,
+            filter,
+        } => {
+            crate::widget::render_choice_list(
+                out,
+                label,
+                items,
+                *active,
+                filter.as_deref(),
+                viewport,
+            );
+        }
     }
 }
 

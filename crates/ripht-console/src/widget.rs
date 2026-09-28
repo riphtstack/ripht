@@ -123,6 +123,68 @@ pub(crate) fn render_input(
     let _ = writeln!(out, "{GUTTER}{prompt}{marker}{prompt:#} {label}  {shown}");
 }
 
+/// A yes/no confirmation: `> label  Yes / no`, the chosen side accented, the other muted.
+pub(crate) fn render_confirm(out: &mut String, label: &str, value: bool, viewport: Viewport) {
+    let theme = viewport.theme;
+    let prompt = viewport.style(theme.accent());
+    let marker = theme.prompt_glyph();
+    let accent = viewport.style(theme.accent());
+    let muted = viewport.style(theme.muted());
+    let (yes, no) = if value {
+        (accent, muted)
+    } else {
+        (muted, accent)
+    };
+
+    let _ = writeln!(
+        out,
+        "{GUTTER}{prompt}{marker}{prompt:#} {label}  {yes}Yes{yes:#} / {no}No{no:#}",
+    );
+}
+
+/// A single-choice list: a `> label` header (with the filter, when any), then one line per visible
+/// item — the active item carries the accent marker, the rest are indented body text.
+///
+/// The engine draws the marker/highlight/indent; the caller has already narrowed `items` to the
+/// filter and set `active` into them. An out-of-range `active` (an empty filtered list) simply
+/// highlights nothing.
+pub(crate) fn render_choice_list(
+    out: &mut String,
+    label: &str,
+    items: &[String],
+    active: usize,
+    filter: Option<&str>,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let prompt = viewport.style(theme.accent());
+    let marker = theme.prompt_glyph();
+    let muted = viewport.style(theme.muted());
+
+    match filter {
+        Some(text) if !text.is_empty() => {
+            let _ = writeln!(
+                out,
+                "{GUTTER}{prompt}{marker}{prompt:#} {label}  {muted}/{text}{muted:#}",
+            );
+        }
+        _ => {
+            let _ = writeln!(out, "{GUTTER}{prompt}{marker}{prompt:#} {label}");
+        }
+    }
+
+    // The marker is one cell, so an inactive line pads gutter + two columns to align its item under
+    // the active item's (gutter + marker + space).
+    let accent = viewport.style(theme.accent());
+    for (index, item) in items.iter().enumerate() {
+        if index == active {
+            let _ = writeln!(out, "{GUTTER}{accent}{marker} {item}{accent:#}");
+        } else {
+            let _ = writeln!(out, "{GUTTER}  {item}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +382,72 @@ mod tests {
         );
 
         assert_eq!(out, "  > x  \u{1f1fa}\u{1f1f8}_ok\n");
+    }
+
+    #[test]
+    fn a_confirm_accents_the_chosen_side() {
+        let mut yes = String::new();
+        render_confirm(&mut yes, "proceed?", true, viewport(Glyphs::Ascii, false));
+        assert_eq!(yes, "  > proceed?  Yes / No\n");
+
+        let mut no = String::new();
+        render_confirm(&mut no, "proceed?", false, viewport(Glyphs::Ascii, false));
+        assert_eq!(no, "  > proceed?  Yes / No\n");
+
+        // With color, only the chosen side carries the accent escape.
+        let view = viewport(Glyphs::Unicode, true);
+        let accent = view.style(view.theme.accent());
+        let mut colored = String::new();
+        render_confirm(&mut colored, "p", true, view);
+        assert!(
+            colored.contains(&format!("{accent}Yes{accent:#}")),
+            "{colored:?}"
+        );
+    }
+
+    #[test]
+    fn a_choice_list_marks_the_active_item_and_indents_the_rest() {
+        let mut out = String::new();
+        render_choice_list(
+            &mut out,
+            "pick",
+            &["red".into(), "green".into(), "blue".into()],
+            1,
+            None,
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(out, "  > pick\n    red\n  > green\n    blue\n");
+    }
+
+    #[test]
+    fn a_choice_list_shows_the_filter_in_the_header() {
+        let mut out = String::new();
+        render_choice_list(
+            &mut out,
+            "pick",
+            &["green".into()],
+            0,
+            Some("gr"),
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(out, "  > pick  /gr\n  > green\n");
+    }
+
+    /// An empty filtered list (active out of range) highlights nothing and just shows the header.
+    #[test]
+    fn a_choice_list_with_no_matches_highlights_nothing() {
+        let mut out = String::new();
+        render_choice_list(
+            &mut out,
+            "pick",
+            &[],
+            0,
+            Some("zzz"),
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(out, "  > pick  /zzz\n");
     }
 }
