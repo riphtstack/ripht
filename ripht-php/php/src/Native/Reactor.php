@@ -6,7 +6,7 @@ namespace Ripht\Native;
 
 /**
  * The ONLY place the `ripht_*` fd-reactor / offload natives are touched (the
- * containment boundary named in SURFACE.md §12.1). It hands the Scheduler typed
+ * containment boundary named in SURFACE.md § Layering). It hands the Scheduler typed
  * values and raises {@see ReactorFault} on any native refusal — no consumer, and
  * nothing else in the library, ever calls a `ripht_*` function directly.
  *
@@ -16,6 +16,8 @@ namespace Ripht\Native;
  * Ordering invariant: `read`/`write`/`disarm`/`close`/`connectResult` assume the
  * poller is already open — it is opened by whichever of `pipe`/`connect`/`offload`
  * minted the handle they operate on, so they do not re-open it themselves.
+ *
+ * @internal
  */
 final class Reactor
 {

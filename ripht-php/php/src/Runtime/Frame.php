@@ -96,6 +96,10 @@ final class Frame
      * Write a body as a full frame over `$handle`, looping until every byte of the
      * envelope is sent (a short `send` on a full socket buffer is retried) — the
      * flush-before-hard-exit the child owes and the complete init the parent owes.
+     *
+     * It never parks on writability, so it is correct only on a BLOCKING handle — the fork
+     * socketpair stays blocking by design for exactly this. A non-blocking handle (a duplex)
+     * drains through {@see \Ripht\Duplex}'s writable-armed loop instead.
      */
     public static function write(Scheduler $scheduler, int $handle, string $body): void
     {

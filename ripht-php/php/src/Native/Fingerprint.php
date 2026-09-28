@@ -6,7 +6,7 @@ namespace Ripht\Native;
 
 /**
  * The ONE place the `ripht_fingerprint_*` natives are touched (the containment
- * boundary, SURFACE.md §12.1) — the operation-fingerprint sibling of {@see Reactor}
+ * boundary, SURFACE.md § Layering) — the operation-fingerprint sibling of {@see Reactor}
  * and {@see Forking}. It mints a per-message MAC over a canonical wire body and
  * verifies one; the per-install secret and the HMAC primitive live in Rust and never
  * reach PHP.
@@ -20,6 +20,8 @@ namespace Ripht\Native;
  * - {@see verify} NEVER throws. It returns a {@see FingerprintCheck} so the far-side
  *   Registry can turn a bad MAC or a missing secret into a `Refused` VALUE, which is
  *   rehydrate's non-throwing contract.
+ *
+ * @internal
  */
 final class Fingerprint
 {

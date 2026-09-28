@@ -132,7 +132,9 @@ const fn native(name: &'static CStr, handler: Handler, arginfo: &'static [ArgInf
     // for the life of the process. `ArgInfo` is `#[repr(C)]` Zend arginfo, and the
     // assert above guarantees the return-type row PHP reads first. `handler` has
     // the `Handler` type, which is PHP's `zif_handler` signature. `num_args` is
-    // the parameter-row count of that same table.
+    // the parameter-row count of that same table. The required count in row 0 is
+    // the caller's to keep at or below that parameter-row count — `ArgInfo` exposes
+    // no fields to check it here; the c25 reflection stage proves it per native.
     unsafe {
         Function::new_unchecked(
             name.as_ptr(),

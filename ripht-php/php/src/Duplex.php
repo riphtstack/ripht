@@ -102,7 +102,14 @@ final class Duplex
         return $duplex;
     }
 
-    /** Register the inbound event consumer, flushing any events buffered before now. */
+    /**
+     * Register the inbound event consumer, flushing any events buffered before now.
+     *
+     * The handler runs inline in the single-owner loop, so a throw escapes the loop and tears
+     * the whole duplex down (both streams, the handle, the endpoint's EOF). A consumer that
+     * must survive a bad frame recovers inside its own handler; only unrecoverable state
+     * should escape.
+     */
     public function onEvent(\Closure $handler): void
     {
         $this->handler = $handler;

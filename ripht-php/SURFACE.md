@@ -44,7 +44,8 @@
 > `ripht_duplex_open(string endpoint): {ok, handle}` — a persistent bidirectional PHP↔Rust channel to a
 > NAMED endpoint (`Ripht\Duplex`: single-owner loop, no head-of-line blocking, coalesce-latest-or-lossless
 > outbound + lossless-bounded inbound, observable RAII close), with `Channel::offer(): bool` (non-blocking
-> send). Native floor 17→22 (`process_run`, `fingerprint_mint`/`verify`, `std_stream`, `duplex_open`).
+> send). An inbound handler (`Duplex::onEvent`) that THROWS tears the whole duplex down — resilience to a
+> bad frame is the consumer handler's job (recover inside it; let only unrecoverable state escape). Native floor 17→22 (`process_run`, `fingerprint_mint`/`verify`, `std_stream`, `duplex_open`).
 > **`Threw` trace (#4):** gains captured `file:line` `frames` at the catch — field-selected `{file, line,
 > function}`, `args`/`object` DROPPED (locations only, no value leak), capped at `MAX_FRAMES`, crossing the
 > wire; redaction stays consumer-egress. **Scope progress (#10):** the scope's OUTPUT edge, dual to `carried`'s
@@ -106,7 +107,7 @@ also need this?"* The mechanism **catches**; the consumer **classifies**.
 
 ```
 consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CONTRACT.md)
-                depend on the PHP surface only; never call natives (§12.1)
+                depend on the PHP surface only; never call natives
 ```
 
 ## Execution: Runtime · Context (nursery + supervision + scope carry)
@@ -141,7 +142,8 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   the child Context is PASSED (authority-by-parameter at the spawn boundary; work never closes over it).
 - `Context`:
   - `spawn(callable(Context): mixed): void` — fire a fiber BOUND to this context (nursery). No await.
-  - `parallel(list<callable(Context): mixed>, ?int $maxInFlight = null): list<Completion>` — concurrent,
+  - `parallel(list<callable(Context): mixed>, ?int $maxInFlight = null): list<Completion>` — throws
+    `LogicException` outside a scheduled fiber (as does `parallelProcess`, below) — concurrent,
     raw completions positional, cancelled backfilled, **never throws**; optional bounded concurrency.
   - `child(): Context` · `withDeadline(float): Context` (min-only) · `cancel()` · `cancelled(): bool` ·
     `remaining(): float`.
@@ -333,7 +335,7 @@ the honest home for running a PHP unit off the carrier:
   reaches the far subtree this way; `carried()` NEVER auto-crosses a fork). The calling fiber parks;
   cancellation-aware (a deadline kills + reaps the child).
 - `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = []): list<Completion|Refused>`
-  — run N Runnables across sibling processes concurrently and return the FLAT results (each element IS the
+  — throws `LogicException` outside a scheduled fiber (as `parallel` does) — run N Runnables across sibling processes concurrently and return the FLAT results (each element IS the
   raw `runProcess` return, NOT wrapped in a `parallel`-style `Completed`). Prefer this over
   `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).

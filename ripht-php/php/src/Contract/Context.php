@@ -33,8 +33,9 @@ interface Context
     public function spawn(callable $work): void;
 
     /**
-     * Run works concurrently and return their raw completions positionally — never
-     * throws, cancelled backfilled. Optional bounded concurrency (max in flight).
+     * Run works concurrently and return their raw completions positionally — a work's
+     * failure never throws, cancelled backfilled. Optional bounded concurrency (max in
+     * flight). Throws `LogicException` outside a scheduled fiber (a misuse, not an outcome).
      * Each work is invoked as `$work($childContext)`, same as `spawn`.
      *
      * @param list<callable(Context $child): mixed> $works
@@ -175,7 +176,8 @@ interface Context
      * `runProcess` return for that work (`Completion|Refused`), with no
      * `parallel`-style `Completed` wrapping — so `$results[$i]->ok` and
      * `$results[$i]->value` read the outcome directly. `$cross` names the projected
-     * overrides every child merges, exactly as `runProcess` documents.
+     * overrides every child merges, exactly as `runProcess` documents. Throws
+     * `LogicException` outside a scheduled fiber, exactly like `parallel`.
      *
      * @param list<Runnable> $works
      * @param list<Projectable> $cross

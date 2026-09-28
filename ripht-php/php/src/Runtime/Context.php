@@ -605,6 +605,8 @@ final class Context implements ContextContract
      * calling fiber once the last reply lands. Results are positional and FLAT: each
      * element is that work's raw `runProcess` return, with no `parallel`-style
      * `Completed` wrapping. The same `$cross` overrides are handed to every child.
+     * Like `parallel`, it throws `LogicException` outside a scheduled fiber: with no
+     * caller to park, nothing would ever fill the results.
      *
      * @param list<Runnable> $works
      * @param list<Projectable> $cross
@@ -620,22 +622,21 @@ final class Context implements ContextContract
         /** @var list<Completion|Refused|null> $results */
         $results = array_fill(0, $total, null);
         $done = 0;
-        $parent = \Fiber::getCurrent();
+        $parent = \Fiber::getCurrent()
+            ?? throw new \LogicException('Context::parallelProcess must run inside a scheduled fiber');
 
         foreach ($works as $index => $work) {
             $fiber = new \Fiber(function () use ($work, $cross, $index, &$results, &$done, $total, $parent): void {
                 $results[$index] = $this->runProcess($work, $cross);
                 $done++;
-                if ($done === $total && $parent !== null) {
+                if ($done === $total) {
                     $this->scheduler->enqueue($parent);
                 }
             });
             $this->scheduler->enqueue($fiber);
         }
 
-        if ($parent !== null) {
-            \Fiber::suspend();
-        }
+        \Fiber::suspend();
 
         /** @var list<Completion|Refused> $results */
         return $results;
