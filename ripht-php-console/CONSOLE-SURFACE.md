@@ -1,10 +1,16 @@
-# CONSOLE-SURFACE — v1.0 (frozen 2026-09-27, both sides)
+# CONSOLE-SURFACE — v1.1 (2026-09-27, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
 implements it, both sides ratify every change — mirroring `ripht-php/SURFACE.md`. Reconciled from consumer's
 v0.1 draft + the mechanism-side answers to its four ⚑; **signed off by the consumer consumer + this lib's
 owner**. Changes after v1.0 are ratified by both sides.
+
+> **v1.1 (2026-09-27, both-signed):** §1 corrected — a prompt is **NOT** a `Ripht\Contract\Runnable`.
+> `Runnable extends Projectable` is the fork-crossable marker; a prompt holds a live
+> `Channel<TerminalEvent>` (unprojectable), so typing it as `Runnable` would let it be passed to a
+> `runProcess` fork — a bug the new typing forbids at the type level. A prompt is an **in-process
+> component** invoked under `spawn`/`parallel`. Caught by the reactor session, ratified by consumer.
 
 Machine-checkable form: `php/src/Contract/*`. All PHP is `declare(strict_types=1)`, PHPStan **level max**
 @ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at **SURFACE v1.6**.
@@ -17,28 +23,53 @@ Machine-checkable form: `php/src/Contract/*`. All PHP is `declare(strict_types=1
 `ripht-php-console` speaks **only Ripht vocabulary**. No consumer type ever appears in it — no `Err`, no
 `Scope`, no consumer `Cancelled`. The mechanism renders + reads events; the consumer classifies + composes.
 
-## §1 — The prompt-Unit contract (the load-bearing seam)
+## §1 — The prompt-component contract (the load-bearing seam)
 
-A prompt component is an ordinary Ripht `Runnable`. It slots into `Context::spawn`/`parallel` like any
-unit; its outcome reads as a `Completion`. Nothing new is invented.
+A prompt is an **in-process component** — a `fromEnv` factory plus a `run(Context): mixed` — invoked under
+`Context::spawn`/`parallel`. It is **NOT a `Ripht\Contract\Runnable`**: `Runnable extends Projectable` is
+the fork-crossable marker, and a prompt holds a live `Channel<TerminalEvent>` that cannot be projected
+across a `runProcess` fork. The **spawn closure** is the `callable(Context)` that constructs and runs it —
+`fn($ch) => Select::fromEnv($ch->carried(), $label, $choices, $brand)->run($ch)` — which is also the §6
+dispatch point where the prompt declares its terminal capability. Its outcome reads as a `Completion`.
+Nothing new is invented.
 
 ```php
 namespace Ripht\Console\Prompt;
 
 /**
+ * A prompt component — plain class, no Runnable/Projectable. Constructed and run inside the
+ * spawn closure so its live Channel<TerminalEvent> never crosses a fork.
+ *
  * @template T
- * @implements \Ripht\Contract\Runnable
  */
-final class Select implements \Ripht\Contract\Runnable {
+final class Select {
     /** @param list<Choice<T>> $choices */
     public function __construct(
+        public readonly \Ripht\Console\Contract\Terminal $terminal,
         public readonly string $label,
         public readonly array  $choices,
         public readonly \Ripht\Console\Contract\Brand $brand,
     ) {}
+
+    /** The §6 capability read at dispatch: `Terminal` comes from the carried scope value. */
+    public static function fromEnv(
+        mixed $carried,
+        string $label,
+        array $choices,
+        \Ripht\Console\Contract\Brand $brand,
+    ): self;
+
     /** Parks on the terminal-event channel; returns the chosen value T. */
-    public function __invoke(\Ripht\Contract\Context $ctx): mixed;
+    public function run(\Ripht\Contract\Context $ctx): mixed;
 }
+```
+
+Dispatch — the spawn closure is the `callable(Context)`, never the component:
+
+```php
+$choice = $ctx->spawn(
+    fn(\Ripht\Contract\Context $ch) => Select::fromEnv($ch->carried(), 'Pick one', $choices, $brand)->run($ch),
+);
 ```
 
 **`Choice<T>` carries a generic value:** `Select<T>` returns the selected **value `T`** (not the `Choice`

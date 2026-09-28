@@ -19,8 +19,11 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 
 ## Contracts
 
-- **[`CONSOLE-SURFACE.md`](CONSOLE-SURFACE.md) — v1.0 FROZEN (2026-09-27, both sides).** The PHP seam;
-  co-ratified with the consumer consumer. Changes ratified by both sides.
+- **[`CONSOLE-SURFACE.md`](CONSOLE-SURFACE.md) — v1.1 (2026-09-27, both sides).** The PHP seam;
+  co-ratified with the consumer consumer. Changes ratified by both sides. v1.1: a prompt is an **in-process
+  component** (`fromEnv` + `run(Context): mixed`), **NOT a `Runnable`** — `Runnable extends Projectable`
+  is the fork-crossable marker and a prompt holds an unprojectable live `Channel<TerminalEvent>`; the
+  spawn closure is the `callable(Context)`. Caught by the reactor session, ratified by consumer.
 - Native floor: the console natives are a **new `EngineExtension` in `crates/ripht`** (mirrors roadmap item
   `HostControlExtension`) — **independent of ripht-php's `native.rs`/`reactor.rs`**, so there is no
   file collision with the reactor session's `ripht_*` floor.
@@ -84,9 +87,11 @@ Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findi
   consumer-side); `onScopeDerived` hook available for prompt-scope tracing. Registry is a
   `Runtime(?Registry)` core input, not a capability. **Prompts are in-process spawn-invokables** (live
   `Channel<TerminalEvent>`, same-scheduler) — they never cross a `runProcess` fork, so the "carried()
-  doesn't auto-cross a fork" caveat doesn't apply. (Open word-accuracy check with the reactor session:
-  whether ripht-php's `Runnable` is the cross-process Projectable marker — if so, CONSOLE-SURFACE §1's
-  "implements Runnable" relaxes to "an invokable run via `spawn`.")
+  doesn't auto-cross a fork" caveat doesn't apply. **RESOLVED → CONSOLE-SURFACE v1.1 (both-signed
+  2026-09-27):** the reactor session confirmed `Runnable extends Projectable` is the fork-crossable
+  marker, so §1 no longer types a prompt as `Runnable` — a prompt is an in-process component (`fromEnv`
+  + `run(Context): mixed`), and the spawn closure is the `callable(Context)`. Typing it as `Runnable`
+  would have let a prompt be passed to `runProcess` and forked (a bug); the new typing forbids it.
 - **P1 consolidation is MINE (owner-locked 2026-09-27):** I own landing the core floor (the 17 + the
   reactor session's 4 new core-floor natives: `ripht_process_run`/`ripht_fingerprint`/std-streams/duplex)
   into `crates/ripht`, retiring the sandbox host, and implementing `ripht_process_run`'s forking there
