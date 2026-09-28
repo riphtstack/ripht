@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht;
 
+use Ripht\Native\ReactorFault;
 use Ripht\Runtime\Scheduler;
 
 /**
@@ -12,6 +13,14 @@ use Ripht\Runtime\Scheduler;
  * handle — pass it to `Io::read` / `Io::write`, and a parked read releases on the
  * ambient context's deadline (client-abort). The connect itself is straight-line;
  * no await.
+ *
+ * Closed-by-default under a DETERMINISTIC runtime: a real outbound connection is an
+ * un-fixtured external effect, so `connect` refuses it with a `ReactorFault` (surfaced
+ * as a `HostFault` by supervision) instead of reaching the network. An accidental real
+ * connect in a test therefore fails loudly rather than escaping the test — a test drives
+ * transport over an in-process fixture socketpair (`Scheduler::pipe()` + `Io`) instead,
+ * which is allowed. `Clock`/`Time` are already virtual in that mode, so this is the one
+ * effect entry point the guard has to close.
  */
 final class Net
 {
@@ -33,6 +42,14 @@ final class Net
     public static function connect(string $host, int $port, bool $tls = false): int
     {
         $scheduler = Scheduler::current();
+        if ($scheduler->isDeterministic()) {
+            throw new ReactorFault(sprintf(
+                'net_connect_closed_deterministic: an outbound connect to %s:%d is closed by default in a '
+                . 'deterministic runtime; fixture the transport with Scheduler::pipe() + Io instead',
+                $host,
+                $port,
+            ));
+        }
         $handle = $scheduler->connect($host, $port, $tls);
         try {
             $scheduler->parkOnWritable($handle);

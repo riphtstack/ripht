@@ -113,6 +113,18 @@ final class Scheduler
     }
 
     /**
+     * Whether this scheduler runs in deterministic (virtual-time) mode. The in-process
+     * fork path ({@see Context::runProcess}) and the closed-by-default effect guard
+     * ({@see \Ripht\Net::connect}) both branch on it, so a deterministic test reproduces
+     * the real crossing without a spawn and an un-fixtured real effect refuses rather
+     * than reaching the outside world.
+     */
+    public function isDeterministic(): bool
+    {
+        return $this->deterministic;
+    }
+
+    /**
      * Make a fiber ready to run (or resume) with an optional value.
      *
      * @param \Fiber<mixed, mixed, mixed, mixed> $fiber

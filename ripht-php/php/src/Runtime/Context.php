@@ -405,6 +405,17 @@ final class Context implements ContextContract
         $scheduler = $this->scheduler;
         $workWire = Wire::project($work);
         $crossWires = array_map(static fn (Projectable $item): array => Wire::project($item), $cross);
+
+        /**
+         * DETERMINISTIC in-process crossing: instead of spawning an OS sibling, run the
+         * byte-identical logical crossing on THIS scheduler as a coroutine (see
+         * {@see crossInProcess}). The non-deterministic path below is unchanged and still
+         * spawns a real fresh process.
+         */
+        if ($scheduler->isDeterministic()) {
+            return $this->crossInProcess($autoloadPath, $comprootClass, $workWire, $crossWires);
+        }
+
         $started = $scheduler->now();
 
         try {
@@ -449,6 +460,43 @@ final class Context implements ContextContract
         }
 
         return ProcessCodec::decodeReply($reply, $workWire['id'], $started, $scheduler->now());
+    }
+
+    /**
+     * The DETERMINISTIC in-process crossing: instead of spawning an OS sibling, project →
+     * v7-frame-encode → decode → {@see ForkCore::produce} on THIS context as a coroutine.
+     * It exercises the FULL logical crossing — the `[u32-BE len][body]` framing and
+     * canonical JSON, the operation-fingerprint verify, the Registry allowlist, the
+     * comproot-built far `Env`, and the run — with only the OS spawn and fd inheritance
+     * skipped, so a deterministic test reproduces the real crossing without a
+     * sandbox-unique process. A forged fingerprint or an unlisted class refuses here
+     * exactly as it would in a spawned child, because the same `ForkCore` verifies both.
+     *
+     * The codec round-trip is deliberate: encoding then decoding in memory drives the
+     * exact framing and canonical-JSON path the spawn takes, where a NaN, a `"1"`-vs-`1`,
+     * a float, or a key-order bug would otherwise hide behind a live object reference.
+     *
+     * @param array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string} $workWire
+     * @param list<array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}> $crossWires
+     */
+    private function crossInProcess(string $autoloadPath, string $comprootClass, array $workWire, array $crossWires): Completion|Refused
+    {
+        $initBody = json_encode([
+            'protocol' => ProcessCodec::PROTOCOL,
+            'autoload_path' => $autoloadPath,
+            'comproot_class' => $comprootClass,
+            'config_snapshot' => $this->configSnapshot,
+            'runnable_wire' => $workWire,
+            'crossed_wire' => $crossWires,
+        ], JSON_THROW_ON_ERROR);
+
+        $framed = Frame::encode($initBody);
+        /** @var array{1: int} $header */
+        $header = unpack('N', substr($framed, 0, 4));
+        /** @var array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init */
+        $init = json_decode(substr($framed, 4, $header[1]), true, 512, JSON_THROW_ON_ERROR);
+
+        return ForkCore::produce($init, $this);
     }
 
     /**
