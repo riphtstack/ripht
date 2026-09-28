@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.2 (2026-09-27, both sides)
+# CONSOLE-SURFACE — v1.3 (2026-09-27, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -21,6 +21,18 @@ owner**. Changes after v1.0 are ratified by both sides.
 > convention (applies to `ripht-php` too — flagged to the reactor session). An interface may `use` a
 > concrete type it references (e.g. `TerminalEvent` → `Terminal\TerminalEventKind`); the rule governs
 > where a type is DEFINED, not what it references.
+
+> **v1.3 (2026-09-27, owner-approved re-plan):** §10 EXTENDED with a full engine-owned **widget
+> vocabulary** for interactive prompts, and the render-intent wire is now **versioned**. Architecture:
+> **PHP emits reified state; Rust does ALL rendering.** Nine widget `Element` variants carry state only
+> (`Spinner{message,frame}` · `Progress{message,ratio}` · `InputField{label,value,cursor,mask}` ·
+> `Confirm{label,value}` · `ChoiceList{label,items,active,filter}` · `MultiChoiceList{…,selected}` ·
+> `NumberField{label,value,min,max,step}` · `PathField{…,completions}` · `Tree{nodes,cursor}`); the pure
+> Rust renderer owns every glyph, cursor, animation frame, bar fill, checkbox, tree marker, highlight,
+> width and color. Animation is reactor-driven (a Spinner fiber bumps the `frame` number and re-emits;
+> Rust owns the frame glyph set). The wire gains a `{v, elements}` envelope, refused-as-value on version
+> skew, and covers the full `Tone`(6)/`StatusEmphasis`/verdict-`Rule` set. Landed Rust-side
+> (golden-tested) + PHP mirror + `Render\Wire` encoder; see §10.
 
 Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -233,15 +245,31 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   `Text{text,muted}` · `RuleStatus`.
 - **`Tone` = the full semantic set: `Success · Error · Warn · Info · Muted · Prompt`** — so the engine owns
   every color and no consumer ever names a hex. This closes `Element`.
+- **[v1.3] Interactive-widget variants (engine-rendered from reified state):** `Spinner{message,frame}`
+  · `Progress{message,ratio}` · `InputField{label,value,cursor,mask}` · `Confirm{label,value}` ·
+  `ChoiceList{label,items,active,filter}` · `MultiChoiceList{label,items,active,selected}` ·
+  `NumberField{label,value,min,max,step}` · `PathField{label,value,cursor,completions}` ·
+  `Tree{nodes,cursor}` (with `TreeNode{label,depth,expandable,expanded}`). **These carry STATE ONLY.** The
+  pure Rust renderer (`crates/ripht-console` `widget.rs`) owns every glyph, cursor placement, animation
+  frame set + ascii fallback, bar fill, checkbox, tree marker, highlight, width and color — no render or
+  glyph decision ever lives in PHP. `ElementKind` is now 17 cases (8 report + 9 widget). Landed +
+  golden-tested Rust-side; PHP mirror in `Render/`.
+- **Animation is reactor-driven, render stays pure:** a `Spinner`/`Progress` fiber (under the component
+  scope — the sanctioned cadence exception) bumps the `frame`/`ratio` *number* on a frame clock and
+  re-emits; the engine renders each intent purely, owning the frame glyph set. Tiny per-frame payloads.
 **`Element` is a CLOSED, ratified vocabulary.** Consumers compose only from the ratified variant set;
 they never subclass `Element` — inventing a render primitive is mechanism, which is the lib's. If a
 consumer ever needs a primitive the set lacks, that is a ratified addition here, not a consumer extension.
 
-- **Render-intent wire:** a versioned value (`{v, element-tree, state}`) on the same discipline as
-  ripht-php's `Wire`. The consumer's only requirements — and all three hold — are: **versioned ·
-  validated at emit · refused-as-value on version skew (never rendered wrong)**. The exact wire *bytes*
-  are the lib's (mechanism) to finalize as `element.rs` + the encoder land; consumer builds `Element`
-  *values* through the mirror types and never hand-crafts wire.
+- **[v1.3] Render-intent wire — versioned envelope, decoder-shaped.** `{v: 1, elements: [{kind, …}, …]}`
+  where each element is an assoc keyed by its backed-`ElementKind` `kind` token (lowercase; widget kinds
+  snake_case, e.g. `input_field`, `multi_choice_list`) carrying its reified fields; enums travel as their
+  `->value`; `Text` is `{text, muted}`. The PHP `Render\Wire::encode(list<Element>): array` is the single
+  encoder (never hand-craft wire); the Rust decoder (Phase-3 `ConsoleExtension`, extending Consumer's
+  `render/native.rs`) reads it **destructively, refusing unknown keys/kinds/enums as a VALUE** (a rendered
+  red diagnostic, never a panic) and **refuses an unknown `v` as a value** too. This extends Consumer's
+  (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
+  coverage its decoder lacked. Landed: `Render\Wire` + its shape; the Rust decoder is Phase 3.
 
 The animation frame clock (Spinner/Progress re-emitting a frame each `Time::sleep(interval)`) is a
 **sanctioned rendering-cadence exception** to ripht-php's "wait on kernel events, never periodic timers"
