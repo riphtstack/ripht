@@ -34,6 +34,8 @@ pub mod json;
 pub mod live;
 pub mod report;
 pub mod schema;
+#[cfg(unix)]
+pub mod session;
 pub mod surface;
 pub mod terminal;
 pub mod theme;
