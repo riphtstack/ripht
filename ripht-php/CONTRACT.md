@@ -257,7 +257,7 @@ endpoint.
   handler sees EOF and runs its own cleanup), and fires the registered close hook (console: leave raw /
   alt-screen). Close is the finally-restore trigger; both streams stop.
 
-## Operation fingerprint (`ripht_fingerprint_*`) — P4 #7, IN REVIEW (design locked 2026-09-27)
+## Operation fingerprint (`ripht_fingerprint_*`) — P4 #7, IMPLEMENTED in the sandbox (2026-09-27); proven by c13, exercised by the caps tokens (#6)
 
 A per-message MAC on a projected wire — "OUR runtime minted this exact wire, unmodified." It is DISTINCT
 from the Registry allowlist (which gates the op SHAPE, "class Foo may cross"): the MAC gives per-message

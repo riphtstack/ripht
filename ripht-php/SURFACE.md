@@ -1,6 +1,6 @@
-# ripht-php SURFACE contract — v1.6 (ratified 2026-09-27, both sides; later changes ratified by both)
+# ripht-php SURFACE contract — v1.7 (ratified 2026-09-28, both sides; later changes ratified by both)
 
-> v1.7 (in progress, 2026-09-27): the ambient capability locator is REMOVED — `Context::provide`/`get`/
+> v1.7 (2026-09-28): the ambient capability locator is REMOVED — `Context::provide`/`get`/
 > `has`/`need`/`bindVerb`, the `$provided` bag, and `CapabilityMissing` are gone (fix-forward, no shim).
 > They are superseded by an OPAQUE-CARRIER model: `Context::carried(): mixed` (nearest-ancestor
 > resolution) + `Context::withCarried(mixed): Context` (derive a child scope carrying a replacement).
@@ -27,7 +27,39 @@
 > failure message, the outcome-axis mirror of `value()`/`valueOr()`; `valueOr`/`errOr` eval a callable
 > default lazily); and `onReap` now fires on a DERIVED scope node (`child`/`withCarried`/`withDeadline`),
 > cascaded LIFO when its creating scope reaps (was silently dropped). Owner-directed #5+#3+#1; designed with
-> the framework session, verified by C1–C12 + examples green. (P9 cuts the formal v1.7.)
+> the framework session, verified by C1–C12 + examples green.
+> **Testing foundation:** `Ripht\Contract\Capability` (`extends \UnitEnum`) for typed grants; a shared
+> `ForkCore` crossing-core (real spawn AND in-process both call it); an in-process fork TEST mode
+> (`runProcess` in deterministic mode round-trips the FULL v7 codec through `ForkCore` as a coroutine — real
+> `Wire`/`Registry`/fingerprint/`Comproot`, no OS spawn); a closed-by-default guard (`Net::connect` faults in
+> deterministic mode); `Ripht\Testing\Outcome` assert helper; `Scheduler::isDeterministic()`. The override IS
+> the test seam (`withCarried` a fake, the same call production uses). **Config (two-layer, root-boot):** the
+> ROOT now boots the carried `Env` — `Runtime(?string $comprootClass, array $configSnapshot, ?string
+> $autoloadPath)` assembles `ReproducingFacts` via the one `FactsBuilder` and runs `$main` under the
+> comproot-built base `Env` (mirrors the fork path; no comproot → bare root; `ReproducingFacts.env`→`envVars`).
+> `secretKeys: list<string>` is a PARALLEL redaction manifest (`Runtime`, crosses beside `config_snapshot`,
+> never a facts field) + `Ripht\Config\Redact::apply`; the resolver is a consumer callable (a `ripht-config`
+> lib extracted only at rule-of-3), never in ripht-php. **Core-floor natives (#9, #2):** `ripht_std_stream(int
+> which): {ok, handle}` (stdin/stdout/stderr as non-blocking reactor handles; `Ripht\Std::in/out/err`) and
+> `ripht_duplex_open(string endpoint): {ok, handle}` — a persistent bidirectional PHP↔Rust channel to a
+> NAMED endpoint (`Ripht\Duplex`: single-owner loop, no head-of-line blocking, coalesce-latest-or-lossless
+> outbound + lossless-bounded inbound, observable RAII close), with `Channel::offer(): bool` (non-blocking
+> send). Native floor 17→22 (`process_run`, `fingerprint_mint`/`verify`, `std_stream`, `duplex_open`).
+> **`Threw` trace (#4):** gains captured `file:line` `frames` at the catch — field-selected `{file, line,
+> function}`, `args`/`object` DROPPED (locations only, no value leak), capped at `MAX_FRAMES`, crossing the
+> wire; redaction stays consumer-egress. **Scope progress (#10):** the scope's OUTPUT edge, dual to `carried`'s
+> input edge — `Context::withProgress(Channel $sink): Context` + `report(mixed $body): void` (core stamps
+> `spl_object_id` provenance) + `observed(): bool`, carrying `Ripht\Progress {int source, mixed body}`; a
+> report NEVER blocks the work (drops when the sink is full — enabling observation cannot hang the observed).
+> **Capabilities typed (#6):** the PHP API is `list<Capability>` (`HasCapabilities::requiredCapabilities`,
+> `Registry::declare`); the WIRE stays `list<string>` `FQCN::CaseName` tokens so the fingerprint MAC body is
+> UNMOVED; the far-side gate compares tokens as OPAQUE STRINGS (`Wire::capabilityToken` both sides) and NEVER
+> instantiates a `Capability` from a wire token (allowlist-before-instantiate). **Teardown-fault sink:**
+> `Runtime(?\Closure $onTeardownFault)` — a throwing `onReap` hook's fault is recorded as a
+> `Ripht\Outcome\FaultSnapshot` value (frames args-dropped; the scope as an `spl_object_id`, never the live
+> mid-teardown Context) instead of silently dropped; teardown still attempts every hook and never rethrows.
+> Owner-directed extended backlog (Testing→Config→#9→#2→#4→#10→#6→teardown); each phase design-reviewed and
+> gate-verified in source by the framework session. **v1.7 is proven end-to-end** by C1–C22 + c55 + examples.
 > v1.6 (2026-09-27): `Completion` gains a PROPERTY introspection surface (owner-directed) — a
 > `CompletionStatus` enum (`$status` for `match`), boolean hooks `$ok/$failed/$cancelled/$threw/$hostFaulted`
 > derived from `$status`, `$durationNs`, and value-extraction methods `value()`/`valueOr()`; the marks
@@ -59,8 +91,8 @@
 
 The ratified PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app, Consumer,
 any framework). This file IS the boundary: consumers code to it, ripht-php implements it, both sides
-ratify any change. **v1.6 is proven end-to-end** — every interface here was exercised by a green stage
-(C1–C10) and the example suite; see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
+ratify any change. **v1.7 is proven end-to-end** — every interface here was exercised by a green stage
+(C1–C22 + c55) and the example suite; see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
 intent + the named decisions. All PHP is **PHPStan level `max`** (`php/phpstan.neon`), `declare(strict_types=1)`.
 
 ## The separation (non-negotiable)
