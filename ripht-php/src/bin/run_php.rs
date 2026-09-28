@@ -4,9 +4,21 @@
 
 use std::path::PathBuf;
 
-use ripht_php_host::host;
+use ripht_php_host::{duplex, host};
 
 fn main() {
+    // The endpoint set is frozen BEFORE the fork-child branch, so a re-exec'd sibling
+    // boots with the same endpoints as the process that spawned it.
+    let installed = duplex::EndpointSet::default()
+        .contributor(duplex::ECHO)
+        .build()
+        .and_then(duplex::Endpoints::install);
+
+    if let Err(error) = installed {
+        eprintln!("[run_php] {error}");
+        std::process::exit(1);
+    }
+
     // A Rust-owned fork re-execs this binary with the child-boot marker set; that
     // path reads its inputs off the inherited socket, never from argv.
     if host::is_fork_child() {

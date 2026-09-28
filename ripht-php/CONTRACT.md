@@ -208,12 +208,13 @@ build.
 
 A PERSISTENT bidirectional PHP↔Rust channel over ONE reactor handle to a NAMED Rust endpoint. TWO
 INDEPENDENT framed streams (outbound commands + inbound events) are multiplexed on that handle. It is
-NOT request/reply — a command has no paired reply, and events arrive unsolicited. Console's render
-endpoint converges onto this as its transport later; the sandbox proves the mechanism against a test
-endpoint.
+NOT request/reply — a command has no paired reply, and events arrive unsolicited. ~~Console's render
+endpoint converges onto this as its transport later;~~ *(superseded 2026-09-28 — the core contract names no
+consumer; see the endpoint-registry bullet below)* The sandbox proves the mechanism against a test endpoint.
 
 - `ripht_duplex_open(string endpoint): {ok:true, handle:int}` — or a refusal VALUE
-  (`unknown_endpoint` for an unregistered name, or a socketpair reason). RUST does exactly this: look
+  (`unknown_endpoint` for an unregistered name or when no endpoint set is installed, a socketpair
+  reason, or `duplex_spawn: …` when the handler thread cannot be created — the handle is closed first). RUST does exactly this: look
   the name up in the endpoint registry, mint an AF_UNIX socketpair, register the PHP end as an opaque
   reactor `handle` (returned), and hand the OTHER end to the named endpoint's handler on a detached OS
   thread. The handler runs OFF the carrier thread and never enters the PHP engine, so occupancy is
@@ -224,9 +225,23 @@ endpoint.
   natives; `ripht_duplex_open` is the only addition). Its WAKE is fd-READINESS (the I/O poller).
 - **Endpoint registry = a GENERIC `name → handler` map carrying OPAQUE frame bytes.** ripht NEVER
   knows a frame's schema and NEVER names a specific real endpoint — the endpoint set and the frame
-  wire are CONSUMER POLICY. On the real host, console's render endpoint registers via the
-  EngineExtension seam; the sandbox registers only a `"echo"` TEST endpoint that the c18 stage drives
-  (it acks each command, steadily emits events, can drain slowly, and touches a cleanup marker on EOF).
+  wire are CONSUMER POLICY. ~~On the real host, console's render endpoint registers via the
+  EngineExtension seam;~~ *(superseded 2026-09-28 by the boot-frozen registry below)* The sandbox
+  registers only a `"echo"` TEST endpoint that the c18 stage drives (it acks each command, steadily emits
+  events, can drain slowly, and touches a cleanup marker on EOF).
+- **The registry is extension-shaped and BOOT-FROZEN** (`src/duplex.rs`; stage (2), 2026-09-28). A host
+  names `Contributor`s on an `EndpointSet`; `build()` sorts them by name and calls each `register`, whose
+  `endpoint(name, handler)` calls claim names; `install()` freezes the set into the process once.
+  Collisions REFUSE as values, never last-wins: a repeated contributor name is `DuplicateContributor`, a
+  repeated endpoint name is `Conflict { contributor, owner, key }` (identical whatever order contributors
+  were added), and a second `install()` is `Frozen` (the first set stays). An endpoint name follows the
+  `ripht` extension-name grammar: 1–64 bytes of `[a-z0-9_-]`, first a lowercase letter. **Open-to-any-unit:**
+  any scope may open a registered endpoint, and a `ripht_process_run` fork child boots with the SAME set
+  (the host installs before its fork-child branch — root ≡ fork). **Handler panics** are contained by
+  `catch_unwind` at spawn — the handler's thread ends, its socket end drops, PHP reads EOF — under
+  `panic = "unwind"` only; a host built with `panic = "abort"` loses that containment. At P1 each
+  contributor becomes a `ripht` engine extension with the same `register` body behind one accessor:
+  `registry.duplex()?.endpoint(name, handler)`, gated on a new `Capability::Duplex`.
 - **The single-owner loop (PHP, {@see \Ripht\Duplex}).** Exactly ONE spawned fiber owns the handle;
   two fibers cannot share it because the reactor's `arm` is last-arm-wins (non-additive) and a park is
   one waiter per handle. The loop parks ONCE per turn on a COMBINED interest
@@ -254,8 +269,11 @@ endpoint.
   stream) throws and the loop CLOSES the channel — a length-delimited stream carries no sync marker, so
   a malformed frame cannot resync, only close.
 - **Observable RAII close.** `Duplex::close()` stops the loop, closes the handle (the endpoint's
-  handler sees EOF and runs its own cleanup), and fires the registered close hook (console: leave raw /
-  alt-screen). Close is the finally-restore trigger; both streams stop.
+  handler sees EOF and runs its own cleanup), and fires the registered close hook ~~(console: leave raw /
+  alt-screen). Close is the finally-restore trigger;~~ *(superseded 2026-09-28 — a consumer leak that
+  contradicted the endpoint contract: far-side restore is the endpoint handler's own Drop guard on its own
+  thread, never a PHP-side hook)* — the hook is consumer policy and ripht never interprets it; both streams
+  stop.
 
 ## Operation fingerprint (`ripht_fingerprint_*`) — P4 #7, IMPLEMENTED in the sandbox (2026-09-27); proven by c13, exercised by the caps tokens (#6)
 

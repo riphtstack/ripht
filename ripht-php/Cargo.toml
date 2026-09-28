@@ -38,4 +38,9 @@ hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
 
+[dev-dependencies]
+# Test-only: the example host `run_php_console` contributes the console endpoint.
+# NEVER a normal dependency — the host lib stays consumer-blind (stage 2, A1).
+ripht-console = { path = "../crates/ripht-console" }
+
 [workspace]
