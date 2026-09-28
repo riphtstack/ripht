@@ -35,7 +35,7 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 | Phase | Scope | State |
 |---|---|---|
 | 1 | Ratify `CONSOLE-SURFACE.md` (now **v1.1**, both-signed) | ✅ **done** |
-| 2 | Rust render engine (`crates/ripht-console`) | 🔄 **in progress** — `theme` ✓ (`d20fc84`), `element` ✓ (`ddb3c3c`), `report` ✓ (`e9c8e6a`), `terminal`/`Viewport` ✓ (`0a951e4`), `human` renderer ✓ (`ed3e408`), value contract `Project`+`schema`+`json` ✓; **remaining: `surface` → `live` (trace-stripped) → `banner`/`help`**. `interactive`/`clack` NOT promoted (cliclack blocks; prompts are reactor-native). |
+| 2 | Rust render engine (`crates/ripht-console`) | ✅ **functionally done** — `theme` (`d20fc84`) · `element` (`ddb3c3c`) · `report` (`e9c8e6a`) · `terminal`/`Viewport` (`0a951e4`) · `human` renderer (`ed3e408`) · value contract `Project`+`schema`+`json` (`fb1d382`) · `surface` byte-writer (`003679a`) · `live` region (`72200a2`) · `help` styling (`820d2e4`). 82 tests, clippy `-D warnings` + fmt clean. **`banner` deferred → Phase K** (literal wordmark artwork; pairs with the Ripht brand-identity design). `interactive`/`clack` NOT promoted (cliclack blocks; prompts are reactor-native). |
 | 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ pending — depends on **Phase 2** (projects render-engine values), NOT on the reactor session |
 | 4 | Scaffold `ripht-php-console` PHP lib (`Contract/`, `Native/`, composer, phpstan, stubs) | ⏳ pending — startable now against the frozen surface |
 | 5 | Terminal-events + render-intent PHP surface | ⏳ pending — depends on Phase 3 (natives) |
@@ -102,11 +102,20 @@ Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findi
 
 ## Now / next
 
-- **Now:** Phase 2 — `theme`/`element`/`report` done; promoting **`human`** next (the pure
-  `Element→String` renderer, the heart), then `surface`/`terminal`/`live`/`help`. Finalize the
-  render-intent wire bytes as the encoder lands (shared versioning/validation contract → route to consumer).
+- **Now:** Phase 2 render engine **functionally complete** (`crates/ripht-console` — 9 modules green;
+  `banner` deferred to Phase K brand-identity). The engine renders every `Element` deterministically,
+  redraws a live region with a pipe-safe fallback, styles parser help, and stamps the JSON value
+  contract. Renamed the live-region type `Console`→`LiveRegion` (clearer in a crate named
+  ripht-console); Consumer's serve-trace methods dropped for one generic `write_line` escape hatch.
+- **Next:** Phase 3 — the `ConsoleExtension` natives in `crates/ripht` (`ripht_console_render` projects
+  `Element`-intent → `human::render`; `ripht_term_*` open a terminal-event channel). This is where the
+  console lane meets the core at **P1** (the ConsoleExtension registers alongside the core floor).
 - **Parallel:** Phase 4 — scaffold the PHP `Contract/` mirror of the frozen surface (flag any consumer
   implication in a mirror type to consumer before it sets).
+- **P3 #1 (Rust-owned forking) design LOCKED with the reactor session** (my impl lane): re-exec
+  current_exe child-mode + AF_UNIX socketpair on v7's `[u32 BE len][body]` framing + fiber-park on
+  Process Events; ReproducingFacts/IdentityFacts two-tier #8 gate; config_snapshot captured-at-call.
+  CONTRACT.md `ripht_process_run` written to it; transport read-through delivered (4 frame-format flags).
 
 _Sentinel review: consumer holds the boundary + reactor-native review on this program; the full multi-phase
 plan is at `~/.claude/plans/ok-lets-begin-the-fuzzy-possum.md` (top "Ripht Console Library" program).
