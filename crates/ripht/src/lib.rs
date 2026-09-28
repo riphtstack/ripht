@@ -336,6 +336,14 @@ pub mod advanced {
         ))]
         pub use crate::extension::duplex::{DuplexHandler, DuplexRegistry};
 
+        /// The PHP-runtime floor's native functions and the secret its
+        /// operation fingerprint is keyed with.
+        #[cfg(all(
+            feature = "native-functions",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        pub use crate::extension::floor::{FingerprintSecret, RuntimeFloorExtension, SecretError};
+
         /// The validated route prefix a mount is served under, its error, and
         /// the prefix-and-router pair the host consumes.
         #[cfg(feature = "serve")]

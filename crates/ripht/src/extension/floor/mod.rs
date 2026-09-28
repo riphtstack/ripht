@@ -1,0 +1,135 @@
+//! The PHP-runtime floor: the 22 `ripht_*` natives a PHP runtime library runs on.
+//!
+//! [`RuntimeFloorExtension`] registers them through the ordinary extension
+//! registry, as [`Capability::PhpNative`] functions, so a binary opts in by adding
+//! it to its [`ExtensionSet`](crate::extension::ExtensionSet) and a host's worker
+//! fingerprint covers it like any other native extension.
+//!
+//! ```text
+//! natives    the 22 registered functions and their arginfo
+//! reactor    process-global fd reactor behind opaque integer handles
+//! protocol   the versioned values the natives answer with
+//! mac        operation fingerprint over an installed secret
+//! duplex     opens a registered duplex endpoint for PHP
+//! ```
+//!
+//! Every native answers with a value. A failure is a refusal value such as
+//! `unknown_handle`, `wrong_thread`, `secret_unavailable`, `unknown_endpoint`, or
+//! `fork_entry_unwired`; nothing throws across the boundary and no panic unwinds
+//! into PHP.
+//!
+//! The floor exists on Linux and macOS only, where the process-event layer it
+//! builds on exists.
+
+mod duplex;
+mod mac;
+mod natives;
+mod protocol;
+mod reactor;
+
+pub use mac::{FingerprintSecret, SecretError};
+
+use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
+use super::error::ExtensionError;
+use super::set::{EngineExtension, ExtensionRegistry};
+
+/// Registers the PHP-runtime floor's native functions.
+///
+/// Add it to an [`ExtensionSet`](crate::extension::ExtensionSet) in the process
+/// that runs PHP. Nothing registers it implicitly. It declares
+/// [`Capability::PhpNative`] and is named `ripht-runtime-floor`, version `1.0.0`.
+///
+/// ```text
+/// ripht_fd_*            opaque-handle fd reactor: open, socketpair, arm,
+///                       disarm, poll, read, write, close
+/// ripht_offload_thread  CPU work on a Rust thread, completion on a handle
+/// ripht_std_stream      stdin, stdout, or stderr as a non-blocking handle
+/// ripht_reactor_*       process-event waits: wait, watch, unwatch, notify,
+///                       consume_work, close
+/// ripht_net_connect*    non-blocking outbound TCP connect
+/// ripht_process_run     Rust-owned fork of a PHP child
+/// ripht_duplex_open     a registered duplex endpoint as a handle
+/// ripht_fingerprint_*   mint and verify an operation fingerprint
+/// ```
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RuntimeFloorExtension;
+
+impl EngineExtension for RuntimeFloorExtension {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(
+            ExtensionName::new("ripht-runtime-floor").expect("the extension name is valid"),
+            ExtensionVersion::new(1, 0, 0),
+        )
+        .declares(Capability::PhpNative)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry.php()?.functions(&natives::FUNCTIONS)
+    }
+}
+
+/// Spawns the child behind `ripht_process_run`, returning its parent-end handle and
+/// pid, or a refusal reason.
+///
+/// The fork is wired only by the engine entry, which does not exist yet, so every
+/// call refuses `fork_entry_unwired`: an unwired process never forks.
+pub(crate) fn process_run() -> Result<(u64, i64), String> {
+    Err("fork_entry_unwired".to_string())
+}
+
+/// Ends the request-scoped floor state: closes every reactor handle, restores the
+/// standard descriptors' original flags, and drops every waiter-thread binding.
+/// Idempotent. Run at every request end and at shutdown.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the worker's after-request hook and engine shutdown call it; they land in the next steps"
+    )
+)]
+pub(crate) fn reset() {
+    reactor::reset();
+    natives::forget_waiters();
+}
+
+/// Serializes the unit tests that touch the floor's process-global state.
+#[cfg(test)]
+pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
+    static GLOBALS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    GLOBALS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RuntimeFloorExtension, process_run, reset, test_globals};
+    use crate::extension::{EngineExtension, ExtensionSet};
+
+    #[test]
+    fn process_run_refuses_until_the_entry_is_wired() {
+        assert_eq!(process_run(), Err("fork_entry_unwired".to_string()));
+    }
+
+    #[test]
+    fn the_floor_registers_as_a_php_native_extension() {
+        let descriptor = RuntimeFloorExtension.descriptor();
+
+        assert_eq!(descriptor.name().as_str(), "ripht-runtime-floor");
+        assert!(
+            ExtensionSet::default()
+                .extension(RuntimeFloorExtension)
+                .build()
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn reset_before_anything_opened_is_a_no_op() {
+        let _globals = test_globals();
+
+        reset();
+        reset();
+    }
+}

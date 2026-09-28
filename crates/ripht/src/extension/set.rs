@@ -150,10 +150,6 @@ impl ExtensionRegistry<'_> {
     any(target_os = "linux", target_os = "macos")
 ))]
 impl RegisteredExtensions {
-    #[expect(
-        dead_code,
-        reason = "the runtime floor is the first reader of duplex registrations"
-    )]
     pub(super) fn duplex_registrations(&self) -> &DuplexRegistrations {
         &self.registrations.duplex
     }

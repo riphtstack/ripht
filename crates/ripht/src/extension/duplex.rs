@@ -99,10 +99,6 @@ pub(super) struct DuplexRegistrations {
 
 impl DuplexRegistrations {
     /// Returns the handler registered for `name`, if any.
-    #[expect(
-        dead_code,
-        reason = "the runtime floor is the first caller of the endpoint lookup"
-    )]
     pub(crate) fn endpoint(&self, name: &str) -> Option<DuplexHandler> {
         self.endpoints.get(name).map(|(_, handler)| *handler)
     }
