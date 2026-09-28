@@ -86,6 +86,9 @@ final class Context implements ContextContract
      *
      * @param array<string, mixed> $configSnapshot the host-materialized config a fork
      *        child's comproot consumes as data (never re-read from disk)
+     * @param list<string> $secretKeys the config keys whose values are secret — carried
+     *        beside `configSnapshot` for redaction, never read by the comproot (it is not
+     *        a `ReproducingFacts` field)
      */
     public function __construct(
         private readonly Scheduler $scheduler,
@@ -95,6 +98,7 @@ final class Context implements ContextContract
         private readonly ?\Closure $onScopeDerived = null,
         private readonly ?string $comprootClass = null,
         private readonly array $configSnapshot = [],
+        private readonly array $secretKeys = [],
         private readonly ?string $autoloadPath = null,
     ) {}
 
@@ -189,6 +193,7 @@ final class Context implements ContextContract
             $this->onScopeDerived,
             $this->comprootClass,
             $this->configSnapshot,
+            $this->secretKeys,
             $this->autoloadPath,
         ));
     }
@@ -223,6 +228,7 @@ final class Context implements ContextContract
             $this->onScopeDerived,
             $this->comprootClass,
             $this->configSnapshot,
+            $this->secretKeys,
             $this->autoloadPath,
         );
     }
@@ -426,14 +432,14 @@ final class Context implements ContextContract
         $handle = $spawn['handle'];
         $pid = $spawn['pid'];
 
-        $initBody = json_encode([
-            'protocol' => ProcessCodec::PROTOCOL,
-            'autoload_path' => $autoloadPath,
-            'comproot_class' => $comprootClass,
-            'config_snapshot' => $this->configSnapshot,
-            'runnable_wire' => $workWire,
-            'crossed_wire' => $crossWires,
-        ], JSON_THROW_ON_ERROR);
+        $initBody = ProcessCodec::encodeInit(
+            $autoloadPath,
+            $comprootClass,
+            $this->configSnapshot,
+            $this->secretKeys,
+            $workWire,
+            $crossWires,
+        );
 
         try {
             /** Write the init frame, then park on the same handle for the reply frame. */
@@ -481,19 +487,19 @@ final class Context implements ContextContract
      */
     private function crossInProcess(string $autoloadPath, string $comprootClass, array $workWire, array $crossWires): Completion|Refused
     {
-        $initBody = json_encode([
-            'protocol' => ProcessCodec::PROTOCOL,
-            'autoload_path' => $autoloadPath,
-            'comproot_class' => $comprootClass,
-            'config_snapshot' => $this->configSnapshot,
-            'runnable_wire' => $workWire,
-            'crossed_wire' => $crossWires,
-        ], JSON_THROW_ON_ERROR);
+        $initBody = ProcessCodec::encodeInit(
+            $autoloadPath,
+            $comprootClass,
+            $this->configSnapshot,
+            $this->secretKeys,
+            $workWire,
+            $crossWires,
+        );
 
         $framed = Frame::encode($initBody);
         /** @var array{1: int} $header */
         $header = unpack('N', substr($framed, 0, 4));
-        /** @var array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init */
+        /** @var array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init */
         $init = json_decode(substr($framed, 4, $header[1]), true, 512, JSON_THROW_ON_ERROR);
 
         return ForkCore::produce($init, $this);

@@ -13,21 +13,58 @@ use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
 
 /**
- * The reply-frame BODY codec for Rust-owned forking, shared by both sides: the child
- * ({@see ForkChild}) encodes its settled `Completion` (or a `Refused`) here, and the
- * parent ({@see Context::runProcess}) decodes it back. {@see Frame} owns the envelope;
- * this owns the body's shape.
+ * The frame BODY codec for Rust-owned forking, shared by both sides: the parent
+ * ({@see Context::runProcess}, {@see Context::crossInProcess}) encodes the version-led
+ * INIT body here and decodes the reply; the child ({@see ForkChild}) encodes its settled
+ * `Completion` (or a `Refused`) here. {@see Frame} owns the envelope; this owns the
+ * body's shape — one source of truth for the init and reply wire shapes.
  *
- * Every body is version-led: both the `Completion` frame and the refusal frame carry
- * `protocol`, so a reader reads the version without first knowing which kind it is —
- * the same discipline as the parent's init frame. A refusal body has no `ok`/`kind`
- * beyond `kind: 'refused'`; a `Completion` body carries `kind` in
- * `completed|threw|cancelled|hostfault`.
+ * Every body is version-led: the init body, the `Completion` frame, and the refusal frame
+ * all carry `protocol`, so a reader reads the version without first knowing which kind it
+ * is. A refusal body has no `ok`/`kind` beyond `kind: 'refused'`; a `Completion` body
+ * carries `kind` in `completed|threw|cancelled|hostfault`.
  */
 final class ProcessCodec
 {
     /** The reply/init body schema version (the `ripht-php-worker` v7 lineage). */
     public const int PROTOCOL = 7;
+
+    /**
+     * Encode the parent's version-led INIT body, the single source of truth for the init
+     * shape both fork paths build: the child's re-location inputs (autoload path, comproot
+     * class, the captured config snapshot, and the `secret_keys` manifest) plus the
+     * projected wires (the `Runnable` and the named crossed overrides). The spawned path
+     * ({@see Context::runProcess}) writes the result over the socket; the deterministic
+     * in-process path ({@see Context::crossInProcess}) round-trips it through {@see Frame}.
+     *
+     * `secret_keys` rides BESIDE `config_snapshot`: it is egress/redaction metadata a
+     * child's future traces mask by, NEVER a fact the comproot reads (it is absent from
+     * `ReproducingFacts`). It has no active far-side reader yet — it is carried so a fork
+     * child can redact later.
+     *
+     * @param array<string, mixed> $configSnapshot
+     * @param list<string> $secretKeys
+     * @param array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string} $runnableWire
+     * @param list<array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}> $crossedWires
+     */
+    public static function encodeInit(
+        string $autoloadPath,
+        string $comprootClass,
+        array $configSnapshot,
+        array $secretKeys,
+        array $runnableWire,
+        array $crossedWires,
+    ): string {
+        return json_encode([
+            'protocol' => self::PROTOCOL,
+            'autoload_path' => $autoloadPath,
+            'comproot_class' => $comprootClass,
+            'config_snapshot' => $configSnapshot,
+            'secret_keys' => $secretKeys,
+            'runnable_wire' => $runnableWire,
+            'crossed_wire' => $crossedWires,
+        ], JSON_THROW_ON_ERROR);
+    }
 
     /** Project a settled `Completion` to a versioned reply body (child side). */
     public static function encodeCompletion(Completion $completion): string

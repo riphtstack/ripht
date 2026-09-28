@@ -227,14 +227,18 @@ wire (minus `fp`) and calls `ripht_fingerprint_verify` → `Refused('fingerprint
 `Refused('fingerprint_unavailable')` BEFORE any allowlist/construct gate. MAC'ing `caps` too closes
 cap-escalation on a captured wire (an attacker can't add caps), on top of the far Registry re-check.
 
-**Secret = per-INSTALL, FAIL-CLOSED (security-critical):** a generated secret persisted OUTSIDE the binary
-(0600 key file), Rust-loaded at boot, sourced via the config-secret handling of spec-09 (a secret-tagged
-config value, crossing to the fork child on the private socketpair + the `secretKeys` manifest, Rust-held,
-never PHP). NOT per-build (that ships the secret inside the distributed binary → forgeable by the untrusted
-parties it targets). **There is NO hardcoded/default-secret fallback anywhere in the real path** — a
-missing secret makes mint/verify REFUSE all `fp`-required crossings (same closed-default posture as an
-empty Registry → all-Refused). The sandbox proves the MECHANISM with a fixed TEST secret that is test-only
-and MUST NEVER become a shipping default; the real 0600 key-file load lands in `crates/ripht`.
+**Secret = per-INSTALL, FAIL-CLOSED (security-critical):** the real per-install secret SOURCES THROUGH the
+config-secret handling this contract describes — it is a secret-tagged config value, NAMED in the
+`secretKeys` manifest that C2 carries beside `config_snapshot` in the fork init frame, materialized by the
+host and Rust-HELD via the 0600 key-file load in `crates/ripht` (never surfaced to PHP: `secretKeys` is
+egress/redaction metadata, and the key bytes themselves stay in Rust). It is a generated secret persisted
+OUTSIDE the binary, Rust-loaded at boot. NOT per-build (that ships the secret inside the distributed binary
+→ forgeable by the untrusted parties it targets). **There is NO hardcoded/default-secret fallback anywhere
+in the real path** — a missing secret makes mint/verify REFUSE all `fp`-required crossings (same
+closed-default posture as an empty Registry → all-Refused). The SANDBOX (`ripht-php-host`) keeps its
+env-var test secret UNCHANGED — a fixed `RIPHT_FP_SECRET` value that is test-only and MUST NEVER become a
+shipping default (it only exercises the `fp` mechanism); the real 0600 key-file load lands in
+`crates/ripht`.
 
 **Reserved:** anti-replay. A per-message MAC stops forge + tamper but permits verbatim replay (resubmit an
 unchanged captured wire). If stored-job double-execution matters, add a nonce / one-time-id INTO the MAC —

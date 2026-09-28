@@ -50,7 +50,11 @@ final class ForkCore
      * autoload require is idempotent, so it is a no-op on the in-process path where the
      * app is already loaded.
      *
-     * @param array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init
+     * `secret_keys` rides beside `config_snapshot` as egress/redaction metadata; it has no
+     * far-side reader here and is not fed to the comproot (it is not a `ReproducingFacts`
+     * field) — it is carried so a fork child's future traces can redact.
+     *
+     * @param array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init
      */
     public static function produce(array $init, ContextContract $host): Completion|Refused
     {

@@ -43,6 +43,7 @@
         "stage:c10": "../target/debug/run_php tests/c10_io_robustness.php",
         "stage:c14": "../target/debug/run_php tests/c14_testing.php",
         "stage:c15": "../target/debug/run_php tests/c15_config_root_boot.php",
+        "stage:c16": "../target/debug/run_php tests/c16_config_secrets.php",
         "example": "../target/debug/run_php examples/plain_app.php",
         "example:plain_app": "../target/debug/run_php examples/plain_app.php",
         "example:streaming": "../target/debug/run_php examples/streaming.php",
@@ -50,7 +51,8 @@
         "example:supervision": "../target/debug/run_php examples/supervision.php",
         "example:capabilities": "../target/debug/run_php examples/capabilities.php",
         "example:remote_call": "../target/debug/run_php examples/remote_call.php",
-        "example:interop": "../target/debug/run_php examples/interop.php"
+        "example:interop": "../target/debug/run_php examples/interop.php",
+        "example:config_resolution": "../target/debug/run_php examples/config_resolution.php"
     },
     "scripts-descriptions": {
         "app:smoke": "C0: bring up the engine and confirm the ripht_* native contract is registered.",
@@ -71,6 +73,7 @@
         "stage:c10": "Run the C10 (S4) I/O robustness stage script — writeAll/readAll/readExactly + Clock — directly through the host binary.",
         "stage:c14": "Run the C14 testing-foundation stage script — in-process fork mode, deterministic reproducibility, fake-via-withCarried, the Outcome helper, and the closed-by-default guard — directly through the host binary.",
         "stage:c15": "Run the C1 config-root-boot stage script — root base Env, child override, comproot-less bare mode, and strict root===fork facts determinism — directly through the host binary.",
+        "stage:c16": "Run the C2 config-secrets stage script — the Redact utility, the secretKeys carry beside config_snapshot in the init frame, and the resolver example's typed Env — directly through the host binary.",
         "example": "Run the plain-PHP generality example app (not Consumer) through the host binary.",
         "example:plain_app": "Concurrent I/O + CPU pipeline — transparent scheduling, no await.",
         "example:streaming": "Channel producer/consumer with backpressure + select fan-in.",
@@ -78,6 +81,7 @@
         "example:supervision": "The 4-case Completion + deadline/sibling-fault cancel + onReap.",
         "example:capabilities": "Hierarchical provide/get/need + subtree override + bindVerb.",
         "example:remote_call": "SocketTransport against a local fixture + deadline client-abort.",
-        "example:interop": "The opt-in Ripht\\Interop\\Revolt bridge running an Amp coroutine."
+        "example:interop": "The opt-in Ripht\\Interop\\Revolt bridge running an Amp coroutine.",
+        "example:config_resolution": "Consumer-side config resolver (defaults<files<per-env<envVars<secrets + ${VAR}) → typed Env + Redact masking — the deferred ripht-config pattern, non-Consumer."
     }
 }

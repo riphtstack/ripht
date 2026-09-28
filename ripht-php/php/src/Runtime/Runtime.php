@@ -24,16 +24,28 @@ use Ripht\Registry;
  * app autoloader the child requires before resolving the comproot) — are what a
  * `runProcess` child needs to rebuild its world with no parent heap. All are threaded
  * onto the root context here and inherited down the whole tree.
+ *
+ * `secretKeys` rides ALONGSIDE `configSnapshot` but is a SEPARATE manifest, not a facts
+ * field: it names the config keys whose values are secret, so an egress/redaction step
+ * ({@see \Ripht\Config\Redact}) can mask them before a trace or dump leaves the process.
+ * The comproot never reads it — it is absent from `ReproducingFacts` — so it is threaded
+ * onto the context and crossed beside `config_snapshot` in the fork init frame purely so
+ * a fork child's future traces can redact too.
  */
 final class Runtime implements RuntimeContract
 {
-    /** @param array<string, mixed> $configSnapshot */
+    /**
+     * @param array<string, mixed> $configSnapshot
+     * @param list<string> $secretKeys the config keys whose values are secret — egress
+     *        metadata for redaction, never read by the comproot
+     */
     public function __construct(
         private readonly bool $deterministic = false,
         private readonly ?Registry $registry = null,
         private readonly ?\Closure $onScopeDerived = null,
         private readonly ?string $comprootClass = null,
         private readonly array $configSnapshot = [],
+        private readonly array $secretKeys = [],
         private readonly ?string $autoloadPath = null,
     ) {}
 
@@ -53,6 +65,7 @@ final class Runtime implements RuntimeContract
             $this->onScopeDerived,
             $this->comprootClass,
             $this->configSnapshot,
+            $this->secretKeys,
             $this->autoloadPath,
         );
         $scope = $this->bootScope($root);

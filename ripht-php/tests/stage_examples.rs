@@ -39,6 +39,7 @@ fn every_example_runs_green() {
         ("capabilities.php", "Good day, Grace."),
         ("remote_call.php", "PONG:PING"),
         ("interop.php", "amp-coroutine-ran"),
+        ("config_resolution.php", "\"secret_masked\""),
     ];
     for (script, marker) in examples {
         let stdout = run_example(script);
