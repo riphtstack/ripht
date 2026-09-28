@@ -102,16 +102,10 @@ fn suppress_sigpipe(fd: &OwnedFd) {
 }
 
 /// Mints a UNIX stream socketpair; returns opaque `(read_id, write_id)` handles.
+/// Both ends are `CLOEXEC` so a concurrent `ripht_process_run` fork+exec never
+/// inherits a live reactor handle (see [`cloexec_socketpair`]).
 pub fn socketpair() -> Result<(u64, u64), String> {
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-
-    let (a, b) = socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
-    )
-    .map_err(|error| format!("socketpair: {error}"))?;
+    let (a, b) = cloexec_socketpair("socketpair", false)?;
     suppress_sigpipe(&a);
     suppress_sigpipe(&b);
 
@@ -131,16 +125,12 @@ pub fn socketpair() -> Result<(u64, u64), String> {
 /// handed back as a raw `OwnedFd` for a worker thread or forked child to signal
 /// completion on. Only the read side is thread-local reactor state — the write
 /// fd travels to the worker, which touches nothing in the reactor.
+///
+/// Both ends are `CLOEXEC` (see [`cloexec_socketpair`]): the worker is an in-process
+/// thread that never `execve`s, so the flag is invisible to it and simply prevents
+/// either end leaking into a concurrent `ripht_process_run` fork+exec.
 pub fn offload_pair() -> Result<(u64, OwnedFd), String> {
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-
-    let (read_fd, write_fd) = socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
-    )
-    .map_err(|error| format!("offload_socketpair: {error}"))?;
+    let (read_fd, write_fd) = cloexec_socketpair("offload_socketpair", false)?;
     suppress_sigpipe(&read_fd);
     suppress_sigpipe(&write_fd);
 
@@ -180,8 +170,18 @@ pub fn connect(host: &str, port: u16) -> Result<u64, String> {
         SocketAddr::V4(_) => AddressFamily::Inet,
         SocketAddr::V6(_) => AddressFamily::Inet6,
     };
-    let fd = socket(family, SockType::Stream, SockFlag::empty(), None)
+    // `CLOEXEC` so an in-flight outbound connection is never inherited by a
+    // concurrent `ripht_process_run` fork+exec: set atomically at creation on Linux
+    // (no create→fcntl window), via `set_cloexec` on macOS/Darwin where nix cfg-gates
+    // `SOCK_CLOEXEC` off.
+    #[cfg(target_os = "linux")]
+    let sock_flags = SockFlag::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let sock_flags = SockFlag::empty();
+    let fd = socket(family, SockType::Stream, sock_flags, None)
         .map_err(|error| format!("socket: {error}"))?;
+    #[cfg(not(target_os = "linux"))]
+    set_cloexec(&fd)?;
     set_nonblocking(&fd)?;
     suppress_sigpipe(&fd);
 
@@ -392,18 +392,17 @@ pub fn spawn_socketpair() -> Result<(u64, OwnedFd), String> {
 /// and returned as an opaque handle for PHP to arm/park/read/write; end B is handed
 /// back as a raw `OwnedFd` for the named endpoint's handler thread. Both ends are
 /// full-duplex AF_UNIX stream sockets — the same socketpair every fd op already
-/// applies to. Unlike [`spawn_socketpair`], neither end is made `CLOEXEC`: the
-/// endpoint end stays in-process on a Rust thread, never crossing an `execve`.
+/// applies to. Unlike [`spawn_socketpair`], both ends stay in-process (the php_end in
+/// the reactor, the endpoint end on a Rust handler thread) and neither crosses an
+/// `execve` of its own — but both are still made `CLOEXEC` so an unrelated concurrent
+/// `ripht_process_run` fork+exec cannot inherit them (see [`cloexec_socketpair`]).
 pub fn duplex_pair() -> Result<(u64, OwnedFd), String> {
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-
-    let (php_end, endpoint_end) = socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
-    )
-    .map_err(|error| format!("duplex_socketpair: {error}"))?;
+    // Both ends `CLOEXEC` so a concurrent `ripht_process_run` fork+exec never
+    // inherits the channel; the php_end is ALSO non-blocking so the single-owner
+    // loop's one-step write parks-and-resumes on a full socket instead of blocking
+    // the carrier thread mid-frame (the no-HOL guarantee). The endpoint_end sets its
+    // own non-blocking mode in its handler, so only the php_end is set here.
+    let (php_end, endpoint_end) = cloexec_socketpair("duplex_socketpair", true)?;
     suppress_sigpipe(&php_end);
     suppress_sigpipe(&endpoint_end);
 
@@ -494,6 +493,48 @@ fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
     Ok(())
 }
 
+/// Mints a `CLOEXEC` AF_UNIX stream socketpair — the one place the platform split
+/// for close-on-exec lives, so every reactor socketpair inherits it identically.
+///
+/// `CLOEXEC` is the reason this helper exists: without it, a socketpair created here
+/// is a live fd at the moment a concurrent `ripht_process_run` fork+exec runs, and
+/// `execve` would carry the descriptor into the spawned child — breaking observable
+/// close (the peer never sees EOF) and leaking a channel across a process boundary.
+///
+/// On Linux the flag is set ATOMICALLY at creation via `SOCK_CLOEXEC`, so there is no
+/// window between `socketpair()` and a follow-up `fcntl` in which that fork+exec could
+/// race. On macOS/Darwin nix cfg-gates `SockFlag::SOCK_CLOEXEC` OFF (it is a
+/// Linux/BSD/Solaris type-flag only, verified against nix 0.31.3's `SockFlag`), so the
+/// atomic form does not compile there and the flag is applied with the [`set_cloexec`]
+/// fcntl right after creation — the same path [`spawn_socketpair`]'s parent end uses.
+///
+/// `first_nonblocking` additionally puts ONLY the first returned end into non-blocking
+/// mode. Non-blocking is not a race-sensitive property (no `execve` can inherit
+/// "blocking-ness"), so it is applied via [`set_nonblocking`] on both platforms rather
+/// than folded into the atomic flags — which also lets it target one end alone, since
+/// `socketpair()` applies its type-flags to both ends indivisibly.
+fn cloexec_socketpair(label: &str, first_nonblocking: bool) -> Result<(OwnedFd, OwnedFd), String> {
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+
+    #[cfg(target_os = "linux")]
+    let flags = SockFlag::SOCK_CLOEXEC;
+    #[cfg(not(target_os = "linux"))]
+    let flags = SockFlag::empty();
+
+    let (a, b) = socketpair(AddressFamily::Unix, SockType::Stream, None, flags)
+        .map_err(|error| format!("{label}: {error}"))?;
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        set_cloexec(&a)?;
+        set_cloexec(&b)?;
+    }
+    if first_nonblocking {
+        set_nonblocking(&a)?;
+    }
+    Ok((a, b))
+}
+
 /// Closes a handle (disarms then drops the fd).
 pub fn close(id: u64) -> Result<(), String> {
     with_reactor(|reactor| {
@@ -506,4 +547,75 @@ pub fn close(id: u64) -> Result<(), String> {
         reactor.non_socket.remove(&id);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `F_GETFD` on the descriptor a reactor handle owns (the php_end lives in the
+    /// reactor, so it is reached through the thread-local, never a stored raw fd).
+    fn descriptor_flags(id: u64) -> i32 {
+        with_reactor(|reactor| {
+            let fd = reactor
+                .fds
+                .get(&id)
+                .ok_or_else(|| "unknown_handle".to_string())?;
+            // SAFETY: `fd` is owned by the reactor and valid; F_GETFD only reads flags.
+            Ok(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) })
+        })
+        .expect("handle present")
+    }
+
+    /// `F_GETFL` on an owned descriptor.
+    fn open_file_flags(fd: &OwnedFd) -> i32 {
+        // SAFETY: `fd` is owned and valid; F_GETFL only reads the open-file flags.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) }
+    }
+
+    /// I-1 + I-2, proven directly on the handle `duplex_pair` returns: the php_end
+    /// carries `FD_CLOEXEC` (so `ripht_process_run`'s re-exec cannot inherit it) and
+    /// is non-blocking (so the single-owner loop's one-step write never stalls the
+    /// carrier on a full socket), and the endpoint_end carries `FD_CLOEXEC` too.
+    #[test]
+    fn duplex_pair_php_end_is_cloexec_and_nonblocking() {
+        open().expect("open reactor");
+        let (php_id, endpoint_end) = duplex_pair().expect("duplex_pair");
+
+        let php_fd_flags = descriptor_flags(php_id);
+        assert!(php_fd_flags >= 0, "F_GETFD on the php_end failed");
+        assert!(
+            php_fd_flags & libc::FD_CLOEXEC != 0,
+            "I-1: the duplex php_end must carry FD_CLOEXEC",
+        );
+
+        let php_fl = with_reactor(|reactor| {
+            let fd = reactor
+                .fds
+                .get(&php_id)
+                .ok_or_else(|| "missing".to_string())?;
+            Ok(open_file_flags(fd))
+        })
+        .expect("php_end present");
+        assert!(php_fl >= 0, "F_GETFL on the php_end failed");
+        assert!(
+            php_fl & libc::O_NONBLOCK != 0,
+            "I-2: the duplex php_end must be non-blocking",
+        );
+
+        let endpoint_fd_flags = descriptor_flags_of(&endpoint_end);
+        assert!(endpoint_fd_flags >= 0, "F_GETFD on the endpoint_end failed");
+        assert!(
+            endpoint_fd_flags & libc::FD_CLOEXEC != 0,
+            "I-1: the duplex endpoint_end must carry FD_CLOEXEC",
+        );
+
+        close(php_id).expect("close php_end");
+    }
+
+    /// `F_GETFD` on an owned descriptor (the endpoint_end is returned by value).
+    fn descriptor_flags_of(fd: &OwnedFd) -> i32 {
+        // SAFETY: `fd` is owned and valid; F_GETFD only reads the descriptor flags.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) }
+    }
 }

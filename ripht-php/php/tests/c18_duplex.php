@@ -9,7 +9,7 @@ declare(strict_types=1);
  * against the sandbox `echo` test endpoint, which acks each command, steadily emits
  * events, can drain slowly, can emit-before-reading, and touches a cleanup marker on EOF.
  *
- * Six proofs:
+ * Seven proofs:
  *   A) emit->endpoint + endpoint->PHP — commands are acked, all events arrive in order,
  *      plus observable close (the endpoint sees EOF + writes its marker, the PHP hook fires).
  *   B) coalesce-latest drops stale — a fast blast over a slow endpoint collapses to the
@@ -18,6 +18,9 @@ declare(strict_types=1);
  *   D) NO-HOL — inbound events keep being delivered WHILE outbound is backed up.
  *   E) no busy-wake — over an idle window the loop PARKS (a ticker makes full progress
  *      and the loop's wake count stays flat).
+ *   F) large-frame park-and-resume — ONE outbound frame larger than the socket buffer is
+ *      delivered byte-exact by the non-blocking php_end (partial write + park + resume),
+ *      while inbound events flow and a sibling ticker advances (no carrier stall).
  *
  * Run (from the ripht-php crate root):
  *   cargo test --test stage_c18_duplex -- --test-threads=1
@@ -280,6 +283,91 @@ new Runtime()->run(static function (Context $c) use (&$receivedE, &$wakeDelta, &
 });
 $assert($idleTicks === 30, 'E: the ticker made full progress during the idle window (scheduler not starved)');
 $assert($wakeDelta <= 3, "E: the loop PARKED during idle (no busy-wake): {$wakeDelta} wakes over ~30ms <= 3");
+
+/* ---- F) large single frame > SO_SNDBUF: park-and-resume, no carrier stall -------- */
+/**
+ * The DEFINITIVE proof of the non-blocking php_end (I-2): ONE outbound frame far larger
+ * than the AF_UNIX socketpair's combined send+receive buffer (1 MiB — the macOS
+ * socketpair buffer is a few KiB, Linux's default is ~208 KiB each way, so 1 MiB cannot
+ * fit either). The single-owner loop's one-step `fdWrite` therefore CANNOT complete the
+ * frame in one syscall:
+ *   - On a BLOCKING php_end that one `send` would BLOCK the carrier thread until the
+ *     endpoint drained the whole megabyte — a head-of-line stall freezing every other
+ *     fiber (no inbound delivered while pending, no ticker progress).
+ *   - On the non-blocking php_end the loop writes the fragment that fits, PARKS on
+ *     writable, and RESUMES across wakes while the endpoint drains concurrently — so
+ *     inbound events keep arriving and a sibling ticker keeps advancing the whole time.
+ * The endpoint drains SLOWLY (4 KiB/cycle with a per-cycle sleep) and interleaves 20
+ * inbound events, exactly the "concurrent reader draining while the writer parks" shape
+ * of the c17 backpressure test. Asserts the megabyte arrives BYTE-EXACT (the endpoint
+ * acks the full body back), that inbound flowed while outbound was backed up, and that a
+ * concurrent ticker advanced before the frame finished — the no-carrier-stall proof.
+ */
+$markerF = $markerPath();
+$markers[] = $markerF;
+$bigLen = 1048576;
+$bigBody = str_repeat('Q', $bigLen);
+$receivedF = [];
+$noHolF = 0;
+$ticksWhileBackedUp = 0;
+$bigAck = '';
+new Runtime()->run(static function (Context $c) use (&$receivedF, &$noHolF, &$ticksWhileBackedUp, &$bigAck, $bigBody, $markerF, $waitUntil, $onlyPrefixed): void {
+    $d = Duplex::open($c, 'echo', Policy::lossless(outboundCapacity: 2));
+    $d->onEvent(static function (string $f) use (&$receivedF): void {
+        $receivedF[] = $f;
+    });
+    /** Slow concurrent drain + interleaved events: outbound backs up while inbound flows. */
+    $d->emit("events=20 drain_us=300 marker={$markerF}");
+    $waitUntil(static function () use (&$receivedF): bool {
+        return in_array('RDY', $receivedF, true);
+    });
+
+    /**
+     * The blaster emits ONE megabyte frame (never parks — the FIFO admits it); the loop
+     * fiber drains it across many writable wakes. The observer ticks INDEPENDENTLY and
+     * snapshots its OWN tick count the FIRST time enough inbound has arrived while the big
+     * frame is STILL backed up ({@see inboundWhileOutboundPending} >= 5). On a blocking
+     * php_end that window never comes — the carrier is frozen inside the one `send`, no
+     * inbound is delivered while pending, and the snapshot stays zero; on the non-blocking
+     * php_end both the inbound counter and the sibling-fiber tick snapshot climb.
+     */
+    $c->parallel([
+        static function (Context $x) use ($d, $bigBody): string {
+            $d->emit($bigBody);
+
+            return 'blasted';
+        },
+        static function (Context $x) use ($d, &$receivedF, &$noHolF, &$ticksWhileBackedUp, &$bigAck, $onlyPrefixed): string {
+            $ticks = 0;
+            $snapshot = null;
+            for ($i = 0; $i < 500; $i++) {
+                Time::sleep(0.002);
+                $ticks++;
+                if ($snapshot === null && $d->inboundWhileOutboundPending() >= 5) {
+                    $snapshot = $ticks;
+                }
+                $acks = $onlyPrefixed($receivedF, 'ACK:');
+                if ($acks !== []) {
+                    $bigAck = $acks[array_key_last($acks)];
+                    break;
+                }
+            }
+            $noHolF = $d->inboundWhileOutboundPending();
+            $ticksWhileBackedUp = $snapshot ?? 0;
+
+            return 'observed';
+        },
+    ]);
+    $d->close();
+    $waitUntil(static function () use ($markerF): bool {
+        return file_exists($markerF);
+    });
+});
+$assert(str_starts_with($bigAck, 'ACK:'), 'F: the endpoint acked the large (> SO_SNDBUF) frame');
+$assert(strlen($bigAck) === 4 + $bigLen, 'F: the large frame arrived INTACT (ack length = 4 + ' . $bigLen . ')');
+$assert(substr($bigAck, 4) === $bigBody, 'F: the large frame content is byte-exact end to end');
+$assert($noHolF >= 5, "F: park-and-resume — {$noHolF} inbound events delivered WHILE the > SO_SNDBUF frame was backed up (>= 5)");
+$assert($ticksWhileBackedUp >= 1, "F: a sibling fiber advanced WHILE the writer's frame was backed up ({$ticksWhileBackedUp} ticks >= 1; zero means a blocked carrier)");
 
 foreach ($markers as $path) {
     if (file_exists($path)) {
