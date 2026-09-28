@@ -1383,6 +1383,17 @@ mod tests {
         );
     }
 
+    // Shared fixture: ripht-php's sandbox test sends this file verbatim, so this crate keeps it valid.
+    #[test]
+    fn the_shared_config_fixture_decodes_to_the_default_brand() {
+        let fixture = include_str!("../tests/fixtures/session-config.json");
+        let config = decode_config(serde_json::from_str(fixture).expect("the fixture is JSON"))
+            .expect("the fixture is a valid session config");
+
+        assert_eq!(config.mode, Mode::Inline);
+        assert_eq!(config.brand, Brand::default());
+    }
+
     // T14
     #[test]
     fn frames_match_the_duplex_byte_layout() {

@@ -1,0 +1,74 @@
+{
+  "v": 1,
+  "mode": "inline",
+  "brand": {
+    "accent": {
+      "dark": {
+        "rule": {
+          "rgb": 3108472,
+          "indexed": 30
+        },
+        "mark": {
+          "rgb": 3971752,
+          "indexed": 37
+        },
+        "accent": {
+          "rgb": 6277334,
+          "indexed": 80
+        }
+      },
+      "light": {
+        "rule": {
+          "rgb": 3108472,
+          "indexed": 30
+        },
+        "mark": {
+          "rgb": 2055012,
+          "indexed": 23
+        },
+        "accent": {
+          "rgb": 1327689,
+          "indexed": 24
+        }
+      }
+    },
+    "marks": {
+      "wedge": {
+        "unicode": "▼",
+        "ascii": "v"
+      },
+      "chevron": {
+        "unicode": "▸",
+        "ascii": ">"
+      },
+      "star": {
+        "unicode": "✦",
+        "ascii": "*"
+      },
+      "success": {
+        "unicode": "✦",
+        "ascii": "*"
+      },
+      "error": {
+        "unicode": "✕",
+        "ascii": "x"
+      },
+      "warn": {
+        "unicode": "▲",
+        "ascii": "!"
+      },
+      "info": {
+        "unicode": "•",
+        "ascii": "-"
+      },
+      "prompt": {
+        "unicode": "▸",
+        "ascii": ">"
+      },
+      "cursor": {
+        "unicode": "█",
+        "ascii": "_"
+      }
+    }
+  }
+}
