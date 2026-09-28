@@ -52,4 +52,16 @@ interface Completion
      * @throws \LogicException when the completion is not `Completed`
      */
     public function value(): mixed;
+
+    /**
+     * A normalized failure message on any non-success — the mirror of `value()`.
+     * Not a monadic `E`; the failure variants carry different payloads, so this
+     * flattens them to one string for logging and display.
+     *
+     * @throws \LogicException when the completion IS `Completed`
+     */
+    public function err(): string;
+
+    /** The failure message on any non-success, else `$default` — the mirror of `valueOr()`. */
+    public function errOr(mixed $default): mixed;
 }

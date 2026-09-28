@@ -29,4 +29,9 @@ final class Threw implements Completion
         public readonly int $startedNs = 0,
         public readonly int $endedNs = 0,
     ) {}
+
+    public function err(): string
+    {
+        return $this->class . ': ' . $this->message;
+    }
 }

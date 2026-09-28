@@ -24,4 +24,10 @@ final class Cancelled implements Completion
         public readonly int $startedNs = 0,
         public readonly int $endedNs = 0,
     ) {}
+
+    public function err(): string
+    {
+        return 'cancelled: ' . $this->cause->name
+            . ($this->detail !== null ? ' (' . $this->detail . ')' : '');
+    }
 }

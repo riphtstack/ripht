@@ -23,4 +23,11 @@ final class Completed implements Completion
         public readonly int $startedNs = 0,
         public readonly int $endedNs = 0,
     ) {}
+
+    public function err(): string
+    {
+        throw new \LogicException(
+            'Completion::err() called on a Completed completion; check $failed or use errOr()',
+        );
+    }
 }

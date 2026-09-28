@@ -26,4 +26,9 @@ final class HostFault implements Completion
         public readonly int $startedNs = 0,
         public readonly int $endedNs = 0,
     ) {}
+
+    public function err(): string
+    {
+        return 'host fault: ' . $this->reason;
+    }
 }
