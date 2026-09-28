@@ -1,0 +1,37 @@
+{
+    "name": "ripht/ripht-php-console",
+    "description": "Themed terminal prompts, components, and rich rendering for Ripht-built PHP tools — prompts run over the Ripht reactor (zero-poll, cancellable by Ctrl-C-as-event), framework-agnostic. Layered on ripht/ripht-php.",
+    "type": "library",
+    "license": "MIT",
+    "minimum-stability": "dev",
+    "prefer-stable": true,
+    "require": {
+        "php": ">=8.4",
+        "ripht/ripht-php": "*"
+    },
+    "require-dev": {
+        "phpstan/phpstan": "^2.2"
+    },
+    "repositories": [
+        {
+            "type": "path",
+            "url": "../../ripht-php/php"
+        }
+    ],
+    "autoload": {
+        "psr-4": {
+            "Ripht\\Console\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Ripht\\Console\\Examples\\": "examples/"
+        }
+    },
+    "config": {
+        "process-timeout": 0
+    },
+    "scripts": {
+        "stan": "phpstan analyse --no-progress"
+    }
+}
