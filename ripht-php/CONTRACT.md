@@ -27,6 +27,34 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
   CPU/blocking work runs OFF the carrier thread; the reactor stays live. (A sibling-PROCESS offload path
   is a reserved extension.)
 
+## std streaming (`ripht_std_stream`) — #9, IMPLEMENTED in the sandbox
+
+Standard input/output/error as opaque reactor handles, so `Io::read`/`Io::write`/`Io::writeAll`
+work over stdin/stdout/stderr non-blocking and backpressured — the same treatment a socketpair or
+`ripht_net_connect` handle gets, no new handle protocol.
+
+- `ripht_std_stream(int which): {ok, handle}` — `which` is `0`=stdin, `1`=stdout, `2`=stderr; a bad
+  `which` or a dup/fcntl failure is a refusal VALUE (`bad_which` / the syscall reason). RUST **DUPs**
+  the std fd (`dup(which)` — it NEVER modifies fd 0/1/2 themselves; the originals stay usable for
+  normal PHP output/echo), sets the DUP **non-blocking** (`O_NONBLOCK`) and `CLOEXEC` like every other
+  handle, and registers it as an ordinary reactor handle. `ripht_fd_arm`/`poll`/`read`/`write`/`close`
+  all apply to the returned handle exactly as to a socketpair end.
+- **Two implementation facts a caller must know.** (1) The reactor writes a std handle with `write`,
+  not `send`: a pipe/tty returns `ENOTSOCK` from `send`. SIGPIPE on that path is guarded by the host
+  ignoring SIGPIPE process-wide (socket handles keep their per-send `MSG_NOSIGNAL` / `SO_NOSIGPIPE`).
+  (2) A `dup` shares
+  the open-file description, so the `O_NONBLOCK` set on the duplicate ALSO applies to the original
+  0/1/2 — benign in the sandbox (PHP echo is SAPI-captured, never written to fd 1) and on the real host
+  (the worker owns its private fd exclusively), but not a fd another consumer may still rely on blocking.
+
+**Binding note — application stdout ≠ transport stdout (the one place #9 can silently corrupt the
+transport):** the SANDBOX (`ripht-php-host`) dups the PROCESS std fds, which proves the mechanism. But
+on the REAL host, **#9's stdout MUST bind to the worker's PRIVATE application-stdout fd, NEVER the v7
+framed-transport stdout** — the worker protocol puts framed RESPONSES on inherited stdout, so sharing
+that fd for application stdout would interleave app bytes into response frames (protocol breakage). The
+sandbox proves the mechanism; the real host (`crates/ripht`) does the private-fd binding. The PHP surface
+({@see \Ripht\Std}) is identical across both — only what Rust hands `ripht_std_stream(1)` differs.
+
 ## process-events wait (cancellation/lifecycle AS EVENTS — no poll)
 
 Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
@@ -256,8 +284,8 @@ a separate anti-replay layer, not the fingerprint's core job.
   neither the `ripht_reactor_*` process-events natives nor requires the conversion. A future consumer that
   DOES park on process-events (e.g. `crates/ripht` backing the fork handle with `ProcessEventWait`, or a
   bidirectional channel) must convert that branch to a bounded reactor wait. **Stub lockstep:** the 6
-  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen native set — 18 with
-  `ripht_process_run`) but PHP-unconsumed today, so they are deliberately ABSENT from
+  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen native set — 19 with
+  `ripht_process_run` and `ripht_std_stream`) but PHP-unconsumed today, so they are deliberately ABSENT from
   `php/stubs/ripht-natives.php` (PHPStan-max stays green because they are named only in a Scheduler comment,
   never called). They MUST be added to the stub in the SAME change that first calls one, or PHPStan-max goes
   red on the first real call.

@@ -1,0 +1,145 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * C17 (#9) — std streaming: stdin/stdout/stderr as opaque reactor handles, so `Io`
+ * works over them non-blocking + backpressured, exactly as over a socket pair. Three
+ * proofs, all driven by the Rust gate (tests/stage_c17_std_streaming.rs), which feeds
+ * stdin, reads stdout, and reads stderr:
+ *
+ *   1) stdout write — `Io::writeAll(Std::out(), MARKER)` puts the marker on the child's
+ *      REAL process stdout (the gate finds it there).
+ *   2) stdin read — the gate feeds bytes on stdin; `Io::read(Std::in())` PARKS and reads
+ *      them back byte-exact.
+ *   3) backpressure park — a 256 KiB `Io::writeAll(Std::err())` fills the pipe and PARKS
+ *      on writable (the gate delays draining), while a concurrent ticker fiber keeps
+ *      advancing; the full payload then arrives byte-exact on the child's REAL stderr.
+ *
+ * Run (from the ripht-php crate root):
+ *   cargo test --test stage_c17_std_streaming -- --test-threads=1
+ */
+
+require __DIR__ . '/../vendor/autoload.php';
+
+use Ripht\Contract\Context;
+use Ripht\Io;
+use Ripht\Outcome\Completed;
+use Ripht\Runtime\Runtime;
+use Ripht\Std;
+use Ripht\Time;
+
+/** Fixtures shared verbatim with the Rust gate. */
+const STDIN_INPUT = 'C17-STDIN-INPUT-bytes';
+const STDOUT_MARKER = 'C17-STDOUT-MARKER;';
+const ERR_BEGIN = "C17-ERR-BEGIN\n";
+const ERR_END = "\nC17-ERR-END";
+/** 256 KiB — far larger than any OS pipe buffer, so the writeAll MUST park. */
+const PAYLOAD_LEN = 262144;
+
+$failures = [];
+$assert = static function (bool $cond, string $label) use (&$failures): void {
+    if (!$cond) {
+        $failures[] = $label;
+    }
+};
+
+/**
+ * The deterministic byte pattern the gate regenerates and compares byte-exact:
+ * `chr($i % 251)`. A repeated 0..250 block gives exactly that, and its sequential
+ * run never contains the ASCII sentinels, so the gate can frame it safely.
+ */
+$block = '';
+for ($i = 0; $i < 251; $i++) {
+    $block .= chr($i);
+}
+$payload = substr(str_repeat($block, intdiv(PAYLOAD_LEN, 251) + 1), 0, PAYLOAD_LEN);
+$framed = ERR_BEGIN . $payload . ERR_END;
+
+/** Memoization: repeated Std::out() hands back the one handle, never a fresh dup. */
+$assert(Std::out() === Std::out(), 'Std::out() memoizes to one handle per process');
+$assert(Std::in() !== Std::out(), 'each stream is a distinct handle');
+
+$ticks = 0;
+$writeDone = false;
+$ticksAtWriteStart = -1;
+$ticksAtWriteDone = -1;
+
+$outcomes = new Runtime()->run(static function (Context $c) use (
+    &$ticks,
+    &$writeDone,
+    &$ticksAtWriteStart,
+    &$ticksAtWriteDone,
+    $framed,
+): array {
+    $in = Std::in();
+    $out = Std::out();
+    $err = Std::err();
+
+    return $c->parallel([
+        /** 0) stdin reader: PARK on readable, read to EOF (the gate closes stdin). */
+        static fn (Context $x): string => Io::readAll($in),
+
+        /** 1) stdout marker writer: proves bytes reach the child's real stdout. */
+        static fn (Context $x): int => Io::writeAll($out, STDOUT_MARKER),
+
+        /**
+         * 2) stderr backpressure writer: a 256 KiB writeAll that fills the pipe and
+         *    PARKS on writable (the gate delays draining), recording the ticker
+         *    before and after so the park's concurrency is provable, then signalling
+         *    the ticker to stop.
+         */
+        static function (Context $x) use (&$ticks, &$writeDone, &$ticksAtWriteStart, &$ticksAtWriteDone, $err, $framed): int {
+            $ticksAtWriteStart = $ticks;
+            $written = Io::writeAll($err, $framed);
+            $ticksAtWriteDone = $ticks;
+            $writeDone = true;
+
+            return $written;
+        },
+
+        /**
+         * 3) ticker: advances on the reactor WHILE the writer is parked, stopping
+         *    when the write completes — the carrier thread kept serving mid-write.
+         */
+        static function (Context $x) use (&$ticks, &$writeDone): int {
+            while (!$writeDone) {
+                Time::sleep(0.001);
+                $ticks++;
+            }
+
+            return $ticks;
+        },
+    ]);
+});
+
+$stdinSeen = $outcomes[0] instanceof Completed ? $outcomes[0]->value : null;
+$assert($stdinSeen === STDIN_INPUT, 'stdin read via Std::in() returned the exact bytes the gate fed');
+$assert(
+    $outcomes[1] instanceof Completed && $outcomes[1]->value === strlen(STDOUT_MARKER),
+    'stdout marker written in full over Std::out()',
+);
+$assert(
+    $outcomes[2] instanceof Completed && $outcomes[2]->value === strlen($framed),
+    'stderr 256 KiB payload written in full over Std::err()',
+);
+$assert($outcomes[3] instanceof Completed, 'ticker fiber completed');
+$assert(
+    $ticksAtWriteStart >= 0 && $ticksAtWriteDone > $ticksAtWriteStart,
+    "the ticker advanced DURING the parked stderr write (start={$ticksAtWriteStart}, done={$ticksAtWriteDone})",
+);
+
+/** Gate-visible sentinels (echo is SAPI-captured, printed to real stdout after the marker). */
+if ($stdinSeen === STDIN_INPUT) {
+    echo "C17-STDIN-OK\n";
+}
+if ($ticksAtWriteStart >= 0 && $ticksAtWriteDone > $ticksAtWriteStart) {
+    echo "C17-BACKPRESSURE-PARKED\n";
+}
+echo json_encode([
+    'ok' => $failures === [],
+    'failures' => $failures,
+    'backpressure_ticks' => $ticksAtWriteDone - $ticksAtWriteStart,
+    'stdin_seen_len' => $stdinSeen === null ? 0 : strlen($stdinSeen),
+], JSON_PRETTY_PRINT), "\n";
+exit($failures === [] ? 0 : 1);

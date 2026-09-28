@@ -36,6 +36,14 @@ function ripht_fd_write(int $handle, string $data): array {}
 /** @return array{ok: true}|array{protocol: int, kind: string, reason: string} */
 function ripht_fd_close(int $handle): array {}
 
+/**
+ * Std-streaming (#9): register a DUP of a process standard descriptor
+ * (0=stdin, 1=stdout, 2=stderr) as an opaque reactor handle usable with the fd ops.
+ *
+ * @return array{ok: true, handle: int}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_std_stream(int $which): array {}
+
 /** @return array{ok: true, handle: int}|array{protocol: int, kind: string, reason: string} */
 function ripht_offload_thread(int $work_units): array {}
 

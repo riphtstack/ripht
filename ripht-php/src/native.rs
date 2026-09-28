@@ -1,8 +1,11 @@
-//! The `ripht_*` native functions this spike registers — 20 in all, across six
+//! The `ripht_*` native functions this spike registers — 21 in all, across seven
 //! families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the spike-owned readiness reactor over opaque
 //!   integer handles ([`crate::reactor`]).
+//! - **std streaming** (`ripht_std_stream`): registers a DUP of a process standard
+//!   descriptor (stdin/stdout/stderr) as one of those opaque reactor handles, so
+//!   `Io` reads/writes stdin/stdout/stderr non-blocking and backpressured.
 //! - **offload** (`ripht_offload_thread`): hands CPU work to a Rust thread that
 //!   signals completion through a reactor-polled socketpair.
 //! - **net** (`ripht_net_connect`, `ripht_net_connect_result`): non-blocking
@@ -44,7 +47,7 @@ use crate::reactor;
 
 /// The functions this spike registers. All data is `'static`, as PHP retains
 /// the name and arginfo pointers for the life of the process.
-pub static FUNCTIONS: [Function; 20] = [
+pub static FUNCTIONS: [Function; 21] = [
     // SAFETY: names and arginfo point to immutable static data; handlers use
     // PHP's native calling convention.
     unsafe {
@@ -118,6 +121,17 @@ pub static FUNCTIONS: [Function; 20] = [
             c"ripht_fd_close".as_ptr(),
             zif_fd_close,
             FD_ONE_INT_ARGINFO.as_ptr().cast(),
+            1,
+        )
+    },
+    // --- #9 std-streaming: register a DUP of a process std fd (0/1/2) as an opaque
+    //     reactor handle so Io works over stdin/stdout/stderr, non-blocking +
+    //     backpressured — the same handle every fd op already applies to ---
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_std_stream".as_ptr(),
+            zif_std_stream,
+            STD_STREAM_ARGINFO.as_ptr().cast(),
             1,
         )
     },
@@ -309,6 +323,12 @@ static FD_WRITE_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::return_type(NativeType::Array, 2),
     ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
     ArgInfo::required(c"data".as_ptr(), NativeType::String),
+];
+
+// --- #9 std-streaming arginfo (which: 0=stdin, 1=stdout, 2=stderr) ---
+static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"which".as_ptr(), NativeType::Int),
 ];
 
 /// `ripht_reactor_wait(string $waiter, ?int $timeout_ns): array`
@@ -666,6 +686,35 @@ unsafe extern "C" fn zif_fd_close(execute_data: *mut c_void, return_value: *mut 
                 };
                 Ok(match reactor::close(id) {
                     Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_std_stream(int $which): array` → `{ok, handle}`
+///
+/// Registers a reactor handle over a standard descriptor — `0`=stdin, `1`=stdout,
+/// `2`=stderr — so `Io` reads and writes it non-blocking and backpressured like any
+/// socketpair handle. Rust DUPs the std fd (never touching 0/1/2 themselves), sets the
+/// duplicate non-blocking + CLOEXEC, and registers it ([`reactor::adopt_std`]). An
+/// invalid `which`, or a dup/fcntl failure, is a refusal value (`bad_which` / the
+/// syscall reason), never a throw across the boundary.
+unsafe extern "C" fn zif_std_stream(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let raw_which = call.arg_value(1)?.int()?;
+                let Ok(which) = i32::try_from(raw_which) else {
+                    return Ok(protocol::refused_value("bad_which"));
+                };
+                Ok(match reactor::adopt_std(which) {
+                    Ok(handle) => protocol::ok_value([("handle", PhpValue::from(handle as i64))]),
                     Err(reason) => protocol::refused_value(&reason),
                 })
             },

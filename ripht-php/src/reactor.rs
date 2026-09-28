@@ -32,6 +32,11 @@ struct Reactor {
     poller: Poller,
     fds: HashMap<u64, OwnedFd>,
     armed: HashSet<u64>,
+    /// Handles whose descriptor is NOT a socket (a std-stream pipe/tty adopted by
+    /// [`adopt_std`]). [`write`] uses `write` for these — a `send` returns
+    /// `ENOTSOCK` on a pipe — while every socket handle keeps the `send` path with
+    /// its SIGPIPE-suppressing flags.
+    non_socket: HashSet<u64>,
     next: u64,
 }
 
@@ -52,6 +57,7 @@ pub fn open() -> Result<(), String> {
                 poller,
                 fds: HashMap::new(),
                 armed: HashSet::new(),
+                non_socket: HashSet::new(),
                 next: 1,
             });
         }
@@ -69,11 +75,13 @@ fn with_reactor<R>(body: impl FnOnce(&mut Reactor) -> Result<R, String>) -> Resu
     })
 }
 
-/// Suppresses `SIGPIPE` for writes to `fd` so a closed peer can never kill the
-/// process (Swoole may reinstall the default disposition). On macOS this sets
+/// Suppresses `SIGPIPE` for writes to a SOCKET `fd` so a closed peer can never kill
+/// the process (Swoole may reinstall the default disposition). On macOS this sets
 /// `SO_NOSIGPIPE` — nix exposes no wrapper for it, so it goes through `libc`
-/// directly. On Linux the same guarantee comes from `MSG_NOSIGNAL` on each
-/// `send`, so this is a deliberate no-op there.
+/// directly. On Linux the same guarantee comes from `MSG_NOSIGNAL` on each `send`,
+/// so this is a deliberate no-op there. A non-socket std-stream handle
+/// ([`adopt_std`]) is NOT covered here — `SO_NOSIGPIPE` is socket-only — and relies
+/// instead on the host ignoring SIGPIPE process-wide.
 fn suppress_sigpipe(fd: &OwnedFd) {
     #[cfg(target_os = "macos")]
     {
@@ -322,22 +330,29 @@ pub fn read(id: u64, max: usize) -> Result<Vec<u8>, String> {
 /// Writes bytes to a handle; returns the count written.
 pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
     with_reactor(|reactor| {
-        let fd = reactor
+        let raw = reactor
             .fds
             .get(&id)
-            .ok_or_else(|| "unknown_handle".to_string())?;
-        // All reactor fds are sockets, so `send` applies; its flags carry the
-        // SIGPIPE guarantee a plain `write` cannot: `MSG_NOSIGNAL` on Linux, and
-        // `SO_NOSIGPIPE` (set at creation, see `suppress_sigpipe`) on macOS.
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_NOSIGNAL;
-        #[cfg(not(target_os = "linux"))]
-        let flags = 0;
-        // SAFETY: `fd` is owned and valid; `bytes` is a valid slice of its length.
-        let written =
-            unsafe { libc::send(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), flags) };
+            .ok_or_else(|| "unknown_handle".to_string())?
+            .as_raw_fd();
+        // A socket handle takes `send`, whose flags carry the SIGPIPE guarantee a
+        // plain `write` cannot: `MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` (set at
+        // creation, see `suppress_sigpipe`) on macOS. A std-stream handle is a
+        // pipe/tty where `send` returns `ENOTSOCK`, so it takes `write` — SIGPIPE
+        // there is covered by the host's process-wide ignore.
+        let written = if reactor.non_socket.contains(&id) {
+            // SAFETY: `fd` is owned and valid; `bytes` is a valid slice of its length.
+            unsafe { libc::write(raw, bytes.as_ptr().cast(), bytes.len()) }
+        } else {
+            #[cfg(target_os = "linux")]
+            let flags = libc::MSG_NOSIGNAL;
+            #[cfg(not(target_os = "linux"))]
+            let flags = 0;
+            // SAFETY: `fd` is owned and valid; `bytes` is a valid slice of its length.
+            unsafe { libc::send(raw, bytes.as_ptr().cast(), bytes.len(), flags) }
+        };
         if written < 0 {
-            return Err(format!("send: {}", std::io::Error::last_os_error()));
+            return Err(format!("write: {}", std::io::Error::last_os_error()));
         }
         Ok(written as usize)
     })
@@ -394,6 +409,49 @@ pub fn adopt(raw_fd: std::os::fd::RawFd) -> Result<u64, String> {
     })
 }
 
+/// Adopts a DUPLICATE of a standard descriptor — `0`=stdin, `1`=stdout, `2`=stderr
+/// — into the reactor as an opaque handle that behaves exactly like a socketpair
+/// end (`arm`/`poll`/`read`/`write`/`close` all apply). It `dup`s `which` (the
+/// originals 0/1/2 are NEVER touched), sets the duplicate non-blocking and
+/// `CLOEXEC`, and records it as a non-socket so [`write`] uses `write` (a pipe/tty
+/// returns `ENOTSOCK` from `send`). SIGPIPE on that path is guarded process-wide by
+/// the host, not per-fd. Opens the thread-local poller first, so a std stream can be
+/// the first handle a process registers.
+///
+/// NOTE: a `dup` shares the open-file description, so the `O_NONBLOCK` set here also
+/// applies to the original 0/1/2. In the sandbox that is benign — PHP echo/output is
+/// SAPI-captured, not written to fd 1 — and on the real host #9 binds to the
+/// worker's PRIVATE application-stdout fd, which the worker owns exclusively (see
+/// CONTRACT.md § std-streaming). A caller relying on a blocking fd 0/1/2 elsewhere
+/// must not do so once its stream is adopted.
+pub fn adopt_std(which: i32) -> Result<u64, String> {
+    use std::os::fd::FromRawFd;
+
+    if !(0..=2).contains(&which) {
+        return Err("bad_which".to_string());
+    }
+    open()?;
+
+    // SAFETY: `which` is a standard descriptor; `dup` only duplicates it and never
+    // touches memory. The returned fd is owned exclusively here (wrapped below).
+    let raw = unsafe { libc::dup(which) };
+    if raw < 0 {
+        return Err(format!("dup: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: `raw` is a fresh descriptor just returned by `dup`, owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    set_nonblocking(&fd)?;
+    set_cloexec(&fd)?;
+
+    with_reactor(|reactor| {
+        let id = reactor.next;
+        reactor.next += 1;
+        reactor.fds.insert(id, fd);
+        reactor.non_socket.insert(id);
+        Ok(id)
+    })
+}
+
 /// Sets `FD_CLOEXEC` on an owned descriptor (through `libc::fcntl`, the pattern the
 /// build provider already uses) so it is closed automatically at the next `execve`.
 fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
@@ -418,6 +476,7 @@ pub fn close(id: u64) -> Result<(), String> {
             let _ = reactor.poller.delete(fd);
         }
         reactor.fds.remove(&id);
+        reactor.non_socket.remove(&id);
         Ok(())
     })
 }

@@ -52,6 +52,18 @@ pub fn configure_and_start() {
         .ini_entry("max_execution_time", "0");
     sapi_native::configure(config, &native::FUNCTIONS).expect("configure ripht_* native contract");
     Engine::start().expect("engine start");
+
+    // A std-stream handle is a pipe/tty, so the reactor writes it with `write`, which
+    // — unlike a socket `send` with `MSG_NOSIGNAL` / `SO_NOSIGPIPE` — cannot suppress
+    // SIGPIPE; a consumer that closes the read end would otherwise kill the host.
+    // Ignore it process-wide so a closed application-stdout consumer can never do that.
+    // Socket handles keep their per-send/per-fd suppression regardless. Set after
+    // `Engine::start` so it wins over any disposition the engine bring-up installed.
+    // SAFETY: called once at process start on the carrier thread; `signal` only sets a
+    // disposition and touches no memory.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
 }
 
 /// Sets the TEST-ONLY fingerprint secret when the environment does not already carry
