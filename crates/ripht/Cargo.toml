@@ -27,7 +27,7 @@ extension = []
 serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "dep:axum", "dep:ripht-php-worker", "dep:serde"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "ripht-php-sapi/serde"]
+native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
@@ -43,6 +43,17 @@ ripht-php-sapi = { workspace = true, optional = true }
 ripht-php-worker = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"], optional = true }
+getrandom = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+
+# The PHP-runtime floor (fd reactor, fork, duplex) exists only where the worker's
+# process-event layer does: Linux and macOS.
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc = { workspace = true, optional = true }
+nix = { workspace = true, optional = true, features = ["net", "socket"] }
+polling = { workspace = true, optional = true }
 
 [dev-dependencies]
 ripht-build.workspace = true
