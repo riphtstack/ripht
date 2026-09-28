@@ -12,8 +12,10 @@
 > `Runtime(?Registry $registry = null)` — a core input, inherited IMMUTABLE down the chain (a child can
 > never widen the process-crossing allowlist). `runProcess`/`parallelProcess` `$bootstrap` becomes
 > `(callable(Context): Context)|null` — it DERIVES and RETURNS the far-side scope (the composition root
-> re-run, establishing the far `Env` via `withCarried`). `Completion` unchanged. Owner-directed #5;
-> designed with the framework session, verified by C1–C10 + examples green. (P9 cuts the formal v1.7.)
+> re-run, establishing the far `Env` via `withCarried`). Also adds `Ripht\Unwind` — `throw new Unwind($v)`
+> settles a work as `Completed($v)` (control-flow early return, caught before `Throwable`, children still
+> awaited). `Completion` unchanged. Owner-directed #5 + #3; designed with the framework session, verified by
+> C1–C11 + examples green. (P9 cuts the formal v1.7.)
 > v1.6 (2026-09-27): `Completion` gains a PROPERTY introspection surface (owner-directed) — a
 > `CompletionStatus` enum (`$status` for `match`), boolean hooks `$ok/$failed/$cancelled/$threw/$hostFaulted`
 > derived from `$status`, `$durationNs`, and value-extraction methods `value()`/`valueOr()`; the marks
@@ -141,6 +143,13 @@ an outcome:
 - **Value extraction (methods):** `value(): mixed` (the Completed value, else a `LogicException`) ·
   `valueOr(mixed $default): mixed` (the Completed value, else the default). `$value` as a property lives
   only on `Completed`; these read it off any variant without ceremony.
+- **`Ripht\Unwind` — the sanctioned early return (settles `Completed`, never `Threw`):**
+  `throw new Ripht\Unwind($value)` from anywhere in a work unwinds straight to the supervision frame and
+  settles that work as `Completed($value)` — the same outcome as returning `$value`, but reachable from
+  deep in a call tree without threading a return through every frame. It is caught BEFORE the generic
+  `Throwable` (so it never reads as a fault), and the work's spawned children are still AWAITED (it is a
+  success, not a cancel). The mechanism stays agnostic about what `$value` MEANS — the consumer classifies
+  the resulting `Completed` (e.g. a framework's `Result::ok($value)`).
 
 > **Two-axis boundary marker (mechanism vs policy — do not erode).** These accessors report what the CALL
 > DID (the outcome axis: returned / cancelled / threw / host-faulted) — that is mechanism, so it belongs on

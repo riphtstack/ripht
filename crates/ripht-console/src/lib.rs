@@ -29,6 +29,30 @@
 
 pub mod element;
 pub mod human;
+pub mod json;
 pub mod report;
+pub mod schema;
 pub mod terminal;
 pub mod theme;
+
+use crate::report::{Detail, Report};
+use crate::schema::Schema;
+
+/// What every command answers with.
+///
+/// Two projections of one value. Implementing both on the same type keeps them
+/// from drifting: there is no way to add a field to the human render without
+/// looking at the JSON one, because they sit together. The engine renders
+/// [`Project::human`] to a terminal or a pipe and stamps [`Project::json`] with
+/// its schema, so a command states its content once and never writes bytes.
+pub trait Project {
+    /// The identity stamped onto this command's machine-readable answer.
+    fn schema(&self) -> Schema;
+
+    /// The human answer, at the verbosity that was asked for.
+    fn human(&self, detail: Detail) -> Report;
+
+    /// The machine answer's body. [`json::document`] stamps the schema name and
+    /// version, so this returns the body alone.
+    fn json(&self) -> serde_json::Value;
+}

@@ -34,8 +34,8 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 
 | Phase | Scope | State |
 |---|---|---|
-| 1 | Ratify `CONSOLE-SURFACE.md` to v1.0 | ✅ **done — frozen, both-signed** |
-| 2 | Rust render engine (`crates/ripht-console`) | 🔄 **in progress** — `theme` ✓ (`d20fc84`), `element` ✓ (`ddb3c3c`), `report` ✓; **remaining: human → surface → terminal → live → help** |
+| 1 | Ratify `CONSOLE-SURFACE.md` (now **v1.1**, both-signed) | ✅ **done** |
+| 2 | Rust render engine (`crates/ripht-console`) | 🔄 **in progress** — `theme` ✓ (`d20fc84`), `element` ✓ (`ddb3c3c`), `report` ✓ (`e9c8e6a`), `terminal`/`Viewport` ✓ (`0a951e4`), `human` renderer ✓ (`ed3e408`), value contract `Project`+`schema`+`json` ✓; **remaining: `surface` → `live` (trace-stripped) → `banner`/`help`**. `interactive`/`clack` NOT promoted (cliclack blocks; prompts are reactor-native). |
 | 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ pending — depends on **Phase 2** (projects render-engine values), NOT on the reactor session |
 | 4 | Scaffold `ripht-php-console` PHP lib (`Contract/`, `Native/`, composer, phpstan, stubs) | ⏳ pending — startable now against the frozen surface |
 | 5 | Terminal-events + render-intent PHP surface | ⏳ pending — depends on Phase 3 (natives) |

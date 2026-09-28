@@ -1790,6 +1790,7 @@ dependencies = [
  "anstyle",
  "anstyle-query",
  "ripht-terminal",
+ "serde_json",
  "unicode-segmentation",
  "unicode-width",
 ]
