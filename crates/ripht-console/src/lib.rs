@@ -28,6 +28,7 @@
 //! Body text is never repainted: a terminal's foreground is the reader's choice.
 
 pub mod element;
+pub mod help;
 pub mod human;
 pub mod json;
 pub mod live;
