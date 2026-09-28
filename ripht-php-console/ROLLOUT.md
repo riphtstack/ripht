@@ -36,12 +36,13 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 |---|---|---|
 | 1 | Ratify `CONSOLE-SURFACE.md` (now **v1.1**, both-signed) | ✅ **done** |
 | 2 | Rust render engine (`crates/ripht-console`) | ✅ **functionally done** — `theme` (`d20fc84`) · `element` (`ddb3c3c`) · `report` (`e9c8e6a`) · `terminal`/`Viewport` (`0a951e4`) · `human` renderer (`ed3e408`) · value contract `Project`+`schema`+`json` (`fb1d382`) · `surface` byte-writer (`003679a`) · `live` region (`72200a2`) · `help` styling (`820d2e4`). 82 tests, clippy `-D warnings` + fmt clean. **`banner` deferred → Phase K** (literal wordmark artwork; pairs with the Ripht brand-identity design). `interactive`/`clack` NOT promoted (cliclack blocks; prompts are reactor-native). |
-| 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ pending — depends on **Phase 2** (projects render-engine values), NOT on the reactor session |
-| 4 | Scaffold `ripht-php-console` PHP lib (domain-grouped: `Contract/` interfaces-only, `Terminal/`, `Theme/`, `Render/`, `Prompt/`, `Native/`) | 🔄 **in progress** — skeleton (`composer.json` PSR-4 `Ripht\Console\`, path-dep on ripht-php, `phpstan.neon` max@8.4, `.gitignore`) + §2 `TerminalEvent` family landed & PHPStan-max clean. **Structure (owner-directed, CONSOLE-SURFACE v1.2, Ripht-wide):** `Contract/` = interfaces ONLY (`TerminalEvent`, later `Capability`); concrete types in domain folders — events + enums → `Terminal/`, `Brand`→`Theme/`, `Element` mirror→`Render/`, components→`Prompt/`, adapters→`Native/`. §2 `TerminalEvent` family → `Terminal/` (`d46358f`), §10 `Element` render-intent mirror → `Render/` + `Contract/Element` interface (`6e77c78`, 8 variants + `Tone`/`Level`/`Align`/`StatusEmphasis`/`Text`/`Column`/`RuleStatus`/`ElementKind`; PHPStan max clean, closed-vocabulary dispatch verified). §4 `Brand` reconciled (Stage A, owner-approved plan) — Rust `theme.rs` `Brand` widened so semantic + interaction glyphs (`success`/`error`/`warn`/`info`/`prompt`/`cursor`) are brand-supplied with engine defaults (colors + box-drawing stay engine-owned; 85 Rust tests, goldens intact); PHP `Theme/` (`Brand`·`AccentLadder`·`MarkGlyphs`·`GroundRamp`·`Swatch`·`Glyph`) PHPStan max clean, `Brand::default()` ↔ Rust `Brand::default()` correspondence verified + selective glyph override. **Stage B UNDERWAY — §10 EXTENDED to a full engine-owned widget vocabulary (owner-approved re-plan):** PHP emits reified state (enums/values), Rust does ALL rendering (cursor/frames/bars/highlight/width) — `human::render`/`widget.rs` stays a pure `Element→String` fn, golden-testable now; PHP `render(state)` is trivial packing. B1 started: Rust `widget.rs` + `Element::Spinner{message,frame}` (engine-owned braille frame set + ascii baton fallback, accent-styled, wraps; 89 tests, `254b2b1`). **Remaining B1 widgets: `InputField`·`ChoiceList`·`MultiChoiceList`·`Confirm`·`NumberField`·`PathField`·`Progress`·`Tree` (Rust `element.rs` variants + `widget.rs` rendering, golden-tested). Then B2 PHP `Render/` widget mirror + backed-string enums · B3 versioned render-intent wire (`{v,elements}`, extends Consumer's decode; §10→v1.3, consumer co-ratify) · Stage C components (reducers + trivial packing + run loops + `Native\Console`) · Stage D `Choice<T>`/`Capability`/contracts · Stage E examples (runnable at Phase 5). `ripht_console_render`/`ripht_term_*` natives stay Phase-3-gated.** |
-| 5 | Terminal-events + render-intent PHP surface | ⏳ pending — depends on Phase 3 (natives) |
-| 6 | Prompt component catalog (policy-free Units) | ⏳ pending — depends on Phase 4+5 |
-| 7 | Examples + native Windows proof | ⏳ pending |
-| 8 | consumer `Tui` integration + release unblock | ⏳ pending |
+| 2 | Rust render engine (`crates/ripht-console`) | ✅ **done** — theme·element·report·terminal·human·value-contract·surface·live·help + the full **widget vocabulary** (`widget.rs`: Spinner·Progress·InputField·Confirm·ChoiceList·MultiChoiceList·NumberField·PathField·Tree, engine-owned rendering, golden-tested). 104 tests, clippy `-D warnings` + fmt clean. `banner` deferred → Phase K. |
+| 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ **gated (Phase 3)** — the render-intent decoder (`ripht_console_render`, extends Consumer's `native.rs`; wire shape ratified at v1.3) + `ripht_term_*` event channel. Render engine + wire ready; needs the `crates/ripht` EngineExtension + P1 registration. `$ripht-sapi-native-boundary`. |
+| 4 | `ripht-php-console` PHP lib (domain-grouped: `Contract/` interfaces-only · `Terminal/` · `Theme/` · `Render/` · `Prompt/` · `Native/`) | ✅ **done** — CONSOLE-SURFACE **v1.3**. `Contract/` (Console·Prompt·Element·TerminalEvent) · `Terminal/` (events + `TerminalCapability`) · `Theme/` (Brand reconciled 1:1 w/ Rust) · `Render/` (17-variant Element mirror + `Wire` encoder, backed enums) · `Prompt/` (full catalog) · `Native/ConsoleFault`. PHPStan level max clean throughout. |
+| 5 | Integration run (PHP lib on a live host) | ⏳ **gated** — needs Phase 3 natives + the **P1** runtime (`crates/ripht` core floor + ConsoleExtension). The `Native\Console` seam is the swap point; no rewrite. |
+| 6 | Prompt component catalog | ✅ **done** — Input·Password·Confirm·Select·MultiSelect·Number·Path·Tree (pure reducers + trivial state-packing + `run()` loops over `Native\Console`) + Spinner·Progress (reactor-animated). Every reducer unit-tested with synthetic events under `bin/php`. Table = report-Element display; selectable-Table parked (v1.4-if-needed). |
+| 7 | Examples + native Windows proof | 🔶 **examples done** — 15 in `Ripht\Console\Examples\` mirroring the ripht-php idiom (`elements`/`theming`/`render_modes` runnable now; prompts + `concurrent_prompts` headline + `cancellation` runnable at Phase 5). PHPStan max. **Native Windows proof + the running headline demo remain (Phase 5).** |
+| 8 | consumer `Tui` integration + release unblock | ⏳ pending — after Phase 3 + P1 make the lib live. |
 
 ## Dependency reality (no cross-session block — confirmed by the reactor session 2026-09-27)
 
@@ -102,20 +103,22 @@ Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findi
 
 ## Now / next
 
-- **Now:** Phase 2 render engine **functionally complete** (`crates/ripht-console` — 9 modules green;
-  `banner` deferred to Phase K brand-identity). The engine renders every `Element` deterministically,
-  redraws a live region with a pipe-safe fallback, styles parser help, and stamps the JSON value
-  contract. Renamed the live-region type `Console`→`LiveRegion` (clearer in a crate named
-  ripht-console); Consumer's serve-trace methods dropped for one generic `write_line` escape hatch.
-- **Next:** Phase 3 — the `ConsoleExtension` natives in `crates/ripht` (`ripht_console_render` projects
-  `Element`-intent → `human::render`; `ripht_term_*` open a terminal-event channel). This is where the
-  console lane meets the core at **P1** (the ConsoleExtension registers alongside the core floor).
-- **Parallel:** Phase 4 — scaffold the PHP `Contract/` mirror of the frozen surface (flag any consumer
-  implication in a mirror type to consumer before it sets).
+- **DONE (the whole build-able-now library):** the Rust render engine + the full widget vocabulary
+  (golden-tested), the PHP lib end to end (`Contract`/`Terminal`/`Theme`/`Render`/`Prompt`/`Native`,
+  PHPStan max), CONSOLE-SURFACE **v1.3** (consumer-ratified), and 15 usage examples. Every prompt reducer is
+  unit-tested under `bin/php`; the pure examples (`elements`/`theming`/`render_modes`) run today. The
+  architecture holds throughout: **PHP emits reified state; Rust owns all rendering** — the seam consumer
+  verified clean.
+- **GATED (needs the runtime — Phase 3 + P1):** the `ConsoleExtension` natives (`ripht_console_render`
+  decoding the v1.3 wire + `ripht_term_*` feeding the event channel) in `crates/ripht`, then the **P1**
+  bring-up that registers them beside the core floor. That flips every `run()` loop + prompt example
+  from verified-static to verified-running with NO rewrite — the `Native\Console` interface is the swap
+  point. Then Phase 7's native-Windows proof + the running `concurrent_prompts` headline, and Phase 8
+  consumer `Tui` adoption.
 - **P3 #1 (Rust-owned forking) design LOCKED with the reactor session** (my impl lane): re-exec
   current_exe child-mode + AF_UNIX socketpair on v7's `[u32 BE len][body]` framing + fiber-park on
-  Process Events; ReproducingFacts/IdentityFacts two-tier #8 gate; config_snapshot captured-at-call.
-  CONTRACT.md `ripht_process_run` written to it; transport read-through delivered (4 frame-format flags).
+  fd-readiness; ReproducingFacts/IdentityFacts two-tier #8 gate; config_snapshot captured-at-call.
+  CONTRACT.md `ripht_process_run` written to it; transport read-through delivered. Implemented at P1.
 
 _Sentinel review: consumer holds the boundary + reactor-native review on this program; the full multi-phase
 plan is at `~/.claude/plans/ok-lets-begin-the-fuzzy-possum.md` (top "Ripht Console Library" program).
