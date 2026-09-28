@@ -8,4 +8,5 @@ parameters:
     phpVersion: 80400
     paths:
         - src
+        - examples
     treatPhpDocTypesAsCertain: true

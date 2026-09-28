@@ -20,11 +20,7 @@
     ],
     "autoload": {
         "psr-4": {
-            "Ripht\\Console\\": "src/"
-        }
-    },
-    "autoload-dev": {
-        "psr-4": {
+            "Ripht\\Console\\": "src/",
             "Ripht\\Console\\Examples\\": "examples/"
         }
     },
@@ -32,6 +28,40 @@
         "process-timeout": 0
     },
     "scripts": {
-        "stan": "phpstan analyse --no-progress"
+        "stan": "phpstan analyse --no-progress",
+        "test:reducers": "@php tests/input_reducer.php && @php tests/prompt_reducers.php",
+        "example:elements": "@php examples/elements.php",
+        "example:theming": "@php examples/theming.php",
+        "example:input": "@php examples/input.php",
+        "example:password": "@php examples/password.php",
+        "example:confirm": "@php examples/confirm.php",
+        "example:select": "@php examples/select.php",
+        "example:multiselect": "@php examples/multiselect.php",
+        "example:number": "@php examples/number.php",
+        "example:path": "@php examples/path.php",
+        "example:tree": "@php examples/tree.php",
+        "example:spinner": "@php examples/spinner.php",
+        "example:progress": "@php examples/progress.php",
+        "example:concurrent_prompts": "@php examples/concurrent_prompts.php",
+        "example:cancellation": "@php examples/cancellation.php",
+        "example:render_modes": "@php examples/render_modes.php"
+    },
+    "scripts-descriptions": {
+        "test:reducers": "Run the pure prompt reducer tests (no natives).",
+        "example:elements": "Build an Element render-intent tree and show the versioned wire (runnable now).",
+        "example:theming": "Inject a custom Brand and show its accent ladder + glyphs (runnable now).",
+        "example:input": "A single-line text prompt over the reactor (runnable at Phase 5).",
+        "example:password": "A masked input (runnable at Phase 5).",
+        "example:confirm": "A yes/no prompt (runnable at Phase 5).",
+        "example:select": "A single-choice list with type-to-filter (runnable at Phase 5).",
+        "example:multiselect": "A multi-choice list with Space to toggle (runnable at Phase 5).",
+        "example:number": "A bounded number stepper (runnable at Phase 5).",
+        "example:path": "A path prompt with filesystem completions (runnable at Phase 5).",
+        "example:tree": "A navigable tree selector (runnable at Phase 5).",
+        "example:spinner": "A spinner animating while background work runs (runnable at Phase 5).",
+        "example:progress": "A progress bar driven by a work callback (runnable at Phase 5).",
+        "example:concurrent_prompts": "HEADLINE: a MultiSelect + Spinner + fetch under one scope, Ctrl-C cancels all (Phase 5).",
+        "example:cancellation": "A deadline and Ctrl-C both surface as one Cancelled with the terminal restored (Phase 5).",
+        "example:render_modes": "Inline vs alt-screen render modes for a component (Phase 5)."
     }
 }
