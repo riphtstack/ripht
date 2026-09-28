@@ -309,16 +309,22 @@ pub fn poll(timeout: Option<Duration>) -> Result<Vec<Readiness>, String> {
     })
 }
 
-/// Reads up to `max` bytes from a handle (nonblocking-safe after a readable event).
+/// The most bytes one [`read`] allocates, whatever `max` the caller passes.
+pub const READ_CAP: usize = 1 << 20;
+
+/// Reads up to `min(max, READ_CAP)` bytes from a handle (nonblocking-safe after a
+/// readable event). A caller-supplied `max` never sizes the buffer directly: a
+/// larger `max` yields a short read, which every caller already loops over.
 pub fn read(id: u64, max: usize) -> Result<Vec<u8>, String> {
     with_reactor(|reactor| {
         let fd = reactor
             .fds
             .get(&id)
             .ok_or_else(|| "unknown_handle".to_string())?;
-        let mut buffer = vec![0_u8; max];
-        // SAFETY: fd is owned and valid; buffer has `max` bytes.
-        let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), max) };
+        let len = max.min(READ_CAP);
+        let mut buffer = vec![0_u8; len];
+        // SAFETY: fd is owned and valid; buffer has `len` bytes.
+        let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), len) };
         if read < 0 {
             return Err(format!("read: {}", std::io::Error::last_os_error()));
         }
@@ -450,6 +456,13 @@ pub fn adopt(raw_fd: std::os::fd::RawFd) -> Result<u64, String> {
 /// worker's PRIVATE application-stdout fd, which the worker owns exclusively (see
 /// CONTRACT.md § std-streaming). A caller relying on a blocking fd 0/1/2 elsewhere
 /// must not do so once its stream is adopted.
+///
+/// Adopting fd 2 makes the whole process's stderr non-blocking: the flag lives on
+/// the open-file description the duplicate shares with fd 2, so Rust panic
+/// messages, `eprintln!`, and libc diagnostics written to fd 2 afterwards can fail
+/// with `EAGAIN` and be dropped under pipe pressure. This is inherent to `dup` +
+/// `O_NONBLOCK`; it lasts until the process exits, because closing the handle does
+/// not restore the flag.
 pub fn adopt_std(which: i32) -> Result<u64, String> {
     use std::os::fd::FromRawFd;
 

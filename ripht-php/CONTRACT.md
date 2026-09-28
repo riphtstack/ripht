@@ -16,8 +16,10 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
 - `ripht_fd_socketpair(): {ok, read, write}` — mint a socketpair; opaque int handles.
 - `ripht_fd_arm(int handle, bool readable, bool writable): {ok}` — level-triggered interest.
 - `ripht_fd_disarm(int handle): {ok}` — remove interest (keep the fd).
-- `ripht_fd_poll(?int timeout_ns): {ok, events:[{handle,readable,writable}]}` — block (null = forever).
+- `ripht_fd_poll(?int timeout_ns = null): {ok, events:[{handle,readable,writable}]}` — block (null = forever).
 - `ripht_fd_read(int handle, int max): {ok, data}` · `ripht_fd_write(int handle, string data): {ok, written}`.
+  `ripht_fd_read` returns AT MOST `READ_CAP` (1 MiB) bytes whatever `max` is — a short read, like `read(2)`;
+  a caller that needs N bytes loops. `max` bounds the reply, never the allocation.
 - `ripht_fd_close(int handle): {ok}`.
 
 ## CPU / blocking offload
@@ -67,7 +69,7 @@ is needed most. Diagnostics never route through an adopted fd.
 
 Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
 
-- `ripht_reactor_wait(string waiter, ?int timeout_ns): EventBatch` — block until an event or the
+- `ripht_reactor_wait(string waiter, ?int timeout_ns = null): EventBatch` — block until an event or the
   (clamped) deadline; returns a versioned batch of `{kind: work_ready|signal|process_exited|source_closed|deadline, …}`.
 - `ripht_reactor_watch(string waiter, int pid): {ok, token}` · `ripht_reactor_unwatch(waiter, token)`.
 - `ripht_reactor_notify(string sender): {ok, status}` — cross-fork wake (coalescing).

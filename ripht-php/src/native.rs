@@ -31,16 +31,15 @@
 //! data ([`FUNCTIONS`] and its arginfo) is `'static`, because PHP retains the
 //! name and arginfo pointers for the life of the process.
 
-use std::ffi::c_void;
+use std::ffi::{CStr, c_void};
 use std::hint::black_box;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::thread;
-
-use ripht::advanced::execution::native::{
-    self, ArgInfo, Call, Function, NativeType, PhpValue, ReturnValue,
-};
 use std::time::Duration;
 
+use ripht::advanced::execution::native::{
+    self, ArgInfo, Call, Function, Handler, NativeType, PhpValue, ReturnValue,
+};
 use ripht::internals::process_events::capabilities;
 use ripht::internals::process_events::events::WakeStatus;
 use ripht::process::ProcessIdentity;
@@ -50,203 +49,99 @@ use crate::fingerprint::{self, VerifyOutcome};
 use crate::protocol;
 use crate::reactor;
 
-/// The functions this spike registers. All data is `'static`, as PHP retains
-/// the name and arginfo pointers for the life of the process.
+/// The functions this spike registers, in CONTRACT.md order. All data is
+/// `'static`, as PHP retains the name and arginfo pointers for the life of the
+/// process.
 pub static FUNCTIONS: [Function; 22] = [
-    // SAFETY: names and arginfo point to immutable static data; handlers use
-    // PHP's native calling convention.
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_reactor_wait".as_ptr(),
-            zif_reactor_wait,
-            WAIT_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
     // --- G5 fd-readiness reactor (ripht_fd_*): int handles, distinct from the
-    //     capability ripht_reactor_* family above ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_open".as_ptr(),
-            zif_fd_open,
-            FD_NOARG.as_ptr().cast(),
-            0,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_socketpair".as_ptr(),
-            zif_fd_socketpair,
-            FD_NOARG.as_ptr().cast(),
-            0,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_arm".as_ptr(),
-            zif_fd_arm,
-            FD_ARM_ARGINFO.as_ptr().cast(),
-            3,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_disarm".as_ptr(),
-            zif_fd_disarm,
-            FD_ONE_INT_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_poll".as_ptr(),
-            zif_fd_poll,
-            FD_POLL_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_read".as_ptr(),
-            zif_fd_read,
-            FD_READ_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_write".as_ptr(),
-            zif_fd_write,
-            FD_WRITE_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fd_close".as_ptr(),
-            zif_fd_close,
-            FD_ONE_INT_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
+    //     capability ripht_reactor_* family below ---
+    native(c"ripht_fd_open", zif_fd_open, &FD_NOARG),
+    native(c"ripht_fd_socketpair", zif_fd_socketpair, &FD_NOARG),
+    native(c"ripht_fd_arm", zif_fd_arm, &FD_ARM_ARGINFO),
+    native(c"ripht_fd_disarm", zif_fd_disarm, &FD_ONE_INT_ARGINFO),
+    native(c"ripht_fd_poll", zif_fd_poll, &FD_POLL_ARGINFO),
+    native(c"ripht_fd_read", zif_fd_read, &FD_READ_ARGINFO),
+    native(c"ripht_fd_write", zif_fd_write, &FD_WRITE_ARGINFO),
+    native(c"ripht_fd_close", zif_fd_close, &FD_ONE_INT_ARGINFO),
+    // --- G7 honest limits: offload CPU work to a Rust thread, signalled back
+    //     through an offload socketpair the reactor already knows how to poll ---
+    native(
+        c"ripht_offload_thread",
+        zif_offload_thread,
+        &OFFLOAD_ARGINFO,
+    ),
     // --- #9 std-streaming: register a DUP of a process std fd (0/1/2) as an opaque
     //     reactor handle so Io works over stdin/stdout/stderr, non-blocking +
     //     backpressured — the same handle every fd op already applies to ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_std_stream".as_ptr(),
-            zif_std_stream,
-            STD_STREAM_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
-    // --- G7 honest limits: offload CPU work to a Rust thread, signalled back
-    //     through an offload socketpair the reactor already knows how to poll ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_offload_thread".as_ptr(),
-            zif_offload_thread,
-            OFFLOAD_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
+    native(c"ripht_std_stream", zif_std_stream, &STD_STREAM_ARGINFO),
+    // --- process-events capability layer (ripht_reactor_*): opaque string handles ---
+    native(c"ripht_reactor_wait", zif_reactor_wait, &WAIT_ARGINFO),
+    native(c"ripht_reactor_watch", zif_reactor_watch, &WATCH_ARGINFO),
+    native(
+        c"ripht_reactor_unwatch",
+        zif_reactor_unwatch,
+        &WAITER_TOKEN_ARGINFO,
+    ),
+    native(c"ripht_reactor_notify", zif_reactor_notify, &NOTIFY_ARGINFO),
+    native(
+        c"ripht_reactor_consume_work",
+        zif_reactor_consume_work,
+        &WAITER_TOKEN_ARGINFO,
+    ),
+    native(
+        c"ripht_reactor_close",
+        zif_reactor_close,
+        &ONE_HANDLE_ARGINFO,
+    ),
     // --- C6 outbound network: connect in Rust, hand PHP an opaque reactor handle ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_net_connect".as_ptr(),
-            zif_net_connect,
-            NET_CONNECT_ARGINFO.as_ptr().cast(),
-            3,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_net_connect_result".as_ptr(),
-            zif_net_connect_result,
-            NET_CONNECT_RESULT_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_reactor_watch".as_ptr(),
-            zif_reactor_watch,
-            WATCH_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_reactor_unwatch".as_ptr(),
-            zif_reactor_unwatch,
-            TWO_HANDLE_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_reactor_notify".as_ptr(),
-            zif_reactor_notify,
-            ONE_HANDLE_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_reactor_consume_work".as_ptr(),
-            zif_reactor_consume_work,
-            TWO_HANDLE_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_reactor_close".as_ptr(),
-            zif_reactor_close,
-            ONE_HANDLE_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
+    native(c"ripht_net_connect", zif_net_connect, &NET_CONNECT_ARGINFO),
+    native(
+        c"ripht_net_connect_result",
+        zif_net_connect_result,
+        &NET_CONNECT_RESULT_ARGINFO,
+    ),
     // --- P3 Rust-owned forking: spawn a fresh sibling, hand PHP the parent-end
     //     handle + child pid; PHP owns the init frame, park, reply, and reap ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_process_run".as_ptr(),
-            zif_process_run,
-            PROCESS_RUN_ARGINFO.as_ptr().cast(),
-            0,
-        )
-    },
+    native(c"ripht_process_run", zif_process_run, &PROCESS_RUN_ARGINFO),
     // --- #2 duplex: open a persistent bidirectional channel to a NAMED Rust endpoint
     //     over one reactor handle; the endpoint registry is generic (name → handler,
     //     OPAQUE frame bytes) ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_duplex_open".as_ptr(),
-            zif_duplex_open,
-            DUPLEX_OPEN_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
+    native(c"ripht_duplex_open", zif_duplex_open, &DUPLEX_OPEN_ARGINFO),
     // --- P4 #7 operation fingerprint: HMAC-SHA256 mint + constant-time verify over a
     //     PHP-canonicalized wire body; Rust holds only the secret + primitive ---
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fingerprint_mint".as_ptr(),
-            zif_fingerprint_mint,
-            FP_MINT_ARGINFO.as_ptr().cast(),
-            1,
-        )
-    },
-    unsafe {
-        Function::new_unchecked(
-            c"ripht_fingerprint_verify".as_ptr(),
-            zif_fingerprint_verify,
-            FP_VERIFY_ARGINFO.as_ptr().cast(),
-            2,
-        )
-    },
+    native(
+        c"ripht_fingerprint_mint",
+        zif_fingerprint_mint,
+        &FP_MINT_ARGINFO,
+    ),
+    native(
+        c"ripht_fingerprint_verify",
+        zif_fingerprint_verify,
+        &FP_VERIFY_ARGINFO,
+    ),
 ];
+
+/// Builds one registration entry from `'static` metadata, deriving `num_args`
+/// from the arginfo table so the declared parameter count can never drift from
+/// the rows PHP reads. Row 0 of `arginfo` is the return-type row; every row
+/// after it is one parameter.
+const fn native(name: &'static CStr, handler: Handler, arginfo: &'static [ArgInfo]) -> Function {
+    assert!(!arginfo.is_empty(), "arginfo needs its return-type row");
+
+    // SAFETY: `name` and `arginfo` are `'static`, so PHP may keep both pointers
+    // for the life of the process. `ArgInfo` is `#[repr(C)]` Zend arginfo, and the
+    // assert above guarantees the return-type row PHP reads first. `handler` has
+    // the `Handler` type, which is PHP's `zif_handler` signature. `num_args` is
+    // the parameter-row count of that same table.
+    unsafe {
+        Function::new_unchecked(
+            name.as_ptr(),
+            handler,
+            arginfo.as_ptr().cast(),
+            (arginfo.len() - 1) as u32,
+        )
+    }
+}
 
 // Row 0 is the return-type row; its second field is the count of *required*
 // parameters.
@@ -262,10 +157,15 @@ static WATCH_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::required(c"pid".as_ptr(), NativeType::Int),
 ];
 
-static TWO_HANDLE_ARGINFO: [ArgInfo; 3] = [
+static WAITER_TOKEN_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::return_type(NativeType::Array, 2),
-    ArgInfo::required(c"handle".as_ptr(), NativeType::String),
+    ArgInfo::required(c"waiter".as_ptr(), NativeType::String),
     ArgInfo::required(c"token".as_ptr(), NativeType::String),
+];
+
+static NOTIFY_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"sender".as_ptr(), NativeType::String),
 ];
 
 static ONE_HANDLE_ARGINFO: [ArgInfo; 2] = [
@@ -979,4 +879,52 @@ unsafe extern "C" fn zif_fingerprint_verify(
             },
         )
     };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::CStr;
+
+    use super::FUNCTIONS;
+
+    /// CONTRACT.md's native set, transcribed in the order it lists them.
+    const CONTRACT_ORDER: [&str; 22] = [
+        "ripht_fd_open",
+        "ripht_fd_socketpair",
+        "ripht_fd_arm",
+        "ripht_fd_disarm",
+        "ripht_fd_poll",
+        "ripht_fd_read",
+        "ripht_fd_write",
+        "ripht_fd_close",
+        "ripht_offload_thread",
+        "ripht_std_stream",
+        "ripht_reactor_wait",
+        "ripht_reactor_watch",
+        "ripht_reactor_unwatch",
+        "ripht_reactor_notify",
+        "ripht_reactor_consume_work",
+        "ripht_reactor_close",
+        "ripht_net_connect",
+        "ripht_net_connect_result",
+        "ripht_process_run",
+        "ripht_duplex_open",
+        "ripht_fingerprint_mint",
+        "ripht_fingerprint_verify",
+    ];
+
+    #[test]
+    fn natives_register_in_contract_order() {
+        let registered: Vec<&str> = FUNCTIONS
+            .iter()
+            .map(|function| {
+                // SAFETY: every entry is built by `native()` from a `&'static CStr`,
+                // so the pointer is a non-null, process-lifetime, nul-terminated name.
+                let name = unsafe { CStr::from_ptr(function.registered_name()) };
+                name.to_str().expect("native names are ASCII")
+            })
+            .collect();
+
+        assert_eq!(registered, CONTRACT_ORDER);
+    }
 }
