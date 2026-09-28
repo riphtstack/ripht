@@ -185,6 +185,144 @@ pub(crate) fn render_choice_list(
     }
 }
 
+/// Picks the Unicode or ASCII form of a widget glyph for the resolved [`Glyphs`].
+fn pick(viewport: Viewport, unicode: &'static str, ascii: &'static str) -> &'static str {
+    match viewport.theme.glyphs {
+        Glyphs::Unicode => unicode,
+        Glyphs::Ascii => ascii,
+    }
+}
+
+/// Checked / unchecked checkbox glyphs (engine-owned, like box-drawing).
+const CHECKBOX_ON: (&str, &str) = ("\u{2611}", "[x]");
+const CHECKBOX_OFF: (&str, &str) = ("\u{2610}", "[ ]");
+
+/// Tree expand / collapse / leaf markers.
+const TREE_EXPANDED: (&str, &str) = ("\u{25be}", "v");
+const TREE_COLLAPSED: (&str, &str) = ("\u{25b8}", ">");
+const TREE_LEAF: (&str, &str) = ("\u{2022}", "-");
+
+/// A multi-choice list: a `> label` header, then one line per visible item with a checkbox — checked
+/// items carry the on-box, the active item carries the accent marker.
+pub(crate) fn render_multi_choice_list(
+    out: &mut String,
+    label: &str,
+    items: &[String],
+    active: usize,
+    selected: &[usize],
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let prompt = viewport.style(theme.accent());
+    let accent = viewport.style(theme.accent());
+    let marker = theme.prompt_glyph();
+    let on = pick(viewport, CHECKBOX_ON.0, CHECKBOX_ON.1);
+    let off = pick(viewport, CHECKBOX_OFF.0, CHECKBOX_OFF.1);
+
+    let _ = writeln!(out, "{GUTTER}{prompt}{marker}{prompt:#} {label}");
+    for (index, item) in items.iter().enumerate() {
+        let checkbox = if selected.contains(&index) { on } else { off };
+        if index == active {
+            let _ = writeln!(out, "{GUTTER}{accent}{marker} {checkbox} {item}{accent:#}");
+        } else {
+            let _ = writeln!(out, "{GUTTER}  {checkbox} {item}");
+        }
+    }
+}
+
+/// A number field: `> label  value  (min–max, step N)` — the bounds hint is muted and only shows the
+/// bounds that are set.
+pub(crate) fn render_number(
+    out: &mut String,
+    label: &str,
+    value: &str,
+    min: Option<f64>,
+    max: Option<f64>,
+    step: Option<f64>,
+    viewport: Viewport,
+) {
+    let theme = viewport.theme;
+    let prompt = viewport.style(theme.accent());
+    let marker = theme.prompt_glyph();
+    let muted = viewport.style(theme.muted());
+
+    let mut hint = String::new();
+    match (min, max) {
+        (Some(lo), Some(hi)) => hint.push_str(&format!("{lo}\u{2013}{hi}")),
+        (Some(lo), None) => hint.push_str(&format!("\u{2265}{lo}")),
+        (None, Some(hi)) => hint.push_str(&format!("\u{2264}{hi}")),
+        (None, None) => {}
+    }
+    if let Some(step) = step {
+        if !hint.is_empty() {
+            hint.push_str(", ");
+        }
+        hint.push_str(&format!("step {step}"));
+    }
+
+    if hint.is_empty() {
+        let _ = writeln!(out, "{GUTTER}{prompt}{marker}{prompt:#} {label}  {value}");
+    } else {
+        let _ = writeln!(
+            out,
+            "{GUTTER}{prompt}{marker}{prompt:#} {label}  {value}  {muted}({hint}){muted:#}",
+        );
+    }
+}
+
+/// A path input: the text field, then the completion suggestions muted beneath it.
+pub(crate) fn render_path(
+    out: &mut String,
+    label: &str,
+    value: &str,
+    cursor: usize,
+    completions: &[String],
+    viewport: Viewport,
+) {
+    render_input(out, label, value, cursor, false, viewport);
+
+    let muted = viewport.style(viewport.theme.muted());
+    for completion in completions {
+        let _ = writeln!(out, "{GUTTER}    {muted}{completion}{muted:#}");
+    }
+}
+
+/// A navigable tree: one line per visible node, indented by depth, with an expand/collapse marker for
+/// a branch or a leaf marker, the active row accented.
+pub(crate) fn render_tree(
+    out: &mut String,
+    nodes: &[crate::element::TreeNode],
+    cursor: usize,
+    viewport: Viewport,
+) {
+    let accent = viewport.style(viewport.theme.accent());
+    let muted = viewport.style(viewport.theme.muted());
+
+    for (index, node) in nodes.iter().enumerate() {
+        let marker = if node.expandable && node.expanded {
+            pick(viewport, TREE_EXPANDED.0, TREE_EXPANDED.1)
+        } else if node.expandable {
+            pick(viewport, TREE_COLLAPSED.0, TREE_COLLAPSED.1)
+        } else {
+            pick(viewport, TREE_LEAF.0, TREE_LEAF.1)
+        };
+        let indent = "  ".repeat(node.depth);
+        if index == cursor {
+            let _ = writeln!(
+                out,
+                "{GUTTER}{indent}{accent}{marker} {}{accent:#}",
+                node.label,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "{GUTTER}{indent}{muted}{marker}{muted:#} {}",
+                node.label
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,5 +587,99 @@ mod tests {
         );
 
         assert_eq!(out, "  > pick  /zzz\n");
+    }
+
+    #[test]
+    fn a_multi_choice_list_shows_checkboxes_and_the_active_marker() {
+        let mut out = String::new();
+        render_multi_choice_list(
+            &mut out,
+            "toppings",
+            &["cheese".into(), "onion".into(), "olive".into()],
+            0,
+            &[0, 2],
+            viewport(Glyphs::Ascii, false),
+        );
+
+        // cheese active + checked; onion inactive unchecked; olive inactive checked.
+        assert_eq!(
+            out,
+            "  > toppings\n  > [x] cheese\n    [ ] onion\n    [x] olive\n",
+        );
+    }
+
+    #[test]
+    fn a_number_field_shows_the_value_and_a_bounds_hint() {
+        let mut out = String::new();
+        render_number(
+            &mut out,
+            "count",
+            "5",
+            Some(0.0),
+            Some(10.0),
+            Some(1.0),
+            viewport(Glyphs::Ascii, false),
+        );
+        assert_eq!(out, "  > count  5  (0\u{2013}10, step 1)\n");
+
+        let mut bare = String::new();
+        render_number(
+            &mut bare,
+            "n",
+            "42",
+            None,
+            None,
+            None,
+            viewport(Glyphs::Ascii, false),
+        );
+        assert_eq!(bare, "  > n  42\n");
+    }
+
+    #[test]
+    fn a_path_field_lists_completions_under_the_input() {
+        let mut out = String::new();
+        render_path(
+            &mut out,
+            "file",
+            "src/",
+            4,
+            &["src/lib.rs".into(), "src/main.rs".into()],
+            viewport(Glyphs::Ascii, false),
+        );
+
+        assert_eq!(
+            out,
+            "  > file  src/_\n      src/lib.rs\n      src/main.rs\n"
+        );
+    }
+
+    #[test]
+    fn a_tree_indents_by_depth_with_expand_and_leaf_markers() {
+        use crate::element::TreeNode;
+        let nodes = vec![
+            TreeNode {
+                label: "src".into(),
+                depth: 0,
+                expandable: true,
+                expanded: true,
+            },
+            TreeNode {
+                label: "lib.rs".into(),
+                depth: 1,
+                expandable: false,
+                expanded: false,
+            },
+            TreeNode {
+                label: "vendor".into(),
+                depth: 0,
+                expandable: true,
+                expanded: false,
+            },
+        ];
+        let mut out = String::new();
+        render_tree(&mut out, &nodes, 1, viewport(Glyphs::Ascii, false));
+
+        // src expanded (v), lib.rs a leaf (-) + active, vendor collapsed (>).
+        assert_eq!(out, "  v src\n    - lib.rs\n  > vendor\n");
     }
 }

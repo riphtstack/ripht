@@ -257,6 +257,34 @@ fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
                 viewport,
             );
         }
+        Element::MultiChoiceList {
+            label,
+            items,
+            active,
+            selected,
+        } => {
+            crate::widget::render_multi_choice_list(out, label, items, *active, selected, viewport);
+        }
+        Element::NumberField {
+            label,
+            value,
+            min,
+            max,
+            step,
+        } => {
+            crate::widget::render_number(out, label, value, *min, *max, *step, viewport);
+        }
+        Element::PathField {
+            label,
+            value,
+            cursor,
+            completions,
+        } => {
+            crate::widget::render_path(out, label, value, *cursor, completions, viewport);
+        }
+        Element::Tree { nodes, cursor } => {
+            crate::widget::render_tree(out, nodes, *cursor, viewport);
+        }
     }
 }
 

@@ -63,6 +63,21 @@ pub struct RuleStatus {
     pub detail: Option<String>,
 }
 
+/// One visible row of a [`Element::Tree`] — the reducer flattens the tree (honoring the expanded set)
+/// into these; the engine draws the indent and the expand/leaf marker from `depth`/`expandable`/
+/// `expanded`.
+#[derive(Clone, Debug)]
+pub struct TreeNode {
+    /// The node's label.
+    pub label: String,
+    /// Nesting depth from the root (0 = a top-level node), driving the indent.
+    pub depth: usize,
+    /// Whether the node has children (so it draws an expand marker rather than a leaf marker).
+    pub expandable: bool,
+    /// Whether an expandable node is currently expanded.
+    pub expanded: bool,
+}
+
 /// Which way a column's cells line up.
 ///
 /// Numbers read wrong ragged, so a count or a size calls for `End` and everything else takes the
@@ -307,6 +322,57 @@ pub enum Element {
         active: usize,
         /// The current filter text, shown in the header when present.
         filter: Option<String>,
+    },
+    /// A multi-choice list: like [`Element::ChoiceList`] but each visible item carries a checkbox.
+    ///
+    /// The reducer owns the visible items, the active index, and which are selected; the engine owns
+    /// the checkbox glyphs, the marker, and the highlight.
+    MultiChoiceList {
+        /// The prompt label.
+        label: String,
+        /// The visible items (already narrowed by the reducer's filter).
+        items: Vec<String>,
+        /// The highlighted item, indexed into `items`.
+        active: usize,
+        /// The indices (into `items`) that are checked.
+        selected: Vec<usize>,
+    },
+    /// A number field: a label and the value as entered, with optional bounds shown as a hint.
+    ///
+    /// The reducer owns the value text and stepping/validation against the bounds; the engine draws
+    /// the label, the value, and a muted bounds hint.
+    NumberField {
+        /// The prompt label.
+        label: String,
+        /// The current value, as text (the reducer parses/steps it).
+        value: String,
+        /// An optional lower bound, shown in the hint.
+        min: Option<f64>,
+        /// An optional upper bound, shown in the hint.
+        max: Option<f64>,
+        /// An optional step, shown in the hint.
+        step: Option<f64>,
+    },
+    /// A path input: a text field plus completion suggestions the reducer computed.
+    PathField {
+        /// The prompt label.
+        label: String,
+        /// The value entered so far.
+        value: String,
+        /// The cursor's character index into `value`.
+        cursor: usize,
+        /// Completion suggestions to show beneath the field (reducer-computed).
+        completions: Vec<String>,
+    },
+    /// A navigable tree: the visible nodes (flattened by the reducer) and the active row.
+    ///
+    /// The engine owns the indent, the expand/collapse and leaf markers, and the highlight; the
+    /// reducer owns which nodes are visible (the expanded set) and the cursor.
+    Tree {
+        /// The visible nodes, in display order.
+        nodes: Vec<TreeNode>,
+        /// The highlighted node, indexed into `nodes`.
+        cursor: usize,
     },
 }
 
@@ -570,6 +636,53 @@ impl Element {
                 items: items.into_iter().map(flattened).collect(),
                 active,
                 filter: filter.map(flattened),
+            },
+            Self::MultiChoiceList {
+                label,
+                items,
+                active,
+                selected,
+            } => Self::MultiChoiceList {
+                label: flattened(label),
+                items: items.into_iter().map(flattened).collect(),
+                active,
+                selected,
+            },
+            Self::NumberField {
+                label,
+                value,
+                min,
+                max,
+                step,
+            } => Self::NumberField {
+                label: flattened(label),
+                value: flattened(value),
+                min,
+                max,
+                step,
+            },
+            Self::PathField {
+                label,
+                value,
+                cursor,
+                completions,
+            } => Self::PathField {
+                label: flattened(label),
+                value: flattened(value),
+                cursor,
+                completions: completions.into_iter().map(flattened).collect(),
+            },
+            Self::Tree { nodes, cursor } => Self::Tree {
+                nodes: nodes
+                    .into_iter()
+                    .map(|node| TreeNode {
+                        label: flattened(node.label),
+                        depth: node.depth,
+                        expandable: node.expandable,
+                        expanded: node.expanded,
+                    })
+                    .collect(),
+                cursor,
             },
         }
     }
