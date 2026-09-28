@@ -29,4 +29,5 @@
 
 pub mod element;
 pub mod report;
+pub mod terminal;
 pub mod theme;

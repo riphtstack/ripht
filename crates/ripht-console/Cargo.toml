@@ -12,8 +12,10 @@ keywords = ["terminal", "cli", "theme", "console", "ripht"]
 categories = ["command-line-interface"]
 
 [dependencies]
+anstream.workspace = true
 anstyle.workspace = true
 anstyle-query.workspace = true
+ripht-terminal.workspace = true
 
 [lints.rust]
 missing_docs = "warn"

@@ -1786,8 +1786,10 @@ dependencies = [
 name = "ripht-console"
 version = "0.3.0-beta.1"
 dependencies = [
+ "anstream",
  "anstyle",
  "anstyle-query",
+ "ripht-terminal",
 ]
 
 [[package]]
