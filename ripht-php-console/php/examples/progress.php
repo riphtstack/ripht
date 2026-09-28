@@ -5,49 +5,39 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * PROGRESS — a determinate bar around work, non-Consumer. No timer: the work is handed a report(ratio)
- * callback and the bar redraws only when it advances. The engine draws the fill + percentage. Runnable
- * at Phase 5.
+ * PROGRESS — a progress bar driven by a work callback, non-Consumer. In a real app (Phase 5):
  *
- * Run: composer -d php run example:progress
+ *   $result = Progress::fromEnv($ctx->carried())->run($ctx, 'downloading dependencies',
+ *       static function (Context $c, callable $report): int {
+ *           foreach (steps() as $i => $step) { do_step($step); $report($i / $total); }
+ *           return $total;
+ *       });
+ *
+ * The caller supplies only the ratio (reified state); the engine owns the bar width, the fill glyphs and
+ * their ASCII fallback, the accent, and the percentage readout.
+ *
+ * Here we draw one representative frame. To watch the bar fill IN PLACE right now, run the Rust gallery:
+ * `cargo run -p ripht-console --example gallery`.
+ *
+ * Run:
+ *   ~/.ripht/php/bin/php php/examples/progress.php
+ *   composer -d php run example:progress
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
-use Ripht\Console\Prompt\Progress;
-use Ripht\Contract\Context;
-use Ripht\Runtime\Runtime;
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
+use Ripht\Console\Render\Progress;
 
 /**
- * @return array{copied: int}
+ * @return list<Element>
  */
 function progress_demo(): array
 {
-    $out = ['copied' => 0];
-
-    new Runtime()->run(static function (Context $c) use (&$out): void {
-        $out['copied'] = Progress::fromEnv($c->carried())->run(
-            $c,
-            'copying files',
-            static function (Context $c, callable $report): int {
-                $total = 10;
-                for ($done = 0; $done <= $total; $done++) {
-                    $report($done / $total);
-                }
-
-                return $total;
-            },
-        );
-    });
-
-    return $out;
+    return [new Progress('downloading dependencies', 0.6)];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    try {
-        echo json_encode(progress_demo(), JSON_PRETTY_PRINT), "\n";
-    } catch (ConsoleFault $fault) {
-        echo json_encode(['runnable_at' => 'phase 5', 'reason' => $fault->getMessage()], JSON_PRETTY_PRINT), "\n";
-    }
+    Renderer::draw(progress_demo());
 }

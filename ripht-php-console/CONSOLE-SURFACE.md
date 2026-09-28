@@ -34,6 +34,14 @@ owner**. Changes after v1.0 are ratified by both sides.
 > skew, and covers the full `Tone`(6)/`StatusEmphasis`/verdict-`Rule` set. Landed Rust-side
 > (golden-tested) + PHP mirror + `Render\Wire` encoder; see §10.
 
+> **v1.4 (2026-09-28, implementation — NOT a contract change):** the render loop is now proven
+> end-to-end. The Rust **wire decoder** landed (`crates/ripht-console/src/wire.rs`: all 17 kinds,
+> refuses unknown version/kind/field as a value, never a panic) and a compiled **`ripht-console-render`**
+> binary draws the decoded tree to the tty. PHP `Native\Renderer::draw()` pipes the encoded wire to it,
+> so every example now renders through the compiled engine. The **transport is a process pipe today**;
+> the Phase-3 in-process `ripht_console_render` native swaps in via the **same wire + same decoder**
+> (a PhpValue front-end over `wire.rs`), with no example change. The v1.3 wire contract is unchanged.
+
 Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
 @ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at **SURFACE v1.6**.
@@ -161,8 +169,10 @@ computes interaction **state** (selected index, filter text, cursor) and emits a
 
 The render-intent is **not a bespoke schema — it is the engine's `Element` content model** (§10). PHP
 builds an `Element` tree (the `Ripht\Console\Contract` mirror) + state, and emits it as a **versioned
-wire value** via `Native\Renderer` (→ `ripht_console_render`); Rust decodes PhpValue→`Element`→
-`human::render`→bytes (the decoder is Consumer's promoted `render/native.rs`).
+wire value** via `Native\Renderer`; Rust decodes wire→`Element`→`human::render`→bytes (the decoder is
+`crates/ripht-console/src/wire.rs`, promoted from Consumer's `render/native.rs`). Transport today is a pipe
+to the compiled `ripht-console-render` binary; at Phase 3 it becomes the in-process `ripht_console_render`
+native over the same wire + decoder (§10, v1.4).
 
 ```php
 namespace Ripht\Console\Theme;   // concrete value type — NOT Contract/ (v1.2)
@@ -265,11 +275,13 @@ consumer ever needs a primitive the set lacks, that is a ratified addition here,
   where each element is an assoc keyed by its backed-`ElementKind` `kind` token (lowercase; widget kinds
   snake_case, e.g. `input_field`, `multi_choice_list`) carrying its reified fields; enums travel as their
   `->value`; `Text` is `{text, muted}`. The PHP `Render\Wire::encode(list<Element>): array` is the single
-  encoder (never hand-craft wire); the Rust decoder (Phase-3 `ConsoleExtension`, extending Consumer's
-  `render/native.rs`) reads it **destructively, refusing unknown keys/kinds/enums as a VALUE** (a rendered
-  red diagnostic, never a panic) and **refuses an unknown `v` as a value** too. This extends Consumer's
-  (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
-  coverage its decoder lacked. Landed: `Render\Wire` + its shape; the Rust decoder is Phase 3.
+  encoder (never hand-craft wire); the Rust decoder (`crates/ripht-console/src/wire.rs`, promoting Consumer's
+  `render/native.rs` pattern) reads it **destructively, refusing unknown keys/kinds/enums as a VALUE** (a
+  rendered red diagnostic, never a panic) and **refuses an unknown `v` as a value** too. This extends
+  Consumer's (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
+  coverage its decoder lacked. **Landed [v1.4]:** `Render\Wire` encoder + the Rust `wire.rs` decoder +
+  the `ripht-console-render` binary, proven end-to-end over a pipe transport. The Phase-3
+  `ConsoleExtension` reuses `wire.rs` as a PhpValue front-end (no second decoder).
 
 The animation frame clock (Spinner/Progress re-emitting a frame each `Time::sleep(interval)`) is a
 **sanctioned rendering-cadence exception** to ripht-php's "wait on kernel events, never periodic timers"

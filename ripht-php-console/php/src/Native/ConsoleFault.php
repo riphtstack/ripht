@@ -19,4 +19,19 @@ final class ConsoleFault extends \RuntimeException
             . '(e.g. $ctx->withCarried($env)) or pass one to fromEnv()',
         );
     }
+
+    /** The compiled render engine could not be started (no built binary and `cargo run` unavailable). */
+    public static function rendererUnavailable(): self
+    {
+        return new self(
+            'could not start the render engine; build it with '
+            . '`cargo build -p ripht-console --bin ripht-console-render` or ensure cargo is on PATH',
+        );
+    }
+
+    /** The render engine exited non-zero — a drawing it could not complete. */
+    public static function rendererFailed(int $status): self
+    {
+        return new self("the render engine exited with status {$status}");
+    }
 }

@@ -37,11 +37,12 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 | 1 | Ratify `CONSOLE-SURFACE.md` (now **v1.1**, both-signed) | ✅ **done** |
 | 2 | Rust render engine (`crates/ripht-console`) | ✅ **functionally done** — `theme` (`d20fc84`) · `element` (`ddb3c3c`) · `report` (`e9c8e6a`) · `terminal`/`Viewport` (`0a951e4`) · `human` renderer (`ed3e408`) · value contract `Project`+`schema`+`json` (`fb1d382`) · `surface` byte-writer (`003679a`) · `live` region (`72200a2`) · `help` styling (`820d2e4`). 82 tests, clippy `-D warnings` + fmt clean. **`banner` deferred → Phase K** (literal wordmark artwork; pairs with the Ripht brand-identity design). `interactive`/`clack` NOT promoted (cliclack blocks; prompts are reactor-native). |
 | 2 | Rust render engine (`crates/ripht-console`) | ✅ **done** — theme·element·report·terminal·human·value-contract·surface·live·help + the full **widget vocabulary** (`widget.rs`: Spinner·Progress·InputField·Confirm·ChoiceList·MultiChoiceList·NumberField·PathField·Tree, engine-owned rendering, golden-tested). 104 tests, clippy `-D warnings` + fmt clean. `banner` deferred → Phase K. |
-| 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ **gated (Phase 3)** — the render-intent decoder (`ripht_console_render`, extends Consumer's `native.rs`; wire shape ratified at v1.3) + `ripht_term_*` event channel. Render engine + wire ready; needs the `crates/ripht` EngineExtension + P1 registration. `$ripht-sapi-native-boundary`. |
+| R | Render loop bring-up (`wire.rs` decoder + `ripht-console-render` binary + PHP `Native\Renderer`) | ✅ **done** — the versioned wire decoder (`crates/ripht-console/src/wire.rs`, all 17 kinds, refuses unknown version/kind/field as a value not a panic) + the compiled `ripht-console-render` binary (stdin wire → `human::render` → tty) + PHP `Native\Renderer::draw()` piping the wire to it. Every example now draws through the compiled engine. **Transport = a process pipe now; the in-process native at Phase 3 swaps in via the same wire + decoder, no example change.** |
+| 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ **gated (Phase 3)** — `ripht_console_render` (a PhpValue front-end **reusing the Phase-R `wire.rs` decoder**, no second decoder) + `ripht_term_*` event channel. Decoder + wire + render proven end-to-end (Phase R); needs the `crates/ripht` EngineExtension + P1 registration + reactor S7 freeze. Co-design the duplex seam with `consumer-unified-runtime-poc`. `$ripht-sapi-native-boundary`. |
 | 4 | `ripht-php-console` PHP lib (domain-grouped: `Contract/` interfaces-only · `Terminal/` · `Theme/` · `Render/` · `Prompt/` · `Native/`) | ✅ **done** — CONSOLE-SURFACE **v1.3**. `Contract/` (Console·Prompt·Element·TerminalEvent) · `Terminal/` (events + `TerminalCapability`) · `Theme/` (Brand reconciled 1:1 w/ Rust) · `Render/` (17-variant Element mirror + `Wire` encoder, backed enums) · `Prompt/` (full catalog) · `Native/ConsoleFault`. PHPStan level max clean throughout. |
 | 5 | Integration run (PHP lib on a live host) | ⏳ **gated** — needs Phase 3 natives + the **P1** runtime (`crates/ripht` core floor + ConsoleExtension). The `Native\Console` seam is the swap point; no rewrite. |
 | 6 | Prompt component catalog | ✅ **done** — Input·Password·Confirm·Select·MultiSelect·Number·Path·Tree (pure reducers + trivial state-packing + `run()` loops over `Native\Console`) + Spinner·Progress (reactor-animated). Every reducer unit-tested with synthetic events under `bin/php`. Table = report-Element display; selectable-Table parked (v1.4-if-needed). |
-| 7 | Examples + native Windows proof | 🔶 **examples done** — 15 in `Ripht\Console\Examples\` mirroring the ripht-php idiom (`elements`/`theming`/`render_modes` runnable now; prompts + `concurrent_prompts` headline + `cancellation` runnable at Phase 5). PHPStan max. **Native Windows proof + the running headline demo remain (Phase 5).** |
+| 7 | Examples + native Windows proof | 🔶 **examples render through the engine** — 15 in `Ripht\Console\Examples\` mirroring the ripht-php idiom; every one now draws a real frame via `Native\Renderer` → the compiled engine (static trees for `elements`/`theming`/`render_modes`; representative widget/composed frames for the prompts + `concurrent_prompts` headline + `cancellation`, each with the real `fromEnv→run` call in its docblock and a "live → Phase 5" note). PHPStan max. **Native Windows proof + the running (live-interactive) headline demo remain (Phase 5 / Phase 7).** |
 | 8 | consumer `Tui` integration + release unblock | ⏳ pending — after Phase 3 + P1 make the lib live. |
 
 ## Dependency reality (no cross-session block — confirmed by the reactor session 2026-09-27)
@@ -103,18 +104,20 @@ Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findi
 
 ## Now / next
 
-- **DONE (the whole build-able-now library):** the Rust render engine + the full widget vocabulary
-  (golden-tested), the PHP lib end to end (`Contract`/`Terminal`/`Theme`/`Render`/`Prompt`/`Native`,
-  PHPStan max), CONSOLE-SURFACE **v1.3** (consumer-ratified), and 15 usage examples. Every prompt reducer is
-  unit-tested under `bin/php`; the pure examples (`elements`/`theming`/`render_modes`) run today. The
-  architecture holds throughout: **PHP emits reified state; Rust owns all rendering** — the seam consumer
-  verified clean.
-- **GATED (needs the runtime — Phase 3 + P1):** the `ConsoleExtension` natives (`ripht_console_render`
-  decoding the v1.3 wire + `ripht_term_*` feeding the event channel) in `crates/ripht`, then the **P1**
-  bring-up that registers them beside the core floor. That flips every `run()` loop + prompt example
-  from verified-static to verified-running with NO rewrite — the `Native\Console` interface is the swap
-  point. Then Phase 7's native-Windows proof + the running `concurrent_prompts` headline, and Phase 8
-  consumer `Tui` adoption.
+- **DONE (the whole build-able-now library + the render loop):** the Rust render engine + the full
+  widget vocabulary (golden-tested), the PHP lib end to end (`Contract`/`Terminal`/`Theme`/`Render`/
+  `Prompt`/`Native`, PHPStan max), CONSOLE-SURFACE **v1.3** (consumer-ratified), and 15 usage examples that
+  now **draw through the compiled engine** (`wire.rs` decoder + `ripht-console-render` binary + PHP
+  `Native\Renderer` pipe). Every prompt reducer is unit-tested under `bin/php`. The architecture holds
+  throughout: **PHP emits reified state; Rust owns all rendering** — the seam consumer verified clean, and the
+  render half is now proven end-to-end (PHP wire → decode → `human::render` → tty).
+- **GATED (needs the runtime — Phase 3 + P1):** the `ConsoleExtension` natives — `ripht_console_render`
+  as a PhpValue front-end **reusing the `wire.rs` decoder** (no second decoder) + `ripht_term_*` feeding
+  the event channel — in `crates/ripht`, then the **P1** bring-up that registers them beside the core
+  floor. That swaps the render transport from the process pipe to the in-process native and flips every
+  `run()` loop + prompt example from static-frame to live-interactive with NO rewrite — the
+  `Native\Console` interface is the swap point. Then Phase 7's native-Windows proof + the running
+  `concurrent_prompts` headline, and Phase 8 consumer `Tui` adoption.
 - **P3 #1 (Rust-owned forking) design LOCKED with the reactor session** (my impl lane): re-exec
   current_exe child-mode + AF_UNIX socketpair on v7's `[u32 BE len][body]` framing + fiber-park on
   fd-readiness; ReproducingFacts/IdentityFacts two-tier #8 gate; config_snapshot captured-at-call.

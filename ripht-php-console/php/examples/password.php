@@ -5,38 +5,34 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * PASSWORD — a masked input, non-Consumer. Same as Input with masking; the engine substitutes a mask
- * glyph per character. This demo returns only the length (never echo a secret). Runnable at Phase 5.
+ * PASSWORD — a masked input, non-Consumer. In a real app (Phase 5):
  *
- * Run: composer -d php run example:password
+ *   $secret = Password::fromEnv($ctx->carried(), 'passphrase')->run($ctx); // string
+ *
+ * Password is Input with `mask` set: the reducer keeps the real value, and the engine substitutes the
+ * mask glyph for each character when drawing. Here we draw one representative frame; live keystrokes
+ * arrive at Phase 5.
+ *
+ * Run:
+ *   ~/.ripht/php/bin/php php/examples/password.php
+ *   composer -d php run example:password
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
-use Ripht\Console\Prompt\Password;
-use Ripht\Contract\Context;
-use Ripht\Runtime\Runtime;
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
+use Ripht\Console\Render\InputField;
 
 /**
- * @return array{length: int}
+ * @return list<Element>
  */
 function password_demo(): array
 {
-    $out = ['length' => 0];
-
-    new Runtime()->run(static function (Context $c) use (&$out): void {
-        $secret = Password::fromEnv($c->carried(), 'Passphrase')->run($c);
-        $out['length'] = mb_strlen($secret);
-    });
-
-    return $out;
+    // The value is real state; `mask: true` tells the engine to draw the mask glyph, never the value.
+    return [new InputField('passphrase', 'hunter2', 7, true)];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    try {
-        echo json_encode(password_demo(), JSON_PRETTY_PRINT), "\n";
-    } catch (ConsoleFault $fault) {
-        echo json_encode(['runnable_at' => 'phase 5', 'reason' => $fault->getMessage()], JSON_PRETTY_PRINT), "\n";
-    }
+    Renderer::draw(password_demo());
 }

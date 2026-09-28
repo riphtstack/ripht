@@ -5,45 +5,45 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * TREE — a navigable tree selector, non-Consumer. Arrows move; Right/Space expand, Left collapse; Enter
- * returns the chosen node's value. The prompt flattens the visible nodes each frame; the engine draws
- * the indent + expand markers. Runnable at Phase 5.
+ * TREE — a navigable tree selector, non-Consumer. In a real app (Phase 5):
  *
- * Run: composer -d php run example:tree
+ *   $picked = Tree::fromEnv($ctx->carried(), $items)->run($ctx);
+ *
+ * The reducer flattens the tree honoring the expanded set and tracks the cursor; the engine owns the
+ * indent, the expand/collapse and leaf markers, and the highlight. Here we draw one representative frame
+ * of the visible nodes. Live navigation (a full-screen, alt-screen widget) arrives at Phase 5.
+ *
+ * Run:
+ *   ~/.ripht/php/bin/php php/examples/tree.php
+ *   composer -d php run example:tree
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
-use Ripht\Console\Prompt\Tree;
-use Ripht\Console\Prompt\TreeItem;
-use Ripht\Contract\Context;
-use Ripht\Runtime\Runtime;
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
+use Ripht\Console\Render\Tree;
+use Ripht\Console\Render\TreeNode;
 
 /**
- * @return array{chosen: string}
+ * @return list<Element>
  */
 function tree_demo(): array
 {
-    $out = ['chosen' => ''];
-
-    new Runtime()->run(static function (Context $c) use (&$out): void {
-        $out['chosen'] = Tree::fromEnv($c->carried(), [
-            new TreeItem('src', 'src', [
-                new TreeItem('Contract', 'src/Contract'),
-                new TreeItem('Render', 'src/Render'),
-            ]),
-            new TreeItem('tests', 'tests'),
-        ])->run($c);
-    });
-
-    return $out;
+    // The visible rows after expanding `src` — the cursor rests on `Contract`.
+    return [
+        new Tree(
+            [
+                new TreeNode('src', 0, true, true),
+                new TreeNode('Contract', 1, true, false),
+                new TreeNode('Render', 1, false, false),
+                new TreeNode('tests', 0, true, false),
+            ],
+            1,
+        ),
+    ];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    try {
-        echo json_encode(tree_demo(), JSON_PRETTY_PRINT), "\n";
-    } catch (ConsoleFault $fault) {
-        echo json_encode(['runnable_at' => 'phase 5', 'reason' => $fault->getMessage()], JSON_PRETTY_PRINT), "\n";
-    }
+    Renderer::draw(tree_demo());
 }

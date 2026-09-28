@@ -5,10 +5,12 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * ELEMENTS — building a render-intent, non-Consumer. A tool states its output as a tree of Element
- * VALUES — headings, a table, and the interactive widgets (spinner, progress, input, choice list) —
- * and the lib encodes it to the versioned wire the Rust engine decodes and draws. PHP emits reified
- * state; it never builds a byte, a glyph, or a color. Runnable now: the encoding is pure.
+ * ELEMENTS — a render-intent drawn through the engine, non-Consumer. A tool states its output as a tree
+ * of Element VALUES — headings, a table, and the interactive widgets (spinner, progress, input, choice
+ * list) — and {@see Renderer::draw()} encodes it to the versioned wire and hands it to the compiled Rust
+ * engine, which decodes and draws it. PHP emits reified state; it never builds a byte, a glyph, or a
+ * color. This is the exact path a real app takes (the engine is the in-process native at Phase 3; here
+ * it is the sibling `ripht-console-render` binary — same wire, same renderer).
  *
  * Run (from the ripht-php-console crate root):
  *   ~/.ripht/php/bin/php php/examples/elements.php
@@ -17,6 +19,8 @@ namespace Ripht\Console\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\ChoiceList;
 use Ripht\Console\Render\Column;
 use Ripht\Console\Render\Heading;
@@ -29,14 +33,13 @@ use Ripht\Console\Render\StatusEmphasis;
 use Ripht\Console\Render\Table;
 use Ripht\Console\Render\Text;
 use Ripht\Console\Render\Tone;
-use Ripht\Console\Render\Wire;
 
 /**
- * @return array{v: int, elements: list<array<string, mixed>>}
+ * @return list<Element>
  */
 function elements_demo(): array
 {
-    $tree = [
+    return [
         new Heading('Runtime', Level::Title),
         new Status(Tone::Success, 'ready', 'php 8.5.10', StatusEmphasis::Marker),
         new Table(
@@ -49,11 +52,8 @@ function elements_demo(): array
         new InputField('project name', 'grace', 5, false),
         new ChoiceList('pick a driver', ['mysql', 'pgsql', 'sqlite'], 1, null),
     ];
-
-    // The versioned wire the Rust engine decodes (destructively, refusing anything it does not know).
-    return Wire::encode($tree);
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    echo json_encode(elements_demo(), JSON_PRETTY_PRINT), "\n";
+    Renderer::draw(elements_demo());
 }

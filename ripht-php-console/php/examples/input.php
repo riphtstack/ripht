@@ -5,43 +5,35 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * INPUT — a text prompt over the reactor, non-Consumer. The prompt parks kernel-woken on the terminal
- * event channel while other fibers run; each keystroke reduces pure state and re-emits a render-intent
- * the Rust engine draws. Ctrl-C cancels. No async/await.
+ * INPUT — a single-line text prompt, non-Consumer. In a real app (Phase 5) this is one call:
  *
- * Runnable at Phase 5 (needs a ripht runtime carrying a Console capability). Run now and it reports the
- * missing capability instead of crashing.
+ *   $name = Input::fromEnv($ctx->carried(), 'project name')->run($ctx); // string
+ *
+ * The component is a pure reducer + a `view()` that packs state into an {@see InputField} render-intent;
+ * the engine owns the prompt marker, the cursor glyph, and its placement. Here we draw one
+ * representative frame of that widget through the engine. Live keystrokes arrive at Phase 5 (the
+ * `ripht_term_*` event channel feeding the reducer).
  *
  * Run:
+ *   ~/.ripht/php/bin/php php/examples/input.php
  *   composer -d php run example:input
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
-use Ripht\Console\Prompt\Input;
-use Ripht\Contract\Context;
-use Ripht\Runtime\Runtime;
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
+use Ripht\Console\Render\InputField;
 
 /**
- * @return array{name: string}
+ * @return list<Element>
  */
 function input_demo(): array
 {
-    $out = ['name' => ''];
-
-    new Runtime()->run(static function (Context $c) use (&$out): void {
-        // A single prompt is CALLED directly — run() parks and returns the entered string.
-        $out['name'] = Input::fromEnv($c->carried(), 'Your name')->run($c);
-    });
-
-    return $out;
+    // The frame Input::view() emits after typing "grace" with the cursor at the end.
+    return [new InputField('project name', 'grace', 5, false)];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    try {
-        echo json_encode(input_demo(), JSON_PRETTY_PRINT), "\n";
-    } catch (ConsoleFault $fault) {
-        echo json_encode(['runnable_at' => 'phase 5', 'reason' => $fault->getMessage()], JSON_PRETTY_PRINT), "\n";
-    }
+    Renderer::draw(input_demo());
 }

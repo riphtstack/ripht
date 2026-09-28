@@ -5,42 +5,33 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * PATH — a filesystem-path prompt, non-Consumer. An input with completion suggestions beneath it; the
- * completer is injectable (default: a filesystem glob). Runnable at Phase 5.
+ * PATH — a path prompt with filesystem completions, non-Consumer. In a real app (Phase 5):
  *
- * Run: composer -d php run example:path
+ *   $dir = Path::fromEnv($ctx->carried(), 'project directory', $completer)->run($ctx); // string
+ *
+ * A text field plus completion suggestions the reducer computed (the `$completer` maps a partial path to
+ * candidates); the engine draws the field, the cursor, and the muted completions beneath it. Here we
+ * draw one representative frame. Live completion arrives at Phase 5.
+ *
+ * Run:
+ *   ~/.ripht/php/bin/php php/examples/path.php
+ *   composer -d php run example:path
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
-use Ripht\Console\Prompt\Path;
-use Ripht\Contract\Context;
-use Ripht\Runtime\Runtime;
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
+use Ripht\Console\Render\PathField;
 
 /**
- * @return array{path: string}
+ * @return list<Element>
  */
 function path_demo(): array
 {
-    $out = ['path' => ''];
-
-    new Runtime()->run(static function (Context $c) use (&$out): void {
-        // A stub completer keeps the example deterministic; omit it for the filesystem default.
-        $completer = static fn (string $prefix): array => array_values(array_filter(
-            ['src/', 'tests/', 'vendor/'],
-            static fn (string $entry): bool => str_starts_with($entry, $prefix),
-        ));
-        $out['path'] = Path::fromEnv($c->carried(), 'Project directory', $completer)->run($c);
-    });
-
-    return $out;
+    return [new PathField('project directory', 'src/', 4, ['src/Contract/', 'src/Render/', 'src/Prompt/'])];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    try {
-        echo json_encode(path_demo(), JSON_PRETTY_PRINT), "\n";
-    } catch (ConsoleFault $fault) {
-        echo json_encode(['runnable_at' => 'phase 5', 'reason' => $fault->getMessage()], JSON_PRETTY_PRINT), "\n";
-    }
+    Renderer::draw(path_demo());
 }

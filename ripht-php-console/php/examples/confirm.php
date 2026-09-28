@@ -5,36 +5,32 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * CONFIRM — a yes/no prompt, non-Consumer. Returns a bool. Runnable at Phase 5.
+ * CONFIRM — a yes/no prompt, non-Consumer. In a real app (Phase 5):
  *
- * Run: composer -d php run example:confirm
+ *   $ok = Confirm::fromEnv($ctx->carried(), 'proceed with install?', default: true)->run($ctx); // bool
+ *
+ * The reducer flips a boolean on arrow/y/n; the engine draws both options with the selected one accented
+ * and the other muted. Here we draw one representative frame; live keys arrive at Phase 5.
+ *
+ * Run:
+ *   ~/.ripht/php/bin/php php/examples/confirm.php
+ *   composer -d php run example:confirm
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
-use Ripht\Console\Native\ConsoleFault;
-use Ripht\Console\Prompt\Confirm;
-use Ripht\Contract\Context;
-use Ripht\Runtime\Runtime;
+use Ripht\Console\Contract\Element;
+use Ripht\Console\Native\Renderer;
+use Ripht\Console\Render\Confirm;
 
 /**
- * @return array{proceed: bool}
+ * @return list<Element>
  */
 function confirm_demo(): array
 {
-    $out = ['proceed' => false];
-
-    new Runtime()->run(static function (Context $c) use (&$out): void {
-        $out['proceed'] = Confirm::fromEnv($c->carried(), 'Proceed with install?', true)->run($c);
-    });
-
-    return $out;
+    return [new Confirm('proceed with install?', true)];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    try {
-        echo json_encode(confirm_demo(), JSON_PRETTY_PRINT), "\n";
-    } catch (ConsoleFault $fault) {
-        echo json_encode(['runnable_at' => 'phase 5', 'reason' => $fault->getMessage()], JSON_PRETTY_PRINT), "\n";
-    }
+    Renderer::draw(confirm_demo());
 }
