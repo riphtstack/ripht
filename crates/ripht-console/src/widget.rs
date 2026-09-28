@@ -10,8 +10,6 @@
 
 use std::fmt::Write;
 
-use unicode_segmentation::UnicodeSegmentation;
-
 use crate::terminal::Viewport;
 use crate::theme::Glyphs;
 
@@ -107,16 +105,24 @@ pub(crate) fn render_input(
     let marker = theme.prompt_glyph();
     let cursor_glyph = theme.cursor_glyph();
 
-    let graphemes: Vec<&str> = value.graphemes(true).collect();
-    let at = cursor.min(graphemes.len());
+    // The cursor is a CODE-POINT index, matching the PHP reducer (`mb_str_split` — the runtime has
+    // mbstring, not intl, so there are no grapheme functions on the PHP side; a code-point cursor keeps
+    // both sides in exact agreement). A combining sequence can therefore split at the cursor — a
+    // documented limitation, liftable to grapheme clusters only once the PHP side has `intl`.
+    let chars: Vec<char> = value.chars().collect();
+    let at = cursor.min(chars.len());
     let mut shown = String::new();
-    for (index, grapheme) in graphemes.iter().enumerate() {
+    for (index, character) in chars.iter().enumerate() {
         if index == at {
             shown.push_str(cursor_glyph);
         }
-        shown.push_str(if mask { theme.mask_glyph() } else { grapheme });
+        if mask {
+            shown.push_str(theme.mask_glyph());
+        } else {
+            shown.push(*character);
+        }
     }
-    if at == graphemes.len() {
+    if at == chars.len() {
         shown.push_str(cursor_glyph);
     }
 
@@ -506,20 +512,15 @@ mod tests {
         assert_eq!(out, "  > pass  ******_\n");
     }
 
+    /// The cursor is a code-point index, matching the PHP reducer (mbstring, no intl). A multi-byte
+    /// code point is placed atomically; the cursor lands between code points.
     #[test]
-    fn an_input_cursor_is_grapheme_aware() {
+    fn an_input_cursor_is_code_point_indexed() {
         let mut out = String::new();
-        // Cursor index 1 sits after the one flag grapheme, not inside its code points.
-        render_input(
-            &mut out,
-            "x",
-            "\u{1f1fa}\u{1f1f8}ok",
-            1,
-            false,
-            viewport(Glyphs::Ascii, false),
-        );
+        // "café" is 4 code points (é is one); cursor index 3 sits before 'é'.
+        render_input(&mut out, "x", "caf\u{e9}", 3, false, viewport(Glyphs::Ascii, false));
 
-        assert_eq!(out, "  > x  \u{1f1fa}\u{1f1f8}_ok\n");
+        assert_eq!(out, "  > x  caf_\u{e9}\n");
     }
 
     #[test]
