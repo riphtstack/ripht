@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.7 (2026-09-28, both sides)
+# CONSOLE-SURFACE — v1.8 (2026-09-29, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -66,6 +66,13 @@ owner**. Changes after v1.0 are ratified by both sides.
 > carried value**, which belongs to the application. The Console travels only as an explicit argument.
 > Owner rulings: the pipe `Native\Renderer` stays alongside the in-process path; the `ripht` binary's
 > `console` feature is ~~off by default until Phase 5~~ — superseded 2026-09-28: **on by default** (owner reconfirmed).
+
+> **v1.8 (2026-09-29, boundary rulings RE-1..RE-5 and the region API; owner-directed round):** the engine
+> owns time, space and composition. **Wire v2** (§5.1, §10): a spinner carries only its message, and the
+> handler animates it. **Viewport fitting** (§5.1): every frame fits the terminal's height, with long lists
+> windowed. **Regions** (§5.2): components running side by side draw into one composed frame, with keys going
+> to the focused region. **`Console::flush()`** (§5.2): a render is on its way before busy work starts.
+> **Emit economy** (§5.2): identical frames are never sent twice.
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -232,13 +239,17 @@ extension, not a rewrite.
 Frames are `[u32-BE len][body]` (the duplex layout, `ripht-php/CONTRACT.md`); every body is one JSON value.
 PHP builds and parses bodies only through `Session\SessionWire`.
 
+~~Every body carries `"v":1`.~~ — superseded 2026-09-29 (v1.8): every body carries `"v":2`, and the table
+below shows v2. Each side refuses the other's version: a v1 config is `config_invalid` ("config.v must be
+2"), and PHP counts a v1 frame as malformed.
+
 | Direction | Body | When |
 |---|---|---|
-| PHP → handler | `{"v":1,"mode":"inline"\|"alt","brand":{…},"env":{…}}` (v1.6 adds `env`) | first frame, exactly once |
-| handler → PHP | `{"v":1,"ready":true}` | once the terminal is taken; PHP sends nothing more until it reads this |
-| PHP → handler | `{"v":1,"elements":[…]}` (the §10 wire) | any number; the handler draws the newest |
-| handler → PHP | `{"v":1,"event":{"kind":"key",…}}` · `{"kind":"resize",…}` | per terminal event |
-| handler → PHP | `{"v":1,"refused":<code>,"detail":<text>}` | once, last, if the session ends for any reason PHP didn't start |
+| PHP → handler | `{"v":2,"mode":"inline"\|"alt","brand":{…},"env":{…}}` (v1.6 adds `env`) | first frame, exactly once |
+| handler → PHP | `{"v":2,"ready":true}` | once the terminal is taken; PHP sends nothing more until it reads this |
+| PHP → handler | `{"v":2,"elements":[…]}` (the §10 wire) | any number; the handler draws the newest |
+| handler → PHP | `{"v":2,"event":{"kind":"key",…}}` · `{"kind":"resize",…}` | per terminal event |
+| handler → PHP | `{"v":2,"refused":<code>,"detail":<text>}` | once, last, if the session ends for any reason PHP didn't start |
 
 - **Brand** in the config mirrors `Theme\Brand` 1:1: `accent.{dark,light}.{rule,mark,accent}.{rgb,indexed}`,
   `marks.{wedge,chevron,star,success,error,warn,info,prompt,cursor}.{unicode,ascii}`. It is required; the
@@ -274,6 +285,18 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 - **Frame cap:** 16 MiB of body (below the generic 64 MiB `Frame::MAX_BODY`). `SessionWire::render` refuses a
   larger render before sending it.
 - **A bad render frame is drawn as a red diagnostic;** the session keeps running.
+- **[v1.8] The engine owns the spinner clock.** While the shown frame holds a spinner, the handler redraws
+  it every 80 ms from one session clock. The clock starts when a spinner first appears, keeps running
+  across renders that still show one, and stops when none is shown. It adds no thread: it rides the tty
+  thread's 20 ms input poll. Nothing draws once PHP has closed. A turning spinner means **the session is
+  alive, not that PHP is making progress**: it turns while PHP holds the CPU.
+- **[v1.8] Every frame fits the terminal.** The handler draws at most `rows − 1` lines, because a frame of
+  exactly the screen's height scrolls its first line away and the next repaint could not rewind to it.
+  `ChoiceList`, `MultiChoiceList` and `Tree` are windowed around their active item. Each window is
+  stateless (the same list and room always give the same window), with muted `↑ N more` / `↓ N more`
+  counts. Several lists share the room, the smallest first. Whatever still doesn't fit is cut at the
+  bottom, with a muted `… N more lines`. A resize re-fits the shown frame in the handler, with no round
+  trip to PHP. The pipe renderer and report output are never fitted.
 - **PHP must keep draining events.** The handler never blocks its tty thread on PHP. Past 1024 unread
   frames it ends the session `peer_stalled`.
 - **Teardown order, every end:** leave the alternate screen → restore raw mode → send the refusal (if any)
@@ -282,10 +305,14 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 - **Host assumption:** a write to a peer that has closed returns `EPIPE`. That relies on the host process
   ignoring `SIGPIPE`, which every Rust `main` does from startup. A host that restores the default `SIGPIPE`
   disposition would be killed instead.
-- **[v1.6] KNOWN LIMITATION: signals skip the restore.** `ripht run` installs no signal handlers, so an
+- ~~**[v1.6] KNOWN LIMITATION: signals skip the restore.** `ripht run` installs no signal handlers, so an
   external SIGINT or SIGTERM kills the process without running the handler's `Drop`, and the terminal
   stays raw or on the alternate screen. The `Drop` guards cover return, error and panic, not signals.
-  Ctrl-C typed in raw mode is a key event and is unaffected. The fix is the owner's signals model (Phase 5).
+  Ctrl-C typed in raw mode is a key event and is unaffected. The fix is the owner's signals model (Phase 5).~~
+  — superseded 2026-09-29: `ripht run` now observes SIGINT and SIGTERM (ripht-php SURFACE, `Runtime::run`).
+  The first signal cancels cooperatively, and a session's duplex drains, waiting up to 1.5 s for the
+  handler's EOF and restore. A second signal, or 2 s with no exit, forces the exit, with the handler's
+  `Drop` restore running inside a 500 ms join. The restore on a real pty is not yet proven by a console test.
 - ~~**Environment — owed before Phase 3 draws in-process:** today each draw measures the viewport through
   `Viewport::of`, which reads `COLUMNS`, `CI`, `COLORTERM`, `TERM`, `COLORFGBG` and `RIPHT_THEME` from the
   process environment (`terminal.rs:83,121`, `theme.rs:392-479`). In-process that runs on the handler
@@ -318,10 +345,32 @@ finally
 - **Held output is bounded at 1 MiB** (`Session\OutputHold`). Past it, bytes are counted and dropped; the
   next console call throws `ConsoleFault::outputOverflow($dropped)`; after restore the held output is
   written, then one line naming the dropped count. Output is never interleaved with a draw.
-- **One component draws per session at a time.** `render()` replaces the session's whole frame, and every
+- ~~**One component draws per session at a time.** `render()` replaces the session's whole frame, and every
   prompt reads the one event channel. Two components drawing, or two prompts reading, in the same
   session overwrite each other's frame and split the keys. Run components one after another, or give each
-  its own session. Composing several components into one frame is planned.
+  its own session. Composing several components into one frame is planned.~~ — superseded 2026-09-29
+  (v1.8) by the regions bullet below.
+- **[v1.8] Regions.** `DuplexConsole::region(): Session\Region` adds a part of the frame. A `Region` is a
+  `Console` drawn after every region before it. The session is itself the first region, so one component
+  at a time needs no region. Every render or clear sends the whole composed frame, meaning every open
+  region's element in creation order, as one body.
+  - **Focus:** key events go to the region that called `events()` last and is still open; with none
+    subscribed, they go to the session's own channel. Resize events go to the session and every
+    subscribed region.
+  - **`clear()`** empties a region and keeps its focus, since a prompt that returns leaves its last frame up.
+  - **`Region::close()`** is idempotent. It removes the region from the frame, redrawing when it was
+    showing something, and gives focus back to the region that subscribed before it. It also closes the
+    region's channel, so a fiber parked on it wakes with `ChannelClosed`. Calls after close throw
+    `ConsoleFault::closed()`, and the session closes whatever regions are left when it ends.
+- **[v1.8] `flush()`** parks until the rendered frame is written toward the handler, for at most 0.5 s. A
+  render is only queued, so work that holds the CPU straight after rendering calls `flush()` first, or the
+  frame is not drawn until the work yields. `Prompt\Spinner` flushes before its work, and `Prompt\Progress`
+  flushes a report at most every 50 ms. It is best-effort: a timeout or an ended session is reported by the
+  next render or close, not by `flush()`.
+- **[v1.8] Identical frames are sent once.** The session keeps the last body it sent and skips an
+  identical one, and clearing an empty region sends nothing. A prompt still renders after every event,
+  but an event that leaves its view unchanged (a Down at the last item, a resize it ignores) costs one
+  encode and no emit.
 - **Single terminal owner.** While a session is open, fd 1 and fd 2 are the handler's. Buffered PHP output
   is held as above. **fd-level writers are unsupported during a session**: `Std::out()`/`Std::err()`, direct
   `fwrite(STDERR)`, child processes, and engine warnings written straight to a descriptor. They bypass
@@ -333,6 +382,9 @@ finally
   `session()` returns lands on the restored terminal. A handler that doesn't close within the bound (2 s)
   closes the channel and throws `ReactorFault('duplex_finish_timeout')`; when `$work` itself threw, its
   exception is the one the caller gets.
+  **[v1.8] KNOWN DEFECT (core, fix in progress):** in about 1 run in 20–30, `Duplex::finish()` writes the last
+  render but never half-closes, so the close runs into its bound and throws `duplex_finish_timeout`. The
+  handler is not involved: its reader sees EOF only when the bound expires.
 - **Output order under `ripht run`:** output written before a session opens reaches the terminal before
   the session's first draw — `ripht run` writes each PHP output chunk straight to fd 1.
 - ~~**CURRENT LIMITATIONS, measured on a real pty** (terminal still raw after `session()` returns; a render
@@ -410,7 +462,8 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   `Text{text,muted}` · `RuleStatus`.
 - **`Tone` = the full semantic set: `Success · Error · Warn · Info · Muted · Prompt`** — so the engine owns
   every color and no consumer ever names a hex. This closes `Element`.
-- **[v1.3] Interactive-widget variants (engine-rendered from reified state):** `Spinner{message,frame}`
+- **[v1.3] Interactive-widget variants (engine-rendered from reified state):** `Spinner{message}` (~~`frame`~~ —
+  superseded 2026-09-29, v1.8: the engine owns the frame)
   · `Progress{message,ratio}` · `InputField{label,value,cursor,mask}` · `Confirm{label,value}` ·
   `ChoiceList{label,items,active,filter}` · `MultiChoiceList{label,items,active,selected}` ·
   `NumberField{label,value,min,max,step}` · `PathField{label,value,cursor,completions}` ·
@@ -419,14 +472,17 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   frame set + ascii fallback, bar fill, checkbox, tree marker, highlight, width and color — no render or
   glyph decision ever lives in PHP. `ElementKind` is now 17 cases (8 report + 9 widget). Landed +
   golden-tested Rust-side; PHP mirror in `Render/`.
-- **Animation is reactor-driven, render stays pure:** a `Spinner`/`Progress` fiber (under the component
+- ~~**Animation is reactor-driven, render stays pure:** a `Spinner`/`Progress` fiber (under the component
   scope — the sanctioned cadence exception) bumps the `frame`/`ratio` *number* on a frame clock and
-  re-emits; the engine renders each intent purely, owning the frame glyph set. Tiny per-frame payloads.
+  re-emits; the engine renders each intent purely, owning the frame glyph set. Tiny per-frame payloads.~~
+  — superseded 2026-09-29 (v1.8): the handler animates a spinner itself (§5.1), so PHP renders it once. A
+  `Progress` is redrawn only when the work reports a new ratio.
 **`Element` is a CLOSED, ratified vocabulary.** Consumers compose only from the ratified variant set;
 they never subclass `Element` — inventing a render primitive is mechanism, which is the lib's. If a
 consumer ever needs a primitive the set lacks, that is a ratified addition here, not a consumer extension.
 
 - **[v1.3] Render-intent wire — versioned envelope, decoder-shaped.** `{v: 1, elements: [{kind, …}, …]}`
+  (~~`v: 1`~~ — superseded 2026-09-29: `v: 2` since v1.8, the spinner without `frame`)
   where each element is an assoc keyed by its backed-`ElementKind` `kind` token (lowercase; widget kinds
   snake_case, e.g. `input_field`, `multi_choice_list`) carrying its reified fields; enums travel as their
   `->value`; `Text` is `{text, muted}`. The PHP `Render\Wire::encode(list<Element>): array` is the single
@@ -440,13 +496,15 @@ consumer ever needs a primitive the set lacks, that is a ratified addition here,
   (v1.5): the console handler decodes the frame bytes with `wire.rs` itself; there is no PhpValue front-end
   and no second decoder.
 
-The animation frame clock (Spinner/Progress re-emitting a frame each `Time::sleep(interval)`) is a
+~~The animation frame clock (Spinner/Progress re-emitting a frame each `Time::sleep(interval)`) is a
 **sanctioned rendering-cadence exception** to ripht-php's "wait on kernel events, never periodic timers"
 law — a frame clock is cadence, not readiness-polling. It is kept honest structurally: the animation fiber
 is spawned under the component's scope, and by ripht-php's structured-concurrency law a context cannot
 report `Completed` while a child fiber is live, so when the work completes (or Ctrl-C cancels) the scope
 closes and the frame loop is cancelled with it. **An animation outliving its work is structurally
-impossible; a test asserts exactly that.**
+impossible; a test asserts exactly that.**~~ — superseded 2026-09-29 (v1.8): PHP has no frame clock. The
+handler's clock (§5.1) stops when the spinner leaves the frame or the session closes, so an animation
+cannot outlive its session. The `Spinner` prompt clears its line when its work settles.
 
 ## §11 — Ratification
 
@@ -468,3 +526,8 @@ and the boundary review signed the plan (`.roadmap/plan-console-e1.md`); the bou
 **v1.7 — 2026-09-28.** §5.2: `DuplexConsole` and the `session()` bracket, the never-write-carried rule, the 1 MiB
 output hold, the single-owner rule for fd-level writers, and the serve-worker reason. The owner approved the
 round, with the renderer kept and `console` ~~off~~ **on** by default (owner reconfirmed 2026-09-28). The boundary source gate is pending.
+
+**v1.8 — 2026-09-29.** Wire v2 and the engine-owned spinner clock (RE-1, RE-2), viewport fitting (RE-4),
+regions and focus (the region API ruling, including close waking a parked reader), `Console::flush()` on
+ripht-php's `Duplex::flush`, and identical frames sent once (RE-5). The boundary review ruled on each
+before it was built; the phase commits went to its gate one by one.

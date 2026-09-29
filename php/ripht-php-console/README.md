@@ -61,6 +61,31 @@ either way. Live input (key events) needs the in-process path.
 Prompts take the `Console` value: `Input::fromEnv($console, 'Name')->run($ctx)`. The catalog: `Input`,
 `Password`, `Confirm`, `Select`, `MultiSelect`, `Number`, `Path`, `Tree`, `Spinner`, `Progress`.
 
+The engine owns the frame, not PHP. A spinner is rendered once and keeps turning, even while PHP holds
+the CPU. Long lists are windowed to the terminal's height. A frame identical to the last one is never sent.
+
+## Two components at once
+
+Give each component its own region; the session draws every region as one frame:
+
+```php
+static function (Context $ctx, Console $console) use ($choices, $fetch): array {
+    assert($console instanceof DuplexConsole);   // session() passes one; region() lives there
+    $spinning = $console->region();
+    $picking = $console->region();
+
+    [$features] = $ctx->parallel([
+        static fn (Context $x): array => MultiSelect::fromEnv($picking, 'Features', $choices)->run($x),
+        static fn (Context $x): mixed => Spinner::fromEnv($spinning)->run($x, 'Loading defaults', $fetch),
+    ]);
+
+    return $features->value();
+}
+```
+
+Keys go to the region that subscribed to events last (here the `MultiSelect`). `Region::close()` removes a
+region and hands focus back to the one before it.
+
 Current limitations, with measurements, are in [`CONSOLE-SURFACE.md`](CONSOLE-SURFACE.md) §5.2.
 
 ## Setup
