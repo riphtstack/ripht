@@ -288,6 +288,16 @@ $cases = [
             $check($cooked($r['stty'] ?? null), 'confirm_takes_y: the terminal is cooked after the prompt');
         },
     ],
+    'ctrl_c_cancels_the_prompt' => [
+        'pty' => true,
+        'alt' => true,
+        'keys' => "\x03",
+        'keysAfter' => 1.0,
+        'checks' => static function (array $r) use ($check, $cooked): void {
+            $check(is_string($r['caught'] ?? null), 'ctrl_c_cancels_the_prompt: the cancellation reaches the script');
+            $check($cooked($r['stty'] ?? null), 'ctrl_c_cancels_the_prompt: the terminal is cooked when the script sees the cancellation');
+        },
+    ],
     'spinner_returns_its_work' => [
         'pty' => true,
         'alt' => false,
