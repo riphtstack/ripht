@@ -29,6 +29,7 @@ mod policy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod project;
 mod projection;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod query;
 mod records;
 mod request;

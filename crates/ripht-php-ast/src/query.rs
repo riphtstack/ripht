@@ -8,7 +8,6 @@ use super::request::{
 };
 
 impl DeclarationQuery {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches(&self, declaration: &DeclarationRecord) -> bool {
         self.kind
             .as_deref()
@@ -28,7 +27,6 @@ impl DeclarationQuery {
 }
 
 impl TypeQuery {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches(
         &self,
         record: &TypeRecord,
@@ -97,7 +95,6 @@ impl TypeQuery {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn type_reaches(
     record: &TypeRecord,
     target: &str,
@@ -111,7 +108,6 @@ fn type_reaches(
     )
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn reaches_any<'a>(
     type_names: impl Iterator<Item = &'a String>,
     target: &str,
@@ -141,7 +137,6 @@ fn reaches_any<'a>(
 }
 
 impl TokenQuery {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches(&self, token: &TokenRecord) -> bool {
         self.kind.as_deref().is_none_or(|kind| token.kind == kind)
             && self.text.as_deref().is_none_or(|text| token.text == text)
@@ -155,7 +150,6 @@ impl TokenQuery {
 }
 
 impl NodeQuery {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches(&self, node: &CodeNodeRecord) -> bool {
         self.kind.as_deref().is_none_or(|kind| node.kind == kind)
             && self.name.as_deref().is_none_or(|name| {
@@ -177,7 +171,6 @@ impl NodeQuery {
 }
 
 impl ReferenceQuery {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches(&self, reference: &ReferenceRecord) -> bool {
         self.kind
             .as_deref()
@@ -208,7 +201,6 @@ impl ReferenceQuery {
 }
 
 impl SourceFactQuery {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn matches(&self, fact: &SourceFactRecord) -> bool {
         self.kind.as_deref().is_none_or(|kind| fact.kind == kind)
             && self.name.as_deref().is_none_or(|name| fact.name == name)
