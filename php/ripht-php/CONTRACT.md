@@ -380,6 +380,15 @@ the mechanism against the test host's `echo` endpoint.
   bound expiry, cancellation, and a refused emit. A second `finish` while one is waiting throws
   `LogicException`. A refused half-close (`fd_shutdown_write: …`) closes the channel and `finish`
   rethrows it.
+- **Endpoint handlers bound their reads.** On macOS a thread blocked in `recv` on an AF_UNIX stream
+  socket can miss the wakeup for a half-close that lands just after the peer's last bytes: the end of
+  stream is already readable (`recv(MSG_PEEK|MSG_DONTWAIT)` returns 0) but the sleeping thread is never
+  woken, and a second `shutdown` wakes nothing. Measured with a standalone C socketpair repro (write a
+  frame, then `shutdown(SHUT_WR)`, against a blocking reader thread): 2–7 lost wakeups in 40,000–60,000
+  runs on macOS 26.5.1; none with a 50 ms receive timeout and a retry. So a handler waiting for the PHP
+  side to finish sets a receive timeout and re-reads on `WouldBlock`/`TimedOut`, keeping a partly read
+  frame; the floor's `signals` subscriber does (`floor/signals.rs`, `read_until_end`). A `finish` against
+  a handler that does not can time out with `duplex_finish_timeout` although PHP half-closed on time.
 - **Flush.** `Duplex::flush(float $timeoutSeconds = 2.0)` parks the caller until every outbound byte
   accepted so far is on the socket, then returns with the channel open. With nothing pending (empty
   slot/FIFO, no partly written frame) it returns at once on any channel, closed or not. Otherwise the

@@ -18,6 +18,13 @@
 //!
 //! Every handler thread's `JoinHandle` is kept, so shutdown can wait a bounded grace
 //! for handlers to finish ([`join_handlers`]) instead of abandoning them mid-frame.
+//!
+//! A handler that waits for the PHP side to finish must not rely on one blocking
+//! `recv` to report it: on macOS a thread blocked in `recv` on an AF_UNIX stream
+//! socket can miss the wakeup for a half-close that lands just after the peer's last
+//! bytes, although the end of stream is already readable (measured). Bound the read
+//! with a receive timeout and re-read on `WouldBlock`/`TimedOut`, keeping a partly
+//! read frame.
 
 use std::io;
 use std::os::fd::OwnedFd;

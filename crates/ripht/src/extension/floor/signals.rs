@@ -64,6 +64,10 @@ const HANDLER_JOIN: Duration = Duration::from_millis(500);
 /// How long the forced exit sleeps between reactor lock attempts.
 const RESET_RETRY: Duration = Duration::from_millis(2);
 
+/// How often a subscriber's blocked read wakes to re-read, so it still sees the
+/// end of stream when the kernel drops that wakeup.
+const SUBSCRIBER_READ_TICK: Duration = Duration::from_millis(50);
+
 /// The duplex endpoint name PHP opens to receive signal frames.
 const ENDPOINT: &str = "signals";
 
@@ -747,19 +751,39 @@ fn serve_subscriber(fd: OwnedFd) {
         subscribers.push(Subscriber { id, stream: writer });
     }
 
-    let mut reader = &stream;
+    // A blocked `recv` on an AF_UNIX stream socket can miss the wakeup for the
+    // peer's end of stream on macOS, so the read wakes on a tick and re-reads.
+    if stream.set_read_timeout(Some(SUBSCRIBER_READ_TICK)).is_err() {
+        subscribers().retain(|subscriber| subscriber.id != id);
+
+        return;
+    }
+
+    read_until_end(&mut &stream);
+
+    subscribers().retain(|subscriber| subscriber.id != id);
+}
+
+/// Discards what `reader` yields until its end of stream or a read error. A read
+/// that times out, would block, or is interrupted is retried, so a read timeout
+/// bounds how long a missed end-of-stream wakeup can hold the reader.
+fn read_until_end(reader: &mut impl Read) {
     let mut discard = [0_u8; 256];
 
     loop {
         match reader.read(&mut discard) {
-            Ok(0) => break,
+            Ok(0) => return,
             Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
+            Err(_) => return,
         }
     }
-
-    subscribers().retain(|subscriber| subscriber.id != id);
 }
 
 #[cfg(test)]
@@ -771,7 +795,8 @@ mod tests {
     use ripht_host::process::events::ObservedSignal;
 
     use super::{
-        Action, Event, SUBSCRIBED_BODY, State, frame, on_event, on_settle, release, signal_frame,
+        Action, Event, SUBSCRIBED_BODY, SUBSCRIBER_READ_TICK, State, frame, on_event, on_settle,
+        read_until_end, release, signal_frame,
     };
     use crate::extension::floor::{duplex, reactor, test_globals};
 
@@ -977,5 +1002,59 @@ mod tests {
         );
 
         reactor::reset();
+    }
+
+    /// Yields each scripted result once, then end of stream.
+    struct Scripted(Vec<std::io::Result<usize>>);
+
+    impl std::io::Read for Scripted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Ok(0);
+            }
+
+            self.0.remove(0).inspect(|&len| buf[..len].fill(b'x'))
+        }
+    }
+
+    #[test]
+    fn a_timed_out_read_is_retried_until_end_of_stream() {
+        use std::io::{Error, ErrorKind};
+
+        let mut reader = Scripted(vec![
+            Err(Error::from(ErrorKind::WouldBlock)),
+            Ok(3),
+            Err(Error::from(ErrorKind::TimedOut)),
+            Err(Error::from(ErrorKind::Interrupted)),
+            Ok(5),
+        ]);
+
+        read_until_end(&mut reader);
+
+        assert!(reader.0.is_empty(), "every scripted read was consumed");
+    }
+
+    #[test]
+    fn the_subscriber_read_returns_within_a_tick_of_the_peer_closing() {
+        let (local, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        local
+            .set_read_timeout(Some(SUBSCRIBER_READ_TICK))
+            .expect("read timeout");
+        let reader = thread::spawn(move || {
+            read_until_end(&mut &local);
+
+            Instant::now()
+        });
+
+        thread::sleep(SUBSCRIBER_READ_TICK * 3);
+        let closed = Instant::now();
+        drop(peer);
+        let returned = reader.join().expect("reader thread");
+
+        assert!(
+            returned.duration_since(closed) <= SUBSCRIBER_READ_TICK * 2,
+            "returned {:?} after the close",
+            returned.duration_since(closed)
+        );
     }
 }
