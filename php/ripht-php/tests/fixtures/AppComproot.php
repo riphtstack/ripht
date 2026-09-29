@@ -44,6 +44,7 @@ final class AppComproot implements Comproot, RegistryProvider
         $registry->declare(ReadsNote::class);
         $registry->declare(Note::class);
         $registry->declare(SlowPidWriter::class);
+        $registry->declare(ReportsProbe::class);
         /** Unlisted is intentionally NOT declared — it proves the child-side refusal. */
 
         return $registry;

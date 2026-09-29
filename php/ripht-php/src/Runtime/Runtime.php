@@ -89,7 +89,7 @@ final class Runtime implements RuntimeContract
         $result = null;
         $thrown = null;
 
-        $fiber = new \Fiber(function () use ($main, $root, $scope, $scheduler, &$result, &$thrown): void {
+        $fiber = $scheduler->fiber(function () use ($main, $root, $scope, $scheduler, &$result, &$thrown): void {
             $current = \Fiber::getCurrent();
             if ($current !== null) {
                 /** `$main` runs under the scope it is handed, so its parks cancel with that scope. */
@@ -112,7 +112,7 @@ final class Runtime implements RuntimeContract
                 $root->cancel();
                 $this->await($scope, $root);
             }
-        });
+        }, null);
         $scheduler->enqueue($fiber);
         $this->watchSignals($scheduler, $root);
         try {

@@ -129,11 +129,11 @@ final class Context implements ContextContract
     {
         $this->liveChildren++;
         $child = $this->newChild();
-        $fiber = new \Fiber(function () use ($work, $child): void {
+        $fiber = $this->scheduler->fiber(function () use ($work, $child): void {
             /** Fire and forget: the completion is dropped. */
             $this->runFramed($work, $child);
             $this->childCompleted();
-        });
+        }, Scheduler::currentBindings());
         $this->scheduler->enqueue($fiber);
     }
 
@@ -158,13 +158,19 @@ final class Context implements ContextContract
         $parent = \Fiber::getCurrent()
             ?? throw new \LogicException('Context::parallel must run inside a scheduled fiber');
         $nursery = $this->newChild();
+        /**
+         * The fiber-local record every work inherits is the caller's, read once here: a
+         * refill below launches from inside the sibling that just completed, whose
+         * record is not the caller's.
+         */
+        $inherit = Scheduler::currentBindings();
 
-        $launch = function () use (&$launch, &$next, &$done, &$results, $total, $works, $nursery, $parent): void {
+        $launch = function () use (&$launch, &$next, &$done, &$results, $total, $works, $nursery, $parent, $inherit): void {
             $index = $next;
             $next++;
             $child = $nursery->newChild();
             $work = $works[$index];
-            $fiber = new \Fiber(function () use ($work, $child, $index, &$results, &$done, &$next, $total, $parent, $nursery, &$launch): void {
+            $fiber = $this->scheduler->fiber(function () use ($work, $child, $index, &$results, &$done, &$next, $total, $parent, $nursery, &$launch): void {
                 $completion = $this->runFramed($work, $child);
                 $results[$index] = $completion;
                 /**
@@ -181,7 +187,7 @@ final class Context implements ContextContract
                 if ($done === $total) {
                     $this->scheduler->enqueue($parent);
                 }
-            });
+            }, $inherit);
             $this->scheduler->enqueue($fiber);
         };
 
@@ -575,6 +581,9 @@ final class Context implements ContextContract
      * exact framing and canonical-JSON path the spawn takes, where a NaN, a `"1"`-vs-`1`,
      * a float, or a key-order bug would otherwise hide behind a live object reference.
      *
+     * The far unit runs with an empty fiber-local record, as a spawned child starts with
+     * none: nothing bound by the caller crosses.
+     *
      * @param array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string} $workWire
      * @param list<array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}> $crossWires
      */
@@ -595,7 +604,7 @@ final class Context implements ContextContract
         /** @var array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init */
         $init = json_decode(substr($framed, 4, $header[1]), true, 512, JSON_THROW_ON_ERROR);
 
-        return ForkCore::produce($init, $this);
+        return $this->scheduler->isolated(fn (): Completion|Refused => ForkCore::produce($init, $this));
     }
 
     /**
@@ -633,10 +642,11 @@ final class Context implements ContextContract
         $parent = \Fiber::getCurrent()
             ?? throw new \LogicException('Context::parallelProcess must run inside a scheduled fiber');
         $nursery = $this->newChild();
+        $inherit = Scheduler::currentBindings();
 
         foreach ($works as $index => $work) {
             $child = $nursery->newChild();
-            $fiber = new \Fiber(function () use ($work, $cross, $child, $index, &$results, &$done, $total, $parent, $nursery): void {
+            $fiber = $this->scheduler->fiber(function () use ($work, $cross, $child, $index, &$results, &$done, $total, $parent, $nursery): void {
                 $completion = $this->runFramed(
                     static fn (self $framed): Completion|Refused => $framed->runProcess($work, $cross),
                     $child,
@@ -650,7 +660,7 @@ final class Context implements ContextContract
                 if ($done === $total) {
                     $this->scheduler->enqueue($parent);
                 }
-            });
+            }, $inherit);
             $this->scheduler->enqueue($fiber);
         }
 

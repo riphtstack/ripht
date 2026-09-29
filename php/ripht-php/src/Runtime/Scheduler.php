@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Runtime;
 
 use Ripht\Clock;
+use Ripht\Local\Bindings;
 use Ripht\Native\Reactor;
 use Ripht\Native\ReactorFault;
 use Ripht\Outcome\CancelCause;
@@ -80,6 +81,16 @@ final class Scheduler
      */
     private ?array $signalWatch = null;
 
+    /**
+     * Each scheduled fiber's fiber-local record ({@see \Ripht\Local\Key},
+     * {@see \Ripht\Local\Slot}). A fiber is registered by {@see fiber} and nowhere else;
+     * a fiber this map does not know — a user-created `\Fiber`, a foreign event loop's
+     * fiber, PHP's destructor fiber — reads as having no bindings.
+     *
+     * @var \WeakMap<\Fiber<mixed, mixed, mixed, mixed>, Bindings>
+     */
+    private \WeakMap $bindings;
+
     private int $virtualNs = 0;
 
     private readonly Reactor $reactor;
@@ -93,6 +104,116 @@ final class Scheduler
         $this->reactor = $reactor ?? new Reactor();
         $this->contexts = new \SplObjectStorage();
         $this->blocked = new \SplObjectStorage();
+        $this->bindings = new \WeakMap();
+    }
+
+    /**
+     * Create a fiber this scheduler runs, with its fiber-local record built from
+     * `$inherit` (the spawning fiber's record, or null to start empty). Every fiber the
+     * runtime schedules is made here, so the record exists before the body runs and is
+     * released when the body ends — by return, throw, or destruction while suspended.
+     *
+     * @internal
+     *
+     * @param \Closure(): void $body
+     * @return \Fiber<mixed, mixed, mixed, mixed>
+     */
+    public function fiber(\Closure $body, ?Bindings $inherit): \Fiber
+    {
+        $bindings = Bindings::spawnedFrom($inherit);
+        $fiber = new \Fiber(static function () use ($body, $bindings): void {
+            try {
+                $body();
+            } finally {
+                $bindings->release();
+            }
+        });
+        $this->bindings[$fiber] = $bindings;
+
+        return $fiber;
+    }
+
+    /**
+     * The fiber-local record of the running fiber, or null when no scheduler is running,
+     * no fiber is running, or the running fiber was not made by {@see fiber}.
+     *
+     * @internal
+     */
+    public static function currentBindings(): ?Bindings
+    {
+        $scheduler = self::$current;
+        if ($scheduler === null) {
+            return null;
+        }
+        $fiber = \Fiber::getCurrent();
+        if ($fiber === null) {
+            return null;
+        }
+
+        return $scheduler->bindings[$fiber] ?? null;
+    }
+
+    /**
+     * Run `$body` in the current fiber with an empty fiber-local record, then restore the
+     * fiber's own. Fibers spawned inside `$body` inherit nothing from the caller. Outside
+     * a scheduled fiber `$body` just runs.
+     *
+     * @internal
+     *
+     * @template R
+     *
+     * @param \Closure(): R $body
+     * @return R
+     */
+    public function isolated(\Closure $body): mixed
+    {
+        $fiber = \Fiber::getCurrent();
+        if ($fiber === null) {
+            return $body();
+        }
+
+        return $this->isolatedIn($fiber, $body);
+    }
+
+    /**
+     * @template R
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     * @param \Closure(): R $body
+     * @return R
+     */
+    private function isolatedIn(\Fiber $fiber, \Closure $body): mixed
+    {
+        $own = $this->bindings[$fiber] ?? null;
+        if ($own === null) {
+            return $body();
+        }
+        $empty = Bindings::spawnedFrom(null);
+        $this->bindings[$fiber] = $empty;
+        try {
+            return $body();
+        } finally {
+            $empty->release();
+            $this->bindings[$fiber] = $own;
+        }
+    }
+
+    /**
+     * How many fiber-local records are held for fibers whose body has not ended — the
+     * running and suspended scheduled fibers.
+     *
+     * @internal
+     */
+    public function liveBindings(): int
+    {
+        $live = 0;
+        foreach ($this->bindings as $bindings) {
+            if (!$bindings->released) {
+                $live++;
+            }
+        }
+
+        return $live;
     }
 
     /**

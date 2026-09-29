@@ -10,7 +10,8 @@ declare(strict_types=1);
  * comproot's Registry (gated), runs it, and projects its Completion back. A named
  * override that will not cross a fork is Refused parent-side (no process spawned); an
  * unlisted Runnable is Refused child-side. The calling fiber parks while the sibling
- * works.
+ * works. Nothing the caller binds fiber-locally reaches the far unit, spawned or
+ * in-process.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   bin/ripht run tests/runprocess.php
@@ -30,10 +31,13 @@ use Ripht\Fixtures\NeedsDoubler;
 use Ripht\Fixtures\NeedsMultiplier;
 use Ripht\Fixtures\Note;
 use Ripht\Fixtures\ReadsNote;
+use Ripht\Fixtures\ReportsProbe;
 use Ripht\Fixtures\SlowAdder;
 use Ripht\Fixtures\Unlisted;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
+
+use const Ripht\Fixtures\PROBE;
 
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
@@ -139,6 +143,36 @@ $assert(
     $env['noted'] instanceof Completed && $env['noted']->value === 'crossed-hello',
     'a named crossed override reaches the comproot and is merged onto the far Env',
 );
+
+/**
+ * 7) Fiber-local bindings never cross: the caller binds the probe key, and the far unit
+ *    sees it unbound, whether it runs in a spawned sibling or in-process under the
+ *    deterministic runtime.
+ */
+$probe = static fn (Runtime $mode): array => $mode->run(
+    static fn (Context $c): array => PROBE->with('caller', static fn (): array => [
+        'caller' => PROBE->get(),
+        'far' => $c->runProcess(new ReportsProbe()),
+    ]),
+);
+$probes = [
+    'deterministic' => $probe(new Runtime(
+        deterministic: true,
+        registry: new AppComproot()->registry(),
+        comprootClass: AppComproot::class,
+        configSnapshot: ['factor' => 10],
+        autoloadPath: $autoloadPath,
+    )),
+    'real' => $probe($runtime()),
+];
+$farSides = [];
+foreach ($probes as $mode => $seen) {
+    $far = $seen['far'];
+    $farSides[$mode] = $far instanceof Completed ? $far->value : $far::class;
+    $assert($seen['caller'] === 'caller', "{$mode}: the caller sees its own binding");
+    $assert($farSides[$mode] === ['bound' => false, 'found' => null], "{$mode}: the far unit sees the probe key unbound");
+}
+$assert($farSides['deterministic'] === $farSides['real'], 'the in-process crossing matches the spawned one');
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);
