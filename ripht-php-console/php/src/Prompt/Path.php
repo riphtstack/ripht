@@ -49,6 +49,7 @@ final class Path implements Prompt
         return new self($carried, $label, $completer ?? self::filesystem());
     }
 
+    /** Text editing reuses {@see Input::reduce()}; Path differs only in what it shows. */
     public function run(Context $ctx): string
     {
         $events = $this->console->events($ctx);
@@ -56,7 +57,6 @@ final class Path implements Prompt
 
         while (true) {
             $this->console->render($this->view($state));
-            // Text editing reuses Input's reducer — Path only differs in what it shows.
             $state = Input::reduce($state, $events->receive());
 
             if ($state->submitted) {

@@ -47,6 +47,12 @@ final class Input implements Prompt
         return new self($carried, $label, $mask);
     }
 
+    /**
+     * Each turn parks kernel-woken on the next event; a parent cancel or Ctrl-C-as-cancel unwinds the
+     * park as a CancelSignal. Ctrl-C in raw mode is a byte, not a signal (§8), so an aborted state is
+     * translated into the one cancellation model: the cancel releases the next park as a CancelSignal,
+     * observed as Cancelled.
+     */
     public function run(Context $ctx): string
     {
         $events = $this->console->events($ctx);
@@ -54,15 +60,12 @@ final class Input implements Prompt
 
         while (true) {
             $this->console->render($this->view($state));
-            // Parks kernel-woken; a parent cancel or Ctrl-C-as-cancel unwinds this as a CancelSignal.
             $state = self::reduce($state, $events->receive());
 
             if ($state->submitted) {
                 return $state->value;
             }
             if ($state->aborted) {
-                // Ctrl-C in raw mode is a byte, not a signal (§8) — translate it to one cancellation
-                // model. The cancel releases the next park as a CancelSignal → observed as Cancelled.
                 $ctx->cancel();
             }
         }

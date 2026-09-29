@@ -54,7 +54,11 @@ final class Select implements Prompt
         return new self($carried, $label, $choices);
     }
 
-    /** @return T */
+    /**
+     * Enter with no matching choice is a no-op: the prompt keeps running.
+     *
+     * @return T
+     */
     public function run(Context $ctx): mixed
     {
         $events = $this->console->events($ctx);
@@ -69,7 +73,6 @@ final class Select implements Prompt
                 if (isset($matches[$state->active])) {
                     return $this->choices[$matches[$state->active]]->value;
                 }
-                // Enter with no match is a no-op — keep prompting.
                 $state = new SelectState($state->active, $state->filter);
                 continue;
             }

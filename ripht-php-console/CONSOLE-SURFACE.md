@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.6 (2026-09-28, both sides)
+# CONSOLE-SURFACE — v1.7 (2026-09-28, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -60,6 +60,13 @@ owner**. Changes after v1.0 are ratified by both sides.
 > handler resolves them once at open (`ripht_console::facts`). Every byte the handler writes to fd 1 survives
 > a non-blocking fd 1, because PHP may have set `O_NONBLOCK` on the shared open file description. A background
 > process is refused the terminal. Known limitation: an external signal still skips the restore (§5.1).
+
+> **v1.7 (2026-09-28, core + boundary signed plan; owner-approved round):** the PHP side of an in-process
+> session: `Session\DuplexConsole` over `Ripht\Duplex` (§5.2). **The library never writes the scope's
+> carried value**, which belongs to the application. The Console travels only as an explicit argument.
+> Owner rulings: the pipe `Native\Renderer` stays alongside the in-process path; the `ripht` binary's
+> `console` feature is off by default until Phase 5 (**pending owner reconfirmation**: a conflicting "on by default"
+> answer was relayed separately).
 
 Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -289,6 +296,42 @@ PHP builds and parses bodies only through `Session\SessionWire`.
   — superseded 2026-09-28: delivered in v1.6 (the Environment bullet above).
 
 
+### §5.2 — The PHP session: `DuplexConsole` (v1.7)
+
+```
+DuplexConsole::session($ctx, SessionMode, ?Brand, fn (Context $ctx, Console $console): T): T
+-> flush()                         pending SAPI/host output reaches the terminal while it is still PHP's
+-> DuplexConsole::open(…)          Duplex 'console' (CoalesceLatest) -> config -> park until ready
+-> ob_start(OutputHold, 64 KiB)    echo/print held while the handler owns the terminal
+-> $work($ctx, $console)           $ctx unchanged: carried() is the application's, never the library's
+finally
+-> flush held buffers -> close() -> write held output (+ a dropped-bytes line if the cap was hit)
+```
+
+- **Open** parks until the handler's ready frame arrives. A refusal throws `ConsoleFault::refused($refusal)`
+  carrying the §5.1 code; a close before ready throws `ConsoleFault::closed()`.
+- **Inbound frames** are classified by `Session\SessionProtocol`, which never throws; a throwing duplex
+  handler would tear the session down. A malformed frame is counted and dropped. Events go into a
+  1024-slot channel. If the channel is full, PHP isn't draining, so the session closes and the next call
+  throws `ConsoleFault::overflow()`.
+- **Prompts** take the Console as a value: `Input::fromEnv($console, 'Name')->run($ctx)`. A consumer that
+  wants it reachable through nested calls threads it, or puts it in its OWN environment.
+- **Held output is bounded at 1 MiB** (`Session\OutputHold`). Past it, bytes are counted and dropped; the
+  next console call throws `ConsoleFault::outputOverflow($dropped)`; after restore the held output is
+  written, then one line naming the dropped count. Output is never interleaved with a draw.
+- **Single terminal owner.** While a session is open, fd 1 and fd 2 are the handler's. Buffered PHP output
+  is held as above. **fd-level writers are unsupported during a session**: `Std::out()`/`Std::err()`, direct
+  `fwrite(STDERR)`, child processes, and engine warnings written straight to a descriptor. They bypass
+  output buffering and would interleave with the handler's draws. Core deliberately doesn't enforce this,
+  because it would need to know about console sessions.
+- **`close()`** is idempotent. Until core's half-close lands it requests the duplex close, so held output
+  can reach the terminal a moment before the handler finishes restoring it. After the half-close,
+  `close()` returns only once the handler has restored the terminal.
+- **Where a session can open:** only a process whose fd 0 and fd 1 are the user's terminal, in its
+  foreground (§5.1). A `ripht serve` worker never can, because its fd 0 is the request pipe, so the tty
+  check refuses `terminal_unavailable`. That's what protects a developer's terminal when a worker's fd 1
+  is app stdout.
+
 ## §6 — Capability and Context dependency (churn-proof)
 
 Build against Context's **AUTHORITY half only** (`spawn`, park-on-`Channel`, `withDeadline`, `cancel`).
@@ -407,3 +450,7 @@ handler, `142a0b8`) signed.
 **v1.6 — 2026-09-28.** The config frame's `env` allowlist, facts resolved once at open with no environment read on the
 handler thread, the foreground rule, resilient fd-1 output, and the signals limitation stated. Core (E1-C5)
 and the boundary review signed the plan (`.roadmap/plan-console-e1.md`); the boundary source gate is pending.
+
+**v1.7 — 2026-09-28.** §5.2: `DuplexConsole` and the `session()` bracket, the never-write-carried rule, the 1 MiB
+output hold, the single-owner rule for fd-level writers, and the serve-worker reason. The owner approved the
+round, with the renderer kept and `console` off by default (pending owner reconfirmation). The boundary source gate is pending.

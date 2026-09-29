@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Native;
 
+use Ripht\Console\Session\DuplexConsole;
+use Ripht\Console\Session\Refusal;
 use Ripht\Console\Session\SessionWire;
 
 /**
@@ -54,5 +56,38 @@ final class ConsoleFault extends \RuntimeException
     public static function badFrame(string $reason): self
     {
         return new self("malformed console session frame: {$reason}");
+    }
+
+    /**
+     * The handler ended the session with a refusal frame. Names the refusal's code token and its
+     * detail, which the handler bounds and never builds from frame content.
+     */
+    public static function refused(Refusal $refusal): self
+    {
+        return new self("the console session was refused: {$refusal->code->value} ({$refusal->detail})");
+    }
+
+    /** The session is closed: the handler ended it without a refusal frame, or PHP closed it. */
+    public static function closed(): self
+    {
+        return new self('the console session is closed');
+    }
+
+    /**
+     * PHP stopped draining terminal events: the event channel was full, so the session was closed
+     * rather than drop an event.
+     */
+    public static function overflow(): self
+    {
+        return new self(sprintf(
+            'the console event channel filled (%d events) because PHP stopped reading it; the session was closed',
+            DuplexConsole::EVENT_CAPACITY,
+        ));
+    }
+
+    /** Script output past the session's output hold was dropped rather than held. */
+    public static function outputOverflow(int $dropped): self
+    {
+        return new self("{$dropped} bytes of script output were dropped while a console session was open");
     }
 }
