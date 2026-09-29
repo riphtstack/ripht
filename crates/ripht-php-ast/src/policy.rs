@@ -94,6 +94,7 @@ impl ProjectSourcePolicy {
             && !self.ignored_components.contains(component)
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn fingerprint(&self) -> String {
         let mut hasher = blake3::Hasher::new();
 
@@ -225,6 +226,7 @@ impl SourceFactPolicy {
         self.table_assignment_method.as_deref()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn fingerprint(&self) -> String {
         let mut hasher = blake3::Hasher::new();
 
@@ -313,6 +315,7 @@ fn policy_value<'a, T>(values: &'a BTreeMap<String, T>, candidate: &str) -> Opti
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn update_names(hasher: &mut blake3::Hasher, names: &BTreeSet<String>) {
     for name in names {
         hasher.update(name.as_bytes());

@@ -58,6 +58,7 @@ pub use request::{
 
 const INLINE_PREFIX: &str = "<?php\n";
 const DEFAULT_INLINE_NAME: &str = "ripht://source.php";
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const MAGO_VERSION: &str = "1.29.0";
 
 struct AnalysisSource {
@@ -161,6 +162,7 @@ fn parse_file_path(
     Ok(parse_file_payload_record(&source, fact_policy))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn parse_project_file_payload(
     relative: &str,
     contents: Vec<u8>,
