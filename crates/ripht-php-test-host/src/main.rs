@@ -1,0 +1,34 @@
+//! `test-host`: runs one PHP stage script with the runtime floor and the stage-only
+//! duplex endpoints.
+//!
+//! ```text
+//! test-host <script> [KEY=VALUE…] [--no-fp-secret]
+//! -> EngineProcess::enter(floor, echo)   a fork child boots here and exits
+//! -> fork boot from the script's Composer project, if any
+//! -> ephemeral fingerprint secret, unless --no-fp-secret
+//! -> start: sapi_name cli, max_execution_time 0
+//! -> run the script, KEY=VALUE pairs as its environment
+//! -> print the buffered body, exit with the script's status
+//! ```
+//!
+//! Test policy only: this binary stands in for `ripht run` wherever a stage needs an
+//! endpoint or a startup choice the real host never offers.
+
+use std::process::ExitCode;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod echo;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod host;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn main() -> ExitCode {
+    host::main()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() -> ExitCode {
+    eprintln!("test-host requires linux or macos");
+
+    ExitCode::from(1)
+}

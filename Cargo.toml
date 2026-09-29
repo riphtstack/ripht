@@ -10,6 +10,7 @@ members = [
     "xtask",
     "crates/ripht-php-sapi",
     "crates/ripht-php-sapi/gauntlets",
+    "crates/ripht-php-test-host",
     "crates/ripht-php-worker",
     "crates/ripht-php-protocol",
     "crates/ripht-runtime-manifest",
