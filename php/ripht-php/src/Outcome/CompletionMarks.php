@@ -58,8 +58,7 @@ trait CompletionMarks
      * failure to read. Deliberately NOT a monadic `E`: the payloads differ, so a
      * single typed error would lose information or force a union every caller
      * re-narrows; this flattens to one string for logging and display, and a
-     * richer typed `Result<T, E>` is a consumer's to layer on top (consumer does, on
-     * PHP 8.6). Abstract rather than a centralized `match` so a new variant is
+     * richer typed `Result<T, E>` is a consumer's to layer on top. Abstract rather than a centralized `match` so a new variant is
      * FORCED to declare its own message instead of silently hitting a fallthrough.
      *
      * @throws \LogicException on `Completed` (no failure to read; check `$failed`)

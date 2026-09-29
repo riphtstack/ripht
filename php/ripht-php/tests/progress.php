@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C20 (#10) — the scope's OPT-IN progress channel: the UPWARD/OUTPUT edge, dual to
+ * The scope's OPT-IN progress channel: the UPWARD/OUTPUT edge, dual to
  * `carried()`'s downward/input edge. A work reports opaque updates via `Context::report`
  * that flow UP to a consumer reading a `Channel<Progress>` WHILE the work runs; core
  * stamps `Progress::source` (the reporting scope's `spl_object_id`) so a fan-in sink
@@ -12,9 +12,8 @@ declare(strict_types=1);
  * try-send that NEVER blocks or faults the observed work. Same-scheduler, coroutine-
  * scoped, no native. Straight-line, no async/await.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c20_progress -- --test-threads=1
- *   ./target/debug/run_php php/tests/c20_progress.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/progress.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

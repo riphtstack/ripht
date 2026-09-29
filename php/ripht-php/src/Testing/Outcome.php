@@ -13,8 +13,7 @@ use Ripht\Outcome\Threw;
 /**
  * Thin, general assertions over a settled {@see Completion} for tests — a few lines each
  * over the completion's own `$ok`/`$threw`/`$cancelled`/`$hostFaulted` readers and
- * `value()`/`err()`. It is NOT a test framework and carries no framework concept: a plain
- * PHP app on ripht-php uses it to check a `runProcess`/`parallel` outcome without pulling
+ * `value()`/`err()`. It is NOT a test framework: a plain PHP app on ripht-php uses it to check a `runProcess`/`parallel` outcome without pulling
  * in a runner. Each assertion throws a `\LogicException` naming the EXPECTED and ACTUAL
  * outcome on mismatch, so a failure reads at a glance.
  *

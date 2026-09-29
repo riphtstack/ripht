@@ -8,11 +8,13 @@ declare(strict_types=1);
  * stage and a summary, and exits non-zero when any stage fails. There is no filter: the
  * gate is always the whole suite.
  *
- * Every `tests/c*.php` is a stage, discovered by glob. Stages run under the real host
- * (`bin/ripht run`) except the three that need the test host: c18 and c23 open its
- * `echo` endpoint, and c13b needs a host started without a fingerprint secret. c24 reads
- * the console session fixture from `RIPHT_C24_CONFIG`. c17 drives the host's std streams
- * directly (see `Check::StdStreaming`).
+ * Every `tests/*.php` except this runner is a stage, discovered by glob and run in name
+ * order. Stages run under the real host (`bin/ripht run`) except the three that need the
+ * test host: `duplex` and `endpoint_registry` open its `echo` endpoint, and
+ * `fingerprint_fail_closed` needs a host started without a fingerprint secret.
+ * `console_endpoint` reads the console session fixture from
+ * `RIPHT_CONSOLE_SESSION_CONFIG`. `std_streaming` drives the host's std streams directly
+ * (see `Check::StdStreaming`).
  *
  * The hosts and the fixture copy are build outputs: `cargo xtask php-runtime` writes
  * them. The runner refuses to start when any of them is missing.
@@ -52,21 +54,24 @@ if (!is_file("{$root}/vendor/autoload.php")) {
 }
 
 $specialStages = [
-    'c13b' => Stage::report('tests/c13b_fingerprint_fail_closed.php', Host::TestHost, ['--no-fp-secret']),
-    'c18' => Stage::report('tests/c18_duplex.php', Host::TestHost),
-    'c23' => Stage::report('tests/c23_endpoint_registry.php', Host::TestHost),
-    'c17' => Stage::stdStreaming('tests/c17_std_streaming.php'),
-    'c24' => Stage::report('tests/c24_console_endpoint.php', env: ['RIPHT_C24_CONFIG' => $fixture]),
+    'fingerprint_fail_closed' => Stage::report('tests/fingerprint_fail_closed.php', Host::TestHost, ['--no-fp-secret']),
+    'duplex' => Stage::report('tests/duplex.php', Host::TestHost),
+    'endpoint_registry' => Stage::report('tests/endpoint_registry.php', Host::TestHost),
+    'std_streaming' => Stage::stdStreaming('tests/std_streaming.php'),
+    'console_endpoint' => Stage::report('tests/console_endpoint.php', env: ['RIPHT_CONSOLE_SESSION_CONFIG' => $fixture]),
 ];
 
-$scripts = glob("{$root}/tests/c*.php") ?: [];
-usort($scripts, static fn(string $a, string $b): int => strnatcmp(basename($a), basename($b)));
+$scripts = array_values(array_filter(
+    glob("{$root}/tests/*.php") ?: [],
+    static fn(string $path): bool => basename($path) !== basename(__FILE__),
+));
+usort($scripts, static fn(string $a, string $b): int => strcmp(basename($a), basename($b)));
 
 $stages = array_map(
     static function (string $path) use ($specialStages): Stage {
-        $id = strstr(basename($path), '_', true) ?: basename($path, '.php');
+        $id = basename($path, '.php');
 
-        return $specialStages[$id] ?? Stage::report('tests/' . basename($path));
+        return $specialStages[$id] ?? Stage::report("tests/{$id}.php");
     },
     $scripts,
 );

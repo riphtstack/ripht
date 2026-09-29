@@ -16,11 +16,10 @@ namespace Ripht\Fork;
  *
  * A local fork inherits all of these unchanged (the child is the SAME binary
  * re-exec'd, same cwd, same app env with the fork-reserved vars already stripped).
- * A future remote spawn revisits `os`/`arch`; local is identical.
  *
  * INVARIANT: the locally-derived fields (`envVars`, `cwd`, `os`, `arch`,
  * `buildFingerprint`) are reproducing ONLY because they are immutable from
- * root-boot onward — the `#8` seal-after-boot principle. An app that mutates them
+ * root-boot onward — the seal-after-boot principle. An app that mutates them
  * after boot (a `putenv()`, a `chdir()`) makes the child's fork-time-derived base
  * diverge from the parent's boot-time base, which breaks fork determinism. `config`
  * is captured at root instead of derived precisely because it is disk-read and not

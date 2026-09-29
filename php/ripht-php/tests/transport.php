@@ -3,14 +3,13 @@
 declare(strict_types=1);
 
 /**
- * C6 — cancellable Transport over the reactor. A request connects (ripht_net_connect),
+ * Cancellable Transport over the reactor. A request connects (ripht_net_connect),
  * writes, and PARKS reading the response; the ambient context deadline cancels an
  * in-flight read as an event (client-abort). Proven against a LOCAL fixture TCP
  * server (a forked process) — no live calls.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c6_transport -- --test-threads=1
- *   ./target/debug/run_php php/tests/c6_transport.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/transport.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

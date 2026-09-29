@@ -48,7 +48,7 @@ final class ForkChild
 
         /**
          * The reply is flushed to the socket; hard-exit BEFORE any PHP shutdown so the
-         * fresh child never runs engine teardown (mirrors the retired fork path).
+         * fresh child never runs engine teardown.
          */
         posix_kill(posix_getpid() ?: 0, SIGKILL);
 

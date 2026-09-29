@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Runtime;
 
 /**
- * A scheduler-level failure delivered INTO a parked fiber as an event — today only
+ * A scheduler-level failure delivered INTO a parked fiber as an event — only
  * `deadlock`: every remaining fiber is blocked on a channel with nothing that can
  * ever wake it (no ready fiber, no timer, no fd, no deadline). The scheduler
  * resumes each blocked fiber with this; `parkBlocked` re-throws it, and `runFramed`

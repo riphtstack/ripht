@@ -11,7 +11,7 @@ namespace Ripht\Native;
  * nothing else in the library, ever calls a `ripht_*` function directly.
  *
  * Handles are opaque integers minted by the reactor; PHP never sees a raw fd.
- * The thread-local poller is opened once, lazily.
+ * The process-global poller is opened once, lazily.
  *
  * Ordering invariant: `read`/`write`/`disarm`/`close`/`connectResult` assume the
  * poller is already open — it is opened by whichever of `pipe`/`connect`/`offload`
@@ -53,8 +53,8 @@ final class Reactor
 
     /**
      * Connect outbound in Rust and return the opaque reactor handle (arm/read/
-     * write/close apply, exactly like a socket-pair handle). TLS is not yet
-     * supported — a refusal there raises `ReactorFault`.
+     * write/close apply, exactly like a socket-pair handle). TLS is
+     * unsupported — a refusal there raises `ReactorFault`.
      */
     public function connect(string $host, int $port, bool $tls): int
     {

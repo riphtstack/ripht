@@ -7,7 +7,7 @@ namespace Ripht\Outcome;
 use Ripht\Contract\Completion;
 
 /**
- * The UNIT BODY threw (app/framework code). The mechanism caught it; the consumer
+ * The UNIT BODY threw (application code). The mechanism caught it; the consumer
  * CLASSIFIES it (into its own Fault model). Provenance is raw data for that
  * classifier — did it cross a process boundary, was it a contract violation —
  * not a classified fault.
@@ -37,7 +37,7 @@ final class Threw implements Completion
      *        fault classifier/trace, NOT a classified fault. Like `$message`, the mechanism
      *        NEVER redacts these: a local crossing is trusted and the frames cross verbatim;
      *        a consumer masks file paths at its OWN egress (when it logs/stores/error-tracks).
-     *        Optional and last so the existing positional construction sites stay valid.
+     *        Optional and last so positional construction without frames stays valid.
      */
     public function __construct(
         public readonly string $class,

@@ -2,15 +2,17 @@
 
 declare(strict_types=1);
 
-// PHPStan stubs for the frozen `ripht_*` native contract (CONTRACT.md). These
-// functions are registered at runtime by the host (the sandbox host now, ripht/P1
-// later); they are NOT autoloaded and NOT executed here. This file only tells the
-// analyzer their signatures and exact return shapes, so `Ripht\Native\*` — the one
-// place natives are touched — types at PHPStan level max.
-//
-// Every native returns an associative array: an `ok` shape on success, or the
-// shared refusal shape `{protocol, kind: 'refused', reason}` (no `ok` key). The
-// adapter branches on `($r['ok'] ?? false) === true`.
+/**
+ * PHPStan stubs for the frozen `ripht_*` native contract (CONTRACT.md). The `ripht`
+ * runtime floor registers these functions at runtime; they are NOT autoloaded and NOT
+ * executed here. This file only tells the analyzer their signatures and exact return
+ * shapes, so `Ripht\Native\*` — the one place natives are touched — types at PHPStan
+ * level max.
+ *
+ * Every native returns an associative array: an `ok` shape on success, or the shared
+ * refusal shape `{protocol, kind: 'refused', reason}` (no `ok` key). The adapter
+ * branches on `($r['ok'] ?? false) === true`.
+ */
 
 /** @return array{ok: true}|array{protocol: int, kind: string, reason: string} */
 function ripht_fd_open(): array {}
@@ -37,7 +39,7 @@ function ripht_fd_write(int $handle, string $data): array {}
 function ripht_fd_close(int $handle): array {}
 
 /**
- * Std-streaming (#9): register a DUP of a process standard descriptor
+ * Std-streaming: register a DUP of a process standard descriptor
  * (0=stdin, 1=stdout, 2=stderr) as an opaque reactor handle usable with the fd ops.
  *
  * @return array{ok: true, handle: int}|array{protocol: int, kind: string, reason: string}
@@ -63,7 +65,7 @@ function ripht_net_connect_result(int $handle): array {}
 function ripht_process_run(): array {}
 
 /**
- * Duplex (#2): open a persistent bidirectional channel to a NAMED Rust endpoint, minting
+ * Duplex: open a persistent bidirectional channel to a NAMED Rust endpoint, minting
  * a socketpair and handing one end to the endpoint's handler thread; returns the opaque
  * reactor handle for the PHP end (`ripht_fd_arm`/`poll`/`read`/`write`/`close` all apply).
  * The endpoint set and frame schema are consumer policy; ripht carries opaque bytes.
@@ -74,15 +76,15 @@ function ripht_process_run(): array {}
 function ripht_duplex_open(string $endpoint): array {}
 
 /**
- * Operation fingerprint (P4 #7): mint a per-message HMAC over the canonical wire body.
- * Refuses `secret_unavailable` when no per-install secret is loaded (fail-closed).
+ * Operation fingerprint: mint a per-message HMAC over the canonical wire body.
+ * Refuses `secret_unavailable` when no secret is installed (fail-closed).
  *
  * @return array{ok: true, fp: string}|array{protocol: int, kind: string, reason: string}
  */
 function ripht_fingerprint_mint(string $canonical_body): array {}
 
 /**
- * Operation fingerprint (P4 #7): recompute the MAC over the canonical body and
+ * Operation fingerprint: recompute the MAC over the canonical body and
  * CONSTANT-TIME compare to `$fp`. `{ok: true}` on a match, else a refusal with reason
  * `fingerprint_invalid` or `secret_unavailable`.
  *

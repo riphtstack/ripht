@@ -18,13 +18,12 @@ use Ripht\Native\Std as NativeStd;
  * `runProcess` child is a fresh process with a fresh statics table, so it dups its
  * own std fds independently — no handle crosses the fork.
  *
- * BINDING NOTE (real host) — the one place #9 can silently corrupt the transport:
- * in this sandbox the dup targets the PROCESS std descriptors, which is correct here
- * because PHP output is SAPI-captured rather than written to fd 1. On the REAL host
- * (crates/ripht) stdout MUST bind to the worker's PRIVATE application-stdout fd, and
- * NEVER the v7 framed-transport stdout — the worker protocol puts framed responses on
- * inherited stdout, so sharing that fd for application stdout would interleave app
- * bytes into response frames and break the protocol. See CONTRACT.md § std-streaming.
+ * BINDING NOTE — the dup always targets the PROCESS fd 0/1/2, and each host makes
+ * those the right descriptors. A serve worker puts framed responses on a private
+ * duplicate of its inherited stdout and `dup2`s the host's private application-stdout
+ * fd onto fd 1, so `out()` binds application stdout and never the v7 framed transport
+ * (sharing that fd would interleave app bytes into response frames). See CONTRACT.md
+ * § std streaming.
  */
 final class Std
 {

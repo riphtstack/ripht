@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C5.5 — Context::runProcess(Runnable): real cross-process EXECUTION in a FRESH
+ * Context::runProcess(Runnable): real cross-process EXECUTION in a FRESH
  * re-exec'd sibling process (no parent heap). The unit is projected, a sibling is
  * spawned by the `ripht_process_run` native, the child re-locates the app comproot
  * by class-string, rebuilds the base Env, rehydrates the Runnable through the
@@ -12,9 +12,8 @@ declare(strict_types=1);
  * unlisted Runnable is Refused child-side. The calling fiber parks while the sibling
  * works.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c55_runprocess -- --test-threads=1
- *   ./target/debug/run_php php/tests/c55_runprocess.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/runprocess.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

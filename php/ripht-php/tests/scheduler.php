@@ -3,13 +3,12 @@
 declare(strict_types=1);
 
 /**
- * C1 — the no-await scheduler + nursery. Straight-line code, zero async/await:
+ * The no-await scheduler + nursery. Straight-line code, zero async/await:
  * concurrency, Threw-on-throw, bounded concurrency, deterministic ordering, and
  * structured close (no orphan).
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c1_scheduler -- --test-threads=1
- *   ./target/debug/run_php php/tests/c1_scheduler.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/scheduler.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

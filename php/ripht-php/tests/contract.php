@@ -3,11 +3,10 @@
 declare(strict_types=1);
 
 /**
- * C0.5 — the surface Contract loads and its value types construct.
+ * The surface Contract loads and its value types construct.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/tests/c05_contract.php     # direct, no env vars needed
- *   composer -d php run stage:c05
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/contract.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

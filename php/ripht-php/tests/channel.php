@@ -3,14 +3,13 @@
 declare(strict_types=1);
 
 /**
- * C9 — Channel / select: the streaming primitive. Bounded buffer + backpressure,
+ * Channel / select: the streaming primitive. Bounded buffer + backpressure,
  * capacity-0 rendezvous, fan-out, select fan-in, close/drain, send-on-closed,
  * deadline-cancels-a-parked-receive, and deadlock → HostFault. Same-scheduler,
  * no native. Straight-line, no async/await.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c9_channel -- --test-threads=1
- *   ./target/debug/run_php php/tests/c9_channel.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/channel.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

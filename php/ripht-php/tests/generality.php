@@ -3,13 +3,12 @@
 declare(strict_types=1);
 
 /**
- * C7 — generality proof + interop. A PLAIN PHP app (not Consumer) runs end-to-end on
- * the mechanism, straight-line and no await; and the opt-in Revolt bridge runs an
- * existing Amp library in the same process.
+ * Generality proof + interop. A PLAIN PHP app runs end-to-end on the mechanism,
+ * straight-line and no await; and the opt-in Revolt bridge runs an existing Amp
+ * library in the same process.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c7_generality -- --test-threads=1
- *   ./target/debug/run_php php/tests/c7_generality.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/generality.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -28,7 +27,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-/** 1) The plain, non-Consumer app runs on the mechanism, concurrently, no await. */
+/** 1) The plain app runs on the mechanism, concurrently, no await. */
 $app = plain_app_demo();
 $assert($app['sources'] === 4, 'the plain app processed all four sources');
 $assert($app['total_len'] === 19, 'it aggregated the results (alpha+beta+gamma+delta = 19)');

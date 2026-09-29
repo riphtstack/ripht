@@ -5,22 +5,20 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * CONFIG RESOLUTION — a plain PHP app on ripht-php, NOT Consumer and NOT a framework. It
- * is the generality proof for the config model: a CONSUMER-SIDE resolver (the closures
- * below) layers `defaults < files < per-env < envVars < secrets`, does `${VAR}`
+ * CONFIG RESOLUTION — a plain PHP app on ripht-php. It is the generality proof for the
+ * config model: a CONSUMER-SIDE resolver (the functions below) layers `defaults < files < per-env < envVars < secrets`, does `${VAR}`
  * interpolation, and key-sorts the result into a deterministic snapshot. That snapshot is
  * handed to the Runtime as `configSnapshot`, and the secret-tagged keys as `secretKeys`.
  * The comproot types the snapshot into an `AppSettings`, `$main` unwraps it via
  * `AppSettings::of($ctx)`, and `Ripht\Config\Redact` masks a secret before a log line.
  *
- * The resolver lives HERE, in the app, on purpose: config resolution is the deferred
- * `ripht-config` library's job (rule-of-3 — the machinery lands once a third consumer
- * needs it). This example is the reference pattern AND its first consumer, proving the
- * `configSnapshot` + `secretKeys` seam is framework-agnostic.
+ * The resolver lives HERE, in the app: config resolution is the consumer's job, and this
+ * example is the reference pattern for the framework-agnostic `configSnapshot` +
+ * `secretKeys` seam.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/config_resolution.php
- *   composer -d php run example:config_resolution
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/config_resolution.php
+ *   composer run example:config_resolution
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -90,11 +88,9 @@ function config_resolution_demo(): array
 }
 
 /**
- * The consumer-side resolver — the pattern the future `ripht-config` library will own.
- * Layers `defaults < files < per-env < envVars < secrets`, interpolates `${VAR}` from the
+ * The consumer-side resolver. Layers `defaults < files < per-env < envVars < secrets`, interpolates `${VAR}` from the
  * env map, then key-sorts into a deterministic snapshot. Resolution is by top-level key,
- * the same scope `Ripht\Config\Redact` masks by; nested-shape config is a future
- * refinement, out of scope for this reference.
+ * the same scope `Ripht\Config\Redact` masks by; nested-shape config is not resolved.
  *
  * @param array<string, mixed> $env
  * @param array<string, mixed> $secrets

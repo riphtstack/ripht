@@ -5,15 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * REMOTE CALL — a cancellable request over the reactor, non-Consumer. `SocketTransport`
+ * REMOTE CALL — a cancellable request over the reactor. `SocketTransport`
  * connects, writes, and PARKS reading the response while other fibers run; the
  * ambient context's deadline aborts an in-flight read as an event (client-abort).
  * Proven against a LOCAL fixture TCP server (a forked process) — no live calls.
  * Straight-line, no async/await.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/remote_call.php
- *   composer -d php run example:remote_call
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/remote_call.php
+ *   composer run example:remote_call
  */
 
 require __DIR__ . '/../vendor/autoload.php';

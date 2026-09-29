@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C27 — the fan-out methods fail loud outside a scheduled fiber. `parallel` and
+ * The fan-out methods fail loud outside a scheduled fiber. `parallel` and
  * `parallelProcess` both suspend the calling fiber until their works settle, so with no
  * current fiber there is nothing to suspend and nothing would ever fill the results. Each
  * must throw `LogicException` rather than hand back a list of never-filled `null`s typed
@@ -13,9 +13,8 @@ declare(strict_types=1);
  * captured inside `Runtime::run` and called after `run` returns, when the root fiber has
  * finished and the caller is back on the main stack.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c27_parallel_guard -- --test-threads=1
- *   ./target/debug/run_php php/tests/c27_parallel_guard.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/parallel_guard.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

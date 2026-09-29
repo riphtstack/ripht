@@ -10,7 +10,7 @@ namespace Ripht\Tests\Runner;
  *
  * `Report` reads the JSON report a stage script prints last and requires `ok === true`.
  * `Marker` is the example contract: stdout contains the example's result marker.
- * `StdStreaming` reproduces the C17 gate: the stdout sentinels and report, plus the
+ * `StdStreaming` is the std-streaming gate: the stdout sentinels and report, plus the
  * 256 KiB `i % 251` payload framed on stderr and compared byte-exact.
  */
 enum Check
@@ -19,17 +19,17 @@ enum Check
     case Marker;
     case StdStreaming;
 
-    private const string STDIN_INPUT = 'C17-STDIN-INPUT-bytes';
-    private const string ERR_BEGIN = "C17-ERR-BEGIN\n";
-    private const string ERR_END = "\nC17-ERR-END";
+    private const string STDIN_INPUT = 'STD-STDIN-INPUT-bytes';
+    private const string ERR_BEGIN = "STD-ERR-BEGIN\n";
+    private const string ERR_END = "\nSTD-ERR-END";
     private const int PAYLOAD_LEN = 262144;
     private const int STDERR_HOLD_MS = 150;
 
     /** @var list<string> */
     private const array STDOUT_SENTINELS = [
-        'C17-STDOUT-MARKER;',
-        'C17-STDIN-OK',
-        'C17-BACKPRESSURE-PARKED',
+        'STD-STDOUT-MARKER;',
+        'STD-STDIN-OK',
+        'STD-BACKPRESSURE-PARKED',
     ];
 
     /** Bytes written to the child's stdin before it is closed. */

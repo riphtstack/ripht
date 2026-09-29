@@ -5,15 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * SUPERVISION — the 4-case Completion + cancel-as-event, non-Consumer. A batch runs
+ * SUPERVISION — the 4-case Completion + cancel-as-event. A batch runs
  * under a deadline: the slow work is cancelled (Cancelled(Deadline)); a throwing
  * work becomes Threw and cancels its live siblings (Cancelled(SiblingFault)); an
  * onReap hook runs on every path for cleanup. This is how a consumer branches the
  * raw Completion — the mechanism catches, the consumer classifies. No async/await.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/supervision.php
- *   composer -d php run example:supervision
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/supervision.php
+ *   composer run example:supervision
  */
 
 require __DIR__ . '/../vendor/autoload.php';

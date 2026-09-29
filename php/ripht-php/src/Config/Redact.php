@@ -11,15 +11,12 @@ namespace Ripht\Config;
  * side effects and reads nothing ambient — the same inputs always yield the same
  * output.
  *
- * This is the proven-ready forward hook for the `secretKeys` carry: a trace, a
- * teardown-fault report, or a config dump calls it just before the snapshot leaves
- * the process, so a secret-tagged value never lands in a log or a diagnostic. C2
- * ships the utility and the carry; the trace/egress call sites adopt it as they land
- * (Phase D `onTeardownFault`, any future config dump).
+ * A trace, a teardown-fault report, or a config dump calls it just before the
+ * snapshot leaves the process, so a secret-tagged value never lands in a log or a
+ * diagnostic.
  *
- * Redaction is by TOP-LEVEL key name only. Nested-path redaction (masking a secret
- * that lives inside a sub-array) is a deliberate future refinement, not built here —
- * the current manifest names top-level snapshot keys.
+ * Redaction is by TOP-LEVEL key name only: the manifest names top-level snapshot
+ * keys, and a secret nested inside a sub-array is not masked.
  */
 final class Redact
 {

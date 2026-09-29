@@ -10,9 +10,9 @@ use Ripht\Outcome\CancelCause;
 
 /**
  * The engine — the Swoole-style reactor on raw PHP Fibers, NO async/await. It
- * drives ready fibers, fires timers, and (from C2) parks fibers on reactor
- * handles. A fiber suspends INTERNALLY inside a primitive (`Time::sleep`, later
- * `Io`/`Cpu`); the caller writes straight-line code. Single carrier thread,
+ * drives ready fibers, fires timers, and parks fibers on reactor handles. A
+ * fiber suspends INTERNALLY inside a primitive (`Time::sleep`, `Io`, `Cpu`); the
+ * caller writes straight-line code. Single carrier thread,
  * cooperative — one fiber runs at a time (non-ZTS safe).
  *
  * `deterministic` mode replaces the real clock with a virtual one advanced to the
@@ -151,7 +151,7 @@ final class Scheduler
      * Park the running fiber until `$handle` is readable, then return. Arms the
      * reactor, records the park, and suspends — the loop resumes the fiber when the
      * poller reports readiness. Interruptible by construction: the resume happens
-     * through the scheduler, so C3's cancel-as-event only has to enqueue this fiber
+     * through the scheduler, so cancel-as-event only has to enqueue this fiber
      * early and disarm; the primitive above then observes the cancel on resume. No
      * poll loop, no busy-wait.
      */
@@ -408,13 +408,12 @@ final class Scheduler
                 $this->virtualNs = $wake;
             } else {
                 /**
-                 * INTERIM: a blind `usleep` bounded by the soonest timer/deadline.
-                 * Correct for the current event model — this branch is only reached
-                 * with no fd parked, and the loop does not yet consume process-events
-                 * (signal / child-exit / cross-fork notify), so there is nothing for a
-                 * kernel wait to interrupt it FOR. When the loop grows to react to
-                 * those, this must become a bounded reactor wait (a zero-fd
-                 * `poll(timeout)` or the reserved `ripht_reactor_wait` Unified-wait
+                 * A blind `usleep` bounded by the soonest timer/deadline. Correct
+                 * because this branch is reached only with no fd parked, and the loop
+                 * consumes no process-events (signal / child-exit / cross-fork
+                 * notify), so nothing can interrupt the wait. A loop that reacts to
+                 * process-events needs a bounded reactor wait here instead (a zero-fd
+                 * `poll(timeout)` or the reserved `ripht_reactor_wait` unified-wait
                  * native), so one kernel wait handles the timeout OR a lifecycle event.
                  */
                 $waitUs = intdiv($wake - $this->now(), 1_000);

@@ -3,13 +3,12 @@
 declare(strict_types=1);
 
 /**
- * C11 — `Ripht\Unwind`: a control-flow early return settles as `Completed`, not
+ * `Ripht\Unwind`: a control-flow early return settles as `Completed`, not
  * `Threw`, and a genuine throw is still `Threw` (the sanctioned signal did not
  * broaden the fault catch).
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c11_unwind -- --test-threads=1
- *   ./target/debug/run_php php/tests/c11_unwind.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/unwind.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

@@ -3,13 +3,14 @@
 declare(strict_types=1);
 
 /**
- * C18 (#2) — the general bidirectional duplex channel: a PERSISTENT PHP<->Rust channel
+ * The general bidirectional duplex channel: a PERSISTENT PHP<->Rust channel
  * over ONE reactor handle to a NAMED Rust endpoint, with TWO INDEPENDENT framed streams
  * (outbound commands + inbound events) multiplexed on the single-owner loop. Driven
- * against the sandbox `echo` test endpoint, which acks each command, steadily emits
- * events, can drain slowly, can emit-before-reading, and touches a cleanup marker on EOF.
+ * against the test host's `echo` endpoint (`tests/bin/test-host`), which acks each
+ * command, steadily emits events, can drain slowly, can emit-before-reading, and touches
+ * a cleanup marker on EOF.
  *
- * Seven proofs:
+ * Six proofs:
  *   A) emit->endpoint + endpoint->PHP — commands are acked, all events arrive in order,
  *      plus observable close (the endpoint sees EOF + writes its marker, the PHP hook fires).
  *   B) coalesce-latest drops stale — a fast blast over a slow endpoint collapses to the
@@ -22,9 +23,8 @@ declare(strict_types=1);
  *      delivered byte-exact by the non-blocking php_end (partial write + park + resume),
  *      while inbound events flow and a sibling ticker advances (no carrier stall).
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c18_duplex -- --test-threads=1
- *   ./target/debug/run_php php/tests/c18_duplex.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   tests/bin/test-host tests/duplex.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -43,7 +43,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 };
 
 /** A fresh, not-yet-existing marker path the endpoint will create on EOF. */
-$markerPath = static fn (): string => sys_get_temp_dir() . '/' . uniqid('ripht_c18_', true) . '.marker';
+$markerPath = static fn (): string => sys_get_temp_dir() . '/' . uniqid('ripht_duplex_', true) . '.marker';
 
 /**
  * Bounded cooperative wait: parks via Time::sleep until `$cond()` holds or the timeout.
@@ -286,7 +286,7 @@ $assert($wakeDelta <= 3, "E: the loop PARKED during idle (no busy-wake): {$wakeD
 
 /* ---- F) large single frame > SO_SNDBUF: park-and-resume, no carrier stall -------- */
 /**
- * The DEFINITIVE proof of the non-blocking php_end (I-2): ONE outbound frame far larger
+ * The DEFINITIVE proof of the non-blocking php_end: ONE outbound frame far larger
  * than the AF_UNIX socketpair's combined send+receive buffer (1 MiB — the macOS
  * socketpair buffer is a few KiB, Linux's default is ~208 KiB each way, so 1 MiB cannot
  * fit either). The single-owner loop's one-step `fdWrite` therefore CANNOT complete the
@@ -299,7 +299,7 @@ $assert($wakeDelta <= 3, "E: the loop PARKED during idle (no busy-wake): {$wakeD
  *     inbound events keep arriving and a sibling ticker keeps advancing the whole time.
  * The endpoint drains SLOWLY (4 KiB/cycle with a per-cycle sleep) and interleaves 20
  * inbound events, exactly the "concurrent reader draining while the writer parks" shape
- * of the c17 backpressure test. Asserts the megabyte arrives BYTE-EXACT (the endpoint
+ * of the std_streaming backpressure test. Asserts the megabyte arrives BYTE-EXACT (the endpoint
  * acks the full body back), that inbound flowed while outbound was backed up, and that a
  * concurrent ticker advanced before the frame finished — the no-carrier-stall proof.
  */

@@ -5,15 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * INTEROP — the OPT-IN Revolt bridge, non-Consumer. `Ripht\Interop\Revolt::run`
+ * INTEROP — the OPT-IN Revolt bridge. `Ripht\Interop\Revolt::run`
  * runs an existing Amp / React (Revolt) coroutine to completion inside a ripht
  * process, so a ripht app can consume an Amp library. This is NOT the app surface
  * (the bridge runs Amp on Revolt's own loop, not unified with the ripht reactor —
  * see the class docblock). Use ripht's own primitives for ripht-native work.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/interop.php
- *   composer -d php run example:interop
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/interop.php
+ *   composer run example:interop
  */
 
 require __DIR__ . '/../vendor/autoload.php';

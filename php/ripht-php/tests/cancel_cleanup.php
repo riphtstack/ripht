@@ -3,19 +3,18 @@
 declare(strict_types=1);
 
 /**
- * C8 — cancel-cleanup + deadline-cancellable connect (S2 "Fixed Findings"). Two
- * resiliency guarantees the reactor owes when a deadline fires mid-flight:
- *   I1) a runProcess whose child is still working when the deadline fires settles
- *       Cancelled(Deadline) promptly, and the child is SIGKILLed + reaped (no
- *       leaked fd, no zombie, no child left running for its full far-side sleep).
- *   I4) a Net::connect / SocketTransport::request to a BLACK-HOLE address whose
- *       connect never completes releases on the context deadline as
- *       Cancelled(Deadline) in well under a second — the connect is parked on
- *       writability and is cancel-aware.
+ * Cancel-cleanup + deadline-cancellable connect. Two resiliency guarantees the
+ * reactor owes when a deadline fires mid-flight:
+ *   1) a runProcess whose child is still working when the deadline fires settles
+ *      Cancelled(Deadline) promptly, and the child is SIGKILLed + reaped (no
+ *      leaked fd, no zombie, no child left running for its full far-side sleep).
+ *   2) a Net::connect / SocketTransport::request to a BLACK-HOLE address whose
+ *      connect never completes releases on the context deadline as
+ *      Cancelled(Deadline) in well under a second — the connect is parked on
+ *      writability and is cancel-aware.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c8_cancel_cleanup -- --test-threads=1
- *   ./target/debug/run_php php/tests/c8_cancel_cleanup.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/cancel_cleanup.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -36,11 +35,11 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 };
 
 /**
- * I1) runProcess under a deadline that fires mid-work: prompt Cancelled(Deadline),
- *     child killed + reaped. The far-side unit sleeps 3s; the 150ms deadline fires
- *     first, and the parent's cancel-cleanup SIGKILLs and waits the child.
+ * 1) runProcess under a deadline that fires mid-work: prompt Cancelled(Deadline),
+ *    child killed + reaped. The far-side unit sleeps 3s; the 150ms deadline fires
+ *    first, and the parent's cancel-cleanup SIGKILLs and waits the child.
  */
-$pidFile = tempnam(sys_get_temp_dir(), 'ripht_c8_pid_');
+$pidFile = tempnam(sys_get_temp_dir(), 'ripht_cancel_cleanup_pid_');
 if ($pidFile === false) {
     fwrite(STDERR, "could not create pid file\n");
     exit(1);
@@ -77,9 +76,9 @@ $assert(
 );
 
 /**
- * I4) A connect to a non-routable black-hole address never completes; the 30ms
- *     deadline releases the writable park as Cancelled(Deadline), well under a
- *     second (not the multi-second TCP connect timeout).
+ * 2) A connect to a non-routable black-hole address never completes; the 30ms
+ *    deadline releases the writable park as Cancelled(Deadline), well under a
+ *    second (not the multi-second TCP connect timeout).
  */
 $t1 = hrtime(true);
 $connect = new Runtime()->run(static fn (Context $c): array => $c->withDeadline(0.03)->parallel([

@@ -5,15 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * A PLAIN PHP app on ripht-php — NOT Consumer. There is no Unit, no outcome model,
- * no Frame, no finish anywhere here: just the general mechanism. It fetches several
+ * A PLAIN PHP app on ripht-php. There is no outcome model or consumer layer
+ * anywhere here: just the general mechanism. It fetches several
  * sources concurrently (I/O latency parks the fiber; others run), CPU-processes each
  * OFF the carrier thread, and aggregates — straight-line, no async/await. This is
  * the generality proof: any PHP app gets Swoole-style transparent scheduling.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/plain_app.php
- *   composer -d php run example
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/plain_app.php
+ *   composer run example
  */
 
 require __DIR__ . '/../vendor/autoload.php';

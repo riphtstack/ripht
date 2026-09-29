@@ -3,13 +3,14 @@
 declare(strict_types=1);
 
 /**
- * C13b — the operation fingerprint fails closed. With no secret installed in the host,
+ * The operation fingerprint fails closed. With no secret installed in the host,
  * verify refuses `SecretUnavailable`, mint throws, and rehydrate refuses
- * `fingerprint_unavailable`. There is no default-secret fallback. The wire is c13's
- * shared fixture body; with no secret nothing can mint, so its `fp` is a well-formed
+ * `fingerprint_unavailable`. There is no default-secret fallback. The wire is the
+ * shared fixture body fingerprint.php verifies; with no secret nothing can mint, so its `fp` is a well-formed
  * placeholder that verify never reaches.
  *
- * Run: test-host php/tests/c13b_fingerprint_fail_closed.php --no-fp-secret
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   tests/bin/test-host tests/fingerprint_fail_closed.php --no-fp-secret
  */
 
 require __DIR__ . '/../vendor/autoload.php';

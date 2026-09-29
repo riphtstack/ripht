@@ -52,7 +52,7 @@ final class ForkCore
      *
      * `secret_keys` rides beside `config_snapshot` as egress/redaction metadata; it has no
      * far-side reader here and is not fed to the comproot (it is not a `ReproducingFacts`
-     * field) — it is carried so a fork child's future traces can redact.
+     * field) — it is carried so a fork child's traces can redact.
      *
      * @param array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init
      */

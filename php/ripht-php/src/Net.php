@@ -31,9 +31,8 @@ final class Net
      * context deadline that fires while the connect is in flight releases the
      * writable park as a `CancelSignal`, so a black-holed connect settles
      * `Cancelled` on the deadline instead of hanging. A refused connection surfaces
-     * as a `ReactorFault` → `HostFault`; classifying connect-refused as its own
-     * outcome (distinct from a mid-stream reactor fault) is a possible later
-     * refinement.
+     * as a `ReactorFault` → `HostFault`, the same outcome as a mid-stream reactor
+     * fault.
      *
      * On any failure before the connection is established, the half-open handle is
      * closed here before the signal/fault propagates — the caller never received it

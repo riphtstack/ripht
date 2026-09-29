@@ -16,11 +16,11 @@ use Ripht\Native\Fingerprint;
  * reference. It reflects the constructor arguments BY NAME (so rehydration is
  * order-independent), stamps the schema version, mints an identity (the object's
  * own if it is `IdentityKeyed`, else a hash of class + args — always ⟂ outcome),
- * and records any declared required capabilities. It knows nothing about Units,
- * outcomes, or any framework concept; it is general.
+ * and records any declared required capabilities. It knows nothing about
+ * outcomes or the consumer's types; it is general.
  *
  * The produced shape: `{v, class, args, id, caps, fp}`. `fp` is the operation
- * fingerprint — a per-message MAC (P4 #7) over the canonical `{v, class, args, id,
+ * fingerprint — a per-message MAC over the canonical `{v, class, args, id,
  * caps}` body, minted by the Rust native so a wire that was forged, tampered with, or
  * replayed with attacker-chosen args is rejected at rehydration. `Registry::rehydrate`
  * is the far-side inverse: it verifies `fp` FIRST, then applies the allowlist.
@@ -43,8 +43,8 @@ final class Wire
          * SET — independent of the order `requiredCapabilities()` returns. The order MUST
          * be established here, at mint: {@see canonicalBody}'s recursive `ksort` sorts by
          * KEY only, which is a no-op on a list's values, so a value sort here is what makes
-         * the MAC body stable. The wire `caps` stays `list<string>` — the MAC body shape
-         * is unmoved; only its typed API source (`list<Capability>`) changed.
+         * the MAC body stable. The wire `caps` is `list<string>`; its typed API source is
+         * `list<Capability>`.
          */
         $caps = [];
         if ($value instanceof HasCapabilities) {

@@ -29,8 +29,8 @@ use Ripht\Registry;
  * field: it names the config keys whose values are secret, so an egress/redaction step
  * ({@see \Ripht\Config\Redact}) can mask them before a trace or dump leaves the process.
  * The comproot never reads it — it is absent from `ReproducingFacts` — so it is threaded
- * onto the context and crossed beside `config_snapshot` in the fork init frame purely so
- * a fork child's future traces can redact too.
+ * onto the context and crossed beside `config_snapshot` in the fork init frame so a
+ * fork child's traces can redact too.
  *
  * `onTeardownFault` is the DUAL of `onScopeDerived`: a Runtime-level diagnostic sink,
  * wired here and threaded onto the root context (inherited immutably down the whole tree,

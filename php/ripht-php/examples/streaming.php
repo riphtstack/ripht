@@ -5,15 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * STREAMING — the Channel primitive, non-Consumer. A producer streams items into a
+ * STREAMING — the Channel primitive. A producer streams items into a
  * bounded channel; because the buffer is bounded it BACKPRESSURES the producer
  * (it parks until a consumer drains), so a fast producer can't outrun a slow
  * consumer or blow memory. Then `select` fans in across two channels, taking from
  * whichever is ready and dropping each as it closes. Straight-line, no async/await.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/streaming.php
- *   composer -d php run example:streaming
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/streaming.php
+ *   composer run example:streaming
  */
 
 require __DIR__ . '/../vendor/autoload.php';

@@ -3,14 +3,15 @@
 declare(strict_types=1);
 
 /**
- * C13 — the operation fingerprint (P4 #7): a per-message MAC on a projected wire that
+ * The operation fingerprint: a per-message MAC on a projected wire that
  * hardens the crossing against FORGE, TAMPER, and REPLAY-with-different-args, on top of
  * the Registry allowlist. Every hostile case must REFUSE at `Registry::rehydrate`
  * before a single object is constructed; an untampered wire rehydrates. The secret is
  * installed by the host and never appears in the environment. The fail-closed half (no
- * secret installed at all) is c13b, on the same wire fixture.
+ * secret installed at all) is fingerprint_fail_closed.php, on the same wire fixture.
  *
- * Run: test-host php/tests/c13_fingerprint.php
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/fingerprint.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -57,7 +58,7 @@ $registry->declare(CappedDoc::class, [FileCapability::Read]);
 $wire = Wire::project(FingerprintWire::doc());
 $assert(
     Wire::canonicalBody($wire) === Wire::canonicalBody(FingerprintWire::body()),
-    'fixture: the projected wire body is exactly the shared fixture body c13b refuses',
+    'fixture: the projected wire body is exactly the shared fixture body fingerprint_fail_closed refuses',
 );
 $rebuilt = $registry->rehydrate($wire);
 $assert(
@@ -100,9 +101,9 @@ $tamperedCaps['caps'] = [
 $assert($refusedWith($registry->rehydrate($tamperedCaps), 'fingerprint_invalid'), 'tamper: escalated caps are Refused(fingerprint_invalid)');
 
 /**
- * REPLAY-WITH-DIFFERENT-ARGS — the threat that killed schema-only gating. Take a legit
+ * REPLAY-WITH-DIFFERENT-ARGS — the threat schema-only gating cannot stop. Take a legit
  * wire's fp verbatim, swap its args for attacker-chosen values, resubmit. The MAC binds
- * fp to the args, so the recomputed canon no longer matches → Refused, never constructed.
+ * fp to the args, so the recomputed canon does not match → Refused, never constructed.
  */
 $replay = $wire;
 $replay['args'] = ['title' => 'attacker-chosen', 'tags' => ['pwned']];

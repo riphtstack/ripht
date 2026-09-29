@@ -38,9 +38,8 @@ final class ProcessCodec
      * in-process path ({@see Context::crossInProcess}) round-trips it through {@see Frame}.
      *
      * `secret_keys` rides BESIDE `config_snapshot`: it is egress/redaction metadata a
-     * child's future traces mask by, NEVER a fact the comproot reads (it is absent from
-     * `ReproducingFacts`). It has no active far-side reader yet — it is carried so a fork
-     * child can redact later.
+     * child's traces mask by, NEVER a fact the comproot reads (it is absent from
+     * `ReproducingFacts`).
      *
      * @param array<string, mixed> $configSnapshot
      * @param list<string> $secretKeys

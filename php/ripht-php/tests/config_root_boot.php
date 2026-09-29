@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C1 — config root-boot wiring. `Runtime::run` now makes the ROOT mirror a fork child: a
+ * Config root-boot wiring. `Runtime::run` makes the ROOT mirror a fork child: a
  * comproot on the Runtime is invoked at boot to build a base `Env`, and `$main` runs under
  * a scope carrying it. The base `Env` is built from `ReproducingFacts` assembled by the ONE
  * shared `FactsBuilder` — the same builder a fork crossing uses — so root facts and fork
@@ -18,9 +18,8 @@ declare(strict_types=1);
  *    root boot and at a fork crossing (deterministic in-process mode), proving the single
  *    FactsBuilder is the determinism enforcer.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c15_config_root_boot -- --test-threads=1
- *   ./target/debug/run_php php/tests/c15_config_root_boot.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/config_root_boot.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

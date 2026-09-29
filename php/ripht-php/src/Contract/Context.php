@@ -110,9 +110,8 @@ interface Context
      * unobserved (no inherited sink) — the zero-cost-when-unobserved property that keeps
      * this a single opt-in channel, not a hook zoo.
      *
-     * This is coroutine-scoped: a live `Channel` cannot cross a worker process, so a
-     * work reporting upward works within coroutines today; a work running in a separate
-     * worker process reporting up is a later transport hop.
+     * This is coroutine-scoped: a live `Channel` cannot cross a worker process, so
+     * only a work in this process reports upward.
      */
     public function report(mixed $body): void;
 

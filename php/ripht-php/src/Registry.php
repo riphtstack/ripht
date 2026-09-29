@@ -27,8 +27,8 @@ final class Registry
     private array $granted = [];
 
     /**
-     * Allow `$class` to be rehydrated here, granting it `$grantedCaps`. (`declare`
-     * is the ratified name; PHP 8 accepts a keyword as a method name.)
+     * Allow `$class` to be rehydrated here, granting it `$grantedCaps`. (PHP 8
+     * accepts the keyword `declare` as a method name.)
      *
      * @param class-string      $class
      * @param list<Capability>  $grantedCaps

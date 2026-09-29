@@ -3,14 +3,13 @@
 declare(strict_types=1);
 
 /**
- * C5 — the Wire/Registry projection carrier. Any Projectable projects to an inert
+ * The Wire/Registry projection carrier. Any Projectable projects to an inert
  * versioned value, crosses a REAL process boundary (pcntl fork + socket pair), and
  * rehydrates-or-refuses on the far side; identity survives. Gating (undeclared /
  * ungranted / version-skew) is refusal-as-value, never a throw.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c5_carrier -- --test-threads=1
- *   ./target/debug/run_php php/tests/c5_carrier.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/carrier.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -92,7 +91,7 @@ $assert($undeclared instanceof Refused && $undeclared->reason === 'undeclared', 
 /** 3) Ungranted capability → Refused; grant it → rehydrates. */
 $secretWire = Wire::project(new Secret('s3cr3t'));
 $ungrantedRegistry = new Registry();
-/** Declared, but 'db' not granted. */
+/** Declared, but FileCapability::Read not granted. */
 $ungrantedRegistry->declare(Secret::class);
 $ungranted = $ungrantedRegistry->rehydrate($secretWire);
 $assert($ungranted instanceof Refused && $ungranted->reason === 'ungranted', 'an ungranted capability is Refused(ungranted)');
@@ -105,7 +104,7 @@ $assert($granted instanceof Secret && $granted->value === 's3cr3t', 'granting th
  * 4) Version skew → Refused. The fingerprint is verified BEFORE the version gate, so a
  *    version-skewed wire must still carry a VALID fp for its own (skewed) body to reach
  *    the version check — re-mint over the v=999 body. (A skewed body with a stale fp is
- *    tampering and refuses as `fingerprint_invalid`, covered by c13.)
+ *    tampering and refuses as `fingerprint_invalid`, covered by fingerprint.php.)
  */
 $skewed = $wire;
 $skewed['v'] = 999;

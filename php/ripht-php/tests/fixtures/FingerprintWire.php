@@ -5,9 +5,9 @@ declare(strict_types=1);
 namespace Ripht\Fixtures;
 
 /**
- * The one wire fixture the fingerprint stages share. c13 projects {@see doc()} under an
- * installed secret and proves the minted wire's body is exactly {@see body()}; c13b runs
- * with no secret, where nothing can be minted, so it takes {@see unminted()} — the same
+ * The one wire fixture the fingerprint stages share. fingerprint.php projects {@see doc()}
+ * under an installed secret and proves the minted wire's body is exactly {@see body()};
+ * fingerprint_fail_closed.php runs with no secret, where nothing can be minted, so it takes {@see unminted()} — the same
  * body under a well-formed placeholder `fp`. With no secret, verify refuses before the
  * `fp` bytes are ever compared, so the placeholder never decides an assertion.
  */

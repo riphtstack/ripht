@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * CARRIED SCOPE — explicit, hierarchical dependency binding by context, non-Consumer.
+ * CARRIED SCOPE — explicit, hierarchical dependency binding by context.
  * A composition root derives a base scope that CARRIES a consumer-owned `GreetEnv`;
  * a child subtree derives its own scope carrying an overriding `GreetEnv` for itself
  * only (the base is untouched). Work is dispatched by binding the typed `Greeter`
@@ -13,9 +13,9 @@ namespace Ripht\Examples;
  * needs — the unit body only ever touches its own typed field, never the carrier.
  * No service locator, no ambient `get()`. Straight-line, no async/await.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/capabilities.php
- *   composer -d php run example:capabilities
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/capabilities.php
+ *   composer run example:capabilities
  */
 
 require __DIR__ . '/../vendor/autoload.php';

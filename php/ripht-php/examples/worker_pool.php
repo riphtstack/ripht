@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * WORKER POOL — cross-process work, non-Consumer. Several `Runnable` jobs run in REAL
+ * WORKER POOL — cross-process work. Several `Runnable` jobs run in REAL
  * FRESH SIBLING PROCESSES (CPU/fault isolation, no parent heap). Each is gated by the
  * far allowlist the comproot rebuilds (an undeclared job is Refused, never run), and
  * the comproot — re-located by class-string in every child — DERIVES the far scope by
@@ -14,9 +14,9 @@ namespace Ripht\Examples;
  * dependency from the far scope's `WorkerEnv` at dispatch. Results come back as
  * `Completion`s to classify. Straight-line, no async/await.
  *
- * Run (from the ripht-php crate root):
- *   ./target/debug/run_php php/examples/worker_pool.php
- *   composer -d php run example:worker_pool
+ * Run (from php/ripht-php):
+ *   bin/ripht run examples/worker_pool.php
+ *   composer run example:worker_pool
  */
 
 require __DIR__ . '/../vendor/autoload.php';

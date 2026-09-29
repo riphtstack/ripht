@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C19 — `Threw` carries captured `file:line` backtrace frames, taken AT THE CATCH, and those
+ * `Threw` carries captured `file:line` backtrace frames, taken AT THE CATCH, and those
  * frames cross a far-side crossing. Frames are RAW data for the consumer's fault classifier/
  * trace, never a classified fault, and the mechanism never redacts them (consumer-egress, the
  * same axis as `Threw.message`). Frames are STRUCTURE-ONLY — `{file, line, function}`, no
@@ -15,14 +15,14 @@ declare(strict_types=1);
  *    → `ForkCore` → the far unit throws) returns a `Threw` still carrying frames captured
  *    far-side; and the v7 reply codec (`encodeCompletion`→`decodeReply`) round-trips frames
  *    verbatim — the honest encode/decode proof (the deterministic path codecs the INIT, not
- *    the reply, so the reply wire is proven directly here, and end-to-end by c55's real spawn).
+ *    the reply, so the reply wire is proven directly here, and end-to-end by runprocess.php's
+ *    real spawn).
  *  - DEPTH CAP: a deep recursive throw is truncated to `Threw::MAX_FRAMES`.
  *  - `err()` INTACT: still `Class: message`, no frames leaked in.
- *  - BACK-COMPAT: a `Threw` built with no frames arg has `frames === []` and still works.
+ *  - NO FRAMES: a `Threw` built with no frames arg has `frames === []` and still works.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c19_threw_trace -- --test-threads=1
- *   ./target/debug/run_php php/tests/c19_threw_trace.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/threw_trace.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -59,7 +59,7 @@ $local = Runtime::deterministic()->run(static function (Context $c): Completion 
 $assert($local instanceof Threw, 'a local throw settles as Threw');
 $assert($local instanceof Threw && $local->frames !== [], 'a local Threw carries non-empty frames');
 $assert(
-    $local instanceof Threw && basename($local->frames[0]['file']) === 'c19_threw_trace.php',
+    $local instanceof Threw && basename($local->frames[0]['file']) === 'threw_trace.php',
     'frames[0] is the real throw-site file (this test script)',
 );
 $assert($local instanceof Threw && $local->frames[0]['line'] > 0, 'frames[0] carries a plausible throw-site line');
@@ -91,7 +91,7 @@ $assert(
 /**
  * 2b) CROSSES THE WIRE (reply codec): the v7 reply body serializes frames OUT and rehydrates
  *     them IN verbatim. The deterministic path above round-trips the INIT frame, not the reply,
- *     so the reply wire is proven directly here; c55's real spawn proves it end-to-end.
+ *     so the reply wire is proven directly here; runprocess.php's real spawn proves it end-to-end.
  */
 $origin = new Threw(
     'RuntimeException',
@@ -163,8 +163,8 @@ $assert(
 );
 
 /**
- * 5) BACK-COMPAT: a `Threw` built with no frames arg (the two existing positional sites' shape)
- *    has `frames === []` and every reader still works.
+ * 5) NO FRAMES: a `Threw` built with no frames arg has `frames === []` and every reader
+ *    still works.
  */
 $empty = new Threw('LogicException', 'no-frames');
 $assert($empty->frames === [], 'a Threw built with no frames arg has frames === []');

@@ -1,9 +1,24 @@
 # The `ripht_*` native contract (the floor)
 
 The stable native surface ripht-php's PHP adapters (`Ripht\Native\*`) call. **Consumers never call
-these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering). Contract-first: the sandbox host
-(`ripht-php-host`) registers this set today; the ripht session's P1 registers the same set inside
-`ripht` later, and the host is swapped out with zero change to the PHP library.
+these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering).
+
+**Where the floor lives.** The 22 natives register inside `ripht` through `RuntimeFloorExtension`
+(extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:41-74`),
+compiled only with the `native-functions` feature on Linux and macOS (`crates/ripht/src/extension/mod.rs:45-49`).
+A binary opts in by adding it to its extension set and entering `EngineProcess::enter` first in `main`
+(`floor/process.rs:61-79`). Two host shapes do:
+
+- **`ripht run`** — the CLI (`crates/ripht-cli/src/main.rs:436-454`, set built in `engine.rs:13-18`):
+  SAPI name `cli`, an ephemeral fingerprint secret, and the script's Composer autoload as fork boot
+  (`run.rs:57`, `:80-85`). On Windows the floor is absent and `ripht run` runs without it (`main.rs:456-459`).
+- **A serve worker built on `run_application_worker_in`** (`crates/ripht/src/serve.rs:256-301`): SAPI name
+  `embed`, the floor reset after every request (§ fd-readiness reactor). The host sets the fork boot and
+  secret on the `EngineProcess` before calling it (`serve.rs:246`). No shipped binary calls it yet; its
+  proof is `crates/ripht/tests/engine_floor_serve.rs`.
+
+The stage suite also runs under `crates/ripht-php-test-host` (floor + a test-only `echo` endpoint; test
+policy, never shipped). `composer test` (`tests/run.php`) routes each stage to one of the two binaries.
 
 Every function returns an associative value: a success shape (`{ok:true, …}`) or a refusal VALUE
 (`{protocol, kind:'refused', reason}` — note: NO `ok` key), never a PHP exception across the boundary.
@@ -12,7 +27,8 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
 
 ## fd-readiness reactor (opaque int handles — never a raw fd to PHP)
 
-- `ripht_fd_open(): {ok}` — open the thread-local poller (idempotent).
+- `ripht_fd_open(): {ok}` — open the process-global poller (idempotent; one process-wide
+  `Mutex<Option<Reactor>>`, `floor/reactor.rs:10-16`, `:45`).
 - `ripht_fd_socketpair(): {ok, read, write}` — mint a socketpair; opaque int handles.
 - `ripht_fd_arm(int handle, bool readable, bool writable): {ok}` — level-triggered interest.
 - `ripht_fd_disarm(int handle): {ok}` — remove interest (keep the fd).
@@ -21,6 +37,12 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
   `ripht_fd_read` returns AT MOST `READ_CAP` (1 MiB) bytes whatever `max` is — a short read, like `read(2)`;
   a caller that needs N bytes loops. `max` bounds the reply, never the allocation.
 - `ripht_fd_close(int handle): {ok}`.
+- **Handles are request-scoped.** The floor's reset (`floor/reactor.rs:118-137`) closes every handle and
+  restores the std fds' original flags; the id counter survives it, so an id held before a reset answers
+  `unknown_handle` afterwards and is never reused (`:24-29`). The reset runs at `EngineProcess` shutdown
+  or drop (`floor/process.rs:147-152`), when a fork child's boot PHP returns (`floor/fork.rs:326`), and in a serve
+  worker after EVERY request — fatal, timeout, and abort included — before the host hears the request is
+  done (`crates/ripht-php-worker/src/worker.rs:367`, `:387`; hook set at `serve.rs:298`).
 
 ## CPU / blocking offload
 
@@ -29,7 +51,7 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
   CPU/blocking work runs OFF the carrier thread; the reactor stays live. (A sibling-PROCESS offload path
   is a reserved extension.)
 
-## std streaming (`ripht_std_stream`) — #9, IMPLEMENTED in the sandbox
+## std streaming (`ripht_std_stream`)
 
 Standard input/output/error as opaque reactor handles, so `Io::read`/`Io::write`/`Io::writeAll`
 work over stdin/stdout/stderr non-blocking and backpressured — the same treatment a socketpair or
@@ -41,29 +63,48 @@ work over stdin/stdout/stderr non-blocking and backpressured — the same treatm
   normal PHP output/echo), sets the DUP **non-blocking** (`O_NONBLOCK`) and `CLOEXEC` like every other
   handle, and registers it as an ordinary reactor handle. `ripht_fd_arm`/`poll`/`read`/`write`/`close`
   all apply to the returned handle exactly as to a socketpair end.
-- **Two implementation facts a caller must know.** (1) The reactor writes a std handle with `write`,
+- **Three implementation facts a caller must know.** (1) The reactor writes a std handle with `write`,
   not `send`: a pipe/tty returns `ENOTSOCK` from `send`. SIGPIPE on that path is guarded by the host
   ignoring SIGPIPE process-wide (socket handles keep their per-send `MSG_NOSIGNAL` / `SO_NOSIGPIPE`).
-  (2) A `dup` shares
-  the open-file description, so the `O_NONBLOCK` set on the duplicate ALSO applies to the original
-  0/1/2 — benign in the sandbox (PHP echo is SAPI-captured, never written to fd 1) and on the real host
-  (the worker owns its private fd exclusively), but not a fd another consumer may still rely on blocking.
-  (3) Adoption is IRREVERSIBLE: closing the duplicate leaves `O_NONBLOCK` on the shared open-file
-  description as long as 0/1/2 reference it, so a std fd cannot be handed back blocking within the process
-  lifetime — adopt a std stream once, for good.
+  (2) A `dup` shares the open-file description, so the `O_NONBLOCK` set on the duplicate ALSO applies to
+  the original 0/1/2. Under `ripht run`, PHP's `echo` is written to fd 1 through Rust's stdout
+  (`crates/ripht/src/command.rs:381`, `:398-399`), so once `Std::out()` is adopted an `echo` into a full
+  pipe fails with `EAGAIN` and ends the run with an output error: a script that adopts stdout writes
+  through the handle. (3) Adoption is undone by the floor's reset, not by closing the handle: the first
+  adoption of each std fd records its original `F_GETFL` flags (`floor/reactor.rs:157-174`), and the reset
+  puts them back (`:136`, `:142-153`) — at `EngineProcess` shutdown, when a fork child's boot PHP returns,
+  and at every serve request end. **Limitation:** a process killed by a signal skips the reset, so the
+  shared description (a terminal, a parent's pipe) stays non-blocking. That includes a fork child's normal
+  exit, a self-`SIGKILL` after the reply is flushed (`src/Runtime/ForkChild.php:53`): a fork child that
+  adopts its inherited stdout or stderr leaves that description, shared with its parent, non-blocking.
 
-**Binding note — application stdout ≠ transport stdout (the one place #9 can silently corrupt the
-transport):** the SANDBOX (`ripht-php-host`) dups the PROCESS std fds, which proves the mechanism. But
-on the REAL host, **#9's stdout MUST bind to the worker's PRIVATE application-stdout fd, NEVER the v7
-framed-transport stdout** — the worker protocol puts framed RESPONSES on inherited stdout, so sharing
-that fd for application stdout would interleave app bytes into response frames (protocol breakage). The
-sandbox proves the mechanism; the real host (`crates/ripht`) does the private-fd binding. The PHP surface
-({@see \Ripht\Std}) is identical across both — only what Rust hands `ripht_std_stream(1)` differs.
-The SAME rule binds STDERR (`ripht_std_stream(2)`): on the real host it MUST bind to a PRIVATE
-application-stderr fd, NEVER the inherited process stderr that Rust panics / `eprintln!` / libc diagnostics
-write to — because adopting a fd makes its shared open-file description non-blocking (fact 2 above), and a
-non-blocking diagnostic stderr can `EAGAIN`-DROP a panic message exactly under the buffer pressure when it
-is needed most. Diagnostics never route through an adopted fd.
+**Binding note — application stdout ≠ transport stdout (the one place std streaming can silently corrupt
+the transport):** **`Std::out()` MUST bind to the worker's PRIVATE application-stdout fd, NEVER the v7
+framed-transport stdout** — the worker protocol puts framed RESPONSES on inherited stdout, so sharing that
+fd for application stdout would interleave app bytes into response frames (protocol breakage). The PHP
+surface ({@see \Ripht\Std}) is identical on every host — only what the process has on fd 0/1/2 differs.
+`ripht_std_stream` always duplicates the process's own fd 0/1/2 (`floor/reactor.rs:584-590`); each host
+makes that the right descriptor:
+
+| Host | fd 0 → `Std::in()` | fd 1 → `Std::out()` | fd 2 → `Std::err()` |
+|---|---|---|---|
+| `ripht run` | the process's stdin | the process's stdout (also PHP `echo`) | the process's stderr |
+| serve worker (`run_application_worker_in`) | **`/dev/null`**: reads EOF at once | the host's private application-stdout fd | the worker's inherited stderr |
+| fork child (`ripht_process_run`) | `/dev/null` | inherited from the parent | inherited from the parent |
+
+- **Serve worker, stdin.** Request frames arrive on the inherited stdin, but the worker moves them to a
+  `CLOEXEC` duplicate only its input thread reads, and fd 0 becomes `/dev/null` before PHP runs, as under
+  PHP-FPM (`crates/ripht-php-worker/src/worker.rs:512-555`). PHP's `STDIN` and `Std::in()` in a request
+  therefore see EOF, and a process a request spawns never inherits the request pipe.
+- **Serve worker, stdout.** Response frames move to a `CLOEXEC` duplicate of the inherited stdout, and the
+  host's private application-stdout descriptor is `dup2`'d onto fd 1 (`worker.rs:560-625`). `Std::out()`
+  therefore binds application stdout and never the frame transport, by construction.
+- **Fork child.** `stdin` is `/dev/null`; stdout and stderr are inherited (`floor/fork.rs:112-114`, `:133`).
+
+**STDERR is shared with diagnostics on every host:** no host has a private application-stderr fd.
+`ripht_std_stream(2)` duplicates the fd 2 that Rust panics, `eprintln!`, and libc write to, so while it is
+adopted a diagnostic written under pipe pressure can fail with `EAGAIN` and be dropped, until the reset
+restores the flags (`floor/reactor.rs:578-582`).
 
 ## process-events wait (cancellation/lifecycle AS EVENTS — no poll)
 
@@ -75,11 +116,12 @@ Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
 - `ripht_reactor_notify(string sender): {ok, status}` — cross-fork wake (coalescing).
 - `ripht_reactor_consume_work(waiter, token)` · `ripht_reactor_close(handle)`.
 
-## outbound network (needed for C6 Transport / jev / HTTP — pinned now, host-implemented at C6)
+## outbound network
 
 Local `ripht_fd_socketpair` covers IPC, but an outbound remote call needs a connected socket ON the
 reactor, and PHP never touches a raw fd — so the connect happens in Rust and returns an opaque reactor
 handle that behaves exactly like a socketpair handle (`ripht_fd_arm/poll/read/write/close` all apply).
+The `ripht` floor implements both natives (`floor/natives.rs:749`, `:783`).
 
 - `ripht_net_connect(string host, int port, bool tls): {ok, handle}` — start an outbound TCP connection in
   Rust (**non-blocking**: the socket is created, set non-blocking, and `connect` initiated accepting
@@ -92,25 +134,39 @@ handle that behaves exactly like a socketpair handle (`ripht_fd_arm/poll/read/wr
   writable event: `{ok:true}` once connected, or a refusal (`connect_failed: …`) on a failed connect. Call
   it AFTER the writable park, never before.
 
-The sandbox host implements both as of the Fixed-Findings round (non-blocking connect + SO_ERROR result);
-P1 provides the same in `ripht`. (A coarser one-shot `ripht_net_request` doing connect+send+recv in Rust —
-mirroring `ripht_offload_thread` — remains an optional future convenience; the connect-handle pair above is
-the general primitive that also serves streaming.)
+## Rust-owned forking (`ripht_process_run`)
 
-## Rust-owned forking (`ripht_process_run`) — P3, IMPLEMENTED in the sandbox (2026-09-27); crates/ripht binds to THIS
-
-Runs a `Runnable` in a REAL fresh sibling process. Unlike the retired `pcntl_fork` path (which
-copy-on-write-forked the running PHP heap), the child is a **fresh spawn with no parent heap** — so
-everything it needs is either RE-LOCATABLE (a named, autoloadable class-string) or crosses as
-projected DATA. Cross-platform: no `fork`.
+Runs a `Runnable` in a REAL fresh sibling process. The child is a **fresh spawn with no parent heap**
+(never a copy-on-write fork of the running PHP heap) — so everything it needs is either RE-LOCATABLE (a
+named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: the floor, and so
+`ripht_process_run`, exists on no other platform (`floor/mod.rs:22-23`). The spawn is Rust-owned, in
+`ripht` (`floor/fork.rs`).
 
 - `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
-  (`{protocol, kind:'refused', reason}`) on a spawn / current-exe failure. **The native takes NO payload
-  args and does NOT park.** RUST does exactly three things: mint an AF_UNIX socketpair, re-exec
+  (`{protocol, kind:'refused', reason}`): `fork_entry_unwired` when the binary never ran
+  `EngineProcess::enter`, `fork_boot_unavailable` when the host set no fork boot (`floor/fork.rs:117-124`),
+  or a preamble / spawn / current-exe failure. **The native takes NO payload
+  args and does NOT park.** RUST does exactly four things: mint an AF_UNIX socketpair, write the
+  Rust preamble frame to the parent end (below), re-exec
   `current_exe` in a child-mode (NOT `php <script>` — guarantees the identical static prefix + loaded
-  extensions, incl. any `EngineExtension`) with the child socket-end inherited (only the child-mode marker
-  + the fd NUMBER cross as env), and register the parent socket-end as an opaque reactor `handle`,
-  returning `{handle, pid}`.
+  extensions, incl. any `EngineExtension`) with the child socket-end inherited and `stdin` = `/dev/null`
+  (only the child-mode marker `RIPHT_FORK_CHILD=1` + the fd NUMBER `RIPHT_FORK_CHILD_FD` cross as env,
+  and the child strips both from its environment before anything else runs, `floor/fork.rs:305-315`), and
+  register the parent socket-end as an opaque reactor `handle`, returning `{handle, pid}`
+  (`floor/fork.rs:117-150`).
+- **The Rust preamble precedes PHP's init frame on the socketpair.** One frame `[u32-BE body_len]` whose body
+  is `b"RPF"`, version byte `1`, `[u32-BE len][autoload path]`, `[u32-BE len][secret]` (empty when no secret
+  is installed) (`floor/fork.rs:15-23`, `:159-177`). The child's Rust reads exactly that frame within 5 s and
+  not a byte more, so PHP's init frame that follows is left for PHP; a missing, truncated, over-long, or
+  unknown preamble ends the child with status 98 before the engine starts. Neither field ever enters
+  environ or argv.
+- **The fork boot is host policy.** The autoload path in the preamble is the one the host set with
+  `EngineProcess::fork_boot` (`floor/process.rs:81-105`); the child requires it and calls
+  `\Ripht\Runtime\ForkChild::main()` (`floor/fork.rs:474-517`). `ripht run` resolves it best-effort from
+  the script: the nearest Composer manifest from the script's directory upward, then that project's
+  `vendor/autoload.php` (`crates/ripht-cli/src/run.rs:105-120`). No manifest, an unreadable or unparseable
+  one, a missing autoload file, or a non-script action (`-r`, stdin) means no boot — the run continues, and
+  `ripht_process_run` refuses `fork_boot_unavailable`.
 - **PHP owns the protocol around that handle** (`Context::runProcess` via `Ripht\Native\Forking`): write
   the version-led init frame over `handle`, PARK the calling fiber on `handle` readable, read the reply
   frame, decode it to a `Completion`, and reap `pid`. The park reuses the fd-readiness reactor
@@ -121,15 +177,15 @@ projected DATA. Cross-platform: no `fork`.
 - **The `handle` is an ordinary reactor fd handle** — the SAME opaque handle a socketpair / `ripht_net_connect`
   returns, operated by the existing `ripht_fd_arm` / `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` /
   `ripht_fd_close` (no new handle-protocol natives; `ripht_process_run` is the only addition). **Its WAKE is
-  fd-READINESS (the I/O poller), NOT Process-Events — on BOTH the sandbox and `crates/ripht`** (confirmed
-  with ripht/P1). The child writes its reply → flushes → `_exit`, so the frame is READABLE on the parent
-  end slightly BEFORE the child exits; `parkOnReadable` wakes on "frame arrived" (data) OR "child died"
-  (EOF / read==0) in one primitive — covering the happy path AND crash-before-reply. An exit-wait
-  (`ProcessEventWait`) would be strictly worse (later, and can't distinguish frame-ready from not-yet-exited),
-  so it is NOT used to back the frame wake. Process-Events stays relevant only to a future ASYNC non-blocking
-  reap; today reaping is PHP-side `pcntl_waitpid` (a child that writes a valid frame then hangs pre-`_exit`
-  is a PHP-side `WNOHANG`-then-`SIGKILL` concern, not the native's). Rust owns spawn + fd-inheritance + the
-  handle; PHP owns the frame protocol + park + reap + locate/instantiate/rehydrate/invoke.
+  fd-READINESS (the I/O poller), NOT Process-Events.** The child writes its reply → flushes → `_exit`, so the
+  frame is READABLE on the parent end slightly BEFORE the child exits; `parkOnReadable` wakes on "frame
+  arrived" (data) OR "child died" (EOF / read==0) in one primitive — covering the happy path AND
+  crash-before-reply. An exit-wait (`ProcessEventWait`) would be strictly worse (later, and can't
+  distinguish frame-ready from not-yet-exited), so the frame wake never waits on it. Reaping is PHP-side
+  `pcntl_waitpid` (a child that writes a valid frame then hangs pre-`_exit` is a PHP-side
+  `WNOHANG`-then-`SIGKILL` concern, not the native's); Process-Events matters only to an asynchronous reap.
+  Rust owns spawn + fd-inheritance + the handle; PHP owns the frame protocol + park + reap +
+  locate/instantiate/rehydrate/invoke.
 - **Far-side allowlist source:** the child rebuilds its gating `Registry` by reading it off the comproot
   when the comproot also implements `Ripht\Contract\RegistryProvider::registry(): Registry` (a comproot
   without it → empty registry → every crossing `Refused`, a safe closed default). The parent's `Registry`
@@ -141,40 +197,49 @@ projected DATA. Cross-platform: no `fork`.
     `{protocol,kind:'refused',…}` shapes below are the BODY; the u32-BE length is the envelope.
   - **Version in BOTH directions + a lead handshake.** The parent's FIRST frame is version-led (like v7's
     `init`); a child on a mismatched `protocol` refuses fast before interpreting any wire. BOTH reply frame
-    kinds carry `protocol` (a reader must not need to know ok-vs-refused to read the version).
+    kinds carry `protocol` (a reader reads the version without first knowing ok vs refusal).
   - **Flush-before-hard-exit (child-boot step 6):** write reply → FLUSH the socket → `_exit()`. A buffered
     reply dropped by `_exit()` would leave the parent parked to its deadline. The parent treats socket EOF
     without a complete frame as a `HostFault` (child died pre-reply), never a hang.
   - **PARK THE FIBER, never block the thread (mandatory):** PHP parks the calling fiber on `handle`
     readable (via `parkOnReadable`), so the scheduler runs other PHP on the same thread while the child
-    runs, then resumes it when the reply frame arrives (c55 proves 5 ticker ticks complete during a far-side
-    unit). A thread-blocking impl would deadlock the scheduler and violate the occupancy state machine (the
-    park is what yields so no two PHP executions overlap on a thread). The Context DEADLINE cancels the park
-    (deadline-aware like every `parkOnReadable`); on cancel PHP `posix_kill`s + `pcntl_waitpid`s + closes the
-    handle (no zombie, no leaked fd). The native itself never parks — it returns `{handle, pid}` immediately.
+    runs, then resumes it when the reply frame arrives (the `runprocess` stage proves 5 ticker ticks
+    complete during a far-side unit). A thread-blocking impl would deadlock the scheduler and violate the
+    occupancy state machine (the park is what yields so no two PHP executions overlap on a thread). The
+    Context DEADLINE cancels the park (deadline-aware like every `parkOnReadable`); on cancel PHP
+    `posix_kill`s + `pcntl_waitpid`s + closes the handle (no zombie, no leaked fd). The native itself never
+    parks — it returns `{handle, pid}` immediately.
   - **The reproducing tier is NOT passed whole — the child derives the identical-by-construction fields
     LOCALLY** (`buildFingerprint` from its own runtime, `cwd`/`os`/`arch` inherited, `env` minus the
     fork-reserved vars); passing them would invite a parent/child mismatch. **INVARIANT:** these are
-    reproducing ONLY because they are immutable from root-boot onward (the `#8` seal) — an app that mutates
-    them after boot (`putenv()`, `chdir()`) diverges the child's fork-time base from the parent's boot-time
-    base and breaks determinism. The ONE exception is `config_snapshot`: host-materialized configuration
-    passed as data, because it is disk-read and NOT covered by that immutability (the child must never
-    re-read config from disk). It is **captured at the CALL SITE** (per-call, not once at process start — a
-    hot-reloaded/long-lived parent hands each child the snapshot current at its spawn; the child is
-    deterministic w.r.t. the snapshot it was handed), and must be a **serialized deterministic blob** (same
-    discipline as the wires — no live config object, no lazy disk callbacks). The child assembles
-    `ReproducingFacts` = locally-derived fields + the passed `config_snapshot`; it NEVER touches config on
-    disk.
+    reproducing ONLY because they are immutable from root-boot onward (the seal-after-boot rule) — an app
+    that mutates them after boot (`putenv()`, `chdir()`) diverges the child's fork-time base from the
+    parent's boot-time base and breaks determinism. The ONE exception is `config_snapshot`:
+    host-materialized configuration passed as data, because it is disk-read and NOT covered by that
+    immutability (the child must never re-read config from disk). It is **captured at the CALL SITE**
+    (per-call, not once at process start — a hot-reloaded/long-lived parent hands each child the snapshot
+    current at its spawn; the child is deterministic w.r.t. the snapshot it was handed), and must be a
+    **serialized deterministic blob** (same discipline as the wires — no live config object, no lazy disk
+    callbacks). The child assembles `ReproducingFacts` = locally-derived fields + the passed
+    `config_snapshot`; it NEVER touches config on disk.
   - **Refusal placement splits by when it is knowable** (both surface as `Refused` from `runProcess`, never
     an exception over the socket, never silent base): `crossesFork()` false on a NAMED `$cross` value →
     PARENT-SIDE fast-refuse in `runProcess` BEFORE the native spawns (no wasted process); a non-autoloadable
     / unlisted `Runnable` (or crossed override) class → CHILD-SIDE refusal frame (the allowlist lives in the
     Registry the comproot rebuilds via `RegistryProvider`, known only after the child's comproot runs).
 
+**Child-boot protocol, Rust part (`floor/fork.rs:305-361`):** strip the two env markers → read the preamble
+→ install the parent's endpoint table and the preamble's secret → start the engine (SAPI `cli`,
+`max_execution_time=0`) and ignore `SIGPIPE` → adopt the inherited socket as a reactor handle, passed to PHP
+as the request variable `RIPHT_FORK_CHILD_HANDLE` → `require_once <preamble autoload>;
+exit(\Ripht\Runtime\ForkChild::main());` → the floor reset, then exit with PHP's status. The last step runs
+only when `ForkChild::main()` returns without replying; after a reply it hard-exits by self-`SIGKILL`
+(`src/Runtime/ForkChild.php:53`).
+
 **Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):**
-0. open the inherited fd (from the env var), READ the parent's version-led init frame off the socket, and
-   verify `protocol` — a mismatch → refuse fast before interpreting any wire. The init frame carries
-   `autoload_path`, `comproot_class`, `config_snapshot`, `runnable_wire`, `crossed_wire`.
+0. read the handle Rust adopted from `RIPHT_FORK_CHILD_HANDLE`, READ the parent's version-led init frame
+   off the socket, and verify `protocol` — a mismatch → refuse fast before interpreting any wire. The init
+   frame carries `autoload_path`, `comproot_class`, `config_snapshot`, `runnable_wire`, `crossed_wire`.
 1. `require <autoload_path>` — a SPAWN INPUT (the child needs it before the comproot class can resolve),
    never a `HostFacts` field.
 2. resolve `comproot_class` (a `Ripht\Contract\Comproot` class-string) via the autoloader → instantiate.
@@ -182,13 +247,13 @@ projected DATA. Cross-platform: no `fork`.
    or non-`Projectable` class never autoloads → refusal frame). `null`/empty → no overrides.
 4. `$comproot($reproducingFacts, $crossed)` → the far `Env`. **The comproot MUST be a PURE FUNCTION of
    `(ReproducingFacts, crossed)`** — no ambient reads (no I/O, globals, clock, random, or process
-   identity); an ambient read is the `#8` violation. This is what makes two children given the same
-   `(facts, crossed)` produce the same far `Env` — required for correctness, retries, and eventual remote
-   spawn. The type gate keeps identity structurally out of `facts`; a separate static gate (consumer, `#8`)
+   identity); an ambient read breaks the seal-after-boot rule. This is what makes two children given the
+   same `(facts, crossed)` produce the same far `Env` — required for correctness, retries, and remote
+   spawn. The type gate keeps identity structurally out of `facts`; a separate consumer-side static gate
    enforces the side-effect-free + deterministic part. `$crossed` is the parent-projected, wire-carried,
    rehydrated named override set — explicit data, no identity read, so it does not weaken the gate.
    `buildFingerprint` is the runtime/build identity (static prefix + extension set), distinct from the
-   `#7` operation fingerprint.
+   operation fingerprint.
 5. rehydrate `runnable_wire` → the `Runnable`, same allowlist-before-instantiate gate (inline/anonymous
    or unlisted class → refusal frame — only a named, autoloadable, allowlisted class can cross).
 6. run the `Runnable` under a scope carrying the far `Env`, project its `Completion` back over the
@@ -200,19 +265,12 @@ file): the reply is a `Completion` frame (`{protocol, ok:true, kind: completed|t
 unlisted / non-projectable / not-runnable, or when a NAMED crossed override was not `Projectable`+
 allowlisted. BOTH kinds carry `protocol` (version-readable without knowing ok-vs-refused).
 
-**Sandbox note:** `ripht-php-host` proves this by re-exec of `run_php` in a child-mode against the
-identical socketpair frame contract; ripht/P1's `crates/ripht` re-exec impl (the roadmap item Process Events
-surface) drops onto the same frames + child-boot steps. Field structure of `ReproducingFacts` /
-`IdentityFacts` and the exact native arg encoding are under consumer + ripht/P1 review before the sandbox
-build.
-
-## duplex (`ripht_duplex_open`) — #2, IMPLEMENTED in the sandbox
+## duplex (`ripht_duplex_open`)
 
 A PERSISTENT bidirectional PHP↔Rust channel over ONE reactor handle to a NAMED Rust endpoint. TWO
 INDEPENDENT framed streams (outbound commands + inbound events) are multiplexed on that handle. It is
-NOT request/reply — a command has no paired reply, and events arrive unsolicited. ~~Console's render
-endpoint converges onto this as its transport later;~~ *(superseded 2026-09-28 — the core contract names no
-consumer; see the endpoint-registry bullet below)* The sandbox proves the mechanism against a test endpoint.
+NOT request/reply — a command has no paired reply, and events arrive unsolicited. The stage suite proves
+the mechanism against the test host's `echo` endpoint.
 
 - `ripht_duplex_open(string endpoint): {ok:true, handle:int}` — or a refusal VALUE
   (`unknown_endpoint` for an unregistered name or when no endpoint set is installed, a socketpair
@@ -227,23 +285,29 @@ consumer; see the endpoint-registry bullet below)* The sandbox proves the mechan
   natives; `ripht_duplex_open` is the only addition). Its WAKE is fd-READINESS (the I/O poller).
 - **Endpoint registry = a GENERIC `name → handler` map carrying OPAQUE frame bytes.** ripht NEVER
   knows a frame's schema and NEVER names a specific real endpoint — the endpoint set and the frame
-  wire are CONSUMER POLICY. ~~On the real host, console's render endpoint registers via the
-  EngineExtension seam;~~ *(superseded 2026-09-28 by the boot-frozen registry below)* The sandbox
-  registers only a `"echo"` TEST endpoint that the c18 stage drives (it acks each command, steadily emits
-  events, can drain slowly, and touches a cleanup marker on EOF).
-- **The registry is extension-shaped and BOOT-FROZEN** (`src/duplex.rs`; stage (2), 2026-09-28). A host
-  names `Contributor`s on an `EndpointSet`; `build()` sorts them by name and calls each `register`, whose
-  `endpoint(name, handler)` calls claim names; `install()` freezes the set into the process once.
-  Collisions REFUSE as values, never last-wins: a repeated contributor name is `DuplicateContributor`, a
-  repeated endpoint name is `Conflict { contributor, owner, key }` (identical whatever order contributors
-  were added), and a second `install()` is `Frozen` (the first set stays). An endpoint name follows the
-  `ripht` extension-name grammar: 1–64 bytes of `[a-z0-9_-]`, first a lowercase letter. **Open-to-any-unit:**
-  any scope may open a registered endpoint, and a `ripht_process_run` fork child boots with the SAME set
-  (the host installs before its fork-child branch — root ≡ fork). **Handler panics** are contained by
-  `catch_unwind` at spawn — the handler's thread ends, its socket end drops, PHP reads EOF — under
-  `panic = "unwind"` only; a host built with `panic = "abort"` loses that containment. At P1 each
-  contributor becomes a `ripht` engine extension with the same `register` body behind one accessor:
-  `registry.duplex()?.endpoint(name, handler)`, gated on a new `Capability::Duplex`.
+  wire are CONSUMER POLICY. The test host (`crates/ripht-php-test-host`) registers a `"echo"` TEST endpoint
+  that the `duplex` and `endpoint_registry` stages drive (it acks each command, steadily emits events, can
+  drain slowly, and touches a cleanup marker on EOF). `echo` is test policy: the shipped `ripht` refuses it
+  `unknown_endpoint`; the `ripht` binary's own endpoint set is its policy (`crates/ripht-cli/src/engine.rs:13-18`).
+- **The registry is extension-shaped and BOOT-FROZEN.** An engine extension that declares
+  `Capability::Duplex` registers endpoints with `registry.duplex()?.endpoint(name, handler)`
+  (`crates/ripht/src/extension/duplex.rs:59-92`, `:107-128`); `duplex()` without the declaration is
+  `UndeclaredCapability`, and the capability is `CapabilityNotCompiled` off Linux/macOS or without
+  `native-functions` (`extension/set.rs:314-317`). A handler is a `fn(OwnedFd)` that owns its socket end and
+  never enters PHP (`duplex.rs:34-39`). An endpoint name follows the extension-name grammar: 1–64 bytes of
+  `[a-z0-9_-]`, first a lowercase letter; a bad name is `InvalidRegistration`. A name already registered,
+  by any extension including the same one, is `RegistrationConflict` when the set builds — never
+  last-wins, and the reported owner does not depend on the order extensions were added (`duplex.rs:11-18`).
+  A `Duplex` extension enters the worker fingerprint beside `PhpNative` ones
+  (`extension/fingerprint.rs:33`), so a serve host and its worker must link the same endpoint set.
+  **Installation:** `EngineProcess::enter` installs the built set's endpoints once, before any PHP runs;
+  until then every open is `unknown_endpoint` (`floor/process.rs:72`, `floor/duplex.rs:10-13`, `:46-56`).
+  **Open-to-any-unit:** any scope may open a registered endpoint, and a `ripht_process_run` fork child boots
+  with the SAME set (`floor/fork.rs:340`) — root ≡ fork. **Handler panics** are contained by `catch_unwind`
+  inside the handler's thread — the thread ends, its socket end drops, PHP reads EOF — under
+  `panic = "unwind"` only; a binary built with `panic = "abort"` loses that containment
+  (`floor/duplex.rs:14-17`, `:98-106`). At `EngineProcess` shutdown the handler threads get a bounded join
+  (`floor/process.rs:147-152`; 1 s on drop).
 - **The single-owner loop (PHP, {@see \Ripht\Duplex}).** Exactly ONE spawned fiber owns the handle;
   two fibers cannot share it because the reactor's `arm` is last-arm-wins (non-additive) and a park is
   one waiter per handle. The loop parks ONCE per turn on a COMBINED interest
@@ -264,20 +328,22 @@ consumer; see the endpoint-registry bullet below)* The sandbox proves the mechan
 - **MAC per-endpoint — OFF local, ON remote (forward hook, NOT built).** A local endpoint (writing the
   private fd already means you are inside the process) leaves MAC off, the same reasoning as the
   operation fingerprint below. A remote endpoint over untrusted transit would carry a `fp` on every
-  framed body; that path is reserved, not implemented here. The sandbox `echo` endpoint is local.
+  framed body; that path is reserved, not implemented here. Every endpoint is local (an in-process
+  handler thread).
 - **Framing = the v7 `[u32-BE len][body]` codec** ({@see \Ripht\Runtime\Frame}), byte-identical to the
   worker/fork envelope. On a PERSISTENT stream `Frame::tryTake` pops one complete frame at a time,
   leaving a partial tail buffered; a length prefix past `Frame::MAX_BODY` (an absurd length / corrupt
   stream) throws and the loop CLOSES the channel — a length-delimited stream carries no sync marker, so
   a malformed frame cannot resync, only close.
 - **Observable RAII close.** `Duplex::close()` stops the loop, closes the handle (the endpoint's
-  handler sees EOF and runs its own cleanup), and fires the registered close hook ~~(console: leave raw /
-  alt-screen). Close is the finally-restore trigger;~~ *(superseded 2026-09-28 — a consumer leak that
-  contradicted the endpoint contract: far-side restore is the endpoint handler's own Drop guard on its own
-  thread, never a PHP-side hook)* — the hook is consumer policy and ripht never interprets it; both streams
-  stop.
+  handler sees EOF and runs its own cleanup), and fires the registered close hook — consumer policy ripht
+  never interprets. Far-side restore is the endpoint handler's own Drop guard on its own thread, never a
+  PHP-side hook. Both streams stop.
 
-## Operation fingerprint (`ripht_fingerprint_*`) — P4 #7, IMPLEMENTED in the sandbox (2026-09-27); proven by c13, exercised by the caps tokens (#6)
+## Operation fingerprint (`ripht_fingerprint_*`)
+
+Proven by the `fingerprint`, `fingerprint_fail_closed`, and `secret_out_of_band` stages; exercised by the
+capability tokens.
 
 A per-message MAC on a projected wire — "OUR runtime minted this exact wire, unmodified." It is DISTINCT
 from the Registry allowlist (which gates the op SHAPE, "class Foo may cross"): the MAC gives per-message
@@ -287,8 +353,8 @@ marginal for the local private-fd fork (writing that fd already means you're ins
 UNIFORMLY — every projected wire carries `fp`.
 
 - `ripht_fingerprint_mint(string canonical_body): {ok:true, fp:string}` — or a refusal
-  (`{protocol, kind:'refused', reason:'secret_unavailable'}`) when no per-install secret is loaded
-  (FAIL-CLOSED — see below). RUST computes a MAC over the given bytes with the per-install secret.
+  (`{protocol, kind:'refused', reason:'secret_unavailable'}`) when no secret is installed
+  (FAIL-CLOSED — see below). RUST computes a MAC over the given bytes with the installed secret.
 - `ripht_fingerprint_verify(string canonical_body, string fp): {ok:true} | {…kind:'refused', reason}` —
   RUST recomputes the MAC over `canonical_body` and CONSTANT-TIME compares to `fp`: `{ok:true}` when it
   matches, a refusal (`fingerprint_invalid`) when it does not, or `secret_unavailable` when no secret is
@@ -336,15 +402,14 @@ wire (minus `fp`) and calls `ripht_fingerprint_verify` → `Refused('fingerprint
 `Refused('fingerprint_unavailable')` BEFORE any allowlist/construct gate. MAC'ing `caps` too closes
 cap-escalation on a captured wire (an attacker can't add caps), on top of the far Registry re-check.
 
-**Capabilities are typed enums on the API, opaque string tokens on the wire (#6) — and the far-side check
+**Capabilities are typed enums on the API, opaque string tokens on the wire — and the far-side check
 NEVER instantiates a Capability from a wire token.** `HasCapabilities::requiredCapabilities()` and
 `Registry::declare` carry `list<Capability>` (a `Capability` is a CASE of an enum implementing
 `Ripht\Contract\Capability`, which `extends \UnitEnum`), but `Wire::project` mints each to a
 `FQCN::CaseName` token through the SINGLE shared `Wire::capabilityToken(Capability): string` (from
 `->name` — a pure enum has no `->value`, and the FQCN prefix keeps two enums that both define a `Read`
-collision-free), SORTS the token strings, and writes them as the wire's `list<string>` `caps`. **The MAC
-body shape is therefore UNMOVED and the Rust native still authenticates a `list<string>` — the fingerprint
-boundary does not move for this migration.** Mint and check MUST use that identical serialization or the
+collision-free), SORTS the token strings, and writes them as the wire's `list<string>` `caps`. **The Rust
+native authenticates that `list<string>`.** Mint and check MUST use that identical serialization or the
 gate silently mis-matches. **The far-side cap check stays STRING-LEVEL:** `Registry::rehydrate` serializes
 each GRANTED enum to its token with the same `Wire::capabilityToken` and compares each wire token as an
 OPAQUE STRING (`in_array($wireToken, $grantedTokens, true)`). It NEVER materializes a `Capability` from a
@@ -356,18 +421,26 @@ unknown, forged, or renamed token simply misses `in_array` → `Refused('ungrant
 under a VALID MAC. If a real `list<Capability>` is ever needed far-side, rebuild it from the GRANTED
 (trusted, in-process) enums, never from the wire.
 
-**Secret = per-INSTALL, FAIL-CLOSED (security-critical):** the real per-install secret SOURCES THROUGH the
-config-secret handling this contract describes — it is a secret-tagged config value, NAMED in the
-`secretKeys` manifest that C2 carries beside `config_snapshot` in the fork init frame, materialized by the
-host and Rust-HELD via the 0600 key-file load in `crates/ripht` (never surfaced to PHP: `secretKeys` is
-egress/redaction metadata, and the key bytes themselves stay in Rust). It is a generated secret persisted
-OUTSIDE the binary, Rust-loaded at boot. NOT per-build (that ships the secret inside the distributed binary
-→ forgeable by the untrusted parties it targets). **There is NO hardcoded/default-secret fallback anywhere
-in the real path** — a missing secret makes mint/verify REFUSE all `fp`-required crossings (same
-closed-default posture as an empty Registry → all-Refused). The SANDBOX (`ripht-php-host`) keeps its
-env-var test secret UNCHANGED — a fixed `RIPHT_FP_SECRET` value that is test-only and MUST NEVER become a
-shipping default (it only exercises the `fp` mechanism); the real 0600 key-file load lands in
-`crates/ripht`.
+**Secret = EPHEMERAL per root process, Rust-held, FAIL-CLOSED (security-critical).**
+- **Minted per root process.** `FingerprintSecret::ephemeral()` fills 32 bytes from the OS random source
+  (`floor/mac.rs:73-83`); the host installs it once with `EngineProcess::fingerprint_secret`
+  (`floor/process.rs:107-116`; a second install is refused). `ripht run` and the test host install one at
+  start (`crates/ripht-cli/src/run.rs:57`); a wire minted by one root process verifies only inside that
+  process tree, never across runs.
+- **Held in Rust only.** The bytes live in process memory (`floor/mac.rs:52`), never in `environ`, argv, or
+  PHP; `getenv('RIPHT_FP_SECRET')` is `false` in root and fork alike (the `fingerprint` and
+  `secret_out_of_band` stages).
+- **Crosses to a fork child in the preamble only** (`floor/fork.rs:127`, installed child-side at `:344-346`).
+  A key longer than 64 bytes crosses as its SHA-256 digest, which HMAC-SHA256 treats as the same key
+  (`floor/mac.rs:137-143`).
+- **Pluggable key file.** `FingerprintSecret::from_key_file(path)` loads a persisted key for a host that
+  wants one: a regular file of 16–1024 bytes with no group or other permission bits (0600 or stricter;
+  anything looser is refused `Permissive`), and a missing file is `Ok(None)` (`floor/mac.rs:85-127`). No
+  shipped host reads a key file.
+- **Fail-closed.** With no secret installed, mint and verify refuse `secret_unavailable` — there is NO
+  hardcoded or default secret anywhere (`floor/mac.rs:13-17`). The test host's `--no-fp-secret` exists to
+  prove exactly that (the `fingerprint_fail_closed` stage). NOT per-build: a secret inside the distributed
+  binary is forgeable by the untrusted parties the MAC targets.
 
 **Reserved:** anti-replay. A per-message MAC stops forge + tamper but permits verbatim replay (resubmit an
 unchanged captured wire). If stored-job double-execution matters, add a nonce / one-time-id INTO the MAC —
@@ -376,22 +449,19 @@ a separate anti-replay layer, not the fingerprint's core job.
 ## Reserved (contract evolution — pin the shape, implement later)
 
 - **Unified wait:** one native returning fd-readiness OR a process/lifecycle event, so a deadline or a
-  signal wakes a parked fiber on a single kernel wait (today the two families above are separate;
-  ripht-php's scheduler composes them — P1 may unify them behind one native). **First consumer:** the
-  scheduler's timer-only wait branch (`Scheduler::waitForEvents`) currently uses a blind `usleep` bounded
-  by the soonest timer/deadline — correct only because the loop does not yet consume the process-events
-  family. NOTE: P3 Rust-owned forking did NOT trigger this — the sandbox parks the caller on the
-  fd-readiness reactor (`parkOnReadable` on the child socket-end handle) + `pcntl_waitpid`, so it consumes
-  neither the `ripht_reactor_*` process-events natives nor requires the conversion. A future consumer that
-  DOES park on process-events (e.g. `crates/ripht` backing the fork handle with `ProcessEventWait`, or a
-  bidirectional channel) must convert that branch to a bounded reactor wait. **Stub lockstep:** the 6
-  `ripht_reactor_*` process-events natives are Rust-registered (part of the frozen native set — ~~19 with
-  `ripht_process_run` and `ripht_std_stream`~~ *(superseded 2026-09-28: the floor is 22 — see the native table)*) but PHP-unconsumed today, so they are deliberately ABSENT from
-  `php/stubs/ripht-natives.php` (PHPStan-max stays green because they are named only in a Scheduler comment,
-  never called). They MUST be added to the stub in the SAME change that first calls one, or PHPStan-max goes
-  red on the first real call.
-- **Monotonic clock native:** a ns clock for cross-process deadlines (today `hrtime(true)` suffices
-  in-process; a shared cross-process epoch is a coordination add).
+  signal wakes a parked fiber on a single kernel wait (the two families above are separate; ripht-php's
+  scheduler composes them). The scheduler's timer-only wait branch (`Scheduler::waitForEvents`) uses a
+  blind `usleep` bounded by the soonest timer/deadline — correct only because the loop consumes no
+  process-events. `runProcess` parks the caller on the fd-readiness reactor (`parkOnReadable` on the child
+  socket-end handle) + `pcntl_waitpid`, so it consumes neither the `ripht_reactor_*` process-events natives
+  nor requires the conversion. A consumer that DOES park on process-events (e.g. backing the fork handle
+  with `ProcessEventWait`, or a bidirectional channel) must convert that branch to a bounded reactor wait.
+  **Stub lockstep:** the 6 `ripht_reactor_*` process-events natives are Rust-registered (part of the
+  22-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
+  (PHPStan-max stays green because they are named only in a Scheduler comment, never called). They MUST be
+  added to the stub in the SAME change that first calls one, or PHPStan-max goes red on the first real call.
+- **Monotonic clock native:** a ns clock for cross-process deadlines (`hrtime(true)` suffices in-process;
+  a shared cross-process epoch is a coordination add).
 
 ## Provenance for the tri-state
 

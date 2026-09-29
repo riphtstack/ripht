@@ -19,6 +19,6 @@ enum FingerprintCheck
     /** The `fp` did not match (forged, tampered, or replayed with different args). */
     case Invalid;
 
-    /** No per-install secret is loaded — the fail-closed state (verify refuses). */
+    /** No secret is installed — the fail-closed state (verify refuses). */
     case SecretUnavailable;
 }

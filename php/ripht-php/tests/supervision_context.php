@@ -3,11 +3,10 @@
 declare(strict_types=1);
 
 /**
- * C3 — supervision Context: the 4-case Completion + cancel-as-event.
+ * Supervision Context: the 4-case Completion + cancel-as-event.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c3_supervision -- --test-threads=1
- *   ./target/debug/run_php php/tests/c3_supervision.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/supervision_context.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

@@ -3,15 +3,13 @@
 declare(strict_types=1);
 
 /**
- * C25 (R2, I-3) — every `ripht_*` native registers with the argument shape CONTRACT.md
- * states. ReflectionFunction reads the registered arginfo exactly as Zend does, so this
- * catches a wrong row-0 required count or a parameter-name slip no Rust-side accessor can
- * see. The table below is a LITERAL transcription of CONTRACT.md — the second, independent
+ * Every `ripht_*` native registers with the argument shape CONTRACT.md states.
+ * ReflectionFunction reads the registered arginfo exactly as Zend does, so this catches a
+ * wrong row-0 required count or a parameter-name slip no Rust-side accessor can see. The table below is a LITERAL transcription of CONTRACT.md — the second, independent
  * statement of the contract — never derived from the Rust registration.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c25_native_registration -- --test-threads=1
- *   ../target/debug/run_php php/tests/c25_native_registration.php
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/native_registration.php
  */
 
 $failures = [];

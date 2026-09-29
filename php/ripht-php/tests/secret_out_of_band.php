@@ -3,14 +3,15 @@
 declare(strict_types=1);
 
 /**
- * C28 — the fingerprint secret crosses out of band. The host keeps the secret in its own
+ * The fingerprint secret crosses out of band. The host keeps the secret in its own
  * memory and hands it to a fork child directly, so no process in the tree carries it in
  * its environment. The script cannot read the secret, so it asserts on the environment
  * keys instead, in the root and in a real `runProcess` child: `getenv('RIPHT_FP_SECRET')`
  * is false, no `getenv()` key and no `ReproducingFacts::$envVars` key names the secret,
  * and a wire minted in the root still verifies in the child.
  *
- * Run: test-host php/tests/c28_secret_out_of_band.php
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/secret_out_of_band.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

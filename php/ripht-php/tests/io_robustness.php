@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C10 (S4) — targeted I/O robustness: the loop-until-done guarantees a foundational
+ * Targeted I/O robustness: the loop-until-done guarantees a foundational
  * library owes. `Io::writeAll` delivers EVERY byte through backpressure (a single
  * `write` under-delivers on a full or non-blocking buffer); `Io::readAll` reassembles
  * to EOF; `Io::readExactly` collects a fixed length or throws on a short stream; the
@@ -12,9 +12,8 @@ declare(strict_types=1);
  * the parent's non-blocking send to hit backpressure and `writeAll` to park and resume.
  * No live calls.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c10_io_robustness -- --test-threads=1
- *   ./target/debug/run_php php/tests/c10_io_robustness.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/io_robustness.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -110,7 +109,7 @@ $run = static function (callable $work): void {
  *    2 MiB body >> the socket buffer, and the fixture drains slowly, so the
  *    non-blocking send returns partial counts and writeAll parks and resumes. A
  *    single write could not have delivered 2 MiB into a ~128 KiB buffer, so a
- *    byte-exact 2 MiB round-trip IS the proof the loop closed the hole.
+ *    byte-exact 2 MiB round-trip IS the proof the loop delivers every byte.
  */
 $body1 = $makePayload(2 * 1024 * 1024);
 [$pid1, $port1] = $startFixture(strlen($body1), strlen($body1), 200);

@@ -3,20 +3,20 @@
 declare(strict_types=1);
 
 /**
- * C21 — capabilities as typed enums (#6). The PHP API carries `list<Capability>`
+ * Capabilities as typed enums. The PHP API carries `list<Capability>`
  * (a Capability is a CASE of an enum implementing `Ripht\Contract\Capability`), while
- * the WIRE stays `list<string>` tokens so the operation-fingerprint MAC body is UNMOVED.
+ * the WIRE carries `list<string>` tokens, which is what the operation-fingerprint MAC
+ * authenticates.
  *
  * The security line under test: the far-side cap gate compares wire tokens as OPAQUE
  * STRINGS against the trusted GRANTED set and never instantiates a Capability from a
  * wire token. An unknown/forged token — even under a VALID MAC — fails the gate
  * (fail-closed) rather than materializing a class the wire named. Token minting and
  * checking share ONE serialization (`Wire::capabilityToken`, from `->name`), so the two
- * sides are byte-identical. c13 covers tamper/forge/replay of the MAC over these tokens.
+ * sides are byte-identical. fingerprint.php covers tamper/forge/replay of the MAC over these tokens.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c21_caps_enums -- --test-threads=1
- *   ./target/debug/run_php php/tests/c21_caps_enums.php     # direct
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/caps_enums.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

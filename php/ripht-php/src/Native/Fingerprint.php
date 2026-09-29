@@ -8,7 +8,7 @@ namespace Ripht\Native;
  * The ONE place the `ripht_fingerprint_*` natives are touched (the containment
  * boundary, SURFACE.md § Layering) — the operation-fingerprint sibling of {@see Reactor}
  * and {@see Forking}. It mints a per-message MAC over a canonical wire body and
- * verifies one; the per-install secret and the HMAC primitive live in Rust and never
+ * verifies one; the secret and the HMAC primitive live in Rust and never
  * reach PHP.
  *
  * The two methods handle a native refusal DIFFERENTLY, on purpose:

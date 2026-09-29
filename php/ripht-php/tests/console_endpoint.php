@@ -3,9 +3,9 @@
 declare(strict_types=1);
 
 /**
- * C24 — the console's session handler, contributed as the `"console"` endpoint by the
- * test-only `run_php_console` host and driven headless. The host runs with no terminal on
- * fd 0 or fd 1, so a valid config frame is answered with exactly ONE refusal frame and
+ * The console's session handler, contributed as the `"console"` endpoint by the real
+ * host (`bin/ripht`, `console` feature) and driven headless. The host runs with no
+ * terminal on fd 0 or fd 1, so a valid config frame is answered with exactly ONE refusal frame and
  * then EOF:
  *
  *   1) the reply is JSON with `v === 1` and `refused === "terminal_unavailable"` — parsed,
@@ -16,9 +16,8 @@ declare(strict_types=1);
  * The config body is the console's own fixture, sent verbatim; its schema is console-owned
  * and never restated here. Rendering is proven by the console's own tests, not here.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c24_console_endpoint -- --test-threads=1
- *   ./target/debug/examples/run_php_console php/tests/c24_console_endpoint.php RIPHT_C24_CONFIG=<fixture>
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   RIPHT_CONSOLE_SESSION_CONFIG=tests/fixtures/session-config.json bin/ripht run tests/console_endpoint.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -57,9 +56,9 @@ $waitUntil = static function (callable $cond): bool {
 
 $case = 'console_refuses_terminal_unavailable_then_eof';
 try {
-    $configPath = getenv('RIPHT_C24_CONFIG');
+    $configPath = getenv('RIPHT_CONSOLE_SESSION_CONFIG');
     if (!is_string($configPath) || $configPath === '') {
-        throw new \RuntimeException('RIPHT_C24_CONFIG is not set');
+        throw new \RuntimeException('RIPHT_CONSOLE_SESSION_CONFIG is not set');
     }
     $config = file_get_contents($configPath);
     if ($config === false) {
@@ -74,8 +73,10 @@ try {
         try {
             $duplex = Duplex::open($c, 'console', Policy::lossless());
         } catch (\Throwable $error) {
-            // The runtime reports a throw as an outcome; keep it so a refused open names
-            // its reason here instead of surfacing only as a missing frame.
+            /**
+             * The runtime reports a throw as an outcome; keep it so a refused open names
+             * its reason here instead of surfacing only as a missing frame.
+             */
             $fault = $error;
 
             return;
@@ -83,8 +84,10 @@ try {
         $duplex->onEvent(static function (string $frame) use (&$received): void {
             $received[] = $frame;
         });
-        // The loop fires the close hook from its teardown, which a far-side EOF reaches
-        // without a local close().
+        /**
+         * The loop fires the close hook from its teardown, which a far-side EOF reaches
+         * without a local close().
+         */
         $duplex->onClose(static function () use (&$eof): void {
             $eof = true;
         });

@@ -10,7 +10,7 @@ use Ripht\Fork\ReproducingFacts;
 
 /**
  * Returns the exact `ReproducingFacts` the far comproot built, so a crossing's facts can
- * be compared field-for-field against the root-boot facts — the C1 determinism guardrail.
+ * be compared field-for-field against the root-boot facts — the determinism guardrail.
  */
 final readonly class ReportsFacts implements Runnable
 {

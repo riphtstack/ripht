@@ -3,15 +3,13 @@
 declare(strict_types=1);
 
 /**
- * C12 — `onReap` on a DERIVED scope node (`child`/`withCarried`/`withDeadline`)
- * fires when that scope reaps: cascaded LIFO from its creating scope, `Completed`
- * on a clean drain and `Cancelled` when the scope was cancelled. Regression guard
- * for the defect where a bare scope node's `reapHooks` were collected then silently
- * abandoned (only run-framed leaves reaped).
+ * `onReap` on a DERIVED scope node (`child`/`withCarried`/`withDeadline`) fires
+ * when that scope reaps: cascaded LIFO from its creating scope, `Completed` on a
+ * clean drain and `Cancelled` when the scope was cancelled. A bare scope node's
+ * `reapHooks` run exactly like a run-framed leaf's.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c12_scope_reap -- --test-threads=1
- *   ./target/debug/run_php php/tests/c12_scope_reap.php
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/scope_reap.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -29,7 +27,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 
 /**
  * A) A carried scope with a spawned work: its `onReap` fires with `Completed` once
- *    the subtree drains — the exact case a bare `withCarried` node dropped before.
+ *    the subtree drains, for a bare `withCarried` node.
  */
 $carriedReap = null;
 new Runtime()->run(static function (Context $root) use (&$carriedReap): void {

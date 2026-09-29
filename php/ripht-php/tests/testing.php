@@ -3,8 +3,8 @@
 declare(strict_types=1);
 
 /**
- * C14 — the testing foundation. Testing is first-class here without a test framework: the
- * seams production already uses ARE the test surface, plus one new mechanism.
+ * The testing foundation. Testing is first-class here without a test framework: the
+ * seams production already uses ARE the test surface, plus one mechanism of its own.
  *
  *  - IN-PROCESS FORK MODE: under a DETERMINISTIC runtime, `runProcess` runs the
  *    byte-identical logical crossing on the current scheduler as a coroutine instead of
@@ -19,9 +19,8 @@ declare(strict_types=1);
  *    runtime (a HostFault), so an un-fixtured effect fails loudly instead of escaping;
  *    Io over a fixture socketpair is allowed.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c14_testing -- --test-threads=1
- *   ./target/debug/run_php php/tests/c14_testing.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/testing.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -75,7 +74,7 @@ $parentPid = getmypid() ?: 0;
 $autoloadPath = __DIR__ . '/../vendor/autoload.php';
 
 /**
- * A DETERMINISTIC runtime carrying the same fork inputs c55 uses — the comproot supplies
+ * A DETERMINISTIC runtime carrying the same fork inputs runprocess.php uses — the comproot supplies
  * the far allowlist, the config snapshot carries the multiplier factor, and the autoload
  * path lets the in-process crossing re-locate the fixtures. Deterministic, so `runProcess`
  * takes the in-process path instead of an OS spawn.

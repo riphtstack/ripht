@@ -1,109 +1,17 @@
-# ripht-php SURFACE contract — v1.7 (ratified 2026-09-28, both sides; later changes ratified by both)
+# ripht-php SURFACE contract — v1.7
 
-> v1.7 (2026-09-28): the ambient capability locator is REMOVED — `Context::provide`/`get`/
-> `has`/`need`/`bindVerb`, the `$provided` bag, and `CapabilityMissing` are gone (fix-forward, no shim).
-> They are superseded by an OPAQUE-CARRIER model: `Context::carried(): mixed` (nearest-ancestor
-> resolution) + `Context::withCarried(mixed): Context` (derive a child scope carrying a replacement).
-> Core never types/keys/inspects the payload; the consumer owns the typed `Env` shape and binds typed
-> dependencies from `carried()` AT DISPATCH through its own explicit factory (never `carried()` in a unit
-> body). Hierarchical override is preserved (a child scope shadows its parent for its subtree only), and
-> each `withCarried` fires a consumer-subscribed `onScopeDerived(parent, child)` hook (wired via the
-> `Runtime` constructor) so derivations are traceable. `Registry` moves off the capability bag onto
-> `Runtime(?Registry $registry = null)` — a core input, inherited IMMUTABLE down the chain (a child can
-> never widen the process-crossing allowlist). **Rust-owned forking (#1):** `runProcess`/`parallelProcess`
-> DROP the closure `$bootstrap` and gain `list<Projectable> $cross = []` — a fork now SPAWNS a fresh
-> re-exec'd sibling (no `pcntl_fork`, no parent heap, cross-platform), so what crosses is NAMED explicitly
-> at the call (Projectable + Registry-allowlisted); the child re-runs a declared `Comproot` (a re-locatable
-> class-string on `Runtime(?string $comprootClass)`) to rebuild the far `Env` from `ReproducingFacts`
-> (host facts, config-snapshot injected, identity structurally excluded), merging the crossed overrides.
-> New `Contract` types: `Comproot`, `ReproducingFacts`/`IdentityFacts`, `ScopeCarrier` (`crossesFork()`),
-> `RegistryProvider` (the far allowlist source), `ForkRole`. Native surface: `ripht_process_run(): {handle,
-> pid}` (Rust owns spawn+fd; PHP owns the v7-framed init/reply protocol + park + reap), plus the operation
-> fingerprint (P4 #7) `ripht_fingerprint_mint(canonical_body): {fp}` / `ripht_fingerprint_verify(canonical_body,
-> fp): {ok}` (Rust holds only the per-install secret + HMAC-SHA256 primitive; touched only through the
-> `Ripht\Native\Fingerprint` adapter — `Wire::project` mints, `Registry::rehydrate` verifies first). **Also:**
-> `Ripht\Unwind` — `throw new Unwind($v)` settles a work `Completed($v)` (early return, caught before
-> `Throwable`, children awaited); `Completion` gains `err(): string` + `errOr(mixed): mixed` (per-variant
-> failure message, the outcome-axis mirror of `value()`/`valueOr()`; `valueOr`/`errOr` eval a callable
-> default lazily); and `onReap` now fires on a DERIVED scope node (`child`/`withCarried`/`withDeadline`),
-> cascaded LIFO when its creating scope reaps (was silently dropped). Owner-directed #5+#3+#1; designed with
-> the framework session, verified by C1–C12 + examples green.
-> **Testing foundation:** `Ripht\Contract\Capability` (`extends \UnitEnum`) for typed grants; a shared
-> `ForkCore` crossing-core (real spawn AND in-process both call it); an in-process fork TEST mode
-> (`runProcess` in deterministic mode round-trips the FULL v7 codec through `ForkCore` as a coroutine — real
-> `Wire`/`Registry`/fingerprint/`Comproot`, no OS spawn); a closed-by-default guard (`Net::connect` faults in
-> deterministic mode); `Ripht\Testing\Outcome` assert helper; `Scheduler::isDeterministic()`. The override IS
-> the test seam (`withCarried` a fake, the same call production uses). **Config (two-layer, root-boot):** the
-> ROOT now boots the carried `Env` — `Runtime(?string $comprootClass, array $configSnapshot, ?string
-> $autoloadPath)` assembles `ReproducingFacts` via the one `FactsBuilder` and runs `$main` under the
-> comproot-built base `Env` (mirrors the fork path; no comproot → bare root; `ReproducingFacts.env`→`envVars`).
-> `secretKeys: list<string>` is a PARALLEL redaction manifest (`Runtime`, crosses beside `config_snapshot`,
-> never a facts field) + `Ripht\Config\Redact::apply`; the resolver is a consumer callable (a `ripht-config`
-> lib extracted only at rule-of-3), never in ripht-php. **Core-floor natives (#9, #2):** `ripht_std_stream(int
-> which): {ok, handle}` (stdin/stdout/stderr as non-blocking reactor handles; `Ripht\Std::in/out/err`) and
-> `ripht_duplex_open(string endpoint): {ok, handle}` — a persistent bidirectional PHP↔Rust channel to a
-> NAMED endpoint (`Ripht\Duplex`: single-owner loop, no head-of-line blocking, coalesce-latest-or-lossless
-> outbound + lossless-bounded inbound, observable RAII close), with `Channel::offer(): bool` (non-blocking
-> send). `Duplex` and `Net` may throw `Ripht\Native\ReactorFault` — a host/infrastructure refusal (e.g.
-> `duplex_open: unknown_endpoint`, `inbound_overflow`), which supervision maps to a `HostFault` completion,
-> never a unit-body `Threw`; a caller outside supervision may catch it. An inbound handler (`Duplex::onEvent`) that THROWS tears the whole duplex down — resilience to a
-> bad frame is the consumer handler's job (recover inside it; let only unrecoverable state escape). Native floor 17→22 (`process_run`, `fingerprint_mint`/`verify`, `std_stream`, `duplex_open`).
-> **`Threw` trace (#4):** gains captured `file:line` `frames` at the catch — field-selected `{file, line,
-> function}`, `args`/`object` DROPPED (locations only, no value leak), capped at `MAX_FRAMES`, crossing the
-> wire; redaction stays consumer-egress. **Scope progress (#10):** the scope's OUTPUT edge, dual to `carried`'s
-> input edge — `Context::withProgress(Channel $sink): Context` + `report(mixed $body): void` (core stamps
-> `spl_object_id` provenance) + `observed(): bool`, carrying `Ripht\Progress {int source, mixed body}`; a
-> report NEVER blocks the work (drops when the sink is full — enabling observation cannot hang the observed).
-> **Capabilities typed (#6):** the PHP API is `list<Capability>` (`HasCapabilities::requiredCapabilities`,
-> `Registry::declare`); the WIRE stays `list<string>` `FQCN::CaseName` tokens so the fingerprint MAC body is
-> UNMOVED; the far-side gate compares tokens as OPAQUE STRINGS (`Wire::capabilityToken` both sides) and NEVER
-> instantiates a `Capability` from a wire token (allowlist-before-instantiate). **Teardown-fault sink:**
-> `Runtime(?\Closure $onTeardownFault)` — a throwing `onReap` hook's fault is recorded as a
-> `Ripht\Outcome\FaultSnapshot` value (frames args-dropped; the scope as an `spl_object_id`, never the live
-> mid-teardown Context) instead of silently dropped; teardown still attempts every hook and never rethrows.
-> Owner-directed extended backlog (Testing→Config→#9→#2→#4→#10→#6→teardown); each phase design-reviewed and
-> gate-verified in source by the framework session. **v1.7 is proven end-to-end** by C1–C22 + c55 + examples.
-> v1.6 (2026-09-27): `Completion` gains a PROPERTY introspection surface (owner-directed) — a
-> `CompletionStatus` enum (`$status` for `match`), boolean hooks `$ok/$failed/$cancelled/$threw/$hostFaulted`
-> derived from `$status`, `$durationNs`, and value-extraction methods `value()`/`valueOr()`; the marks
-> (`$identity/$startedNs/$endedNs`) are now read as PROPERTIES (the pass-through methods are gone). Added
-> `Context::parallelProcess` (flat `list<Completion|Refused>`, no wrapping — kills the `->value->value`
-> double-unwrap). `Net::connect` is now non-blocking + deadline-cancellable. `Io` gains
-> `writeAll`/`readAll`/`readExactly`; `Clock` gains `now`/`elapsedNs`/`elapsed`; `Io::accept` is RESERVED
-> (needs a listener native). This MOVES the boundary consumer signed as "keep Completion raw" — owner
-> authority; predicates read the CALL OUTCOME (mechanism), never the returned value (that stays policy).
-> v1.5 (2026-09-27): `Channel`/`select` IMPLEMENTED (were stubs) — same-scheduler, no native; added
-> `SendOnClosed extends ChannelClosed`; a deadlocked all-blocked cycle settles as `HostFault('deadlock')`.
-> Cross-fork channels reserved. `Completion` unchanged.
-> v1.4 (2026-09-27): `Context::runProcess` gained `?callable $bootstrap` — the child's root context is
-> fresh (fd-safe: no inherited live capabilities), so a Runnable that needs capabilities gets them from a
-> far-side bootstrap that rebuilds fresh instances (the composition root, re-run in the child). Without
-> it only a pure-compute Runnable works across the fork. Raised by the framework session at C5.5.
-> v1.3 (2026-09-27): `Registry::rehydrate` returns `object` (PHP forbids `object|<class>`; a `Refused` is
-> an object — branch on `instanceof`). Pinned: a Projectable's ctor args must be wire-safe or
-> `Wire::project` throws; Wire is non-recursive in v1. Gate order in `rehydrate` is allowlist-before-
-> `class_exists` (an undeclared wire class never autoloads). Surfaced at C5 (return type) + framework
-> session (wire-safe pin, gate order).
-> v1.2 (2026-09-27): `Cpu::run` takes `int $workUnits` and returns `void` — dropped the `callable`
-> overload. A PHP closure can't run off the carrier (non-ZTS); accepting one silently violated the
-> "off the carrier" contract by running inline. Off-carrier PHP work is `Context::runProcess`. Raised by
-> the framework session at C2, applied in `Ripht\Cpu`.
-> v1.1 (2026-09-27): pinned `provide()` as mutate-in-place, and `get()` resolution as concrete-class key
-> then `instanceof` (no pre-keyed interfaces) — closing an ambiguity the C1 impl surfaced. Signatures
-> unchanged. Raised by the framework session, applied in `Runtime\Context`.
-
-The ratified PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app, Consumer,
-any framework). This file IS the boundary: consumers code to it, ripht-php implements it, both sides
-ratify any change. **v1.7 is proven end-to-end** — every interface here was exercised by a green stage
-(C1–C22 + c55) and the example suite; see `STATUS.md` / `VERDICT.txt`. The machine-checkable form is `php/src/Contract/*`; this doc is the authority for
-intent + the named decisions. All PHP is **PHPStan level `max`** (`php/phpstan.neon`), `declare(strict_types=1)`.
+The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
+This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
+sides. Every interface here is exercised by the stage suite and the examples: `composer test`
+(`tests/run.php`) runs each against the real host (`bin/ripht run`) or the test host. The
+machine-checkable form is `src/Contract/*`; this doc is the authority for intent + the named decisions.
+All PHP is **PHPStan level `max`** (`phpstan.neon`), `declare(strict_types=1)`.
 
 ## The separation (non-negotiable)
 
-ripht-php is **mechanism only** and framework-agnostic. It contains **NO** `Unit`, outcome model
-(`T|Err|Cancelled|Fault`), `Frame`, finishes, modules, composition root, jev-class, or terse verbs —
-those are the consumer's. The admission test for anything here: *"would a non-Consumer PHP app on Ripht
-also need this?"* The mechanism **catches**; the consumer **classifies**.
+ripht-php is **mechanism only** and framework-agnostic. It contains **NO** outcome model
+(`T|Err|Cancelled|Fault`), module system, or domain vocabulary — those are the consumer's. Anything here is
+something a plain PHP app on Ripht also needs. The mechanism **catches**; the consumer **classifies**.
 
 ## Layering
 
@@ -118,7 +26,9 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   Context, run `$main` as the root fiber, drive to completion. A deterministic construction (virtual
   time + controllable ordering) exists for reproducible tests.
 - `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
-  ?\Closure $onTeardownFault = null)` — `$registry` is the process-crossing allowlist for `runProcess`
+  ?\Closure $onTeardownFault = null, ?string $comprootClass = null, array $configSnapshot = [],
+  list<string> $secretKeys = [], ?string $autoloadPath = null)` — the fork and config inputs are covered
+  under § Cross-process execution and § Config; `$registry` is the process-crossing allowlist for `runProcess`
   (core input, seeded to the root Context, inherited immutable); `$onScopeDerived` is the consumer's
   `(Context $parent, Context $child)` sink for scope-derivation tracing, fired on every `withCarried`;
   `$onTeardownFault` is its DUAL — an `(int $scope, FaultSnapshot $fault, Completion $completion)`
@@ -138,8 +48,8 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   event, never as a stable global id. A diagnostic needing richer scope context (carried env, deadline,
   tree position) PROJECTS those into `FaultSnapshot` as values at the catch — never receives the live
   scope. A throw FROM the sink is contained and dropped — the one acceptable drop (completing teardown
-  outranks reporting a bug in the reporter, and there is no third level to escalate to). Null sink =
-  the original silent-swallow behavior.
+  outranks reporting a bug in the reporter, and there is no third level to escalate to). With no sink,
+  a throwing hook is swallowed.
 - **Work-callable signature (pinned):** `spawn`/`parallel` invoke work as **`$work($childContext)`** —
   the child Context is PASSED (authority-by-parameter at the spawn boundary; work never closes over it).
 - `Context`:
@@ -151,9 +61,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     `remaining(): float`.
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
-    now RECORDED to the Runtime's `onTeardownFault` sink instead of being silently dropped (was: lost
-    at the mechanism level). Recording is observability only — it never alters teardown ordering or
-    completion, and with no sink wired the throw is still swallowed exactly as before.
+    RECORDED to the Runtime's `onTeardownFault` sink. Recording is observability only — it never alters
+    teardown ordering or completion, and with no sink wired the throw is swallowed. `onReap` on a DERIVED
+    scope node (`child`/`withCarried`/`withDeadline`) fires when that node's creating scope reaps,
+    cascaded LIFO: `Completed(null)` on a clean drain, `Cancelled` when the node was cancelled.
   - Scope carry (hierarchical, subtree-scoped, OPAQUE): `carried(): mixed` — the value carried on this
     scope, resolved from the nearest ancestor that set one (null if none) · `withCarried(mixed): Context`
     — derive a child scope carrying a replacement value (shadows this scope for its subtree only; this
@@ -163,8 +74,8 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     explicit factory: `$c->spawn(fn (Context $ch) => Unit::fromEnv($ch->carried())->run($ch))`. A unit
     reads its own typed fields, NEVER `carried()` in its body — resolution happens at the dispatch edge,
     not by ambient lookup. A single sanctioned `Env::of(Context): Env` unwrap is the one place `carried()`
-    is read (a consumer static-analysis rule enforces this; it is what keeps the model from decaying into
-    the removed locator).
+    is read (a consumer static-analysis rule enforces this; it keeps the model from becoming an ambient
+    service locator).
   - **Override is immutable derivation.** `withCarried($v)` returns a NEW child scope (a real supervised
     node) — the parent is unchanged, so an operation-scoped value derived on a `child()`/`withCarried`
     never leaks to a longer-lived scope. The consumer computes the replacement (e.g. a `clone`-with of its
@@ -192,8 +103,7 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - **`Progress`** (`Ripht\Progress`, a top-level `final readonly` value beside `Io`/`Std`/`Duplex`):
     `int $source` (the reporting scope's `spl_object_id`, a mechanism provenance discriminator) ·
     `mixed $body` (fully opaque, consumer-owned). **Coroutine-scoped:** a live `Channel` cannot cross a
-    worker PROCESS, so `report()` works within coroutines today; a work in a worker process reporting
-    upward is a later transport hop. **Demux lifetime:** `spl_object_id` is recycled after a scope is
+    worker PROCESS, so only a work in this process reports upward. **Demux lifetime:** `spl_object_id` is recycled after a scope is
     freed, so `source` is unique only among CONCURRENTLY-LIVE scopes — a consumer ties per-source state
     to that source's scope completion or a recycled id will mis-map a later scope's updates.
 - **Structured concurrency by construction:** a context's close AWAITS/CANCELS every child it spawned.
@@ -208,7 +118,7 @@ Static facades over the ambient scheduler; the caller writes straight-line code:
   `Io::writeAll(int $handle, string $data): int` (writes EVERY byte, parking on writable for backpressure),
   `Io::readAll(int $handle): string` (to EOF), `Io::readExactly(int $handle, int $len): string` (exactly
   `$len` or throws on early EOF / negative length). `Io::accept(int $handle): int` is **RESERVED** — it
-  throws; a server accept loop needs a listener native the `ripht_*` floor does not yet provide.
+  throws; a server accept loop needs a listener native the `ripht_*` floor does not provide.
 - `Cpu::run(int $workUnits): void` — offload CPU work (Rust-side work-units) OFF the carrier thread; the
   fiber parks until done (`ripht_offload_thread`). It takes work-UNITS, **never a PHP closure**: the
   engine is non-ZTS, so a closure cannot run off the carrier — accepting one and running it inline would
@@ -220,7 +130,9 @@ Static facades over the ambient scheduler; the caller writes straight-line code:
 - `Net::connect(string $host, int $port, bool $tls = false): int` — an outbound reactor handle, then used
   with `Io`. **Non-blocking + deadline-cancellable:** it parks on writability (the connect-complete signal)
   and confirms the outcome, so a black-holed connect settles `Cancelled` on the context deadline instead of
-  hanging; a refused connection surfaces as `HostFault`. TLS is not yet supported.
+  hanging; a refused connection surfaces as `HostFault`. TLS is unsupported (refused `tls_unsupported`).
+  In a deterministic runtime `Net::connect` refuses (a `ReactorFault` → `HostFault`) instead of reaching
+  the network — closed by default; a test fixtures transport with `Scheduler::pipe()` + `Io`.
 - Every primitive is **cancellation-aware**: a cancelled context releases a parked primitive as an
   event (never hangs — no poll).
 
@@ -251,7 +163,7 @@ an outcome:
   deep in a call tree without threading a return through every frame. It is caught BEFORE the generic
   `Throwable` (so it never reads as a fault), and the work's spawned children are still AWAITED (it is a
   success, not a cancel). The mechanism stays agnostic about what `$value` MEANS — the consumer classifies
-  the resulting `Completed` (e.g. a framework's `Result::ok($value)`).
+  the resulting `Completed` (e.g. as a `Result::ok($value)`).
 
 > **Two-axis boundary marker (mechanism vs policy — do not erode).** These accessors report what the CALL
 > DID (the outcome axis: returned / cancelled / threw / host-faulted) — that is mechanism, so it belongs on
@@ -269,8 +181,8 @@ The four variants (match with `instanceof` for variant-specific extras):
 - `Threw(string $class, string $message, array{crossed_process?, contract_violation?} $provenance, …,
   list<array{file, line, function}> $frames = [])` — the UNIT BODY threw; provenance is raw data for the
   consumer's classifier, and `$frames` are the captured `file:line` backtrace frames taken AT THE CATCH
-  (throw site first, then `getTrace()` outward, capped at `Threw::MAX_FRAMES = 50`). Optional/last, so the
-  positional construction sites are unaffected. `$frames` cross a fork verbatim; they are raw data for the
+  (throw site first, then `getTrace()` outward, capped at `Threw::MAX_FRAMES = 50`; optional and last).
+  Frames are field-selected `{file, line, function}` — `getTrace()`'s `args`/`object` are dropped. `$frames` cross a fork verbatim; they are raw data for the
   consumer's classifier/trace, never a classified fault. Read via `$threw->frames`; `err()` is unchanged
   (`Class: message`, no frames).
 - `HostFault(string $reason)` — the SCHEDULER/REACTOR/HOST failed. **NOT a unit outcome** — the consumer
@@ -283,36 +195,40 @@ The four variants (match with `instanceof` for variant-specific extras):
   enum implementing `Ripht\Contract\Capability` (which `extends \UnitEnum`), so a grant is type-checked,
   not a magic string.
 - **Ctor args MUST be wire-safe** — scalar, null, or arrays of those. `Wire::project` validates and
-  **throws** (at project-time, naming the offending arg) on anything else. **Wire is NON-RECURSIVE in
-  v1**: it does not project a nested `Projectable` or value object, so a `Runnable`/`Projectable` carrying
-  a rich VO (a jev `Decision`, a domain object) must decompose it to scalars/arrays or carry an id and
-  re-resolve far-side — a deliberate decomposition, not a silent dead reference. (Recursive projection of
-  a nested Projectable is a candidate for a later stage; left out of v1 to stay lean.)
-- `Wire::project(Projectable): array` — versioned `{v, class, args-by-name, id, caps}` (identity minted
-  from ctor args, ⟂ outcome). The API caps are `list<Capability>` but the **wire `caps` stays
-  `list<string>`** — each is minted to its token by `Wire::capabilityToken(Capability): string`
-  (`FQCN::CaseName`, from `->name`), then the token strings are **sorted** so the MAC body is a stable
-  function of the capability SET. **The fingerprint boundary is unmoved**: the MAC still authenticates a
-  `list<string>` and the Rust native is unchanged.
+  **throws** (at project-time, naming the offending arg) on anything else. **Wire is NON-RECURSIVE**: it
+  does not project a nested `Projectable` or value object, so a `Runnable`/`Projectable` carrying a rich
+  value object must decompose it to scalars/arrays or carry an id and re-resolve far-side — a deliberate
+  decomposition, not a silent dead reference.
+- `Wire::project(Projectable): array` — versioned `{v, class, args-by-name, id, caps, fp}` (identity
+  minted from ctor args, ⟂ outcome). `fp` is the operation fingerprint — a per-message HMAC over the
+  canonical body, minted through `Ripht\Native\Fingerprint` (CONTRACT.md § Operation fingerprint); a
+  wire that cannot be authenticated throws at project-time. The API caps are `list<Capability>` but the
+  **wire `caps` is `list<string>`** — each is minted to its token by
+  `Wire::capabilityToken(Capability): string` (`FQCN::CaseName`, from `->name`), then the token strings
+  are **sorted** so the MAC body is a stable function of the capability SET. The MAC authenticates that
+  `list<string>`.
 - `Registry::declare(class-string, list<Capability> $grantedCaps)` ·
   `Registry::rehydrate(array): object` — the rebuilt object, or a `Refused(class, reason)` (also an
   object; the return type is `object` because PHP forbids `object|<class>` — branch on `instanceof
-  Refused`). Allowlist = capability gate; version skew / undeclared / missing / not-projectable /
-  ungranted → `Refused` (a value; never instantiate, never throw). **The cap check is STRING-LEVEL:**
+  Refused`). Gate order, every gate before any construction: fingerprint verify
+  (`fingerprint_invalid` / `fingerprint_unavailable` / `fingerprint_uncanonicalizable`) → version skew →
+  undeclared → ungranted → missing → not-projectable → `rehydrate_failed`. Allowlist = capability gate;
+  an undeclared wire class never autoloads. Each failure → `Refused` (a value; never instantiate, never
+  throw). **The cap check is STRING-LEVEL:**
   each granted `Capability` is serialized to its token (same `Wire::capabilityToken`) and each wire token
   is compared as an OPAQUE STRING — a Capability is NEVER instantiated from a wire token (no
   `constant()`/reflection/`from()`), and caps are never stored on the rebuilt object, so an unknown or
   forged token fails closed (`ungranted`).
-- **Forward note — `->name` is refactoring-visible and that is fine intra-fork, pre-launch.** The token
+- **Forward note — `->name` is refactoring-visible and that is fine intra-fork.** The token
   is `FQCN::CaseName` (minted from `->name`), so an IDE rename-symbol on a capability case silently
   changes a SECURITY token (app-version skew). Fine while both sides are the SAME `current_exe` across a
   fork — same enum, same names. **Deferred promotion trigger:** IF cross-version wire persistence is ever
   added (stored/queued wires, remote spawn to a DIFFERENT binary, persisted grants), promote to
   `Capability::wireToken(): string` on the interface, DEFAULTING to `$this::class . '::' . $this->name` —
   which lets a consumer who needs a frozen cross-version token override it explicitly, decoupled from both
-  the case name and any backing value, while keeping pure-enum generality. `->name`-now IS exactly that
-  future default, so it composes forward with ZERO rework — not a stopgap. (No backed `->value` is
-  required; a pure enum has none, which is why the token is `->name`, not `->value`.)
+  the case name and any backing value, while keeping pure-enum generality. The `->name` derivation IS
+  exactly that default, so it composes forward with no rework. (No backed `->value` is required; a pure
+  enum has none, which is why the token is `->name`, not `->value`.)
 
 ## Cross-process execution (real fork — CPU/fault isolation)
 
@@ -322,13 +238,15 @@ the honest home for running a PHP unit off the carrier:
 
 - `Runnable extends Projectable` — the unit of cross-process work: a `__invoke(Context): mixed` that also
   projects (a closure can't cross a fork, so it's a Projectable, not a callable).
-- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; cross-platform). It has
+- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; Linux and macOS only —
+  see `CONTRACT.md` § Rust-owned forking). It has
   nothing from the parent, so it re-runs a DECLARED composition root to rebuild its world: set
   `Runtime(?string $comprootClass)` to a re-locatable `Ripht\Contract\Comproot` class-string. The child
   autoloads it, calls `$comproot($reproducingFacts, $crossed)` → the far `Env`, and reads the far allowlist
   off the same comproot when it implements `Ripht\Contract\RegistryProvider` (without it → empty registry →
   every crossing `Refused`, a safe closed default). `ReproducingFacts` = host facts + the injected
-  `config_snapshot`; it structurally EXCLUDES process identity (`IdentityFacts`), so base `Env` reproduces.
+  `config_snapshot`; it structurally EXCLUDES process identity (`IdentityFacts`, with `ForkRole`
+  `Root`/`ForkedChild`), so base `Env` reproduces.
 - `Context::runProcess(Runnable $work, list<Projectable> $cross = []): Completion|Refused` — project →
   spawn a fresh re-exec'd child → rebuild the far `Env` via the comproot → rehydrate `$work` (Registry-
   gated, allowlist-before-instantiate) → invoke under the far `Env` → project the `Completion` back; or
@@ -337,7 +255,8 @@ the honest home for running a PHP unit off the carrier:
   reaches the far subtree this way; `carried()` NEVER auto-crosses a fork). The calling fiber parks;
   cancellation-aware (a deadline kills + reaps the child).
 - `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = []): list<Completion|Refused>`
-  — throws `LogicException` outside a scheduled fiber (as `parallel` does) — run N Runnables across sibling processes concurrently and return the FLAT results (each element IS the
+  — throws `LogicException` outside a scheduled fiber (as `parallel` does) — run N Runnables across
+  sibling processes concurrently and return the FLAT results (each element IS the
   raw `runProcess` return, NOT wrapped in a `parallel`-style `Completed`). Prefer this over
   `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
@@ -348,10 +267,14 @@ the honest home for running a PHP unit off the carrier:
   - **Refusal placement + fork-safety marker `ScopeCarrier::crossesFork(): bool`** is the consumer's intent
     marker; the real gate is Projectable + Registry.
 - A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
-  scalar/array), same as its ctor Args — a non-projectable object return can't cross. (This is what
-  closes the "Decision-as-outcome crossing": a Projectable Decision returns cleanly as `Completed`.)
-- Proven mechanism (MVP M4: a Projectable crossed a real fork, ran far-side, outcome projected back,
-  capability-refusal-as-value, identity survived). Reserved: a durable pre-forked WorkerPool over this.
+  scalar/array), same as its ctor Args — a non-projectable object return can't cross (a spawned child
+  replies `HostFault('return_not_wire_safe')`).
+- **Deterministic in-process crossing.** Under a deterministic `Runtime`, `runProcess` runs the same
+  logical crossing on the current scheduler as a coroutine — project → v7 codec round-trip → fingerprint
+  verify → Registry allowlist → comproot-built far `Env` → run — through the shared `Runtime\ForkCore`
+  the spawned child also calls, skipping only the OS spawn. A forged fingerprint or an unlisted class
+  refuses in-process exactly as in a spawned child.
+- Reserved: a durable pre-forked worker pool over this.
 
 ## Channel — bounded fiber-to-fiber streaming (no native)
 
@@ -365,18 +288,71 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 - **Fan-in:** `Context::select(Channel ...$channels): SelectResult` — await the first ready channel;
   `SelectResult{channel, value, closed}`. Cancellation-aware. (Agent turns over many streams, a server
   across connections, worker result channels.)
-- **Implemented (v1.5), same-scheduler only.** In-memory FIFO buffer + fiber park/resume (no native): a
+- **Same-scheduler only.** In-memory FIFO buffer + fiber park/resume (no native): a
   capacity-0 channel rendezvouses; `send` on a closed channel and a parked sender woken by `close` throw
   `SendOnClosed` (extends `ChannelClosed`); `close` is idempotent and drains buffered values before
   `receive` throws. An all-blocked cycle nothing can wake settles as `HostFault('deadlock')`, never a
   hang. A channel spanning a `runProcess` fork is RESERVED (it would need a socketpair transport).
 
+## Config — root boot, secret keys, redaction
+
+- **Root boot.** With `$comprootClass` set, `Runtime::run` mirrors a fork child at the ROOT: it requires
+  `$autoloadPath`, builds `ReproducingFacts` through the one shared `Runtime\FactsBuilder`
+  (`$configSnapshot` as `config`, the fork-reserved env vars stripped from `envVars`), invokes the
+  comproot for the base `Env`, and runs `$main` under a scope carrying it. Root facts and fork facts are
+  identical by construction. With no comproot, `$main` runs bare and `carried()` is `null`; a comproot
+  with no autoload path, or a class that is not a `Comproot`, is a boot error.
+- **`$secretKeys`** is a PARALLEL redaction manifest naming the top-level config keys whose values are
+  secret. It is threaded onto every scope and crosses BESIDE `config_snapshot` in the fork init frame,
+  but it is never a `ReproducingFacts` field — the comproot never reads it.
+- **`Ripht\Config\Redact::apply(array $config, list<string> $secretKeys): array`** — pure: masks each
+  listed top-level key with `Redact::MASK` (`'[redacted]'`), keeps every other value and the key order. A
+  trace, teardown-fault report, or config dump calls it before the snapshot leaves the process.
+- **The resolver is consumer code.** Layering, interpolation, and file loading live in the app
+  (`examples/config_resolution.php` is the reference); ripht-php takes only the resolved snapshot.
+
+## Std streams · Duplex
+
+- `Ripht\Std::in()/out()/err(): int` — the process standard streams as opaque reactor handles for `Io`
+  (non-blocking, backpressured, parking the fiber). Each is dup'd once per process and memoized. Which
+  descriptor each host puts on fd 0/1/2 is in CONTRACT.md § std streaming.
+- `Ripht\Duplex::open(Context $context, string $endpoint, Policy $policy): Duplex` — a persistent
+  bidirectional PHP↔Rust channel to a NAMED endpoint, owned by one spawned loop fiber bound to
+  `$context` (it cannot outlive its scope). `onEvent(\Closure $handler)` registers the inbound consumer
+  (events buffered before it are flushed to it) · `onClose(\Closure $restore)` the observable close hook ·
+  `emit(string $commandBody)` · `close()` (idempotent). `Duplex\Policy::coalesceLatest(int
+  $inboundCapacity = 256, bool $mac = false)` drops stale outbound and never blocks;
+  `Policy::lossless(int $outboundCapacity = 64, int $inboundCapacity = 256, bool $mac = false)` is a
+  bounded FIFO that parks `emit` when full. Inbound is ALWAYS
+  lossless-bounded. No head-of-line blocking between the two streams (CONTRACT.md § duplex).
+- An inbound handler that THROWS tears the whole duplex down (both streams, the handle, the endpoint's
+  EOF). Resilience to a bad frame is the consumer handler's job: recover inside it, let only
+  unrecoverable state escape.
+- `Duplex` and `Net` may throw `Ripht\Native\ReactorFault` — a host/infrastructure refusal (e.g.
+  `duplex_open: unknown_endpoint`, `inbound_overflow`). Supervision maps it to a `HostFault` completion,
+  never a unit-body `Threw`; a caller outside supervision may catch it.
+
+## Testing
+
+Testing needs no framework: the seams production uses ARE the test surface.
+
+- **Deterministic runtime.** `Runtime::deterministic()` (or `new Runtime(deterministic: true, …)`) runs a
+  virtual clock advanced to the next timer, so ordering and timing reproduce; `Scheduler::isDeterministic()`
+  reports the mode. It runs `runProcess` in-process (§ Cross-process execution) and closes `Net::connect`
+  (§ Transparent primitives).
+- **Fakes through the carrier.** Build the `Env` with the fake in place and hand it to a scope with
+  `withCarried($fakeEnv)` (or a test `Comproot` over a test `configSnapshot`); the unit resolves it at
+  dispatch exactly as in production.
+- **`Ripht\Testing\Outcome`** — thin assertions over a settled `Completion`: `assertOk`, `value`,
+  `assertThrew(?class-string)`, `assertCancelled(?CancelCause)`, `assertHostFault`. Each throws a
+  `LogicException` naming the expected and actual outcome.
+
 ## Named boundary decisions
 
 - **Redaction of `Threw.message` across a crossing:** local crossings (fork / socketpair, same host,
   same user) are **trusted** — ripht-php carries the message verbatim and does NOT redact (redaction is
-  policy). **Redaction is a consumer-egress concern** (when the consumer logs/stores/error-tracks). If a
-  future crossing is over an untrusted/remote wire, this decision is revisited at that boundary.
+  policy). **Redaction is a consumer-egress concern** (when the consumer logs/stores/error-tracks). A
+  crossing over an untrusted/remote wire revisits this decision at that boundary.
 - **Redaction of `Threw.frames` across a crossing:** identical decision, same axis as `Threw.message`. The
   mechanism NEVER redacts frames; it captures `{file, line, function}` at the catch (throw site first, then
   `getTrace()` outward, capped at `Threw::MAX_FRAMES`) and carries them verbatim across a trusted local
@@ -388,8 +364,3 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 - **Catch vs classify:** ripht-php catches (scheduler safety + cross-process) and surfaces the 4-case
   `Completion`; the consumer classifies `Threw` into its own model and escalates `HostFault`.
 - **`HostFault` never enters a finish** — it's infrastructure, routed to supervision.
-
-## Ratification
-
-**v1 — ratified 2026-09-27 by both sides** (ripht-php + the consumer consumer). Changes after v1 are
-ratified by both sides. The impl stages (C1–C7) implement exactly these interfaces — nothing more.

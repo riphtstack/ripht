@@ -11,8 +11,8 @@ use Ripht\Time;
 /**
  * Records its own pid to a file the parent can read, then sleeps far longer than the
  * parent's deadline. The parent's deadline must fire first, SIGKILL this child, and
- * reap it — so this far-side sleep never runs to completion (the C8 cancel-cleanup
- * guarantee, now over a fresh re-exec'd sibling rather than a COW fork).
+ * reap it — so this far-side sleep never runs to completion (the cancel-cleanup
+ * guarantee, over a fresh re-exec'd sibling).
  */
 final readonly class SlowPidWriter implements Runnable
 {

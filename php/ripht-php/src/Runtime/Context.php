@@ -26,7 +26,7 @@ use Ripht\Unwind;
 use Ripht\Wire;
 
 /**
- * The supervision context + nursery (implements the ratified surface), on the
+ * The supervision context + nursery (implements `Ripht\Contract\Context`), on the
  * Scheduler. Straight-line, no await: `spawn` fires a nursery-bound fiber;
  * `parallel` waits by suspending the caller. Structured by construction — a
  * context awaits its children before it concludes (no orphans).
@@ -39,7 +39,7 @@ use Ripht\Wire;
  * process-crossing allowlist `runProcess` gates on, inherited immutably down the
  * tree (a child can never widen it).
  *
- * Supervision (C3): every work settles as a raw `Completion` — `Completed` |
+ * Supervision: every work settles as a raw `Completion` — `Completed` |
  * `Cancelled` | `Threw` (unit body) | `HostFault` (reactor/host, distinct). Cancel
  * is an EVENT: a cancelled context releases its parked fibers through the scheduler
  * (deadline / explicit / parent / sibling-fault), `onReap` teardown runs on every
@@ -130,7 +130,7 @@ final class Context implements ContextContract
         $this->liveChildren++;
         $child = $this->newChild();
         $fiber = new \Fiber(function () use ($work, $child): void {
-            /** Fire: completion dropped (supervision surfacing is C3). */
+            /** Fire and forget: the completion is dropped. */
             $this->runFramed($work, $child);
             $this->childCompleted();
         });
@@ -508,8 +508,8 @@ final class Context implements ContextContract
         /**
          * DETERMINISTIC in-process crossing: instead of spawning an OS sibling, run the
          * byte-identical logical crossing on THIS scheduler as a coroutine (see
-         * {@see crossInProcess}). The non-deterministic path below is unchanged and still
-         * spawns a real fresh process.
+         * {@see crossInProcess}). The non-deterministic path below spawns a real fresh
+         * process.
          */
         if ($scheduler->isDeterministic()) {
             return $this->crossInProcess($autoloadPath, $comprootClass, $workWire, $crossWires);
@@ -568,7 +568,7 @@ final class Context implements ContextContract
      * canonical JSON, the operation-fingerprint verify, the Registry allowlist, the
      * comproot-built far `Env`, and the run — with only the OS spawn and fd inheritance
      * skipped, so a deterministic test reproduces the real crossing without a
-     * sandbox-unique process. A forged fingerprint or an unlisted class refuses here
+     * spawned process. A forged fingerprint or an unlisted class refuses here
      * exactly as it would in a spawned child, because the same `ForkCore` verifies both.
      *
      * The codec round-trip is deliberate: encoding then decoding in memory drives the

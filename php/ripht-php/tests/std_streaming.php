@@ -3,10 +3,10 @@
 declare(strict_types=1);
 
 /**
- * C17 (#9) — std streaming: stdin/stdout/stderr as opaque reactor handles, so `Io`
- * works over them non-blocking + backpressured, exactly as over a socket pair. Three
- * proofs, all driven by the Rust gate (tests/stage_c17_std_streaming.rs), which feeds
- * stdin, reads stdout, and reads stderr:
+ * Std streaming: stdin/stdout/stderr as opaque reactor handles, so `Io` works over
+ * them non-blocking + backpressured, exactly as over a socket pair. Three proofs, all
+ * driven by the stage runner's gate (`Check::StdStreaming` in tests/Runner), which
+ * feeds stdin, reads stdout, and reads stderr:
  *
  *   1) stdout write — `Io::writeAll(Std::out(), MARKER)` puts the marker on the child's
  *      REAL process stdout (the gate finds it there).
@@ -16,8 +16,9 @@ declare(strict_types=1);
  *      on writable (the gate delays draining), while a concurrent ticker fiber keeps
  *      advancing; the full payload then arrives byte-exact on the child's REAL stderr.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c17_std_streaming -- --test-threads=1
+ * Run (from php/ripht-php): `composer test`. The stage runner feeds stdin and leaves
+ * stderr unread long enough for the write to park (`Check::StdStreaming`); a bare
+ * `bin/ripht run` does neither.
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -29,11 +30,11 @@ use Ripht\Runtime\Runtime;
 use Ripht\Std;
 use Ripht\Time;
 
-/** Fixtures shared verbatim with the Rust gate. */
-const STDIN_INPUT = 'C17-STDIN-INPUT-bytes';
-const STDOUT_MARKER = 'C17-STDOUT-MARKER;';
-const ERR_BEGIN = "C17-ERR-BEGIN\n";
-const ERR_END = "\nC17-ERR-END";
+/** Fixtures shared verbatim with the runner's gate (`Check::StdStreaming`). */
+const STDIN_INPUT = 'STD-STDIN-INPUT-bytes';
+const STDOUT_MARKER = 'STD-STDOUT-MARKER;';
+const ERR_BEGIN = "STD-ERR-BEGIN\n";
+const ERR_END = "\nSTD-ERR-END";
 /** 256 KiB — far larger than any OS pipe buffer, so the writeAll MUST park. */
 const PAYLOAD_LEN = 262144;
 
@@ -129,12 +130,12 @@ $assert(
     "the ticker advanced DURING the parked stderr write (start={$ticksAtWriteStart}, done={$ticksAtWriteDone})",
 );
 
-/** Gate-visible sentinels (echo is SAPI-captured, printed to real stdout after the marker). */
+/** Gate-visible sentinels, echoed to the real stdout after the marker. */
 if ($stdinSeen === STDIN_INPUT) {
-    echo "C17-STDIN-OK\n";
+    echo "STD-STDIN-OK\n";
 }
 if ($ticksAtWriteStart >= 0 && $ticksAtWriteDone > $ticksAtWriteStart) {
-    echo "C17-BACKPRESSURE-PARKED\n";
+    echo "STD-BACKPRESSURE-PARKED\n";
 }
 echo json_encode([
     'ok' => $failures === [],

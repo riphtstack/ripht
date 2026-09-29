@@ -3,17 +3,15 @@
 declare(strict_types=1);
 
 /**
- * C4 — carried-scope binding: a scope carries one opaque, consumer-typed value,
+ * Carried-scope binding: a scope carries one opaque, consumer-typed value,
  * resolved nearest-ancestor-first; a child subtree derives its own carried value
  * that shadows the parent for that subtree only, and the derivation is observable
  * through the tree's `onScopeDerived` hook. Dependencies are bound from the carried
  * value AT DISPATCH through a consumer factory — the unit body only touches its own
- * typed field. The terse-unit enabler, at the mechanism level — no framework, no
- * ambient locator.
+ * typed field. No ambient locator.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c4_capabilities -- --test-threads=1
- *   ./target/debug/run_php php/tests/c4_capabilities.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/carried_scope.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

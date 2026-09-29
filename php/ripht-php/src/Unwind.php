@@ -15,7 +15,7 @@ namespace Ripht;
  * before the generic `Throwable` (which becomes `Threw`), so an `Unwind` never
  * reads as a fault. ripht-php stays agnostic about what `$value` MEANS — the
  * consumer classifies the resulting `Completed` exactly as it would any other
- * (e.g. a framework's `Result::ok($value)`). The unit's spawned children are still
+ * (e.g. as a `Result::ok($value)`). The unit's spawned children are still
  * awaited (structured close), because an `Unwind` is a success, not a cancel — a
  * bare `Unwind` is NOT a way to race siblings and cancel the losers; that is an
  * explicit first-wins combinator, never a plain early return.

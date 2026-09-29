@@ -3,15 +3,14 @@
 declare(strict_types=1);
 
 /**
- * C2 — transparent primitives. Straight-line PHP (no async/await): Io::read PARKS
+ * Transparent primitives. Straight-line PHP (no async/await): Io::read PARKS
  * on a real socket and wakes when data arrives; Cpu::run offloads CPU work OFF the
  * carrier thread and the scheduler keeps serving other fibers while it runs.
  * (A stage test reaches Scheduler::current()->pipe() for a raw socket pair; real
- * apps get handles from Net/Channel at later stages.)
+ * apps get handles from Net, Std, and Duplex.)
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c2_primitives -- --test-threads=1
- *   ./target/debug/run_php php/tests/c2_primitives.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/primitives.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

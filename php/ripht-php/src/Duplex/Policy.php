@@ -18,7 +18,7 @@ namespace Ripht\Duplex;
  * you are inside the process, so a per-message MAC is marginal — the same reasoning as
  * CONTRACT.md § operation fingerprint). It is a FORWARD HOOK for a REMOTE endpoint over
  * untrusted transit, where every framed body would carry an operation fingerprint; the
- * remote path is NOT built here. The sandbox `echo` endpoint is local, so MAC is off.
+ * remote path is NOT built here. Every registered endpoint is local, so MAC is off.
  */
 final class Policy
 {

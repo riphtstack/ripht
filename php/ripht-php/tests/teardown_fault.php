@@ -3,19 +3,16 @@
 declare(strict_types=1);
 
 /**
- * C22 — the teardown-fault diagnostic sink. A throwing `onReap` hook must never be
- * rethrown (teardown must complete), but its fault is now RECORDED to the Runtime's
- * `onTeardownFault` sink as a value instead of being silently dropped. Regression
- * guard for the record-don't-drop inconsistency where `reap()` swallowed a throwing
- * teardown hook at the mechanism level.
+ * The teardown-fault diagnostic sink. A throwing `onReap` hook is never rethrown
+ * (teardown must complete), and its fault is RECORDED to the Runtime's
+ * `onTeardownFault` sink as a value, never silently dropped.
  *
- * The sink receives a `FaultSnapshot` (recorded value, args-dropped — never the live
- * throwable), the reaping `Context`, and the `Completion` being reaped. It is
+ * The sink receives the reaping scope's `spl_object_id`, a `FaultSnapshot` (recorded
+ * value, args-dropped — never the live throwable), and the `Completion` being reaped. It is
  * observability only: teardown still attempts and completes every hook, in LIFO order.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c22_teardown_fault -- --test-threads=1
- *   ./target/debug/run_php php/tests/c22_teardown_fault.php
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   bin/ripht run tests/teardown_fault.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -136,8 +133,8 @@ new Runtime(
 $assert($deepSeen === 'deep-boom', 'a throwing onReap on a deep child reaches the inherited sink');
 
 /**
- * D) NO SINK = OLD BEHAVIOR: with `onTeardownFault` null, a throwing hook is still
- *    swallowed (no throw escapes) and later hooks still run — back-compat preserved.
+ * D) NO SINK: with `onTeardownFault` null, a throwing hook is swallowed (no throw
+ *    escapes) and later hooks still run.
  */
 $nullSinkLaterRan = false;
 new Runtime()->run(static function (Context $root) use (&$nullSinkLaterRan): void {
@@ -150,7 +147,7 @@ new Runtime()->run(static function (Context $root) use (&$nullSinkLaterRan): voi
         throw new \RuntimeException('null-sink-boom');
     });
 });
-$assert($nullSinkLaterRan === true, 'null sink: throwing hook swallowed, later hook still runs (back-compat)');
+$assert($nullSinkLaterRan === true, 'null sink: throwing hook swallowed, later hook still runs');
 
 /**
  * E) SINK THAT ITSELF THROWS: an `onTeardownFault` that throws does NOT break teardown —
@@ -204,7 +201,7 @@ $assert($syncLog === ['sink:sync-boom', 'hookA'], 'sink fires synchronously inli
 /**
  * G) EGRESS-SAFE FRAMES: the snapshot's frames carry code locations ONLY — every frame has
  *    exactly file/line/function, so `getTrace()`'s argument VALUES can never ride along (the
- *    same drop B3 makes for `Threw`). A throw from inside a function that took a secret arg
+ *    same drop `Threw` makes). A throw from inside a function that took a secret arg
  *    must not surface that arg through the diagnostic.
  */
 $framesShape = null;

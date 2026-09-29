@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * C23 — the boot-frozen endpoint registry, seen from PHP. The `run_php` host contributes
+ * The boot-frozen endpoint registry, seen from PHP. The test host contributes
  * one endpoint, `echo`, and freezes the set BEFORE its fork-child branch, so every unit
  * in every scope — and every `ripht_process_run` sibling — opens against the same set.
  *
@@ -18,9 +18,8 @@ declare(strict_types=1);
  *   4) unknown_endpoint_is_refused_as_a_value — `ripht_duplex_open` on an unregistered
  *      name returns the refusal value with reason `unknown_endpoint`; nothing throws.
  *
- * Run (from the ripht-php crate root):
- *   cargo test --test stage_c23_endpoint_registry -- --test-threads=1
- *   ./target/debug/run_php php/tests/c23_endpoint_registry.php     # direct, no env vars needed
+ * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
+ *   tests/bin/test-host tests/endpoint_registry.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';
@@ -47,7 +46,7 @@ $markers = [];
 
 /** A fresh, not-yet-existing marker path the endpoint creates when it sees EOF. */
 $markerPath = static function () use (&$markers): string {
-    $path = sys_get_temp_dir() . '/' . uniqid('ripht_c23_', true) . '.marker';
+    $path = sys_get_temp_dir() . '/' . uniqid('ripht_endpoint_', true) . '.marker';
     $markers[] = $path;
 
     return $path;

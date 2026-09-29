@@ -38,7 +38,7 @@
         "example:config_resolution": "bin/ripht run examples/config_resolution.php"
     },
     "scripts-descriptions": {
-        "test": "Run every stage (tests/c*.php) and every example through its host; needs `cargo xtask php-runtime` first.",
+        "test": "Run every stage (tests/*.php) and every example through its host; needs `cargo xtask php-runtime` first.",
         "stan": "PHPStan level max over src + examples (native signatures via stubs/ripht-natives.php).",
         "example": "Run the plain-PHP generality example app through the real host (bin/ripht run).",
         "example:plain_app": "Concurrent I/O + CPU pipeline — transparent scheduling, no await.",
@@ -48,6 +48,6 @@
         "example:capabilities": "Hierarchical provide/get/need + subtree override + bindVerb.",
         "example:remote_call": "SocketTransport against a local fixture + deadline client-abort.",
         "example:interop": "The opt-in Ripht\\Interop\\Revolt bridge running an Amp coroutine.",
-        "example:config_resolution": "Consumer-side config resolver (defaults<files<per-env<envVars<secrets + ${VAR}) → typed Env + Redact masking — the deferred ripht-config pattern, non-Consumer."
+        "example:config_resolution": "Consumer-side config resolver (defaults<files<per-env<envVars<secrets + ${VAR}) → typed Env + Redact masking."
     }
 }

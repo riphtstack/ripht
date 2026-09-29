@@ -13,7 +13,7 @@ use Ripht\Fork\ReproducingFacts;
  * in a fresh child of the same binary yields a byte-identical `ReproducingFacts` by
  * construction, which is exactly what lets a fork re-run reproduce the parent's base `Env`.
  *
- * Every field but `config` is derived LOCALLY and is reproducing only under the #8
+ * Every field but `config` is derived LOCALLY and is reproducing only under the
  * seal-after-boot immutability (no post-boot `putenv`/`chdir`); `config` is the one field
  * that crosses as data because it is disk-read and outside that immutability.
  *
