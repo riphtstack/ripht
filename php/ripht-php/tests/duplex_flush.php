@@ -17,7 +17,10 @@ declare(strict_types=1);
  *   - the bound expires into `ReactorFault('duplex_flush_timeout')` and the channel stays open;
  *   - a cancel of the flushing scope settles `Cancelled` well before the bound;
  *   - a close while a flush waits on unwritten output throws `ReactorFault('duplex_closed')`,
- *     and so does a flush on a closed channel that still holds unwritten output.
+ *     and so does a flush on a closed channel that still holds unwritten output;
+ *   - a flush after a cancellation's drain dropped accepted output throws
+ *     `ReactorFault('duplex_closed')`, though nothing is pending any more;
+ *   - a flush after a close with every accepted byte written returns at once.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/duplex_flush.php
@@ -282,6 +285,72 @@ $assert($tornFault === 'duplex_closed', 'torn: a close while flush waited threw 
 $assert($tornSeconds !== null && $tornSeconds < 0.5, sprintf('torn: the waiting flush resumed at the teardown, not its bound (%.3f s)', $tornSeconds ?? -1.0));
 $assert($tornLateFault === 'duplex_closed', 'torn: flush on a closed channel with unwritten output threw ReactorFault(duplex_closed) (' . ($tornLateFault ?? 'none') . ')');
 $assert($closeCount($logTorn) === 1, 'torn: the close hook fired exactly once (' . $closeCount($logTorn) . ')');
+
+/* ---- flush_after_a_dropping_drain_throws_closed ---------------------------------- */
+$logDropped = [];
+$droppedDuplex = null;
+$droppedPendingAtCancel = null;
+$droppedFault = null;
+new Runtime()->run(static function (Context $c) use (&$logDropped, &$droppedDuplex, &$droppedPendingAtCancel, &$droppedFault, $openEcho, $stall, $stalledConfig, $pending, $waitUntil): void {
+    $scope = $c->child();
+    $c->parallel([
+        static function (Context $x) use ($scope, $openEcho, $stall, $stalledConfig, &$logDropped, &$droppedDuplex): void {
+            $scope->parallel([
+                static function (Context $y) use ($openEcho, $stall, $stalledConfig, &$logDropped, &$droppedDuplex): void {
+                    $d = $openEcho($y, Policy::lossless(128), $stalledConfig, $logDropped);
+                    $droppedDuplex = $d;
+                    $stall($d);
+                    Time::sleep(5.0);
+                },
+            ]);
+        },
+        static function (Context $x) use ($scope, $pending, &$droppedDuplex, &$droppedPendingAtCancel): void {
+            Time::sleep(0.3);
+            $droppedPendingAtCancel = $droppedDuplex instanceof Duplex && $pending($droppedDuplex);
+            $scope->cancel();
+        },
+    ]);
+    $waitUntil(static function () use (&$logDropped): bool {
+        return in_array('CLOSE', $logDropped, true);
+    });
+    if (!$droppedDuplex instanceof Duplex) {
+        return;
+    }
+    try {
+        $droppedDuplex->flush(1.0);
+        $droppedFault = 'returned';
+    } catch (ReactorFault $fault) {
+        $droppedFault = $fault->getMessage();
+    }
+});
+$assert($droppedPendingAtCancel === true, 'dropped: the channel held unwritten output when its owning scope was cancelled (' . var_export($droppedPendingAtCancel, true) . ')');
+$assert($droppedFault === 'duplex_closed', 'dropped: flush after the drain dropped accepted output threw ReactorFault(duplex_closed) (' . ($droppedFault ?? 'none') . ')');
+$assert($closeCount($logDropped) === 1, 'dropped: the close hook fired exactly once (' . $closeCount($logDropped) . ')');
+
+/* ---- flush_after_a_clean_close_returns ------------------------------------------- */
+$logClean = [];
+$cleanThrew = null;
+$cleanSeconds = null;
+new Runtime()->run(static function (Context $c) use (&$logClean, &$cleanThrew, &$cleanSeconds, $openEcho, $waitUntil): void {
+    $d = $openEcho($c, Policy::lossless(), 'events=0 drain_us=0', $logClean);
+    $d->emit('CMD:a');
+    $d->emit('CMD:b');
+    $d->flush();
+    $d->close();
+    $waitUntil(static function () use (&$logClean): bool {
+        return in_array('CLOSE', $logClean, true);
+    }, 1.0);
+    $started = hrtime(true);
+    try {
+        $d->flush();
+    } catch (\Throwable $e) {
+        $cleanThrew = $e::class . ': ' . $e->getMessage();
+    }
+    $cleanSeconds = (hrtime(true) - $started) / 1e9;
+});
+$assert($cleanThrew === null, 'clean: flush after a close with everything written did not throw (' . ($cleanThrew ?? '') . ')');
+$assert($cleanSeconds !== null && $cleanSeconds < 0.005, sprintf('clean: flush after a clean close returned at once (%.4f s)', $cleanSeconds ?? -1.0));
+$assert($closeCount($logClean) === 1, 'clean: the close hook fired exactly once (' . $closeCount($logClean) . ')');
 
 echo json_encode([
     'ok' => $failures === [],

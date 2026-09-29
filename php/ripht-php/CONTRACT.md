@@ -391,14 +391,18 @@ the mechanism against the test host's `echo` endpoint.
   a handler that does not can time out with `duplex_finish_timeout` although PHP half-closed on time.
 - **Flush.** `Duplex::flush(float $timeoutSeconds = 2.0)` parks the caller until every outbound byte
   accepted so far is on the socket, then returns with the channel open. With nothing pending (empty
-  slot/FIFO, no partly written frame) it returns at once on any channel, closed or not. Otherwise the
+  slot/FIFO, no partly written frame) and no accepted output discarded it returns at once on any
+  channel, closed or not. Otherwise the
   caller parks (`Scheduler::parkBlocked`) as a flush waiter and the loop resumes every waiter on the
   turn its last pending byte is written; under coalesce-latest a later emit replaces the slot and the
   wait covers the replacement. **Bound:** a timer fiber per flush on the owning scope resumes that
   waiter with `ReactorFault('duplex_flush_timeout')`; the channel stays open and its output stays queued.
   With output unwritten on a closed channel, or when the channel tears down (close, the endpoint's EOF,
-  or a cancellation's drain, which drops pending output) before it is written, `flush` throws
-  `ReactorFault('duplex_closed')`. A cancel on the caller's scope propagates as its `CancelSignal`. A
+  or a cancellation's drain) before it is written, `flush` throws `ReactorFault('duplex_closed')`. A
+  cancellation's drain discards pending output and records whether it discarded any
+  (`Duplex::$outputDropped`); once it has, every later `flush` throws `ReactorFault('duplex_closed')`
+  although nothing is pending. `close()` discards nothing — unwritten output stays pending, so the
+  first rule already makes a later `flush` throw. A cancel on the caller's scope propagates as its `CancelSignal`. A
   flush from the channel's own inbound handler throws `LogicException`: that handler runs on the only
   fiber that writes. No new native.
 

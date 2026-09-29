@@ -361,10 +361,12 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   throws `ReactorFault('duplex_finish_timeout')` when the bound expires (the channel is closed), and on
   an already-closed channel it returns at once; a refused half-close closes the channel and is rethrown.
   `flush(float $timeoutSeconds = 2.0)` parks until every accepted outbound byte is written, then returns
-  with the channel open; with nothing pending it returns at once (closed channel included). It throws
-  `ReactorFault('duplex_flush_timeout')` at the bound (the channel stays open) and
-  `ReactorFault('duplex_closed')` when the channel is closed, or tears down, with that output unwritten; a
-  cancel on the caller's scope propagates; from the channel's own inbound handler it throws `LogicException`.
+  with the channel open; with nothing pending and every accepted byte written it returns at once (closed
+  channel included). It throws `ReactorFault('duplex_flush_timeout')` at the bound (the channel stays
+  open) and `ReactorFault('duplex_closed')` when the channel is closed, or tears down, with that output
+  unwritten, and after a cancellation's drain discarded accepted output (though nothing is pending
+  then; `close()` keeps unwritten output pending, so it falls under the first case); a cancel on the
+  caller's scope propagates; from the channel's own inbound handler it throws `LogicException`.
   A cancel or deadline on the caller's scope or on the channel's owning scope closes gracefully: pending
   output is dropped, the write side shuts, and the endpoint's EOF is awaited for at most 1.5 s in a scope
   the cancellation cannot reach; then the channel tears down and the original cancellation propagates

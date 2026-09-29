@@ -97,6 +97,9 @@ final class Duplex
     /** The finish bound elapsed before the endpoint's EOF. */
     private bool $finishExpired = false;
 
+    /** Whether a cancellation's drain discarded accepted outbound before it was written. */
+    private bool $outputDropped = false;
+
     /** The half-close refusal that ended a {@see finish}, rethrown to its caller. */
     private ?ReactorFault $finishFault = null;
 
@@ -392,18 +395,24 @@ final class Duplex
      * pending byte is written. Under coalesce-latest a later emit replaces the slot, and
      * the wait covers the replacement.
      *
-     * Returns at once when nothing is pending — on any channel, closed or not. With data
-     * pending on a closed, closing, or torn-down channel it throws
-     * `ReactorFault('duplex_closed')`, and it throws the same when the channel tears down
-     * (a close, the endpoint's EOF, or a cancellation's drain, which drops pending output)
-     * before that data is written. The wait is bounded by `$timeoutSeconds`: at expiry it
-     * throws `ReactorFault('duplex_flush_timeout')` and the channel stays open, its pending
+     * Returns at once when nothing is pending and every accepted byte was written — on any
+     * channel, closed or not. With data pending on a closed, closing, or torn-down channel
+     * it throws `ReactorFault('duplex_closed')`, and it throws the same when the channel
+     * tears down (a close, the endpoint's EOF, or a cancellation's drain) before that data
+     * is written. A cancellation's drain discards pending output; once it has discarded any,
+     * every later flush throws `ReactorFault('duplex_closed')`, though nothing is pending.
+     * A {@see close} keeps unwritten output pending, so the first rule covers it. The wait
+     * is bounded by `$timeoutSeconds`: at expiry it throws
+     * `ReactorFault('duplex_flush_timeout')` and the channel stays open, its pending
      * output still queued. A cancel or deadline on the caller's scope propagates as the
      * `CancelSignal`. Calling it from the channel's own inbound handler throws
      * `LogicException`: that handler runs on the only fiber that writes.
      */
     public function flush(float $timeoutSeconds = 2.0): void
     {
+        if ($this->outputDropped) {
+            throw new ReactorFault('duplex_closed');
+        }
         if (!$this->hasPendingOut()) {
             return;
         }
@@ -549,7 +558,8 @@ final class Duplex
     /**
      * Start the drain after a cancellation reached the loop or a {@see finish} caller —
      * once; a closed, closing, or torn-down channel has nothing to drain. Pending outbound
-     * is dropped (a partly written frame included) and parked emitters are released to
+     * is dropped (a partly written frame included), which makes every later {@see flush}
+     * throw when anything was pending, and parked emitters are released to
      * refuse as on a closed channel; the finish bound is cancelled so the shield's deadline
      * alone bounds the drain. Cancelling the loop's context wakes a loop still serving, so
      * its next turn enters the drain.
@@ -566,6 +576,7 @@ final class Duplex
             $this->scheduler->now() + (int) (self::CANCEL_DRAIN_SECONDS * 1_000_000_000),
         );
         $this->finishing = true;
+        $this->outputDropped = $this->hasPendingOut();
         $this->pendingSlot = null;
         $this->outQueue = [];
         $this->outFragment = '';
