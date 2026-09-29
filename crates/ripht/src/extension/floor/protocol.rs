@@ -48,6 +48,14 @@ pub fn clamp_timeout(requested: Option<i64>, remaining: Option<Duration>) -> Opt
     }
 }
 
+/// The protocol's name for `signal`: `interrupt` or `terminate`.
+pub(crate) fn signal_name(signal: ObservedSignal) -> &'static str {
+    match signal {
+        ObservedSignal::Interrupt => "interrupt",
+        ObservedSignal::Terminate => "terminate",
+    }
+}
+
 /// Projects one capability event to an inert PHP value.
 fn event_value(event: &Event) -> PhpValue {
     match event {
@@ -57,13 +65,7 @@ fn event_value(event: &Event) -> PhpValue {
         ]),
         Event::SignalObserved(signal) => PhpValue::assoc([
             ("kind", PhpValue::from("signal")),
-            (
-                "signal",
-                PhpValue::from(match signal {
-                    ObservedSignal::Interrupt => "interrupt",
-                    ObservedSignal::Terminate => "terminate",
-                }),
-            ),
+            ("signal", PhpValue::from(signal_name(*signal))),
         ]),
         Event::ProcessExited { watch, process } => PhpValue::assoc([
             ("kind", PhpValue::from("process_exited")),

@@ -2,6 +2,8 @@
 
 use std::error::Error;
 use std::ffi::OsString;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::fmt;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -17,6 +19,8 @@ use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
 use ripht::command::CommandAction;
 use ripht::command::{self, Command, CommandStartup, IniSelection};
 use ripht::execution::FunctionTrace;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::process::ObservedSignal;
 
 const MAX_DISPLAY_NODES: usize = 200;
 const MAX_DISPLAY_DEPTH: u32 = 32;
@@ -53,10 +57,11 @@ pub(super) fn execute(
     let startup = configure(startup, trace_enabled)?;
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    {
+    let signals = {
         process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
         process.start(startup)?;
-    }
+        process.observe_signals()?
+    };
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -84,7 +89,15 @@ pub(super) fn execute(
         process.fork_boot(boot)?;
     }
 
-    let result = prepared.execute_to_stdout()?;
+    let result = prepared.execute_to_stdout();
+
+    // Once a signal arrived, the exit is the signal's, whatever PHP returned.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(signal) = signals.settle() {
+        return Err(SignalExit(signal).into());
+    }
+
+    let result = result?;
 
     if trace_enabled {
         let mut stderr = io::stderr().lock();
@@ -101,6 +114,22 @@ pub(super) fn execute(
 
     Ok(ExitCode::from(command::exit_code(&result)))
 }
+
+/// A run that ended after SIGINT or SIGTERM. `main` exits by the signal once its
+/// engine process dropped.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Debug)]
+pub(super) struct SignalExit(pub(super) ObservedSignal);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl fmt::Display for SignalExit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ended by {:?}", self.0)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Error for SignalExit {}
 
 /// The fork boot for a script: the autoload file of the Composer project that
 /// holds it, found from the script's directory upward. A script outside any

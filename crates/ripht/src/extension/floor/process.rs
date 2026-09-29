@@ -6,6 +6,7 @@
 //! -> EngineProcess::enter(set)          first call; a fork child boots here and exits
 //! -> fork_boot · fingerprint_secret     host policy, each set once
 //! -> start(config)                      natives + engine + SIGPIPE ignored
+//! -> observe_signals()                  optional: SIGINT/SIGTERM to PHP, then the exit
 //! -> … run PHP …
 //! -> shutdown(grace)                    close every handle, join duplex handlers
 //! ```
@@ -21,6 +22,7 @@ use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
 use super::duplex;
 use super::fork;
 use super::mac::{self, FingerprintSecret, SecretError};
+use super::signals::{self, ObserveError, SignalWatch};
 use crate::extension::RegisteredExtensions;
 
 /// How long [`Drop`] waits for duplex handlers when [`EngineProcess::shutdown`] was
@@ -132,6 +134,31 @@ impl EngineProcess {
         Ok(())
     }
 
+    /// Observes SIGINT and SIGTERM for the rest of the process's life.
+    ///
+    /// Call it after [`start`](Self::start), from a process that runs PHP on its
+    /// main thread, and [`settle`](SignalWatch::settle) the watch when the run
+    /// ends. The first signal is framed to PHP through the `"signals"` endpoint
+    /// ([`SignalEndpoint`](super::SignalEndpoint)); with no subscriber, on a
+    /// second signal, or when PHP has not ended its run within two seconds, the
+    /// process releases the floor and exits by the signal at once. A script's own
+    /// `pcntl_signal` handler replaces Ripht's for its signal.
+    ///
+    /// A serve worker never calls this: its signals stay at their default
+    /// action.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::SignalsObserved`] on a second call and
+    /// [`EngineProcessError::Signals`] when the self-pipe, the watcher thread, or
+    /// a handler cannot be set up.
+    pub fn observe_signals(&self) -> Result<SignalWatch, EngineProcessError> {
+        signals::observe().map_err(|error| match error {
+            ObserveError::AlreadyObserved => EngineProcessError::SignalsObserved,
+            ObserveError::Setup(error) => EngineProcessError::Signals(error),
+        })
+    }
+
     /// The extension set this process entered with.
     #[must_use]
     pub fn registered(&self) -> &RegisteredExtensions {
@@ -199,6 +226,10 @@ pub enum EngineProcessError {
     Secret(SecretError),
     /// The engine could not be configured or started.
     Engine(SapiError),
+    /// Signals are already observed in this process.
+    SignalsObserved,
+    /// Signal observation could not be set up.
+    Signals(std::io::Error),
 }
 
 impl fmt::Display for EngineProcessError {
@@ -209,6 +240,8 @@ impl fmt::Display for EngineProcessError {
             Self::AutoloadPath(reason) => write!(formatter, "fork boot autoload path: {reason}"),
             Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),
             Self::Engine(error) => write!(formatter, "engine: {error}"),
+            Self::SignalsObserved => formatter.write_str("signals are already observed"),
+            Self::Signals(error) => write!(formatter, "signal observation: {error}"),
         }
     }
 }
@@ -218,6 +251,7 @@ impl Error for EngineProcessError {
         match self {
             Self::Secret(error) => Some(error),
             Self::Engine(error) => Some(error),
+            Self::Signals(error) => Some(error),
             _ => None,
         }
     }

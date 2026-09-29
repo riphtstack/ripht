@@ -12,6 +12,7 @@
 //! mac        operation fingerprint over an installed secret
 //! duplex     opens a registered duplex endpoint for PHP
 //! fork       ripht_process_run's spawn and the child's boot
+//! signals    SIGINT/SIGTERM handler, watcher, forced exit, "signals" endpoint
 //! process    EngineProcess: the entry that wires all of the above
 //! ```
 //!
@@ -30,9 +31,11 @@ mod natives;
 mod process;
 mod protocol;
 mod reactor;
+mod signals;
 
 pub use mac::{FingerprintSecret, SecretError};
 pub use process::{EngineProcess, EngineProcessError, ForkBoot};
+pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;

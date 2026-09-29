@@ -344,15 +344,16 @@ pub mod advanced {
         pub use crate::extension::duplex::{DuplexHandler, DuplexRegistry};
 
         /// The PHP-runtime floor's native functions, the secret its operation
-        /// fingerprint is keyed with, and the engine process entry that wires
-        /// the floor's fork, endpoints, and secret.
+        /// fingerprint is keyed with, the engine process entry that wires the
+        /// floor's fork, endpoints, and secret, and its SIGINT/SIGTERM
+        /// observation with the `"signals"` endpoint.
         #[cfg(all(
             feature = "native-functions",
             any(target_os = "linux", target_os = "macos")
         ))]
         pub use crate::extension::floor::{
             EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
-            SecretError,
+            SecretError, SignalEndpoint, SignalWatch, exit_by_signal,
         };
 
         /// The validated route prefix a mount is served under, its error, and

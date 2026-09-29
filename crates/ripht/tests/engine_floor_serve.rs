@@ -89,9 +89,27 @@ unsafe extern "C" fn zif_sigpipe_ignored(
     };
 }
 
+unsafe extern "C" fn zif_signal_dispositions(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation;
+    // `invoke` validates them and contains Rust panics.
+    let _ = unsafe {
+        native::invoke(execute_data, return_value, PhpValue::Null, |_call| {
+            Ok(PhpValue::assoc([
+                ("sigint", PhpValue::from(disposition(libc::SIGINT))),
+                ("sigterm", PhpValue::from(disposition(libc::SIGTERM))),
+            ]))
+        })
+    };
+}
+
 static SIGPIPE_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type_nullable(NativeType::Bool, true, 0)];
 
-static SIGPIPE_FUNCTIONS: [Function; 1] = [
+static DISPOSITIONS_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+
+static SIGPIPE_FUNCTIONS: [Function; 2] = [
     // SAFETY: the name and arginfo point to immutable static data, and the
     // handler uses PHP's native function calling convention.
     unsafe {
@@ -102,7 +120,34 @@ static SIGPIPE_FUNCTIONS: [Function; 1] = [
             0,
         )
     },
+    // SAFETY: as above.
+    unsafe {
+        Function::new_unchecked(
+            c"ripht_test_signal_dispositions".as_ptr(),
+            zif_signal_dispositions,
+            DISPOSITIONS_ARGINFO.as_ptr().cast(),
+            0,
+        )
+    },
 ];
+
+/// `signo`'s disposition in this process, read without changing it: `default`,
+/// `ignore`, `handler`, or `unreadable`.
+fn disposition(signo: libc::c_int) -> &'static str {
+    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+
+    // SAFETY: a null new action only queries; `current` is a valid out pointer.
+    if unsafe { libc::sigaction(signo, std::ptr::null(), &raw mut current) } != 0 {
+        return "unreadable";
+    }
+
+    match current.sa_sigaction {
+        libc::SIG_DFL => "default",
+        libc::SIG_IGN => "ignore",
+        _ => "handler",
+    }
+}
 
 /// Whether this process ignores `SIGPIPE`, read without changing it, or `None`
 /// when the disposition cannot be read.
@@ -118,7 +163,8 @@ fn sigpipe_ignored() -> Option<bool> {
     Some(current.sa_sigaction == libc::SIG_IGN)
 }
 
-/// Lets a request report the worker's `SIGPIPE` disposition.
+/// Lets a request report the worker's `SIGPIPE`, `SIGINT`, and `SIGTERM`
+/// dispositions.
 struct SigpipeProbe;
 
 impl EngineExtension for SigpipeProbe {
@@ -227,6 +273,10 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
         (
             "sigpipe_ignored_in_the_worker",
             sigpipe_ignored_in_the_worker(address).await,
+        ),
+        (
+            "interrupt_and_terminate_stay_default_in_the_worker",
+            interrupt_and_terminate_stay_default_in_the_worker(address).await,
         ),
         (
             "request_body_arrives_intact_through_php_input",
@@ -350,6 +400,17 @@ async fn sigpipe_ignored_in_the_worker(address: SocketAddr) -> CaseResult {
     ensure(reported["sigpipe_ignored"] == true, || {
         format!("SIGPIPE is not ignored in the worker: {reported}")
     })
+}
+
+/// A worker never observes signals: SIGINT and SIGTERM keep their default
+/// action, so the host's stop reaches it unchanged.
+async fn interrupt_and_terminate_stay_default_in_the_worker(address: SocketAddr) -> CaseResult {
+    let reported = get_json(address, "/?case=signals").await?;
+
+    ensure(
+        reported["sigint"] == "default" && reported["sigterm"] == "default",
+        || format!("the worker's SIGINT/SIGTERM are not default: {reported}"),
+    )
 }
 
 /// The request body reaches PHP as `php://input` byte for byte. The body opens
@@ -563,6 +624,9 @@ switch ($_GET['case'] ?? '') {
         break;
     case 'sigpipe':
         echo json_encode(['sigpipe_ignored' => ripht_test_sigpipe_ignored()]);
+        break;
+    case 'signals':
+        echo json_encode(ripht_test_signal_dispositions());
         break;
     case 'input':
         $input = file_get_contents('php://input');

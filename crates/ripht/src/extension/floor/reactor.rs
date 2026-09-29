@@ -29,8 +29,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use polling::{Event, Events, PollMode, Poller};
 
@@ -114,33 +114,78 @@ fn with_reactor<R>(body: impl FnOnce(&mut Reactor) -> Result<R, String>) -> Resu
 /// nothing ready, an empty return every caller already loops over. Idempotent,
 /// and safe before the reactor was ever opened.
 pub(crate) fn reset() {
-    {
-        let mut slot = lock(&REACTOR);
+    close_all(&mut lock(&REACTOR));
+    restore_std_flags();
+}
 
-        if let Some(reactor) = slot.as_mut() {
-            let _ = reactor.poller.notify();
+/// [`reset`] for a caller that must not wait on the thread running PHP: it
+/// retries the reactor lock every `retry` for at most `wait`, and when the lock
+/// stays busy it leaves the handles open. The standard descriptors' flags are
+/// restored either way. Returns whether the handles were closed.
+pub(crate) fn reset_within(wait: Duration, retry: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    let closed = loop {
+        match REACTOR.try_lock() {
+            Ok(mut slot) => {
+                close_all(&mut slot);
 
-            for id in reactor.armed.drain() {
-                if let Some(fd) = reactor.fds.get(&id) {
-                    let _ = reactor.poller.delete(fd);
-                }
+                break true;
             }
+            Err(TryLockError::Poisoned(poisoned)) => {
+                close_all(&mut poisoned.into_inner());
 
-            reactor.fds.clear();
-            reactor.non_socket.clear();
+                break true;
+            }
+            Err(TryLockError::WouldBlock) => {
+                let now = Instant::now();
+
+                if now >= deadline {
+                    break false;
+                }
+
+                std::thread::sleep(retry.min(deadline - now));
+            }
         }
-    }
+    };
 
     restore_std_flags();
+
+    closed
+}
+
+/// Wakes any parked [`poll`] and closes every handle; see [`reset`].
+fn close_all(slot: &mut Option<Reactor>) {
+    if let Some(reactor) = slot.as_mut() {
+        let _ = reactor.poller.notify();
+
+        for id in reactor.armed.drain() {
+            if let Some(fd) = reactor.fds.get(&id) {
+                let _ = reactor.poller.delete(fd);
+            }
+        }
+
+        reactor.fds.clear();
+        reactor.non_socket.clear();
+    }
+}
+
+/// Runs `body` while holding the reactor lock.
+#[cfg(test)]
+pub(crate) fn hold_lock_while(body: impl FnOnce()) {
+    let _held = lock(&REACTOR);
+
+    body();
 }
 
 /// Restores the original `F_GETFL` flags of every standard descriptor an
 /// [`adopt_std`] made non-blocking. Each record is consumed, so a second call is a
-/// no-op; a later adoption records the (restored) flags afresh.
+/// no-op; a later adoption records the (restored) flags afresh. The lock is held
+/// until every descriptor is restored, so a concurrent call returns only once the
+/// flags are back.
 pub(crate) fn restore_std_flags() {
-    let recorded = std::mem::take(&mut *lock(&STD_FLAGS));
+    let mut recorded = lock(&STD_FLAGS);
 
-    for (fd, flags) in recorded {
+    for (fd, flags) in recorded.drain(..) {
         // SAFETY: F_SETFL only rewrites the open-file flags of descriptor `fd`; it
         // touches no memory. A descriptor closed since adoption fails with EBADF,
         // which is ignored — there is then nothing left to restore.

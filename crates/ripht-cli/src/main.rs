@@ -13,7 +13,7 @@ use axum::http::{Method, Request};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use http_body_util::BodyExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ripht::advanced::extension::EngineProcess;
+use ripht::advanced::extension::{EngineProcess, exit_by_signal};
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeError, WorkerCommand};
 use ripht::advanced::serve::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
@@ -431,7 +431,8 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
 /// `ripht_process_run` is this binary, and it boots as a fork child from inside
 /// `EngineProcess::enter` without reaching argument parsing. `process` drops at
 /// the end of `main`, closing every floor handle PHP left open and joining the
-/// duplex handlers before the exit code is returned.
+/// duplex handlers before the exit code is returned. A run ended by SIGINT or
+/// SIGTERM exits by that signal after the drop.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {
     let process = match engine::engine_extensions()
@@ -446,7 +447,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let code = exit_code(run(Cli::parse(), &process));
+    let outcome = run(Cli::parse(), &process);
+
+    if let Err(error) = &outcome
+        && let Some(run::SignalExit(signal)) = error.downcast_ref::<run::SignalExit>()
+    {
+        let signal = *signal;
+
+        drop(process);
+        exit_by_signal(signal);
+    }
+
+    let code = exit_code(outcome);
 
     drop(process);
 

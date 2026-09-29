@@ -1,0 +1,863 @@
+//! SIGINT and SIGTERM for a process that runs PHP on its main thread.
+//!
+//! [`observe`] installs one `sigaction` handler for both signals and starts the
+//! `ripht-signals` watcher thread. The handler does the least a handler can: it
+//! records the first signal and writes one byte to a self-pipe. Everything else
+//! happens on the watcher, which never waits on the thread running PHP.
+//!
+//! ```text
+//! kill -> on_signal -> self-pipe -> watcher
+//!         watcher, first signal, a "signals" subscriber   frame it, start the bound
+//!         watcher, first signal, no subscriber            forced exit
+//!         watcher, second signal or the bound expired     forced exit
+//! main  -> SignalWatch::settle                            the signal, if one arrived
+//!       -> EngineProcess drop -> exit_by_signal           cooperative exit
+//! ```
+//!
+//! The forced exit closes every reactor handle (giving up on a busy reactor lock
+//! after [`RESET_WAIT`]), joins duplex handlers for [`HANDLER_JOIN`], restores the
+//! standard descriptors' flags, writes one line to stderr, and re-raises the
+//! signal with its default action. It never runs `exit`: atexit handlers and
+//! static destructors would run while PHP is still executing on the main thread.
+//! PHP shutdown functions, destructors, and output buffers do not run on this path.
+//!
+//! The signal mask is never changed and no signal is ignored, so a process the
+//! script starts with `exec` or `proc_open` receives both signals with their
+//! default action; a caught signal's handler is reset by `execve`. A child the
+//! script forks with `pcntl_fork` shares the handler but not the watcher, so the
+//! handler gives such a child the default action.
+//!
+//! A script that installs its own handler with `pcntl_signal` replaces this one
+//! for that signal, and Ripht does not observe it. The `"signals"` endpoint
+//! reads both dispositions when PHP subscribes: when neither handler is Ripht's,
+//! it ends the subscription at once; when one is, it subscribes, and only that
+//! signal is ever framed.
+
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use libc::c_int;
+use ripht_host::process::events::ObservedSignal;
+
+use super::protocol::signal_name;
+use super::{duplex, reactor};
+use crate::extension::descriptor::{
+    Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion,
+};
+use crate::extension::error::ExtensionError;
+use crate::extension::set::{EngineExtension, ExtensionRegistry};
+
+/// How long PHP has to end its run after the first signal was framed to it.
+const COOPERATIVE_BOUND: Duration = Duration::from_secs(2);
+
+/// How long the forced exit tries for the reactor lock before it moves on.
+const RESET_WAIT: Duration = Duration::from_millis(100);
+
+/// How long the forced exit waits for duplex handlers.
+const HANDLER_JOIN: Duration = Duration::from_millis(500);
+
+/// How long the forced exit sleeps between reactor lock attempts.
+const RESET_RETRY: Duration = Duration::from_millis(2);
+
+/// The duplex endpoint name PHP opens to receive signal frames.
+const ENDPOINT: &str = "signals";
+
+/// The pid that installed the handler. A process with another pid is a
+/// `pcntl_fork` child, which the handler gives the default action.
+static OWNER_PID: AtomicI32 = AtomicI32::new(0);
+
+/// The first signal number the handler received, or 0.
+static FIRST: AtomicI32 = AtomicI32::new(0);
+
+/// The self-pipe's non-blocking write end, or -1 before [`observe`] made it.
+static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
+
+/// The watcher's [`State`].
+static STATE: AtomicU8 = AtomicU8::new(State::Idle as u8);
+
+/// Set once [`observe`] ran, so a second call is refused.
+static OBSERVED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a watcher thread is reading the self-pipe.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// The write side of every open `"signals"` subscription.
+static SUBSCRIBERS: Mutex<Vec<Subscriber>> = Mutex::new(Vec::new());
+
+static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
+
+struct Subscriber {
+    id: u64,
+    stream: UnixStream,
+}
+
+/// Where the watcher stands. Stored in [`STATE`] as its `u8` discriminant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum State {
+    /// No signal has reached the watcher.
+    Idle = 0,
+    /// The first signal was framed to PHP; the cooperative bound is running.
+    Signalled = 1,
+    /// The run ended and main took the exit.
+    Settled = 2,
+    /// The forced exit is running.
+    Forcing = 3,
+}
+
+impl State {
+    fn from_u8(value: u8) -> Self {
+        match value {
+            0 => Self::Idle,
+            1 => Self::Signalled,
+            2 => Self::Settled,
+            _ => Self::Forcing,
+        }
+    }
+}
+
+/// What reached the watcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Event {
+    /// A signal byte, and whether a subscriber was registered when it was read.
+    Signal { subscribed: bool },
+    /// The cooperative bound elapsed.
+    BoundExpired,
+    /// A framed signal reached no subscriber.
+    Undelivered,
+}
+
+/// What the watcher does after a transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Action {
+    /// Frame the first signal to every subscriber and start the bound.
+    Frame,
+    /// Run the forced exit.
+    Force,
+    Nothing,
+}
+
+/// The watcher's transition for `event` in `state`.
+///
+/// Every signal after the first forces, including one that arrives after main
+/// settled: the process is already on its way out, and a repeated signal must
+/// not wait on a teardown that hangs.
+fn on_event(state: State, event: Event) -> (State, Action) {
+    match (state, event) {
+        (State::Idle, Event::Signal { subscribed: true }) => (State::Signalled, Action::Frame),
+        (State::Idle, Event::Signal { subscribed: false })
+        | (State::Signalled | State::Settled, Event::Signal { .. })
+        | (State::Signalled, Event::BoundExpired | Event::Undelivered) => {
+            (State::Forcing, Action::Force)
+        }
+        (_, _) => (state, Action::Nothing),
+    }
+}
+
+/// Main's transition when the run ended. A forced exit already running is
+/// never taken back.
+fn on_settle(state: State) -> State {
+    match state {
+        State::Forcing => State::Forcing,
+        State::Idle | State::Signalled | State::Settled => State::Settled,
+    }
+}
+
+/// Applies `transition` to [`STATE`] atomically and returns what it produced.
+fn transition<T>(step: impl Fn(State) -> (State, T)) -> T {
+    let mut current = STATE.load(Ordering::Acquire);
+
+    loop {
+        let (next, output) = step(State::from_u8(current));
+
+        match STATE.compare_exchange_weak(current, next as u8, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => return output,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn signal_number(signal: ObservedSignal) -> c_int {
+    match signal {
+        ObservedSignal::Interrupt => libc::SIGINT,
+        ObservedSignal::Terminate => libc::SIGTERM,
+    }
+}
+
+fn observed(signo: c_int) -> Option<ObservedSignal> {
+    match signo {
+        libc::SIGINT => Some(ObservedSignal::Interrupt),
+        libc::SIGTERM => Some(ObservedSignal::Terminate),
+        _ => None,
+    }
+}
+
+/// The first signal the handler received, if any.
+fn first_signal() -> Option<ObservedSignal> {
+    observed(FIRST.load(Ordering::Acquire))
+}
+
+/// The duplex frame for `signal`: a big-endian `u32` length, then the JSON body.
+fn signal_frame(signal: ObservedSignal) -> Vec<u8> {
+    let body = format!(r#"{{"kind":"signal","signal":"{}"}}"#, signal_name(signal));
+    let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
+    let mut frame = Vec::with_capacity(4 + body.len());
+
+    frame.extend_from_slice(&length.to_be_bytes());
+    frame.extend_from_slice(body.as_bytes());
+
+    frame
+}
+
+#[cfg(target_os = "macos")]
+fn errno_slot() -> *mut c_int {
+    // SAFETY: `__error` returns the calling thread's errno slot; it takes no lock
+    // and is async-signal-safe.
+    unsafe { libc::__error() }
+}
+
+#[cfg(target_os = "linux")]
+fn errno_slot() -> *mut c_int {
+    // SAFETY: `__errno_location` returns the calling thread's errno slot; it takes
+    // no lock and is async-signal-safe.
+    unsafe { libc::__errno_location() }
+}
+
+/// The SIGINT and SIGTERM handler.
+///
+/// Async-signal-safe: it calls `getpid`, `sigaction`, `raise`, and `write`,
+/// touches only lock-free atomics, allocates nothing, and has no panic path. It
+/// preserves `errno` for the code it interrupted.
+///
+/// In a `pcntl_fork` child it restores the default action and re-raises, so the
+/// child ends as it would without Ripht and never feeds the parent's watcher.
+/// Otherwise it records the first signal and writes one byte, the signal number,
+/// to the self-pipe on every delivery, so a second signal reaches the watcher
+/// even while the first is being handled. A full pipe drops the byte; the pipe
+/// holds far more deliveries than the watcher ever needs.
+extern "C" fn on_signal(signo: c_int) {
+    let errno = errno_slot();
+    // SAFETY: `errno` is this thread's errno slot, valid for the thread's life.
+    let saved = unsafe { *errno };
+
+    // SAFETY: `getpid` has no preconditions and is async-signal-safe.
+    if unsafe { libc::getpid() } != OWNER_PID.load(Ordering::Relaxed) {
+        // SAFETY: `default_action` and `raise` are async-signal-safe system calls
+        // on this process's own disposition; the signal stays blocked until this
+        // handler returns, when the default action ends the child.
+        unsafe {
+            default_action(signo);
+            libc::raise(signo);
+        }
+    } else {
+        let _ = FIRST.compare_exchange(0, signo, Ordering::AcqRel, Ordering::Relaxed);
+        let pipe = PIPE_WRITE.load(Ordering::Acquire);
+
+        if pipe >= 0 {
+            let byte = u8::try_from(signo).unwrap_or(0);
+
+            // SAFETY: `pipe` is the self-pipe's write end, open for the life of the
+            // process; the source is one byte on this stack frame. A non-blocking
+            // write never parks the interrupted thread.
+            unsafe {
+                libc::write(pipe, (&raw const byte).cast(), 1);
+            }
+        }
+    }
+
+    // SAFETY: as above; restoring the saved value is a plain store.
+    unsafe {
+        *errno = saved;
+    }
+}
+
+/// Sets `signo`'s disposition to the default action. Async-signal-safe.
+///
+/// # Safety
+///
+/// Callable from a signal handler; it only replaces this process's disposition
+/// for `signo` and touches no Rust memory beyond its own stack frame.
+unsafe fn default_action(signo: c_int) {
+    // SAFETY: an all-zero `sigaction` is a valid empty action; `sa_sigaction` is
+    // then set to SIG_DFL, which installs no handler.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+
+    action.sa_sigaction = libc::SIG_DFL;
+
+    // SAFETY: `action` is a valid action and the old-action pointer is null.
+    unsafe {
+        libc::sigaction(signo, &raw const action, std::ptr::null_mut());
+    }
+}
+
+fn install_handler(signo: c_int) -> io::Result<()> {
+    // SAFETY: an all-zero `sigaction` is a valid value to fill in.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    let handler: extern "C" fn(c_int) = on_signal;
+
+    action.sa_sigaction = handler as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+
+    // SAFETY: `sa_mask` is a valid `sigset_t` inside `action`.
+    unsafe {
+        libc::sigemptyset(&raw mut action.sa_mask);
+    }
+
+    // SAFETY: `action` names `on_signal`, an async-signal-safe `extern "C"`
+    // function with no panic path; the old-action pointer is null.
+    if unsafe { libc::sigaction(signo, &raw const action, std::ptr::null_mut()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Whether `signo`'s current handler is Ripht's.
+fn handler_is_ours(signo: c_int) -> bool {
+    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
+    let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+
+    // SAFETY: a null new action only queries; `current` is a valid out pointer.
+    if unsafe { libc::sigaction(signo, std::ptr::null(), &raw mut current) } != 0 {
+        return false;
+    }
+
+    let handler: extern "C" fn(c_int) = on_signal;
+
+    current.sa_sigaction == handler as libc::sighandler_t
+}
+
+/// A close-on-exec pipe; the write end is non-blocking.
+fn self_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut ends: [c_int; 2] = [-1, -1];
+
+    #[cfg(target_os = "linux")]
+    // SAFETY: `ends` is a valid two-element out array.
+    let made = unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(target_os = "macos")]
+    // SAFETY: `ends` is a valid two-element out array.
+    let made = unsafe { libc::pipe(ends.as_mut_ptr()) };
+
+    if made != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: both descriptors were just returned by `pipe` and are owned here.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
+
+    #[cfg(target_os = "macos")]
+    {
+        set_fd_flag(&read, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)?;
+        set_fd_flag(&write, libc::F_GETFD, libc::F_SETFD, libc::FD_CLOEXEC)?;
+    }
+    set_fd_flag(&write, libc::F_GETFL, libc::F_SETFL, libc::O_NONBLOCK)?;
+
+    Ok((read, write))
+}
+
+fn set_fd_flag(fd: &OwnedFd, get: c_int, set: c_int, flag: c_int) -> io::Result<()> {
+    // SAFETY: `fd` is owned and open; F_GETFD/F_GETFL only read its flags.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), get) };
+
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: as above; F_SETFD/F_SETFL only rewrite its flags.
+    if unsafe { libc::fcntl(fd.as_raw_fd(), set, flags | flag) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// Why [`observe`] failed.
+#[derive(Debug)]
+pub(crate) enum ObserveError {
+    /// Signals are already observed in this process.
+    AlreadyObserved,
+    /// The self-pipe, the watcher thread, or a handler could not be set up.
+    Setup(io::Error),
+}
+
+/// Installs the handler for SIGINT and SIGTERM and starts the watcher.
+///
+/// The self-pipe and the watcher exist before either handler is installed, so
+/// no delivery is ever written to a pipe nobody reads.
+pub(crate) fn observe() -> Result<SignalWatch, ObserveError> {
+    if OBSERVED.swap(true, Ordering::AcqRel) {
+        return Err(ObserveError::AlreadyObserved);
+    }
+
+    let (read, write) = self_pipe().map_err(ObserveError::Setup)?;
+
+    // SAFETY: `getpid` has no preconditions.
+    OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+    PIPE_WRITE.store(write.as_raw_fd(), Ordering::Release);
+    // The write end is referenced by the handler for the life of the process.
+    std::mem::forget(write);
+
+    thread::Builder::new()
+        .name("ripht-signals".to_string())
+        .spawn(move || watch(&read))
+        .map_err(ObserveError::Setup)?;
+    WATCHING.store(true, Ordering::Release);
+
+    for signo in [libc::SIGINT, libc::SIGTERM] {
+        install_handler(signo).map_err(ObserveError::Setup)?;
+    }
+
+    Ok(SignalWatch { _private: () })
+}
+
+/// The watcher: reads signal bytes and bound expiry, and acts on each
+/// transition. A forced exit ends the process from here.
+fn watch(pipe: &OwnedFd) {
+    let mut deadline: Option<Instant> = None;
+    let mut bytes = [0_u8; 16];
+
+    loop {
+        match wait_readable(pipe.as_raw_fd(), deadline) {
+            Ok(Wake::Readable) => {}
+            Ok(Wake::Expired) => {
+                deadline = None;
+                act(transition(|state| on_event(state, Event::BoundExpired)));
+
+                continue;
+            }
+            Ok(Wake::Early) => continue,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return stop_watching(),
+        }
+
+        // SAFETY: `pipe` is the self-pipe's read end, owned by this thread; the
+        // buffer is `bytes`, valid for its length.
+        let read = unsafe { libc::read(pipe.as_raw_fd(), bytes.as_mut_ptr().cast(), bytes.len()) };
+
+        if read <= 0 {
+            if read < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+
+            return stop_watching();
+        }
+
+        for _ in 0..read {
+            let subscribed = !subscribers().is_empty();
+
+            if act(transition(|state| {
+                on_event(state, Event::Signal { subscribed })
+            })) {
+                deadline = Some(Instant::now() + COOPERATIVE_BOUND);
+            }
+        }
+    }
+}
+
+/// Carries out `action`. Returns whether a frame reached a subscriber.
+fn act(action: Action) -> bool {
+    let signal = first_signal().unwrap_or(ObservedSignal::Interrupt);
+
+    match action {
+        Action::Nothing => false,
+        Action::Force => forced_exit(signal),
+        Action::Frame => {
+            if deliver(signal) {
+                return true;
+            }
+
+            act(transition(|state| on_event(state, Event::Undelivered)))
+        }
+    }
+}
+
+/// Writes `signal`'s frame to every subscriber without blocking. A subscriber
+/// the frame does not reach whole is shut down, so PHP reads end-of-file rather
+/// than a torn frame. Returns whether any subscriber received it.
+fn deliver(signal: ObservedSignal) -> bool {
+    let frame = signal_frame(signal);
+    let mut delivered = false;
+
+    for subscriber in subscribers().iter() {
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+        #[cfg(target_os = "macos")]
+        let flags = libc::MSG_DONTWAIT;
+
+        // SAFETY: the subscriber's socket is open while it is registered, and the
+        // lock is held; the buffer is `frame`, valid for its length.
+        let sent = unsafe {
+            libc::send(
+                subscriber.stream.as_raw_fd(),
+                frame.as_ptr().cast(),
+                frame.len(),
+                flags,
+            )
+        };
+
+        if usize::try_from(sent).is_ok_and(|sent| sent == frame.len()) {
+            delivered = true;
+        } else {
+            let _ = subscriber.stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    delivered
+}
+
+/// Why [`wait_readable`] returned.
+enum Wake {
+    Readable,
+    /// The deadline passed.
+    Expired,
+    /// The wait timed out before the deadline, from rounding; wait again.
+    Early,
+}
+
+/// Blocks until `fd` is readable or `deadline` passes.
+fn wait_readable(fd: RawFd, deadline: Option<Instant>) -> io::Result<Wake> {
+    let timeout = match deadline {
+        None => -1,
+        Some(deadline) => {
+            let left = deadline.saturating_duration_since(Instant::now());
+
+            c_int::try_from(left.as_millis().saturating_add(1)).unwrap_or(c_int::MAX)
+        }
+    };
+    let mut poll = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    // SAFETY: `poll` is one valid `pollfd` for the duration of the call.
+    let ready = unsafe { libc::poll(&raw mut poll, 1, timeout) };
+
+    match ready {
+        0 if deadline.is_some_and(|deadline| Instant::now() >= deadline) => Ok(Wake::Expired),
+        0 => Ok(Wake::Early),
+        ready if ready > 0 => Ok(Wake::Readable),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// The watcher cannot read the pipe: hand both signals back to their default
+/// action, so a signal still ends the process instead of vanishing into a pipe
+/// nobody reads.
+fn stop_watching() {
+    WATCHING.store(false, Ordering::Release);
+
+    for signo in [libc::SIGINT, libc::SIGTERM] {
+        if handler_is_ours(signo) {
+            // SAFETY: only this process's disposition for `signo` changes.
+            unsafe { default_action(signo) };
+        }
+    }
+}
+
+/// Releases what PHP holds without waiting on the thread running it: closes the
+/// reactor's handles unless its lock stays busy for `reset_wait`, joins duplex
+/// handlers for up to `join`, and restores the standard descriptors' flags. Each
+/// step runs whatever the one before it managed.
+fn release(reset_wait: Duration, join: Duration) {
+    let _ = reactor::reset_within(reset_wait, RESET_RETRY);
+    let _ = duplex::join_handlers(join);
+    reactor::restore_std_flags();
+}
+
+/// The forced exit: [`release`], one line on stderr, then the signal's default
+/// action.
+fn forced_exit(signal: ObservedSignal) -> ! {
+    release(RESET_WAIT, HANDLER_JOIN);
+    write_notice(signal);
+    exit_by_signal(signal)
+}
+
+/// Writes the forced exit's line with one `write(2)`, which takes no lock and
+/// cannot block on Rust's stderr buffer.
+fn write_notice(signal: ObservedSignal) {
+    let line: &[u8] = match signal {
+        ObservedSignal::Interrupt => b"ripht: SIGINT, exiting without PHP shutdown\n",
+        ObservedSignal::Terminate => b"ripht: SIGTERM, exiting without PHP shutdown\n",
+    };
+
+    // SAFETY: fd 2 is a descriptor number; the buffer is a static slice valid for
+    // its length. A closed or full stderr loses the line and nothing else.
+    unsafe {
+        libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+    }
+}
+
+/// Ends the process by `signal` with its default action, so a shell sees
+/// `128 + n`. Falls back to `_exit(128 + n)` if the signal does not end it.
+///
+/// Run it once the process has released what it holds: a binary's `main` calls
+/// it after its [`EngineProcess`](super::EngineProcess) dropped, with the
+/// signal [`SignalWatch::settle`] returned. No atexit handler or static
+/// destructor runs.
+pub fn exit_by_signal(signal: ObservedSignal) -> ! {
+    let signo = signal_number(signal);
+
+    // SAFETY: `default_action` replaces this process's disposition for `signo`;
+    // the set is a valid `sigset_t` on this stack frame, and unblocking `signo`
+    // on this thread lets `raise` deliver it at once. `_exit` ends the process
+    // without running any Rust or C destructor.
+    unsafe {
+        default_action(signo);
+
+        let mut unblock: libc::sigset_t = std::mem::zeroed();
+
+        libc::sigemptyset(&raw mut unblock);
+        libc::sigaddset(&raw mut unblock, signo);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const unblock, std::ptr::null_mut());
+        libc::raise(signo);
+        libc::_exit(128 + signo)
+    }
+}
+
+/// Whether this process's watcher is reading the self-pipe. A process spawned
+/// by `ripht_process_run` never observed signals, and a `pcntl_fork` child
+/// inherits the flag but not the watcher thread, so both answer `false`.
+fn watcher_is_live() -> bool {
+    // SAFETY: `getpid` has no preconditions.
+    WATCHING.load(Ordering::Acquire)
+        && unsafe { libc::getpid() } == OWNER_PID.load(Ordering::Relaxed)
+}
+
+fn subscribers() -> MutexGuard<'static, Vec<Subscriber>> {
+    SUBSCRIBERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Observation of SIGINT and SIGTERM, from
+/// [`EngineProcess::observe_signals`](super::EngineProcess::observe_signals).
+///
+/// While PHP runs, the first signal is framed to every `"signals"` subscriber;
+/// with none, or on a second signal, or when PHP has not ended its run within
+/// two seconds, the process exits by the signal at once. When the run ends,
+/// [`settle`](Self::settle) says whether a signal arrived: if one did, the
+/// process's exit is the signal's whatever PHP returned, and `main` ends it with
+/// [`exit_by_signal`] after its engine process dropped.
+#[derive(Debug)]
+#[must_use = "settle the watch when the run ends"]
+pub struct SignalWatch {
+    _private: (),
+}
+
+impl SignalWatch {
+    /// Ends the watch's cooperative window and returns the first signal that
+    /// arrived, if any. A signal after this forces the exit.
+    #[must_use]
+    pub fn settle(self) -> Option<ObservedSignal> {
+        transition(|state| (on_settle(state), ()));
+
+        first_signal()
+    }
+}
+
+/// Registers the `"signals"` duplex endpoint.
+///
+/// A PHP runtime opens it to receive SIGINT and SIGTERM as frames while its run
+/// is live: `[u32-BE length]{"kind":"signal","signal":"interrupt"|"terminate"}`.
+/// It frames nothing unless the process observes signals
+/// ([`EngineProcess::observe_signals`](super::EngineProcess::observe_signals));
+/// until then, and when the script's own `pcntl_signal` handlers own both
+/// signals, an open subscription ends at once and PHP reads end-of-file.
+///
+/// Named `ripht-signal-endpoint`, version `1.0.0`; declares
+/// [`Capability::Duplex`] and requires `ripht-runtime-floor`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SignalEndpoint;
+
+impl EngineExtension for SignalEndpoint {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(
+            ExtensionName::new("ripht-signal-endpoint").expect("the extension name is valid"),
+            ExtensionVersion::new(1, 0, 0),
+        )
+        .declares(Capability::Duplex)
+        .requires(
+            ExtensionName::new("ripht-runtime-floor").expect("the extension name is valid"),
+            ExtensionVersion::new(1, 0, 0),
+        )
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry.duplex()?.endpoint(ENDPOINT, serve_subscriber)
+    }
+}
+
+/// Serves one `"signals"` subscription: registers a duplicate of the socket as
+/// a subscriber, reads until PHP closes its end, then deregisters. Bytes PHP
+/// sends are discarded. In a process whose watcher is not live — one that never
+/// observed signals, or a forked child — it returns at once and PHP reads
+/// end-of-file.
+///
+/// The socket stays blocking for this read; the watcher's writes are
+/// non-blocking per call.
+fn serve_subscriber(fd: OwnedFd) {
+    if !watcher_is_live() || !(handler_is_ours(libc::SIGINT) || handler_is_ours(libc::SIGTERM)) {
+        return;
+    }
+
+    let stream = UnixStream::from(fd);
+    let Ok(writer) = stream.try_clone() else {
+        return;
+    };
+    let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+
+    subscribers().push(Subscriber { id, stream: writer });
+
+    let mut reader = &stream;
+    let mut discard = [0_u8; 256];
+
+    loop {
+        match reader.read(&mut discard) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+
+    subscribers().retain(|subscriber| subscriber.id != id);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ripht_host::process::events::ObservedSignal;
+
+    use super::{Action, Event, State, on_event, on_settle, release, signal_frame};
+    use crate::extension::floor::{reactor, test_globals};
+
+    const SIGNAL: Event = Event::Signal { subscribed: true };
+    const UNSUBSCRIBED: Event = Event::Signal { subscribed: false };
+
+    #[test]
+    fn first_signal_with_a_subscriber_frames_it() {
+        assert_eq!(
+            on_event(State::Idle, SIGNAL),
+            (State::Signalled, Action::Frame)
+        );
+    }
+
+    #[test]
+    fn no_subscriber_forces_on_first_signal() {
+        assert_eq!(
+            on_event(State::Idle, UNSUBSCRIBED),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn second_signal_forces_from_signalled() {
+        assert_eq!(
+            on_event(State::Signalled, SIGNAL),
+            (State::Forcing, Action::Force)
+        );
+        assert_eq!(
+            on_event(State::Signalled, UNSUBSCRIBED),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn bound_expiry_forces_from_signalled() {
+        assert_eq!(
+            on_event(State::Signalled, Event::BoundExpired),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn an_undelivered_frame_forces() {
+        assert_eq!(
+            on_event(State::Signalled, Event::Undelivered),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn bound_expiry_after_settle_is_ignored() {
+        assert_eq!(
+            on_event(State::Settled, Event::BoundExpired),
+            (State::Settled, Action::Nothing)
+        );
+    }
+
+    #[test]
+    fn a_signal_after_settle_forces() {
+        assert_eq!(
+            on_event(State::Settled, SIGNAL),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn nothing_moves_a_forced_exit() {
+        for event in [
+            SIGNAL,
+            UNSUBSCRIBED,
+            Event::BoundExpired,
+            Event::Undelivered,
+        ] {
+            assert_eq!(
+                on_event(State::Forcing, event),
+                (State::Forcing, Action::Nothing)
+            );
+        }
+    }
+
+    #[test]
+    fn settle_after_forcing_refuses() {
+        assert_eq!(on_settle(State::Forcing), State::Forcing);
+    }
+
+    #[test]
+    fn settle_ends_the_cooperative_window() {
+        for state in [State::Idle, State::Signalled, State::Settled] {
+            assert_eq!(on_settle(state), State::Settled);
+        }
+    }
+
+    #[test]
+    fn the_frame_is_length_prefixed_json() {
+        let frame = signal_frame(ObservedSignal::Terminate);
+        let body = br#"{"kind":"signal","signal":"terminate"}"#;
+
+        assert_eq!(
+            &frame[..4],
+            &u32::try_from(body.len()).expect("fits").to_be_bytes()
+        );
+        assert_eq!(&frame[4..], body);
+    }
+
+    #[test]
+    fn a_busy_reactor_lock_never_stalls_the_forced_exit() {
+        let _globals = test_globals();
+
+        reactor::hold_lock_while(|| {
+            assert!(
+                !reactor::reset_within(Duration::from_millis(10), Duration::from_millis(2)),
+                "the busy lock was reported as taken"
+            );
+
+            let started = Instant::now();
+
+            release(Duration::from_millis(20), Duration::from_millis(20));
+
+            assert!(
+                started.elapsed() < Duration::from_millis(500),
+                "release waited {:?} on a busy reactor lock",
+                started.elapsed()
+            );
+        });
+    }
+}

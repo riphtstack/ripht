@@ -5,13 +5,15 @@
 //! before anything else, so a process spawned by `ripht_process_run` boots from
 //! the same set its parent registered.
 
-use ripht::advanced::extension::RuntimeFloorExtension;
+use ripht::advanced::extension::{RuntimeFloorExtension, SignalEndpoint};
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 
-/// Builds the engine extensions: the PHP-runtime floor, plus the `"console"`
-/// endpoint when the `console` feature is on.
+/// Builds the engine extensions: the PHP-runtime floor and its `"signals"`
+/// endpoint, plus the `"console"` endpoint when the `console` feature is on.
 pub(crate) fn engine_extensions() -> Result<RegisteredExtensions, ExtensionError> {
-    let set = ExtensionSet::default().extension(RuntimeFloorExtension);
+    let set = ExtensionSet::default()
+        .extension(RuntimeFloorExtension)
+        .extension(SignalEndpoint);
     #[cfg(feature = "console")]
     let set = set.extension(crate::console::ConsoleEndpoint);
 
