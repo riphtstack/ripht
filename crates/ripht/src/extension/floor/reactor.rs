@@ -687,6 +687,28 @@ pub fn close(id: u64) -> Result<(), String> {
     })
 }
 
+/// Half-closes a socket handle's write side: the peer reads EOF once it drains
+/// what was sent, while this handle keeps reading. A std-stream handle is a pipe or
+/// tty, which has no write half to shut, so it is refused with `not_socket`.
+pub(crate) fn shutdown_write(id: u64) -> Result<(), String> {
+    with_reactor(|reactor| {
+        let raw = reactor
+            .fds
+            .get(&id)
+            .ok_or_else(|| "unknown_handle".to_string())?
+            .as_raw_fd();
+        if reactor.non_socket.contains(&id) {
+            return Err("not_socket".to_string());
+        }
+        // SAFETY: `raw` belongs to an `OwnedFd` the reactor holds under this lock, so
+        // it stays open for the call; `shutdown` touches no memory.
+        if unsafe { libc::shutdown(raw, libc::SHUT_WR) } < 0 {
+            return Err(format!("shutdown: {}", std::io::Error::last_os_error()));
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::IntoRawFd;
@@ -891,5 +913,62 @@ mod tests {
         // SAFETY: `source` came from `into_raw_fd` above and is closed exactly once.
         drop(unsafe { <OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(source) });
         drop(read_end);
+    }
+
+    /// After a write half-close on end A, end B reads EOF, yet B can still write
+    /// to A and A still reads it.
+    #[test]
+    fn shutdown_write_half_closes_a_socketpair() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
+        let (a, b) = socketpair().expect("socketpair");
+        // Non-blocking, so a missing half-close fails the EOF read instead of hanging it.
+        with_reactor(|reactor| {
+            set_nonblocking(
+                reactor
+                    .fds
+                    .get(&b)
+                    .ok_or_else(|| "unknown_handle".to_string())?,
+            )
+        })
+        .expect("b non-blocking");
+
+        shutdown_write(a).expect("shutdown_write");
+
+        assert_eq!(read(b, 16).expect("read on b"), b"", "b reads EOF");
+        assert_eq!(write(b, b"back").expect("write on b"), 4);
+        assert_eq!(read(a, 16).expect("read on a"), b"back");
+
+        close(a).expect("close a");
+        close(b).expect("close b");
+    }
+
+    /// A std-stream handle is a pipe or tty; a pipe stands in for it here.
+    #[test]
+    fn shutdown_write_refuses_a_pipe_handle() {
+        let _globals = test_globals();
+
+        let (read_end, write_end) = std::io::pipe().expect("pipe");
+        let source = OwnedFd::from(write_end);
+        let id = adopt_descriptor(source.as_raw_fd()).expect("adopt");
+
+        assert_eq!(shutdown_write(id).err().as_deref(), Some("not_socket"));
+
+        close(id).expect("close adopted handle");
+        restore_std_flags();
+        drop(read_end);
+    }
+
+    #[test]
+    fn shutdown_write_refuses_an_unknown_handle() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
+
+        assert_eq!(
+            shutdown_write(u64::MAX).err().as_deref(),
+            Some("unknown_handle"),
+        );
     }
 }

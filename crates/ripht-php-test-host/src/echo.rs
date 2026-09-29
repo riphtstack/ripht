@@ -35,7 +35,8 @@ impl EngineExtension for EchoEndpoint {
 /// assertion of the ripht-php duplex test. It acks each command frame it reads
 /// (emit->endpoint), steadily emits standalone event frames (endpoint->PHP, and
 /// inbound flow during outbound backpressure), can be told to drain SLOWLY (backing PHP's outbound up for the
-/// no-HOL proof), and touches an observable cleanup marker on EOF (observable close).
+/// no-HOL proof), can hold its end open after EOF (a far side that never answers a
+/// half-close), and touches an observable cleanup marker on EOF (observable close).
 /// The whole per-frame schema below is TEST POLICY, opaque to ripht.
 mod endpoint {
     use std::fs;
@@ -47,6 +48,10 @@ mod endpoint {
     /// The idle floor between read cycles, so a fast endpoint neither busy-spins nor
     /// starves — the slow-drain knob raises it well above this.
     const IDLE: Duration = Duration::from_micros(200);
+
+    /// How long a `hold_on_eof` endpoint keeps its end open after reading EOF — far
+    /// past any finish bound a test sets, and still bounded so the thread ends.
+    const HOLD: Duration = Duration::from_secs(30);
 
     /// Control config parsed from the FIRST frame the PHP side sends (test-endpoint
     /// POLICY — ripht never interprets it): how many standalone event frames to emit,
@@ -60,6 +65,10 @@ mod endpoint {
         /// outbound provably backs up (nothing drains the socket) while inbound events keep
         /// arriving. The deterministic no-HOL pressure source, free of OS-buffer-size luck.
         emit_first: bool,
+        /// When set, reading EOF does not end the endpoint: it keeps its end open for
+        /// [`HOLD`], so PHP never reads EOF back after half-closing and a finish bound
+        /// expires. Nothing is written while holding, so no probe frame reaches PHP.
+        hold_on_eof: bool,
     }
 
     pub fn run(fd: OwnedFd) {
@@ -141,6 +150,11 @@ mod endpoint {
             });
 
             if let Reads::Eof = read_into(raw, buffer)? {
+                // The caller still owns the fd, so the far side stays open while
+                // this sleeps.
+                if config.hold_on_eof {
+                    thread::sleep(HOLD);
+                }
                 return Ok(());
             }
 
@@ -161,6 +175,7 @@ mod endpoint {
             drain: Duration::ZERO,
             marker: None,
             emit_first: false,
+            hold_on_eof: false,
         };
         for token in text.split_whitespace() {
             let Some((key, value)) = token.split_once('=') else {
@@ -171,6 +186,7 @@ mod endpoint {
                 "drain_us" => config.drain = Duration::from_micros(value.parse().unwrap_or(0)),
                 "marker" => config.marker = Some(value.to_string()),
                 "emit_first" => config.emit_first = value != "0",
+                "hold_on_eof" => config.hold_on_eof = value != "0",
                 _ => {}
             }
         }

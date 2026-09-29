@@ -1,4 +1,4 @@
-//! The `ripht_*` native functions the runtime floor registers — 22 in all, across
+//! The `ripht_*` native functions the runtime floor registers — 23 in all, across
 //! eight families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the floor's readiness reactor over opaque
@@ -60,7 +60,7 @@ use super::reactor;
 /// The functions the floor registers, in CONTRACT.md order. All data is
 /// `'static`, as PHP retains the name and arginfo pointers for the life of the
 /// process.
-pub static FUNCTIONS: [Function; 22] = [
+pub static FUNCTIONS: [Function; 23] = [
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family below ---
     native(c"ripht_fd_open", zif_fd_open, &FD_NOARG),
@@ -71,6 +71,11 @@ pub static FUNCTIONS: [Function; 22] = [
     native(c"ripht_fd_read", zif_fd_read, &FD_READ_ARGINFO),
     native(c"ripht_fd_write", zif_fd_write, &FD_WRITE_ARGINFO),
     native(c"ripht_fd_close", zif_fd_close, &FD_ONE_INT_ARGINFO),
+    native(
+        c"ripht_fd_shutdown_write",
+        zif_fd_shutdown_write,
+        &FD_ONE_INT_ARGINFO,
+    ),
     // --- offload: CPU work on a Rust thread, signalled back
     //     through an offload socketpair the reactor already knows how to poll ---
     native(
@@ -650,6 +655,34 @@ unsafe extern "C" fn zif_fd_close(execute_data: *mut c_void, return_value: *mut 
     };
 }
 
+/// `ripht_fd_shutdown_write(int $handle): array`
+///
+/// Half-closes a socket handle's write side; a std-stream handle refuses with
+/// `not_socket`.
+unsafe extern "C" fn zif_fd_shutdown_write(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: as above.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let handle = call.arg_value(1)?.int()?;
+                let Ok(id) = u64::try_from(handle) else {
+                    return Ok(protocol::refused_value("bad_handle"));
+                };
+                Ok(match reactor::shutdown_write(id) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
 /// `ripht_std_stream(int $which): array` → `{ok, handle}`
 ///
 /// Registers a reactor handle over a standard descriptor — `0`=stdin, `1`=stdout,
@@ -1084,7 +1117,7 @@ mod tests {
     }
 
     /// CONTRACT.md's native set, transcribed in the order it lists them.
-    const CONTRACT_ORDER: [&str; 22] = [
+    const CONTRACT_ORDER: [&str; 23] = [
         "ripht_fd_open",
         "ripht_fd_socketpair",
         "ripht_fd_arm",
@@ -1093,6 +1126,7 @@ mod tests {
         "ripht_fd_read",
         "ripht_fd_write",
         "ripht_fd_close",
+        "ripht_fd_shutdown_write",
         "ripht_offload_thread",
         "ripht_std_stream",
         "ripht_reactor_wait",

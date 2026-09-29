@@ -1,4 +1,4 @@
-//! The PHP-runtime floor: the 22 `ripht_*` natives a PHP runtime library runs on.
+//! The PHP-runtime floor: the 23 `ripht_*` natives a PHP runtime library runs on.
 //!
 //! [`RuntimeFloorExtension`] registers them through the ordinary extension
 //! registry, as [`Capability::PhpNative`] functions, so a binary opts in by adding
@@ -6,7 +6,7 @@
 //! fingerprint covers it like any other native extension.
 //!
 //! ```text
-//! natives    the 22 registered functions and their arginfo
+//! natives    the 23 registered functions and their arginfo
 //! reactor    process-global fd reactor behind opaque integer handles
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
