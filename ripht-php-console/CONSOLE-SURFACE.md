@@ -327,7 +327,9 @@ finally
   can reach the terminal a moment before the handler finishes restoring it. After the half-close,
   `close()` returns only once the handler has restored the terminal.
 - **Where a session can open:** only a process whose fd 0 and fd 1 are the user's terminal, in its
-  foreground (§5.1). A `ripht serve` worker never can, because its fd 0 is the request pipe, so the tty
+  foreground (§5.1). A `ripht serve` worker never can, because ~~its fd 0 is the request pipe~~ — superseded 2026-09-28: its fd 0 is
+  `/dev/null` (core K4, `b78f1b4`: request frames moved to a CLOEXEC duplicate, since PHP's `STDIN` had been
+  a dup of the request pipe). So the tty
   check refuses `terminal_unavailable`. That's what protects a developer's terminal when a worker's fd 1
   is app stdout.
 
