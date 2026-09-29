@@ -145,8 +145,9 @@ fn main() {
 /// Emits `cfg(php_8_6)` when the prefix's headers declare PHP 8.6 or later, so
 /// the hand-declared layouts in `sapi/ffi.rs` follow the headers being linked.
 ///
-/// A prefix without a readable `PHP_VERSION_ID` keeps the pre-8.6 layouts; the
-/// bindgen size and offset tests refuse a mismatch against the real headers.
+/// Every PHP prefix ships `main/php_version.h`. A prefix whose header is missing
+/// or declares no `PHP_VERSION_ID` fails the build: choosing a layout without it
+/// could misread `sapi_globals` at run time.
 fn emit_php_version_cfg(prefix: &Path) {
     if let Some(include_dir) = php_include_dir(prefix) {
         println!(
@@ -157,7 +158,15 @@ fn emit_php_version_cfg(prefix: &Path) {
         );
     }
 
-    if php_version_id(prefix).is_some_and(|id| id >= PHP_8_6_VERSION_ID) {
+    let Some(version_id) = php_version_id(prefix) else {
+        panic!(
+            "RIPHT_PHP_VERSION_UNREADABLE: {} has no readable PHP_VERSION_ID in include/php/{}",
+            prefix.display(),
+            PHP_VERSION_HEADER
+        );
+    };
+
+    if version_id >= PHP_8_6_VERSION_ID {
         println!("cargo:rustc-cfg=php_8_6");
     }
 }
