@@ -40,15 +40,30 @@ const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
 
 const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
 
-/// The front controller: `?case=fork` runs one fork round trip; otherwise it
-/// reports a floor handle of its own and, given `?handle=N`, what writing to a
-/// handle id an earlier request held answered.
+/// The front controller: `?case=fork` runs one fork round trip; `?case=child`
+/// reports the worker marker it sees and what `ripht --version` printed when a
+/// request ran it; otherwise it reports a floor handle of its own and, given
+/// `?handle=N`, what writing to a handle id an earlier request held answered.
 const FRONT_CONTROLLER: &str = r#"<?php
 
 declare(strict_types=1);
 
 if (($_GET['case'] ?? '') === 'fork') {
     require __DIR__ . '/fork_round_trip.php';
+
+    return;
+}
+
+if (($_GET['case'] ?? '') === 'child') {
+    $ripht = trim((string) file_get_contents(dirname(__DIR__) . '/ripht-binary'));
+    $version = shell_exec(escapeshellarg($ripht) . ' --version 2>&1');
+
+    header('Content-Type: application/json');
+    echo json_encode([
+        'worker' => getenv('RIPHT_WORKER'),
+        'tracing' => getenv('RIPHT_WORKER_FUNCTION_TRACING'),
+        'version' => is_string($version) ? trim($version) : null,
+    ]);
 
     return;
 }
@@ -92,6 +107,8 @@ impl Fixture {
         fs::write(app.join("public/index.php"), FRONT_CONTROLLER).expect("write index.php");
         fs::write(app.join("public/fork_round_trip.php"), FORK_ROUND_TRIP)
             .expect("write fork_round_trip.php");
+        fs::write(app.join("ripht-binary"), env!("CARGO_BIN_EXE_ripht"))
+            .expect("write ripht-binary");
         fs::write(&composer, COMPOSER).expect("write composer");
         fs::set_permissions(&composer, fs::Permissions::from_mode(0o755))
             .expect("make composer executable");
@@ -132,8 +149,14 @@ struct Server {
 
 impl Server {
     fn start(fixture: &Fixture) -> Self {
+        Self::start_with(fixture, &[])
+    }
+
+    /// Starts `ripht serve` with `flags` after the log and address flags.
+    fn start_with(fixture: &Fixture, flags: &[&str]) -> Self {
+        let flags = [&["--log-format", "json", "--addr", "127.0.0.1:0"], flags].concat();
         let mut child = fixture
-            .ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"])
+            .ripht("serve", &flags)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -335,6 +358,43 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
     assert_eq!(
         round_trip["reply"]["verify"]["ok"], true,
         "the child could not verify the parent's fingerprint: {round_trip}"
+    );
+
+    let status = server.terminate();
+
+    assert!(status.success(), "ripht serve exited with {status}");
+}
+
+/// A process a request spawns inherits no worker marker, the tracing marker
+/// included: `ripht --version` run from PHP prints the version instead of
+/// waiting for an init frame.
+#[test]
+fn serve_request_children_are_not_workers() {
+    let expected = Command::new(env!("CARGO_BIN_EXE_ripht"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .expect("ripht --version runs");
+
+    assert!(expected.status.success(), "ripht --version failed");
+
+    let expected = String::from_utf8(expected.stdout).expect("version is UTF-8");
+    let fixture = Fixture::new();
+    let server = Server::start_with(&fixture, &["--trace", "strlen"]);
+    let child = server.get_json("/?case=child");
+
+    assert_eq!(
+        child["worker"], false,
+        "the worker marker reached the request: {child}"
+    );
+    assert_eq!(
+        child["tracing"], false,
+        "the tracing marker reached the request: {child}"
+    );
+    assert_eq!(
+        child["version"],
+        expected.trim(),
+        "a request's ripht child did not print its version: {child}"
     );
 
     let status = server.terminate();

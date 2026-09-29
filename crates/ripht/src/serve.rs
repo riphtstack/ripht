@@ -205,8 +205,10 @@ impl ApplicationWorkerInit {
 
 /// Runs the standard worker half of [`serve`].
 ///
-/// Call this before argument parsing when [`is_worker_process`] is true. The
-/// worker validates its own runtime bundle and executable before announcing
+/// Call this from `main` before argument parsing and before any thread is
+/// spawned, when [`is_worker_process`] is true: it removes the worker markers
+/// from the process environment, so a process a request spawns is not a worker.
+/// The worker validates its own runtime bundle and executable before announcing
 /// readiness to the host.
 ///
 /// # Errors
@@ -224,7 +226,8 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 /// handshake. Build `extensions` with the same function the host binary uses, so
 /// both processes agree on what is linked: a host that expects a different set
 /// refuses this worker at startup. With no extension registered this behaves
-/// exactly like [`run_application_worker`].
+/// exactly like [`run_application_worker`], including its contract to be called
+/// before any thread is spawned.
 ///
 /// # Errors
 ///
@@ -236,10 +239,11 @@ pub fn run_application_worker() -> Result<(), ApplicationWorkerError> {
 pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
+    let function_tracing = take_worker_markers();
     // Explicit: Swoole gates its runtime on this SAPI name, so a new default must not reach it.
     let config = ripht_php_sapi::SapiConfig::new()
         .sapi_name("embed")
-        .function_tracing(ripht_php_worker::trace_observer_requested());
+        .function_tracing(function_tracing);
 
     configure_worker_engine(config, extensions).map_err(ApplicationWorkerError::configure)?;
     ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
@@ -282,6 +286,8 @@ pub fn run_application_worker_with(
 /// Enter the process first in `main`, before [`is_worker_process`]: a child that
 /// `ripht_process_run` spawns inherits this worker's environment, so it must be
 /// dispatched by `EngineProcess::enter` before the worker branch is reached.
+/// Spawn no thread between the two: this removes the worker markers from the
+/// process environment, so a process a request spawns is not a worker.
 ///
 /// The worker bootstrap starts the engine through
 /// [`EngineProcess::start`](crate::advanced::extension::EngineProcess::start)
@@ -309,7 +315,9 @@ pub fn run_application_worker_with(
 pub fn run_application_worker_in(
     process: &crate::extension::floor::EngineProcess,
 ) -> Result<(), ApplicationWorkerError> {
-    ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
+    let function_tracing = take_worker_markers();
+
+    ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
@@ -338,7 +346,7 @@ pub fn run_application_worker_in(
         process.start(
             ripht_php_sapi::SapiConfig::new()
                 .sapi_name("embed")
-                .function_tracing(ripht_php_worker::trace_observer_requested()),
+                .function_tracing(function_tracing),
         )?;
 
         Ok(ripht_php_worker::WorkerEngine { runtime })
@@ -347,6 +355,24 @@ pub fn run_application_worker_in(
     .after_request(crate::extension::floor::request_reset)
     .serve()
     .map_err(ApplicationWorkerError::worker)
+}
+
+/// Reads whether the host armed function tracing, then removes the worker and
+/// tracing markers from the process environment, so a process a request spawns
+/// is not taken for a worker. Returns whether tracing was armed.
+fn take_worker_markers() -> bool {
+    let function_tracing = ripht_php_worker::trace_observer_requested();
+
+    // SAFETY: `remove_var` is unsound only while another thread reads or writes the
+    // environment. Both worker entry points run this first, from `main`, before any
+    // thread is spawned: their contract is to be called before argument parsing,
+    // and the worker spawns its request reader only after bootstrap returns.
+    unsafe {
+        std::env::remove_var(ripht_php_worker::WORKER_ENV);
+        std::env::remove_var(ripht_php_worker::WORKER_TRACE_ENV);
+    }
+
+    function_tracing
 }
 
 #[cfg(feature = "native-functions")]

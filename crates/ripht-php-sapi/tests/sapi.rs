@@ -3521,8 +3521,11 @@ fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
 /// A process spawned during a request inherits the process's standard
 /// descriptors and none of the duplicates the request opened for `STDIN`,
 /// `STDOUT`, and `STDERR`. The baseline is the same census spawned by this
-/// test process, so descriptors the test harness holds cancel out. The one
-/// descriptor PHP may add is the primary script itself: the engine opens it
+/// test process with its standard input inherited, as the request's child
+/// inherits it, so descriptors the test harness holds cancel out. A descriptor
+/// is extra when the baseline holds a different file at that number or none.
+/// Descriptor 1 is exempt: on both sides it is a fresh pipe to the reader. The
+/// one descriptor PHP may add is the primary script itself: the engine opens it
 /// with mode `rb`, which is not close-on-exec.
 fn spawned_child_inherits_no_request_stdio_duplicates() {
     RiphtSapi::start().expect("engine failed to start");
@@ -3530,6 +3533,7 @@ fn spawned_child_inherits_no_request_stdio_duplicates() {
 
     let baseline = std::process::Command::new("sh")
         .args(["-c", DESCRIPTOR_CENSUS])
+        .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped())
         .output()
         .expect("failed to spawn the baseline census");
@@ -3552,7 +3556,9 @@ fn spawned_child_inherits_no_request_stdio_duplicates() {
     let leaked: Vec<(&i32, &String)> = inherited
         .iter()
         .filter(|(fd, identity)| {
-            !baseline.contains_key(fd) && **identity != script_identity
+            **fd != 1
+                && baseline.get(*fd) != Some(*identity)
+                && **identity != script_identity
         })
         .collect();
 
