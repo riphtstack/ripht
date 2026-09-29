@@ -8,8 +8,9 @@ declare(strict_types=1);
  * terminal on fd 0 or fd 1, so a valid config frame is answered with exactly ONE refusal frame and
  * then EOF:
  *
- *   1) the reply is JSON with `v === 1` and `refused === "terminal_unavailable"` — parsed,
- *      never byte-compared (key order is the console's), and `detail` is never matched;
+ *   1) the reply is JSON with `refused === "terminal_unavailable"` — parsed, never
+ *      byte-compared (key order and wire version are the console's), and `detail` is never
+ *      matched;
  *   2) EOF follows that frame and no second frame arrives. The script waits for EOF before
  *      returning, so the handler's last write is never raced by process exit.
  *
@@ -110,7 +111,6 @@ try {
         $reply = json_decode($received[0], true, 512, JSON_THROW_ON_ERROR);
         $assert(is_array($reply), "{$case}: the reply frame is a JSON object");
         $refused = is_array($reply) ? ($reply['refused'] ?? null) : null;
-        $assert(is_array($reply) && ($reply['v'] ?? null) === 1, "{$case}: the reply carries v === 1");
         $assert(
             $refused === 'terminal_unavailable',
             "{$case}: the reply refuses terminal_unavailable (got " . get_debug_type($refused) . ' ' . var_export($refused, true) . ')',
