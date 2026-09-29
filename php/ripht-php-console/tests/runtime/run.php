@@ -155,6 +155,19 @@ $result = static function (string $output): array|string {
  *
  * @var array<string, array{pty: bool, alt: bool, keys: string, keysAfter: float, checks: \Closure(array<mixed>, string): void}> $cases
  */
+/**
+ * True when `stty -a` output shows canonical mode and echo on: the bare tokens `icanon` and `echo`,
+ * never their `-icanon`/`-echo` negations.
+ */
+$cooked = static function (mixed $stty): bool {
+    if (!is_string($stty)) {
+        return false;
+    }
+    $tokens = preg_split('/\s+/', $stty) ?: [];
+
+    return in_array('icanon', $tokens, true) && in_array('echo', $tokens, true);
+};
+
 $cases = [
     'off_tty_refusal' => [
         'pty' => false,
@@ -183,8 +196,43 @@ $cases = [
         'alt' => true,
         'keys' => '',
         'keysAfter' => 0.0,
-        'checks' => static function (array $r) use ($check): void {
+        'checks' => static function (array $r) use ($check, $cooked): void {
             $check(($r['caught'] ?? null) === true, 'work_that_throws_still_closes: the work\'s throw reaches the caller');
+            $check($cooked($r['stty'] ?? null), 'work_that_throws_still_closes: the terminal is cooked as soon as session() returns');
+        },
+    ],
+    'output_before_a_session_lands_first' => [
+        'pty' => true,
+        'alt' => true,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $early = strpos($output, 'EARLY-PARTIAL-LINE');
+            $enter = strpos($output, "\x1b[?1049h");
+            $check(
+                $early !== false && $enter !== false && $early < $enter,
+                'output_before_a_session_lands_first: the partial line reaches the terminal before the session opens',
+            );
+        },
+    ],
+    'last_render_reaches_the_terminal' => [
+        'pty' => true,
+        'alt' => true,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check, $cooked): void {
+            $drawn = strpos($output, 'LAST-FRAME');
+            $leave = strpos($output, "\x1b[?1049l");
+            $held = strpos($output, 'HELD-ECHO');
+            $check(
+                $drawn !== false && $leave !== false && $drawn < $leave,
+                'last_render_reaches_the_terminal: the frame rendered last is drawn before the session ends',
+            );
+            $check(
+                $held !== false && $leave !== false && $held > $leave,
+                'last_render_reaches_the_terminal: output echoed inside the session lands after the terminal is restored',
+            );
+            $check($cooked($r['stty'] ?? null), 'last_render_reaches_the_terminal: the terminal is cooked as soon as session() returns');
         },
     ],
     'over_cap_render_refuses_before_emitting' => [
@@ -202,8 +250,9 @@ $cases = [
         'alt' => false,
         'keys' => str_repeat('x', 3000),
         'keysAfter' => 0.4,
-        'checks' => static function (array $r) use ($check): void {
+        'checks' => static function (array $r) use ($check, $cooked): void {
             $check(($r['faulted'] ?? null) === true, 'undrained_events_end_the_session: the render after the flood faults');
+            $check($cooked($r['stty'] ?? null), 'undrained_events_end_the_session: the terminal is cooked as soon as session() returns');
         },
     ],
 ];

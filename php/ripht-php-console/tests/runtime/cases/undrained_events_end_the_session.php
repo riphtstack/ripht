@@ -33,5 +33,5 @@ new Runtime()->run(static function (Context $c): void {
         return null;
     });
 
-    echo 'RESULT:' . json_encode(['faulted' => $fault !== null, 'fault' => $fault]) . "\n";
+    echo 'RESULT:' . json_encode(['faulted' => $fault !== null, 'fault' => $fault, 'stty' => shell_exec('stty -a')]) . "\n";
 });

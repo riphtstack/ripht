@@ -111,13 +111,37 @@ final class DuplexConsole implements Console
         $depth = ob_get_level();
         ob_start($hold->hold(...), self::OUTPUT_CHUNK);
 
+        $completed = false;
         try {
-            return $work($ctx, $console);
+            $result = $work($ctx, $console);
+            $completed = true;
+
+            return $result;
         } finally {
             self::release($depth);
-            $console->close();
-            self::replay($hold);
+            self::end($console, $hold, $completed);
         }
+    }
+
+    /**
+     * Closes the session, then writes the held output onto the restored terminal. A failure to close
+     * surfaces only when `$work` completed: when `$work` threw, its exception is the one the caller
+     * gets, and the close failure is dropped rather than replacing it.
+     */
+    private static function end(self $console, OutputHold $hold, bool $completed): void
+    {
+        try {
+            $console->close();
+        } catch (\Throwable $fault) {
+            self::replay($hold);
+            if ($completed) {
+                throw $fault;
+            }
+
+            return;
+        }
+
+        self::replay($hold);
     }
 
     /**
@@ -151,16 +175,20 @@ final class DuplexConsole implements Console
     }
 
     /**
-     * Ends the session; idempotent. The handler sees EOF and restores the terminal on its own thread.
+     * Ends the session and returns once the terminal is restored; idempotent.
      *
-     * `Duplex::close()` only requests the teardown, so this returns before the handler has finished
-     * restoring the terminal, and output written straight after it can race the restore. `Duplex` has
-     * no call that waits for the restore.
+     * `Duplex::finish()` sends the last pending render, half-closes, and parks until the handler closes
+     * its end — which it does only after leaving the alternate screen and restoring the terminal's modes.
+     * Output written after this returns lands on the restored terminal. When the handler doesn't close
+     * within the bound, the channel is closed and `ReactorFault('duplex_finish_timeout')` is thrown.
      */
     public function close(): void
     {
-        $this->ended = true;
-        $this->duplex->close();
+        try {
+            $this->duplex->finish();
+        } finally {
+            $this->ended = true;
+        }
     }
 
     /**
