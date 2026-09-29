@@ -249,6 +249,18 @@ fn a_malformed_composer_json_still_runs_and_refuses_fork_boot_unavailable() {
     assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
 }
 
+#[test]
+fn a_project_without_its_autoload_file_refuses_fork_boot_unavailable() {
+    let application = application("<?php echo json_encode(ripht_process_run());", false);
+
+    fs::write(application.path().join("composer.json"), "{}").expect("write composer.json");
+
+    let run = run_bounded(application.path()).json();
+
+    assert_eq!(run["kind"], "refused", "the fork ran: {run}");
+    assert_eq!(run["reason"], "fork_boot_unavailable", "{run}");
+}
+
 fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {
     // SAFETY: F_GETFL only reads the open-file flags of a descriptor `fd` keeps open
     // for the duration of the call; it touches no memory.

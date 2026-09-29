@@ -105,18 +105,18 @@ pub(super) fn execute(
 /// The fork boot for a script: the autoload file of the Composer project that
 /// holds it, found from the script's directory upward. A script outside any
 /// Composer project has none, and so does one whose manifest cannot be read or
-/// parsed: the fork boot only matters to a script that forks, so an unreadable
-/// manifest must not stop a script that never does. Without a boot,
-/// `ripht_process_run` refuses `fork_boot_unavailable`.
+/// parsed, or whose autoload file does not exist yet (`composer install` never
+/// ran): the fork boot only matters to a script that forks, so none of these may
+/// stop a script that never does, and a child is never handed a path that is
+/// not there. Without a boot, `ripht_process_run` refuses `fork_boot_unavailable`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
     let directory = script.parent()?;
     let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;
     let project = parse_composer(&location).ok()?;
+    let autoload = project.vendor_directory().join("autoload.php");
 
-    Some(ForkBoot::autoload(
-        project.vendor_directory().join("autoload.php"),
-    ))
+    autoload.is_file().then(|| ForkBoot::autoload(autoload))
 }
 
 fn configure(startup: CommandStartup, trace_enabled: bool) -> Result<SapiConfig, Box<dyn Error>> {
