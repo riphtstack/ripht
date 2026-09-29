@@ -12,9 +12,12 @@
 //! plan is staged. Linux requires a staged schema-5 link plan.
 //!
 //! Configure which PHP build to use via environment variables:
-//! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root
+//! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root; wins over any selector
+//! - `RIPHT_PHP_VERSION` - `8.6` links `~/.ripht/php86` and fails when it is
+//!   unusable; `8.5` or unset searches the fallbacks below; any other value
+//!   fails
 //!
-//! If not set, the build script checks these fallback locations:
+//! If neither names a prefix, the build script checks these fallback locations:
 //! - `~/.ripht/php` (project-recommended location)
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
@@ -35,11 +38,12 @@ use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LinkPlanInput,
-    LinkPlanOutput, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_HEADER,
-    PhpPrefix, PrefixSelectionError, PrefixValidationError, StaticPhpLinkOwner,
-    cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
+    LinkPlanOutput, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_ENV,
+    PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
+    StaticPhpLinkOwner, cargo_plan_from_bytes, docs_rs_enabled,
     generate_link_plan, invalid_prefix_message, missing_prefix_message,
-    php_include_dir, php_version_id, sapi_shim_defines, select_php_prefix,
+    php_include_dir, php_version_id, prefix_candidates, sapi_shim_defines,
+    select_php_prefix, selected_prefix_message,
 };
 
 /// The most nodes one request's trace can hold.
@@ -76,6 +80,7 @@ fn main() {
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
+    println!("cargo:rerun-if-env-changed={PHP_VERSION_ENV}");
     println!(
         "cargo:rerun-if-env-changed={CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV}"
     );
@@ -177,17 +182,20 @@ fn find_php_prefix(
     target_env: &str,
 ) -> PhpPrefix {
     let explicit = env::var_os(PHP_PREFIX_ENV).map(PathBuf::from);
-    let fallbacks = env::var("HOME")
-        .map(|home| fallback_prefixes(&home).to_vec())
-        .unwrap_or_else(|_| vec![PathBuf::from("/usr/local")]);
-
-    match select_php_prefix(
-        target_os,
-        target_arch,
-        target_env,
+    let home = env::var("HOME").ok();
+    let version = env::var_os(PHP_VERSION_ENV).map(|value| {
+        value
+            .to_string_lossy()
+            .into_owned()
+    });
+    let candidates = prefix_candidates(
+        home.as_deref(),
+        version.as_deref(),
         explicit.as_deref(),
-        &fallbacks,
-    ) {
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
+
+    match select_php_prefix(target_os, target_arch, target_env, &candidates) {
         Ok(prefix) => prefix,
         Err(PrefixSelectionError::ExplicitInvalid { prefix, cause }) => {
             if matches!(
@@ -200,6 +208,16 @@ fn find_php_prefix(
             panic!(
                 "{}\nCause: {cause}",
                 invalid_prefix_message(&prefix, target_os)
+            );
+        }
+        Err(PrefixSelectionError::SelectedInvalid {
+            version,
+            prefix,
+            cause,
+        }) => {
+            panic!(
+                "{}\nCause: {cause}",
+                selected_prefix_message(version, &prefix, target_os)
             );
         }
         Err(PrefixSelectionError::NoUsableFallback) => {

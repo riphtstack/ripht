@@ -449,14 +449,16 @@ pub mod advanced {
             CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
             LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanArchive, LinkPlanInput, LinkPlanOutput,
             LinkPlanPlatformInputs, LinkPlanSourceInputs, LinkPlanTarget,
-            MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, PhpPrefix, PrefixSelectionError,
+            MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS,
+            PhpPrefix, PhpVersionSelectionError, PrefixCandidates, PrefixSelectionError,
             PrefixValidationError, REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner,
             ValidatedLinkPlan, cargo_plan, cargo_plan_from_bytes,
             complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes,
             generate_link_plan, inspect_link_plan, inspect_link_plan_from_bytes,
             invalid_prefix_message, link_plan_input, missing_prefix_message, php_include_dir,
-            propagating_directive, sapi_shim_defines, select_php_prefix, staged_link_plan,
-            staged_link_plan_entry, validate_runtime_prefix, validate_static_runtime_contract,
+            prefix_candidates, propagating_directive, sapi_shim_defines, select_php_prefix,
+            selected_prefix_message, staged_link_plan, staged_link_plan_entry,
+            validate_runtime_prefix, validate_static_runtime_contract,
         };
     }
 

@@ -113,6 +113,8 @@ parent process environment.
 Execution requires a compatible static PHP prefix. Ripht looks at
 `RIPHT_PHP_SAPI_PREFIX`, then `$HOME/.ripht/php`, `$HOME/.local/php`, and
 `/usr/local`.
+With `RIPHT_PHP_SAPI_PREFIX` unset, `RIPHT_PHP_VERSION=8.6` links
+`$HOME/.ripht/php86` alone and `8.5` keeps the fallback order.
 
 ```bash
 export RIPHT_PHP_SAPI_PREFIX="$HOME/.ripht/php"

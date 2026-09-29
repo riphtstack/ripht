@@ -7,12 +7,13 @@ use sha2::{Digest, Sha256};
 use ripht_runtime_manifest::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, GenerateError, LINK_PLAN,
     LINUX_REQUIRED_LINK_DIRECTIVES, LinkPlanInput, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV,
+    PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpVersionSelectionError, PrefixCandidates,
     PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
     archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
     docs_rs_enabled, fallback_prefixes, generate_link_plan as generate, inspect_link_plan,
     invalid_prefix_message, link_plan_input, missing_prefix_message, php_version_id,
-    propagating_directive, sapi_shim_defines, select_php_prefix, validate_runtime_prefix,
-    validate_static_runtime_contract,
+    prefix_candidates, propagating_directive, sapi_shim_defines, select_php_prefix,
+    selected_prefix_message, validate_runtime_prefix, validate_static_runtime_contract,
 };
 
 #[test]
@@ -476,8 +477,7 @@ fn fallback_selection_skips_incomplete_prefixes() {
         "macos",
         "aarch64",
         "",
-        None,
-        &[incomplete.clone(), complete.clone()],
+        &PrefixCandidates::Fallbacks(vec![incomplete.clone(), complete.clone()]),
     )
     .expect("complete fallback");
 
@@ -498,8 +498,7 @@ fn explicit_incomplete_prefix_fails_without_trying_fallbacks() {
         "macos",
         "aarch64",
         "",
-        Some(&explicit),
-        std::slice::from_ref(&fallback),
+        &PrefixCandidates::Explicit(explicit.clone()),
     )
     .expect_err("invalid explicit prefix");
 
@@ -537,8 +536,7 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
         "linux",
         "x86_64",
         "musl",
-        None,
-        &[macos_only.clone(), linux.clone()],
+        &PrefixCandidates::Fallbacks(vec![macos_only.clone(), linux.clone()]),
     )
     .expect("Linux staged fallback");
 
@@ -548,8 +546,7 @@ fn prefix_selection_uses_the_target_specific_plan_source() {
             "linux",
             "x86_64",
             "musl",
-            Some(&macos_only),
-            std::slice::from_ref(&linux),
+            &PrefixCandidates::Explicit(macos_only.clone()),
         ),
         Err(PrefixSelectionError::ExplicitInvalid { prefix, .. })
             if prefix == macos_only
@@ -601,7 +598,12 @@ fn unsupported_targets_fail_before_prefix_or_plan_validation() {
     let prefix = prefix("unsupported-target");
 
     assert_eq!(
-        select_php_prefix("windows", "x86_64", "msvc", Some(&prefix), &[]),
+        select_php_prefix(
+            "windows",
+            "x86_64",
+            "msvc",
+            &PrefixCandidates::Explicit(prefix.clone()),
+        ),
         Err(PrefixSelectionError::UnsupportedTarget(
             "windows".to_string()
         ))
@@ -650,8 +652,13 @@ fn prefix_validation_requires_usable_headers() {
         validate_runtime_prefix(&prefix, "macos", "aarch64", "").is_err(),
         "a bad staged plan must make the prefix unusable"
     );
-    let error = select_php_prefix("macos", "aarch64", "", Some(&prefix), &[])
-        .expect_err("a malformed explicit plan must preserve its cause");
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        &PrefixCandidates::Explicit(prefix.clone()),
+    )
+    .expect_err("a malformed explicit plan must preserve its cause");
     assert!(matches!(
         &error,
         PrefixSelectionError::ExplicitInvalid {
@@ -732,8 +739,7 @@ fn fallback_selection_skips_an_unusable_derived_plan() {
         "macos",
         "aarch64",
         "",
-        None,
-        &[unusable.clone(), usable.clone()],
+        &PrefixCandidates::Fallbacks(vec![unusable.clone(), usable.clone()]),
     )
     .expect("later derivable fallback");
 
@@ -753,8 +759,7 @@ fn explicit_prefix_with_an_unusable_derived_plan_fails_immediately() {
         "macos",
         "aarch64",
         "",
-        Some(&explicit),
-        std::slice::from_ref(&fallback),
+        &PrefixCandidates::Explicit(explicit.clone()),
     )
     .expect_err("invalid explicit derivation");
 
@@ -1093,6 +1098,115 @@ fn write_source_plan(prefix: &Path, source_inputs: serde_json::Value) -> PathBuf
     let path = prefix.join("lib").join(LINK_PLAN);
     fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
     path
+}
+
+#[test]
+fn unset_and_8_5_version_selectors_search_the_fallbacks_in_order() {
+    let fallbacks = PrefixCandidates::Fallbacks(fallback_prefixes("/home/dev").to_vec());
+
+    assert_eq!(
+        prefix_candidates(Some("/home/dev"), None, None),
+        Ok(fallbacks.clone())
+    );
+    assert_eq!(
+        prefix_candidates(Some("/home/dev"), Some("8.5"), None),
+        Ok(fallbacks)
+    );
+    assert_eq!(
+        prefix_candidates(None, None, None),
+        Ok(PrefixCandidates::Fallbacks(vec![PathBuf::from(
+            "/usr/local"
+        )]))
+    );
+}
+
+#[test]
+fn the_8_6_version_selector_names_one_prefix_without_fallbacks() {
+    let candidates = prefix_candidates(Some("/home/dev"), Some("8.6"), None).expect("8.6");
+
+    assert_eq!(
+        candidates,
+        PrefixCandidates::Selected {
+            version: "8.6",
+            prefix: PathBuf::from("/home/dev/.ripht/php86"),
+        }
+    );
+    assert_eq!(
+        candidates.paths(),
+        [PathBuf::from("/home/dev/.ripht/php86")]
+    );
+    assert_eq!(
+        prefix_candidates(None, Some("8.6"), None),
+        Err(PhpVersionSelectionError::HomeUnset { version: "8.6" })
+    );
+}
+
+#[test]
+fn unknown_version_selectors_fail_listing_the_accepted_values() {
+    for value in ["9.9", "8", "8.6.0", ""] {
+        let error =
+            prefix_candidates(Some("/home/dev"), Some(value), None).expect_err("unknown selector");
+
+        assert_eq!(
+            error,
+            PhpVersionSelectionError::Unsupported(value.to_string())
+        );
+        let message = error.to_string();
+        assert!(message.contains(PHP_VERSION_ENV), "{message}");
+        for accepted in PHP_VERSION_SELECTORS {
+            assert!(message.contains(accepted), "{message}");
+        }
+    }
+}
+
+#[test]
+fn an_explicit_prefix_wins_over_any_version_selector() {
+    let explicit = Path::new("/opt/php");
+
+    for version in [None, Some("8.5"), Some("8.6"), Some("9.9")] {
+        assert_eq!(
+            prefix_candidates(Some("/home/dev"), version, Some(explicit)),
+            Ok(PrefixCandidates::Explicit(explicit.to_path_buf())),
+            "{version:?}"
+        );
+    }
+}
+
+#[test]
+fn a_selected_prefix_that_fails_validation_fails_naming_that_prefix() {
+    let selected = prefix("selected-incomplete");
+    fs::remove_file(selected.join("lib/libphp.a")).expect("remove libphp.a");
+
+    let error = select_php_prefix(
+        "macos",
+        "aarch64",
+        "",
+        &PrefixCandidates::Selected {
+            version: "8.6",
+            prefix: selected.clone(),
+        },
+    )
+    .expect_err("an unusable selected prefix never falls back");
+
+    assert_eq!(
+        error,
+        PrefixSelectionError::SelectedInvalid {
+            version: "8.6",
+            prefix: selected.clone(),
+            cause: PrefixValidationError::MissingStaticLibrary,
+        }
+    );
+    let message = selected_prefix_message("8.6", &selected, "macos");
+    assert!(
+        message.contains(&format!("{PHP_VERSION_ENV}=8.6")),
+        "{message}"
+    );
+    assert!(
+        message.contains(&selected.display().to_string()),
+        "{message}"
+    );
+    assert!(message.contains(PHP_PREFIX_ENV), "{message}");
+    let _ = fs::remove_dir_all(selected);
 }
 
 fn prefix(name: &str) -> PathBuf {

@@ -62,6 +62,11 @@ location the build searches in order:
 2. `~/.local/php`
 3. `/usr/local`
 
+With `RIPHT_PHP_SAPI_PREFIX` unset, `RIPHT_PHP_VERSION` selects by PHP
+version: `8.6` links `~/.ripht/php86` and fails when that prefix is unusable,
+`8.5` searches the list above, and any other value fails. An explicit
+`RIPHT_PHP_SAPI_PREFIX` wins over `RIPHT_PHP_VERSION`.
+
 Fallback locations are considered usable only when the archive, required PHP
 headers, and target-specific linker-input source produce a valid plan.
 Incomplete fallback locations are skipped so a later complete location can be

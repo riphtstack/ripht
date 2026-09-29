@@ -20,12 +20,19 @@ struct Output {
 }
 
 /// The CLI of the static prefix the build links when `RIPHT_PHP_SAPI_PREFIX` is
-/// unset: the first fallback prefix holding `lib/libphp.a`, in the build's order.
+/// unset: the first candidate holding `lib/libphp.a`, in the build's order,
+/// under the build's `RIPHT_PHP_VERSION` selector.
 fn build_prefix_php() -> Option<PathBuf> {
-    let home = env::var("HOME").ok()?;
+    let home = env::var("HOME").ok();
+    let version = env::var_os(ripht_runtime_manifest::PHP_VERSION_ENV)
+        .map(|value| value.to_string_lossy().into_owned());
+    let candidates =
+        ripht_runtime_manifest::prefix_candidates(home.as_deref(), version.as_deref(), None)
+            .ok()?;
 
-    ripht_runtime_manifest::fallback_prefixes(&home)
-        .into_iter()
+    candidates
+        .paths()
+        .iter()
         .find(|prefix| prefix.join("lib/libphp.a").is_file())
         .map(|prefix| prefix.join("bin/php"))
         .filter(|candidate| candidate.is_file())

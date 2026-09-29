@@ -9,6 +9,11 @@ use sha2::{Digest, Sha256};
 
 /// Environment variable selecting the static PHP installation prefix.
 pub const PHP_PREFIX_ENV: &str = "RIPHT_PHP_SAPI_PREFIX";
+/// Environment variable selecting a PHP version's prefix when
+/// [`PHP_PREFIX_ENV`] is unset.
+pub const PHP_VERSION_ENV: &str = "RIPHT_PHP_VERSION";
+/// The values [`PHP_VERSION_ENV`] accepts.
+pub const PHP_VERSION_SELECTORS: [&str; 2] = ["8.5", "8.6"];
 /// Cargo feature environment variable that transfers final link ownership.
 pub const CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV: &str = "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP";
 
@@ -308,12 +313,22 @@ impl StaticPhpLinkOwner {
     }
 }
 
-/// Failure while selecting an explicit or fallback static PHP prefix.
+/// Failure while selecting an explicit, version-selected, or fallback static
+/// PHP prefix.
 #[derive(Debug, Eq, PartialEq)]
 pub enum PrefixSelectionError {
     /// The explicitly selected prefix failed validation.
     ExplicitInvalid {
         /// Prefix selected by the caller.
+        prefix: PathBuf,
+        /// Validation failure for that prefix.
+        cause: PrefixValidationError,
+    },
+    /// The prefix a [`PHP_VERSION_ENV`] selector names failed validation.
+    SelectedInvalid {
+        /// The accepted selector value.
+        version: &'static str,
+        /// Prefix the selector names.
         prefix: PathBuf,
         /// Validation failure for that prefix.
         cause: PrefixValidationError,
@@ -425,6 +440,96 @@ pub fn fallback_prefixes(home: &str) -> [PathBuf; 3] {
         PathBuf::from(home).join(".local").join("php"),
         PathBuf::from("/usr/local"),
     ]
+}
+
+/// The prefixes one build may link, and whether any of them may be skipped.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PrefixCandidates {
+    /// The prefix [`PHP_PREFIX_ENV`] names. It is used or the build fails.
+    Explicit(PathBuf),
+    /// The prefix a [`PHP_VERSION_ENV`] selector names. It is used or the
+    /// build fails; no fallback stands in for another PHP version.
+    Selected {
+        /// The accepted selector value.
+        version: &'static str,
+        /// Prefix the selector names.
+        prefix: PathBuf,
+    },
+    /// Prefixes tried in order. Unusable ones are skipped.
+    Fallbacks(Vec<PathBuf>),
+}
+
+impl PrefixCandidates {
+    /// Every candidate path in lookup order.
+    pub fn paths(&self) -> &[PathBuf] {
+        match self {
+            Self::Explicit(prefix) | Self::Selected { prefix, .. } => std::slice::from_ref(prefix),
+            Self::Fallbacks(prefixes) => prefixes,
+        }
+    }
+}
+
+/// Failure while reading a [`PHP_VERSION_ENV`] selector.
+#[derive(Debug, Eq, PartialEq)]
+pub enum PhpVersionSelectionError {
+    /// The selector value is not one of [`PHP_VERSION_SELECTORS`].
+    Unsupported(String),
+    /// The selector names a prefix under `HOME`, and `HOME` is unset.
+    HomeUnset {
+        /// The accepted selector value.
+        version: &'static str,
+    },
+}
+
+impl std::fmt::Display for PhpVersionSelectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported(value) => write!(
+                formatter,
+                "RIPHT_PHP_VERSION_UNSUPPORTED: {PHP_VERSION_ENV}={value:?} is not accepted; \
+                 accepted values: {}",
+                PHP_VERSION_SELECTORS.join(", ")
+            ),
+            Self::HomeUnset { version } => write!(
+                formatter,
+                "RIPHT_PHP_VERSION_HOME_UNSET: {PHP_VERSION_ENV}={version} selects a \
+                 prefix under HOME, and HOME is unset"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PhpVersionSelectionError {}
+
+/// Resolves which prefixes a build may link.
+///
+/// An explicit prefix wins over any selector. `8.6` names `~/.ripht/php86`
+/// alone. `8.5` and an unset selector search [`fallback_prefixes`], or
+/// `/usr/local` alone when `home` is unknown.
+pub fn prefix_candidates(
+    home: Option<&str>,
+    version: Option<&str>,
+    explicit: Option<&Path>,
+) -> Result<PrefixCandidates, PhpVersionSelectionError> {
+    if let Some(prefix) = explicit {
+        return Ok(PrefixCandidates::Explicit(prefix.to_path_buf()));
+    }
+
+    match version {
+        None | Some("8.5") => Ok(PrefixCandidates::Fallbacks(home.map_or_else(
+            || vec![PathBuf::from("/usr/local")],
+            |home| fallback_prefixes(home).to_vec(),
+        ))),
+        Some("8.6") => {
+            let version = "8.6";
+            let home = home.ok_or(PhpVersionSelectionError::HomeUnset { version })?;
+            Ok(PrefixCandidates::Selected {
+                version,
+                prefix: PathBuf::from(home).join(".ripht").join("php86"),
+            })
+        }
+        Some(other) => Err(PhpVersionSelectionError::Unsupported(other.to_string())),
+    }
 }
 
 fn validate_php_prefix_result(
@@ -553,13 +658,13 @@ fn validate_php_config(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Selects and validates an explicit prefix or the first usable fallback.
+/// Validates the explicit or selected prefix, or picks the first usable
+/// fallback.
 pub fn select_php_prefix(
     target_os: &str,
     target_arch: &str,
     target_env: &str,
-    explicit: Option<&Path>,
-    fallbacks: &[PathBuf],
+    candidates: &PrefixCandidates,
 ) -> Result<PhpPrefix, PrefixSelectionError> {
     if !matches!(target_os, "macos" | "linux") {
         return Err(PrefixSelectionError::UnsupportedTarget(
@@ -567,21 +672,31 @@ pub fn select_php_prefix(
         ));
     }
 
-    if let Some(prefix) = explicit {
-        return validate_php_prefix_result(prefix, target_os, target_arch, target_env).map_err(
-            |cause| PrefixSelectionError::ExplicitInvalid {
-                prefix: prefix.to_path_buf(),
-                cause,
-            },
-        );
+    match candidates {
+        PrefixCandidates::Explicit(prefix) => {
+            validate_php_prefix_result(prefix, target_os, target_arch, target_env).map_err(
+                |cause| PrefixSelectionError::ExplicitInvalid {
+                    prefix: prefix.clone(),
+                    cause,
+                },
+            )
+        }
+        PrefixCandidates::Selected { version, prefix } => {
+            validate_php_prefix_result(prefix, target_os, target_arch, target_env).map_err(
+                |cause| PrefixSelectionError::SelectedInvalid {
+                    version,
+                    prefix: prefix.clone(),
+                    cause,
+                },
+            )
+        }
+        PrefixCandidates::Fallbacks(prefixes) => prefixes
+            .iter()
+            .find_map(|prefix| {
+                validate_php_prefix_result(prefix, target_os, target_arch, target_env).ok()
+            })
+            .ok_or(PrefixSelectionError::NoUsableFallback),
     }
-
-    fallbacks
-        .iter()
-        .find_map(|prefix| {
-            validate_php_prefix_result(prefix, target_os, target_arch, target_env).ok()
-        })
-        .ok_or(PrefixSelectionError::NoUsableFallback)
 }
 
 /// Builds the diagnostic shown when no fallback prefix is usable.
@@ -629,6 +744,28 @@ pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
         "{PHP_PREFIX_ENV} points to an unusable PHP prefix: {}\n\
          ripht-php-sapi requires a non-symlink lib/libphp.a and PHP headers under\n\
          include/php/. Target {target_os} requires {directive_source}.\n\
+         See README.md \"Getting a PHP prefix\".",
+        prefix.display()
+    )
+}
+
+/// Explains a prefix that a [`PHP_VERSION_ENV`] selector names but cannot be
+/// used.
+pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) -> String {
+    let directive_source = match target_os {
+        "macos" => {
+            format!("bin/php-config or a valid schema-5 lib/{LINK_PLAN}")
+        }
+        "linux" => format!("a valid schema-5 lib/{LINK_PLAN}"),
+        _ => "a supported macos or linux Cargo target".to_string(),
+    };
+
+    format!(
+        "{PHP_VERSION_ENV}={version} selects an unusable PHP prefix: {}\n\
+         No other prefix stands in for PHP {version}; set {PHP_PREFIX_ENV} to\n\
+         link one elsewhere. ripht-php-sapi requires a non-symlink lib/libphp.a\n\
+         and PHP headers under include/php/. Target {target_os} requires\n\
+         {directive_source}.\n\
          See README.md \"Getting a PHP prefix\".",
         prefix.display()
     )
