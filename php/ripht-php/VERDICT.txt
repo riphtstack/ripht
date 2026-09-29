@@ -1,0 +1,115 @@
+ripht-php — VERDICT
+===================
+
+SUPERSEDED 2026-09-28
+  The sandbox host (ripht-php-host: run_php, smoke, the stage_*.rs gates) is retired.
+  The native floor lives in crates/ripht and the package is php/ripht-php; every stage
+  and example runs through `composer test` (tests/run.php) after
+  `cargo xtask php-runtime`. The body below is the historical verdict; see CONTRACT.md
+  and SURFACE.md for the current contracts.
+
+WHAT IT IS
+  A general, PHP-native runtime library: transparent Swoole-style scheduling of I/O
+  and CPU work over the Ripht (Rust) reactor, with NO async/await; a versioned
+  value-projection carrier for crossing process/wire boundaries; capability-carrying
+  execution contexts. Framework-agnostic — a plain PHP app, Consumer, or any framework
+  are equally consumers. It is NOT built for Consumer.
+
+  Two ratified contracts bound the work:
+    CONTRACT.md  — the frozen ripht_* NATIVE floor (ripht <-> ripht-php), 22 functions.
+    SURFACE.md   — the PHP SEAM (ripht-php <-> consumers), v1.7, co-ratified with the
+                   framework session and proven end-to-end by C1-C22 + c55 + the example suite.
+
+PROVEN (each stage green before the next; all PHPStan level max, clippy -D warnings, fmt)
+  C0    Engine up + the 16-function ripht_* contract registered (sandbox host).      smoke.php
+  C0.5  SURFACE + Ripht\Contract\* interfaces published, versioned.                  c05_contract.php
+  C1    No-await scheduler + nursery: concurrency, Threw, maxInFlight, deterministic
+        ordering, structured close (no orphan).                                      c1_scheduler.php
+  C2    Transparent Io (park-on-readable, real socket) + Cpu (off-carrier offload).  c2_primitives.php
+  C3    Supervision: 4-case Completion (Completed/Cancelled/Threw/HostFault) +
+        cancel-as-event (deadline/sibling-fault release a parked fiber), onReap LIFO. c3_supervision.php
+  C4    Hierarchical capability-carry: up-chain resolve, subtree override, bindVerb.  c4_capabilities.php
+  C5    Wire/Registry carrier: any Projectable crosses a REAL fork, rehydrate-or-
+        refuse (gated), identity survives; wire-safe args enforced.                   c5_carrier.php
+  C5.5  Context::runProcess: a Runnable runs in a real sibling process (fresh far
+        context + bootstrap for rebuilt capabilities), Completion projected back,
+        Refused when ungranted; calling fiber parks.                                  c55_runprocess.php
+  C6    Cancellable Transport on ripht_net_connect: fixture request returns; a
+        deadline cancels an in-flight read as Cancelled(Deadline).                    c6_transport.php
+  C7    Generality: a PLAIN non-Consumer app runs concurrently, no await; opt-in
+        Ripht\Interop\Revolt runs an Amp coroutine.                     c7_generality.php + examples/plain_app.php
+  C8    SURFACE v1.4 ratified + proven; handed to the framework session; P1 native-
+        swap path recorded (below).
+  C9    Channel/select streaming (same-scheduler, no native): backpressure, capacity-0
+        rendezvous, fan-out, select fan-in, close/drain, SendOnClosed, deadline-cancel,
+        and an unwakeable cycle → HostFault(deadlock).                                c9_channel.php
+  --    Example suite: seven runnable non-Consumer examples cover the whole surface.  stage_examples.rs
+        (plain_app · streaming · worker_pool · supervision · capabilities · remote_call · interop)
+  FIX   Fixed-Findings round (SURFACE v1.6): cancel-safe runProcess/Cpu (SIGKILL+reap,   c8_cancel_cleanup.php
+        no leak); non-blocking + deadline-cancellable connect (17 natives, +net_connect_result);
+        SIGPIPE-hardened writes; Completion property surface (CompletionStatus + $ok/$failed/…
+        hooks + durationNs + value()/valueOr()); parallelProcess (flat, no ->value->value);
+        Io writeAll/readAll/readExactly + Clock now/elapsed helpers.                    c10_io_robustness.php
+
+  v1.7 EXTENDED PROGRAM (owner-directed; each phase design-reviewed + gate-verified in source; SURFACE v1.7)
+  #5    Context authority-only: opaque carried()/withCarried() carrier, Registry on
+        Runtime (immutable-inherited), onScopeDerived hook (ambient locator removed).   c11/c12
+  #3    Ripht\Unwind -> Completed (early return, children awaited).                      c11_unwind.php
+  #1    Rust-owned forking: ripht_process_run re-execs a fresh sibling (no pcntl_fork,
+        no parent heap); PHP owns the v7 init/reply + fd park + reap; Comproot rebuilds
+        the far Env from ReproducingFacts.                                              c55_runprocess.php
+  #7    Operation fingerprint: per-message HMAC-SHA256 MAC over the injective canonical
+        wire body, per-install fail-closed secret, verify-before-construct.             c13_fingerprint.php
+  T     Testing foundation: Capability iface, shared ForkCore, in-process fork test mode
+        (full v7 codec through ForkCore as a coroutine), closed-by-default guard,
+        Ripht\Testing\Outcome, Scheduler::isDeterministic.                              c14_testing.php
+  C1    Config root-boot: Runtime builds the base Env via the one FactsBuilder (root
+        facts == fork facts by construction); env -> envVars.                           c15_config_root_boot.php
+  C2    secretKeys parallel redaction manifest + Config\Redact + a runnable resolver
+        example (consumer-owned resolver, ripht-config lib deferred to rule-of-3).      c16_config_secrets.php
+  B1    #9 std-streaming: ripht_std_stream(which) -> stdin/out/err as non-blocking
+        reactor handles; Ripht\Std; real-pipe backpressure park.                        c17_std_streaming.php
+  B2    #2 duplex: ripht_duplex_open(endpoint) -> a persistent bidirectional PHP<->Rust
+        channel (Ripht\Duplex, single-owner loop, no head-of-line blocking, coalesce-or-
+        lossless out + lossless in, observable close); Channel::offer non-blocking send. c18_duplex.php
+  B3    #4 Threw trace: captured file:line frames at the catch (args/object dropped,
+        capped, cross the wire); redaction stays consumer-egress.                       c19_threw_trace.php
+  B4    #10 scope progress: withProgress/report/observed, Ripht\Progress {source,body},
+        the output edge dual to carried; a report never blocks the work (drops on full). c20_progress.php
+  B5    #6 capabilities typed list<Capability>; wire stays list<string> FQCN::Case tokens
+        (fingerprint body unmoved); the gate compares tokens as opaque strings and never
+        instantiates an enum from the wire (allowlist-before-instantiate).              c21_caps_enums.php
+  D     Teardown-fault sink: Runtime(?Closure onTeardownFault) records a throwing onReap
+        hook's fault as a FaultSnapshot value (frames args-dropped; scope as spl_object_id)
+        instead of dropping it; teardown still runs every hook and never rethrows.       c22_teardown_fault.php
+
+HONEST BOUNDARY
+  - The ripht_* natives are SANDBOX-HOSTED in ripht-php-host today. P1 (the ripht
+    session) registers the SAME 22 functions inside ripht itself; the host is then
+    swapped out with ZERO change to the PHP library (it calls only ripht_* + PHP
+    stdlib). See "P1 HANDOFF" below.
+  - Transport is fixture-only (no live network calls). TLS in ripht_net_connect is
+    refused for now.
+  - Revolt interop is opt-in and NOT the app surface; it runs Amp on Revolt's own
+    loop. Unifying that loop with the ripht reactor needs a reserved
+    ripht_fd_register(existing_fd) native (not built).
+  - Identity on a Completion is null unless the work is a Projectable/Runnable.
+  - Channels are same-scheduler in v1; a channel spanning a runProcess fork is reserved
+    (it would need a socketpair transport).
+
+P1 HANDOFF (sandbox host -> ripht, zero PHP change)
+  Today: ripht-php-host calls native::configure(config, &native::FUNCTIONS) to
+  register the 22 ripht_* functions, then Engine::start(). The PHP library touches
+  natives ONLY through Ripht\Native\* adapters.
+  P1: ripht registers the same 22 functions (same names, arginfo, return shapes per
+  CONTRACT.md) from inside its own SAPI bring-up. Point the PHP library at that ripht
+  build and delete ripht-php-host. Nothing in php/src changes.
+
+VERIFY
+  cargo test -p ripht-php-host -- --test-threads=1   # all stage gates (serial; non-ZTS)
+  php/vendor/bin/phpstan clear-result-cache && composer -d php run stan   # PHPStan level max @ 8.4
+  cargo clippy -p ripht-php-host --all-targets --all-features -- -D warnings && cargo fmt -p ripht-php-host --check
+  composer -d php run example                        # the plain, non-Consumer app
+  grep -rn -E "async\(|->await\(|Amp\\\\" php/src | grep -v src/Interop/   # MUST be empty
+  # gates are scoped to the ripht-php-host package: the shared workspace carries an
+  # in-progress console crate, so --workspace fmt/clippy/test are contended, not this library's state.

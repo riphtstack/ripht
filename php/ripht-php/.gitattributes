@@ -1,0 +1,4 @@
+/tests export-ignore
+/bin export-ignore
+/vendor export-ignore
+/.* export-ignore

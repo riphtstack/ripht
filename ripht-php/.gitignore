@@ -1,7 +1,0 @@
-/target
-/php/vendor
-
-# Dev-local build-prefix pointer: it hardcodes a checkout-specific path to the
-# locally-built static PHP prefix (the buildroot). Each developer sets their own
-# (create .cargo/config.toml or export RIPHT_PHP_SAPI_PREFIX) — see the README.
-/.cargo/config.toml

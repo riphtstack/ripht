@@ -22,6 +22,7 @@ use ripht_php_protocol::WorkerResponseFrame;
 use serde::Deserialize;
 
 mod nginx_proxy;
+mod php_runtime;
 mod provider_rebuild;
 
 use nginx_proxy::NginxProxy;
@@ -70,6 +71,8 @@ enum Task {
     FinishHttp(FinishHttp),
     /// Prove Ripht lifecycle behavior through an isolated nginx reverse proxy.
     NginxProxy(NginxProxy),
+    /// Build the PHP packages' runtime binaries and fixture copies.
+    PhpRuntime(php_runtime::PhpRuntime),
     /// Rebuild one reviewed Static PHP CLI provider executable.
     RebuildStaticPhpCliProvider(provider_rebuild::RebuildStaticPhpCliProvider),
     /// Exercise and benchmark the real HTTP response-sink path.
@@ -215,6 +218,7 @@ fn run(cli: Cli) -> DynResult<()> {
         Task::CheckWorkspace => run_check_workspace(),
         Task::FinishHttp(args) => run_finish_http(args),
         Task::NginxProxy(args) => nginx_proxy::run(args),
+        Task::PhpRuntime(args) => php_runtime::run(args),
         Task::RebuildStaticPhpCliProvider(args) => provider_rebuild::run(args),
         Task::SinkHttpLatency(args) => run_sink_http_latency(args),
     }
@@ -1071,19 +1075,31 @@ fn build_sink_http(workspace: &Path, temp: &Path, cancelled: &AtomicBool) -> Dyn
 
 fn find_php_host_artifact(messages: &Path, package_id: &str) -> DynResult<PathBuf> {
     let reader = BufReader::new(File::open(messages)?);
-    for message in Message::parse_stream(reader) {
+    find_executable(reader, package_id, "php_host", &TargetKind::Example)?.ok_or_else(|| {
+        io::Error::other("Cargo did not report the PHP host fixture executable").into()
+    })
+}
+
+/// Finds the executable Cargo reported for one target in a `--message-format=json*` stream.
+fn find_executable(
+    messages: impl io::BufRead,
+    package_id: &str,
+    target: &str,
+    kind: &TargetKind,
+) -> DynResult<Option<PathBuf>> {
+    for message in Message::parse_stream(messages) {
         let Message::CompilerArtifact(artifact) = message? else {
             continue;
         };
         if artifact.package_id.repr == package_id
-            && artifact.target.name == "php_host"
-            && artifact.target.kind.contains(&TargetKind::Example)
+            && artifact.target.name == target
+            && artifact.target.kind.contains(kind)
             && let Some(executable) = artifact.executable
         {
-            return Ok(executable.into_std_path_buf());
+            return Ok(Some(executable.into_std_path_buf()));
         }
     }
-    Err(io::Error::other("Cargo did not report the PHP host fixture executable").into())
+    Ok(None)
 }
 
 fn write_fixture(temp: &Path) -> DynResult<PathBuf> {
