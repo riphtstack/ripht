@@ -48,6 +48,10 @@ final class DuplexConsole implements Console
 
     private ?OutputHold $hold = null;
 
+    private int $emits = 0;
+
+    private int $emittedBytes = 0;
+
     /** @param Channel<TerminalEvent> $events */
     private function __construct(
         private readonly Duplex $duplex,
@@ -160,13 +164,38 @@ final class DuplexConsole implements Console
     public function render(Element $element): void
     {
         $this->guard();
-        $this->duplex->emit(SessionWire::render([$element]));
+        $this->emit(SessionWire::render([$element]));
     }
 
     public function clear(): void
     {
         $this->guard();
-        $this->duplex->emit(SessionWire::render([]));
+        $this->emit(SessionWire::render([]));
+    }
+
+    /** How many frames this session has handed to the duplex. */
+    public function emits(): int
+    {
+        return $this->emits;
+    }
+
+    /** The total body bytes of those frames. */
+    public function emittedBytes(): int
+    {
+        return $this->emittedBytes;
+    }
+
+    /** How many times the duplex loop woke; see {@see Duplex::wakeCount()}. */
+    public function wakes(): int
+    {
+        return $this->duplex->wakeCount();
+    }
+
+    private function emit(string $body): void
+    {
+        $this->emits++;
+        $this->emittedBytes += strlen($body);
+        $this->duplex->emit($body);
     }
 
     public function brand(): Brand

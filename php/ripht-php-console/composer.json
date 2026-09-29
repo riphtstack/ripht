@@ -36,6 +36,7 @@
         "test:wire": "@php tests/session_wire.php",
         "test:protocol": "@php tests/session_protocol.php",
         "test:runtime": "@php tests/runtime/run.php",
+        "measure:render": "@php tests/runtime/measure.php",
         "example:elements": "@php examples/elements.php",
         "example:theming": "@php examples/theming.php",
         "example:input": "@php examples/input.php",
