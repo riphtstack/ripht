@@ -170,17 +170,18 @@ interface Context
 
     /**
      * Run several `Runnable`s cross-process CONCURRENTLY — one `runProcess` per
-     * work, all in flight at once, the calling fiber parked until the last child
-     * replies. Results are positional and FLAT: each element is the raw
+     * work, the calling fiber parked until the last child replies. Results are positional and FLAT: each element is the raw
      * `runProcess` return for that work (`Completion|Refused`), with no
      * `parallel`-style `Completed` wrapping — so `$results[$i]->ok` and
      * `$results[$i]->value` read the outcome directly. `$cross` names the projected
-     * overrides every child merges, exactly as `runProcess` documents. Throws
+     * overrides every child merges, exactly as `runProcess` documents. `$maxInFlight`
+     * (> 0) bounds how many children run at once, as in `parallel`: each finishing work
+     * launches the next, and null or ≤ 0 launches every work at once. Throws
      * `LogicException` outside a scheduled fiber, exactly like `parallel`.
      *
      * @param list<Runnable> $works
      * @param list<Projectable> $cross
      * @return list<Completion|Refused>
      */
-    public function parallelProcess(array $works, array $cross = []): array;
+    public function parallelProcess(array $works, array $cross = [], ?int $maxInFlight = null): array;
 }

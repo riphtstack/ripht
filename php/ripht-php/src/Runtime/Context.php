@@ -609,27 +609,33 @@ final class Context implements ContextContract
 
     /**
      * Run several `Runnable`s cross-process CONCURRENTLY — each work in its own framed
-     * child of a nursery under this context, one fiber per work, all spawned and in
-     * flight at once. Every fiber parks on its child's reply, so the siblings run in
-     * parallel; a done-counter resumes the calling fiber once the last slot settles.
-     * The same `$cross` overrides are handed to every child.
+     * child of a nursery under this context, one fiber per work. Every fiber parks on its
+     * child's reply, so the siblings run in parallel; a done-counter resumes the calling
+     * fiber once the last slot settles. The same `$cross` overrides are handed to every
+     * child.
+     *
+     * `$maxInFlight` (> 0) bounds how many works are in flight at once, as in `parallel`:
+     * the first `min($maxInFlight, count($works))` launch at entry and each finishing work
+     * launches the next before it counts itself done. Null or ≤ 0 launches every work at
+     * once. Every launched work inherits the caller's fiber-local record, read once here.
      *
      * Each work's frame is bound to its own context, so this context's deadline or
      * cancel releases its park: the forked child is killed and reaped, and the slot
-     * settles `Cancelled`. Results are positional and FLAT, one per work:
+     * settles `Cancelled`; a work still waiting for a slot never forks and settles
+     * `Cancelled` as well. Results are positional and FLAT, one per work:
      *   - the frame completed    -> the raw `runProcess` return (its `Completion` or `Refused`)
      *   - the frame did not      -> the frame's own `Cancelled` / `Threw` / `HostFault`
      * A job that fails inside its child is a returned `Completion`, so it cancels
      * nothing. A parent-side defect in a slot (a projection throw → `Threw`, or a
-     * `HostFault`) cancels the live siblings as `Cancelled(SiblingFault)`, as `parallel`
-     * does. Like `parallel`, it throws `LogicException` outside a scheduled fiber: with
-     * no caller to park, nothing would ever fill the results.
+     * `HostFault`) cancels the live and waiting siblings as `Cancelled(SiblingFault)`, as
+     * `parallel` does. Like `parallel`, it throws `LogicException` outside a scheduled
+     * fiber: with no caller to park, nothing would ever fill the results.
      *
      * @param list<Runnable> $works
      * @param list<Projectable> $cross
      * @return list<Completion|Refused>
      */
-    public function parallelProcess(array $works, array $cross = []): array
+    public function parallelProcess(array $works, array $cross = [], ?int $maxInFlight = null): array
     {
         $total = count($works);
         if ($total === 0) {
@@ -638,15 +644,24 @@ final class Context implements ContextContract
 
         /** @var list<Completion|Refused|null> $results */
         $results = array_fill(0, $total, null);
+        $limit = ($maxInFlight !== null && $maxInFlight > 0) ? min($maxInFlight, $total) : $total;
+        $next = 0;
         $done = 0;
         $parent = \Fiber::getCurrent()
             ?? throw new \LogicException('Context::parallelProcess must run inside a scheduled fiber');
         $nursery = $this->newChild();
+        /**
+         * Read once: a refill launches from inside the sibling that just finished, whose
+         * fiber-local record is not the caller's.
+         */
         $inherit = Scheduler::currentBindings();
 
-        foreach ($works as $index => $work) {
+        $launch = function () use (&$launch, &$next, &$done, &$results, $total, $works, $cross, $nursery, $parent, $inherit): void {
+            $index = $next;
+            $next++;
             $child = $nursery->newChild();
-            $fiber = $this->scheduler->fiber(function () use ($work, $cross, $child, $index, &$results, &$done, $total, $parent, $nursery): void {
+            $work = $works[$index];
+            $fiber = $this->scheduler->fiber(function () use ($work, $cross, $child, $index, &$results, &$done, &$next, $total, $parent, $nursery, &$launch): void {
                 $completion = $this->runFramed(
                     static fn (self $framed): Completion|Refused => $framed->runProcess($work, $cross),
                     $child,
@@ -657,13 +672,19 @@ final class Context implements ContextContract
                     $nursery->cancelWith(CancelCause::SiblingFault);
                 }
                 $done++;
+                if ($next < $total) {
+                    $launch();
+                }
                 if ($done === $total) {
                     $this->scheduler->enqueue($parent);
                 }
             }, $inherit);
             $this->scheduler->enqueue($fiber);
-        }
+        };
 
+        for ($i = 0; $i < $limit; $i++) {
+            $launch();
+        }
         \Fiber::suspend();
 
         /**

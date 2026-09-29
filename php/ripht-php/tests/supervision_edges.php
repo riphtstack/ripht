@@ -36,6 +36,7 @@ use Ripht\Outcome\Completed;
 use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
 use Ripht\Runtime\Runtime;
+use Ripht\Runtime\Scheduler;
 use Ripht\Time;
 use Ripht\Unwind;
 
@@ -235,6 +236,97 @@ $assert(
 $assert(
     is_array($flat) && $flat[1] instanceof Refused && $flat[1]->reason === 'undeclared',
     'parallel_process_slot_type: a child-side refusal is the raw Refused',
+);
+
+/**
+ * 9) `maxInFlight` bounds how many works are in flight at once. Three works that each
+ *    sleep 30 ms on the virtual clock take ≥ 90 ms one at a time, and 30 ms unbounded.
+ */
+$windowed = static fn (?int $maxInFlight): mixed => $crossing(true)->run(static function (Context $c) use ($maxInFlight): array {
+    $started = Scheduler::current()->now();
+    $results = $c->parallelProcess(
+        [new SlowAdder(1, 2), new SlowAdder(3, 4), new SlowAdder(5, 6)],
+        maxInFlight: $maxInFlight,
+    );
+
+    return ['results' => $results, 'elapsedNs' => Scheduler::current()->now() - $started];
+});
+$sums = static fn (mixed $run): array => is_array($run) && is_array($run['results'])
+    ? array_map(static fn (mixed $r): mixed => $r instanceof Completed ? $r->value : null, $run['results'])
+    : [];
+$serial = $windowed(1);
+$assert(
+    is_array($serial) && is_int($serial['elapsedNs']) && $serial['elapsedNs'] >= 90_000_000,
+    'parallel_process_max_in_flight_serializes: one at a time takes >= 90 ms (elapsed '
+        . var_export(is_array($serial) ? $serial['elapsedNs'] : null, true) . 'ns)',
+);
+$assert($sums($serial) === [3, 7, 11], 'parallel_process_max_in_flight_serializes: every work completed in its slot');
+$unbounded = $windowed(null);
+$assert(
+    is_array($unbounded) && is_int($unbounded['elapsedNs']) && $unbounded['elapsedNs'] < 60_000_000,
+    'parallel_process_max_in_flight_serializes: unbounded runs all at once (elapsed '
+        . var_export(is_array($unbounded) ? $unbounded['elapsedNs'] : null, true) . 'ns)',
+);
+$assert($sums($unbounded) === [3, 7, 11], 'parallel_process_max_in_flight_serializes: unbounded, every work completed in its slot');
+
+/**
+ * 10) A projection throw in the first work under `maxInFlight: 1` cancels the nursery
+ *     before the rest launch: each settles `Cancelled(SiblingFault)` without running.
+ */
+$projectedSerial = $crossing(true)->run(static fn (Context $c): array => $c->parallelProcess(
+    [new CarriesObject(new \stdClass()), new SlowAdder(1, 2), new SlowAdder(3, 4)],
+    maxInFlight: 1,
+));
+$assert(
+    is_array($projectedSerial) && $projectedSerial[0] instanceof Threw,
+    'parallel_process_max_in_flight_sibling_fault: the defective slot is Threw',
+);
+$assert(
+    is_array($projectedSerial) && count($projectedSerial) === 3 && array_all(
+        array_slice($projectedSerial, 1),
+        static fn (mixed $r): bool => $r instanceof Cancelled && $r->cause === CancelCause::SiblingFault && $r->durationNs === 0,
+    ),
+    'parallel_process_max_in_flight_sibling_fault: the unlaunched works settled Cancelled(SiblingFault) without running',
+);
+
+/**
+ * 11) A caller's deadline under `maxInFlight: 1` over real forks: the in-flight child is
+ *     killed and reaped, the waiting work never forks, and both slots settle `Cancelled`.
+ */
+$windowPidFiles = [];
+foreach ([0, 1] as $slot) {
+    $pidFile = tempnam(sys_get_temp_dir(), 'ripht_supervision_pid_');
+    if ($pidFile === false) {
+        fwrite(STDERR, "could not create pid file\n");
+        exit(1);
+    }
+    $windowPidFiles[$slot] = $pidFile;
+}
+$t0 = hrtime(true);
+$windowDeadlined = $crossing(false)->run(static fn (Context $c): array => $c->withDeadline(0.3)->parallelProcess(
+    [new SlowPidWriter($windowPidFiles[0]), new SlowPidWriter($windowPidFiles[1])],
+    maxInFlight: 1,
+));
+$elapsedMs = (hrtime(true) - $t0) / 1_000_000;
+$assert(
+    is_array($windowDeadlined) && count($windowDeadlined) === 2 && array_all(
+        $windowDeadlined,
+        static fn (mixed $r): bool => $r instanceof Cancelled && $r->cause === CancelCause::Deadline,
+    ),
+    'parallel_process_max_in_flight_deadline: both slots settled Cancelled(Deadline)',
+);
+$assert($elapsedMs < 2_000.0, "parallel_process_max_in_flight_deadline: bounded by the deadline (elapsed {$elapsedMs}ms)");
+$firstPid = (int) file_get_contents($windowPidFiles[0]);
+$secondPid = (string) file_get_contents($windowPidFiles[1]);
+array_map(unlink(...), $windowPidFiles);
+$assert(
+    $firstPid > 0 && posix_kill($firstPid, 0) === false,
+    'parallel_process_max_in_flight_deadline: the in-flight child was killed and reaped',
+);
+$assert($secondPid === '', 'parallel_process_max_in_flight_deadline: the waiting work never forked');
+$assert(
+    pcntl_waitpid(-1, $status, WNOHANG) <= 0,
+    'parallel_process_max_in_flight_deadline: no exited child is left unreaped',
 );
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";

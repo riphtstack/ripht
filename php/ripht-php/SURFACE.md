@@ -333,15 +333,17 @@ the honest home for running a PHP unit off the carrier:
   what crosses EXPLICITLY at the call (each a `Projectable` + Registry-allowlisted — a runtime override
   reaches the far subtree this way; `carried()` NEVER auto-crosses a fork). The calling fiber parks;
   cancellation-aware (a deadline kills + reaps the child).
-- `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = []): list<Completion|Refused>`
+- `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = [], ?int $maxInFlight = null): list<Completion|Refused>`
   — throws `LogicException` outside a scheduled fiber (as `parallel` does) — run N Runnables across
   sibling processes concurrently, each in its own supervised child context, and return the FLAT
-  results. Each element IS the raw `runProcess` return (a `Completion` or `Refused`, NOT wrapped in a
+  results. `$maxInFlight` (> 0) bounds how many children run at once, as in `parallel`: each finishing
+  work launches the next; null or ≤ 0 launches every work at once. Each element IS the raw `runProcess` return (a `Completion` or `Refused`, NOT wrapped in a
   `parallel`-style `Completed`) when its work's frame completed, or that frame's own `Cancelled` /
   `Threw` / `HostFault` when it did not. Cancellable by the caller's scope: a cancel or deadline kills and
-  reaps every in-flight child, and its slot settles `Cancelled`. A job that fails inside its child is a
+  reaps every in-flight child, and its slot settles `Cancelled`; a work still waiting for a slot never
+  forks and settles `Cancelled` too. A job that fails inside its child is a
   returned completion and cancels nothing; a parent-side slot defect (a projection throw → `Threw`, or a
-  `HostFault`) cancels the live siblings as `Cancelled(SiblingFault)`, as `parallel` does. Prefer this over
+  `HostFault`) cancels the live and waiting siblings as `Cancelled(SiblingFault)`, as `parallel` does. Prefer this over
   `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
   - **Only a named, autoloadable, allowlisted class crosses.** An inline/anonymous `Runnable` (or `$cross`
