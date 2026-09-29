@@ -29,7 +29,8 @@ use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 mod composer;
-// Stage 4 of the console lane adds its module line here.
+#[cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
+mod console;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod engine;
 mod run;

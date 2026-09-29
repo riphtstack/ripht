@@ -8,10 +8,12 @@
 use ripht::advanced::extension::RuntimeFloorExtension;
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 
-/// Builds the engine extensions: the PHP-runtime floor.
+/// Builds the engine extensions: the PHP-runtime floor, plus the `"console"`
+/// endpoint when the `console` feature is on.
 pub(crate) fn engine_extensions() -> Result<RegisteredExtensions, ExtensionError> {
     let set = ExtensionSet::default().extension(RuntimeFloorExtension);
-    // Stage 4 of the console lane adds its one endpoint line here.
+    #[cfg(feature = "console")]
+    let set = set.extension(crate::console::ConsoleEndpoint);
 
     set.build()
 }

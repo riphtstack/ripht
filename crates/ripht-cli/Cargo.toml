@@ -10,6 +10,9 @@ homepage = "https://github.com/jhavenz/ripht"
 autobins = false
 
 [features]
+default = ["console"]
+# The "console" duplex endpoint (`src/console.rs`), on by default in the shipped `ripht`.
+console = ["dep:ripht-console"]
 test-support = ["dep:ripht-php-protocol"]
 
 [dependencies]
@@ -18,6 +21,7 @@ clap.workspace = true
 command-group.workspace = true
 http-body-util.workspace = true
 ripht = { workspace = true, features = ["app", "build", "native-functions", "runtime-bundle", "serve"] }
+ripht-console = { workspace = true, optional = true }
 ripht-php-protocol = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

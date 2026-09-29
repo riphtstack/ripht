@@ -1845,6 +1845,7 @@ dependencies = [
  "http-body-util",
  "libc",
  "ripht",
+ "ripht-console",
  "ripht-php-protocol",
  "serde",
  "serde_json",
