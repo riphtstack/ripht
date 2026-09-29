@@ -215,6 +215,23 @@ $cases = [
             $check(($r['after_ok'] ?? null) === true, 'over_cap_render_refuses_before_emitting: the next render goes through');
         },
     ],
+    'tall_list_fits_the_terminal' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => str_repeat("\x1b[B", 150) . "\r",
+        'keysAfter' => 1.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $check(($r['answer'] ?? null) === 'item-151', 'tall_list_fits_the_terminal: 150 Downs then Enter picks item-151');
+            preg_match_all('/\x1b\[(\d+)F/', $output, $rewinds);
+            $deepest = $rewinds[1] === [] ? 0 : max(array_map('intval', $rewinds[1]));
+            $check($deepest <= 23, "tall_list_fits_the_terminal: no repaint rewinds above the top of 24 rows (deepest {$deepest})");
+            $frames = explode("\x1b[J", $output);
+            array_shift($frames);
+            $tallest = $frames === [] ? 0 : max(array_map(static fn (string $f): int => substr_count($f, "\n"), $frames));
+            $check($tallest <= 23, "tall_list_fits_the_terminal: every frame fits in 23 lines (tallest {$tallest})");
+            $check(str_contains($output, 'more'), 'tall_list_fits_the_terminal: the window counts the hidden items');
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,

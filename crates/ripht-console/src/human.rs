@@ -17,7 +17,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::element::{Align, Column, Element, Level, RuleStatus, StatusEmphasis, Text, Tone};
 use crate::terminal::Viewport;
-use crate::theme::Theme;
+use crate::theme::{Glyphs, Theme};
 
 /// Columns held back for the rule and its padding.
 const GUTTER: &str = "  ";
@@ -190,11 +190,89 @@ fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewp
 /// viewport's decision, so a native caller and a terminal are handed the same
 /// bytes for the same content.
 pub fn render(elements: &[Element], viewport: Viewport) -> String {
+    match viewport.height {
+        None => whole(elements, viewport),
+        Some(height) => fit(elements, viewport.with_height(None), height),
+    }
+}
+
+fn whole(elements: &[Element], viewport: Viewport) -> String {
     let mut out = String::new();
 
     for element in elements {
         write_element(&mut out, element, viewport);
     }
+
+    out
+}
+
+/// Fits a frame into `height` lines.
+///
+/// A frame that fits is drawn whole. Otherwise the lines the other elements need are set aside, and
+/// what is left is shared among the long lists, the smallest first, each windowed around its active
+/// item. Whatever still does not fit (a frame of many short elements, or a tiny height) is cut at
+/// the bottom, with a muted line counting what was cut.
+fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
+    let lines = |rendered: &str| rendered.matches('\n').count();
+    let mut pieces: Vec<String> = elements
+        .iter()
+        .map(|element| whole(std::slice::from_ref(element), viewport))
+        .collect();
+    if pieces.iter().map(|piece| lines(piece)).sum::<usize>() <= height {
+        return pieces.concat();
+    }
+
+    let fixed: usize = elements
+        .iter()
+        .zip(&pieces)
+        .filter(|(element, _)| !windowed(element))
+        .map(|(_, piece)| lines(piece))
+        .sum();
+    let mut lists: Vec<usize> = (0..elements.len())
+        .filter(|&index| windowed(&elements[index]))
+        .collect();
+    lists.sort_by_key(|&index| lines(&pieces[index]));
+
+    let mut room = height.saturating_sub(fixed);
+    for (taken, &index) in lists.iter().enumerate() {
+        let share = (room / (lists.len() - taken)).min(lines(&pieces[index]));
+        room -= share;
+        pieces[index] = whole(
+            std::slice::from_ref(&elements[index]),
+            viewport.with_height(Some(share)),
+        );
+    }
+
+    clip(pieces.concat(), height, viewport)
+}
+
+/// Whether an element draws a list the engine windows to a height.
+fn windowed(element: &Element) -> bool {
+    matches!(
+        element,
+        Element::ChoiceList { .. } | Element::MultiChoiceList { .. } | Element::Tree { .. }
+    )
+}
+
+/// Keeps the first `height` lines of `rendered`; past that, the last kept line counts the cut ones.
+fn clip(rendered: String, height: usize, viewport: Viewport) -> String {
+    let total = rendered.matches('\n').count();
+    if total <= height {
+        return rendered;
+    }
+
+    let keep = height.saturating_sub(1);
+    let mut out: String = rendered.split_inclusive('\n').take(keep).collect();
+    let muted = viewport.style(viewport.theme.muted());
+    let ellipsis = match viewport.theme.glyphs {
+        Glyphs::Unicode => "\u{2026}",
+        Glyphs::Ascii => "...",
+    };
+    let _ = writeln!(
+        out,
+        "{GUTTER}{muted}{ellipsis} {} more lines{muted:#}",
+        total - keep
+    );
 
     out
 }
@@ -745,6 +823,7 @@ mod tests {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,
             width: None,
+            height: None,
         }
     }
 
@@ -755,6 +834,7 @@ mod tests {
             theme: plain().theme,
             color: false,
             width: Some(columns),
+            height: None,
         }
     }
 
@@ -992,6 +1072,7 @@ mod tests {
                 theme: plain().theme,
                 color: true,
                 width: Some(24),
+                height: None,
             },
         );
         let plain = render(
@@ -1000,6 +1081,7 @@ mod tests {
                 theme: plain().theme,
                 color: false,
                 width: Some(24),
+                height: None,
             },
         );
         let stripped = strip(colored.clone());
@@ -1195,6 +1277,7 @@ mod tests {
             theme: plain().theme,
             color: true,
             width: None,
+            height: None,
         };
         let rendered = render(&elements, viewport);
         let error = viewport.style(viewport.theme.error());
@@ -1236,6 +1319,7 @@ mod tests {
             theme: plain().theme,
             color: true,
             width: None,
+            height: None,
         };
         let rendered = render(&elements, viewport);
         let error = viewport.style(viewport.theme.error());
@@ -1305,5 +1389,158 @@ mod tests {
 
         assert_eq!(lines[0], "  名前  a");
         assert_eq!(lines[1], "  x     b");
+    }
+
+    fn items(count: usize) -> Vec<String> {
+        (0..count).map(|index| format!("item-{index}")).collect()
+    }
+
+    fn choices(count: usize, active: usize) -> Element {
+        Element::ChoiceList {
+            label: "Pick".to_string(),
+            items: items(count),
+            active,
+            filter: None,
+        }
+    }
+
+    fn fitted(elements: &[Element], height: usize) -> String {
+        render(elements, plain().with_height(Some(height)))
+    }
+
+    fn line_count(rendered: &str) -> usize {
+        rendered.lines().count()
+    }
+
+    #[test]
+    fn a_list_taller_than_the_height_is_windowed_around_the_active_item() {
+        let rendered = fitted(&[choices(200, 150)], 23);
+
+        assert_eq!(line_count(&rendered), 23, "{rendered}");
+        assert!(
+            rendered.contains("> item-150\n"),
+            "the active item stays visible: {rendered}"
+        );
+        assert!(
+            rendered.contains("^ "),
+            "an indicator counts the items above: {rendered}"
+        );
+        assert!(
+            rendered.contains("v "),
+            "an indicator counts the items below: {rendered}"
+        );
+        assert!(!rendered.contains("item-0\n"), "{rendered}");
+    }
+
+    #[test]
+    fn the_window_counts_what_it_hides() {
+        let rendered = fitted(&[choices(200, 150)], 23);
+        let shown = rendered.matches("item-").count();
+        let above: usize = count_after(&rendered, "^ ");
+        let below: usize = count_after(&rendered, "v ");
+
+        assert_eq!(above + shown + below, 200, "{rendered}");
+    }
+
+    fn count_after(rendered: &str, marker: &str) -> usize {
+        rendered
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix(marker))
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|number| number.parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_window_at_either_end_shows_that_end_and_one_indicator() {
+        let top = fitted(&[choices(200, 0)], 23);
+        assert_eq!(line_count(&top), 23, "{top}");
+        assert!(top.contains("> item-0\n") && !top.contains("^ "), "{top}");
+
+        let bottom = fitted(&[choices(200, 199)], 23);
+        assert_eq!(line_count(&bottom), 23, "{bottom}");
+        assert!(
+            bottom.contains("> item-199\n") && !bottom.contains("v "),
+            "{bottom}"
+        );
+    }
+
+    #[test]
+    fn a_frame_that_fits_or_has_no_height_is_drawn_whole() {
+        let small = [choices(10, 3)];
+        assert_eq!(fitted(&small, 23), render(&small, plain()));
+
+        let tall = [choices(200, 150)];
+        assert_eq!(line_count(&render(&tall, plain())), 201);
+    }
+
+    #[test]
+    fn two_lists_share_the_height_and_both_keep_their_active_item() {
+        let rendered = fitted(&[choices(100, 10), choices(100, 90)], 23);
+
+        assert!(line_count(&rendered) <= 23, "{rendered}");
+        assert_eq!(
+            rendered.matches("Pick").count(),
+            2,
+            "both headers: {rendered}"
+        );
+        assert!(
+            rendered.contains("> item-10\n") && rendered.contains("> item-90\n"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn multi_choice_lists_and_trees_window_too() {
+        let multi = Element::MultiChoiceList {
+            label: "Features".to_string(),
+            items: items(100),
+            active: 60,
+            selected: vec![60],
+        };
+        let rendered = fitted(&[multi], 10);
+        assert!(line_count(&rendered) <= 10, "{rendered}");
+        assert!(rendered.contains("item-60"), "{rendered}");
+
+        let tree = Element::Tree {
+            nodes: (0..100)
+                .map(|index| element::TreeNode {
+                    label: format!("node-{index}"),
+                    depth: 0,
+                    expandable: false,
+                    expanded: false,
+                })
+                .collect(),
+            cursor: 50,
+        };
+        let rendered = fitted(&[tree], 10);
+        assert!(line_count(&rendered) <= 10, "{rendered}");
+        assert!(rendered.contains("node-50"), "{rendered}");
+    }
+
+    #[test]
+    fn content_past_the_height_is_clipped_and_says_so() {
+        let messages: Vec<Element> = (0..30)
+            .map(|index| Element::message(Tone::Info, format!("line-{index}")))
+            .collect();
+        let rendered = fitted(&messages, 10);
+
+        assert_eq!(line_count(&rendered), 10, "{rendered}");
+        assert!(
+            rendered.contains("line-0"),
+            "the top of the frame is kept: {rendered}"
+        );
+        assert!(
+            rendered.lines().last().unwrap().contains("more lines"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_tiny_height_still_shows_the_active_item() {
+        let rendered = fitted(&[choices(200, 120)], 3);
+
+        assert!(line_count(&rendered) <= 3, "{rendered}");
+        assert!(rendered.contains("item-120"), "{rendered}");
     }
 }

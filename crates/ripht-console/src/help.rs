@@ -111,6 +111,7 @@ mod tests {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,
             width: None,
+            height: None,
         }
     }
 
@@ -155,6 +156,7 @@ mod tests {
             theme: Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default()),
             color: true,
             width: None,
+            height: None,
         };
 
         for line in ["| Ripht |", "_ underscored", "version 0.3", "git abc"] {
@@ -174,6 +176,7 @@ mod tests {
             theme: Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default()),
             color: true,
             width: None,
+            height: None,
         };
         let rendered = render("Commands:\n  info  Inspect facts", "ripht", viewport);
 
@@ -190,6 +193,7 @@ mod tests {
             theme: Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default()),
             color: true,
             width: None,
+            height: None,
         };
         let rendered = render("ripht 0.3.0-beta.1 build 123", "ripht", viewport);
 
@@ -205,6 +209,7 @@ mod tests {
             theme: Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default()),
             color: true,
             width: None,
+            height: None,
         };
         let rendered = render("acme info\nripht info", "acme", viewport);
         let lines: Vec<&str> = rendered.lines().collect();

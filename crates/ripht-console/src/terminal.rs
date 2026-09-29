@@ -31,6 +31,12 @@ pub struct Viewport {
     /// Absent means *unmeasured*, never *narrow*: whatever is reading a file or a pipe is not a person
     /// looking at a fixed number of columns.
     pub width: Option<usize>,
+    /// The most lines one render may occupy, or `None` when it is unbounded.
+    ///
+    /// Set only where a frame is repainted in place: a terminal cannot move its cursor above its top
+    /// line, so a frame taller than the screen could never be rewound. A render fitted to this height
+    /// windows its long lists and clips the rest.
+    pub height: Option<usize>,
 }
 
 impl Viewport {
@@ -43,6 +49,7 @@ impl Viewport {
             theme: Theme::detect(brand, ground_override),
             color: color_enabled(stream),
             width: width_of(stream),
+            height: None,
         }
     }
 
@@ -55,7 +62,14 @@ impl Viewport {
             theme: Theme::new(facts.depth, facts.glyphs, facts.ground, brand),
             color: facts.color,
             width: facts.columns.or(device_width),
+            height: None,
         }
+    }
+
+    /// This viewport, bounded to `height` lines per render.
+    #[must_use]
+    pub fn with_height(self, height: Option<usize>) -> Self {
+        Self { height, ..self }
     }
 
     /// The style as-is when this stream accepts color, or an empty style when it does not.
@@ -165,6 +179,7 @@ mod tests {
             theme: theme(),
             color: false,
             width: None,
+            height: None,
         };
 
         assert!(viewport.fits(0));
@@ -177,6 +192,7 @@ mod tests {
             theme: theme(),
             color: false,
             width: Some(80),
+            height: None,
         };
 
         assert!(viewport.fits(79));

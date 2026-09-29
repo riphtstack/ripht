@@ -350,6 +350,7 @@ mod tests {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,
             width: Some(width),
+            height: None,
         }
     }
 

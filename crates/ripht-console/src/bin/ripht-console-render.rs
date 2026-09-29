@@ -24,6 +24,7 @@ fn main() -> io::Result<()> {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,
             width: Some(80),
+            height: None,
         }
     } else {
         Viewport::of(Stream::Answer, Brand::default(), Some("RIPHT_THEME"))

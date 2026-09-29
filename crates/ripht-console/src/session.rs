@@ -195,6 +195,9 @@ pub trait SessionTerminal {
     /// The terminal's width in columns, measured now, or `None` when it cannot be measured.
     fn width(&self) -> Option<usize>;
 
+    /// The terminal's height in rows, measured now, or `None` when it cannot be measured.
+    fn height(&self) -> Option<usize>;
+
     /// Replaces what the previous call drew with `rendered`.
     ///
     /// # Errors
@@ -369,7 +372,10 @@ fn draw<T: SessionTerminal>(
     facts: Facts,
     brand: Brand,
 ) -> Result<(), Refusal> {
-    let viewport = Viewport::from_facts(facts, brand, terminal.width());
+    // One line short of the screen: every drawn line ends in a newline, so a frame of exactly the
+    // screen's height scrolls its first line away, and the next repaint could not rewind to it.
+    let height = terminal.height().map(|rows| rows.saturating_sub(1).max(1));
+    let viewport = Viewport::from_facts(facts, brand, terminal.width()).with_height(height);
     let rendered = human::render(elements, viewport);
 
     terminal
@@ -989,6 +995,13 @@ impl SessionTerminal for Tty {
             .map(|size| usize::from(size.columns()))
     }
 
+    /// Measured on fd 1, the same way as [`Self::width`].
+    fn height(&self) -> Option<usize> {
+        inspect_terminal(io::stdout(), None, None, false)
+            .size()
+            .map(|size| usize::from(size.rows()))
+    }
+
     /// Rewrites from the first changed line down. Raw mode turns off the terminal's newline translation,
     /// so each line ends in an explicit carriage return.
     fn draw(&mut self, rendered: &str) -> Result<(), String> {
@@ -1047,6 +1060,8 @@ mod tests {
         mode: Option<Mode>,
         drawn: bool,
         panic_on_draw: bool,
+        /// Unmeasured unless a test sets it; a scripted resize sets it to the new row count.
+        rows: Option<usize>,
     }
 
     impl Scripted {
@@ -1057,6 +1072,7 @@ mod tests {
                 mode: None,
                 drawn: false,
                 panic_on_draw: false,
+                rows: None,
             }
         }
 
@@ -1079,6 +1095,10 @@ mod tests {
             Some(80)
         }
 
+        fn height(&self) -> Option<usize> {
+            self.rows
+        }
+
         fn draw(&mut self, rendered: &str) -> Result<(), String> {
             assert!(!self.panic_on_draw, "scripted draw panic");
             self.record(format!("draw {rendered}"));
@@ -1089,7 +1109,12 @@ mod tests {
         fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, String> {
             // Input starts once something is on screen, so a resize always has a frame to redraw.
             match self.drawn.then(|| self.events.pop_front()).flatten() {
-                Some(event) => Ok(Some(event)),
+                Some(event) => {
+                    if let TerminalEvent::Resize(size) = &event {
+                        self.rows = Some(usize::from(size.rows()));
+                    }
+                    Ok(Some(event))
+                }
                 None => {
                     thread::sleep(timeout);
                     Ok(None)
@@ -1497,6 +1522,44 @@ mod tests {
         finished(&outcome).unwrap().unwrap();
 
         assert_eq!(draws(&log).len(), 2, "the resize redrew the shown frame");
+    }
+
+    fn choices(count: usize, active: usize) -> Value {
+        let items: Vec<String> = (0..count).map(|index| format!("item-{index}")).collect();
+        json!({"v": 2, "elements": [
+            {"kind": "choice_list", "label": "Pick", "items": items, "active": active, "filter": null},
+        ]})
+    }
+
+    #[test]
+    fn a_frame_taller_than_the_terminal_is_fitted_and_refitted_on_resize() {
+        let log = Log::default();
+        let mut terminal =
+            Scripted::new(&log, vec![TerminalEvent::Resize(TerminalSize::new(10, 80))]);
+        terminal.rows = Some(24);
+        let (mut php, outcome) = start(terminal);
+
+        php.send(&config("inline"));
+        php.receive();
+        php.send(&choices(200, 150));
+        assert_eq!(php.receive().unwrap()["event"]["rows"], 10);
+        php.close();
+        php.receive();
+        finished(&outcome).unwrap().unwrap();
+
+        let drawn = draws(&log);
+        let lines = |draw: &String| draw.lines().count();
+        assert_eq!(drawn.len(), 2, "the resize redrew without a frame from PHP");
+        assert!(
+            lines(&drawn[0]) <= 23 && drawn[0].contains("item-150"),
+            "one line short of 24 rows, so an inline repaint can always rewind: {}",
+            drawn[0]
+        );
+        assert!(
+            lines(&drawn[1]) <= 9 && drawn[1].contains("item-150"),
+            "refitted to 10 rows: {}",
+            drawn[1]
+        );
     }
 
     #[test]

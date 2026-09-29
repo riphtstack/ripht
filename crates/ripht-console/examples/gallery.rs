@@ -28,6 +28,7 @@ fn main() {
             theme: Theme::new(Depth::Basic, Glyphs::Ascii, Ground::Dark, Brand::default()),
             color: false,
             width: Some(72),
+            height: None,
         }
     } else {
         // The real terminal: color + glyph depth + width read from the device now.

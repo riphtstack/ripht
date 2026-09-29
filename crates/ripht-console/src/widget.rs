@@ -182,13 +182,109 @@ pub(crate) fn render_choice_list(
     // The marker is one cell, so an inactive line pads gutter + two columns to align its item under
     // the active item's (gutter + marker + space).
     let accent = viewport.style(theme.accent());
-    for (index, item) in items.iter().enumerate() {
+    let window = Window::fit(items.len(), active, item_rows(viewport, 1));
+    window.above(out, viewport);
+    for (index, item) in window.of(items) {
         if index == active {
             let _ = writeln!(out, "{GUTTER}{accent}{marker} {item}{accent:#}");
         } else {
             let _ = writeln!(out, "{GUTTER}  {item}");
         }
     }
+    window.below(out, items.len(), viewport);
+}
+
+/// The lines a windowed widget may give its items: the viewport's height less the widget's own
+/// `header` lines, or `None` when the height is unbounded.
+fn item_rows(viewport: Viewport, header: usize) -> Option<usize> {
+    viewport.height.map(|height| height.saturating_sub(header))
+}
+
+/// Which run of a long list is drawn in a bounded number of lines, keeping the active item visible.
+///
+/// Stateless: the same length, active index and room always give the same window, so nothing about
+/// scrolling is remembered between frames. The active item sits mid-window except near either end,
+/// and a muted line counts what is hidden above and below. Below three lines there is no room for
+/// those counts, so the window is items only.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Window {
+    start: usize,
+    end: usize,
+    marks: bool,
+}
+
+/// The glyphs that lead the hidden-item counts.
+const MORE_ABOVE: (&str, &str) = ("\u{2191}", "^");
+const MORE_BELOW: (&str, &str) = ("\u{2193}", "v");
+
+impl Window {
+    /// The window for `len` items in `rows` lines around `active`; the whole list when `rows` is
+    /// `None` or the list already fits.
+    pub(crate) fn fit(len: usize, active: usize, rows: Option<usize>) -> Self {
+        let whole = Self {
+            start: 0,
+            end: len,
+            marks: false,
+        };
+        let Some(rows) = rows else {
+            return whole;
+        };
+        if len <= rows {
+            return whole;
+        }
+
+        let marks = rows >= 3;
+        let shown = if marks { rows - 2 } else { rows.max(1) };
+        let active = active.min(len - 1);
+        let mut start = active.saturating_sub(shown / 2).min(len - shown);
+        let mut end = start + shown;
+        // At either end that end's count is not drawn, so its line shows one more item instead.
+        if marks && start == 0 {
+            end += 1;
+        } else if marks && end == len {
+            start -= 1;
+        }
+
+        Self { start, end, marks }
+    }
+
+    /// The items in the window, with their indices into the whole list.
+    fn of<T>(self, items: &[T]) -> impl Iterator<Item = (usize, &T)> {
+        items
+            .iter()
+            .enumerate()
+            .skip(self.start)
+            .take(self.end - self.start)
+    }
+
+    /// The muted count of items hidden above the window, when there are any.
+    fn above(self, out: &mut String, viewport: Viewport) {
+        if self.marks && self.start > 0 {
+            more(
+                out,
+                pick(viewport, MORE_ABOVE.0, MORE_ABOVE.1),
+                self.start,
+                viewport,
+            );
+        }
+    }
+
+    /// The muted count of items hidden below the window, when there are any.
+    fn below(self, out: &mut String, len: usize, viewport: Viewport) {
+        if self.marks && self.end < len {
+            more(
+                out,
+                pick(viewport, MORE_BELOW.0, MORE_BELOW.1),
+                len - self.end,
+                viewport,
+            );
+        }
+    }
+}
+
+fn more(out: &mut String, glyph: &str, hidden: usize, viewport: Viewport) {
+    let muted = viewport.style(viewport.theme.muted());
+    let _ = writeln!(out, "{GUTTER}  {muted}{glyph} {hidden} more{muted:#}");
 }
 
 /// Picks the Unicode or ASCII form of a widget glyph for the resolved [`Glyphs`].
@@ -226,7 +322,9 @@ pub(crate) fn render_multi_choice_list(
     let off = pick(viewport, CHECKBOX_OFF.0, CHECKBOX_OFF.1);
 
     let _ = writeln!(out, "{GUTTER}{prompt}{marker}{prompt:#} {label}");
-    for (index, item) in items.iter().enumerate() {
+    let window = Window::fit(items.len(), active, item_rows(viewport, 1));
+    window.above(out, viewport);
+    for (index, item) in window.of(items) {
         let checkbox = if selected.contains(&index) { on } else { off };
         if index == active {
             let _ = writeln!(out, "{GUTTER}{accent}{marker} {checkbox} {item}{accent:#}");
@@ -234,6 +332,7 @@ pub(crate) fn render_multi_choice_list(
             let _ = writeln!(out, "{GUTTER}  {checkbox} {item}");
         }
     }
+    window.below(out, items.len(), viewport);
 }
 
 /// A number field: `> label  value  (min–max, step N)` — the bounds hint is muted and only shows the
@@ -304,7 +403,9 @@ pub(crate) fn render_tree(
     let accent = viewport.style(viewport.theme.accent());
     let muted = viewport.style(viewport.theme.muted());
 
-    for (index, node) in nodes.iter().enumerate() {
+    let window = Window::fit(nodes.len(), cursor, item_rows(viewport, 0));
+    window.above(out, viewport);
+    for (index, node) in window.of(nodes) {
         let marker = if node.expandable && node.expanded {
             pick(viewport, TREE_EXPANDED.0, TREE_EXPANDED.1)
         } else if node.expandable {
@@ -327,6 +428,7 @@ pub(crate) fn render_tree(
             );
         }
     }
+    window.below(out, nodes.len(), viewport);
 }
 
 #[cfg(test)]
@@ -339,6 +441,7 @@ mod tests {
             theme: Theme::new(Depth::Full, glyphs, Ground::Dark, Brand::default()),
             color,
             width: None,
+            height: None,
         }
     }
 
@@ -689,5 +792,42 @@ mod tests {
 
         // src expanded (v), lib.rs a leaf (-) + active, vendor collapsed (>).
         assert_eq!(out, "  v src\n    - lib.rs\n  > vendor\n");
+    }
+
+    #[test]
+    fn a_window_keeps_every_item_accounted_for_and_the_active_one_inside() {
+        for len in [4, 5, 10, 200] {
+            for rows in 1..12 {
+                for active in 0..len {
+                    let window = Window::fit(len, active, Some(rows));
+                    let above = usize::from(window.marks && window.start > 0);
+                    let below = usize::from(window.marks && window.end < len);
+                    let drawn = window.end - window.start + above + below;
+
+                    assert!(
+                        (window.start..window.end).contains(&active),
+                        "len {len} rows {rows} active {active}: {window:?}"
+                    );
+                    assert!(
+                        drawn <= rows.max(1),
+                        "len {len} rows {rows} active {active} draws {drawn}: {window:?}"
+                    );
+                    if len > rows && rows >= 3 {
+                        assert_eq!(drawn, rows, "a window uses all its room: {window:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_unbounded_or_roomy_window_is_the_whole_list() {
+        let whole = Window {
+            start: 0,
+            end: 7,
+            marks: false,
+        };
+        assert_eq!(Window::fit(7, 3, None), whole);
+        assert_eq!(Window::fit(7, 3, Some(7)), whole);
     }
 }
