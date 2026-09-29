@@ -1765,10 +1765,19 @@ mod tests {
 
     #[test]
     fn frames_match_the_duplex_byte_layout() {
-        // serde_json writes object keys sorted, so the body is `{"ready":true,"v":2}`.
-        let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":2}";
+        // Key order is serde_json's choice, and a build with `preserve_order` keeps insertion order,
+        // so the encoded side is checked by its length prefix and its parsed body, not by its bytes.
+        let value = json!({"v": 2, "ready": true});
+        let encoded = encode_frame(&value);
+        let (prefix, body) = encoded.split_at(4);
 
-        assert_eq!(encode_frame(&json!({"v": 2, "ready": true})), fixture);
+        assert_eq!(
+            u32::from_be_bytes(prefix.try_into().unwrap()) as usize,
+            body.len()
+        );
+        assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), value);
+
+        let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":2}";
         assert_eq!(
             read_frame(&mut &fixture[..]).unwrap(),
             Some(br#"{"ready":true,"v":2}"#.to_vec())
