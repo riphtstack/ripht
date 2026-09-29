@@ -11,6 +11,8 @@
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
 //! duplex     opens a registered duplex endpoint for PHP
+//! fork       ripht_process_run's spawn and the child's boot
+//! process    EngineProcess: the entry that wires all of the above
 //! ```
 //!
 //! Every native answers with a value. A failure is a refusal value such as
@@ -22,12 +24,15 @@
 //! builds on exists.
 
 mod duplex;
+mod fork;
 mod mac;
 mod natives;
+mod process;
 mod protocol;
 mod reactor;
 
 pub use mac::{FingerprintSecret, SecretError};
+pub use process::{EngineProcess, EngineProcessError, ForkBoot};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
@@ -69,27 +74,17 @@ impl EngineExtension for RuntimeFloorExtension {
 }
 
 /// Spawns the child behind `ripht_process_run`, returning its parent-end handle and
-/// pid, or a refusal reason.
-///
-/// The fork is wired only by the engine entry, which does not exist yet, so every
-/// call refuses `fork_entry_unwired`: an unwired process never forks.
+/// pid, or a refusal reason: `fork_entry_unwired` until [`EngineProcess::enter`] ran
+/// and `fork_boot_unavailable` until [`EngineProcess::fork_boot`] was set.
 pub(crate) fn process_run() -> Result<(u64, i64), String> {
-    Err("fork_entry_unwired".to_string())
+    fork::spawn_child()
 }
 
-/// Ends the request-scoped floor state: closes every reactor handle, restores the
-/// standard descriptors' original flags, and drops every waiter-thread binding.
-/// Idempotent. Run at every request end and at shutdown.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the worker's after-request hook and engine shutdown call it; they land in the next steps"
-    )
-)]
+/// Ends the request-scoped floor state: wakes any thread parked in the reactor's
+/// poll, closes every reactor handle, and restores the standard descriptors'
+/// original flags. Idempotent. Runs at shutdown and before a fork child exits.
 pub(crate) fn reset() {
     reactor::reset();
-    natives::forget_waiters();
 }
 
 /// Serializes the unit tests that touch the floor's process-global state.

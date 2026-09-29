@@ -50,10 +50,6 @@ pub(crate) struct EndpointsInstalled;
 ///
 /// Returns [`EndpointsInstalled`] when a table is already installed; the installed
 /// table is unchanged.
-#[expect(
-    dead_code,
-    reason = "the engine entry installs the endpoints; it lands in the next step"
-)]
 pub(crate) fn install_endpoints(
     extensions: &'static RegisteredExtensions,
 ) -> Result<(), EndpointsInstalled> {
@@ -113,13 +109,6 @@ fn spawn_handler(handler: DuplexHandler, fd: OwnedFd) -> io::Result<JoinHandle<(
 /// Joins every handler thread that finishes within `grace`, and never blocks past
 /// it. Handlers still running when `grace` ends stay tracked, so a later call can
 /// join them. Returns how many are still running.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "engine shutdown joins the handlers; it lands in the next step"
-    )
-)]
 pub(crate) fn join_handlers(grace: Duration) -> usize {
     let deadline = Instant::now() + grace;
 

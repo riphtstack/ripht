@@ -12,9 +12,14 @@
 //!   outbound connect, resolved through the reactor as an opaque handle.
 //! - **reactor capability** (`ripht_reactor_*`): version-stamped wrappers over the
 //!   process-events capability layer (opaque `String` handles), which already
-//!   refuses to hand PHP an fd/pid/pointer. A waiter keeps the thread affinity of
-//!   `ProcessEventWait`: once a waiter token is used on one OS thread, a call naming
-//!   it from any other thread is refused `wrong_thread` (by `std::thread::ThreadId`).
+//!   refuses to hand PHP an fd/pid/pointer. A waiter is bound to the OS thread
+//!   that created it by construction, so the floor keeps no thread binding of its
+//!   own: the layer's state is `thread_local!` and a waiter is minted into the
+//!   creating thread's table, stamped with that thread's id. Named from any other
+//!   thread it is refused `wrong_thread` — with no capability scope there, or
+//!   under that thread's own scope, since the layer checks the minting thread
+//!   before the scope — and these natives pass the refusal through verbatim.
+//!   Nothing can adopt a waiter onto another thread.
 //! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
 //!   sibling over an inherited socketpair, returning `{ok, handle, pid}` — PHP writes
 //!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
@@ -34,12 +39,10 @@
 //! data ([`FUNCTIONS`] and its arginfo) is `'static`, because PHP retains the
 //! name and arginfo pointers for the life of the process.
 
-use std::collections::HashMap;
 use std::ffi::{CStr, c_void};
 use std::hint::black_box;
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread::{self, ThreadId};
+use std::thread;
 use std::time::Duration;
 
 use ripht_host::process::ProcessIdentity;
@@ -379,71 +382,21 @@ unsafe extern "C" fn zif_reactor_close(execute_data: *mut c_void, return_value: 
     };
 }
 
-/// The OS thread each waiter token was first used on, so a call naming it from
-/// another thread is refused before it reaches the capability layer. Keyed by the
-/// token string PHP round-trips; cleared by [`forget_waiters`] at every reset.
-static WAITER_THREADS: Mutex<Option<HashMap<String, ThreadId>>> = Mutex::new(None);
-
-fn waiter_threads() -> MutexGuard<'static, Option<HashMap<String, ThreadId>>> {
-    WAITER_THREADS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Records the current thread as `token`'s owner, unless it already has one.
-pub(crate) fn bind_waiter(token: &str) {
-    waiter_threads()
-        .get_or_insert_with(HashMap::new)
-        .entry(token.to_string())
-        .or_insert_with(|| thread::current().id());
-}
-
-/// Drops every waiter binding. Waiters are request-scoped, like reactor handles.
-pub(crate) fn forget_waiters() {
-    *waiter_threads() = None;
-}
-
-/// `true` when `token` is bound to a thread other than the current one.
-fn off_its_thread(token: &str) -> bool {
-    waiter_threads()
-        .as_ref()
-        .and_then(|bound| bound.get(token))
-        .is_some_and(|owner| *owner != thread::current().id())
-}
-
-fn wrong_thread() -> PhpValue {
-    protocol::refused_value("wrong_thread")
-}
-
 fn reactor_wait(waiter: &str, timeout: Option<i64>) -> PhpValue {
-    if off_its_thread(waiter) {
-        return wrong_thread();
-    }
-
     match capabilities::wait(waiter, timeout) {
-        Ok(events) => {
-            bind_waiter(waiter);
-            protocol::batch_value(&events)
-        }
+        Ok(events) => protocol::batch_value(&events),
         Err(error) => protocol::refused_value(error.reason()),
     }
 }
 
 fn reactor_watch(waiter: &str, raw_pid: i64) -> PhpValue {
-    if off_its_thread(waiter) {
-        return wrong_thread();
-    }
-
     let Ok(pid) = u32::try_from(raw_pid) else {
         return protocol::refused_value("bad_pid");
     };
 
     match ProcessIdentity::read(pid) {
         Ok(Some(identity)) => match capabilities::watch(waiter, identity) {
-            Ok(token) => {
-                bind_waiter(waiter);
-                protocol::ok_value([("token", PhpValue::from(token.as_str()))])
-            }
+            Ok(token) => protocol::ok_value([("token", PhpValue::from(token.as_str()))]),
             Err(error) => protocol::refused_value(error.reason()),
         },
         Ok(None) => protocol::refused_value("process_gone"),
@@ -452,26 +405,15 @@ fn reactor_watch(waiter: &str, raw_pid: i64) -> PhpValue {
 }
 
 fn reactor_unwatch(waiter: &str, token: &str) -> PhpValue {
-    if off_its_thread(waiter) {
-        return wrong_thread();
-    }
-
     match capabilities::unwatch(waiter, token) {
-        Ok(()) => {
-            bind_waiter(waiter);
-            protocol::ok_value([])
-        }
+        Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
 }
 
 /// A sender is not a waiter: the capability layer lets any serialized carrier
-/// notify through one, so only a token that is itself a bound waiter is refused.
+/// notify through one.
 fn reactor_notify(sender: &str) -> PhpValue {
-    if off_its_thread(sender) {
-        return wrong_thread();
-    }
-
     match capabilities::notify(sender) {
         Ok(status) => protocol::ok_value([(
             "status",
@@ -485,32 +427,15 @@ fn reactor_notify(sender: &str) -> PhpValue {
 }
 
 fn reactor_consume_work(waiter: &str, token: &str) -> PhpValue {
-    if off_its_thread(waiter) {
-        return wrong_thread();
-    }
-
     match capabilities::consume_work(waiter, token) {
-        Ok(()) => {
-            bind_waiter(waiter);
-            protocol::ok_value([])
-        }
+        Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
 }
 
 fn reactor_close(handle: &str) -> PhpValue {
-    if off_its_thread(handle) {
-        return wrong_thread();
-    }
-
     match capabilities::close(handle) {
-        Ok(()) => {
-            if let Some(bound) = waiter_threads().as_mut() {
-                bound.remove(handle);
-            }
-
-            protocol::ok_value([])
-        }
+        Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
 }
@@ -994,72 +919,167 @@ unsafe extern "C" fn zif_fingerprint_verify(
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
+    use std::io::{Read, Write};
     use std::thread;
 
-    use ripht_host::process::capabilities::CapabilityScope;
+    use ripht_host::process::capabilities::{self, CapabilityScope};
+    use ripht_host::process::events::ProcessEventOptions;
     use ripht_php_sapi::native::PhpValue;
 
     use super::{
-        FUNCTIONS, bind_waiter, forget_waiters, reactor_close, reactor_consume_work,
-        reactor_notify, reactor_unwatch, reactor_wait, reactor_watch, wrong_thread,
+        FUNCTIONS, reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch,
+        reactor_wait, reactor_watch,
     };
+    use crate::extension::floor::protocol;
     use crate::extension::floor::test_globals;
 
-    const WAITER: &str = "waiter-bound-elsewhere";
+    /// Every refusal code the capability layer can answer a foreign token with.
+    const REFUSALS: [&str; 7] = [
+        "wrong_thread",
+        "stale_handle",
+        "invalid_handle",
+        "wrong_kind",
+        "wrong_process",
+        "closed",
+        "reentrant_call",
+    ];
 
-    /// Every reactor native naming `WAITER`, called from the current thread under
-    /// its own capability scope, so a refusal that is not `wrong_thread` comes from
-    /// the capability layer rather than from a missing scope.
-    fn every_reactor_native() -> Vec<PhpValue> {
-        let _scope = CapabilityScope::enter().expect("capability scope");
+    /// Names the refusal `answer` carries, or `answered` when it is not a refusal.
+    fn refusal_of(answer: &PhpValue) -> &'static str {
+        REFUSALS
+            .into_iter()
+            .find(|reason| *answer == protocol::refused_value(reason))
+            .unwrap_or("answered")
+    }
+
+    /// Every reactor native that takes a waiter (plus `notify`, handed the waiter in
+    /// a sender's place), called on the current thread, as `name=refusal` lines.
+    fn every_reactor_native(waiter: &str) -> String {
         let pid = i64::from(std::process::id());
+        let answers = [
+            ("wait", reactor_wait(waiter, Some(0))),
+            ("watch", reactor_watch(waiter, pid)),
+            ("unwatch", reactor_unwatch(waiter, "token")),
+            ("notify", reactor_notify(waiter)),
+            ("consume_work", reactor_consume_work(waiter, "token")),
+            ("close", reactor_close(waiter)),
+        ];
 
-        vec![
-            reactor_wait(WAITER, Some(0)),
-            reactor_watch(WAITER, pid),
-            reactor_unwatch(WAITER, "token"),
-            reactor_notify(WAITER),
-            reactor_consume_work(WAITER, "token"),
-            reactor_close(WAITER),
-        ]
+        answers
+            .iter()
+            .map(|(name, answer)| format!("{name}={}\n", refusal_of(answer)))
+            .collect()
     }
 
-    #[test]
-    fn reactor_native_off_the_waiter_thread_refuses_wrong_thread() {
-        let _globals = test_globals();
+    /// The forked child's half: thread A (this thread, the copy the fork kept)
+    /// claims the receiver into a waiter, proves the waiter live on A, then thread B
+    /// names it with no scope, and — once A's scope is gone, since the layer allows
+    /// one scope per process — under a scope of its own.
+    fn off_thread_report(scope: CapabilityScope, receiver: &str) -> String {
+        let waiter = match capabilities::after_fork(receiver, ProcessEventOptions::default()) {
+            Ok(waiter) => waiter,
+            Err(error) => return format!("after_fork={}\n", error.reason()),
+        };
+        let own = refusal_of(&reactor_wait(&waiter, Some(0)));
+        let mut report = format!("own_thread_wait={own}\n");
 
-        forget_waiters();
-        thread::spawn(|| bind_waiter(WAITER))
+        let unscoped = waiter.clone();
+        report.push_str("[no_scope]\n");
+        report.push_str(
+            &thread::spawn(move || every_reactor_native(&unscoped))
+                .join()
+                .unwrap_or_else(|_| "panicked\n".to_string()),
+        );
+
+        drop(scope);
+        report.push_str("[own_scope]\n");
+        report.push_str(
+            &thread::spawn(move || match CapabilityScope::enter() {
+                Ok(_scope) => every_reactor_native(&waiter),
+                Err(error) => format!("scope={}\n", error.reason()),
+            })
             .join()
-            .expect("bind on the owner thread");
+            .unwrap_or_else(|_| "panicked\n".to_string()),
+        );
 
-        let answers = thread::spawn(every_reactor_native)
-            .join()
-            .expect("call from another thread");
-
-        forget_waiters();
-
-        assert_eq!(answers, vec![wrong_thread(); 6]);
+        report
     }
 
+    /// K3b (1): the capability layer binds a waiter to the thread that created it,
+    /// so the floor needs no binding of its own. A real waiter is minted on thread A
+    /// (after a fork, the only way the layer mints one), then named from thread B
+    /// both without a capability scope and under B's own scope: every call is a
+    /// refusal, never a success.
     #[test]
-    fn reactor_native_on_the_waiter_thread_reaches_the_capability_layer() {
+    fn a_waiter_used_off_its_creating_thread_refuses() {
         let _globals = test_globals();
 
-        forget_waiters();
-        let answers = thread::spawn(|| {
-            bind_waiter(WAITER);
-            every_reactor_native()
+        let report = thread::spawn(|| {
+            let scope = CapabilityScope::enter().expect("capability scope on thread A");
+            let (sender, receiver) = capabilities::create_channel().expect("wake channel");
+            let (mut read_end, write_end) = std::io::pipe().expect("report pipe");
+
+            // SAFETY: the child runs only this thread's code and leaves by `_exit`,
+            // never unwinding into the harness or running the parent's destructors
+            // on inherited state.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0, "fork failed");
+
+            if pid == 0 {
+                drop(read_end);
+                let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    off_thread_report(scope, &receiver)
+                }))
+                .unwrap_or_else(|_| "child panicked\n".to_string());
+                let mut write_end = write_end;
+                let written = write_end.write_all(report.as_bytes()).is_ok();
+                drop(write_end);
+                // SAFETY: `_exit` ends the child without running atexit handlers or
+                // destructors that belong to the parent's process.
+                unsafe { libc::_exit(if written { 0 } else { 1 }) };
+            }
+
+            drop(write_end);
+            let mut report = String::new();
+            read_end
+                .read_to_string(&mut report)
+                .expect("read the child's report");
+            let mut status = 0;
+            // SAFETY: `pid` is this thread's own direct child, reaped exactly once.
+            let reaped = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+            assert_eq!(reaped, pid, "reap the child");
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "child status {status}: {report}"
+            );
+
+            let _ = capabilities::close(&sender);
+            let _ = capabilities::close(&receiver);
+            drop(scope);
+            report
         })
         .join()
-        .expect("call on the owner thread");
+        .expect("thread A");
 
-        forget_waiters();
+        let expected = [
+            "own_thread_wait=answered",
+            "[no_scope]",
+            "wait=wrong_thread",
+            "watch=wrong_thread",
+            "unwatch=wrong_thread",
+            "notify=wrong_kind",
+            "consume_work=wrong_thread",
+            "close=wrong_thread",
+            "[own_scope]",
+            "wait=wrong_thread",
+            "watch=wrong_thread",
+            "unwatch=wrong_thread",
+            "notify=wrong_kind",
+            "consume_work=wrong_thread",
+            "close=wrong_thread",
+        ];
 
-        assert!(
-            answers.iter().all(|answer| *answer != wrong_thread()),
-            "{answers:?}"
-        );
+        assert_eq!(report.lines().collect::<Vec<_>>(), expected, "{report}");
     }
 
     /// CONTRACT.md's native set, transcribed in the order it lists them.

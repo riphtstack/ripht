@@ -1,0 +1,249 @@
+//! [`EngineProcess`]: the handle a binary's `main` takes before anything else, so
+//! the floor's process-wide state is wired in one known order.
+//!
+//! ```text
+//! main
+//! -> EngineProcess::enter(set)          first call; a fork child boots here and exits
+//! -> fork_boot · fingerprint_secret     host policy, each set once
+//! -> start(config)                      natives + engine + SIGPIPE ignored
+//! -> … run PHP …
+//! -> shutdown(grace)                    close every handle, join duplex handlers
+//! ```
+
+use std::error::Error;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
+
+use super::duplex;
+use super::fork;
+use super::mac::{self, FingerprintSecret, SecretError};
+use crate::extension::RegisteredExtensions;
+
+/// How long [`Drop`] waits for duplex handlers when [`EngineProcess::shutdown`] was
+/// not called.
+const DROP_GRACE: Duration = Duration::from_secs(1);
+
+/// Set by the first [`EngineProcess::enter`] that returns.
+static ENTERED: AtomicBool = AtomicBool::new(false);
+
+/// The process that runs PHP with the runtime floor.
+///
+/// [`enter`](Self::enter) must be the first call in `main`, before any thread is
+/// spawned: a process spawned by `ripht_process_run` is this same binary, and it
+/// boots as a fork child from inside `enter`. Everything the floor keeps
+/// process-wide — the endpoint table, the fork boot, the fingerprint secret — is
+/// set through this handle once, and [`shutdown`](Self::shutdown) (or `Drop`)
+/// closes what PHP left open.
+#[derive(Debug)]
+pub struct EngineProcess {
+    registered: &'static RegisteredExtensions,
+    finished: bool,
+}
+
+impl EngineProcess {
+    /// Enters the engine process with the extension set this binary links.
+    ///
+    /// In a process spawned by `ripht_process_run` this boots the fork child and
+    /// exits with its PHP's status; it never returns. Otherwise the set is frozen
+    /// for the life of the process, its duplex endpoints become openable, and
+    /// `ripht_process_run` stops refusing `fork_entry_unwired`.
+    ///
+    /// Call it first in `main`, before any thread exists: the fork child removes
+    /// its fork markers from the process environment here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
+    pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+        if fork::is_fork_child() {
+            fork::run_child(Box::leak(Box::new(registered)));
+        }
+
+        if ENTERED.swap(true, Ordering::AcqRel) {
+            return Err(EngineProcessError::AlreadyEntered);
+        }
+
+        let registered: &'static RegisteredExtensions = Box::leak(Box::new(registered));
+
+        duplex::install_endpoints(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
+        fork::wire_entry();
+
+        Ok(Self {
+            registered,
+            finished: false,
+        })
+    }
+
+    /// Sets what a fork child boots with. Until it is set, `ripht_process_run`
+    /// refuses `fork_boot_unavailable`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::ForkBootAlreadySet`] on a second call and
+    /// [`EngineProcessError::AutoloadPath`] when the path cannot be made absolute or
+    /// is longer than 4096 bytes.
+    pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
+        let autoload = std::path::absolute(&boot.autoload)
+            .map_err(|error| EngineProcessError::AutoloadPath(error.to_string()))?;
+
+        if autoload.as_os_str().len() > fork::MAX_AUTOLOAD_LENGTH {
+            return Err(EngineProcessError::AutoloadPath(format!(
+                "longer than {} bytes",
+                fork::MAX_AUTOLOAD_LENGTH
+            )));
+        }
+
+        if !fork::set_boot(&autoload) {
+            return Err(EngineProcessError::ForkBootAlreadySet);
+        }
+
+        Ok(())
+    }
+
+    /// Installs the key the operation-fingerprint natives MAC with. Until one is
+    /// installed they refuse `secret_unavailable`. A fork child receives it over its
+    /// private channel, never through the environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::Secret`] when a secret is already installed.
+    pub fn fingerprint_secret(&self, secret: FingerprintSecret) -> Result<(), EngineProcessError> {
+        mac::install(secret).map_err(EngineProcessError::Secret)
+    }
+
+    /// Registers the set's native functions with `config`, starts the engine, and
+    /// then ignores `SIGPIPE` process-wide.
+    ///
+    /// The caller chooses the SAPI name: `cli` for a command, `embed` for a worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::Engine`] when the engine is already configured
+    /// or does not start.
+    pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
+        configure_engine(config, self.registered).map_err(EngineProcessError::Engine)?;
+        RiphtSapi::start().map_err(EngineProcessError::Engine)?;
+        ignore_sigpipe();
+
+        Ok(())
+    }
+
+    /// The extension set this process entered with.
+    #[must_use]
+    pub fn registered(&self) -> &RegisteredExtensions {
+        self.registered
+    }
+
+    /// Closes every floor handle PHP left open, restores the standard descriptors'
+    /// original flags, and waits up to `grace` for duplex handlers to finish.
+    pub fn shutdown(mut self, grace: Duration) {
+        self.finish(grace);
+    }
+
+    fn finish(&mut self, grace: Duration) {
+        self.finished = true;
+
+        super::reset();
+        duplex::join_handlers(grace);
+    }
+}
+
+impl Drop for EngineProcess {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(DROP_GRACE);
+        }
+    }
+}
+
+/// What a fork child boots with: the Composer autoload file it requires before
+/// calling `\Ripht\Runtime\ForkChild::main()`.
+///
+/// The path is host policy. It is never discovered by walking directories, and a
+/// relative path is made absolute against the working directory when it is set.
+#[derive(Clone, Debug)]
+pub struct ForkBoot {
+    autoload: PathBuf,
+}
+
+impl ForkBoot {
+    /// A fork boot that requires `path`.
+    pub fn autoload(path: impl Into<PathBuf>) -> Self {
+        Self {
+            autoload: path.into(),
+        }
+    }
+
+    /// The autoload file.
+    #[must_use]
+    pub fn autoload_path(&self) -> &Path {
+        &self.autoload
+    }
+}
+
+/// Why an [`EngineProcess`] step failed.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum EngineProcessError {
+    /// [`EngineProcess::enter`] already ran in this process.
+    AlreadyEntered,
+    /// A fork boot is already set.
+    ForkBootAlreadySet,
+    /// The autoload path cannot be made absolute or is too long.
+    AutoloadPath(String),
+    /// The fingerprint secret could not be installed.
+    Secret(SecretError),
+    /// The engine could not be configured or started.
+    Engine(SapiError),
+}
+
+impl fmt::Display for EngineProcessError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AlreadyEntered => formatter.write_str("the engine process was already entered"),
+            Self::ForkBootAlreadySet => formatter.write_str("a fork boot is already set"),
+            Self::AutoloadPath(reason) => write!(formatter, "fork boot autoload path: {reason}"),
+            Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),
+            Self::Engine(error) => write!(formatter, "engine: {error}"),
+        }
+    }
+}
+
+impl Error for EngineProcessError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Secret(error) => Some(error),
+            Self::Engine(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Configures the engine with the set's native functions, or plainly when it has
+/// none.
+pub(crate) fn configure_engine(
+    config: SapiConfig,
+    registered: &RegisteredExtensions,
+) -> Result<(), SapiError> {
+    let functions = registered.native_functions();
+
+    if functions.is_empty() {
+        return RiphtSapi::configure(config);
+    }
+
+    ripht_php_sapi::native::configure(config, functions)
+}
+
+/// Ignores `SIGPIPE` process-wide, so a closed reader of a std-stream handle never
+/// kills the process. Runs after `Engine::start`, whose bring-up may reset it.
+pub(crate) fn ignore_sigpipe() {
+    // SAFETY: `signal` only sets this process's disposition for SIGPIPE; it touches
+    // no Rust memory, and SIG_IGN installs no handler that could run Rust code.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}

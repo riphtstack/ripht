@@ -30,7 +30,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -42,6 +42,11 @@ const MAX_KEY_FILE_LENGTH: usize = 1024;
 
 /// The number of random bytes an ephemeral secret holds.
 const EPHEMERAL_LENGTH: usize = 32;
+
+/// The longest key a fork child receives: SHA-256's block size. HMAC hashes any
+/// longer key down to its 32-byte digest before use (RFC 2104 §2), so a longer
+/// installed secret crosses as that digest and MACs identically.
+pub(crate) const MAX_TRANSFER_LENGTH: usize = 64;
 
 /// The secret the process's natives mint and verify with, set once.
 static INSTALLED: OnceLock<FingerprintSecret> = OnceLock::new();
@@ -121,6 +126,22 @@ impl FingerprintSecret {
 
         Ok(Some(Self { bytes }))
     }
+
+    /// Wraps the key bytes a fork child received from its parent's preamble.
+    pub(crate) fn from_transferred(bytes: Vec<u8>) -> Self {
+        Self { bytes }
+    }
+
+    /// The key a fork child is sent: the bytes themselves when they fit in
+    /// [`MAX_TRANSFER_LENGTH`], otherwise their SHA-256 digest, which HMAC-SHA256
+    /// treats as the same key.
+    fn transfer_key(&self) -> Vec<u8> {
+        if self.bytes.len() <= MAX_TRANSFER_LENGTH {
+            return self.bytes.clone();
+        }
+
+        Sha256::digest(&self.bytes).to_vec()
+    }
 }
 
 /// Why a fingerprint secret could not be made or installed.
@@ -183,10 +204,6 @@ impl std::error::Error for SecretError {
 ///
 /// Returns [`SecretError::AlreadyInstalled`] when a secret is already installed;
 /// the installed secret is unchanged.
-#[expect(
-    dead_code,
-    reason = "the engine entry installs the secret; it lands in the next step"
-)]
 pub(crate) fn install(secret: FingerprintSecret) -> Result<(), SecretError> {
     install_into(&INSTALLED, secret)
 }
@@ -208,6 +225,12 @@ pub enum VerifyOutcome {
     Invalid,
     /// No secret is installed — mint and verify both refuse (fail-closed).
     SecretUnavailable,
+}
+
+/// The installed secret as the key a fork child is sent, or `None` when no secret
+/// is installed. At most [`MAX_TRANSFER_LENGTH`] bytes.
+pub(crate) fn transfer_key() -> Option<Vec<u8>> {
+    INSTALLED.get().map(FingerprintSecret::transfer_key)
 }
 
 /// The installed secret's bytes, or `None` (fail-closed).
@@ -361,6 +384,29 @@ mod tests {
         assert_eq!(
             slot.get().map(|secret| secret.bytes.as_slice()),
             Some(b"first-secret-bytes".as_slice())
+        );
+    }
+
+    #[test]
+    fn a_short_secret_transfers_verbatim() {
+        let secret = FingerprintSecret::from_transferred(KEY.to_vec());
+
+        assert_eq!(secret.transfer_key(), KEY);
+    }
+
+    /// A key longer than the block size crosses as its digest, and the digest MACs
+    /// exactly as the long key does, so a wire minted in the parent verifies in the
+    /// child.
+    #[test]
+    fn a_long_secret_transfers_as_an_equivalent_digest() {
+        let long = vec![7_u8; MAX_KEY_FILE_LENGTH];
+        let transferred = FingerprintSecret::from_transferred(long.clone()).transfer_key();
+        let fp = mint_with(Some(&long), b"canonical-body").expect("secret present");
+
+        assert_eq!(transferred.len(), 32);
+        assert_eq!(
+            verify_with(Some(&transferred), b"canonical-body", &fp),
+            VerifyOutcome::Valid
         );
     }
 

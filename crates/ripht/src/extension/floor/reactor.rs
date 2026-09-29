@@ -107,15 +107,21 @@ fn with_reactor<R>(body: impl FnOnce(&mut Reactor) -> Result<R, String>) -> Resu
     body(reactor)
 }
 
-/// Closes every handle — deregistering each armed one from the poller, then
-/// dropping every `OwnedFd` — and restores the standard descriptors' original
-/// flags. The poller and the id counter survive, so handle ids are never reused.
-/// Idempotent, and safe before the reactor was ever opened.
+/// Wakes any thread parked in [`poll`], then closes every handle — deregistering
+/// each armed one from the poller, then dropping every `OwnedFd` — and restores
+/// the standard descriptors' original flags. The poller and the id counter
+/// survive, so handle ids are never reused. The wake comes first so no wait is
+/// left parked on descriptors the reset is about to close; a notify that lands
+/// before any wait begins stays pending and ends the next wait at once with
+/// nothing ready, an empty return every caller already loops over. Idempotent,
+/// and safe before the reactor was ever opened.
 pub(crate) fn reset() {
     {
         let mut slot = lock(&REACTOR);
 
         if let Some(reactor) = slot.as_mut() {
+            let _ = reactor.poller.notify();
+
             for id in reactor.armed.drain() {
                 if let Some(fd) = reactor.fds.get(&id) {
                     let _ = reactor.poller.delete(fd);
@@ -456,18 +462,28 @@ pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
     })
 }
 
-/// Mints the socketpair for a Rust-owned fork: the PARENT end is registered in the
-/// reactor (returned as an opaque handle for PHP to arm/park/read/write) and made
-/// `CLOEXEC` so it never leaks into the spawned child; the CHILD end is returned as
-/// a raw `OwnedFd` deliberately left inheritable (no `CLOEXEC`) so it survives the
-/// child's `execve`. The caller passes the child end's fd number to the child via an
-/// env var and closes its own copy right after the spawn — leaving the child as the
-/// only holder of that end, so a child that dies pre-reply reaches the parent as EOF.
-#[expect(
-    dead_code,
-    reason = "the fork spawn mints this pair; it lands in the next step"
-)]
-pub fn spawn_socketpair() -> Result<(u64, OwnedFd), String> {
+/// Mints the socketpair for a Rust-owned fork and writes `preamble` into it.
+///
+/// The PARENT end is made `CLOEXEC` so it never leaks into the spawned child, has
+/// `preamble` written to it, and only then is registered in the reactor as an opaque
+/// handle for PHP. Anything PHP later writes therefore follows the preamble in the
+/// stream. The CHILD end is returned as an `OwnedFd` deliberately left inheritable
+/// (no `CLOEXEC`) so it survives the child's `execve`. The caller names its fd
+/// number to the child and drops its own copy right after the spawn, leaving the
+/// child as the only holder, so a child that dies before replying reaches the
+/// parent as EOF.
+///
+/// Both ends are blocking. The preamble is bounded well below a socket's send
+/// buffer, so the write completes without a reader.
+///
+/// # Errors
+///
+/// Returns a reason when the socketpair, the `CLOEXEC` change, or the preamble
+/// write fails; nothing is registered then.
+pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, OwnedFd), String> {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
     use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
 
     let (parent_end, child_end) = socketpair(
@@ -480,6 +496,14 @@ pub fn spawn_socketpair() -> Result<(u64, OwnedFd), String> {
     set_cloexec(&parent_end)?;
     suppress_sigpipe(&parent_end);
     suppress_sigpipe(&child_end);
+
+    let mut parent_stream = UnixStream::from(parent_end);
+
+    parent_stream
+        .write_all(preamble)
+        .map_err(|error| format!("fork_preamble: {error}"))?;
+
+    let parent_end = OwnedFd::from(parent_stream);
 
     let id = with_reactor(|reactor| {
         let id = reactor.next;
@@ -516,21 +540,17 @@ pub fn duplex_pair() -> Result<(u64, OwnedFd), String> {
     })
 }
 
-/// Adopts an already-open raw fd (a socketpair end inherited across the fork's
-/// `execve`) into the child's reactor and returns its opaque handle, so the child's
-/// PHP reads the init frame and writes its reply through the same `ripht_fd_*`
-/// surface every other handle uses. Called once, on the carrier thread, in a
-/// freshly-spawned child that owns the descriptor.
-#[expect(
-    dead_code,
-    reason = "the fork child adopts its inherited end; it lands in the next step"
-)]
-pub fn adopt(raw_fd: std::os::fd::RawFd) -> Result<u64, String> {
-    use std::os::fd::FromRawFd;
-
-    // SAFETY: `raw_fd` is the child end the parent set inheritable and named in the
-    // fork-reserved env var; this child owns it exclusively after the spawn.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+/// Adopts the socketpair end a fork child inherited across its `execve` and returns
+/// its opaque handle, so the child's PHP reads the init frame and writes its reply
+/// through the same `ripht_fd_*` surface every other handle uses. The end is made
+/// `CLOEXEC` here, so a process this child spawns in turn never inherits it. Called
+/// once, on the carrier thread, after the child consumed its preamble.
+///
+/// # Errors
+///
+/// Returns a reason when the reactor is not open or the `CLOEXEC` change fails.
+pub fn adopt(fd: OwnedFd) -> Result<u64, String> {
+    set_cloexec(&fd)?;
     suppress_sigpipe(&fd);
 
     with_reactor(|reactor| {
@@ -805,6 +825,34 @@ mod tests {
         );
 
         drop(read_end);
+    }
+
+    /// K3b (2): a reset never strands a wait. A thread parked in [`poll`] with a
+    /// long timeout on a reactor with nothing ready returns promptly once another
+    /// thread resets. The join is bounded, so a missing wake fails rather than hangs.
+    #[test]
+    fn reset_wakes_a_thread_blocked_in_poll() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
+        // A reset in an earlier test leaves its wake pending; consume it so the
+        // parked poll below can only be ended by the reset under test.
+        poll(Some(Duration::ZERO)).expect("drain a pending wake");
+
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(poll(Some(Duration::from_secs(10))).map(|ready| ready.len()));
+        });
+        std::thread::sleep(Duration::from_millis(100));
+
+        let started = std::time::Instant::now();
+        reset();
+        let polled = finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the reset must wake the parked poll within 1 s");
+
+        assert_eq!(polled, Ok(0), "a woken poll reports nothing ready");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     /// D6: a handle id opened before a reset is unknown afterwards — including one
