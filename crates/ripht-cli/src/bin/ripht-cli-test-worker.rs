@@ -1,8 +1,27 @@
+//! A stand-in for the standard application worker that `ripht serve` and
+//! `ripht doctor` start from a runtime bundle, answering requests without PHP.
+//!
+//! It decodes the standard initialization payload and loads the runtime
+//! generation it names, and it announces the fingerprint of the extensions the
+//! `ripht` binary enters its engine with, built by the same function. A host
+//! that sends any other payload, names a generation that does not load, or
+//! expects another extension set fails this worker's startup exactly as it
+//! would fail the real one.
+
+#[cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
+#[path = "../console.rs"]
+mod console;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../engine.rs"]
+mod engine;
+
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
+use ripht::advanced::runtime::RuntimeBundle;
+use ripht::advanced::serve::ApplicationWorkerInit;
 use ripht_php_protocol::{
     PROTOCOL_VERSION, PhpRequestFrame, WorkerExecutionReport, WorkerIdentity, WorkerInit,
     WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity, read_frame,
@@ -17,7 +36,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
-    let init: WorkerInit<serde_json::Value> = read_frame(&mut input)?.ok_or("missing init")?;
+    let init: WorkerInit<ApplicationWorkerInit> = read_frame(&mut input)?.ok_or("missing init")?;
+    RuntimeBundle::load(init.payload.runtime_root())?;
     let pid = NonZeroU32::new(std::process::id()).ok_or("zero pid")?;
     let identity = WorkerIdentity::new(init.slot_id, init.generation, pid);
     let runtime = WorkerRuntimeIdentity::try_new(
@@ -33,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             protocol: PROTOCOL_VERSION,
             identity,
             runtime,
-            extensions: String::new(),
+            extensions: extension_fingerprint()?,
         },
     )?;
 
@@ -106,6 +126,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Ok(())
+}
+
+/// The fingerprint the `ripht` binary's own worker announces.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn extension_fingerprint() -> Result<String, Box<dyn std::error::Error>> {
+    Ok(ripht::advanced::extension::worker_fingerprint(
+        &engine::engine_extensions()?,
+    ))
+}
+
+/// Elsewhere the `ripht` binary links no extensions into a worker.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn extension_fingerprint() -> Result<String, Box<dyn std::error::Error>> {
+    Ok(String::new())
 }
 
 fn record_trace_selection(

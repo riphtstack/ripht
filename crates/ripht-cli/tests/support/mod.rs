@@ -312,6 +312,38 @@ pub fn write_bundle_with_extensions(
     trace_config_marker: Option<&Path>,
     baseline: &[&str],
 ) {
+    // Read at compile time only when the fake worker is built, so a test binary
+    // without the test-support feature still compiles this module.
+    let Some(smoke_binary) = option_env!("CARGO_BIN_EXE_ripht-cli-test-worker") else {
+        panic!("the fake worker is built with the test-support feature");
+    };
+    let smoke_binary = smoke_binary.replace('\'', "'\\''");
+    let marker_line = worker_marker.map_or_else(String::new, |marker| {
+        let marker = marker.to_string_lossy().replace('\'', "'\\''");
+        format!("echo worker-started >> '{marker}'\n")
+    });
+    let trace_line = trace_marker.map_or_else(String::new, |marker| {
+        let marker = marker.to_string_lossy().replace('\'', "'\\''");
+        format!("printf '%s\\n' \"${{RIPHT_WORKER_FUNCTION_TRACING-unset}}\" >> '{marker}'\n")
+    });
+    let trace_config = trace_config_marker.map_or_else(String::new, |marker| {
+        let marker = marker.to_string_lossy().replace('\'', "'\\''");
+        format!("RIPHT_TEST_TRACE_CONFIG_MARKER='{marker}' ")
+    });
+    let worker = format!(
+        "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.0 exec '{smoke_binary}' --worker normal\n"
+    );
+
+    write_bundle_files(root, baseline, worker.as_bytes());
+}
+
+/// Writes a bundle whose worker artifact is a copy of `worker`, the shape a
+/// runtime takes when `ripht` itself is its worker.
+pub fn write_bundle_with_worker_binary(root: &Path, worker: &Path) {
+    write_bundle_files(root, &[], &fs::read(worker).unwrap());
+}
+
+fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -410,26 +442,7 @@ pub fn write_bundle_with_extensions(
     )
     .unwrap();
     let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
-    let smoke_binary = env!("CARGO_BIN_EXE_ripht-cli-test-worker").replace('\'', "'\\''");
-    let marker_line = worker_marker.map_or_else(String::new, |marker| {
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        format!("echo worker-started >> '{marker}'\n")
-    });
-    let trace_line = trace_marker.map_or_else(String::new, |marker| {
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        format!("printf '%s\\n' \"${{RIPHT_WORKER_FUNCTION_TRACING-unset}}\" >> '{marker}'\n")
-    });
-    let trace_config = trace_config_marker.map_or_else(String::new, |marker| {
-        let marker = marker.to_string_lossy().replace('\'', "'\\''");
-        format!("RIPHT_TEST_TRACE_CONFIG_MARKER='{marker}' ")
-    });
-    fs::write(
-        root.join("worker"),
-        format!(
-            "#!/bin/sh\n{marker_line}{trace_line}{trace_config}RIPHT_SMOKE_RUNTIME_FINGERPRINT=sha256:runtime RIPHT_SMOKE_RUNTIME_PHP_VERSION=8.5.0 exec '{smoke_binary}' --worker normal\n"
-        ),
-    )
-    .unwrap();
+    fs::write(root.join("worker"), worker).unwrap();
     fs::write(
         root.join("php"),
         br#"#!/bin/sh

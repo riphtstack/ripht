@@ -140,7 +140,13 @@ impl Error for SignalExit {}
 /// not there. Without a boot, `ripht_process_run` refuses `fork_boot_unavailable`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
-    let directory = script.parent()?;
+    directory_fork_boot(script.parent()?)
+}
+
+/// The fork boot for PHP running in `directory`: the autoload file of the
+/// Composer project that holds it, under the same rules as a script's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn directory_fork_boot(directory: &Path) -> Option<ForkBoot> {
     let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;
     let project = parse_composer(&location).ok()?;
     let autoload = project.vendor_directory().join("autoload.php");

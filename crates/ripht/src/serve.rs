@@ -4,7 +4,7 @@ use std::error::Error;
 use std::fmt;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ripht_app::{ApplicationPlan, PlanError};
@@ -27,24 +27,53 @@ const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 /// bundle.
 #[must_use]
 pub fn serve(application: ApplicationPlan, runtime: RuntimeBundle) -> ServeBuilder {
-    ServeBuilder::new(application, runtime)
+    ServeBuilder::new(ServeApplication::Plan(Box::new(application)), runtime)
+}
+
+/// Begins serving the PHP application in `root` with one validated runtime
+/// bundle, without a discovered application plan.
+///
+/// Workers run in `root` and receive no application environment. Requests
+/// resolve through [`ResolverConfig::default`] until [`with_resolver`] replaces
+/// it, relative to `root`. No declared runtime identity exists to compare, so
+/// the bundle's own identity is the one workers must announce. Everything else
+/// matches [`serve`], including the standard worker initialization.
+#[must_use]
+pub fn serve_directory(root: impl Into<PathBuf>, runtime: RuntimeBundle) -> ServeBuilder {
+    ServeBuilder::new(ServeApplication::Directory(root.into()), runtime)
+}
+
+/// What one server serves: a discovered application plan, or a directory.
+enum ServeApplication {
+    Plan(Box<ApplicationPlan>),
+    Directory(PathBuf),
+}
+
+impl ServeApplication {
+    fn root(&self) -> &Path {
+        match self {
+            Self::Plan(plan) => plan.root(),
+            Self::Directory(root) => root,
+        }
+    }
 }
 
 /// Progressive configuration for one PHP HTTP server.
 pub struct ServeBuilder {
-    application: ApplicationPlan,
+    application: ServeApplication,
     runtime: RuntimeBundle,
     address: Option<SocketAddr>,
     pool: PoolConfig,
     resolver: Option<ResolverConfig>,
     router: HostRouterConfig,
     trace_selection: Option<TraceSelection>,
+    function_tracing: bool,
     mounts: Vec<RouteMount>,
     linked_natives: LinkedNatives,
 }
 
 impl ServeBuilder {
-    fn new(application: ApplicationPlan, runtime: RuntimeBundle) -> Self {
+    fn new(application: ServeApplication, runtime: RuntimeBundle) -> Self {
         Self {
             application,
             runtime,
@@ -57,6 +86,7 @@ impl ServeBuilder {
                 NonZeroUsize::new(DEFAULT_BODY_LIMIT).expect("default body limit is nonzero"),
             ),
             trace_selection: None,
+            function_tracing: true,
             mounts: Vec::new(),
             linked_natives: LinkedNatives::new(),
         }
@@ -80,6 +110,16 @@ impl ServeBuilder {
     #[must_use]
     pub fn trace_selection(mut self, selection: TraceSelection) -> Self {
         self.trace_selection = Some(selection);
+        self
+    }
+
+    /// Whether workers install the function-trace observer, on by default. With it
+    /// off, workers run without per-call observer cost, and a trace selection —
+    /// here or later through [`RunningServer::set_trace_selection`] — records
+    /// nothing.
+    #[must_use]
+    pub fn function_tracing(mut self, enabled: bool) -> Self {
+        self.function_tracing = enabled;
         self
     }
 
@@ -134,9 +174,16 @@ impl ServeBuilder {
     }
 }
 
-/// Standard initialization record shared by the stable host and worker.
+/// The initialization payload the standard host sends and the standard worker
+/// reads: the runtime generation the worker validates itself against.
+///
+/// [`ServeBuilder::start`] sends it inside the worker protocol's init frame, and
+/// [`run_application_worker`], [`run_application_worker_with`], and
+/// `run_application_worker_in` decode it before announcing readiness. A worker
+/// that stands in for the standard one decodes this type, so a host that sends
+/// anything else fails that worker's startup the same way.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct ApplicationWorkerInit {
+pub struct ApplicationWorkerInit {
     runtime_root: String,
 }
 
@@ -149,7 +196,9 @@ impl ApplicationWorkerInit {
         Ok(Self { runtime_root })
     }
 
-    fn runtime_root(&self) -> &Path {
+    /// Returns the runtime generation root the worker loads its bundle from.
+    #[must_use]
+    pub fn runtime_root(&self) -> &Path {
         Path::new(&self.runtime_root)
     }
 }
@@ -365,15 +414,19 @@ where
             resolver,
             router,
             trace_selection,
+            function_tracing,
             mounts,
             linked_natives,
         } = self.builder;
 
-        validate_runtime_identity(&application, &runtime)?;
+        if let ServeApplication::Plan(plan) = &application {
+            validate_runtime_identity(plan, &runtime)?;
+        }
         let address = required_address(address)?;
-        let resolver_config = match resolver {
-            Some(config) => config,
-            None => resolver_config(&application)?,
+        let resolver_config = match (resolver, &application) {
+            (Some(config), _) => config,
+            (None, ServeApplication::Plan(plan)) => resolver_config(plan)?,
+            (None, ServeApplication::Directory(_)) => ResolverConfig::default(),
         };
         let resolver = ServeResolver::new(application.root(), &resolver_config)
             .map_err(ServeError::resolver)?;
@@ -382,6 +435,7 @@ where
             &runtime,
             &pool,
             &fingerprint::render(&linked_natives),
+            function_tracing,
         )?;
 
         let mut server = ripht_host::ServerBuilder::new(
@@ -653,35 +707,45 @@ fn validate_runtime_identity_values(
 }
 
 fn worker_commands(
-    application: &ApplicationPlan,
+    application: &ServeApplication,
     runtime: &RuntimeBundle,
     pool: &PoolConfig,
     extension_fingerprint: &str,
+    function_tracing: bool,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
-    worker_commands_with(application, pool, extension_fingerprint, || {
-        runtime
-            .worker_command(application.root())
-            .map_err(ServeError::runtime_bundle)
-    })
+    worker_commands_with(
+        application,
+        pool,
+        extension_fingerprint,
+        function_tracing,
+        || {
+            runtime
+                .worker_command(application.root())
+                .map_err(ServeError::runtime_bundle)
+        },
+    )
 }
 
 fn worker_commands_with(
-    application: &ApplicationPlan,
+    application: &ServeApplication,
     pool: &PoolConfig,
     extension_fingerprint: &str,
+    function_tracing: bool,
     mut command: impl FnMut() -> Result<ripht_host::WorkerCommand, ServeError>,
 ) -> Result<Vec<ripht_host::WorkerCommand>, ServeError> {
     let command_count = worker_count(pool.workers())?;
     let mut commands = Vec::with_capacity(command_count);
     for _ in 0..command_count {
         let mut command = command()?;
-        for entry in application.environment().entries() {
-            command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
+        if let ServeApplication::Plan(plan) = application {
+            for entry in plan.environment().entries() {
+                command = command.env(entry.key().as_os_str(), entry.value().as_os_str());
+            }
         }
         commands.push(
             command
                 .env(ripht_php_worker::WORKER_ENV, ripht_php_worker::WORKER_TOKEN)
-                .function_tracing(true)
+                .function_tracing(function_tracing)
                 .extension_fingerprint(extension_fingerprint),
         );
     }
@@ -1063,9 +1127,13 @@ mod tests {
             .build()
             .expect("pool policy");
         let executable = std::env::current_exe().expect("test executable");
-        let commands = worker_commands_with(&application, &pool, "", || {
-            ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
-        })
+        let commands = worker_commands_with(
+            &ServeApplication::Plan(Box::new(application)),
+            &pool,
+            "",
+            true,
+            || ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime),
+        )
         .expect("derived commands");
         let mount = |prefix: &str| {
             RouteMount::new(
@@ -1126,6 +1194,32 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_worker_command_carries_only_the_standard_environment() {
+        let pool = PoolConfig::builder(WorkerCount::Fixed(NonZeroU32::MIN))
+            .build()
+            .expect("pool policy");
+        let executable = std::env::current_exe().expect("test executable");
+        let application = ServeApplication::Directory(PathBuf::from("application"));
+        let commands = worker_commands_with(&application, &pool, "hello@1.0.0", true, || {
+            ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
+        })
+        .expect("derived commands");
+
+        assert_eq!(application.root(), Path::new("application"));
+        assert_eq!(commands.len(), 1);
+        for command in commands {
+            assert_eq!(command.expected_extension_fingerprint(), "hello@1.0.0");
+            assert_eq!(command.environment().get(OsStr::new("APP_MODE")), None);
+            assert_eq!(
+                command
+                    .environment()
+                    .get(OsStr::new(ripht_php_worker::WORKER_ENV)),
+                Some(&ripht_php_worker::WORKER_TOKEN.into())
+            );
+        }
+    }
+
+    #[test]
     fn application_plan_derives_resolver_and_worker_commands() {
         let application = application_plan();
         let resolver = resolver_config(&application).expect("derived resolver");
@@ -1138,9 +1232,13 @@ mod tests {
         .build()
         .expect("pool policy");
         let executable = std::env::current_exe().expect("test executable");
-        let commands = worker_commands_with(&application, &pool, "hello@1.0.0", || {
-            ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime)
-        })
+        let commands = worker_commands_with(
+            &ServeApplication::Plan(Box::new(application)),
+            &pool,
+            "hello@1.0.0",
+            true,
+            || ripht_host::WorkerCommand::new(executable.clone()).map_err(ServeError::host_runtime),
+        )
         .expect("derived commands");
 
         assert_eq!(commands.len(), 2);

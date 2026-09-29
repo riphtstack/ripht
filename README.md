@@ -718,6 +718,19 @@ requirements, starts one bounded probe worker, requests the configured path,
 and reports cleanup. `serve` uses a fixed worker pool and the same validated
 request resolver.
 
+Both start the generation's worker with the standard application worker
+handshake and require it to link exactly the extensions `ripht` itself registers,
+the PHP-runtime floor among them. A `ripht` binary built against the generation's
+prefix is that worker; ship it with `--worker`:
+
+```bash
+ripht runtime build --recipe recipe.json --worker "$(command -v ripht)" --provider ./spc --provider-output ./spc-output --license-export ./spc-licenses --compiler /usr/bin/cc
+```
+
+A `ripht` worker runs in the application root, and a request's
+`ripht_process_run` boots its child from that application's Composer
+`vendor/autoload.php`.
+
 `serve`, `doctor`, and `ext check` read an optional `ripht.toml` from the
 application root. `runtime` and `ext list` read it from the current directory.
 Use `--config PATH` to select a required file explicitly:

@@ -1,0 +1,386 @@
+//! `ripht serve` and `ripht doctor` with `ripht` itself as the runtime's worker.
+//!
+//! The runtime bundle's worker artifact is a copy of the `ripht` binary, so a
+//! worker start re-enters `ripht`'s `main` with the worker token and no
+//! arguments, and a `ripht_process_run` inside a request re-executes it as a fork
+//! child. The application is Composer-shaped without Composer: a `composer.json`,
+//! a `composer.lock`, a hand-written `vendor/autoload.php` whose fake
+//! `Ripht\Runtime\ForkChild` answers one init frame, and an executable that
+//! stands in for Composer's platform check. The floor exists on Linux and macOS
+//! only.
+
+#![cfg(any(target_os = "linux", target_os = "macos"))]
+
+mod support;
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use support::{TempDirectory, install_current_generation, json_report, tempdir};
+
+/// How long `ripht serve` may take to report its listener, worker start included.
+const READY_BOUND: Duration = Duration::from_secs(60);
+
+/// How long one HTTP exchange may take, a fork round trip included.
+const REQUEST_BOUND: Duration = Duration::from_secs(20);
+
+/// How long `ripht serve` may take to exit after SIGTERM, or `ripht doctor` to finish.
+const EXIT_BOUND: Duration = Duration::from_secs(60);
+
+const FAKE_AUTOLOAD: &str = include_str!("fixtures/run_fork/autoload.php");
+
+const FORK_ROUND_TRIP: &str = include_str!("fixtures/run_fork/fork_round_trip.php");
+
+/// The front controller: `?case=fork` runs one fork round trip; otherwise it
+/// reports a floor handle of its own and, given `?handle=N`, what writing to a
+/// handle id an earlier request held answered.
+const FRONT_CONTROLLER: &str = r#"<?php
+
+declare(strict_types=1);
+
+if (($_GET['case'] ?? '') === 'fork') {
+    require __DIR__ . '/fork_round_trip.php';
+
+    return;
+}
+
+$previous = isset($_GET['handle']) ? ripht_fd_write((int) $_GET['handle'], 'x') : null;
+
+header('Content-Type: application/json');
+echo json_encode(['stream' => ripht_std_stream(1), 'previous' => $previous]);
+"#;
+
+/// The stand-in for `composer check-platform-reqs --format=json`.
+const COMPOSER: &str =
+    "#!/bin/sh\nprintf '%s' '[{\"name\":\"php\",\"version\":\"8.5.0\",\"status\":\"success\"}]'\n";
+
+struct Fixture {
+    temp: TempDirectory,
+    store: PathBuf,
+    app: PathBuf,
+    composer: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let temp = tempdir().expect("temporary directory");
+        let store = temp.path().join("runtime/default");
+        let app = temp.path().join("app");
+        let composer = temp.path().join("composer");
+
+        install_current_generation(&store, |generation| {
+            support::write_bundle_with_worker_binary(
+                generation,
+                Path::new(env!("CARGO_BIN_EXE_ripht")),
+            );
+        });
+
+        fs::create_dir_all(app.join("public")).expect("create public");
+        fs::create_dir_all(app.join("vendor")).expect("create vendor");
+        fs::write(app.join("composer.json"), "{}").expect("write composer.json");
+        fs::write(app.join("composer.lock"), "{}\n").expect("write composer.lock");
+        fs::write(app.join("vendor/autoload.php"), FAKE_AUTOLOAD).expect("write autoload");
+        fs::write(app.join("public/index.php"), FRONT_CONTROLLER).expect("write index.php");
+        fs::write(app.join("public/fork_round_trip.php"), FORK_ROUND_TRIP)
+            .expect("write fork_round_trip.php");
+        fs::write(&composer, COMPOSER).expect("write composer");
+        fs::set_permissions(&composer, fs::Permissions::from_mode(0o755))
+            .expect("make composer executable");
+
+        Self {
+            temp,
+            store,
+            app,
+            composer,
+        }
+    }
+
+    /// `ripht <command>` against this fixture's store, Composer, and application.
+    fn ripht(&self, command: &str, flags: &[&str]) -> Command {
+        let mut ripht = Command::new(env!("CARGO_BIN_EXE_ripht"));
+
+        ripht
+            .current_dir(self.temp.path())
+            .arg(command)
+            .args(flags)
+            .arg("--runtime-store")
+            .arg(&self.store)
+            .arg("--composer-bin")
+            .arg(&self.composer)
+            .arg(&self.app)
+            .stdin(Stdio::null());
+
+        ripht
+    }
+}
+
+/// A `ripht serve` child killed and reaped if the test ends without stopping it.
+struct Server {
+    child: Child,
+    address: String,
+    stderr: mpsc::Receiver<String>,
+}
+
+impl Server {
+    fn start(fixture: &Fixture) -> Self {
+        let mut child = fixture
+            .ripht("serve", &["--log-format", "json", "--addr", "127.0.0.1:0"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("ripht serve starts");
+        let (lines, stderr) = mpsc::channel();
+        let reader = BufReader::new(child.stderr.take().expect("stderr pipe"));
+
+        thread::spawn(move || {
+            for line in reader.lines().map_while(Result::ok) {
+                if lines.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+
+        let deadline = Instant::now() + READY_BOUND;
+        let mut seen = Vec::new();
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Ok(line) = stderr.recv_timeout(remaining) else {
+                let _ = child.kill();
+                let status = child.wait().expect("reap ripht serve");
+
+                panic!(
+                    "ripht serve reported no listener ({status}); stderr:\n{}",
+                    seen.join("\n")
+                );
+            };
+            let event = serde_json::from_str::<Value>(&line).unwrap_or(Value::Null);
+
+            seen.push(line);
+
+            if event["event"] == "server.ready"
+                && let Some(address) = event["address"].as_str()
+            {
+                return Self {
+                    child,
+                    address: address.to_owned(),
+                    stderr,
+                };
+            }
+        }
+    }
+
+    /// Sends `GET path` and returns the status and the raw body.
+    fn get(&self, path: &str) -> (u16, Vec<u8>) {
+        let mut stream = TcpStream::connect(&self.address).expect("connect to ripht serve");
+
+        stream
+            .set_read_timeout(Some(REQUEST_BOUND))
+            .expect("set the read timeout");
+        stream
+            .write_all(
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .expect("send the request");
+
+        let mut reply = Vec::new();
+
+        stream.read_to_end(&mut reply).expect("read the response");
+
+        let split = reply
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .unwrap_or_else(|| panic!("no header end: {}", String::from_utf8_lossy(&reply)));
+        let head = String::from_utf8_lossy(&reply[..split]).into_owned();
+        let status = head
+            .get(9..12)
+            .and_then(|digits| digits.parse::<u16>().ok())
+            .unwrap_or_else(|| panic!("no status line: {head}"));
+        let body = reply[split + 4..].to_vec();
+        let body = if head
+            .to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+        {
+            dechunk(&body)
+        } else {
+            body
+        };
+
+        (status, body)
+    }
+
+    /// Sends `GET path`, requires 200, and parses the JSON body.
+    fn get_json(&self, path: &str) -> Value {
+        let (status, body) = self.get(path);
+        let text = String::from_utf8_lossy(&body);
+
+        assert_eq!(status, 200, "GET {path} answered {status}: {text}");
+
+        serde_json::from_slice(&body)
+            .unwrap_or_else(|error| panic!("GET {path} is not JSON ({error}): {text}"))
+    }
+
+    /// Stops the server with SIGTERM and returns its exit status.
+    fn terminate(mut self) -> ExitStatus {
+        let pid = libc::pid_t::try_from(self.child.id()).expect("pid fits pid_t");
+
+        // SAFETY: `pid` names this test's own live child, which has not been reaped.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+        let status = wait_bounded(&mut self.child);
+
+        while self.stderr.try_recv().is_ok() {}
+
+        status
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn wait_bounded(child: &mut Child) -> ExitStatus {
+    let deadline = Instant::now() + EXIT_BOUND;
+
+    loop {
+        if let Some(status) = child.try_wait().expect("wait for ripht") {
+            return status;
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+
+            panic!("ripht exceeded {EXIT_BOUND:?}");
+        }
+
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn dechunk(mut body: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::new();
+
+    loop {
+        let line_end = body
+            .windows(2)
+            .position(|window| window == b"\r\n")
+            .expect("chunk size line");
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&body[..line_end])
+                .expect("chunk size is ASCII")
+                .trim(),
+            16,
+        )
+        .expect("chunk size is hexadecimal");
+
+        body = &body[line_end + 2..];
+
+        if size == 0 {
+            return decoded;
+        }
+
+        decoded.extend_from_slice(&body[..size]);
+        body = &body[size + 2..];
+    }
+}
+
+/// A request's floor native answers through a `ripht` worker, the handle it
+/// opened is closed before the next request, and a request's
+/// `ripht_process_run` boots its child from the application's Composer autoload
+/// with the worker's fingerprint secret.
+#[test]
+fn serve_runs_floor_natives_in_a_ripht_worker() {
+    let fixture = Fixture::new();
+    let server = Server::start(&fixture);
+
+    let first = server.get_json("/");
+
+    assert_eq!(
+        first["stream"]["ok"], true,
+        "ripht_std_stream refused: {first}"
+    );
+    assert!(first["previous"].is_null(), "first request: {first}");
+
+    let handle = first["stream"]["handle"]
+        .as_u64()
+        .unwrap_or_else(|| panic!("no handle id: {first}"));
+    let second = server.get_json(&format!("/?handle={handle}"));
+
+    assert_eq!(
+        second["previous"]["reason"], "unknown_handle",
+        "handle {handle} survived into the next request: {second}"
+    );
+    assert_eq!(second["stream"]["ok"], true, "second request: {second}");
+
+    let round_trip = server.get_json("/?case=fork");
+
+    assert_eq!(round_trip["run"]["ok"], true, "fork refused: {round_trip}");
+    assert_eq!(round_trip["child_exit"], 0, "child failed: {round_trip}");
+    assert_eq!(
+        round_trip["reply"]["verify"]["ok"], true,
+        "the child could not verify the parent's fingerprint: {round_trip}"
+    );
+
+    let status = server.terminate();
+
+    assert!(status.success(), "ripht serve exited with {status}");
+}
+
+/// `ripht doctor` starts the same `ripht` worker and its application probe passes.
+#[test]
+fn doctor_probes_a_ripht_worker() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .ripht("doctor", &["--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("ripht doctor starts");
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let mut stderr = child.stderr.take().expect("stderr pipe");
+    let stdout = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        bytes
+    });
+    let stderr = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr.read_to_end(&mut bytes);
+        bytes
+    });
+    let status = wait_bounded(&mut child);
+    let output = std::process::Output {
+        status,
+        stdout: stdout.join().expect("stdout reader"),
+        stderr: stderr.join().expect("stderr reader"),
+    };
+
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let report = json_report(&output, "doctor", true);
+
+    assert_eq!(report["data"]["worker_startup"], "ok");
+    assert_eq!(report["data"]["application_probe"]["outcome"], "ok");
+    assert_eq!(report["data"]["application_probe"]["status"], 200);
+}

@@ -467,7 +467,10 @@ pub mod advanced {
     /// HTTP hosting, worker-pool, and child-service capabilities.
     #[cfg(feature = "serve")]
     pub mod serve {
-        pub use crate::serve::{ConfiguredServeBuilder, with_resolver, with_router, with_worker};
+        pub use crate::serve::{
+            ApplicationWorkerInit, ConfiguredServeBuilder, serve_directory, with_resolver,
+            with_router, with_worker,
+        };
         pub use ripht_host::{
             AdmissionError, CompletionAction, ConnectionMetadata, ControlError, ControlSnapshot,
             DeadlineError, DynamicRequest, ExitAction, FactChannelError, FactPublishOutcome,

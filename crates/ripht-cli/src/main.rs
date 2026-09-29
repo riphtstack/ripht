@@ -1,31 +1,30 @@
 //! The installed Ripht command-line application.
 
 use std::error::Error;
+use std::fmt::Display;
 use std::io::IsTerminal;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::body::Body;
-use axum::http::{Method, Request};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use http_body_util::BodyExt;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ripht::advanced::extension::{EngineProcess, exit_by_signal};
-use ripht::advanced::runtime::{RuntimeBundle, RuntimeError, WorkerCommand};
+use ripht::advanced::extension::{EngineProcess, FingerprintSecret, exit_by_signal};
+use ripht::advanced::runtime::RuntimeBundle;
 use ripht::advanced::serve::{
-    DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
-    PhpResponseEvent, PoolConfig, ResolverConfig, RestartPolicy, RuntimeAdapter, ServePlan,
-    ServeRequest, ServeResolver, ServerBuilder, ShutdownOutcome, ShutdownRequest, TraceSelection,
-    WorkerCount, host_router, project_request,
+    HostRouterConfig, PoolConfig, ResolverConfig, RestartPolicy, ServePlan, ServeRequest,
+    ServeResolver, ShutdownOutcome, ShutdownRequest, TraceSelection, WorkerCount, serve_directory,
+    with_resolver, with_router,
 };
 use ripht::config::{ConfigBuilder, ConfigOverrides, RiphtConfig};
+use ripht::extension::RegisteredExtensions;
+use ripht::host::{FactReceiveError, FactSubscriber, HostFact, RequestCompletion};
 use ripht::runtime::{BuiltExtensions, RuntimeProfileMetadata};
-use serde::{Deserialize, Serialize};
-use tokio::sync::oneshot;
-use tower::ServiceExt;
+use ripht::{ServeBuilder, ServeError, ServeErrorKind, ServerControl};
+use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing_subscriber::EnvFilter;
 
 mod composer;
@@ -293,19 +292,6 @@ impl std::fmt::Display for ServeFailure {
 
 impl Error for ServeFailure {}
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct HostInit {
-    application: String,
-    app_env: String,
-    serve_identity: ServeIdentity,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct ServeIdentity {
-    instance_id: String,
-    generation: u64,
-}
-
 #[derive(Clone, Copy, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ProbePhase {
@@ -350,89 +336,14 @@ impl ProbeFailure {
     }
 }
 
-#[derive(Clone, Debug)]
-struct ProbeCompletion {
-    head_status: Option<u16>,
-    report: PhpExecutionReport,
-}
-
-struct ProbeAdapter {
-    completion: Arc<Mutex<Option<oneshot::Sender<ProbeCompletion>>>>,
-    head_status: Option<u16>,
-}
-
-impl ProbeAdapter {
-    fn new(completion: Arc<Mutex<Option<oneshot::Sender<ProbeCompletion>>>>) -> Self {
-        Self {
-            completion,
-            head_status: None,
-        }
-    }
-}
-
-impl RuntimeAdapter<DynamicRequest> for ProbeAdapter {
-    type Payload = PhpRequestPayload;
-    type Response = ();
-
-    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        project_request(request).map_err(Into::into)
-    }
-
-    fn emit(&mut self, event: &PhpResponseEvent) -> Result<(), RuntimeError> {
-        match event {
-            PhpResponseEvent::Head { status, .. } => self.head_status = Some(*status),
-            PhpResponseEvent::RequestDone { report, .. } => {
-                let completion = ProbeCompletion {
-                    head_status: self.head_status,
-                    report: report.clone(),
-                };
-                if let Ok(mut sender) = self.completion.lock()
-                    && let Some(sender) = sender.take()
-                {
-                    let _ = sender.send(completion);
-                }
-            }
-            // The doctor probe checks that a request completes, not what it
-            // spent its time on.
-            PhpResponseEvent::Trace { .. }
-            | PhpResponseEvent::Body { .. }
-            | PhpResponseEvent::Flush
-            | PhpResponseEvent::ResponseEnd { .. }
-            | PhpResponseEvent::ResponseAbort { .. } => {}
-        }
-
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Self::Response, RuntimeError> {
-        Ok(())
-    }
-}
-struct PhpAdapter;
-
-impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
-    type Payload = PhpRequestPayload;
-    type Response = ();
-
-    fn project(&mut self, request: DynamicRequest) -> Result<Self::Payload, RuntimeError> {
-        project_request(request).map_err(Into::into)
-    }
-
-    fn emit(&mut self, _frame: &PhpResponseEvent) -> Result<(), RuntimeError> {
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Self::Response, RuntimeError> {
-        Ok(())
-    }
-}
-
 /// Enters the engine process before anything else: a process spawned by
 /// `ripht_process_run` is this binary, and it boots as a fork child from inside
-/// `EngineProcess::enter` without reaching argument parsing. `process` drops at
-/// the end of `main`, closing every floor handle PHP left open and joining the
-/// duplex handlers before the exit code is returned. A run ended by SIGINT or
-/// SIGTERM exits by that signal after the drop.
+/// `EngineProcess::enter` without reaching argument parsing. A process a runtime
+/// bundle started as its worker is this binary too, and it serves requests
+/// without reaching argument parsing either. `process` drops at the end of
+/// `main`, closing every floor handle PHP left open and joining the duplex
+/// handlers before the exit code is returned. A run ended by SIGINT or SIGTERM
+/// exits by that signal after the drop.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {
     let process = match engine::engine_extensions()
@@ -446,6 +357,14 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if ripht::is_worker_process() {
+        let code = exit_code(serve_as_worker(&process).map(|()| ExitCode::SUCCESS));
+
+        drop(process);
+
+        return code;
+    }
 
     let outcome = run(Cli::parse(), &process);
 
@@ -470,6 +389,24 @@ fn main() -> ExitCode {
     exit_code(run(Cli::parse()))
 }
 
+/// Serves requests as a runtime bundle's worker, the half of `ripht serve` and
+/// `ripht doctor` that runs PHP.
+///
+/// The host starts the worker in the application root, so a request's
+/// `ripht_process_run` boots its child from that application's Composer
+/// autoload file when one exists. The fingerprint secret is minted here, once
+/// per worker, and every child it forks inherits it out of band.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn serve_as_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
+    if let Some(boot) = run::directory_fork_boot(&std::env::current_dir()?) {
+        process.fork_boot(boot)?;
+    }
+
+    process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
+
+    Ok(ripht::run_application_worker_in(process)?)
+}
+
 fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
     match outcome {
         Ok(code) => code,
@@ -489,6 +426,11 @@ fn run(
     #[cfg(any(target_os = "linux", target_os = "macos"))] process: &EngineProcess,
 ) -> Result<ExitCode, Box<dyn Error>> {
     let config_file = cli.config;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let extensions = process.registered();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let extensions = &RegisteredExtensions::default();
+
     match cli.command {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         CommandKind::Run(args) => run::execute(args, config_file.as_deref(), process),
@@ -497,7 +439,7 @@ fn run(
         CommandKind::Serve(args) => {
             init_observability(args.log_format, args.log_level.as_deref())?;
 
-            match run_serve(args, config_file.as_deref()) {
+            match run_serve(args, config_file.as_deref(), extensions) {
                 Ok(()) => Ok(ExitCode::SUCCESS),
                 Err(error) => {
                     let error_text = error.to_string().replace(['\r', '\n'], " | ");
@@ -528,7 +470,7 @@ fn run(
         }
         CommandKind::Ext(args) => run_ext(args, config_file.as_deref()).map(|()| ExitCode::SUCCESS),
         CommandKind::Doctor(args) => {
-            run_doctor(args, config_file.as_deref()).map(|()| ExitCode::SUCCESS)
+            run_doctor(args, config_file.as_deref(), extensions).map(|()| ExitCode::SUCCESS)
         }
     }
 }
@@ -748,7 +690,11 @@ fn validate_probe_path(path: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-fn run_doctor(args: DoctorArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
+fn run_doctor(
+    args: DoctorArgs,
+    config_file: Option<&Path>,
+    extensions: &RegisteredExtensions,
+) -> Result<(), Box<dyn Error>> {
     let app = args
         .app
         .canonicalize()
@@ -771,9 +717,13 @@ fn run_doctor(args: DoctorArgs, config_file: Option<&Path>) -> Result<(), Box<dy
         .map_err(|error| doctor_preflight_error(args.json, "probe_path", error))?;
     let resolver_config = application_resolver_config(config.public(), config.entry_script())
         .map_err(|error| doctor_preflight_error(args.json, "resolver", error))?;
-    let probe = ServeResolver::new(&app, &resolver_config)
-        .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))
-        .and_then(|resolver| probe_application(&app, &bundle, resolver, args.probe_path.as_str()));
+    let probe = probe_application(
+        &app,
+        &bundle,
+        &resolver_config,
+        extensions,
+        args.probe_path.as_str(),
+    );
     let worker_error = probe
         .as_ref()
         .err()
@@ -885,7 +835,11 @@ fn doctor_preflight_error(
     format!("runtime doctor {phase} preflight failed: {error}").into()
 }
 
-fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
+fn run_serve(
+    args: ServeArgs,
+    config_file: Option<&Path>,
+    extensions: &RegisteredExtensions,
+) -> Result<(), Box<dyn Error>> {
     let app = args.app.canonicalize()?;
     let trace_include = (!args.trace.is_empty()).then_some(args.trace);
     let trace_exclude = (!args.trace_exclude.is_empty()).then_some(args.trace_exclude);
@@ -921,60 +875,29 @@ fn run_serve(args: ServeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn 
     }
 
     let resolver_config = application_resolver_config(config.public(), config.entry_script())?;
-    let resolver = ServeResolver::new(&app, &resolver_config)?;
-    let trace_selection =
-        if config.trace_includes().is_empty() && config.trace_excludes().is_empty() {
-            None
-        } else {
-            Some(TraceSelection::new(
-                config.trace_includes().to_vec(),
-                config.trace_excludes().to_vec(),
-            ))
-        };
-    let command = bundle
-        .worker_command(&app)?
-        .function_tracing(trace_selection.is_some());
+    let address: SocketAddr = config.address().parse()?;
     let workers = config.workers();
-    let pool_config = host_pool_config(workers)?;
-    let commands = vec![command; workers.get() as usize];
-    run_async_serve(
-        config.address().to_owned(),
-        app,
-        resolver,
-        commands,
-        pool_config,
-        trace_selection,
+    let mut server = application_server(
+        &app,
+        &bundle,
+        resolver_config,
+        host_pool_config(workers)?,
+        extensions,
     )
-}
+    .bind(address);
+    let traced = !config.trace_includes().is_empty() || !config.trace_excludes().is_empty();
+    server = server.function_tracing(traced);
+    if traced {
+        server = server.trace_selection(TraceSelection::new(
+            config.trace_includes().to_vec(),
+            config.trace_excludes().to_vec(),
+        ));
+    }
 
-fn run_async_serve(
-    address: String,
-    app: PathBuf,
-    resolver: ServeResolver,
-    commands: Vec<WorkerCommand>,
-    config: PoolConfig,
-    trace_selection: Option<TraceSelection>,
-) -> Result<(), Box<dyn Error>> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     runtime.block_on(async move {
-        let address = address.parse()?;
-        let worker_count = commands.len();
-        let mut server = ServerBuilder::new(
-            address,
-            config,
-            commands,
-            host_init(&app),
-            resolver,
-            || PhpAdapter,
-            HostRouterConfig::new(
-                NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
-            ),
-        );
-        if let Some(selection) = trace_selection {
-            server = server.trace_selection(selection);
-        }
         let server = server.start().await?;
         let local_address = server.local_address();
         let control = server.control();
@@ -982,7 +905,7 @@ fn run_async_serve(
             target: "ripht::server",
             event = "server.ready",
             address = %local_address,
-            workers = worker_count,
+            workers = workers.get(),
             "ripht listening on {local_address}"
         );
         let graceful_shutdown = ShutdownRequest::graceful(
@@ -1022,6 +945,31 @@ fn run_async_serve(
     })
 }
 
+/// The server `ripht serve` runs and `ripht doctor` probes: the application
+/// directory with its own resolver, served by the runtime bundle's worker.
+///
+/// The worker must link exactly `extensions`, the set this binary entered its
+/// engine process with, so a bundle whose worker is this binary is the one that
+/// starts. The builder takes a clone of `bundle`; the caller keeps the original
+/// and with it the generation's lease.
+fn application_server(
+    app: &Path,
+    bundle: &RuntimeBundle,
+    resolver: ResolverConfig,
+    pool: PoolConfig,
+    extensions: &RegisteredExtensions,
+) -> ServeBuilder {
+    let server = serve_directory(app, bundle.clone())
+        .pool(pool)
+        .extensions(extensions);
+    let server = with_resolver(server, resolver);
+
+    with_router(
+        server,
+        HostRouterConfig::new(NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit")),
+    )
+}
+
 fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
     Ok(PoolConfig::builder(WorkerCount::Fixed(workers))
         .queue(NonZeroU32::new(128).expect("nonzero queue"))
@@ -1033,23 +981,15 @@ fn host_pool_config(workers: NonZeroU32) -> Result<PoolConfig, Box<dyn Error>> {
         .build()?)
 }
 
-fn host_init(app: &Path) -> HostInit {
-    HostInit {
-        application: app.display().to_string(),
-        app_env: "dev".to_string(),
-        serve_identity: ServeIdentity {
-            instance_id: format!("{:032x}", std::process::id()),
-            generation: 1,
-        },
-    }
-}
-
 fn probe_application(
     app: &Path,
     bundle: &RuntimeBundle,
-    resolver: ServeResolver,
+    resolver_config: &ResolverConfig,
+    extensions: &RegisteredExtensions,
     probe_path: &str,
 ) -> Result<ProbeOutcome, ProbeFailure> {
+    let resolver = ServeResolver::new(app, resolver_config)
+        .map_err(|error| ProbeFailure::new(ProbePhase::Resolver, error.to_string()))?;
     let plan = resolver.resolve(&ServeRequest::get(probe_path));
     if !matches!(
         plan,
@@ -1061,15 +1001,10 @@ fn probe_application(
         ));
     }
 
-    let command = bundle.worker_command(app).map_err(|error| {
-        ProbeFailure::new(
-            ProbePhase::WorkerCommand,
-            format!("PHP worker command is unavailable: {error}"),
-        )
-    })?;
-    let workers = NonZeroU32::MIN;
-    let config = host_pool_config(workers)
+    let config = host_pool_config(NonZeroU32::MIN)
         .map_err(|error| ProbeFailure::new(ProbePhase::WorkerCommand, error.to_string()))?;
+    let server = application_server(app, bundle, resolver_config.clone(), config, extensions)
+        .bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)));
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1080,39 +1015,19 @@ fn probe_application(
             )
         })?;
     runtime.block_on(async move {
-        let host = Arc::new(
-            HostRuntime::start(config, vec![command], host_init(app), resolver)
-                .await
-                .map_err(|error| {
-                    ProbeFailure::new(
-                        ProbePhase::WorkerStartup,
-                        format!("PHP worker startup failed: {error}"),
-                    )
-                })?,
-        );
-
-        let (completion_tx, completion_rx) = oneshot::channel();
-        let completion = Arc::new(Mutex::new(Some(completion_tx)));
-        let router = host_router(
-            Arc::clone(&host),
-            {
-                let completion = Arc::clone(&completion);
-                move || ProbeAdapter::new(Arc::clone(&completion))
-            },
-            HostRouterConfig::new(
-                NonZeroUsize::new(REQUEST_BODY_LIMIT).expect("nonzero body limit"),
-            ),
-        );
-        let operation = execute_probe_request(router, probe_path, completion_rx).await;
+        let server = server.start().await.map_err(probe_startup_failure)?;
+        let control = server.control();
+        let mut facts = control.subscribe_facts();
+        let operation = execute_probe_request(server.local_address(), probe_path, &mut facts).await;
 
         // Descendant teardown is deliberately not attempted here. The host's
         // worker lifecycle reads each worker's process tree while the worker is
-        // alive and kills what survives it, so the scratch host below inherits
+        // alive and kills what survives it, so the scratch server below inherits
         // that for free. Repeating it here would be a second, divergent
         // forced-stop path in this binary, and it would have to be wrong: a
         // capture needs a live root, and by the time this cleanup runs the
         // worker is already dying.
-        let cleanup = cleanup_probe_host(&host).await;
+        let cleanup = cleanup_probe_server(&control).await;
 
         match (operation, cleanup) {
             (Ok(http_status), Ok(cleanup)) => Ok(ProbeOutcome {
@@ -1136,65 +1051,62 @@ fn probe_application(
     })
 }
 
-async fn execute_probe_request(
-    router: axum::Router,
-    probe_path: &str,
-    completion_rx: oneshot::Receiver<ProbeCompletion>,
-) -> Result<u16, ProbeFailure> {
-    let request = Request::builder()
-        .method(Method::GET)
-        .uri(probe_path)
-        .body(Body::empty())
-        .map_err(|error| {
-            ProbeFailure::new(
-                ProbePhase::Request,
-                format!("application probe request is invalid: {error}"),
-            )
-        })?;
-    let response = tokio::time::timeout(APPLICATION_PROBE_TIMEOUT, router.oneshot(request))
-        .await
-        .map_err(|_| {
-            ProbeFailure::new(
-                ProbePhase::Request,
-                "application probe timed out before the HTTP response completed",
-            )
-        })?
-        .map_err(|error| {
-            ProbeFailure::new(
-                ProbePhase::Request,
-                format!("application probe router failed: {error:?}"),
-            )
-        })?;
-    let http_status = response.status().as_u16();
-    response.into_body().collect().await.map_err(|error| {
-        ProbeFailure::new(
-            ProbePhase::Response,
-            format!("application probe body failed: {error}"),
-        )
-    })?;
+/// Places a refused probe server start in the phase that failed: the runtime
+/// bundle could not produce a worker command, or a worker never became ready.
+fn probe_startup_failure(error: ServeError) -> ProbeFailure {
+    match error.kind() {
+        ServeErrorKind::RuntimeBundle | ServeErrorKind::RuntimePathNotUtf8 => ProbeFailure::new(
+            ProbePhase::WorkerCommand,
+            format!("PHP worker command is unavailable: {error}"),
+        ),
+        _ => ProbeFailure::new(
+            ProbePhase::WorkerStartup,
+            format!("PHP worker startup failed: {error}"),
+        ),
+    }
+}
 
-    let completion = tokio::time::timeout(APPLICATION_PROBE_TIMEOUT, completion_rx)
+/// Sends the probe request over loopback and checks the host's completion fact
+/// against the HTTP status the client saw.
+async fn execute_probe_request(
+    address: SocketAddr,
+    probe_path: &str,
+    facts: &mut FactSubscriber,
+) -> Result<u16, ProbeFailure> {
+    let http_status = tokio::time::timeout(
+        APPLICATION_PROBE_TIMEOUT,
+        probe_exchange(address, probe_path),
+    )
+    .await
+    .map_err(|_| {
+        ProbeFailure::new(
+            ProbePhase::Request,
+            "application probe timed out before the HTTP response completed",
+        )
+    })??;
+
+    let completion = tokio::time::timeout(APPLICATION_PROBE_TIMEOUT, request_completion(facts))
         .await
         .map_err(|_| {
             ProbeFailure::new(
                 ProbePhase::Response,
                 "PHP request completion did not arrive before the deadline",
             )
-        })?
-        .map_err(|_| {
-            ProbeFailure::new(
-                ProbePhase::Response,
-                "PHP worker ended before reporting request completion",
-            )
-        })?;
+        })??;
+    let Some(report) = completion.php else {
+        return Err(ProbeFailure::new(
+            ProbePhase::Response,
+            "PHP worker ended before reporting request completion",
+        ));
+    };
 
-    if !completion.report.php_success {
+    if !report.php_success {
         return Err(ProbeFailure::new(
             ProbePhase::Response,
             "PHP execution did not complete successfully",
         ));
     }
-    if completion.report.aborted || completion.report.timed_out {
+    if report.aborted || report.timed_out {
         return Err(ProbeFailure::new(
             ProbePhase::Response,
             "PHP application probe response was aborted or timed out",
@@ -1205,23 +1117,77 @@ async fn execute_probe_request(
             ProbePhase::Response,
             format!("application probe returned unsupported status {http_status}"),
         )
-        .with_statuses(Some(http_status), Some(completion.report.status_code)));
+        .with_statuses(Some(http_status), Some(report.status_code)));
     }
-    if completion.head_status != Some(http_status) || completion.report.status_code != http_status {
+    if completion.status_code != http_status || report.status_code != http_status {
         return Err(ProbeFailure::new(
             ProbePhase::Response,
             format!(
-                "application probe status mismatch: HTTP {http_status}, head {:?}, report {}",
-                completion.head_status, completion.report.status_code
+                "application probe status mismatch: HTTP {http_status}, head {}, report {}",
+                completion.status_code, report.status_code
             ),
         )
-        .with_statuses(
-            completion.head_status.or(Some(http_status)),
-            Some(completion.report.status_code),
-        ));
+        .with_statuses(Some(completion.status_code), Some(report.status_code)));
     }
 
     Ok(http_status)
+}
+
+/// One `GET` over a fresh connection, read to its end; returns the status line's code.
+async fn probe_exchange(address: SocketAddr, probe_path: &str) -> Result<u16, ProbeFailure> {
+    let request_failed = |error: std::io::Error| {
+        ProbeFailure::new(
+            ProbePhase::Request,
+            format!("application probe request failed: {error}"),
+        )
+    };
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .map_err(request_failed)?;
+    stream
+        .write_all(
+            format!("GET {probe_path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .map_err(request_failed)?;
+
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).await.map_err(|error| {
+        ProbeFailure::new(
+            ProbePhase::Response,
+            format!("application probe body failed: {error}"),
+        )
+    })?;
+
+    reply
+        .strip_prefix(b"HTTP/1.1 ")
+        .and_then(|rest| rest.get(..3))
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .and_then(|digits| digits.parse().ok())
+        .ok_or_else(|| {
+            ProbeFailure::new(
+                ProbePhase::Response,
+                "application probe response has no HTTP/1.1 status line",
+            )
+        })
+}
+
+/// Waits for the host's completion fact for the probe, the only request the
+/// scratch server receives.
+async fn request_completion(facts: &mut FactSubscriber) -> Result<RequestCompletion, ProbeFailure> {
+    loop {
+        match facts.receive().await {
+            Ok(HostFact::RequestCompleted(completion)) => return Ok(completion),
+            Ok(_) | Err(FactReceiveError::Lagged { .. }) => {}
+            Err(_) => {
+                return Err(ProbeFailure::new(
+                    ProbePhase::Response,
+                    "PHP worker ended before reporting request completion",
+                ));
+            }
+        }
+    }
 }
 
 /// What one watchdog window observed, with the host's own result types already
@@ -1262,32 +1228,29 @@ impl ProbeCleanup {
     }
 }
 
-async fn cleanup_probe_host<P>(host: &Arc<HostRuntime<HostInit, P>>) -> Result<ProbeCleanup, String>
-where
-    P: serde::Serialize + Send + Sync + 'static,
-{
+async fn cleanup_probe_server(control: &ServerControl) -> Result<ProbeCleanup, String> {
     let started = tokio::time::Instant::now();
     let forced = ShutdownRequest::forced(Some("runtime doctor probe".to_string()));
 
-    match cleanup_window(PROBE_CLEANUP_WATCHDOG, host.shutdown(forced)).await {
+    match cleanup_window(PROBE_CLEANUP_WATCHDOG, control.shutdown(forced)).await {
         CleanupWindow::Retired => return Ok(ProbeCleanup::Prompt(started.elapsed())),
         CleanupWindow::Failed(error) => return Err(cleanup_failed(started.elapsed(), &error)),
         CleanupWindow::Expired => {}
     }
 
-    let _ = host
+    let _ = control
         .request_shutdown(ShutdownRequest::forced(Some(
             "runtime doctor probe watchdog".to_string(),
         )))
         .await;
-    let escalated = cleanup_window(PROBE_CLEANUP_WATCHDOG, host.wait_stopped()).await;
+    let escalated = cleanup_window(PROBE_CLEANUP_WATCHDOG, control.wait_stopped()).await;
 
     escalated_cleanup_verdict(escalated, started.elapsed())
 }
 
-async fn cleanup_window(
+async fn cleanup_window<E: Display>(
     window: Duration,
-    shutdown: impl Future<Output = Result<ShutdownOutcome, RuntimeError>>,
+    shutdown: impl Future<Output = Result<ShutdownOutcome, E>>,
 ) -> CleanupWindow {
     match tokio::time::timeout(window, shutdown).await {
         Ok(Ok(_)) => CleanupWindow::Retired,
