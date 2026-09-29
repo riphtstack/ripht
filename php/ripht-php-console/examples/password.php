@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * PASSWORD — a masked input. Under `ripht run`:
  *
- *   $secret = Password::fromEnv($ctx->carried(), 'passphrase')->run($ctx); // string
+ *   $secret = Password::fromEnv($console, 'passphrase')->run($ctx); // string
  *
  * Password is Input with `mask` set: the reducer keeps the real value, and the engine substitutes the
  * mask glyph for each character when drawing. Here we draw one representative frame; live keystrokes

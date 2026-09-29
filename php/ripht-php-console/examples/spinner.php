@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * SPINNER — a spinner animating while background work runs. Under `ripht run`:
  *
- *   $result = Spinner::fromEnv($ctx->carried())->run($ctx, 'building the runtime store',
+ *   $result = Spinner::fromEnv($console)->run($ctx, 'building the runtime store',
  *       static fn (Context $c): string => build_the_store($c));
  *
  * The caller supplies reified state — a message only. Inside a session the engine owns the braille frame

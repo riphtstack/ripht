@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * NUMBER — a bounded number stepper. Under `ripht run`:
  *
- *   $workers = Number::fromEnv($ctx->carried(), 'workers', min: 1.0, max: 16.0, step: 1.0)->run($ctx);
+ *   $workers = Number::fromEnv($console, 'workers', min: 1.0, max: 16.0, step: 1.0)->run($ctx);
  *
  * The reducer owns the value text and stepping/validation against the bounds; the engine draws the
  * label, the value, and a muted bounds hint. Here we draw one representative frame. Live stepping

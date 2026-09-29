@@ -9,9 +9,10 @@ namespace Ripht\Console\Examples;
  * outcome, and the terminal is restored either way (the console session's handler restores it). Under `ripht run`:
  *
  *   new Runtime()->run(static function (Context $c): void {
- *       [$name] = $c->withDeadline(5.0)->parallel([
- *           static fn (Context $x): string => Input::fromEnv($x->carried(), 'Name (5s)')->run($x),
- *       ]);
+ *       DuplexConsole::session($c, SessionMode::Inline, null, static fn (Context $ctx, Console $console): array
+ *           => $ctx->withDeadline(5.0)->parallel([
+ *               static fn (Context $x): string => Input::fromEnv($console, 'Name (5s)')->run($x),
+ *           ]));
  *       // whether the 5s elapsed or the user hit Ctrl-C, the outcome is Cancelled — and the terminal is restored.
  *   });
  *

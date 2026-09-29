@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * PROGRESS — a progress bar driven by a work callback. Under `ripht run`:
  *
- *   $result = Progress::fromEnv($ctx->carried())->run($ctx, 'downloading dependencies',
+ *   $result = Progress::fromEnv($console)->run($ctx, 'downloading dependencies',
  *       static function (Context $c, callable $report): int {
  *           foreach (steps() as $i => $step) { do_step($step); $report($i / $total); }
  *           return $total;

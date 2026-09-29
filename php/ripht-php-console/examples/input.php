@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * INPUT — a single-line text prompt. Under `ripht run` this is one call:
  *
- *   $name = Input::fromEnv($ctx->carried(), 'project name')->run($ctx); // string
+ *   $name = Input::fromEnv($console, 'project name')->run($ctx); // string
  *
  * The component is a pure reducer + a `view()` that packs state into an {@see InputField} render-intent;
  * the engine owns the prompt marker, the cursor glyph, and its placement. Here we draw one

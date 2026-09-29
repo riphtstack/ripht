@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * SELECT — a single-choice list with type-to-filter. Under `ripht run`:
  *
- *   $driver = Select::fromEnv($ctx->carried(), 'database driver', [
+ *   $driver = Select::fromEnv($console, 'database driver', [
  *       new Choice('MySQL', 'mysql'), new Choice('PostgreSQL', 'pgsql'), new Choice('SQLite', 'sqlite'),
  *   ])->run($ctx); // 'mysql' | 'pgsql' | 'sqlite'
  *

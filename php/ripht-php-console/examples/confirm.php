@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * CONFIRM — a yes/no prompt. Under `ripht run`:
  *
- *   $ok = Confirm::fromEnv($ctx->carried(), 'proceed with install?', default: true)->run($ctx); // bool
+ *   $ok = Confirm::fromEnv($console, 'proceed with install?', default: true)->run($ctx); // bool
  *
  * The reducer flips a boolean on arrow/y/n; the engine draws both options with the selected one accented
  * and the other muted. Here we draw one representative frame; live keys need the Ripht runtime.

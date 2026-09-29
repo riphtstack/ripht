@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * PATH — a path prompt with filesystem completions. Under `ripht run`:
  *
- *   $dir = Path::fromEnv($ctx->carried(), 'project directory', $completer)->run($ctx); // string
+ *   $dir = Path::fromEnv($console, 'project directory', $completer)->run($ctx); // string
  *
  * A text field plus completion suggestions the reducer computed (the `$completer` maps a partial path to
  * candidates); the engine draws the field, the cursor, and the muted completions beneath it. Here we

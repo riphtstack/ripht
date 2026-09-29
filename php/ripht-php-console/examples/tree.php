@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * TREE — a navigable tree selector. Under `ripht run`:
  *
- *   $picked = Tree::fromEnv($ctx->carried(), $items)->run($ctx);
+ *   $picked = Tree::fromEnv($console, $items)->run($ctx);
  *
  * The reducer flattens the tree honoring the expanded set and tracks the cursor; the engine owns the
  * indent, the expand/collapse and leaf markers, and the highlight. Here we draw one representative frame

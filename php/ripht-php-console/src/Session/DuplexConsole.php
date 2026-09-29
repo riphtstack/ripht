@@ -10,6 +10,7 @@ use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Inbound;
 use Ripht\Console\Contract\TerminalEvent;
 use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Terminal\ResizeEvent;
 use Ripht\Console\Theme\Brand;
 use Ripht\Contract\Channel;
 use Ripht\Contract\Context;
@@ -25,8 +26,13 @@ use Ripht\Duplex\Policy;
  *          -> emit config, park on the ready channel       ReadyFrame | refusal | EOF
  * render   -> emit one render body                         the coalescing slot keeps only the latest
  * events   -> the channel the handler's events land in     1024 deep; a full channel closes the session
- * close    -> Duplex::close()                              the handler sees EOF and restores the tty
+ * close    -> Duplex::finish()                             the handler restores the tty, then closes
  * ```
+ *
+ * A session's frame is composed of {@see Region}s. This console is the default region, so a script
+ * with one component at a time never sees one; {@see self::region()} adds another, drawn after the
+ * ones before it, for a component running alongside. Every render or clear sends the whole composed
+ * frame as one body. Key events go to the focused region, resize events to every subscribed one.
  *
  * {@see self::session()} is the bracket a script uses; it also holds echoed output until the terminal
  * is PHP's again. The library never writes the scope's carried value: that slot belongs to the
@@ -52,12 +58,25 @@ final class DuplexConsole implements Console
 
     private int $emittedBytes = 0;
 
+    /** The default region: what this console's own render, clear and events act on. */
+    private readonly Region $main;
+
+    /** @var list<Region> every open region, in frame order, the default first */
+    private array $regions;
+
+    /** @var list<Region> the subscribed open regions; the last one has focus */
+    private array $focused = [];
+
     /** @param Channel<TerminalEvent> $events */
     private function __construct(
         private readonly Duplex $duplex,
-        private readonly Channel $events,
+        Channel $events,
         private readonly Brand $brand,
-    ) {}
+        private readonly Context $scope,
+    ) {
+        $this->main = new Region($this, $events);
+        $this->regions = [$this->main];
+    }
 
     /**
      * Opens a session and returns once the handler's ready frame has arrived. Throws
@@ -70,16 +89,18 @@ final class DuplexConsole implements Console
         $ready = $ctx->channel(1);
         /** @var Channel<TerminalEvent> $events */
         $events = $ctx->channel(self::EVENT_CAPACITY);
-        $console = new self($duplex, $events, $brand ?? Brand::default());
+        $console = new self($duplex, $events, $brand ?? Brand::default(), $ctx);
         $protocol = new SessionProtocol();
 
         $duplex->onEvent(static function (string $frame) use ($console, $protocol, $ready): void {
             $console->accept($protocol->receive($frame), $ready);
         });
-        $duplex->onClose(static function () use ($console, $ready, $events): void {
+        $duplex->onClose(static function () use ($console, $ready): void {
             $console->ended = true;
             $ready->close();
-            $events->close();
+            foreach ($console->regions as $region) {
+                $region->end();
+            }
         });
 
         $duplex->emit(SessionWire::config($mode, $console->brand));
@@ -156,21 +177,65 @@ final class DuplexConsole implements Console
      */
     public function events(Context $ctx): Channel
     {
-        $this->guard();
-
-        return $this->events;
+        return $this->main->events($ctx);
     }
 
     public function render(Element $element): void
     {
-        $this->guard();
-        $this->emit(SessionWire::render([$element]));
+        $this->main->render($element);
     }
 
     public function clear(): void
     {
+        $this->main->clear();
+    }
+
+    /**
+     * A new region, drawn after every region before it. The caller closes it when its component is
+     * done; the session closes whatever is left when it ends.
+     */
+    public function region(): Region
+    {
         $this->guard();
-        $this->emit(SessionWire::render([]));
+        /** @var Channel<TerminalEvent> $events */
+        $events = $this->scope->channel(self::EVENT_CAPACITY);
+        $region = new Region($this, $events);
+        $this->regions[] = $region;
+
+        return $region;
+    }
+
+    /** @internal emits the frame every region composes: the open regions' elements, in order */
+    public function compose(): void
+    {
+        $elements = [];
+        foreach ($this->regions as $region) {
+            $slot = $region->slot();
+            if ($slot !== null) {
+                $elements[] = $slot;
+            }
+        }
+        $this->emit(SessionWire::render($elements));
+    }
+
+    /** @internal gives `$region` focus: key events go to it until it closes or another subscribes */
+    public function focus(Region $region): void
+    {
+        $this->focused = [...array_values(array_filter($this->focused, static fn (Region $r): bool => $r !== $region)), $region];
+    }
+
+    /**
+     * @internal drops a closed region from the frame and from focus, which returns to the region
+     * that subscribed before it; redraws when the region was showing something
+     */
+    public function dismiss(Region $region, bool $shown): void
+    {
+        $keep = static fn (Region $r): bool => $r !== $region;
+        $this->regions = array_values(array_filter($this->regions, $keep));
+        $this->focused = array_values(array_filter($this->focused, $keep));
+        if ($shown && !$this->ended && $this->refusal === null && !$this->overflowed) {
+            $this->compose();
+        }
     }
 
     /**
@@ -252,17 +317,39 @@ final class DuplexConsole implements Console
 
             return;
         }
-        if ($inbound instanceof EventFrame && !$this->events->offer($inbound->event)) {
+        if ($inbound instanceof EventFrame && !$this->route($inbound->event)) {
             $this->overflowed = true;
             $this->duplex->close();
         }
     }
 
     /**
-     * Fails a console call once the session can no longer serve it. The two overflows come first
-     * because each of them also ends the session.
+     * Delivers one event: a resize to every subscribed region and the default one, anything else to
+     * the focused region, or the default one when none has subscribed. False when a channel is full.
      */
-    private function guard(): void
+    private function route(TerminalEvent $event): bool
+    {
+        if ($event instanceof ResizeEvent) {
+            $delivered = true;
+            foreach ($this->regions as $region) {
+                if ($region === $this->main || $region->subscribed()) {
+                    $delivered = $region->offer($event) && $delivered;
+                }
+            }
+
+            return $delivered;
+        }
+
+        $target = $this->focused === [] ? $this->main : $this->focused[count($this->focused) - 1];
+
+        return $target->offer($event);
+    }
+
+    /**
+     * @internal fails a console call once the session can no longer serve it. The two overflows
+     * come first because each of them also ends the session.
+     */
+    public function guard(): void
     {
         if ($this->overflowed) {
             throw ConsoleFault::overflow();

@@ -7,7 +7,7 @@ namespace Ripht\Console\Examples;
 /**
  * MULTISELECT — a multi-choice list with Space to toggle. Under `ripht run`:
  *
- *   $features = MultiSelect::fromEnv($ctx->carried(), 'features', [
+ *   $features = MultiSelect::fromEnv($console, 'features', [
  *       new Choice('Authentication', 'auth'), new Choice('Caching', 'cache'),
  *       new Choice('Queues', 'queue'), new Choice('WebSockets', 'websockets'),
  *   ])->run($ctx); // list<string>

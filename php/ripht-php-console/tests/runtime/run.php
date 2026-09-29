@@ -55,15 +55,15 @@ $check = static function (bool $cond, string $label) use (&$failures): void {
 
 require __DIR__ . '/harness.php';
 
-$run = static fn (string $case, bool $pty, string $keys, float $keysAfter): array
-    => runtime_case($ripht, $script, $case, $pty, $keys, $keysAfter);
+$run = static fn (string $case, bool $pty, string $keys, float $keysAfter, array $steps): array
+    => runtime_case($ripht, $script, $case, $pty, $keys, $keysAfter, $steps);
 $result = runtime_result(...);
 
 /**
  * Every case: whether it runs on a pty, whether its session is on the alternate screen, the keys
  * typed into it and when, and the checks on its decoded RESULT and raw stdout.
  *
- * @var array<string, array{pty: bool, alt: bool, keys: string, keysAfter: float, checks: \Closure(array<mixed>, string): void}> $cases
+ * @var array<string, array{pty: bool, alt: bool, keys: string, keysAfter: float, steps?: list<array{string, string}>, checks: \Closure(array<mixed>, string): void}> $cases
  */
 /**
  * True when `stty -a` output shows canonical mode and echo on: the bare tokens `icanon` and `echo`,
@@ -232,6 +232,44 @@ $cases = [
             $check(str_contains($output, 'more'), 'tall_list_fits_the_terminal: the window counts the hidden items');
         },
     ],
+    'regions_compose_one_frame' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => " \r",
+        'keysAfter' => 2.5,
+        'checks' => static function (array $r, string $output) use ($check, $cooked): void {
+            $check(($r['answer'] ?? null) === ['auth'], 'regions_compose_one_frame: Space then Enter reach the list in its region');
+            $check(($r['spinner_closed_first'] ?? null) === true, 'regions_compose_one_frame: the spinner\'s region closed while the list kept focus');
+            $listed = strpos($output, 'PICK-FEATURES');
+            $frames = explode("\x1b[J", $listed === false ? '' : substr($output, $listed));
+            $spinning = array_filter($frames, static fn (string $f): bool => str_contains($f, 'LOADING-DEFAULTS'));
+            $check($spinning !== [], 'regions_compose_one_frame: the spinner is drawn alongside the list');
+            $check(
+                array_filter($spinning, static fn (string $f): bool => !str_contains($f, 'PICK-FEATURES')) === [],
+                'regions_compose_one_frame: no spinner repaint draws over the list',
+            );
+        },
+    ],
+    'region_close_wakes_its_reader' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r) use ($check): void {
+            $check(($r['woke'] ?? null) === 'closed', 'region_close_wakes_its_reader: a fiber parked on the region wakes with ChannelClosed');
+        },
+    ],
+    'focus_returns_when_a_region_closes' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'steps' => [['B-READY', 'x'], ['A-READY', 'y']],
+        'checks' => static function (array $r) use ($check): void {
+            $check(($r['second'] ?? null) === 'x', 'focus_returns_when_a_region_closes: the region that subscribed last gets the key');
+            $check(($r['first'] ?? null) === 'y', 'focus_returns_when_a_region_closes: focus returns to the earlier region once it closes');
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,
@@ -250,7 +288,7 @@ $outerBefore = $outerTty ? shell_exec('stty -g') : null;
 /** @var array<string, array<mixed>|string> $results */
 $results = [];
 foreach ($cases as $name => $case) {
-    $ran = $run("{$package}/tests/runtime/cases/{$name}.php", $case['pty'], $case['keys'], $case['keysAfter']);
+    $ran = $run("{$package}/tests/runtime/cases/{$name}.php", $case['pty'], $case['keys'], $case['keysAfter'], $case['steps'] ?? []);
     if ($ran['timedOut']) {
         $check(false, "{$name}: finishes within 20 s");
 

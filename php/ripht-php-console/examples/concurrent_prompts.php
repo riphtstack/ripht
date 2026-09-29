@@ -10,14 +10,18 @@ namespace Ripht\Console\Examples;
  * while the fetch runs and the spinner animates. A Ctrl-C cancels the WHOLE scope — every fiber settles
  * as one Cancelled and the terminal restores. No blocking PHP prompt library can do this.
  *
- * Under `ripht run`:
+ * Under `ripht run`, inside a session's work (`DuplexConsole::session($c, $mode, null, $work)`, where
+ * `$work` receives `(Context $ctx, DuplexConsole $console)`):
  *
- *   new Runtime()->run(static function (Context $c): void {
- *       [$features, $defaults] = $c->parallel([
- *           static fn (Context $x): array  => MultiSelect::fromEnv($x->carried(), 'Enable features', $choices)->run($x),
- *           static fn (Context $x): string => Spinner::fromEnv($x->carried())->run($x, 'loading defaults', $fetch),
- *       ]);
- *   });
+ *   $list = $console->region();
+ *   $spin = $console->region();
+ *   [$features, $defaults] = $ctx->parallel([
+ *       static fn (Context $x): array  => MultiSelect::fromEnv($list, 'Enable features', $choices)->run($x),
+ *       static fn (Context $x): string => Spinner::fromEnv($spin)->run($x, 'loading defaults', $fetch),
+ *   ]);
+ *
+ * Each component draws in its own region, and the session composes the regions into one frame; the
+ * keys go to the list, the region that subscribed to events.
  *
  * Here we draw one representative frame of the two widgets composed under that scope. Live concurrency and
  * one-Cancelled-for-all need the Ripht runtime's console session.

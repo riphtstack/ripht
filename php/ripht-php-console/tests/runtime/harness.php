@@ -13,9 +13,14 @@ declare(strict_types=1);
  * it runs under script(1) with stdin a pipe that receives `$keys` once `$keysAfter` seconds have
  * passed, and stays open until the child has exited.
  *
+ * `$steps` sequence keys on output instead of time: each `[marker, keys]` pair sends its keys once
+ * the marker appears in stdout after the point where the previous step's marker was seen, so a case
+ * under load is never typed at before it is ready.
+ *
+ * @param list<array{string, string}> $steps
  * @return array{stdout: string, stderr: string, timedOut: bool, exitCode: int|null}
  */
-function runtime_case(string $ripht, string $script, string $case, bool $pty, string $keys, float $keysAfter): array
+function runtime_case(string $ripht, string $script, string $case, bool $pty, string $keys, float $keysAfter, array $steps = []): array
 {
     $command = [$ripht, 'run', $case];
     if ($pty) {
@@ -38,6 +43,8 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
 
     $start = microtime(true);
     $deadline = $start + 20.0;
+    $seen = 0;
+    $typed = '';
     $timedOut = false;
     $exitedAt = null;
     $exitCode = null;
@@ -55,6 +62,19 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
                     unset($streams[$fd]);
                 }
             }
+        }
+
+        if ($pty && $steps !== []) {
+            $at = strpos($captured[1], $steps[0][0], $seen);
+            if ($at !== false) {
+                $seen = $at + strlen($steps[0][0]);
+                $typed .= $steps[0][1];
+                array_shift($steps);
+            }
+        }
+        if ($pty && $typed !== '') {
+            $written = fwrite($pipes[0], $typed);
+            $typed = substr($typed, is_int($written) ? $written : 0);
         }
 
         if ($pty && $keys !== '' && microtime(true) - $start >= $keysAfter) {
