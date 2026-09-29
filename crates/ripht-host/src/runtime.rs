@@ -36,12 +36,13 @@ use crate::http::AcceptedSocketFacts;
 use crate::process::{ProcessSignal, ProcessTopology};
 use crate::worker::ResponseSequence;
 use crate::{AdmissionError, ControlError, PoolBuildError, PoolError};
+#[cfg(unix)]
+use ripht_php_protocol::WORKER_APPLICATION_STDOUT_FD;
 use ripht_php_protocol::{
     DEFAULT_FRAME_LIMIT, HOST_REPLY_FRAME_LIMIT, HOST_REQUEST_FRAME_LIMIT, HostDecision,
     HostRefusal, ProtocolError, TRACE_CONFIGURATION_FRAME_LIMIT, TraceSelectionRefusal,
-    WORKER_APPLICATION_STDOUT_FD, WorkerControlAction, WorkerIdentity, WorkerInit,
-    WorkerInputFrame, WorkerReady, WorkerResponseFrame, WorkerRuntimeIdentity,
-    encode_frame_with_limit,
+    WorkerControlAction, WorkerIdentity, WorkerInit, WorkerInputFrame, WorkerReady,
+    WorkerResponseFrame, WorkerRuntimeIdentity, encode_frame_with_limit,
 };
 
 /// Concrete command used to spawn an application worker.
@@ -122,6 +123,25 @@ impl WorkerApplicationStdout {
         }
 
         command.spawn()
+    }
+}
+
+/// The application-stdout handoff needs descriptor inheritance across exec, so
+/// off Unix no value of this type exists and every spawn refuses.
+#[cfg(not(unix))]
+enum WorkerApplicationStdout {}
+
+#[cfg(not(unix))]
+impl WorkerApplicationStdout {
+    fn current() -> Result<Self, std::io::Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "worker application stdout handoff requires Unix descriptors",
+        ))
+    }
+
+    fn spawn(self, _command: &mut Command) -> Result<Child, std::io::Error> {
+        match self {}
     }
 }
 
@@ -343,7 +363,10 @@ impl WorkerCommand {
     ///
     /// The bundle owns path and digest validation; callers cannot substitute
     /// an arbitrary worker path while retaining the profile identity.
-    #[cfg(feature = "runtime-bundle")]
+    #[cfg(all(
+        feature = "runtime-bundle",
+        any(target_os = "macos", target_os = "linux")
+    ))]
     pub fn from_runtime_bundle(bundle: &crate::RuntimeBundle) -> Result<Self, RuntimeError> {
         let profile = bundle.metadata();
         let program = bundle.root().join(profile.artifacts().worker().as_str());
@@ -1141,21 +1164,10 @@ impl ChildWorker {
             process.current_dir(current_dir);
         }
 
-        #[cfg(not(unix))]
-        return Err(SpawnFailure {
-            error: RuntimeError::WorkerApplicationStdout(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "worker application stdout handoff requires Unix descriptors",
-            )),
-            retained: None,
-        });
-
-        #[cfg(unix)]
         let worker_stdout = WorkerApplicationStdout::current().map_err(|error| SpawnFailure {
             error: RuntimeError::WorkerApplicationStdout(error),
             retained: None,
         })?;
-        #[cfg(unix)]
         let child = worker_stdout.spawn(&mut process);
         let mut child = child.map_err(|error| SpawnFailure {
             error: RuntimeError::from(error),

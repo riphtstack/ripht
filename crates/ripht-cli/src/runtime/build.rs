@@ -21,8 +21,9 @@ use ripht::advanced::runtime::RuntimeBundleError;
 use ripht::build::RuntimeRecipe;
 use ripht::runtime::ProviderPin;
 
-use super::{BuildArgs, Session, store_failure};
+use super::{Session, store_failure};
 use crate::command_error;
+use crate::runtime_args::BuildArgs;
 
 type BuildFailure = RuntimeBuildError<RuntimeBundleError>;
 

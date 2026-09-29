@@ -1,14 +1,14 @@
 //! The `ripht runtime` command group.
 //!
 //! Every rule about generations, selectors, leases, and collection lives in
-//! `RuntimeStore`. This module parses arguments, takes the store root from
-//! configuration, and renders the typed results as text or as `ripht.cli` JSON.
+//! `RuntimeStore`. This module takes the store root from configuration, runs
+//! the parsed command, and renders the typed results as text or as `ripht.cli`
+//! JSON.
 
 use std::borrow::Cow;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-use clap::{Args, Subcommand};
 use ripht::advanced::build::{
     RuntimeGcOptions, RuntimePublicationDisposition, RuntimePublicationOutcome,
     RuntimePublicationStoreError, RuntimeStore, RuntimeStoreError, RuntimeVerification,
@@ -23,151 +23,11 @@ use ripht::config::ConfigOverrides;
 use ripht::runtime::RuntimeProfileMetadata;
 use serde::Serialize;
 
-use crate::{
-    CliResponseError, JsonAlreadyRendered, command_error, emit_json_response, profile_message,
-    resolve_config,
-};
+use crate::host_commands::{profile_message, resolve_config};
+use crate::runtime_args::{RuntimeArgs, RuntimeCommand};
+use crate::{CliResponseError, JsonAlreadyRendered, command_error, emit_json_response};
 
-#[cfg(unix)]
 mod build;
-
-/// Manage the PHP runtime generations in a runtime store.
-///
-/// `--runtime-store` and `--json` are `global = true`, so they are valid before
-/// and after the subcommand: `ripht runtime --json show` and
-/// `ripht runtime show --json` are the same command. A bare `ripht runtime`
-/// takes both flags and is `ripht runtime show` for the current generation, so
-/// they cannot live only on the leaves without refusing `ripht runtime --json`.
-/// `ripht ext` declares its flags on each leaf and refuses them before the
-/// subcommand (`ripht ext --json check` is an error).
-#[derive(Debug, Args)]
-pub(crate) struct RuntimeArgs {
-    /// Runtime store directory.
-    #[arg(long, global = true)]
-    runtime_store: Option<PathBuf>,
-    /// Emit machine-readable output.
-    #[arg(long, global = true)]
-    json: bool,
-    #[command(subcommand)]
-    command: Option<RuntimeCommand>,
-}
-
-#[derive(Debug, Subcommand)]
-enum RuntimeCommand {
-    /// List the runtime generations in the store.
-    List(ListArgs),
-    /// Publish a prebuilt runtime generation without selecting it.
-    Install(InstallArgs),
-    /// Build a runtime generation from a recipe and a finished provider run.
-    Build(BuildArgs),
-    /// Point `current` at a runtime generation.
-    Use(UseArgs),
-    /// Show one runtime generation, by default the current one.
-    Show(ShowArgs),
-    /// Delete every generation that is neither current nor in use.
-    Gc(GcArgs),
-}
-
-impl RuntimeCommand {
-    /// The `command` field of this subcommand's JSON response.
-    fn label(&self) -> &'static str {
-        match self {
-            Self::List(_) => "runtime.list",
-            Self::Install(_) => "runtime.install",
-            Self::Build(_) => "runtime.build",
-            Self::Use(_) => "runtime.use",
-            Self::Show(_) => "runtime.show",
-            Self::Gc(_) => "runtime.gc",
-        }
-    }
-}
-
-#[derive(Debug, Args)]
-struct ListArgs {
-    /// Also run the structural validator on each ready generation and re-hash its tree.
-    #[arg(long)]
-    verify: bool,
-}
-
-#[derive(Debug, Args)]
-struct InstallArgs {
-    /// Directory holding a complete runtime generation.
-    #[arg(value_name = "PATH")]
-    path: PathBuf,
-}
-
-// `runtime build` runs no provider. The provider run (`craft`, then
-// `dump-license`) has already finished, and these arguments name what it wrote
-// and what ran it.
-#[derive(Debug, Args)]
-#[cfg_attr(not(unix), allow(dead_code))]
-#[command(after_help = "\
-The recipe is the canonical runtime recipe JSON that `RuntimeRecipe::to_json` \
-writes; every generation holds one as ripht-recipe.json. The worker is any \
-executable file: Ripht does not produce one, and the command checks that it is \
-a non-empty executable, not that it links the generation's own libphp.a.
-
-The provider is never executed. Its SHA-256 must equal the reviewed pin for \
-this host, which shows that you hold the reviewed executable and nothing about \
-what the provider run did; the provider output is validated on its own.
-
-Nothing is selected: build publishes the generation, then `ripht runtime use` \
-selects it. Building the same inputs again reports the existing generation. The \
-generation is assembled under the system temporary directory (TMPDIR) before it \
-is copied into the store.")]
-struct BuildArgs {
-    /// Runtime recipe JSON file.
-    #[arg(long, value_name = "FILE")]
-    recipe: PathBuf,
-    /// Worker executable the generation ships.
-    #[arg(long, value_name = "PATH")]
-    worker: PathBuf,
-    /// Directory the provider run wrote: buildroot/, downloads/, source/php-src/.
-    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
-    provider_output: PathBuf,
-    /// Directory the provider's license export wrote.
-    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
-    license_export: PathBuf,
-    /// The Static PHP CLI executable that ran.
-    #[arg(long, value_name = "PATH", help_heading = "Provider run")]
-    provider: PathBuf,
-    /// Provider pin JSON that replaces the reviewed pin; exists only in builds
-    /// with the `test-support` feature and is hidden from help so the help
-    /// text is the same in every build.
-    #[cfg(feature = "test-support")]
-    #[arg(long, value_name = "FILE", hide = true)]
-    provider_pin: Option<PathBuf>,
-    /// C compiler the provider run used.
-    #[arg(long, value_name = "PATH", help_heading = "Provider run")]
-    compiler: PathBuf,
-    /// macOS SDK directory the provider run used; macOS runtimes only.
-    #[arg(long, value_name = "DIR", help_heading = "Provider run")]
-    sdk: Option<PathBuf>,
-}
-
-#[derive(Debug, Args)]
-struct UseArgs {
-    /// Generation id, or a unique prefix of at least 12 hex characters.
-    #[arg(value_name = "SELECTOR")]
-    selector: String,
-}
-
-#[derive(Debug, Args)]
-struct ShowArgs {
-    /// Generation id, or a unique prefix of at least 12 hex characters; default: current.
-    #[arg(value_name = "SELECTOR")]
-    selector: Option<String>,
-    /// Also run the structural validator on the generation and re-hash its tree.
-    #[arg(long)]
-    verify: bool,
-}
-
-#[derive(Debug, Args)]
-struct GcArgs {
-    /// Report what would be deleted and change nothing.
-    #[arg(long)]
-    dry_run: bool,
-}
 
 type StoreError = RuntimeStoreError<RuntimeBundleError>;
 type Validator = fn(&Path) -> Result<(), RuntimeBundleError>;
@@ -185,12 +45,12 @@ struct Session {
 }
 
 pub(crate) fn execute(args: RuntimeArgs, config_file: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let label = args.label();
     let RuntimeArgs {
         runtime_store,
         json,
         command,
     } = args;
-    let label = command.as_ref().map_or("runtime", RuntimeCommand::label);
     let session = Session::open(label, json, runtime_store, config_file)?;
 
     match command {
@@ -325,17 +185,6 @@ impl Session {
             &text,
             None,
         )
-    }
-
-    #[cfg(not(unix))]
-    fn build(&self, _args: &BuildArgs) -> Result<(), Box<dyn Error>> {
-        Err(command_error(
-            self.json,
-            self.label,
-            "unsupported_platform",
-            None,
-            "runtime build is supported on macOS and Linux only".to_owned(),
-        ))
     }
 
     fn select(&self, selector: &str) -> Result<(), Box<dyn Error>> {

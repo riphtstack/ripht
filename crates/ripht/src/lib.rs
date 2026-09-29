@@ -5,6 +5,14 @@
 //! Applications select the capabilities they need through features and use
 //! this crate without depending on Ripht's internal workspace topology.
 
+#[cfg(all(
+    any(feature = "build", feature = "serve", feature = "runtime-bundle"),
+    not(any(target_os = "macos", target_os = "linux"))
+))]
+compile_error!(
+    "ripht's build, serve, and runtime-bundle features require macOS or Linux; Windows uses static-php-cli's prebuilt binaries"
+);
+
 #[cfg(feature = "app")]
 pub use ripht_app::App;
 

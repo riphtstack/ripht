@@ -39,13 +39,13 @@ const STATIC_PHP_LIBRARY: &str = "lib/libphp.a";
 const PHP_CONFIG: &str = "bin/php-config";
 const PHP_INCLUDE_DIRS: &[&str] = &["include/php", "php"];
 
-fn compatible_runtime_target_triple() -> &'static str {
+fn compatible_runtime_target_triple() -> Result<&'static str, RuntimeBundleError> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
-        ("aarch64", "macos") => "aarch64-apple-darwin",
-        ("x86_64", "macos") => "x86_64-apple-darwin",
-        ("aarch64", "linux") => "aarch64-unknown-linux-musl",
-        ("x86_64", "linux") => "x86_64-unknown-linux-musl",
-        _ => unreachable!("ripht-host only supports macOS and Linux on aarch64 or x86_64"),
+        ("aarch64", "macos") => Ok("aarch64-apple-darwin"),
+        ("x86_64", "macos") => Ok("x86_64-apple-darwin"),
+        ("aarch64", "linux") => Ok("aarch64-unknown-linux-musl"),
+        ("x86_64", "linux") => Ok("x86_64-unknown-linux-musl"),
+        (arch, os) => Err(RuntimeBundleError::UnsupportedHost { arch, os }),
     }
 }
 
@@ -194,7 +194,7 @@ impl RuntimeBundle {
         if self.metadata.thread_model() != ThreadModel::Nts {
             return Err(RuntimeBundleError::UnsupportedThreadModel);
         }
-        let expected_target = compatible_runtime_target_triple();
+        let expected_target = compatible_runtime_target_triple()?;
         if self.metadata.target().triple() != expected_target {
             return Err(RuntimeBundleError::TargetMismatch {
                 expected: expected_target,
@@ -839,6 +839,15 @@ pub enum RuntimeBundleError {
         /// Bundle compilation target.
         actual: String,
     },
+    /// No runtime bundle target exists for the host architecture and
+    /// operating system; bundles are built for macOS and Linux on aarch64 or
+    /// x86_64.
+    UnsupportedHost {
+        /// Host architecture.
+        arch: &'static str,
+        /// Host operating system.
+        os: &'static str,
+    },
     /// The bundle does not contain the embedded PHP SAPI required by Ripht.
     UnsupportedSapi,
     /// The bundle uses a PHP thread model unsupported by this host.
@@ -954,6 +963,10 @@ impl fmt::Display for RuntimeBundleError {
                     "runtime bundle targets {actual}, host is {expected}"
                 )
             }
+            Self::UnsupportedHost { arch, os } => write!(
+                formatter,
+                "runtime bundles support macOS and Linux on aarch64 or x86_64; host is {os} on {arch}"
+            ),
             Self::UnsupportedSapi => {
                 formatter.write_str("runtime bundle must use the embedded PHP SAPI")
             }

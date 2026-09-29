@@ -62,7 +62,6 @@ notify = { workspace = true, optional = true }
 percent-encoding = { workspace = true, optional = true }
 processkit.workspace = true
 ripht-php-protocol = { workspace = true, optional = true }
-ripht-build = { workspace = true, optional = true }
 ripht-runtime-manifest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -82,6 +81,11 @@ libc.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 nix.workspace = true
 socket2.workspace = true
+
+# Runtime generations are built by static-php-cli on macOS and Linux only; the
+# `runtime-bundle` feature refuses to compile anywhere else.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ripht-build = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true

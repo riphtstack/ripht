@@ -60,6 +60,46 @@ jobs:
         shell: pwsh
         run: cargo clippy --locked -p ripht --no-default-features --features terminal --all-targets -- -D warnings
 
+      # No Windows PHP prefix is installed, so these compile-only checks skip
+      # native PHP discovery and linking.
+      - name: Check the ripht command
+        shell: pwsh
+        env:
+          DOCS_RS: "1"
+        run: cargo check --locked -p ripht-cli
+
+      - name: Check the facade with native functions
+        shell: pwsh
+        env:
+          DOCS_RS: "1"
+        run: cargo check --locked -p ripht --features native-functions
+
+      - name: Check the host crate
+        shell: pwsh
+        env:
+          DOCS_RS: "1"
+        run: cargo check --locked -p ripht-host
+
+      - name: Lint the ripht command
+        shell: pwsh
+        env:
+          DOCS_RS: "1"
+        run: cargo clippy --locked -p ripht-cli -- -D warnings
+
+      # The static-php-cli driver never builds for Windows. An inverted tree with
+      # no match prints nothing or exits non-zero; only a listed crate fails.
+      - name: Refuse ripht-build in the ripht command's Windows graph
+        shell: bash
+        run: |
+          set +e
+          tree="$(cargo tree --locked -p ripht-cli -e normal -i ripht-build 2>&1)"
+          set -e
+          printf '%s\n' "$tree"
+          if printf '%s\n' "$tree" | grep -q '^ripht-build v'; then
+            echo "::error::ripht-cli depends on ripht-build on Windows"
+            exit 1
+          fi
+
       - name: Record final compiler-cache statistics
         if: always()
         shell: pwsh

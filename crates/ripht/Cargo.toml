@@ -35,7 +35,6 @@ full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "b
 [dependencies]
 axum = { workspace = true, optional = true }
 ripht-app = { workspace = true, optional = true }
-ripht-build = { workspace = true, optional = true }
 ripht-host = { workspace = true, optional = true }
 ripht-terminal = { workspace = true, optional = true }
 ripht-php-ast = { workspace = true, optional = true }
@@ -56,8 +55,15 @@ libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true, features = ["net", "socket"] }
 polling = { workspace = true, optional = true }
 
-[dev-dependencies]
+# Runtime generations are built by static-php-cli on macOS and Linux only; the
+# `build`, `serve`, and `runtime-bundle` features refuse to compile anywhere else.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+ripht-build = { workspace = true, optional = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dev-dependencies]
 ripht-build.workspace = true
+
+[dev-dependencies]
 sha2.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

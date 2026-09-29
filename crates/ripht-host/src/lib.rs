@@ -11,6 +11,7 @@
 //! - `http` (default): the HTTP host — routing, static assets, the worker
 //!   pool, status, and shutdown.
 //! - `runtime-bundle`: loading a built runtime generation; implies `http`.
+//!   macOS and Linux only.
 //! - `watch`: filesystem change watching.
 //!
 //! Without `http` the crate is the process layer alone: `process`,
@@ -74,6 +75,14 @@ shutdown policy; the SAPI crate owns the embedded engine boundary.
 "##
 )]
 
+#[cfg(all(
+    feature = "runtime-bundle",
+    not(any(target_os = "macos", target_os = "linux"))
+))]
+compile_error!(
+    "ripht-host's runtime-bundle feature requires macOS or Linux; Windows uses static-php-cli's prebuilt binaries"
+);
+
 #[cfg(feature = "http")]
 mod access;
 #[cfg(unix)]
@@ -107,7 +116,10 @@ mod request;
 mod resolver;
 #[cfg(feature = "http")]
 mod runtime;
-#[cfg(feature = "runtime-bundle")]
+#[cfg(all(
+    feature = "runtime-bundle",
+    any(target_os = "macos", target_os = "linux")
+))]
 mod runtime_bundle;
 #[cfg(feature = "http")]
 mod server;
@@ -184,7 +196,10 @@ pub use ripht_runtime_manifest::{
 };
 #[cfg(feature = "http")]
 pub use runtime::{RuntimeError, WorkerCommand, WorkerRequestControl, serve_router};
-#[cfg(feature = "runtime-bundle")]
+#[cfg(all(
+    feature = "runtime-bundle",
+    any(target_os = "macos", target_os = "linux")
+))]
 pub use runtime_bundle::{RuntimeBundle, RuntimeBundleError};
 #[cfg(feature = "http")]
 pub use server::{RunningServer, ServeError, ServerBuilder};
