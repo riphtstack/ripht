@@ -320,7 +320,13 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   bidirectional PHP↔Rust channel to a NAMED endpoint, owned by one spawned loop fiber bound to
   `$context` (it cannot outlive its scope). `onEvent(\Closure $handler)` registers the inbound consumer
   (events buffered before it are flushed to it) · `onClose(\Closure $restore)` the observable close hook ·
-  `emit(string $commandBody)` · `close()` (idempotent). `Duplex\Policy::coalesceLatest(int
+  `emit(string $commandBody)` · `close()` (idempotent) · `finish(float $timeoutSeconds = 2.0)` — the
+  graceful half-close: later emits throw `LogicException`, every accepted frame is written, the write
+  side shuts, inbound keeps flowing until the endpoint's EOF, and the caller parks until teardown. It
+  throws `ReactorFault('duplex_finish_timeout')` when the bound expires (the channel is closed), a cancel
+  on the caller's scope closes the channel and propagates, and on an already-closed channel it returns
+  at once; a refused half-close closes the channel and is rethrown. The close hook fires exactly once
+  on every path. `Duplex\Policy::coalesceLatest(int
   $inboundCapacity = 256, bool $mac = false)` drops stale outbound and never blocks;
   `Policy::lossless(int $outboundCapacity = 64, int $inboundCapacity = 256, bool $mac = false)` is a
   bounded FIFO that parks `emit` when full. Inbound is ALWAYS
@@ -329,7 +335,7 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   EOF). Resilience to a bad frame is the consumer handler's job: recover inside it, let only
   unrecoverable state escape.
 - `Duplex` and `Net` may throw `Ripht\Native\ReactorFault` — a host/infrastructure refusal (e.g.
-  `duplex_open: unknown_endpoint`, `inbound_overflow`). Supervision maps it to a `HostFault` completion,
+  `duplex_open: unknown_endpoint`, `inbound_overflow`, `duplex_finish_timeout`). Supervision maps it to a `HostFault` completion,
   never a unit-body `Threw`; a caller outside supervision may catch it.
 
 ## Testing

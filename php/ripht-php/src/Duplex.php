@@ -38,6 +38,11 @@ use Ripht\Runtime\Scheduler;
  * OBSERVABLE RAII: {@see close} stops the loop, closes the handle (the endpoint's handler
  * sees EOF and runs its own cleanup), and fires the registered close hook — consumer policy
  * ripht never interprets. Far-side restore belongs to the endpoint handler, on its own thread.
+ *
+ * GRACEFUL HALF-CLOSE: {@see finish} refuses further emits, lets the loop drain every
+ * accepted outbound frame, half-closes the write side (the endpoint reads EOF), and keeps
+ * delivering inbound until the endpoint closes its end; that EOF tears the channel down.
+ * The caller parks for the whole exchange, bounded by a timeout and by its own scope.
  */
 final class Duplex
 {
@@ -46,6 +51,24 @@ final class Duplex
     private bool $closing = false;
 
     private bool $torndown = false;
+
+    /** {@see finish} was called: emits refuse, and the loop half-closes once outbound drains. */
+    private bool $finishing = false;
+
+    /** The write side is shut; the loop only reads until the endpoint's EOF. */
+    private bool $halfClosed = false;
+
+    /** The finish bound elapsed before the endpoint's EOF. */
+    private bool $finishExpired = false;
+
+    /** The half-close refusal that ended a {@see finish}, rethrown to its caller. */
+    private ?ReactorFault $finishFault = null;
+
+    /** @var ?\Fiber<mixed, mixed, mixed, mixed> the {@see finish} caller parked until teardown */
+    private ?\Fiber $finishWaiter = null;
+
+    /** The scope of the finish bound's timer fiber, cancelled by teardown so it never lingers. */
+    private ?Context $finishTimer = null;
 
     /** The loop's own supervised context — {@see close} cancels it to release the park. */
     private ?Context $loopContext = null;
@@ -82,6 +105,7 @@ final class Duplex
         private readonly Scheduler $scheduler,
         private readonly int $handle,
         private readonly Policy $policy,
+        private readonly Context $owner,
     ) {}
 
     /**
@@ -94,7 +118,7 @@ final class Duplex
     {
         $scheduler = Scheduler::current();
         $handle = new NativeDuplex()->open($endpoint);
-        $duplex = new self($scheduler, $handle, $policy);
+        $duplex = new self($scheduler, $handle, $policy, $context);
         $context->spawn(function (Context $loopContext) use ($duplex): void {
             $duplex->run($loopContext);
         });
@@ -133,9 +157,7 @@ final class Duplex
      */
     public function emit(string $commandBody): void
     {
-        if ($this->isClosing()) {
-            throw new \LogicException('Duplex::emit on a closed channel');
-        }
+        $this->refuseEmitWhenEnded();
 
         if ($this->policy->outbound === Outbound::CoalesceLatest) {
             $this->pendingSlot = $commandBody;
@@ -146,7 +168,7 @@ final class Duplex
 
         $fiber = \Fiber::getCurrent()
             ?? throw new \LogicException('Duplex::emit (lossless) must run inside a scheduled fiber');
-        while (!$this->isClosing() && count($this->outQueue) >= $this->policy->outboundCapacity) {
+        while (!$this->isClosing() && !$this->isFinishing() && count($this->outQueue) >= $this->policy->outboundCapacity) {
             $this->outWaiters[] = $fiber;
             $this->scheduler->parkBlocked(function () use ($fiber): void {
                 $this->outWaiters = array_values(array_filter(
@@ -155,9 +177,7 @@ final class Duplex
                 ));
             });
         }
-        if ($this->isClosing()) {
-            throw new \LogicException('Duplex::emit on a closed channel');
-        }
+        $this->refuseEmitWhenEnded();
         $this->outQueue[] = $commandBody;
         $this->scheduler->armDuplexWritable($this->handle);
     }
@@ -173,6 +193,28 @@ final class Duplex
         return $this->closing;
     }
 
+    /** Whether {@see finish} was called; read through a method for the same reason as {@see isClosing}. */
+    private function isFinishing(): bool
+    {
+        return $this->finishing;
+    }
+
+    /** Whether teardown has run; read through a method for the same reason as {@see isClosing}. */
+    private function isTornDown(): bool
+    {
+        return $this->torndown;
+    }
+
+    private function refuseEmitWhenEnded(): void
+    {
+        if ($this->isClosing()) {
+            throw new \LogicException('Duplex::emit on a closed channel');
+        }
+        if ($this->isFinishing()) {
+            throw new \LogicException('Duplex::emit after finish');
+        }
+    }
+
     /**
      * Stop the loop and tear the channel down. Cancels the loop's context so a parked
      * loop releases at once; teardown (closing the handle, firing the close hook) runs in
@@ -185,6 +227,79 @@ final class Duplex
         }
         $this->closing = true;
         $this->loopContext?->cancel();
+    }
+
+    /**
+     * Close gracefully and wait for the endpoint to finish. Every outbound frame already
+     * accepted is written, then the write side is half-closed so the endpoint reads EOF;
+     * inbound keeps flowing to the handler until the endpoint closes its end, and that
+     * EOF tears the channel down (the close hook fires once). The caller PARKS until the
+     * teardown; it never polls.
+     *
+     * A later {@see emit} throws `LogicException`, and a lossless emitter parked on a full
+     * FIFO wakes and throws the same way: its frame was never accepted. The wait is bounded
+     * by `$timeoutSeconds`: when the endpoint has not closed by then the channel is closed
+     * and `ReactorFault('duplex_finish_timeout')` is thrown. A cancel or deadline on the
+     * caller's scope wakes it at once, closes the channel, and propagates. A refused
+     * half-close closes the channel and is rethrown as its `ReactorFault`. On a channel
+     * that is already closed, closing, or torn down it returns immediately.
+     */
+    public function finish(float $timeoutSeconds = 2.0): void
+    {
+        if ($this->closing || $this->torndown) {
+            return;
+        }
+        if ($this->finishing) {
+            throw new \LogicException('Duplex::finish is already waiting on this channel');
+        }
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('Duplex::finish must run inside a scheduled fiber');
+
+        $this->finishing = true;
+        $this->finishWaiter = $fiber;
+        $this->releaseOutboundWaiters();
+        $this->startFinishBound($timeoutSeconds);
+        $this->scheduler->armDuplexWritable($this->handle);
+
+        try {
+            $this->scheduler->parkBlocked(function (): void {
+                $this->finishWaiter = null;
+            });
+        } catch (\Throwable $wake) {
+            $this->finishWaiter = null;
+            $this->close();
+
+            throw $wake;
+        }
+
+        if ($this->finishFault !== null) {
+            throw $this->finishFault;
+        }
+        if ($this->finishExpired) {
+            throw new ReactorFault('duplex_finish_timeout');
+        }
+    }
+
+    /**
+     * Spawn the finish bound on the owning scope: a timer fiber that, when the channel is
+     * still up at expiry, marks the bound expired and closes the channel. Teardown cancels
+     * its scope, so a finish that completes in time leaves no fiber holding that scope open.
+     */
+    private function startFinishBound(float $timeoutSeconds): void
+    {
+        $timeoutNs = (int) (max(0.0, $timeoutSeconds) * 1_000_000_000);
+        $this->owner->spawn(function (Context $timer) use ($timeoutNs): void {
+            if ($this->torndown) {
+                return;
+            }
+            $this->finishTimer = $timer;
+            $this->scheduler->parkOnTimer($timeoutNs);
+            if ($this->isTornDown() || $this->isClosing()) {
+                return;
+            }
+            $this->finishExpired = true;
+            $this->close();
+        });
     }
 
     /** How many times the loop woke — flat over an idle interval proves it parks, not spins. */
@@ -210,6 +325,10 @@ final class Duplex
         $this->loopContext = $loopContext;
         try {
             while (!$this->closing) {
+                $this->halfCloseWhenDrained();
+                if ($this->isClosing()) {
+                    break;
+                }
                 $readiness = $this->scheduler->parkDuplex($this->handle, $this->hasPendingOut());
                 $this->wakes++;
                 if ($readiness['readable']) {
@@ -221,6 +340,26 @@ final class Duplex
             }
         } finally {
             $this->teardown();
+        }
+    }
+
+    /**
+     * Once finishing and every accepted outbound frame is written, shut the write side —
+     * exactly once. The endpoint reads EOF; this side keeps reading until the endpoint's
+     * own EOF ends the loop. A refused half-close closes the channel and is rethrown by
+     * {@see finish}.
+     */
+    private function halfCloseWhenDrained(): void
+    {
+        if (!$this->finishing || $this->halfClosed || $this->hasPendingOut()) {
+            return;
+        }
+        $this->halfClosed = true;
+        try {
+            $this->scheduler->fdShutdownWrite($this->handle);
+        } catch (ReactorFault $refused) {
+            $this->finishFault = $refused;
+            $this->closing = true;
         }
     }
 
@@ -310,6 +449,15 @@ final class Duplex
             : $this->outQueue !== [];
     }
 
+    /** Wake every emitter parked on a full FIFO; each re-checks the channel state on resume. */
+    private function releaseOutboundWaiters(): void
+    {
+        foreach ($this->outWaiters as $waiter) {
+            $this->scheduler->resumeBlocked($waiter, null);
+        }
+        $this->outWaiters = [];
+    }
+
     /** Admit one emitter parked on a full FIFO after a slot frees (backpressure release). */
     private function wakeOutboundWaiter(): void
     {
@@ -322,8 +470,9 @@ final class Duplex
 
     /**
      * Close the handle (the endpoint sees EOF and runs its cleanup), release any parked
-     * emitter so a close never hangs a fiber, and fire the observable close hook. Runs
-     * exactly once, from the loop's `finally`.
+     * emitter and the {@see finish} caller so a close never hangs a fiber, cancel the
+     * finish bound's timer, and fire the observable close hook. Runs exactly once, from
+     * the loop's `finally`.
      */
     private function teardown(): void
     {
@@ -331,10 +480,12 @@ final class Duplex
             return;
         }
         $this->torndown = true;
-        foreach ($this->outWaiters as $waiter) {
-            $this->scheduler->resumeBlocked($waiter, null);
+        $this->releaseOutboundWaiters();
+        if ($this->finishWaiter !== null) {
+            $this->scheduler->resumeBlocked($this->finishWaiter, null);
+            $this->finishWaiter = null;
         }
-        $this->outWaiters = [];
+        $this->finishTimer?->cancel();
         $this->scheduler->closeHandle($this->handle);
         if ($this->closeHook !== null) {
             ($this->closeHook)();

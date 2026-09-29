@@ -145,6 +145,18 @@ final class Reactor
     }
 
     /**
+     * Half-close a socket handle's write side (`SHUT_WR`): the far side reads EOF while
+     * this side keeps reading. A std-stream handle refuses with `not_socket`.
+     */
+    public function shutdownWrite(int $handle): void
+    {
+        $result = ripht_fd_shutdown_write($handle);
+        if (($result['ok'] ?? false) !== true) {
+            throw new ReactorFault('fd_shutdown_write: ' . ($result['reason'] ?? 'unknown'));
+        }
+    }
+
+    /**
      * Offload `$workUnits` iterations of a pure-Rust busy loop to a detached OS
      * thread (OFF the carrier thread, never entering the engine). Returns the read
      * handle that becomes readable when the thread finishes — arm + park on it.

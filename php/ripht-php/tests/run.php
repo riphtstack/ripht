@@ -9,8 +9,8 @@ declare(strict_types=1);
  * gate is always the whole suite.
  *
  * Every `tests/*.php` except this runner is a stage, discovered by glob and run in name
- * order. Stages run under the real host (`bin/ripht run`) except the three that need the
- * test host: `duplex` and `endpoint_registry` open its `echo` endpoint, and
+ * order. Stages run under the real host (`bin/ripht run`) except the four that need the
+ * test host: `duplex`, `duplex_finish` and `endpoint_registry` open its `echo` endpoint, and
  * `fingerprint_fail_closed` needs a host started without a fingerprint secret.
  * `console_endpoint` reads the console session fixture from
  * `RIPHT_CONSOLE_SESSION_CONFIG`. `std_streaming` drives the host's std streams directly
@@ -56,6 +56,7 @@ if (!is_file("{$root}/vendor/autoload.php")) {
 $specialStages = [
     'fingerprint_fail_closed' => Stage::report('tests/fingerprint_fail_closed.php', Host::TestHost, ['--no-fp-secret']),
     'duplex' => Stage::report('tests/duplex.php', Host::TestHost),
+    'duplex_finish' => Stage::report('tests/duplex_finish.php', Host::TestHost),
     'endpoint_registry' => Stage::report('tests/endpoint_registry.php', Host::TestHost),
     'std_streaming' => Stage::stdStreaming('tests/std_streaming.php'),
     'console_endpoint' => Stage::report('tests/console_endpoint.php', env: ['RIPHT_CONSOLE_SESSION_CONFIG' => $fixture]),

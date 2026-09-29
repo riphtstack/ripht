@@ -3,7 +3,7 @@
 The stable native surface ripht-php's PHP adapters (`Ripht\Native\*`) call. **Consumers never call
 these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering).
 
-**Where the floor lives.** The 22 natives register inside `ripht` through `RuntimeFloorExtension`
+**Where the floor lives.** The 23 natives register inside `ripht` through `RuntimeFloorExtension`
 (extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:41-74`),
 compiled only with the `native-functions` feature on Linux and macOS (`crates/ripht/src/extension/mod.rs:45-49`).
 A binary opts in by adding it to its extension set and entering `EngineProcess::enter` first in `main`
@@ -37,6 +37,9 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
   `ripht_fd_read` returns AT MOST `READ_CAP` (1 MiB) bytes whatever `max` is — a short read, like `read(2)`;
   a caller that needs N bytes loops. `max` bounds the reply, never the allocation.
 - `ripht_fd_close(int handle): {ok}`.
+- `ripht_fd_shutdown_write(int handle): {ok}` — half-close a socket handle's write side (`SHUT_WR`): the
+  far side reads EOF, and this side keeps reading and stays armed. Refusals: `not_socket` for a std-stream
+  handle, `unknown_handle`, `bad_handle` for a negative id, `shutdown: <os error>` from the call itself.
 - **Handles are request-scoped.** The floor's reset (`floor/reactor.rs:118-137`) closes every handle and
   restores the std fds' original flags; the id counter survives it, so an id held before a reset answers
   `unknown_handle` afterwards and is never reused (`:24-29`). The reset runs at `EngineProcess` shutdown
@@ -289,13 +292,14 @@ the mechanism against the test host's `echo` endpoint.
   untouched (exactly like `ripht_offload_thread`).
 - **The `handle` is an ordinary reactor fd handle** — the SAME opaque handle a socketpair /
   `ripht_net_connect` / `ripht_process_run` returns, operated by the existing `ripht_fd_arm` /
-  `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` / `ripht_fd_close` (no new handle-protocol
-  natives; `ripht_duplex_open` is the only addition). Its WAKE is fd-READINESS (the I/O poller).
+  `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` / `ripht_fd_shutdown_write` / `ripht_fd_close`
+  (`ripht_duplex_open` is the only duplex-specific native). Its WAKE is fd-READINESS (the I/O poller).
 - **Endpoint registry = a GENERIC `name → handler` map carrying OPAQUE frame bytes.** ripht NEVER
   knows a frame's schema and NEVER names a specific real endpoint — the endpoint set and the frame
   wire are CONSUMER POLICY. The test host (`crates/ripht-php-test-host`) registers a `"echo"` TEST endpoint
-  that the `duplex` and `endpoint_registry` stages drive (it acks each command, steadily emits events, can
-  drain slowly, and touches a cleanup marker on EOF). `echo` is test policy: the shipped `ripht` refuses it
+  that the `duplex`, `duplex_finish`, and `endpoint_registry` stages drive (it acks each command, steadily
+  emits events, can drain slowly, touches a cleanup marker on EOF, and with `hold_on_eof=1` keeps its end
+  open after reading EOF). `echo` is test policy: the shipped `ripht` refuses it
   `unknown_endpoint`; the `ripht` binary's own endpoint set is its policy (`crates/ripht-cli/src/engine.rs:13-18`).
 - **The registry is extension-shaped and BOOT-FROZEN.** An engine extension that declares
   `Capability::Duplex` registers endpoints with `registry.duplex()?.endpoint(name, handler)`
@@ -327,7 +331,7 @@ the mechanism against the test host's `echo` endpoint.
   inbound delivery. **DYNAMIC WRITABLE ARMING:** writable is armed only when there is pending, so a
   perpetually-writable idle socket does not busy-wake under level-triggering; `emit` nudges a parked
   idle loop to re-arm writable (`Scheduler::armDuplexWritable`). This is a Scheduler method over the
-  existing reactor — NO native or reactor change beyond `ripht_duplex_open`.
+  existing reactor; the only natives the loop calls are the fd-reactor ones above.
 - **Asymmetric backpressure ({@see \Ripht\Duplex\Policy}).** OUTBOUND is COALESCE_LATEST (one pending
   slot, replaced on each emit — drop stale, non-blocking) OR LOSSLESS (a bounded FIFO; a full queue
   PARKS `emit`, backpressure). INBOUND is ALWAYS lossless-bounded — an event is never coalesced or
@@ -347,6 +351,19 @@ the mechanism against the test host's `echo` endpoint.
   handler sees EOF and runs its own cleanup), and fires the registered close hook — consumer policy ripht
   never interprets. Far-side restore is the endpoint handler's own Drop guard on its own thread, never a
   PHP-side hook. Both streams stop.
+- **Graceful half-close.** `Duplex::finish(float $timeoutSeconds = 2.0)` refuses later emits
+  (`LogicException`; a lossless emitter parked on a full FIFO wakes and refuses the same way), nudges the
+  loop with one writable wake, and the loop — once every accepted outbound frame is written — calls
+  `ripht_fd_shutdown_write` exactly once. The endpoint reads EOF; the loop keeps delivering inbound
+  until the endpoint closes its end, and that EOF tears the channel down (the close hook fires once).
+  The caller PARKS until the teardown (`Scheduler::parkBlocked`, resumed by teardown), never polling.
+  **Bound:** a timer fiber on the owning scope closes the channel at `$timeoutSeconds`, and `finish`
+  throws `ReactorFault('duplex_finish_timeout')`; teardown cancels that timer. **Cancellable:** a cancel
+  or deadline on the caller's scope wakes it at once, closes the channel, and propagates, so the caller
+  settles `Cancelled`. **Idempotent:** on a closed, closing, or torn-down channel `finish` returns
+  immediately. The close hook fires exactly once on every path — EOF, bound expiry, cancellation, and a
+  refused emit. A second `finish` while one is waiting throws `LogicException`. A refused half-close
+  (`fd_shutdown_write: …`) closes the channel and `finish` rethrows it.
 
 ## Operation fingerprint (`ripht_fingerprint_*`)
 
@@ -465,7 +482,7 @@ a separate anti-replay layer, not the fingerprint's core job.
   nor requires the conversion. A consumer that DOES park on process-events (e.g. backing the fork handle
   with `ProcessEventWait`, or a bidirectional channel) must convert that branch to a bounded reactor wait.
   **Stub lockstep:** the 6 `ripht_reactor_*` process-events natives are Rust-registered (part of the
-  22-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
+  23-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
   (PHPStan-max stays green because they are named only in a Scheduler comment, never called). They MUST be
   added to the stub in the SAME change that first calls one, or PHPStan-max goes red on the first real call.
 - **Monotonic clock native:** a ns clock for cross-process deadlines (`hrtime(true)` suffices in-process;

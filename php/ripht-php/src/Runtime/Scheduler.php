@@ -331,6 +331,12 @@ final class Scheduler
         $this->reactor->close($handle);
     }
 
+    /** Half-close a socket handle's write side; its read side and any park on it stay live. */
+    public function fdShutdownWrite(int $handle): void
+    {
+        $this->reactor->shutdownWrite($handle);
+    }
+
     /** Drive fibers to completion. Call once from the main context. */
     public function run(): void
     {
