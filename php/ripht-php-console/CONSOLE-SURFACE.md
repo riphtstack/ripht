@@ -323,9 +323,23 @@ finally
   `fwrite(STDERR)`, child processes, and engine warnings written straight to a descriptor. They bypass
   output buffering and would interleave with the handler's draws. Core deliberately doesn't enforce this,
   because it would need to know about console sessions.
-- **`close()`** is idempotent. Until core's half-close lands it requests the duplex close, so held output
-  can reach the terminal a moment before the handler finishes restoring it. After the half-close,
-  `close()` returns only once the handler has restored the terminal.
+- **`close()`** is idempotent. ~~Until core's half-close lands it requests the duplex close, so held output
+  can reach the terminal a moment before the handler finishes restoring it.~~ — superseded 2026-09-28 by the
+  measured behavior below. After the half-close (`Duplex::finish()`), `close()` returns only once the
+  handler has restored the terminal.
+- **CURRENT LIMITATIONS, measured on a real pty under `bin/ripht run` (until `Duplex::finish()` and a host
+  stdout flush land):**
+  1. **The terminal is still raw after `session()` returns.** `close()` only requests the duplex close; the
+     handler restores the terminal only once the PHP fiber next parks. Code that runs straight after
+     `session()` returns (the held-output replay, an `echo`, a `shell_exec`) meets a raw terminal, and
+     possibly the alternate screen too. `stty -a` inside the process reads `-icanon -echo`, 5/5; after
+     `Time::sleep(0.2)` it reads cooked.
+  2. **A render emitted just before `close()` can be dropped.** `Duplex::close()` discards the unsent
+     latest-wins slot, so the final frame may never reach the handler.
+  3. **Output written just before a session opens can land inside it.** PHP `flush()` under `ripht run`
+     doesn't flush the host's buffered stdout, so a partial line echoed before `session()` reached the
+     terminal after the handler entered the alternate screen.
+  `Duplex::finish()` fixes 1 and 2; the host stdout flush (core) fixes 3.
 - **Where a session can open:** only a process whose fd 0 and fd 1 are the user's terminal, in its
   foreground (§5.1). A `ripht serve` worker never can, because ~~its fd 0 is the request pipe~~ — superseded 2026-09-28: its fd 0 is
   `/dev/null` (core K4, `b78f1b4`: request frames moved to a CLOEXEC duplicate, since PHP's `STDIN` had been
