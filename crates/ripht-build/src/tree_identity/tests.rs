@@ -1339,9 +1339,9 @@ fn long_directory(style: &str, path: &str) -> Vec<u8> {
 #[test]
 fn hostile_corpus_is_refused_without_touching_anything_outside() {
     for case in hostile_cases() {
-        let sandbox = TestDirectory::new("hostile");
-        let destination = sandbox.join("dest");
-        let witness = sandbox.join("witness");
+        let scratch = TestDirectory::new("hostile");
+        let destination = scratch.join("dest");
+        let witness = scratch.join("witness");
 
         fs::create_dir(&destination).unwrap();
         fs::create_dir(&witness).unwrap();
@@ -1358,7 +1358,7 @@ fn hostile_corpus_is_refused_without_touching_anything_outside() {
             names(&destination)
         );
         assert_eq!(
-            names(sandbox.path()),
+            names(scratch.path()),
             BTreeSet::from(["dest".to_owned(), "witness".to_owned()]),
             "{}",
             case.label
@@ -1380,8 +1380,8 @@ fn hostile_corpus_is_refused_without_touching_anything_outside() {
 
 #[test]
 fn a_traversal_entry_never_creates_its_target() {
-    let sandbox = TestDirectory::new("traversal");
-    let destination = sandbox.join("dest");
+    let scratch = TestDirectory::new("traversal");
+    let destination = scratch.join("dest");
 
     fs::create_dir(&destination).unwrap();
 
@@ -1389,7 +1389,7 @@ fn a_traversal_entry_never_creates_its_target() {
 
     extract_archive(Cursor::new(bytes), &destination, &LIMITS).unwrap_err();
 
-    assert!(!sandbox.join("escaped.txt").exists());
+    assert!(!scratch.join("escaped.txt").exists());
 }
 
 #[test]
@@ -1423,15 +1423,15 @@ fn extraction_refuses_a_non_empty_destination_and_leaves_it_alone() {
 
 #[test]
 fn extraction_refuses_a_symlinked_destination() {
-    let sandbox = TestDirectory::new("symlink-destination");
+    let scratch = TestDirectory::new("symlink-destination");
 
-    fs::create_dir(sandbox.join("real")).unwrap();
-    symlink(sandbox.join("real"), sandbox.join("alias")).unwrap();
+    fs::create_dir(scratch.join("real")).unwrap();
+    symlink(scratch.join("real"), scratch.join("alias")).unwrap();
 
-    let error = extract_bytes(&archive_of(&[]), &sandbox.join("alias")).unwrap_err();
+    let error = extract_bytes(&archive_of(&[]), &scratch.join("alias")).unwrap_err();
 
     assert!(matches!(error, TreeIdentityError::UnsafeRoot { .. }));
-    assert!(names(&sandbox.join("real")).is_empty());
+    assert!(names(&scratch.join("real")).is_empty());
 }
 
 #[test]

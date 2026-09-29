@@ -1,4 +1,4 @@
-//! Parser, projection, query, and policy contracts migrated with the source engine.
+//! Parser, projection, query, and policy contracts of the source engine.
 
 use std::fs;
 use std::num::NonZeroUsize;

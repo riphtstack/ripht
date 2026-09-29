@@ -45,7 +45,7 @@ pub use store::{
 };
 
 const PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 2;
-const LEGACY_PUBLICATION_INTENT_SCHEMA_VERSION: u32 = 1;
+const IMPLICIT_ACTIVATE_INTENT_SCHEMA_VERSION: u32 = 1;
 const CURRENT_POINTER: &str = "current";
 const GENERATIONS_DIRECTORY: &str = "generations";
 const LOCK_FILE: &str = ".publication.lock";
@@ -1291,11 +1291,11 @@ impl Drop for RuntimeGenerationStage {
 
 /// The durable record of one publication or selection.
 ///
-/// Schema 2 adds `activate`, which is `false` for a publication that leaves
-/// `current` untouched. Schema 1 intents are still accepted and read as
-/// activating, because that was the only kind schema 1 could express; the field
-/// must be absent in a schema 1 intent and present in a schema 2 intent. Any other
-/// schema is refused as a retained transaction.
+/// Schema 2 carries `activate`, which is `false` for a publication that leaves
+/// `current` untouched. A schema 1 intent has no `activate` field and is read as
+/// activating, the only kind schema 1 expresses; the field must be absent in a
+/// schema 1 intent and present in a schema 2 intent. Any other schema is refused
+/// as a retained transaction.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct PublicationIntent {
@@ -1578,7 +1578,7 @@ fn read_intent(
     })?;
 
     let schema_matches_fields = match intent.schema_version {
-        LEGACY_PUBLICATION_INTENT_SCHEMA_VERSION => intent.activate.is_none(),
+        IMPLICIT_ACTIVATE_INTENT_SCHEMA_VERSION => intent.activate.is_none(),
         PUBLICATION_INTENT_SCHEMA_VERSION => intent.activate.is_some(),
         _ => false,
     };

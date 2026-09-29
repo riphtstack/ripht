@@ -834,7 +834,7 @@ fn a_transaction_with_a_torn_intent_or_extra_content_is_still_retained() {
 }
 
 #[test]
-fn schema_one_intents_are_still_recovered_as_activating() {
+fn schema_one_intents_are_recovered_as_activating() {
     let scratch = TestDirectory::new("schema-one");
     let root = scratch.path().join("store");
 
@@ -842,12 +842,12 @@ fn schema_one_intents_are_still_recovered_as_activating() {
 
     let staged = scratch.path().join("staged");
 
-    write_runtime(&staged, "legacy");
+    write_runtime(&staged, "schema-one");
 
     let generation = id(&canonical_digest(&staged));
     let transaction = write_transaction(
         &root,
-        ".txn-legacy",
+        ".txn-schema-one",
         serde_json::json!({
             "schema_version": 1,
             "generation": generation.as_str(),

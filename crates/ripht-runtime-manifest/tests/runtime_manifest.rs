@@ -195,9 +195,7 @@ fn prefix_messages_name_the_fallbacks_and_the_prefix_contract() {
     assert!(message.contains("~/.local/php"));
     assert!(message.contains("/usr/local"));
     assert!(message.contains("Getting a PHP prefix"));
-    // What a prefix must carry, not who built it. The message used to say a
-    // hand-built prefix "does not satisfy this contract", which stopped being
-    // true once the directives became derivable.
+    // The message names what a prefix must carry, not who built it.
     assert!(message.contains("bin/php-config"));
     assert!(message.contains("lib/libphp.a"));
 
@@ -486,9 +484,9 @@ fn linux_accepts_only_the_canonical_plan_name() {
     };
     assert_eq!(staged.path(), current);
 
-    let legacy = prefix.join("lib").join("consumer-link-plan.json");
-    fs::rename(&current, &legacy).expect("legacy plan name");
-    let error = link_plan_input(&prefix, "linux").expect_err("legacy name must be refused");
+    let noncanonical = prefix.join("lib").join("other-link-plan.json");
+    fs::rename(&current, &noncanonical).expect("noncanonical plan name");
+    let error = link_plan_input(&prefix, "linux").expect_err("noncanonical name must be refused");
     assert!(
         error.contains(LINK_PLAN),
         "refusal should name the canonical plan: {error}"
@@ -549,14 +547,14 @@ fn prefix_validation_requires_usable_headers() {
     // A staged plan is authoritative. Selection validates it before accepting
     // the prefix, so a fallback may continue to a complete generation.
     let plan = prefix.join("lib").join(LINK_PLAN);
-    let mut old_plan: serde_json::Value =
+    let mut schema_three_plan: serde_json::Value =
         serde_json::from_slice(&fs::read(&plan).expect("read plan")).expect("parse plan");
-    old_plan["schema_version"] = 3.into();
+    schema_three_plan["schema_version"] = 3.into();
     fs::write(
         &plan,
-        serde_json::to_vec(&old_plan).expect("encode old plan"),
+        serde_json::to_vec(&schema_three_plan).expect("encode schema-3 plan"),
     )
-    .expect("write old plan");
+    .expect("write schema-3 plan");
     assert!(
         cargo_plan("macos", "aarch64", "", &prefix, &plan).is_err(),
         "a schema-3 plan must be refused when it is read"
@@ -1018,9 +1016,8 @@ fn prefix(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&prefix);
     fs::create_dir_all(prefix.join("lib")).expect("lib");
     write_static_archive(&prefix, &["zend_jit.o", "swoole_stdext.o"]);
-    // Sourced from the contract, never restated. A hardcoded copy here is how
-    // `Zend/zend_observer.h` came to be included by the shim while the contract
-    // did not require it: every fixture kept passing.
+    // Sourced from the contract, never restated, so a fixture prefix carries
+    // exactly the headers the contract requires.
     for header in REQUIRED_PHP_HEADERS {
         let path = prefix.join("include/php").join(header);
         fs::create_dir_all(path.parent().expect("header parent")).expect("header directory");

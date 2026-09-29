@@ -1904,7 +1904,7 @@ mod tests {
         fs::write(second_sdk.path().join("A"), &second_frame).unwrap();
         fs::write(second_sdk.path().join("B"), []).unwrap();
 
-        let old_stream = |first: &[u8], second: &[u8]| {
+        let unframed_stream = |first: &[u8], second: &[u8]| {
             fn append_path(stream: &mut Vec<u8>, path: &Path) {
                 let bytes = path.as_os_str().as_encoded_bytes();
                 stream.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
@@ -1921,8 +1921,8 @@ mod tests {
             stream
         };
         assert_eq!(
-            old_stream(&[], &second_frame),
-            old_stream(&second_frame, &[])
+            unframed_stream(&[], &second_frame),
+            unframed_stream(&second_frame, &[])
         );
         assert_ne!(
             sdk_identity(first_sdk.path()).unwrap(),

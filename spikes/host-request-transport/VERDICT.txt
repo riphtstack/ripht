@@ -1,10 +1,10 @@
-roadmap item host request transport spike verdict
+Host request transport spike verdict
 
 Question: can a PHP native call blocked inside an active worker request send a request to the host and receive the host's reply, without corrupting the response framing, delaying Control frames, or breaking deadline, client-close, or shutdown handling?
 
-Verdict: PASS. The synchronous round trip is the transport roadmap item builds its protocol v7 addition on. Each of the seven PASS conditions was met with no KILL condition observed, and the full suite passed three consecutive runs with the same outcomes.
+Verdict: PASS. The synchronous round trip is the transport protocol v7 builds on. Each of the seven PASS conditions was met with no KILL condition observed, and the full suite passed three consecutive runs with the same outcomes.
 
-Measured on: macOS 26.5.1, arm64 (Apple silicon), rustc 1.96.0, dev profile, PHP 8.5.10 NTS static embed from the Consumer prefix, Ripht commit 25bd23a, PROTOCOL_VERSION 6. Not measured: Linux (the descriptor census has a /proc branch that was never run), Windows (unix-only fixture), release profile, a Swoole-hooked worker.
+Measured on: macOS 26.5.1, arm64 (Apple silicon), rustc 1.96.0, dev profile, PHP 8.5.10 NTS static embed prefix, Ripht commit 25bd23a, PROTOCOL_VERSION 6. Not measured: Linux (the descriptor census has a /proc branch that was never run), Windows (unix-only fixture), release profile, a Swoole-hooked worker.
 
 How the fixture layers on protocol v6 without editing it
 
@@ -29,13 +29,13 @@ Conditions
 6. Engine occupancy unchanged. A native runs under the ordinary inner entry that native::invoke takes, and Call owns that entry until the handler returns, so the wait cannot release it early: occupancy is InRipht (engine thread, depth 2) for the whole round trip. A probe thread trying to enter from another thread during a 150 ms wait: outer entry (RiphtSapi::try_instance) wrong_thread in 1-2 us, inner entry (native::invoke with a null call frame) refused. The control run, engine thread inside PHP userland (usleep), gives outer wrong_thread and inner admitted, which is the InPhp state. So the wait adds no state and bypasses none; other threads are refused immediately, never blocked, and the engine is usable again the moment the native returns (next call and next request worked in every case). PHP still runs on one thread. This is the reading of condition 6 the verdict relies on: the wait does hold the native's own inner entry, and holding it does not block Control delivery, which is the KILL condition's actual test. A reviewer who reads condition 6 as forbidding any hold across a round trip should treat this line as the open question.
 7. Panic containment. native::invoke contained each of four panics, and PHP saw outcome "panic" and finished its script (php_success true) every time: before the request frame is written; while holding the mailbox lock (the lock is poisoned and the next call still works); after the frame is written but before the wait (a late host reply for that call id was then sent together with a real reply for the next call, and the next call received only the real one); after the wait ended. A panic in the demux thread, the reply reader, ends a blocked wait with outcome shutdown through a close-on-drop guard, and the request completes.
 
-Consequences roadmap item must design for (measured, not failures)
+Consequences a protocol v7 design must handle (measured, not failures)
 
 - The blocked native holds the engine thread. While waiting, no other coroutine or thread can run engine code, and a host that needs the worker to keep serving while a request waits cannot use this transport. Host requests must be short; the per-call timeout is the bound.
 - PHP's max_execution_time keeps counting during the wait: with ini max_execution_time=1 and a 2.5 s wait, the native returned at 2.5 s and PHP then raised "Maximum execution time of 1 second exceeded" (exit_status 255, php_success false); the response and RequestDone still completed. A native wait should be clamped to the request's remaining execution time.
 - The reply path has no answer to a host that stops draining the response pipe: a native write blocks like any sink write would. Not tested; the host must read frames independently of anything it writes.
 
-What a production protocol v7 must add (F7.2c)
+What a production protocol v7 must add
 
 - PROTOCOL_VERSION 7 and WORKER_TOKEN worker-v7, with WorkerReady::validate refusing protocol 6.
 - WorkerResponseFrame::HostRequest { request_id, identity, call_id, request } (worker to host), with arms in kind(), request_id(), identity(). The host's ResponseSequence::accept (crates/ripht-host/src/worker.rs) needs an arm accepting it in AwaitingHead, Streaming, ResponseEnded, and ResponseAborted that leaves the phase unchanged, as Trace does; the host response mapping (crates/ripht-host/src/host.rs, from_frame) needs the matching case.

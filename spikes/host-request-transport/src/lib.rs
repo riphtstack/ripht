@@ -1,11 +1,11 @@
-//! roadmap item spike: can a PHP native call blocked inside an active worker
+//! Spike: can a PHP native call blocked inside an active worker
 //! request send a request to the host and receive the host's reply, without
 //! corrupting the response framing, delaying `Control` frames, or breaking
 //! deadline, client-close, or shutdown handling?
 //!
-//! PASS needs all seven conditions in the work order; any one KILL condition
-//! ends the synchronous design. The verdict and its measurements live in
-//! `VERDICT.txt` beside this crate.
+//! PASS needs all seven conditions; any one KILL condition ends the
+//! synchronous design. The conditions, the verdict, and its measurements live
+//! in `VERDICT.txt` beside this crate.
 //!
 //! # How the fixture layers on protocol v6 without editing it
 //!

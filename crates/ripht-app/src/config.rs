@@ -134,7 +134,7 @@ pub struct ConfigOverrides {
     pub public: Option<PathBuf>,
     /// Application-root-relative front controller.
     pub front_controller: Option<PathBuf>,
-    /// Public-root-relative script, used by the existing CLI flag.
+    /// Public-root-relative script, set by the `--entry-script` CLI flag.
     pub entry_script: Option<PathBuf>,
     /// Runtime bundle directory, relative to the invocation directory when not absolute.
     pub runtime_store: Option<PathBuf>,

@@ -41,10 +41,9 @@ pub const LINUX_REQUIRED_LINK_DIRECTIVES: [&str; 5] = [
 /// Headers a prefix must ship for this crate to build against it.
 ///
 /// Exported because consumers validate prefixes too — `ripht-host` checks a
-/// runtime generation before spawning workers against it. A second copy of
-/// this list is how the shim came to include `Zend/zend_observer.h` while the
-/// contract did not require it, and how a host could accept a prefix its own
-/// SAPI dependency rejects. There is one list.
+/// runtime generation before spawning workers against it. One list keeps the
+/// shim's includes and every host's check in agreement, so a host never accepts
+/// a prefix its own SAPI dependency rejects.
 pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
     "main/SAPI.h",
     "main/php.h",
@@ -84,8 +83,7 @@ struct LinkPlan {
 /// prefix built from a different php-src, or from a tree whose patches
 /// silently stopped applying, is indistinguishable from a correct one.
 ///
-/// Optional because prefixes produced before this field existed remain
-/// loadable. It becomes required when every producer emits it.
+/// Optional: a plan without it still loads.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LinkPlanSourceInputs {

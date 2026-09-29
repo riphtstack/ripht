@@ -1,4 +1,4 @@
-//! What protocol v6 does today with a frame it does not know.
+//! What protocol v6 does with a frame it does not know.
 //!
 //! These cases need no PHP. They pin the reason the spike layers its frames
 //! through a demux instead of writing them straight onto the production

@@ -2,9 +2,8 @@
 //!
 //! A prefix carries everything the plan describes: `bin/php-config` reports the
 //! libraries PHP was linked against, `lib/` holds the archives, and the target
-//! is Cargo's own. Nothing here is guessed — the rules below were derived by
-//! diffing generated output against a plan produced by an external tool, and
-//! they reproduce it directive for directive, in order.
+//! is Cargo's own. The rules below reproduce the canonical staged plan
+//! directive for directive, in order.
 //!
 //! # The rules
 //!

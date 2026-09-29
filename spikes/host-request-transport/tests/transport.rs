@@ -1,4 +1,4 @@
-//! The seven PASS conditions from the roadmap item work order, one fixture each,
+//! The seven PASS conditions from `VERDICT.txt`, one fixture each,
 //! against a real worker process running the real PHP engine.
 //!
 //! Every case prints its measured numbers on stderr (run with `--nocapture`);

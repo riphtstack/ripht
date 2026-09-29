@@ -1,7 +1,7 @@
 //! The publisher-backed operations of [`RuntimeStore`](super::store::RuntimeStore):
 //! installation and selection.
 //!
-//! Both run the existing publisher and its transaction machinery. The store
+//! Both run the generation publisher and its transaction machinery. The store
 //! supplies the validator: the caller's structural check followed by the
 //! canonical tree digest, which becomes the generation id.
 //!
