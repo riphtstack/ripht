@@ -6,7 +6,9 @@ declare(strict_types=1);
  * Every `ripht_*` native registers with the argument shape CONTRACT.md states.
  * ReflectionFunction reads the registered arginfo exactly as Zend does, so this catches a
  * wrong row-0 required count or a parameter-name slip no Rust-side accessor can see. The table below is a LITERAL transcription of CONTRACT.md — the second, independent
- * statement of the contract — never derived from the Rust registration.
+ * statement of the contract — never derived from the Rust registration. The PHPStan stub
+ * (`stubs/ripht-natives.php`) is held to the same live registration by name, count and
+ * required count.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   bin/ripht run tests/native_registration.php
@@ -88,6 +90,126 @@ foreach ($contract as $name => [$required, $params]) {
         $actual = $parameter->isOptional() ? 'optional' : 'required';
         $assert($actual === $label, "{$name}: parameter " . ($position + 1) . " \${$parameter->getName()} is {$label}, got {$actual}");
     }
+}
+
+/**
+ * The PHPStan stub is the only source of each native's return shape, so it is checked against
+ * the live registration rather than generated from it. A token scan reads every `ripht_*`
+ * declaration's parameter names and which ones carry a default; the stub file is never loaded.
+ * The required count follows Zend's rule: every parameter up to the last one without a default.
+ *
+ * @return array<string, array{names: list<string>, required: int}>
+ */
+$stubSignatures = static function (string $path) use (&$failures): array {
+    $source = file_get_contents($path);
+    if ($source === false) {
+        $failures[] = "stub: cannot read {$path}";
+
+        return [];
+    }
+
+    $tokens = array_values(array_filter(
+        token_get_all($source),
+        static fn (array|string $token): bool => !is_array($token)
+            || !in_array($token[0], [T_WHITESPACE, T_COMMENT, T_DOC_COMMENT], true),
+    ));
+    $signatures = [];
+
+    foreach ($tokens as $index => $token) {
+        $nameToken = $tokens[$index + 1] ?? null;
+        if (!is_array($token) || $token[0] !== T_FUNCTION || !is_array($nameToken) || $nameToken[0] !== T_STRING) {
+            continue;
+        }
+
+        $name = $nameToken[1];
+        if (!str_starts_with($name, 'ripht_')) {
+            continue;
+        }
+
+        $depth = 0;
+        $names = [];
+        $defaults = [];
+        for ($cursor = $index + 2; isset($tokens[$cursor]); $cursor++) {
+            $current = $tokens[$cursor];
+            if ($current === '(') {
+                $depth++;
+            } elseif ($current === ')' && --$depth === 0) {
+                break;
+            } elseif ($depth === 1 && is_array($current) && $current[0] === T_VARIABLE) {
+                $names[] = substr($current[1], 1);
+                $defaults[] = false;
+            } elseif ($depth === 1 && $current === '=' && $defaults !== []) {
+                $defaults[array_key_last($defaults)] = true;
+            }
+        }
+
+        $lastRequired = array_search(false, array_reverse($defaults, true), true);
+        if (isset($signatures[$name])) {
+            $failures[] = "stub: {$name} is declared twice";
+        }
+        $signatures[$name] = [
+            'names' => $names,
+            'required' => $lastRequired === false ? 0 : $lastRequired + 1,
+        ];
+    }
+
+    return $signatures;
+};
+
+/**
+ * The six `ripht_reactor_*` process-events natives are registered but not consumed from PHP, so
+ * the stub leaves them out (CONTRACT.md, "Stub lockstep"). Every other live native has a stub.
+ */
+$unstubbed = [
+    'ripht_reactor_wait',
+    'ripht_reactor_watch',
+    'ripht_reactor_unwatch',
+    'ripht_reactor_notify',
+    'ripht_reactor_consume_work',
+    'ripht_reactor_close',
+];
+$stub = $stubSignatures(dirname(__DIR__) . '/stubs/ripht-natives.php');
+$live = array_values(array_filter(
+    get_defined_functions()['internal'],
+    static fn (string $function): bool => str_starts_with($function, 'ripht_'),
+));
+
+$assert(count($stub) === count($contract) - count($unstubbed), 'the stub declares ' . (count($contract) - count($unstubbed)) . ' natives, got ' . count($stub));
+
+foreach ($stub as $name => ['names' => $names, 'required' => $required]) {
+    if (in_array($name, $unstubbed, true)) {
+        $failures[] = "stub: {$name} is a process-events native and stays out of the stub";
+
+        continue;
+    }
+
+    if (!function_exists($name)) {
+        $failures[] = "stub: {$name} has no live native";
+
+        continue;
+    }
+
+    $reflection = new ReflectionFunction($name);
+    $liveNames = array_map(
+        static fn (ReflectionParameter $parameter): string => $parameter->getName(),
+        $reflection->getParameters(),
+    );
+    $liveCount = $reflection->getNumberOfParameters();
+    $liveRequired = $reflection->getNumberOfRequiredParameters();
+
+    $assert(
+        $names === $liveNames,
+        "stub: {$name} parameter names [" . implode(', ', $names) . '], live [' . implode(', ', $liveNames) . ']',
+    );
+    $assert(count($names) === $liveCount, "stub: {$name} parameter count " . count($names) . ", live {$liveCount}");
+    $assert($required === $liveRequired, "stub: {$name} required count {$required}, live {$liveRequired}");
+}
+
+foreach ($live as $name) {
+    $assert(
+        isset($stub[$name]) || in_array($name, $unstubbed, true),
+        "stub: live native {$name} has no stub",
+    );
 }
 
 echo json_encode([
