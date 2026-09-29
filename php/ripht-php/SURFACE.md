@@ -30,7 +30,8 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   that reaches `$main` is rethrown as `Ripht\Runtime\CancelSignal`, carrying its `CancelCause` (`->cause`)
   and optional `->detail`. A child spawned but not yet started when the tree is cancelled settles
   `Cancelled` without running its body, so it registers no `onReap` (as in `parallel`). The await is
-  cooperative: a child that never parks (a CPU loop) holds it, and nothing forces it to exit. A
+  cooperative: a child that never parks (a CPU loop) holds it; under `ripht run` a second signal or 2 s
+  after the first forces the process to exit (CONTRACT.md § signals). A
   deterministic construction (virtual time + controllable ordering) exists for reproducible tests.
 - **Signals.** A non-deterministic `Runtime::run` opens the host's `signals` duplex endpoint when the
   host registers it (`Native\Duplex::tryOpen('signals')`; the test host and hosts without it return
@@ -42,7 +43,9 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   `$main` starts is delivered to the loop rather than forcing the exit; a run without the endpoint
   never waits. A deterministic Runtime never subscribes. Signals reach the loop only
   when it waits: fibers that keep each other ready without parking, or a CPU loop, see the cancel at
-  their next park.
+  their next park. Once a signal is observed, `ripht run` exits by that signal whatever PHP returns; a
+  script that wants its own exit code on SIGTERM installs `pcntl_signal`, which owns the signal from then
+  on (the last handler installed wins).
 - `Scheduler::watchSignals(int $handle, \Closure(CancelCause): void $onSignal)` ·
   `unwatchSignals()` · `isWatchingSignals(): bool` — the daemon watch `Runtime::run` installs. One
   per scheduler (a second throws `LogicException`); it owns the handle (unwatch and end of stream
@@ -357,6 +360,11 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   side shuts, inbound keeps flowing until the endpoint's EOF, and the caller parks until teardown. It
   throws `ReactorFault('duplex_finish_timeout')` when the bound expires (the channel is closed), and on
   an already-closed channel it returns at once; a refused half-close closes the channel and is rethrown.
+  `flush(float $timeoutSeconds = 2.0)` parks until every accepted outbound byte is written, then returns
+  with the channel open; with nothing pending it returns at once (closed channel included). It throws
+  `ReactorFault('duplex_flush_timeout')` at the bound (the channel stays open) and
+  `ReactorFault('duplex_closed')` when the channel is closed, or tears down, with that output unwritten; a
+  cancel on the caller's scope propagates; from the channel's own inbound handler it throws `LogicException`.
   A cancel or deadline on the caller's scope or on the channel's owning scope closes gracefully: pending
   output is dropped, the write side shuts, and the endpoint's EOF is awaited for at most 1.5 s in a scope
   the cancellation cannot reach; then the channel tears down and the original cancellation propagates
@@ -371,7 +379,8 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   EOF). Resilience to a bad frame is the consumer handler's job: recover inside it, let only
   unrecoverable state escape.
 - `Duplex` and `Net` may throw `Ripht\Native\ReactorFault` — a host/infrastructure refusal (e.g.
-  `duplex_open: unknown_endpoint`, `inbound_overflow`, `duplex_finish_timeout`). Supervision maps it to a `HostFault` completion,
+  `duplex_open: unknown_endpoint`, `inbound_overflow`, `duplex_finish_timeout`, `duplex_flush_timeout`,
+  `duplex_closed`). Supervision maps it to a `HostFault` completion,
   never a unit-body `Threw`; a caller outside supervision may catch it.
 
 ## Testing

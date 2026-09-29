@@ -79,10 +79,11 @@ work over stdin/stdout/stderr non-blocking and backpressured — the same treatm
   through the handle. (3) Adoption is undone by the floor's reset, not by closing the handle: the first
   adoption of each std fd records its original `F_GETFL` flags (`floor/reactor.rs:157-174`), and the reset
   puts them back (`:136`, `:142-153`) — at `EngineProcess` shutdown, when a fork child's boot PHP returns,
-  and at every serve request end. **Limitation:** a process killed by a signal skips the reset, so the
-  shared description (a terminal, a parent's pipe) stays non-blocking. That includes a fork child's normal
-  exit, a self-`SIGKILL` after the reply is flushed (`src/Runtime/ForkChild.php:53`): a fork child that
-  adopts its inherited stdout or stderr leaves that description, shared with its parent, non-blocking.
+  and at every serve request end. Under `ripht run`, SIGINT and SIGTERM restore the flags on both exit
+  paths (§ signals). **Limitation:** a process ended by any other signal skips the reset, so the shared
+  description (a terminal, a parent's pipe) stays non-blocking. That includes a fork child's normal exit,
+  a self-`SIGKILL` after the reply is flushed (`src/Runtime/ForkChild.php:53`): a fork child that adopts
+  its inherited stdout or stderr leaves that description, shared with its parent, non-blocking.
 
 **Binding note — application stdout ≠ transport stdout (the one place std streaming can silently corrupt
 the transport):** **`Std::out()` MUST bind to the worker's PRIVATE application-stdout fd, NEVER the v7
@@ -379,6 +380,49 @@ the mechanism against the test host's `echo` endpoint.
   bound expiry, cancellation, and a refused emit. A second `finish` while one is waiting throws
   `LogicException`. A refused half-close (`fd_shutdown_write: …`) closes the channel and `finish`
   rethrows it.
+- **Flush.** `Duplex::flush(float $timeoutSeconds = 2.0)` parks the caller until every outbound byte
+  accepted so far is on the socket, then returns with the channel open. With nothing pending (empty
+  slot/FIFO, no partly written frame) it returns at once on any channel, closed or not. Otherwise the
+  caller parks (`Scheduler::parkBlocked`) as a flush waiter and the loop resumes every waiter on the
+  turn its last pending byte is written; under coalesce-latest a later emit replaces the slot and the
+  wait covers the replacement. **Bound:** a timer fiber per flush on the owning scope resumes that
+  waiter with `ReactorFault('duplex_flush_timeout')`; the channel stays open and its output stays queued.
+  With output unwritten on a closed channel, or when the channel tears down (close, the endpoint's EOF,
+  or a cancellation's drain, which drops pending output) before it is written, `flush` throws
+  `ReactorFault('duplex_closed')`. A cancel on the caller's scope propagates as its `CancelSignal`. A
+  flush from the channel's own inbound handler throws `LogicException`: that handler runs on the only
+  fiber that writes. No new native.
+
+## signals (`ripht run`)
+
+- **Observation.** `ripht run` calls `EngineProcess::observe_signals()` after the engine starts
+  (`crates/ripht-cli/src/run.rs`); nothing else does, so `ripht serve` and its workers keep the default
+  dispositions. One `sigaction` handler covers SIGINT and SIGTERM
+  (`crates/ripht/src/extension/floor/signals.rs`). It records the first signal and writes one byte per
+  delivery to a close-on-exec self-pipe; a watcher thread does the rest. No signal mask changes and no
+  signal is ignored, so a process the script starts with `exec`/`proc_open` gets the default actions; a
+  `pcntl_fork` child that shares the handler takes the default action itself.
+- **The `signals` endpoint.** The `ripht` binary registers it (`crates/ripht-cli/src/engine.rs`); only
+  `ripht run` observes signals. A subscriber first receives `{"kind":"subscribed"}`, then
+  `{"kind":"signal","signal":"interrupt"|"terminate"}` for the first signal. Where no watcher runs (a
+  serve worker, a fork child, a process spawned by `ripht_process_run`), and when the script owns both
+  signals, the endpoint ends the stream at once and PHP runs without signals.
+- **A script's own handler wins.** `pcntl_signal` installs the last handler for its signal and Ripht no
+  longer observes that signal. The endpoint reads both dispositions when PHP subscribes: when the script
+  already owns both it ends the subscription; when it owns one, only the other is ever framed. A
+  `pcntl_signal` installed later replaces Ripht's handler from then on.
+- **Cooperative exit.** The first signal with a subscriber is framed to PHP, which cancels the root
+  (`CancelCause::Interrupt|Terminate`; SURFACE § `Runtime::run`); open duplexes drain for at most 1.5 s
+  (§ duplex) inside that. When the run ends, the process exits by the signal: the handler is reset to
+  the default action and the signal re-raised after `EngineProcess` drops, so a shell sees 130 or 143
+  whatever PHP returned.
+- **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
+  script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
+  the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins
+  duplex handlers for up to 500 ms, restores the standard descriptors' flags (again after the join, for
+  an adoption made meanwhile), writes one line to stderr, and re-raises the signal. PHP shutdown
+  functions, destructors, and output buffers do not run on this path, and fork children are not killed.
+  Worst case ≈ 2.6 s from the first signal.
 
 ## Operation fingerprint (`ripht_fingerprint_*`)
 
