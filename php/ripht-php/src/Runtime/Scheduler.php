@@ -6,6 +6,7 @@ namespace Ripht\Runtime;
 
 use Ripht\Clock;
 use Ripht\Native\Reactor;
+use Ripht\Native\ReactorFault;
 use Ripht\Outcome\CancelCause;
 
 /**
@@ -24,6 +25,9 @@ use Ripht\Outcome\CancelCause;
  */
 final class Scheduler
 {
+    /** The largest single read from the signal handle; a signal frame is a few dozen bytes. */
+    private const int SIGNAL_READ = 4096;
+
     /** @var list<array{0: \Fiber<mixed, mixed, mixed, mixed>, 1: mixed}> fibers ready to start/resume with a value */
     private array $ready = [];
 
@@ -62,6 +66,17 @@ final class Scheduler
      */
     private \SplObjectStorage $contexts;
 
+    /**
+     * The daemon signal watch: a readable handle carrying length-prefixed signal frames,
+     * the callback each observed cause is handed to, and the bytes of a partial frame.
+     * It is armed readable once and stays armed (the reactor is level-triggered). It is
+     * not a park: {@see parkedCount} excludes it, so it never keeps {@see run} alive, and
+     * {@see wakeCancelled} never touches it.
+     *
+     * @var array{handle: int, onSignal: \Closure(CancelCause): void, buffer: string}|null
+     */
+    private ?array $signalWatch = null;
+
     private int $virtualNs = 0;
 
     private readonly Reactor $reactor;
@@ -80,6 +95,8 @@ final class Scheduler
     /**
      * Bind a fiber to the context it runs under (for cancellation targeting).
      *
+     * @internal
+     *
      * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
      */
     public function bindContext(\Fiber $fiber, Context $context): void
@@ -87,7 +104,13 @@ final class Scheduler
         $this->contexts[$fiber] = $context;
     }
 
-    /** @param \Fiber<mixed, mixed, mixed, mixed> $fiber */
+    /**
+     * Drop a fiber's context binding once it finishes.
+     *
+     * @internal
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
     public function unbindContext(\Fiber $fiber): void
     {
         unset($this->contexts[$fiber]);
@@ -97,6 +120,8 @@ final class Scheduler
      * The context a fiber is bound to, or null when it is unbound. A fiber that rebinds
      * itself for a while (to wait out a bounded exchange its own cancellation must not cut
      * short) reads its binding here first and restores it afterwards.
+     *
+     * @internal
      *
      * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
      */
@@ -341,6 +366,54 @@ final class Scheduler
         $this->reactor->shutdownWrite($handle);
     }
 
+    /**
+     * Watch `$handle` for signal frames, handing `$onSignal` the cause of each one. The
+     * watch owns the handle from here: {@see unwatchSignals} and an end of stream both
+     * close it. Each frame is the length-prefixed JSON `{"kind":"signal","signal":…}` with
+     * `interrupt` or `terminate`; any other body is ignored, and an oversized length
+     * prefix ends the watch. `$onSignal` runs on the scheduler loop, outside every fiber,
+     * so it records the cause (a `cancelWith`) and returns; the cancel releases the
+     * parked fibers on the loop's next turn.
+     *
+     * While the watch is live the loop never sleeps blindly: a wait with only timers or
+     * deadlines parked polls the reactor bounded by the soonest of them, so a frame wakes
+     * it at once. A loop with nothing but blocked fibers still settles as a deadlock; it
+     * first reads any frame already waiting, so a pending signal wins over the fault.
+     *
+     * @param \Closure(CancelCause): void $onSignal
+     */
+    public function watchSignals(int $handle, \Closure $onSignal): void
+    {
+        if ($this->signalWatch !== null) {
+            throw new \LogicException('a signal watch is already live on this scheduler');
+        }
+        try {
+            $this->reactor->arm($handle, true, false);
+        } catch (ReactorFault $fault) {
+            $this->reactor->close($handle);
+
+            throw $fault;
+        }
+        $this->signalWatch = ['handle' => $handle, 'onSignal' => $onSignal, 'buffer' => ''];
+    }
+
+    /** End the signal watch and close its handle; a no-op when no watch is live. */
+    public function unwatchSignals(): void
+    {
+        if ($this->signalWatch === null) {
+            return;
+        }
+        $handle = $this->signalWatch['handle'];
+        $this->signalWatch = null;
+        $this->reactor->close($handle);
+    }
+
+    /** Whether a signal watch is live on this scheduler. */
+    public function isWatchingSignals(): bool
+    {
+        return $this->signalWatch !== null;
+    }
+
     /** Drive fibers to completion. Call once from the main context. */
     public function run(): void
     {
@@ -372,7 +445,9 @@ final class Scheduler
      * woke, return and let the loop run them. (2) Otherwise block until the soonest
      * wake — a timer due OR a parked context's deadline — bounding the poller so a
      * deadline on an fd-parked fiber still fires. Deadlines that elapse during the
-     * wait are caught by step (1) on the next turn.
+     * wait are caught by step (1) on the next turn. A live signal watch joins every
+     * reactor wait, and turns a timer-only wait into one, so a signal frame ends the
+     * wait at once.
      */
     private function waitForEvents(): void
     {
@@ -381,11 +456,18 @@ final class Scheduler
         }
 
         $wake = $this->nextWakeNs();
+        $signalWait = $this->signalWatch !== null && !$this->deterministic && $wake !== null;
 
-        if ($this->fdParks !== []) {
+        if ($this->fdParks !== [] || $signalWait) {
             $timeoutNs = $wake === null ? null : max(0, $wake - $this->now());
             foreach ($this->reactor->poll($timeoutNs) as $event) {
                 $handle = $event['handle'];
+                if ($this->signalWatch !== null && $handle === $this->signalWatch['handle']) {
+                    if ($event['readable']) {
+                        $this->serviceSignalWatch();
+                    }
+                    continue;
+                }
                 if (!isset($this->fdParks[$handle])) {
                     continue;
                 }
@@ -415,16 +497,13 @@ final class Scheduler
          */
         if ($wake !== null) {
             if ($this->deterministic) {
+                $this->pollSignalWatchNow();
                 $this->virtualNs = $wake;
             } else {
                 /**
                  * A blind `usleep` bounded by the soonest timer/deadline. Correct
-                 * because this branch is reached only with no fd parked, and the loop
-                 * consumes no process-events (signal / child-exit / cross-fork
-                 * notify), so nothing can interrupt the wait. A loop that reacts to
-                 * process-events needs a bounded reactor wait here instead (a zero-fd
-                 * `poll(timeout)` or the reserved `ripht_reactor_wait` unified-wait
-                 * native), so one kernel wait handles the timeout OR a lifecycle event.
+                 * because this branch is reached only with no fd parked and no signal
+                 * watch live, so nothing the loop consumes can end the wait early.
                  */
                 $waitUs = intdiv($wake - $this->now(), 1_000);
                 if ($waitUs > 0) {
@@ -439,11 +518,80 @@ final class Scheduler
         /**
          * Nothing ready, no timer, no fd, no deadline anywhere — only blocked fibers
          * that nothing can ever wake. That is a deadlock; fault them all so the tree
-         * drains through the normal HostFault teardown instead of hanging.
+         * drains through the normal HostFault teardown instead of hanging. A signal
+         * watch does not make it wakeable: waiting on it would turn the deadlock into a
+         * hang only a signal ends. A frame already waiting on it is read first, so a
+         * signal delivered before the deadlock releases the fibers with its cause.
          */
         if ($this->blocked->count() > 0) {
+            $this->pollSignalWatchNow();
+            if ($this->wakeCancelled()) {
+                return;
+            }
             $this->faultDeadlocked();
         }
+    }
+
+    /** Read a signal frame already waiting on the watch, without blocking. */
+    private function pollSignalWatchNow(): void
+    {
+        if ($this->signalWatch === null) {
+            return;
+        }
+        foreach ($this->reactor->poll(0) as $event) {
+            if ($this->signalWatch !== null && $event['handle'] === $this->signalWatch['handle'] && $event['readable']) {
+                $this->serviceSignalWatch();
+            }
+        }
+    }
+
+    /**
+     * Read what the signal handle has ready and hand each complete signal frame's cause to
+     * the watch callback. An end of stream, or a length prefix no frame can have, ends the
+     * watch and closes the handle.
+     */
+    private function serviceSignalWatch(): void
+    {
+        if ($this->signalWatch === null) {
+            return;
+        }
+        $chunk = $this->reactor->read($this->signalWatch['handle'], self::SIGNAL_READ);
+        if ($chunk === '') {
+            $this->unwatchSignals();
+
+            return;
+        }
+        $this->signalWatch['buffer'] .= $chunk;
+        $onSignal = $this->signalWatch['onSignal'];
+        $causes = [];
+        try {
+            while (($body = Frame::tryTake($this->signalWatch['buffer'])) !== null) {
+                $cause = self::signalCause($body);
+                if ($cause !== null) {
+                    $causes[] = $cause;
+                }
+            }
+        } catch (ReactorFault) {
+            $this->unwatchSignals();
+        }
+        foreach ($causes as $cause) {
+            $onSignal($cause);
+        }
+    }
+
+    /** The cause a signal frame body names, or null for any other body. */
+    private static function signalCause(string $body): ?CancelCause
+    {
+        $frame = json_decode($body, true);
+        if (!is_array($frame) || ($frame['kind'] ?? null) !== 'signal') {
+            return null;
+        }
+
+        return match ($frame['signal'] ?? null) {
+            'interrupt' => CancelCause::Interrupt,
+            'terminate' => CancelCause::Terminate,
+            default => null,
+        };
     }
 
     /** Resume every blocked fiber with a `SchedulerFault('deadlock')` (unbreakable cycle). */

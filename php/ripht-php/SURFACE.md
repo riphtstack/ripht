@@ -32,6 +32,21 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   `Cancelled` without running its body, so it registers no `onReap` (as in `parallel`). The await is
   cooperative: a child that never parks (a CPU loop) holds it, and nothing forces it to exit. A
   deterministic construction (virtual time + controllable ordering) exists for reproducible tests.
+- **Signals.** A non-deterministic `Runtime::run` opens the host's `signals` duplex endpoint when the
+  host registers it (`Native\Duplex::tryOpen('signals')`; the test host and hosts without it return
+  `null`, and the loop then runs without signals). The first SIGINT or SIGTERM the host observes
+  cancels the root with `CancelCause::Interrupt` or `CancelCause::Terminate`; every parked fiber
+  releases with that cause (descendants keep it, it never reads as `ParentCancel`), and `run()`
+  rethrows it as `CancelSignal`. A deterministic Runtime never subscribes. Signals reach the loop only
+  when it waits: fibers that keep each other ready without parking, or a CPU loop, see the cancel at
+  their next park.
+- `Scheduler::watchSignals(int $handle, \Closure(CancelCause): void $onSignal)` ·
+  `unwatchSignals()` · `isWatchingSignals(): bool` — the daemon watch `Runtime::run` installs. One
+  per scheduler (a second throws `LogicException`); it owns the handle (unwatch and end of stream
+  close it). It never keeps `run()` alive and is never released by a cancel. While it is live a
+  timer-only wait polls the reactor bounded by the soonest timer or deadline instead of sleeping, so
+  a frame wakes it at once. A wait with only blocked fibers stays a deadlock (`HostFault('deadlock')`);
+  a frame already waiting is read first, so a signal delivered before the deadlock wins.
 - `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
   ?\Closure $onTeardownFault = null, ?string $comprootClass = null, array $configSnapshot = [],
   list<string> $secretKeys = [], ?string $autoloadPath = null)` — the fork and config inputs are covered
@@ -184,7 +199,9 @@ The four variants (match with `instanceof` for variant-specific extras):
 - `Completed(mixed $value)` — success (T). Even a consumer's `Err` returned by the work arrives as
   `Completed($errValue)` — ripht-php doesn't know `Err`; the consumer inspects the value.
 - `Cancelled(CancelCause $cause, ?string $detail)` — supervisor stopped it. `CancelCause` =
-  `Deadline | ParentCancel | SiblingFault | Explicit` (the scheduler knows why).
+  `Deadline | ParentCancel | SiblingFault | Explicit | Interrupt | Terminate` (the scheduler knows
+  why; `Interrupt`/`Terminate` are a SIGINT/SIGTERM delivered through the `signals` endpoint, and
+  cross a fork by name like the rest).
 - `Threw(string $class, string $message, array{crossed_process?, contract_violation?} $provenance, …,
   list<array{file, line, function}> $frames = [])` — the UNIT BODY threw; provenance is raw data for the
   consumer's classifier, and `$frames` are the captured `file:line` backtrace frames taken AT THE CATCH

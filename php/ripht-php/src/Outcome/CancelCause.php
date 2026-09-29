@@ -7,7 +7,9 @@ namespace Ripht\Outcome;
 /**
  * WHY a unit cancelled — the scheduler knows, so it's mechanism, not policy.
  * `SiblingFault` (fault-in-parallel cancelled live siblings) is the one a
- * consumer's supervision trace especially needs to surface.
+ * consumer's supervision trace especially needs to surface. `Interrupt` and
+ * `Terminate` cancel the root when the host observes SIGINT or SIGTERM; like
+ * `SiblingFault` they keep their name down the whole subtree.
  */
 enum CancelCause
 {
@@ -19,4 +21,8 @@ enum CancelCause
     case SiblingFault;
     /** Someone called cancel(). */
     case Explicit;
+    /** The process received SIGINT and the host delivered it to the scheduler. */
+    case Interrupt;
+    /** The process received SIGTERM and the host delivered it to the scheduler. */
+    case Terminate;
 }

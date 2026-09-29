@@ -34,4 +34,25 @@ final class Duplex
 
         return $result['handle'];
     }
+
+    /**
+     * Open `$endpoint` when the host registers it: the handle, or null when the host has
+     * no endpoint by that name (`unknown_endpoint`) or no duplex native at all. Every other
+     * refusal is a {@see ReactorFault}, as in {@see open}.
+     */
+    public function tryOpen(string $endpoint): ?int
+    {
+        if (!function_exists('ripht_duplex_open')) {
+            return null;
+        }
+        $result = ripht_duplex_open($endpoint);
+        if (($result['ok'] ?? false) === true) {
+            return $result['handle'];
+        }
+        if (($result['reason'] ?? null) === 'unknown_endpoint') {
+            return null;
+        }
+
+        throw new ReactorFault('duplex_open: ' . ($result['reason'] ?? 'unknown'));
+    }
 }

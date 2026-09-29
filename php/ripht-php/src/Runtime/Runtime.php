@@ -6,6 +6,8 @@ namespace Ripht\Runtime;
 
 use Ripht\Contract\Comproot;
 use Ripht\Contract\Runtime as RuntimeContract;
+use Ripht\Native\Duplex as NativeDuplex;
+use Ripht\Outcome\CancelCause;
 use Ripht\Registry;
 use Ripht\Unwind;
 
@@ -14,7 +16,8 @@ use Ripht\Unwind;
  * root fiber, drive to completion, return its value. An `Unwind($v)` from `$main`
  * returns `$v`; any other throw from `$main` cancels the tree, awaits and reaps it,
  * then leaves `run()`. `Runtime::deterministic()` gives the virtual-time
- * construction for reproducible tests.
+ * construction for reproducible tests. On a host that registers the `signals`
+ * endpoint, SIGINT and SIGTERM cancel the root with `Interrupt` and `Terminate`.
  *
  * The `Registry`, `onScopeDerived`, and the three fork inputs belong to the Runtime,
  * not to any capability bag: the registry is the process-crossing allowlist the root
@@ -111,7 +114,12 @@ final class Runtime implements RuntimeContract
             }
         });
         $scheduler->enqueue($fiber);
-        $scheduler->run();
+        $this->watchSignals($scheduler, $root);
+        try {
+            $scheduler->run();
+        } finally {
+            $scheduler->unwatchSignals();
+        }
         /**
          * Structured close of the WHOLE tree: once the loop has drained every fiber,
          * reap the root (its own `onReap`) and cascade to the bare scopes `$main`
@@ -125,6 +133,26 @@ final class Runtime implements RuntimeContract
         }
 
         return $result;
+    }
+
+    /**
+     * Subscribe the loop to the host's `signals` endpoint: each SIGINT or SIGTERM the host
+     * observes cancels the root with `Interrupt` or `Terminate`, every parked fiber releases
+     * with that cause, and `run()` rethrows it as a `CancelSignal`. A deterministic Runtime
+     * never subscribes, and a host without the endpoint leaves the loop without signals.
+     */
+    private function watchSignals(Scheduler $scheduler, Context $root): void
+    {
+        if ($this->deterministic) {
+            return;
+        }
+        $handle = new NativeDuplex()->tryOpen('signals');
+        if ($handle === null) {
+            return;
+        }
+        $scheduler->watchSignals($handle, static function (CancelCause $cause) use ($root): void {
+            $root->cancelWith($cause);
+        });
     }
 
     /** Await the children spawned on `$main`'s scope, then those spawned on the root. */

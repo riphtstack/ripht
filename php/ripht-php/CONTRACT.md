@@ -294,6 +294,10 @@ the mechanism against the test host's `echo` endpoint.
   `ripht_net_connect` / `ripht_process_run` returns, operated by the existing `ripht_fd_arm` /
   `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` / `ripht_fd_shutdown_write` / `ripht_fd_close`
   (`ripht_duplex_open` is the only duplex-specific native). Its WAKE is fd-READINESS (the I/O poller).
+- **PHP side:** `Native\Duplex` is the only caller of `ripht_duplex_open`. `open()` raises a refusal as
+  `ReactorFault`; `tryOpen()` maps `unknown_endpoint` (and a missing native) to `null` for an optional
+  endpoint, which is how `Runtime::run` subscribes to `signals` (frames
+  `{"kind":"signal","signal":"interrupt"|"terminate"}`; end of stream ends the watch).
 - **Endpoint registry = a GENERIC `name → handler` map carrying OPAQUE frame bytes.** ripht NEVER
   knows a frame's schema and NEVER names a specific real endpoint — the endpoint set and the frame
   wire are CONSUMER POLICY. The test host (`crates/ripht-php-test-host`) registers a `"echo"` TEST endpoint
@@ -484,8 +488,8 @@ a separate anti-replay layer, not the fingerprint's core job.
 - **Unified wait:** one native returning fd-readiness OR a process/lifecycle event, so a deadline or a
   signal wakes a parked fiber on a single kernel wait (the two families above are separate; ripht-php's
   scheduler composes them). The scheduler's timer-only wait branch (`Scheduler::waitForEvents`) uses a
-  blind `usleep` bounded by the soonest timer/deadline — correct only because the loop consumes no
-  process-events. `runProcess` parks the caller on the fd-readiness reactor (`parkOnReadable` on the child
+  blind `usleep` bounded by the soonest timer/deadline when no signal watch is live; with one live it
+  polls the fd-readiness reactor bounded the same way, so a `signals` duplex frame ends the wait. `runProcess` parks the caller on the fd-readiness reactor (`parkOnReadable` on the child
   socket-end handle) + `pcntl_waitpid`, so it consumes neither the `ripht_reactor_*` process-events natives
   nor requires the conversion. A consumer that DOES park on process-events (e.g. backing the fork handle
   with `ProcessEventWait`, or a bidirectional channel) must convert that branch to a bounded reactor wait.
