@@ -12,6 +12,8 @@ use axum::body::Body;
 use axum::http::{Method, Request};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use http_body_util::BodyExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::advanced::extension::EngineProcess;
 use ripht::advanced::runtime::{RuntimeBundle, RuntimeError, WorkerCommand};
 use ripht::advanced::serve::{
     DynamicRequest, HostRouterConfig, HostRuntime, PhpExecutionReport, PhpRequestPayload,
@@ -27,6 +29,9 @@ use tower::ServiceExt;
 use tracing_subscriber::EnvFilter;
 
 mod composer;
+// Stage 4 of the console lane adds its module line here.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod engine;
 mod run;
 mod runtime;
 
@@ -421,8 +426,39 @@ impl RuntimeAdapter<DynamicRequest> for PhpAdapter {
     }
 }
 
+/// Enters the engine process before anything else: a process spawned by
+/// `ripht_process_run` is this binary, and it boots as a fork child from inside
+/// `EngineProcess::enter` without reaching argument parsing. `process` drops at
+/// the end of `main`, closing every floor handle PHP left open and joining the
+/// duplex handlers before the exit code is returned.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let process = match engine::engine_extensions()
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|registered| EngineProcess::enter(registered).map_err(Box::from))
+    {
+        Ok(process) => process,
+        Err(error) => {
+            eprintln!("error: {error}");
+
+            return ExitCode::from(1);
+        }
+    };
+
+    let code = exit_code(run(Cli::parse(), &process));
+
+    drop(process);
+
+    code
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() -> ExitCode {
+    exit_code(run(Cli::parse()))
+}
+
+fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {
+    match outcome {
         Ok(code) => code,
         Err(error) => {
             if error.downcast_ref::<JsonAlreadyRendered>().is_none()
@@ -435,9 +471,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
+fn run(
+    cli: Cli,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] process: &EngineProcess,
+) -> Result<ExitCode, Box<dyn Error>> {
     let config_file = cli.config;
     match cli.command {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        CommandKind::Run(args) => run::execute(args, config_file.as_deref(), process),
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         CommandKind::Run(args) => run::execute(args, config_file.as_deref()),
         CommandKind::Serve(args) => {
             init_observability(args.log_format, args.log_level.as_deref())?;

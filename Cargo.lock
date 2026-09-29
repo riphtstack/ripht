@@ -1843,6 +1843,7 @@ dependencies = [
  "clap",
  "command-group",
  "http-body-util",
+ "libc",
  "ripht",
  "ripht-php-protocol",
  "serde",

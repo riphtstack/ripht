@@ -8,7 +8,13 @@ use std::process::ExitCode;
 
 use clap::Args;
 use ripht::Engine;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::command::CommandAction;
 use ripht::command::{self, Command, CommandStartup, IniSelection};
 use ripht::execution::FunctionTrace;
 
@@ -28,6 +34,7 @@ pub(super) struct RunArgs {
 pub(super) fn execute(
     args: RunArgs,
     config_file: Option<&Path>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] process: &EngineProcess,
 ) -> Result<ExitCode, Box<dyn Error>> {
     if config_file.is_some() {
         return Err(io::Error::new(
@@ -44,15 +51,39 @@ pub(super) fn execute(
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
     let startup = configure(startup, trace_enabled)?;
-    Engine::configure(startup)?;
-    Engine::start()?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
+        process.start(startup)?;
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Engine::configure(startup)?;
+        Engine::start()?;
+    }
 
     if let Some(trace) = trace {
         Engine::set_trace_patterns(&trace.into_patterns())?;
     }
 
     let working_dir = std::env::current_dir()?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let script = match &action {
+        CommandAction::Script { path, .. } => Some(working_dir.join(path)),
+        _ => None,
+    };
     let prepared = action.prepare(&working_dir)?;
+
+    // `prepare` has confirmed the script exists, so its directory does too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(script) = &script
+        && let Some(boot) = script_fork_boot(script)
+    {
+        process.fork_boot(boot)?;
+    }
+
     let result = prepared.execute_to_stdout()?;
 
     if trace_enabled {
@@ -69,6 +100,23 @@ pub(super) fn execute(
     }
 
     Ok(ExitCode::from(command::exit_code(&result)))
+}
+
+/// The fork boot for a script: the autoload file of the Composer project that
+/// holds it, found from the script's directory upward. A script outside any
+/// Composer project has none, and so does one whose manifest cannot be read or
+/// parsed: the fork boot only matters to a script that forks, so an unreadable
+/// manifest must not stop a script that never does. Without a boot,
+/// `ripht_process_run` refuses `fork_boot_unavailable`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
+    let directory = script.parent()?;
+    let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;
+    let project = parse_composer(&location).ok()?;
+
+    Some(ForkBoot::autoload(
+        project.vendor_directory().join("autoload.php"),
+    ))
 }
 
 fn configure(startup: CommandStartup, trace_enabled: bool) -> Result<SapiConfig, Box<dyn Error>> {

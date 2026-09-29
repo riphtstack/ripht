@@ -78,6 +78,7 @@ ripht = { version = "0.3.0-beta.1", path = "crates/ripht" }
 ripht-app = { version = "0.3.0-beta.1", path = "crates/ripht-app" }
 ripht-host = { version = "0.3.0-beta.1", path = "crates/ripht-host" }
 ripht-terminal = { version = "0.3.0-beta.1", path = "crates/ripht-terminal" }
+ripht-console = { path = "crates/ripht-console" }
 ripht-php-ast = { version = "0.3.0-beta.1", path = "crates/ripht-php-ast" }
 ripht-php-sapi = { version = "0.3.0-beta.1", path = "crates/ripht-php-sapi", default-features = false, features = ["http"] }
 ripht-php-worker = { version = "0.3.0-beta.1", path = "crates/ripht-php-worker" }
