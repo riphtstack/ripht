@@ -1350,12 +1350,12 @@ mod tests {
     }
 
     #[test]
-    fn front_controller_fallback_uses_custom_entry_instead_of_legacy_index() {
+    fn front_controller_fallback_uses_custom_entry_instead_of_default_index() {
         let temp = TempDir::new().expect("tempdir");
         let public = temp.path().join("public");
         fs::create_dir_all(&public).expect("public dir");
         fs::write(public.join("front.php"), "<?php echo 'front';").expect("front");
-        fs::write(public.join("index.php"), "<?php echo 'decoy';").expect("legacy index");
+        fs::write(public.join("index.php"), "<?php echo 'decoy';").expect("default index");
 
         let config = ResolverConfig {
             entry: PathBuf::from("public/front.php"),

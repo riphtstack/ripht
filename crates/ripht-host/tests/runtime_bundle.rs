@@ -220,7 +220,7 @@ fn rejects_a_hard_linked_runtime_artifact() {
 }
 
 #[test]
-fn accepts_the_legacy_php_include_layout() {
+fn accepts_the_top_level_php_include_layout() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
     fs::create_dir_all(temp.path().join("prefix/include")).unwrap();
@@ -422,8 +422,7 @@ fn a_macos_generation_without_a_link_plan_is_accepted() {
     let temp = tempdir().unwrap();
     write_bundle(temp.path());
 
-    // Remove the plan and the digest that attests to it. Neither is a claim
-    // anyone is making any more.
+    // Remove the plan and the digest that attests to it.
     fs::remove_file(temp.path().join("prefix/lib/ripht-link-plan.json")).unwrap();
 
     // A prefix with neither carries no directives and no way to derive them,
@@ -536,9 +535,8 @@ fn a_linux_generation_without_a_link_plan_is_rejected() {
 
 /// A staged plan with no digest behind it is still refused.
 ///
-/// The requirement narrowed rather than vanished: an attestation offered is an
-/// attestation honoured, and a file present with nothing vouching for it is a
-/// half-made claim.
+/// A staged plan is an attestation, and a plan file with no digest vouching
+/// for it attests to nothing.
 #[test]
 fn missing_link_plan_digest_is_rejected() {
     let temp = tempdir().unwrap();
@@ -662,8 +660,8 @@ fn symlinked_runtime_metadata_is_rejected() {
 ///
 /// Workers spawn with a cleared environment, so this variable is the only
 /// signal a re-executed binary has that it was started to serve rather than to
-/// run a command line. Gating it on which provider built the generation made
-/// that signal a property of the builder, which it is not.
+/// run a command line. It does not depend on which provider built the
+/// generation.
 #[test]
 fn a_spawned_worker_is_told_it_is_a_worker() {
     let temp = tempdir().unwrap();

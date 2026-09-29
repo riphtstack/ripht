@@ -35,10 +35,9 @@ struct RequestRegistry {
     /// The newest generation seen, whether or not it is still pending.
     ///
     /// Separate from `pending_trace` because taking the selection must not
-    /// forget which one it was. Holding the generation inside `pending_trace`
-    /// meant a take reset the comparison to "nothing seen", so a resend of an
-    /// older generation was accepted and rolled the selection backwards — the
-    /// exact thing the generation exists to prevent.
+    /// forget which one it was: a take that reset the comparison to "nothing
+    /// seen" would accept a resend of an older generation and roll the
+    /// selection backwards.
     ///
     /// Never cleared, unlike `completed` above, which is scoped to one request.
     /// This is a process-lifetime high-water mark over a monotonic counter from
@@ -874,9 +873,7 @@ mod tests {
     /// A resent older generation cannot roll an applied selection backwards.
     ///
     /// The generation is a watermark, so taking a selection must not forget
-    /// which one it was. While the generation lived inside `pending_trace`, a
-    /// take reset the comparison to "nothing seen" and the next frame — however
-    /// old — won.
+    /// which one it was, or the next frame — however old — would win.
     ///
     /// Every wait is a `Request` frame rather than a poll. The reader applies
     /// frames strictly in sequence and only then hands the request to the

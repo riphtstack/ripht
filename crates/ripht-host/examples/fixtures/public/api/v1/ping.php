@@ -3,8 +3,8 @@
 declare(strict_types=1);
 
 /**
- * The older shape, kept beside the router on purpose: one file, one endpoint,
- * reached by its own path. No controller class and no dispatch.
+ * The classic shape, beside the router: one file, one endpoint, reached by its
+ * own path. No controller class and no dispatch.
  *
  * In script-file mode the host resolves this file directly and hands anything
  * after it over as `PATH_INFO` -- try `/api/v1/ping.php/anything`. In

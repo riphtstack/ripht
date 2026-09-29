@@ -144,7 +144,7 @@ impl Cancel {
 pub enum Woken {
     /// The child pipe may now be read.
     Readable,
-    /// Cancellation was signalled or its owner was dropped.
+    /// Cancellation was signaled or its owner was dropped.
     Cancelled,
 }
 

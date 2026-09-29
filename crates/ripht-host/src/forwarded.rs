@@ -3,30 +3,30 @@
 //! A host behind nginx, Caddy, or a load balancer sees the proxy's address on
 //! every connection, and the client's real address only in headers the proxy
 //! added. Those headers are unauthenticated — a client can send them too — so
-//! honouring them is a decision about *who is speaking*, not about parsing.
+//! honoring them is a decision about *who is speaking*, not about parsing.
 //!
 //! Two gates, in this order:
 //!
 //! 1. **The immediate peer must be a configured proxy.** Headers from anyone
 //!    else are ignored entirely, so a direct client cannot claim another
 //!    address by asking.
-//! 2. **Only the named headers are honoured.** A proxy that sets three headers
+//! 2. **Only the named headers are honored.** A proxy that sets three headers
 //!    should not have a fourth believed on its behalf, because the fourth is
 //!    whatever the client sent.
 //!
 //! Nothing here decides which headers a given proxy product sets. That is the
 //! deploying host's knowledge, and encoding it as a list of product names would
-//! mean tracking their behaviour forever.
+//! mean tracking their behavior forever.
 //!
 //! # What the second gate does not do
 //!
 //! Naming a header says the deployment *intends* the proxy to own it. It cannot
 //! check that the proxy actually sets it. An nginx with no `proxy_set_header
 //! X-Forwarded-For` passes the client's own header through untouched, and this
-//! module honours it — the value is the client's, but it arrived from a trusted
+//! module honors it — the value is the client's, but it arrived from a trusted
 //! peer and is indistinguishable from the proxy's word.
 //!
-//! So the guarantee is: **a header this module honours must be one the proxy
+//! So the guarantee is: **a header this module honors must be one the proxy
 //! overwrites unconditionally.** A header the proxy merely forwards is client
 //! input wearing the proxy's address. Only the deploying host can tell the two
 //! apart, which is why the list is configuration and not a product name.
@@ -590,7 +590,7 @@ mod tests {
         assert!(target_scheme.is_none());
     }
 
-    /// Port and scheme reach the authority when both are honoured.
+    /// Port and scheme reach the authority when both are honored.
     #[test]
     fn a_forwarded_port_and_scheme_reshape_the_authority() {
         let mut headers = HeaderMap::new();

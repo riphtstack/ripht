@@ -296,7 +296,7 @@ mod tests {
     use super::*;
     use crate::{WorkerInput, WorkerInputError, WorkerResponseSession};
 
-    /// Ceiling for a host round trip, from the F.08 verdict (p99 under 20 ms).
+    /// Ceiling for a host round trip (measured p99 under 20 ms).
     const ROUND_TRIP_CEILING: Duration = Duration::from_millis(20);
     /// Ceiling from a control frame's write to the blocked call's return.
     const WAKE_CEILING: Duration = Duration::from_millis(50);
@@ -528,7 +528,7 @@ mod tests {
     /// A host that replies the instant it reads a request, and a call id that
     /// counts up from one across the whole request.
     #[test]
-    fn a_round_trip_stays_under_the_verdict_ceiling_and_call_ids_count_up() {
+    fn a_round_trip_stays_under_the_measured_ceiling_and_call_ids_count_up() {
         const CALLS: u64 = 200;
 
         let wire = Wire::new();

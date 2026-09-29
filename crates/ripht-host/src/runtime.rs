@@ -1872,9 +1872,9 @@ async fn reap_failed_spawn(
 ///
 /// `WorkerRuntimeIdentity` compares by fingerprint, PHP version, and extension
 /// set together, so a worker can fail the handshake on a version or extension
-/// difference while both fingerprints are byte-identical. Reporting only the
-/// fingerprints made those cases read as a contradiction: two identical values
-/// presented as a mismatch, with nothing naming the real cause.
+/// difference while both fingerprints are byte-identical. Naming the diverging
+/// field keeps those cases from reading as two identical values presented as a
+/// mismatch.
 fn describe_runtime_mismatch(
     expected: &WorkerRuntimeIdentity,
     actual: &WorkerRuntimeIdentity,
@@ -2342,8 +2342,7 @@ mod tests {
         );
         assert!(fingerprint_differs.contains("expected fingerprint"));
 
-        // The two cases that previously printed identical fingerprints and no
-        // explanation.
+        // Identical fingerprints: only the version or the extension set differs.
         let version_differs = describe_runtime_mismatch(
             &base,
             &identity("a".repeat(64).as_str(), "8.5.7", &["curl", "swoole"]),

@@ -807,9 +807,8 @@ pub enum RuntimeBundleError {
     IncompletePrefix(PathBuf),
     /// The static PHP prefix could not be validated for building against.
     ///
-    /// Named for the staged link plan because that was once the only thing
-    /// checked here; it now also covers a missing archive, absent headers, and
-    /// a prefix lacking its target-required link-plan source.
+    /// Covers an invalid staged link plan, a missing archive, absent headers,
+    /// and a prefix lacking its target-required link-plan source.
     InvalidLinkPlan {
         /// Link-plan path.
         path: PathBuf,

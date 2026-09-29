@@ -565,11 +565,11 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_refuses_the_legacy_deadline_field() {
-        let legacy = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"deadline_after_ms":125,"forced":false,"outcome":null}"#;
+    fn snapshot_refuses_an_unknown_deadline_field() {
+        let unknown_field = r#"{"generation":41,"phase":"draining","revision":3,"readiness":{"kind":"ready"},"health":{"kind":"healthy"},"stop_after_ms":125,"kill_after_ms":500,"deadline_after_ms":125,"forced":false,"outcome":null}"#;
 
-        let error = serde_json::from_str::<Snapshot>(legacy)
-            .expect_err("snapshot with legacy deadline field");
+        let error = serde_json::from_str::<Snapshot>(unknown_field)
+            .expect_err("snapshot with unknown deadline field");
 
         assert!(
             error

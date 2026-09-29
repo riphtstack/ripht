@@ -697,8 +697,7 @@ pub(crate) fn worker_trace(
             // A parent always precedes its child, so every parent index fits
             // in `u32` given the engine's own node cap. Asserted rather than
             // filtered: a filter here would silently turn a node into a root,
-            // which is precisely the malformed tree the engine was fixed to
-            // stop producing.
+            // which is a malformed tree the engine never produces.
             debug_assert!(
                 node.parent
                     .is_none_or(|parent| u32::try_from(parent).is_ok()),

@@ -2824,8 +2824,8 @@ async fn production_router_emits_one_redacted_access_event_per_request() {
 
 /// A host's own status document is still served by the engine's route.
 ///
-/// The point of the seam: a host whose status shape is a product contract
-/// keeps that shape, and gives up nothing for it. The request still gets an id
+/// A host whose status shape is a product contract keeps that shape and gives
+/// up nothing for it. The request still gets an id
 /// and still lands in the access log as `status`, which is exactly what routing
 /// the path itself would have cost.
 #[tokio::test]

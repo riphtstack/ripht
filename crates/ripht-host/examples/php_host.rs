@@ -6,7 +6,7 @@
 //! become that method's arguments. The controllers are plain classes holding
 //! no dispatch code, and they live outside the public root, so none of them is
 //! reachable as a file. Beside them sits one classic single-file endpoint, the
-//! older shape the same host still serves.
+//! classic shape the same host also serves.
 //!
 //! Static files never reach PHP; the host answers them in-process, before
 //! reserving a worker.
@@ -196,8 +196,9 @@ const DEFAULT_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/fixtur
 
 /// Takes a flag's value, refusing to accept the next flag as one.
 ///
-/// `--root --report-file out.jsonl` previously consumed `--report-file` as the
-/// document root and then served a directory that does not exist.
+/// `--root --report-file out.jsonl` is refused rather than taking
+/// `--report-file` as the document root and serving a directory that does not
+/// exist.
 fn value(
     args: &mut impl Iterator<Item = String>,
     flag: &str,

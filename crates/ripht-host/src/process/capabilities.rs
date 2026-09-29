@@ -50,7 +50,7 @@ impl CapabilityError {
         }
     }
 
-    /// Returns the checkpoint-private machine-readable failure code.
+    /// Returns the machine-readable failure code.
     pub const fn reason(&self) -> &'static str {
         self.reason
     }

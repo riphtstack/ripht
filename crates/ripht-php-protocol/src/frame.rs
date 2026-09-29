@@ -832,7 +832,7 @@ impl WorkerExecutionReport {
 ///
 /// `name` indexes the frame's name table rather than repeating the text.
 /// Deduplicating matters here: 3,600 nodes averaging a 40-byte name is ~145 KB
-/// inlined against ~16 KB as a table, and bodies already serialise as JSON
+/// inlined against ~16 KB as a table, and bodies already serialize as JSON
 /// integer arrays, so frames are not cheap.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct WireTraceNode {

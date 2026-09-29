@@ -561,7 +561,7 @@ fn separate_input_stream(
 ///
 /// PHP writes to stdout — `echo` before headers, an extension's `printf`, a
 /// startup warning — and the frame stream is length-prefixed, so one stray byte
-/// desynchronises it permanently with no way to resynchronise. Duplicating the
+/// desynchronizes it permanently with no way to resynchronize. Duplicating the
 /// descriptor first means frames keep a private channel. The host-provided
 /// application descriptor then becomes fd 1 and is closed before PHP boots.
 #[cfg(not(unix))]
