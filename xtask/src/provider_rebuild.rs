@@ -24,7 +24,7 @@ pub(crate) struct RebuildStaticPhpCliProvider {
     #[arg(long)]
     target: String,
 
-    /// Previously downloaded PHP micro archive named by the reviewed catalog.
+    /// Already-downloaded PHP micro archive named by the reviewed catalog.
     #[arg(long)]
     micro_archive: PathBuf,
 

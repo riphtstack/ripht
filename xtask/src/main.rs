@@ -502,9 +502,7 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             // `native-functions` carries the PHP-runtime floor, whose process-events
             // natives sit on `ripht-host`'s process layer, so it implies `process` and
             // this row allows exactly what the `process` row allows. `ripht-host` pulls
-            // `axum` and `ripht-php-protocol` unconditionally today; separating its
-            // process layer from the HTTP host is a tracked follow-up, after which both
-            // return to this list.
+            // `axum` and `ripht-php-protocol` unconditionally, so neither is on this list.
             &["ripht-app", "ripht-php-ast", "ripht-php-worker"],
         ),
         (

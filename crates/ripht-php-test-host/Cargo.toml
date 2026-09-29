@@ -3,13 +3,13 @@ name = "ripht-php-test-host"
 version = "0.0.0"
 edition.workspace = true
 rust-version.workspace = true
-description = "Test-only PHP host for the ripht-php stage scripts"
+description = "Test-only PHP host for the ripht-php test scripts"
 license = "MIT"
 publish = false
 autobins = false
 
 # Test policy only. The binary contributes the `echo` duplex endpoint the ripht-php
-# stage scripts open; it never belongs in `ripht` or `ripht-cli`. The `console`
+# test scripts open; it never belongs in `ripht` or `ripht-cli`. The `console`
 # endpoint is proven on the real `ripht` (console is a default ripht-cli feature).
 
 [dependencies]

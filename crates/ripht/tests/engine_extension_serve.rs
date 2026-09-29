@@ -435,7 +435,7 @@ async fn refuses_a_mount_on_the_status_path_before_the_listener_binds(
 ///
 /// The failure must be the host's `Bind` error for the occupied address. A
 /// failure of another kind, or one that carries a `RouteMountError`, would mean
-/// the control no longer reaches the bind.
+/// the control does not reach the bind.
 async fn reports_an_occupied_port_as_a_host_failure(
     fixture: &Fixture,
 ) -> Result<(), Box<dyn Error>> {

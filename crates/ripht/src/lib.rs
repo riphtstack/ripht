@@ -534,7 +534,7 @@ pub mod advanced {
     }
 }
 
-/// Opt-in implementation APIs for native hosts and transitional integrations.
+/// Opt-in implementation APIs for native hosts that reach below the facade.
 pub mod internals {
     /// PHP engine implementation APIs.
     #[cfg(feature = "native-functions")]
@@ -542,7 +542,7 @@ pub mod internals {
         pub use ripht_php_sapi::native;
     }
 
-    /// Checkpoint-private process-event implementation APIs.
+    /// Process-event implementation APIs behind the `private-process-events` feature.
     #[cfg(feature = "private-process-events")]
     pub mod process_events {
         pub use ripht_host::process::{capabilities, events};

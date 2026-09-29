@@ -14,10 +14,9 @@ const _: () = assert!(MAX_NAME_LENGTH == 64, "TOO_LONG spells out MAX_NAME_LENGT
 /// Registry API revision that [`ExtensionDescriptor::new`] targets.
 ///
 /// An extension whose descriptor targets a different revision is refused before
-/// any registration runs. The revision is the compatibility handshake reserved
-/// for a planned host and worker exchange of descriptors. Today an extension is
-/// linked statically against one `ripht`, so it can differ from this revision
-/// only through [`ExtensionDescriptor::targeting_registry_api`].
+/// any registration runs. An extension is linked statically against one
+/// `ripht`, so it can differ from this revision only through
+/// [`ExtensionDescriptor::targeting_registry_api`].
 pub const REGISTRY_API: u32 = 1;
 
 /// Stable identity of one extension.
@@ -259,10 +258,9 @@ impl ExtensionDescriptor {
 
     /// Overrides the registry API revision the extension was written against.
     ///
-    /// The revision is the compatibility handshake described on
-    /// [`REGISTRY_API`], reserved for a planned host and worker exchange of
-    /// descriptors. A statically linked extension differs from the current
-    /// revision only through this setter, and
+    /// The revision is the compatibility check described on [`REGISTRY_API`]. A
+    /// statically linked extension differs from the current revision only
+    /// through this setter, and
     /// [`ExtensionSet::build`](super::ExtensionSet::build) refuses it then.
     #[must_use]
     pub fn targeting_registry_api(mut self, revision: u32) -> Self {

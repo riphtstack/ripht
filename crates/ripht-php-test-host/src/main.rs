@@ -1,5 +1,5 @@
-//! `test-host`: runs one PHP stage script with the runtime floor and the stage-only
-//! duplex endpoints.
+//! `test-host`: runs one ripht-php test script with the runtime floor and the
+//! test-only duplex endpoints.
 //!
 //! ```text
 //! test-host <script> [KEY=VALUE…] [--no-fp-secret]
@@ -11,8 +11,8 @@
 //! -> print the buffered body, exit with the script's status
 //! ```
 //!
-//! Test policy only: this binary stands in for `ripht run` wherever a stage needs an
-//! endpoint or a startup choice the real host never offers.
+//! Test policy only: this binary stands in for `ripht run` wherever a test script
+//! needs an endpoint or a startup choice the real host never offers.
 
 use std::process::ExitCode;
 

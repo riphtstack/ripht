@@ -1,6 +1,6 @@
-//! The `echo` duplex endpoint, contributed by [`StageEcho`].
+//! The `echo` duplex endpoint, contributed by [`EchoEndpoint`].
 //!
-//! Test policy only: the ripht-php stage scripts open `echo` to drive a far side they
+//! Test policy only: the ripht-php test scripts open `echo` to drive a far side they
 //! control. It never belongs in `ripht` or the `ripht` binary.
 
 use ripht::extension::{
@@ -11,12 +11,12 @@ use ripht::extension::{
 /// Contributes the `echo` test endpoint. It requires the runtime floor, which is what
 /// lets PHP open it.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct StageEcho;
+pub(crate) struct EchoEndpoint;
 
-impl EngineExtension for StageEcho {
+impl EngineExtension for EchoEndpoint {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
-            ExtensionName::new("ripht-stage-echo").expect("the extension name is valid"),
+            ExtensionName::new("ripht-test-echo").expect("the extension name is valid"),
             ExtensionVersion::new(1, 0, 0),
         )
         .declares(Capability::Duplex)
@@ -31,10 +31,10 @@ impl EngineExtension for StageEcho {
     }
 }
 
-/// The `echo` test endpoint: a controllable far side that exercises every c18
-/// assertion. It acks each command frame it reads (emit->endpoint), steadily emits
-/// standalone event frames (endpoint->PHP, and inbound flow during outbound
-/// backpressure), can be told to drain SLOWLY (backing PHP's outbound up for the
+/// The `echo` test endpoint: a controllable far side that exercises every
+/// assertion of the ripht-php duplex test. It acks each command frame it reads
+/// (emit->endpoint), steadily emits standalone event frames (endpoint->PHP, and
+/// inbound flow during outbound backpressure), can be told to drain SLOWLY (backing PHP's outbound up for the
 /// no-HOL proof), and touches an observable cleanup marker on EOF (observable close).
 /// The whole per-frame schema below is TEST POLICY, opaque to ripht.
 mod endpoint {

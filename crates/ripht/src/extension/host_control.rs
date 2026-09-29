@@ -223,7 +223,7 @@ fn ask(call: &Call<'_>, kind: HostRequestKind) -> PhpValue {
     ask_with(port, call.execution_time_remaining(), kind)
 }
 
-/// Sends `kind` through `port`, waiting no longer than `remaining` allows.
+/// Sends `kind` through `port`, waiting at most what `remaining` allows.
 ///
 /// `remaining` is `Call::execution_time_remaining` for the request. The port
 /// honors the timeout it is given and does not clamp it, so the bound comes from

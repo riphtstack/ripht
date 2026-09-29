@@ -3,9 +3,7 @@
 //! The process-events capability layer has no fd registration and does not expose
 //! its waiter fd, so this is a SEPARATE reactor: a `polling::Poller`
 //! (epoll/kqueue) plus Rust-minted socketpairs. PHP holds only opaque integer
-//! handles — never a raw fd — matching the reified-value discipline. Unifying it
-//! with the process-events wait inside `ripht-host` is deferred to the owner's
-//! reactor-ownership decision.
+//! handles — never a raw fd — matching the reified-value discipline.
 //!
 //! # One process-global reactor
 //!
@@ -722,7 +720,7 @@ mod tests {
         unsafe { libc::fcntl(fd, libc::F_GETFL) }
     }
 
-    /// I-1 + I-2, proven directly on the handle `duplex_pair` returns: the php_end
+    /// Proven directly on the handle `duplex_pair` returns: the php_end
     /// carries `FD_CLOEXEC` (so `ripht_process_run`'s re-exec cannot inherit it) and
     /// is non-blocking (so the single-owner loop's one-step write never stalls the
     /// carrier on a full socket), and the endpoint_end carries `FD_CLOEXEC` too.
@@ -770,7 +768,7 @@ mod tests {
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) }
     }
 
-    /// R2: a caller-supplied `max` never sizes the read buffer. `usize::MAX` would
+    /// A caller-supplied `max` never sizes the read buffer. `usize::MAX` would
     /// abort the process on allocation if it did; capped, it is a short read.
     #[test]
     fn fd_read_caps_the_buffer_whatever_max_the_caller_passes() {
@@ -790,7 +788,7 @@ mod tests {
         close(write_id).expect("close write end");
     }
 
-    /// P1-1: adopting a descriptor sets `O_NONBLOCK` on the shared open-file
+    /// Adopting a descriptor sets `O_NONBLOCK` on the shared open-file
     /// description; the restore puts the ORIGINAL flags back. A pipe stands in for
     /// fd 0/1/2 so the test never flips the test runner's own terminal.
     #[test]
@@ -827,7 +825,7 @@ mod tests {
         drop(read_end);
     }
 
-    /// K3b (2): a reset never strands a wait. A thread parked in [`poll`] with a
+    /// A reset never strands a wait. A thread parked in [`poll`] with a
     /// long timeout on a reactor with nothing ready returns promptly once another
     /// thread resets. The join is bounded, so a missing wake fails rather than hangs.
     #[test]
@@ -855,7 +853,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
     }
 
-    /// D6: a handle id opened before a reset is unknown afterwards — including one
+    /// A handle id opened before a reset is unknown afterwards — including one
     /// that was armed — and later handles never reuse it.
     #[test]
     fn reset_closes_every_handle() {

@@ -7,8 +7,8 @@
 //! process-owned reference PHP holds is the capability layer's opaque,
 //! generation-stamped `String` token, which it round-trips verbatim.
 //!
-//! This mirrors the reified-value discipline already load-bearing on Ripht's
-//! other boundaries (worker protocol v7 handshake, HostFacts contract-18).
+//! Ripht's other boundaries follow the same reified-value discipline: the worker
+//! protocol v7 handshake and the host facts.
 
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};

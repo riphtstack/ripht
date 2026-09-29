@@ -315,8 +315,8 @@ pub fn write_bundle_with_extensions(
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
-    // Header list comes from the contract, never restated — a local copy here
-    // is what broke when the contract gained `Zend/zend_observer.h`.
+    // The header list comes from the contract, never restated here, so a header
+    // the contract adds reaches this fixture.
     for header in REQUIRED_PHP_HEADERS {
         let path = root.join("prefix/include/php").join(header);
         fs::create_dir_all(path.parent().unwrap()).unwrap();

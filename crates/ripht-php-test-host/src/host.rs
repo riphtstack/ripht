@@ -15,7 +15,7 @@ use ripht::command;
 use ripht::execution::ExecutionContext;
 use ripht::extension::ExtensionSet;
 
-use crate::echo::StageEcho;
+use crate::echo::EchoEndpoint;
 
 /// The flag that leaves the fingerprint secret uninstalled, so the fingerprint
 /// natives refuse `secret_unavailable`.
@@ -28,7 +28,7 @@ const NO_FP_SECRET: &str = "--no-fp-secret";
 pub(crate) fn main() -> ExitCode {
     let entered = ExtensionSet::default()
         .extension(RuntimeFloorExtension)
-        .extension(StageEcho)
+        .extension(EchoEndpoint)
         .build()
         .map_err(Box::<dyn Error>::from)
         .and_then(|registered| EngineProcess::enter(registered).map_err(Box::from));

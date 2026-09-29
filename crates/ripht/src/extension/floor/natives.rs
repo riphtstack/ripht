@@ -61,7 +61,7 @@ use super::reactor;
 /// `'static`, as PHP retains the name and arginfo pointers for the life of the
 /// process.
 pub static FUNCTIONS: [Function; 22] = [
-    // --- G5 fd-readiness reactor (ripht_fd_*): int handles, distinct from the
+    // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family below ---
     native(c"ripht_fd_open", zif_fd_open, &FD_NOARG),
     native(c"ripht_fd_socketpair", zif_fd_socketpair, &FD_NOARG),
@@ -71,14 +71,14 @@ pub static FUNCTIONS: [Function; 22] = [
     native(c"ripht_fd_read", zif_fd_read, &FD_READ_ARGINFO),
     native(c"ripht_fd_write", zif_fd_write, &FD_WRITE_ARGINFO),
     native(c"ripht_fd_close", zif_fd_close, &FD_ONE_INT_ARGINFO),
-    // --- G7 honest limits: offload CPU work to a Rust thread, signalled back
+    // --- offload: CPU work on a Rust thread, signalled back
     //     through an offload socketpair the reactor already knows how to poll ---
     native(
         c"ripht_offload_thread",
         zif_offload_thread,
         &OFFLOAD_ARGINFO,
     ),
-    // --- #9 std-streaming: register a DUP of a process std fd (0/1/2) as an opaque
+    // --- std-streaming: register a DUP of a process std fd (0/1/2) as an opaque
     //     reactor handle so Io works over stdin/stdout/stderr, non-blocking +
     //     backpressured — the same handle every fd op already applies to ---
     native(c"ripht_std_stream", zif_std_stream, &STD_STREAM_ARGINFO),
@@ -101,21 +101,21 @@ pub static FUNCTIONS: [Function; 22] = [
         zif_reactor_close,
         &ONE_HANDLE_ARGINFO,
     ),
-    // --- C6 outbound network: connect in Rust, hand PHP an opaque reactor handle ---
+    // --- outbound network: connect in Rust, hand PHP an opaque reactor handle ---
     native(c"ripht_net_connect", zif_net_connect, &NET_CONNECT_ARGINFO),
     native(
         c"ripht_net_connect_result",
         zif_net_connect_result,
         &NET_CONNECT_RESULT_ARGINFO,
     ),
-    // --- P3 Rust-owned forking: spawn a fresh sibling, hand PHP the parent-end
+    // --- Rust-owned forking: spawn a fresh sibling, hand PHP the parent-end
     //     handle + child pid; PHP owns the init frame, park, reply, and reap ---
     native(c"ripht_process_run", zif_process_run, &PROCESS_RUN_ARGINFO),
-    // --- #2 duplex: open a persistent bidirectional channel to a NAMED Rust endpoint
+    // --- duplex: open a persistent bidirectional channel to a NAMED Rust endpoint
     //     over one reactor handle; the endpoint registry is generic (name → handler,
     //     OPAQUE frame bytes) ---
     native(c"ripht_duplex_open", zif_duplex_open, &DUPLEX_OPEN_ARGINFO),
-    // --- P4 #7 operation fingerprint: HMAC-SHA256 mint + constant-time verify over a
+    // --- operation fingerprint: HMAC-SHA256 mint + constant-time verify over a
     //     PHP-canonicalized wire body; Rust holds only the secret + primitive ---
     native(
         c"ripht_fingerprint_mint",
@@ -142,7 +142,8 @@ const fn native(name: &'static CStr, handler: Handler, arginfo: &'static [ArgInf
     // the `Handler` type, which is PHP's `zif_handler` signature. `num_args` is
     // the parameter-row count of that same table. The required count in row 0 is
     // the caller's to keep at or below that parameter-row count — `ArgInfo` exposes
-    // no fields to check it here; the c25 reflection stage proves it per native.
+    // no fields to check it here; the ripht-php native-registration test reflects
+    // every native and proves it.
     unsafe {
         Function::new_unchecked(
             name.as_ptr(),
@@ -183,13 +184,13 @@ static ONE_HANDLE_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"handle".as_ptr(), NativeType::String),
 ];
 
-// --- G7 offload arginfo ---
+// --- offload arginfo ---
 static OFFLOAD_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"work_units".as_ptr(), NativeType::Int),
 ];
 
-// --- C6 outbound-connect arginfo ---
+// --- outbound-connect arginfo ---
 static NET_CONNECT_ARGINFO: [ArgInfo; 4] = [
     ArgInfo::return_type(NativeType::Array, 3),
     ArgInfo::required(c"host".as_ptr(), NativeType::String),
@@ -202,17 +203,17 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"handle".as_ptr(), NativeType::Int),
 ];
 
-// --- P3 Rust-owned forking arginfo (no args: PHP builds the init frame and writes
+// --- Rust-owned forking arginfo (no args: PHP builds the init frame and writes
 //     it over the returned handle) ---
 static PROCESS_RUN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
 
-// --- #2 duplex-open arginfo (one required endpoint name) ---
+// --- duplex-open arginfo (one required endpoint name) ---
 static DUPLEX_OPEN_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"endpoint".as_ptr(), NativeType::String),
 ];
 
-// --- P4 #7 operation-fingerprint arginfo. The body is bytes (a canonical JSON
+// --- operation-fingerprint arginfo. The body is bytes (a canonical JSON
 //     document); read as bytes so the MAC is over the exact bytes PHP handed us ---
 static FP_MINT_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 1),
@@ -225,7 +226,7 @@ static FP_VERIFY_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::required(c"fp".as_ptr(), NativeType::String),
 ];
 
-// --- G5 fd-readiness arginfo (int handles) ---
+// --- fd-readiness arginfo (int handles) ---
 static FD_NOARG: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
 
 static FD_ONE_INT_ARGINFO: [ArgInfo; 2] = [
@@ -257,7 +258,7 @@ static FD_WRITE_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::required(c"data".as_ptr(), NativeType::String),
 ];
 
-// --- #9 std-streaming arginfo (which: 0=stdin, 1=stdout, 2=stderr) ---
+// --- std-streaming arginfo (which: 0=stdin, 1=stdout, 2=stderr) ---
 static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::return_type(NativeType::Array, 1),
     ArgInfo::required(c"which".as_ptr(), NativeType::Int),
@@ -267,8 +268,8 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
 ///
 /// Blocks on the waiter until an event or the (optional, clamped) deadline, and
 /// returns a versioned `EventBatch` value — or a `refused` value if the
-/// capability layer declines (e.g. `wrong_thread`, which would prove the
-/// occupancy seam failed).
+/// capability layer declines (e.g. `wrong_thread`, which means PHP ran on a
+/// thread the occupancy model did not admit).
 unsafe extern "C" fn zif_reactor_wait(execute_data: *mut c_void, return_value: *mut ReturnValue) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
@@ -1005,7 +1006,7 @@ mod tests {
         report
     }
 
-    /// K3b (1): the capability layer binds a waiter to the thread that created it,
+    /// The capability layer binds a waiter to the thread that created it,
     /// so the floor needs no binding of its own. A real waiter is minted on thread A
     /// (after a fork, the only way the layer mints one), then named from thread B
     /// both without a capability scope and under B's own scope: every call is a

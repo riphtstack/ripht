@@ -121,7 +121,7 @@ fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install;
 ///
 /// The old destination is unlinked before the copy rather than truncated in place. On macOS an
 /// in-place overwrite keeps the inode, and the kernel's cached code signature for that inode then
-/// no longer matches the new bytes: the next exec of the replaced binary is killed with SIGKILL.
+/// fails to match the new bytes: the next exec of the replaced binary is killed with SIGKILL.
 /// A fresh inode avoids that. `fs::copy` carries the source's permission bits, so an executable
 /// stays executable.
 fn copy(install: &Install) -> DynResult<()> {

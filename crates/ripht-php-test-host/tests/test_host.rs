@@ -1,4 +1,4 @@
-//! Drives the `test-host` binary the way the ripht-php stage scripts do: a PHP script
+//! Drives the `test-host` binary the way the ripht-php test scripts do: a PHP script
 //! path, `KEY=VALUE` environment pairs, and the optional `--no-fp-secret` flag.
 //!
 //! `output()` gives the child a null stdin and piped stdout and stderr, so it never

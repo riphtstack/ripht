@@ -407,7 +407,7 @@ pub fn native_value(
 }
 
 #[cfg(feature = "private-process-events")]
-/// Accepts the checkpoint-private Process Events implementation API.
+/// Accepts the private Process Events implementation API.
 pub fn accepts_private_process_events(
     _: ripht::internals::process_events::capabilities::CapabilityScope,
     _: ripht::internals::process_events::capabilities::DeliveryGuard,

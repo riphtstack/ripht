@@ -2097,7 +2097,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires Docker"]
-    fn foreign_old_pattern_container_is_preserved() {
+    fn foreign_container_matching_the_name_pattern_is_preserved() {
         let name = format!("ripht-nginx-proof-{}-1", std::process::id());
         let output = Command::new("docker")
             .args([
