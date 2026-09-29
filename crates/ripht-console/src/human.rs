@@ -1574,7 +1574,9 @@ mod tests {
     fn items_that_break_lines_still_fit_the_height() {
         let tall = Element::ChoiceList {
             label: "Pick".to_string(),
-            items: (0..40).map(|index| format!("item-{index}\nsecond line")).collect(),
+            items: (0..40)
+                .map(|index| format!("item-{index}\nsecond line"))
+                .collect(),
             active: 20,
             filter: None,
         };

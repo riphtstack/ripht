@@ -382,9 +382,13 @@ finally
   `session()` returns lands on the restored terminal. A handler that doesn't close within the bound (2 s)
   closes the channel and throws `ReactorFault('duplex_finish_timeout')`; when `$work` itself threw, its
   exception is the one the caller gets.
-  **[v1.8] KNOWN DEFECT (core, fix in progress):** in about 1 run in 20–30, `Duplex::finish()` writes the last
+  ~~**[v1.8] KNOWN DEFECT (core, fix in progress):** in about 1 run in 20–30, `Duplex::finish()` writes the last
   render but never half-closes, so the close runs into its bound and throws `duplex_finish_timeout`. The
-  handler is not involved: its reader sees EOF only when the bound expires.
+  handler is not involved: its reader sees EOF only when the bound expires.~~ — superseded 2026-09-29: PHP
+  did half-close. On macOS, a thread blocked in `recv` on a Unix stream socket can miss the wakeup for the
+  peer's half-close, and then sleeps with EOF already readable. The handler now re-reads its socket every
+  50 ms (`READ_TICK` in `session.rs`), so it sees PHP's `finish` within 50 ms. ripht-php CONTRACT § duplex
+  requires this of every endpoint handler.
 - **Output order under `ripht run`:** output written before a session opens reaches the terminal before
   the session's first draw — `ripht run` writes each PHP output chunk straight to fd 1.
 - ~~**CURRENT LIMITATIONS, measured on a real pty** (terminal still raw after `session()` returns; a render

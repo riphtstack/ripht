@@ -85,6 +85,12 @@ const OUTBOUND_CAPACITY: usize = 1024;
 /// whether the session is closing.
 const WRITE_TICK: Duration = Duration::from_millis(100);
 
+/// The socket receive timeout: how often the reader, blocked on a quiet socket, reads it again. On macOS
+/// a thread blocked in `recv` on a Unix stream socket can miss the wakeup for the peer's half-close when
+/// it lands just after the peer's last bytes, and then sleeps with EOF already readable. A fresh read
+/// returns that EOF at once, so this bounds how late the reader sees PHP's `finish`.
+const READ_TICK: Duration = Duration::from_millis(50);
+
 /// How long the whole closing drain — whatever is still queued, then the refusal — may take once the
 /// session is closing. After it the writer stops, however much is left.
 const CLOSING_DRAIN: Duration = Duration::from_secs(1);
@@ -236,6 +242,7 @@ pub fn session<T: SessionTerminal>(socket: UnixStream, terminal: T) -> Result<()
     let broken = |error: io::Error| Refusal::new(RefusalCode::StreamCorrupt, error.to_string());
     socket.set_nonblocking(false).map_err(broken)?;
     socket.set_write_timeout(Some(WRITE_TICK)).map_err(broken)?;
+    socket.set_read_timeout(Some(READ_TICK)).map_err(broken)?;
     let reader = socket.try_clone().map_err(broken)?;
     let writer = socket.try_clone().map_err(broken)?;
 
@@ -640,7 +647,8 @@ fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Fills `buffer`, returning `false` when EOF arrives before the first byte. EOF part-way through is an
-/// error: the stream ended inside a frame.
+/// error: the stream ended inside a frame. A read the receive timeout interrupts is read again from the
+/// byte it reached.
 fn fill<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<bool> {
     let mut filled = 0;
 
@@ -649,7 +657,13 @@ fn fill<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<bool> {
             Ok(0) if filled == 0 => return Ok(false),
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Ok(read) => filled += read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
             Err(error) => return Err(error),
         }
     }
@@ -1137,6 +1151,30 @@ mod tests {
     /// The PHP end of the socketpair.
     struct Php(UnixStream);
 
+    /// A socket read that gives up at `until`. `read_frame` reads again after a receive timeout, so the
+    /// socket's own short timeout keeps it retrying; this turns the retries into a failure once the
+    /// test's bound has passed, so a stuck session fails the test instead of hanging it.
+    struct Deadline<'a> {
+        socket: &'a mut UnixStream,
+        until: Instant,
+    }
+
+    impl Read for Deadline<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            match self.socket.read(buffer) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && Instant::now() >= self.until =>
+                {
+                    Err(io::Error::other("no frame before the test's deadline"))
+                }
+                other => other,
+            }
+        }
+    }
+
     impl Php {
         fn send(&mut self, body: &Value) {
             self.0
@@ -1151,7 +1189,11 @@ mod tests {
         }
 
         fn receive(&mut self) -> Option<Value> {
-            read_frame(&mut self.0)
+            let mut reader = Deadline {
+                socket: &mut self.0,
+                until: Instant::now() + Duration::from_secs(5),
+            };
+            read_frame(&mut reader)
                 .expect("PHP end reads within the timeout")
                 .map(|body| serde_json::from_slice(&body).expect("endpoint frames are JSON"))
         }
@@ -1167,7 +1209,8 @@ mod tests {
     /// it waits: a hang is a failure, not a stuck suite.
     fn start(terminal: Scripted) -> (Php, Receiver<Outcome>) {
         let (php, endpoint) = UnixStream::pair().expect("socketpair");
-        php.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        php.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
         let (done, outcome) = mpsc::channel();
         thread::spawn(move || {
             let _ = done.send(panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1837,6 +1880,55 @@ mod tests {
         assert_eq!(
             writer.written, frame,
             "byte-exact, with no restarted prefix"
+        );
+    }
+
+    #[test]
+    fn a_timed_out_read_resumes_mid_frame_and_still_reaches_eof() {
+        /// Hands out at most three bytes per call and times out on every other call, then reports EOF
+        /// once the stream is spent: a reader woken only by its receive timeout.
+        struct Choppy {
+            stream: Vec<u8>,
+            offset: usize,
+            calls: usize,
+        }
+
+        impl Read for Choppy {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                self.calls += 1;
+                assert!(self.calls < 1_000, "the reader never finished the stream");
+                if self.calls.is_multiple_of(2) {
+                    let kind = if self.calls.is_multiple_of(4) {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::WouldBlock
+                    };
+                    return Err(kind.into());
+                }
+                let rest = &self.stream[self.offset..];
+                let handed = rest.len().min(buffer.len()).min(3);
+                buffer[..handed].copy_from_slice(&rest[..handed]);
+                self.offset += handed;
+                Ok(handed)
+            }
+        }
+
+        let body = json!({"v": 2, "elements": []});
+        let mut reader = Choppy {
+            stream: encode_frame(&body),
+            offset: 0,
+            calls: 0,
+        };
+
+        let read = read_frame(&mut reader).unwrap().expect("one whole frame");
+        assert_eq!(
+            read,
+            body.to_string().into_bytes(),
+            "byte-exact, with no restarted prefix"
+        );
+        assert!(
+            read_frame(&mut reader).unwrap().is_none(),
+            "a clean EOF between frames"
         );
     }
 }
