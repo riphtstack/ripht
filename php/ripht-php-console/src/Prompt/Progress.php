@@ -14,9 +14,16 @@ use Ripht\Contract\Context;
  * clock-animated: it redraws only when the work reports a new ratio, so there is no timer at all. The
  * work is handed a `report(float $ratio)` callback and calls it as it advances; the engine draws the
  * bar. Returns the work's value; clears the bar on exit.
+ *
+ * A report is a render, and a render is only queued; the work may never yield. So a report also
+ * flushes, at most once per {@see self::FLUSH_INTERVAL_NS}: often enough for the bar to move, rarely
+ * enough that a thousand reports a second cost a handful of writes.
  */
 final class Progress
 {
+    /** The least time between two flushes of reported progress, in nanoseconds (about 20 per second). */
+    private const int FLUSH_INTERVAL_NS = 50_000_000;
+
     public function __construct(private readonly Console $console) {}
 
     public static function fromEnv(mixed $carried): self
@@ -39,8 +46,14 @@ final class Progress
      */
     public function run(Context $ctx, string $message, callable $work): mixed
     {
-        $report = function (float $ratio) use ($message): void {
+        $flushed = null;
+        $report = function (float $ratio) use ($message, &$flushed): void {
             $this->console->render(new ProgressElement($message, $ratio));
+            $now = hrtime(true);
+            if ($flushed === null || $now - $flushed >= self::FLUSH_INTERVAL_NS) {
+                $this->console->flush();
+                $flushed = $now;
+            }
         };
         $report(0.0);
 

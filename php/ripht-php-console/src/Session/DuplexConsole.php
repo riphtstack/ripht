@@ -16,6 +16,7 @@ use Ripht\Contract\Channel;
 use Ripht\Contract\Context;
 use Ripht\Duplex;
 use Ripht\Duplex\Policy;
+use Ripht\Native\ReactorFault;
 
 /**
  * The {@see Console} a script uses: one duplex session to the `"console"` endpoint, whose Rust handler
@@ -42,6 +43,9 @@ final class DuplexConsole implements Console
 {
     /** How many terminal events may queue before PHP must have read them. */
     public const int EVENT_CAPACITY = 1024;
+
+    /** The longest {@see self::flush()} waits for the handler to take a frame, in seconds. */
+    private const float FLUSH_BOUND = 0.5;
 
     /** The output-buffer chunk size: the handler moves script output into the hold every 64 KiB. */
     private const int OUTPUT_CHUNK = 65536;
@@ -188,6 +192,20 @@ final class DuplexConsole implements Console
     public function clear(): void
     {
         $this->main->clear();
+    }
+
+    /**
+     * Parks until the pending frame is written to the handler's socket. A bound that runs out, or a
+     * channel that ends first, is left for the next render or close to report: the channel stays
+     * open on a timeout, and {@see self::guard()} fails once it has ended.
+     */
+    public function flush(): void
+    {
+        $this->guard();
+        try {
+            $this->duplex->flush(self::FLUSH_BOUND);
+        } catch (ReactorFault) {
+        }
     }
 
     /**

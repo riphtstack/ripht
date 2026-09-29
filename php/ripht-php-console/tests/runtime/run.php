@@ -270,6 +270,31 @@ $cases = [
             $check(($r['first'] ?? null) === 'y', 'focus_returns_when_a_region_closes: focus returns to the earlier region once it closes');
         },
     ],
+    'spinner_turns_while_work_holds_the_cpu' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $glyphs = array_filter(
+                ["\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}", "\u{2827}", "\u{2807}", "\u{280f}"],
+                static fn (string $glyph): bool => str_contains($output, $glyph),
+            );
+            $check(count($glyphs) >= 5, sprintf('spinner_turns_while_work_holds_the_cpu: the engine turns the spinner through PHP\'s busy second (%d distinct frames)', count($glyphs)));
+        },
+    ],
+    'progress_moves_while_work_holds_the_cpu' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            preg_match_all('/(\d+)%/', $output, $percents);
+            $distinct = count(array_unique($percents[1]));
+            $check($distinct >= 5, "progress_moves_while_work_holds_the_cpu: the bar advances during PHP's busy second ({$distinct} distinct percentages)");
+            $check($distinct <= 40, "progress_moves_while_work_holds_the_cpu: 1000 reports are not 1000 writes ({$distinct} distinct percentages)");
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,

@@ -42,6 +42,14 @@ interface Console
     /** Clear the current live region before the next redraw. */
     public function clear(): void;
 
+    /**
+     * Waits, briefly, until what has been rendered is on its way to the terminal. A render is queued,
+     * not written: work that holds the CPU straight after rendering calls this first, or the frame
+     * is not drawn until the work yields. Best-effort — a session too slow to take the frame within
+     * the bound is reported by the next render or close, not here.
+     */
+    public function flush(): void;
+
     /** The brand the engine renders this prompt's chrome with. */
     public function brand(): Brand;
 }

@@ -74,6 +74,12 @@ final class Region implements Console
         $this->session->compose();
     }
 
+    public function flush(): void
+    {
+        $this->guard();
+        $this->session->flush();
+    }
+
     public function brand(): Brand
     {
         return $this->session->brand();

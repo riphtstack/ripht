@@ -43,6 +43,7 @@ final class Spinner
     public function run(Context $ctx, string $message, callable $work): mixed
     {
         $this->console->render(new SpinnerElement($message));
+        $this->console->flush();
 
         try {
             return $work($ctx);
