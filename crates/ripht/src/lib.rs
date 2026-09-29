@@ -357,6 +357,13 @@ pub mod advanced {
             SecretError, SignalEndpoint, SignalWatch, exit_by_signal,
         };
 
+        #[doc(hidden)]
+        #[cfg(all(
+            feature = "native-functions",
+            any(target_os = "linux", target_os = "macos")
+        ))]
+        pub use crate::extension::floor::signal_subscriber;
+
         /// The validated route prefix a mount is served under, its error, and
         /// the prefix-and-router pair the host consumes.
         #[cfg(feature = "serve")]

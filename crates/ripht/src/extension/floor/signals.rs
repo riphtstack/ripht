@@ -712,7 +712,7 @@ impl EngineExtension for SignalEndpoint {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(ENDPOINT, serve_subscriber)
+        registry.duplex()?.endpoint(ENDPOINT, signal_subscriber)
     }
 }
 
@@ -730,7 +730,11 @@ impl EngineExtension for SignalEndpoint {
 ///
 /// The socket stays blocking for this read; the watcher's writes are
 /// non-blocking per call.
-fn serve_subscriber(fd: OwnedFd) {
+///
+/// Public for a host that registers the `"signals"` endpoint under its own
+/// extension and runs this handler from its own.
+#[doc(hidden)]
+pub fn signal_subscriber(fd: OwnedFd) {
     if !watcher_is_live() || !(handler_is_ours(libc::SIGINT) || handler_is_ours(libc::SIGTERM)) {
         return;
     }

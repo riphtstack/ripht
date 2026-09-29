@@ -3,12 +3,14 @@
 //!
 //! ```text
 //! test-host <script> [KEY=VALUE…] [--no-fp-secret] [--signals]
+//!           [--signals-subscribe-delay=<ms>]
 //! -> EngineProcess::enter(floor, echo)   a fork child boots here and exits
 //!    with --signals, the "signals" endpoint too
+//!    with a subscribe delay, "signals" sleeps <ms> before registering
 //! -> fork boot from the script's Composer project, if any
 //! -> ephemeral fingerprint secret, unless --no-fp-secret
 //! -> start: sapi_name cli, max_execution_time 0
-//! -> with --signals, observe SIGINT and SIGTERM
+//! -> with either signals flag, observe SIGINT and SIGTERM
 //! -> run the script, KEY=VALUE pairs as its environment
 //! -> print the buffered body, exit with the script's status,
 //!    or by the signal once one was observed
@@ -19,6 +21,8 @@
 
 use std::process::ExitCode;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod delayed_signals;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod echo;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

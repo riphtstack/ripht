@@ -1,6 +1,9 @@
 //! `test-host --signals` observes SIGINT and SIGTERM the way `ripht run` does.
 //! A signal sent as `$main` starts unwinds the run cooperatively, since
-//! `Runtime::run` holds the subscription's acknowledgement before `$main` runs.
+//! `Runtime::run` holds the subscription's acknowledgement before `$main` runs;
+//! `--signals-subscribe-delay` holds that acknowledgement back past the moment
+//! PHP opens the endpoint, so a `$main` that ran without it would meet no
+//! subscriber and force the exit.
 //! Its `echo` endpoint can hold its end open after EOF, which keeps a cancelled
 //! duplex channel draining for the whole drain bound: a second signal ends the
 //! process without waiting on that drain.
@@ -26,6 +29,10 @@ const SETTLE: Duration = Duration::from_millis(300);
 
 /// How many runs signal themselves as `$main` starts.
 const SELF_SIGNAL_RUNS: usize = 50;
+
+/// The subscribe delay the self-signalling runs are repeated with, below the
+/// 250 ms `Runtime::run` waits for the acknowledgement.
+const SUBSCRIBE_DELAY: &str = "--signals-subscribe-delay=200";
 
 /// The line the self-signalling fixture's `onReap` prints.
 const REAPED_LINE: &str = "REAPED";
@@ -142,6 +149,13 @@ fn a_second_signal_preempts_an_in_flight_duplex_drain() {
 
 #[test]
 fn a_signal_as_main_starts_is_cooperative() {
+    self_signal_runs(SUBSCRIBE_DELAY);
+    self_signal_runs("--signals");
+}
+
+/// Runs the self-signalling fixture [`SELF_SIGNAL_RUNS`] times with `flag`, and
+/// asserts every run exits by SIGTERM after its `onReap` ran, never forced.
+fn self_signal_runs(flag: &str) {
     let sources = ripht_php_sources();
     let sources = sources
         .to_str()
@@ -151,7 +165,7 @@ fn a_signal_as_main_starts_is_cooperative() {
         let mut child = Command::new(env!("CARGO_BIN_EXE_test-host"))
             .arg(fixture("signals_self_term.php"))
             .arg(format!("RIPHT_PHP_SOURCES={sources}"))
-            .arg("--signals")
+            .arg(flag)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -170,15 +184,15 @@ fn a_signal_as_main_starts_is_cooperative() {
         assert_eq!(
             status.signal(),
             Some(libc::SIGTERM),
-            "run {run}: {status:?}; stderr {stderr}"
+            "{flag} run {run}: {status:?}; stderr {stderr}"
         );
         assert!(
             !stderr.contains(FORCED_EXIT_LINE),
-            "run {run}: the signal forced the exit; stderr {stderr}"
+            "{flag} run {run}: the signal forced the exit; stderr {stderr}"
         );
         assert!(
             stderr.lines().any(|line| line == REAPED_LINE),
-            "run {run}: onReap did not run; stderr {stderr}"
+            "{flag} run {run}: onReap did not run; stderr {stderr}"
         );
     }
 }

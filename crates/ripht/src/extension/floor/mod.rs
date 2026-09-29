@@ -35,7 +35,7 @@ mod signals;
 
 pub use mac::{FingerprintSecret, SecretError};
 pub use process::{EngineProcess, EngineProcessError, ForkBoot};
-pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal};
+pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal, signal_subscriber};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
