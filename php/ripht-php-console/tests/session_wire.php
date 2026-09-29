@@ -183,7 +183,7 @@ $refuses(
 $refuses('{"v":2,"refused":"sentinel_code","detail":"x"}', 'an unknown refusal code');
 $refuses('{"v":2,"event":{"kind":"sentinel_kind"}}', 'an unknown event kind');
 $refuses('sentinel not json', 'a body that is not JSON');
-$refuses('{"v":1,"ready":true,"sentinel":1}', 'a version-one frame from an older handler');
+$refuses('{"v":1,"ready":true}', 'a version-one frame from an older handler');
 
 $check(
     Wire::encode([new Spinner('sentinel-free')])['elements'] === [['kind' => 'spinner', 'message' => 'sentinel-free']],
