@@ -335,10 +335,14 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   `emit(string $commandBody)` · `close()` (idempotent) · `finish(float $timeoutSeconds = 2.0)` — the
   graceful half-close: later emits throw `LogicException`, every accepted frame is written, the write
   side shuts, inbound keeps flowing until the endpoint's EOF, and the caller parks until teardown. It
-  throws `ReactorFault('duplex_finish_timeout')` when the bound expires (the channel is closed), a cancel
-  on the caller's scope closes the channel and propagates, and on an already-closed channel it returns
-  at once; a refused half-close closes the channel and is rethrown. The close hook fires exactly once
-  on every path. `Duplex\Policy::coalesceLatest(int
+  throws `ReactorFault('duplex_finish_timeout')` when the bound expires (the channel is closed), and on
+  an already-closed channel it returns at once; a refused half-close closes the channel and is rethrown.
+  A cancel or deadline on the caller's scope or on the channel's owning scope closes gracefully: pending
+  output is dropped, the write side shuts, and the endpoint's EOF is awaited for at most 1.5 s in a scope
+  the cancellation cannot reach; then the channel tears down and the original cancellation propagates
+  (`finish` rethrows it). `close()` is immediate and never waits on the endpoint. **Cost:** a cancelled
+  or deadlined scope that owns open duplexes settles up to 1.5 s later, once, with all of its duplexes
+  draining concurrently. The close hook fires exactly once on every path. `Duplex\Policy::coalesceLatest(int
   $inboundCapacity = 256, bool $mac = false)` drops stale outbound and never blocks;
   `Policy::lossless(int $outboundCapacity = 64, int $inboundCapacity = 256, bool $mac = false)` is a
   bounded FIFO that parks `emit` when full. Inbound is ALWAYS

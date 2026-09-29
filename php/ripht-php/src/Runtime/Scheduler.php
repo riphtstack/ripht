@@ -94,9 +94,13 @@ final class Scheduler
     }
 
     /**
+     * The context a fiber is bound to, or null when it is unbound. A fiber that rebinds
+     * itself for a while (to wait out a bounded exchange its own cancellation must not cut
+     * short) reads its binding here first and restores it afterwards.
+     *
      * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
      */
-    private function contextOf(\Fiber $fiber): ?Context
+    public function contextOf(\Fiber $fiber): ?Context
     {
         return $this->contexts->offsetExists($fiber) ? $this->contexts[$fiber] : null;
     }

@@ -358,12 +358,20 @@ the mechanism against the test host's `echo` endpoint.
   until the endpoint closes its end, and that EOF tears the channel down (the close hook fires once).
   The caller PARKS until the teardown (`Scheduler::parkBlocked`, resumed by teardown), never polling.
   **Bound:** a timer fiber on the owning scope closes the channel at `$timeoutSeconds`, and `finish`
-  throws `ReactorFault('duplex_finish_timeout')`; teardown cancels that timer. **Cancellable:** a cancel
-  or deadline on the caller's scope wakes it at once, closes the channel, and propagates, so the caller
-  settles `Cancelled`. **Idempotent:** on a closed, closing, or torn-down channel `finish` returns
-  immediately. The close hook fires exactly once on every path — EOF, bound expiry, cancellation, and a
-  refused emit. A second `finish` while one is waiting throws `LogicException`. A refused half-close
-  (`fd_shutdown_write: …`) closes the channel and `finish` rethrows it.
+  throws `ReactorFault('duplex_finish_timeout')`; teardown cancels that timer. **Cancellation closes
+  gracefully:** a cancel or deadline that reaches the `finish` caller's scope or the scope that owns the
+  channel drops pending outbound (a partly written frame included; parked emitters refuse as on a closed
+  channel), half-closes once, and keeps delivering inbound until the endpoint's EOF, for at most 1.5 s,
+  under a detached scope the cancellation cannot reach. Then the channel tears down (the close hook fires
+  once) and the original cancellation propagates: the loop's frame settles `Cancelled` with it, and a
+  `finish` caller rethrows it after the teardown. The drain runs inside the loop's own frame, so a join,
+  a reap, or `Runtime::run` returning waits for it; a refused half-close or an explicit `close()` ends it
+  early. `close()` itself is immediate: it never waits on the endpoint, during a drain or not.
+  **Idempotent:** on a closed, closing, or torn-down channel `finish` returns immediately; during a
+  drain it waits for the teardown and returns. The close hook fires exactly once on every path — EOF,
+  bound expiry, cancellation, and a refused emit. A second `finish` while one is waiting throws
+  `LogicException`. A refused half-close (`fd_shutdown_write: …`) closes the channel and `finish`
+  rethrows it.
 
 ## Operation fingerprint (`ripht_fingerprint_*`)
 

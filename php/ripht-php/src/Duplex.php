@@ -9,6 +9,8 @@ use Ripht\Duplex\Outbound;
 use Ripht\Duplex\Policy;
 use Ripht\Native\Duplex as NativeDuplex;
 use Ripht\Native\ReactorFault;
+use Ripht\Runtime\CancelSignal;
+use Ripht\Runtime\Context as RuntimeContext;
 use Ripht\Runtime\Frame;
 use Ripht\Runtime\Scheduler;
 
@@ -42,11 +44,41 @@ use Ripht\Runtime\Scheduler;
  * GRACEFUL HALF-CLOSE: {@see finish} refuses further emits, lets the loop drain every
  * accepted outbound frame, half-closes the write side (the endpoint reads EOF), and keeps
  * delivering inbound until the endpoint closes its end; that EOF tears the channel down.
- * The caller parks for the whole exchange, bounded by a timeout and by its own scope.
+ * The caller parks for the whole exchange, bounded by a timeout.
+ *
+ * CANCELLATION CLOSES GRACEFULLY: a cancel or deadline that reaches the loop's scope or a
+ * {@see finish} caller's scope drops pending outbound, half-closes, and keeps delivering
+ * inbound until the endpoint's EOF — under a detached scope no ancestor's cancel reaches,
+ * bounded by {@see CANCEL_DRAIN_SECONDS}. The drain runs inside the loop's own frame, so
+ * whatever awaits the owning scope awaits the drain too; the loop's frame then settles
+ * `Cancelled` with the cancellation that started it.
  */
 final class Duplex
 {
     private const int CHUNK = 65536;
+
+    /**
+     * How long a cancelled channel waits for the endpoint's EOF after its half-close. It
+     * covers an endpoint that restores its own state on EOF; one that never closes its end
+     * costs the owning scope this much once, and every channel on that scope drains
+     * concurrently within the same interval.
+     */
+    private const float CANCEL_DRAIN_SECONDS = 1.5;
+
+    /**
+     * The cancellation that started the drain, or null while none has. Set once; the loop's
+     * frame rethrows it after teardown.
+     */
+    private ?CancelSignal $drainCause = null;
+
+    /**
+     * The detached scope the drain runs under: no parent, so no ancestor's cancel reaches
+     * it, and a deadline {@see CANCEL_DRAIN_SECONDS} after the drain starts.
+     */
+    private ?RuntimeContext $shield = null;
+
+    /** @var list<\Fiber<mixed, mixed, mixed, mixed>> fibers parked under the shield until teardown */
+    private array $drainWaiters = [];
 
     private bool $closing = false;
 
@@ -111,7 +143,7 @@ final class Duplex
     /**
      * Open a persistent duplex channel to the NAMED endpoint under `$policy`, and spawn
      * the single-owner loop as a fiber bound to `$context` (so the channel cannot outlive
-     * its scope, and a scope cancel tears it down). Register a consumer with {@see onEvent}
+     * its scope, and a scope cancel drains it, then tears it down). Register a consumer with {@see onEvent}
      * BEFORE the scheduler next runs the loop so no inbound event is buffered ahead of it.
      */
     public static function open(Context $context, string $endpoint, Policy $policy): self
@@ -121,6 +153,14 @@ final class Duplex
         $duplex = new self($scheduler, $handle, $policy, $context);
         $context->spawn(function (Context $loopContext) use ($duplex): void {
             $duplex->run($loopContext);
+        });
+        /**
+         * A scope cancelled before the loop first runs never starts it, so the loop's
+         * teardown never runs. The owner's reap closes the channel then; on every other
+         * path teardown has already run and this is a no-op.
+         */
+        $context->onReap(static function () use ($duplex): void {
+            $duplex->teardown();
         });
 
         return $duplex;
@@ -205,9 +245,15 @@ final class Duplex
         return $this->torndown;
     }
 
+    /** Whether a cancellation started the drain; read through a method for the same reason as {@see isClosing}. */
+    private function isDraining(): bool
+    {
+        return $this->drainCause !== null;
+    }
+
     private function refuseEmitWhenEnded(): void
     {
-        if ($this->isClosing()) {
+        if ($this->isClosing() || $this->isDraining()) {
             throw new \LogicException('Duplex::emit on a closed channel');
         }
         if ($this->isFinishing()) {
@@ -216,8 +262,9 @@ final class Duplex
     }
 
     /**
-     * Stop the loop and tear the channel down. Cancels the loop's context so a parked
-     * loop releases at once; teardown (closing the handle, firing the close hook) runs in
+     * Stop the loop and tear the channel down without waiting on the endpoint. Cancels the
+     * loop's context and the drain's shield, so a parked loop releases at once whether or
+     * not a drain is running; teardown (closing the handle, firing the close hook) runs in
      * the loop's `finally`. Idempotent.
      */
     public function close(): void
@@ -227,6 +274,7 @@ final class Duplex
         }
         $this->closing = true;
         $this->loopContext?->cancel();
+        $this->shield?->cancel();
     }
 
     /**
@@ -240,20 +288,28 @@ final class Duplex
      * FIFO wakes and throws the same way: its frame was never accepted. The wait is bounded
      * by `$timeoutSeconds`: when the endpoint has not closed by then the channel is closed
      * and `ReactorFault('duplex_finish_timeout')` is thrown. A cancel or deadline on the
-     * caller's scope wakes it at once, closes the channel, and propagates. A refused
-     * half-close closes the channel and is rethrown as its `ReactorFault`. On a channel
-     * that is already closed, closing, or torn down it returns immediately.
+     * caller's scope starts the drain (pending outbound dropped, half-close, the endpoint's
+     * EOF awaited for at most {@see CANCEL_DRAIN_SECONDS}), waits for the teardown, and then
+     * rethrows that cancellation. A refused half-close closes the channel and is rethrown
+     * as its `ReactorFault`. On a channel whose drain is running it waits for the teardown
+     * and returns; on one that is already closed, closing, or torn down it returns
+     * immediately.
      */
     public function finish(float $timeoutSeconds = 2.0): void
     {
         if ($this->closing || $this->torndown) {
             return;
         }
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('Duplex::finish must run inside a scheduled fiber');
+        if ($this->isDraining()) {
+            $this->awaitDrain($fiber);
+
+            return;
+        }
         if ($this->finishing) {
             throw new \LogicException('Duplex::finish is already waiting on this channel');
         }
-        $fiber = \Fiber::getCurrent()
-            ?? throw new \LogicException('Duplex::finish must run inside a scheduled fiber');
 
         $this->finishing = true;
         $this->finishWaiter = $fiber;
@@ -265,6 +321,12 @@ final class Duplex
             $this->scheduler->parkBlocked(function (): void {
                 $this->finishWaiter = null;
             });
+        } catch (CancelSignal $cancel) {
+            $this->finishWaiter = null;
+            $this->drainAfterCancel($cancel);
+            $this->awaitDrain($fiber);
+
+            throw $cancel;
         } catch (\Throwable $wake) {
             $this->finishWaiter = null;
             $this->close();
@@ -282,19 +344,20 @@ final class Duplex
 
     /**
      * Spawn the finish bound on the owning scope: a timer fiber that, when the channel is
-     * still up at expiry, marks the bound expired and closes the channel. Teardown cancels
-     * its scope, so a finish that completes in time leaves no fiber holding that scope open.
+     * still up at expiry, marks the bound expired and closes the channel. Teardown and the
+     * start of a drain cancel its scope, so a finish that completes in time leaves no fiber
+     * holding that scope open, and a drain is bounded by its own deadline alone.
      */
     private function startFinishBound(float $timeoutSeconds): void
     {
         $timeoutNs = (int) (max(0.0, $timeoutSeconds) * 1_000_000_000);
         $this->owner->spawn(function (Context $timer) use ($timeoutNs): void {
-            if ($this->torndown) {
+            if ($this->torndown || $this->isDraining()) {
                 return;
             }
             $this->finishTimer = $timer;
             $this->scheduler->parkOnTimer($timeoutNs);
-            if ($this->isTornDown() || $this->isClosing()) {
+            if ($this->isTornDown() || $this->isClosing() || $this->isDraining()) {
                 return;
             }
             $this->finishExpired = true;
@@ -316,27 +379,29 @@ final class Duplex
 
     /**
      * The single-owner loop body. Runs under `$loopContext` (captured for {@see close}),
-     * parks ONCE per turn on the combined interest, and services each side that readied.
-     * The `finally` guarantees teardown on every exit path — a clean close, a context
-     * cancel (a thrown `CancelSignal`), an endpoint EOF, or a frame fault.
+     * serves both streams until the channel closes or a cancellation starts the drain,
+     * runs the drain in this same frame, and rethrows the cancellation that started it
+     * once the channel is down. An explicit {@see close} skips the drain. The `finally`
+     * guarantees teardown on every exit path — a clean close, a drained cancel, an
+     * endpoint EOF, or a frame fault.
      */
     private function run(Context $loopContext): void
     {
         $this->loopContext = $loopContext;
         try {
-            while (!$this->closing) {
-                $this->halfCloseWhenDrained();
+            try {
+                $this->serve();
+            } catch (CancelSignal $cancel) {
                 if ($this->isClosing()) {
-                    break;
+                    throw $cancel;
                 }
-                $readiness = $this->scheduler->parkDuplex($this->handle, $this->hasPendingOut());
-                $this->wakes++;
-                if ($readiness['readable']) {
-                    $this->drainInbound();
-                }
-                if (!$this->closing && $readiness['writable']) {
-                    $this->drainOutboundStep();
-                }
+                $this->drainAfterCancel($cancel);
+            }
+            $cause = $this->drainCause;
+            if ($cause !== null) {
+                $this->drainUntilFarSideEof();
+
+                throw $cause;
             }
         } finally {
             $this->teardown();
@@ -344,10 +409,137 @@ final class Duplex
     }
 
     /**
+     * Park ONCE per turn on the combined interest and service each side that readied,
+     * until the channel closes or a drain starts.
+     */
+    private function serve(): void
+    {
+        while (!$this->isClosing() && !$this->isDraining()) {
+            $this->halfCloseWhenDrained();
+            if ($this->isClosing()) {
+                break;
+            }
+            $readiness = $this->scheduler->parkDuplex($this->handle, $this->hasPendingOut());
+            $this->wakes++;
+            if ($readiness['readable']) {
+                $this->drainInbound();
+            }
+            if (!$this->isClosing() && $readiness['writable']) {
+                $this->drainOutboundStep();
+            }
+        }
+    }
+
+    /**
+     * Start the drain after a cancellation reached the loop or a {@see finish} caller —
+     * once; a closed, closing, or torn-down channel has nothing to drain. Pending outbound
+     * is dropped (a partly written frame included) and parked emitters are released to
+     * refuse as on a closed channel; the finish bound is cancelled so the shield's deadline
+     * alone bounds the drain. Cancelling the loop's context wakes a loop still serving, so
+     * its next turn enters the drain.
+     */
+    private function drainAfterCancel(CancelSignal $cause): void
+    {
+        if ($this->drainCause !== null || $this->closing || $this->torndown) {
+            return;
+        }
+        $this->drainCause = $cause;
+        $this->shield = new RuntimeContext(
+            $this->scheduler,
+            null,
+            $this->scheduler->now() + (int) (self::CANCEL_DRAIN_SECONDS * 1_000_000_000),
+        );
+        $this->finishing = true;
+        $this->pendingSlot = null;
+        $this->outQueue = [];
+        $this->outFragment = '';
+        $this->releaseOutboundWaiters();
+        $this->finishTimer?->cancel();
+        $this->loopContext?->cancel();
+    }
+
+    /**
+     * The drain, run by the loop under the shield: half-close once, then deliver inbound
+     * until the endpoint's EOF. A refused half-close ends it, and so does a `CancelSignal`
+     * from the shield — its deadline, or an explicit {@see close}. The loop's own binding
+     * is restored afterwards.
+     */
+    private function drainUntilFarSideEof(): void
+    {
+        $fiber = \Fiber::getCurrent();
+        $shield = $this->shield;
+        if ($fiber === null || $shield === null) {
+            return;
+        }
+        $bound = $this->scheduler->contextOf($fiber);
+        $this->scheduler->bindContext($fiber, $shield);
+        try {
+            $this->halfCloseWhenDrained();
+            while (!$this->isClosing()) {
+                $readiness = $this->scheduler->parkDuplex($this->handle, false);
+                $this->wakes++;
+                if ($readiness['readable']) {
+                    $this->drainInbound();
+                }
+            }
+        } catch (CancelSignal) {
+            /** The shield's deadline or an explicit close ends the drain; teardown follows. */
+        } finally {
+            $this->restoreBinding($fiber, $bound);
+        }
+    }
+
+    /**
+     * Park `$fiber` under the shield until teardown, then restore its own binding. Its own
+     * scope's cancellation cannot release it early; the shield's deadline bounds the wait,
+     * and the loop tears the channel down on that same turn.
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
+    private function awaitDrain(\Fiber $fiber): void
+    {
+        $shield = $this->shield;
+        if ($shield === null || $this->isTornDown()) {
+            return;
+        }
+        $bound = $this->scheduler->contextOf($fiber);
+        $this->scheduler->bindContext($fiber, $shield);
+        $this->drainWaiters[] = $fiber;
+        try {
+            $this->scheduler->parkBlocked(function () use ($fiber): void {
+                $this->drainWaiters = array_values(array_filter(
+                    $this->drainWaiters,
+                    static fn (\Fiber $waiter): bool => $waiter !== $fiber,
+                ));
+            });
+        } catch (CancelSignal) {
+            /** The shield's deadline: the loop ends the drain and tears down on the same turn. */
+        } finally {
+            $this->restoreBinding($fiber, $bound);
+        }
+    }
+
+    /**
+     * Rebind `$fiber` to the context it ran under before the shield, or unbind it when it
+     * had none.
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
+    private function restoreBinding(\Fiber $fiber, ?RuntimeContext $bound): void
+    {
+        if ($bound === null) {
+            $this->scheduler->unbindContext($fiber);
+
+            return;
+        }
+        $this->scheduler->bindContext($fiber, $bound);
+    }
+
+    /**
      * Once finishing and every accepted outbound frame is written, shut the write side —
      * exactly once. The endpoint reads EOF; this side keeps reading until the endpoint's
      * own EOF ends the loop. A refused half-close closes the channel and is rethrown by
-     * {@see finish}.
+     * {@see finish}, unless a cancellation started the drain.
      */
     private function halfCloseWhenDrained(): void
     {
@@ -470,9 +662,10 @@ final class Duplex
 
     /**
      * Close the handle (the endpoint sees EOF and runs its cleanup), release any parked
-     * emitter and the {@see finish} caller so a close never hangs a fiber, cancel the
-     * finish bound's timer, and fire the observable close hook. Runs exactly once, from
-     * the loop's `finally`.
+     * emitter, the {@see finish} caller, and every fiber waiting out the drain so a close
+     * never hangs a fiber, cancel the finish bound's timer, and fire the observable close
+     * hook. Runs exactly once: from the loop's `finally`, or from the owner's reap when
+     * the loop never started.
      */
     private function teardown(): void
     {
@@ -485,6 +678,10 @@ final class Duplex
             $this->scheduler->resumeBlocked($this->finishWaiter, null);
             $this->finishWaiter = null;
         }
+        foreach ($this->drainWaiters as $waiter) {
+            $this->scheduler->resumeBlocked($waiter, null);
+        }
+        $this->drainWaiters = [];
         $this->finishTimer?->cancel();
         $this->scheduler->closeHandle($this->handle);
         if ($this->closeHook !== null) {
