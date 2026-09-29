@@ -46,6 +46,10 @@ use Ripht\Runtime\Scheduler;
  * delivering inbound until the endpoint closes its end; that EOF tears the channel down.
  * The caller parks for the whole exchange, bounded by a timeout.
  *
+ * WRITTEN BEFORE CONTINUING: {@see flush} parks the caller until every accepted outbound
+ * byte is on the socket, so synchronous work that follows never delays a frame emitted
+ * before it. The channel stays open; the wait is bounded by a timeout.
+ *
  * CANCELLATION CLOSES GRACEFULLY: a cancel or deadline that reaches the loop's scope or a
  * {@see finish} caller's scope drops pending outbound, half-closes, and keeps delivering
  * inbound until the endpoint's EOF — under a detached scope no ancestor's cancel reaches,
@@ -104,6 +108,23 @@ final class Duplex
 
     /** The loop's own supervised context — {@see close} cancels it to release the park. */
     private ?Context $loopContext = null;
+
+    /**
+     * The loop's own fiber. It is the only fiber that writes, so a {@see flush} from it — an
+     * inbound handler — could never be resumed by a write.
+     *
+     * @var ?\Fiber<mixed, mixed, mixed, mixed>
+     */
+    private ?\Fiber $loopFiber = null;
+
+    /** @var array<int, \Fiber<mixed, mixed, mixed, mixed>> {@see flush} callers parked until outbound is written, by flush token */
+    private array $flushWaiters = [];
+
+    /** @var array<int, Context> the scope of each waiting flush's bound timer, by flush token */
+    private array $flushTimers = [];
+
+    /** The last flush token issued; each {@see flush} call takes the next one. */
+    private int $flushTokens = 0;
 
     /** The still-unwritten tail of the outbound frame currently being drained. */
     private string $outFragment = '';
@@ -365,6 +386,97 @@ final class Duplex
         });
     }
 
+    /**
+     * Park until every outbound frame accepted so far is written to the socket, then
+     * return; the channel stays open. The loop resumes the caller on the turn its last
+     * pending byte is written. Under coalesce-latest a later emit replaces the slot, and
+     * the wait covers the replacement.
+     *
+     * Returns at once when nothing is pending — on any channel, closed or not. With data
+     * pending on a closed, closing, or torn-down channel it throws
+     * `ReactorFault('duplex_closed')`, and it throws the same when the channel tears down
+     * (a close, the endpoint's EOF, or a cancellation's drain, which drops pending output)
+     * before that data is written. The wait is bounded by `$timeoutSeconds`: at expiry it
+     * throws `ReactorFault('duplex_flush_timeout')` and the channel stays open, its pending
+     * output still queued. A cancel or deadline on the caller's scope propagates as the
+     * `CancelSignal`. Calling it from the channel's own inbound handler throws
+     * `LogicException`: that handler runs on the only fiber that writes.
+     */
+    public function flush(float $timeoutSeconds = 2.0): void
+    {
+        if (!$this->hasPendingOut()) {
+            return;
+        }
+        if ($this->closing || $this->torndown) {
+            throw new ReactorFault('duplex_closed');
+        }
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('Duplex::flush must run inside a scheduled fiber');
+        if ($fiber === $this->loopFiber) {
+            throw new \LogicException('Duplex::flush inside the channel\'s own inbound handler');
+        }
+
+        $token = ++$this->flushTokens;
+        $this->flushWaiters[$token] = $fiber;
+        $this->startFlushBound($token, $timeoutSeconds);
+        $this->scheduler->armDuplexWritable($this->handle);
+
+        try {
+            $fault = $this->scheduler->parkBlocked(function () use ($token): void {
+                unset($this->flushWaiters[$token]);
+            });
+        } finally {
+            ($this->flushTimers[$token] ?? null)?->cancel();
+            unset($this->flushTimers[$token]);
+        }
+
+        if ($fault instanceof ReactorFault) {
+            throw $fault;
+        }
+    }
+
+    /**
+     * Spawn one flush's bound on the owning scope: a timer fiber that, when that flush is
+     * still waiting at expiry, resumes it with `duplex_flush_timeout`. The waiter cancels
+     * the timer's scope when it resumes, so a flush that completes in time leaves no fiber
+     * holding that scope open.
+     */
+    private function startFlushBound(int $token, float $timeoutSeconds): void
+    {
+        $timeoutNs = (int) (max(0.0, $timeoutSeconds) * 1_000_000_000);
+        $this->owner->spawn(function (Context $timer) use ($token, $timeoutNs): void {
+            if (!isset($this->flushWaiters[$token])) {
+                return;
+            }
+            $this->flushTimers[$token] = $timer;
+            $this->scheduler->parkOnTimer($timeoutNs);
+            $this->resumeFlushWaiter($token, new ReactorFault('duplex_flush_timeout'));
+        });
+    }
+
+    /** Resume one waiting flush with `$fault`; a no-op when it has already resumed. */
+    private function resumeFlushWaiter(int $token, ReactorFault $fault): void
+    {
+        $fiber = $this->flushWaiters[$token] ?? null;
+        if ($fiber === null) {
+            return;
+        }
+        unset($this->flushWaiters[$token]);
+        $this->scheduler->resumeBlocked($fiber, $fault);
+    }
+
+    /**
+     * Resume every waiting flush: with no payload once outbound is fully written, or with
+     * the fault each rethrows.
+     */
+    private function releaseFlushWaiters(?ReactorFault $fault): void
+    {
+        foreach ($this->flushWaiters as $fiber) {
+            $this->scheduler->resumeBlocked($fiber, $fault);
+        }
+        $this->flushWaiters = [];
+    }
+
     /** How many times the loop woke — flat over an idle interval proves it parks, not spins. */
     public function wakeCount(): int
     {
@@ -388,6 +500,7 @@ final class Duplex
     private function run(Context $loopContext): void
     {
         $this->loopContext = $loopContext;
+        $this->loopFiber = \Fiber::getCurrent();
         try {
             try {
                 $this->serve();
@@ -426,6 +539,9 @@ final class Duplex
             }
             if (!$this->isClosing() && $readiness['writable']) {
                 $this->drainOutboundStep();
+                if (!$this->hasPendingOut()) {
+                    $this->releaseFlushWaiters(null);
+                }
             }
         }
     }
@@ -662,8 +778,8 @@ final class Duplex
 
     /**
      * Close the handle (the endpoint sees EOF and runs its cleanup), release any parked
-     * emitter, the {@see finish} caller, and every fiber waiting out the drain so a close
-     * never hangs a fiber, cancel the finish bound's timer, and fire the observable close
+     * emitter, the {@see finish} caller, every fiber waiting out the drain, and every
+     * {@see flush} caller (its output was never written) so a close never hangs a fiber, cancel the finish bound's timer, and fire the observable close
      * hook. Runs exactly once: from the loop's `finally`, or from the owner's reap when
      * the loop never started.
      */
@@ -682,6 +798,7 @@ final class Duplex
             $this->scheduler->resumeBlocked($waiter, null);
         }
         $this->drainWaiters = [];
+        $this->releaseFlushWaiters(new ReactorFault('duplex_closed'));
         $this->finishTimer?->cancel();
         $this->scheduler->closeHandle($this->handle);
         if ($this->closeHook !== null) {
