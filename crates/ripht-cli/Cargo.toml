@@ -34,6 +34,7 @@ tracing-subscriber.workspace = true
 nix = { workspace = true, features = ["process", "term"] }
 libc.workspace = true
 ripht-php-protocol.workspace = true
+ripht-runtime-manifest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 

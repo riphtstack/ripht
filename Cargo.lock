@@ -1848,6 +1848,7 @@ dependencies = [
  "ripht",
  "ripht-console",
  "ripht-php-protocol",
+ "ripht-runtime-manifest",
  "serde",
  "serde_json",
  "sha2",

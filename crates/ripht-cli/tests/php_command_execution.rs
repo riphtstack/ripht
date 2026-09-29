@@ -19,6 +19,18 @@ struct Output {
     stderr: Vec<u8>,
 }
 
+/// The CLI of the static prefix the build links when `RIPHT_PHP_SAPI_PREFIX` is
+/// unset: the first fallback prefix holding `lib/libphp.a`, in the build's order.
+fn build_prefix_php() -> Option<PathBuf> {
+    let home = env::var("HOME").ok()?;
+
+    ripht_runtime_manifest::fallback_prefixes(&home)
+        .into_iter()
+        .find(|prefix| prefix.join("lib/libphp.a").is_file())
+        .map(|prefix| prefix.join("bin/php"))
+        .filter(|candidate| candidate.is_file())
+}
+
 fn stock_php() -> PathBuf {
     let binary = env::var_os("RIPHT_STOCK_PHP")
         .map(PathBuf::from)
@@ -28,6 +40,7 @@ fn stock_php() -> PathBuf {
                 .map(|prefix| prefix.join("bin/php"))
                 .filter(|candidate| candidate.is_file())
         })
+        .or_else(build_prefix_php)
         .or_else(|| {
             env::var_os("PATH").and_then(|path| {
                 env::split_paths(&path)
