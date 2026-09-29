@@ -103,6 +103,6 @@ final class Io
 
     public static function accept(int $handle): int
     {
-        throw new \LogicException('Io::accept is RESERVED: a server accept loop needs a listener/accept native that the ripht_* floor does not yet provide');
+        throw new \LogicException('Io::accept is unavailable: the ripht_* floor provides no listener/accept native');
     }
 }
