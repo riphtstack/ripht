@@ -21,6 +21,10 @@ use std::io::{self, Write};
 const STALL_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// fd 1, written one whole chunk at a time.
+///
+/// While a script executes, host code must not write to `std`'s stdout: those
+/// bytes sit in its buffer and reach fd 1 out of order with PHP output.
+/// Diagnostics go to stderr.
 pub(super) struct ChunkStdout(());
 
 impl ChunkStdout {
