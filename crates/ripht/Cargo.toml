@@ -17,7 +17,7 @@ default = ["app", "ast", "env", "run", "runtime"]
 app = ["env"]
 ast = ["dep:ripht-php-ast"]
 env = ["dep:ripht-app"]
-run = ["dep:ripht-php-sapi"]
+run = ["dep:ripht-php-sapi", "dep:libc"]
 runtime = ["dep:ripht-runtime-manifest"]
 build = ["runtime", "dep:ripht-build"]
 process = ["dep:ripht-host"]
@@ -50,6 +50,7 @@ sha2 = { workspace = true, optional = true }
 
 # The PHP-runtime floor (fd reactor, fork, duplex) exists only where the worker's
 # process-event layer does: Linux and macOS.
+# `run` uses `libc` for its standard-output writer on the same targets.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true, features = ["net", "socket"] }

@@ -1,5 +1,7 @@
 //! PHP CLI parsing and execution without application command policy.
 
+mod stdout;
+
 use std::cell::RefCell;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
@@ -361,6 +363,11 @@ impl PreparedCommand {
     }
 
     /// Execute and write PHP output to an owned writer.
+    ///
+    /// Each output chunk is passed to one `write_all` call on `writer`. The
+    /// writer is never flushed: buffering, and when buffered bytes go out, are
+    /// the writer's own.
+    ///
     /// If the writer fails, the PHP program continues until it returns;
     /// further output is discarded and the first write error is returned.
     ///
@@ -392,11 +399,27 @@ impl PreparedCommand {
 
     /// Execute and write PHP output to the process's standard output.
     ///
+    /// Each output chunk is written in full to fd 1 before PHP continues, so a
+    /// partial line is never held back behind a later writer on the same
+    /// descriptor, such as a child process or a native writing the standard
+    /// stream directly. Output already buffered in `std`'s `Stdout` is flushed
+    /// first.
+    ///
+    /// On Linux and macOS the chunk bypasses `std`'s buffer and goes straight to
+    /// fd 1. A non-blocking fd 1 that is full waits for writability and resumes
+    /// from the byte it reached; the write fails only when 30 seconds pass
+    /// without progress. Elsewhere each chunk is written and flushed through
+    /// `std`'s `Stdout`.
+    ///
+    /// A write failure is handled as in [`Self::execute_to_writer`].
+    ///
     /// # Errors
     ///
     /// Returns a typed execution or standard-output error.
     pub fn execute_to_stdout(self) -> Result<ExecutionResult, CommandExecutionError> {
-        self.execute_to_writer(io::stdout())
+        let stdout = stdout::ChunkStdout::new().map_err(CommandExecutionError::Output)?;
+
+        self.execute_to_writer(stdout)
     }
 }
 
