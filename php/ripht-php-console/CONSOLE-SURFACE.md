@@ -67,7 +67,7 @@ owner**. Changes after v1.0 are ratified by both sides.
 > Owner rulings: the pipe `Native\Renderer` stays alongside the in-process path; the `ripht` binary's
 > `console` feature is ~~off by default until Phase 5~~ — superseded 2026-09-28: **on by default** (owner reconfirmed).
 
-Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
+Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
 @ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at ~~**SURFACE v1.6**~~ — superseded 2026-09-28: **SURFACE v1.7**.
 

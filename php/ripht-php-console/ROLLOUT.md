@@ -1,3 +1,10 @@
+> **SUPERSEDED — historical record (2026-09-28).** This rollout log stopped at the pre-Phase-R framing
+> (SURFACE v1.6, 17 natives, a planned `ConsoleExtension` of `ripht_console_*`/`ripht_term_*` natives),
+> none of which shipped. It is kept as history of how the console lane started. The current state is
+> [`CONSOLE-SURFACE.md`](CONSOLE-SURFACE.md) (v1.7: one `"console"` duplex endpoint, zero console natives,
+> `Session\DuplexConsole`) and the lane's roadmap. Moved here from `ripht-php-console/ROLLOUT.md` with the
+> package (owner ruling: restore, then move).
+
 # ripht-php-console — rollout status
 
 The PHP-facing, themed terminal toolkit for Ripht-built tools: prompts + components + rich rendering

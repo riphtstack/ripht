@@ -24,12 +24,12 @@ final class ConsoleFault extends \RuntimeException
         );
     }
 
-    /** The compiled render engine could not be started (no built binary and `cargo run` unavailable). */
+    /** The compiled render engine is missing from the package's `bin/`. */
     public static function rendererUnavailable(): self
     {
         return new self(
-            'could not start the render engine; build it with '
-            . '`cargo build -p ripht-console --bin ripht-console-render` or ensure cargo is on PATH',
+            'the render engine bin/ripht-console-render is missing; build it by running '
+            . '`cargo xtask php-runtime` from the Ripht repository root',
         );
     }
 

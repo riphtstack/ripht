@@ -16,8 +16,8 @@ namespace Ripht\Console\Examples;
  * The caller supplies only the ratio (reified state); the engine owns the bar width, the fill glyphs and
  * their ASCII fallback, the accent, and the percentage readout.
  *
- * Here we draw one representative frame. To watch the bar fill IN PLACE right now, run the Rust gallery:
- * `cargo run -p ripht-console --example gallery`.
+ * Here we draw one representative frame. To watch the bar fill IN PLACE right now, run the Rust `gallery`
+ * example from the Ripht repository root: `cargo run -p ripht-console --example gallery`.
  *
  * Run:
  *   ~/.ripht/php/bin/php php/examples/progress.php

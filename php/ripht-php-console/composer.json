@@ -15,7 +15,7 @@
     "repositories": [
         {
             "type": "path",
-            "url": "../../ripht-php/php"
+            "url": "../ripht-php"
         }
     ],
     "autoload": {
@@ -35,7 +35,6 @@
         ],
         "test:wire": "@php tests/session_wire.php",
         "test:protocol": "@php tests/session_protocol.php",
-        "build:engine": "cargo build --manifest-path ../../Cargo.toml -p ripht-console --bin ripht-console-render",
         "example:elements": "@php examples/elements.php",
         "example:theming": "@php examples/theming.php",
         "example:input": "@php examples/input.php",
@@ -56,7 +55,6 @@
         "test:reducers": "Run the pure prompt reducer tests (no natives).",
         "test:wire": "Run the console session wire tests against the Rust handler fixture (no natives).",
         "test:protocol": "Run the session frame classification and output-hold tests (no natives).",
-        "build:engine": "Build the ripht-console-render engine binary the examples draw through.",
         "example:elements": "Draw an Element tree (headings, table, widgets) through the Rust engine.",
         "example:theming": "Draw a custom Brand's values + the chrome the theme system renders.",
         "example:input": "Draw a single-line text prompt frame; live keystrokes land at Phase 5.",

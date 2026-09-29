@@ -15,7 +15,8 @@ namespace Ripht\Console\Examples;
  * on a fiber under the work's scope, so finishing the work cancels the frame loop.
  *
  * Here we draw one representative frame. To watch it animate IN PLACE right now (the engine owns the
- * redraw), run the Rust gallery: `cargo run -p ripht-console --example gallery`.
+ * redraw), run the Rust `gallery` example from the
+ * Ripht repository root: `cargo run -p ripht-console --example gallery`.
  *
  * Run:
  *   ~/.ripht/php/bin/php php/examples/spinner.php

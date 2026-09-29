@@ -49,7 +49,13 @@ $refuses = static function (string $body, string $label) use ($check): void {
     }
 };
 
-$fixture = file_get_contents(__DIR__ . '/../../../crates/ripht-console/tests/fixtures/session-config.json');
+/** Copied fresh from the Rust crate by `cargo xtask php-runtime`, so this check always meets the current fixture. */
+$fixturePath = __DIR__ . '/fixtures/session-config.json';
+if (!is_file($fixturePath)) {
+    fwrite(STDERR, "tests/fixtures/session-config.json is missing; run `cargo xtask php-runtime` from the Ripht repository root\n");
+    exit(1);
+}
+$fixture = file_get_contents($fixturePath);
 $check($fixture !== false, 'the Rust session-config fixture is readable');
 /** The fixture's environment: `TERM` set, every other name unset. */
 $fixtureEnv = array_fill_keys(SessionWire::ENV_NAMES, null);
