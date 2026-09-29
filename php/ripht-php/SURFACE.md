@@ -23,8 +23,12 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
 ## Execution: Runtime · Context (nursery + supervision + scope carry)
 
 - `Runtime::run(callable(Context $root): mixed $main): mixed` — boot the scheduler, make the root
-  Context, run `$main` as the root fiber, drive to completion. A deterministic construction (virtual
-  time + controllable ordering) exists for reproducible tests.
+  Context, run `$main` as the root fiber (bound to the scope it is handed), drive to completion, and
+  return `$main`'s value. A `throw new Ripht\Unwind($v)` from `$main` returns `$v` once every child is
+  awaited (a success: children are awaited, never cancelled). Any other throw from `$main` cancels the
+  whole tree, awaits the children, reaps the root, and is then rethrown from `run()`. The await is
+  cooperative: a child that never parks (a CPU loop) holds it, and nothing forces it to exit. A
+  deterministic construction (virtual time + controllable ordering) exists for reproducible tests.
 - `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
   ?\Closure $onTeardownFault = null, ?string $comprootClass = null, array $configSnapshot = [],
   list<string> $secretKeys = [], ?string $autoloadPath = null)` — the fork and config inputs are covered
@@ -256,8 +260,13 @@ the honest home for running a PHP unit off the carrier:
   cancellation-aware (a deadline kills + reaps the child).
 - `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = []): list<Completion|Refused>`
   — throws `LogicException` outside a scheduled fiber (as `parallel` does) — run N Runnables across
-  sibling processes concurrently and return the FLAT results (each element IS the
-  raw `runProcess` return, NOT wrapped in a `parallel`-style `Completed`). Prefer this over
+  sibling processes concurrently, each in its own supervised child context, and return the FLAT
+  results. Each element IS the raw `runProcess` return (a `Completion` or `Refused`, NOT wrapped in a
+  `parallel`-style `Completed`) when its work's frame completed, or that frame's own `Cancelled` /
+  `Threw` / `HostFault` when it did not. Cancellable by the caller's scope: a cancel or deadline kills and
+  reaps every in-flight child, and its slot settles `Cancelled`. A job that fails inside its child is a
+  returned completion and cancels nothing; a parent-side slot defect (a projection throw → `Threw`, or a
+  `HostFault`) cancels the live siblings as `Cancelled(SiblingFault)`, as `parallel` does. Prefer this over
   `parallel([fn($c) => $c->runProcess($a)])` for a cross-process batch — it removes the `->value->value`
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
   - **Only a named, autoloadable, allowlisted class crosses.** An inline/anonymous `Runnable` (or `$cross`

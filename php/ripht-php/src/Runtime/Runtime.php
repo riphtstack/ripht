@@ -5,14 +5,16 @@ declare(strict_types=1);
 namespace Ripht\Runtime;
 
 use Ripht\Contract\Comproot;
-use Ripht\Contract\Context as ContextContract;
 use Ripht\Contract\Runtime as RuntimeContract;
 use Ripht\Registry;
+use Ripht\Unwind;
 
 /**
  * The entry point: boot the Scheduler, make the root Context, run `$main` as the
- * root fiber, drive to completion, return its value. `Runtime::deterministic()`
- * gives the virtual-time construction for reproducible tests.
+ * root fiber, drive to completion, return its value. An `Unwind($v)` from `$main`
+ * returns `$v`; any other throw from `$main` cancels the tree, awaits and reaps it,
+ * then leaves `run()`. `Runtime::deterministic()` gives the virtual-time
+ * construction for reproducible tests.
  *
  * The `Registry`, `onScopeDerived`, and the three fork inputs belong to the Runtime,
  * not to any capability bag: the registry is the process-crossing allowlist the root
@@ -82,16 +84,31 @@ final class Runtime implements RuntimeContract
         );
         $scope = $this->bootScope($root);
         $result = null;
+        $thrown = null;
 
-        $fiber = new \Fiber(function () use ($main, $root, $scope, $scheduler, &$result): void {
+        $fiber = new \Fiber(function () use ($main, $root, $scope, $scheduler, &$result, &$thrown): void {
             $current = \Fiber::getCurrent();
             if ($current !== null) {
-                /** So main's own parks are cancellable — the bare root stays the arbiter. */
-                $scheduler->bindContext($current, $root);
+                /** `$main` runs under the scope it is handed, so its parks cancel with that scope. */
+                $scheduler->bindContext($current, $scope);
             }
-            $result = $main($scope);
-            /** Structured: the root awaits every child main spawned. */
-            $root->join();
+            /**
+             * Structured close of the root fiber. A return or an `Unwind` is a success:
+             * every child `$main` spawned is awaited, never cancelled. Any other throw
+             * cancels the whole tree first, then awaits it, so a long-lived child cannot
+             * hold `run()` open; the throw is rethrown once the tree is reaped.
+             */
+            try {
+                $result = $main($scope);
+                $this->await($scope, $root);
+            } catch (Unwind $unwind) {
+                $result = $unwind->value;
+                $this->await($scope, $root);
+            } catch (\Throwable $error) {
+                $thrown = $error;
+                $root->cancel();
+                $this->await($scope, $root);
+            }
         });
         $scheduler->enqueue($fiber);
         $scheduler->run();
@@ -103,7 +120,20 @@ final class Runtime implements RuntimeContract
          */
         $root->reapAsRoot();
 
+        if ($thrown !== null) {
+            throw $thrown;
+        }
+
         return $result;
+    }
+
+    /** Await the children spawned on `$main`'s scope, then those spawned on the root. */
+    private function await(Context $scope, Context $root): void
+    {
+        $scope->join();
+        if ($scope !== $root) {
+            $root->join();
+        }
     }
 
     /**
@@ -120,7 +150,7 @@ final class Runtime implements RuntimeContract
      * ERROR, never a silent fallback: the carried-`Env` model is the whole point of
      * naming a comproot.
      */
-    private function bootScope(Context $root): ContextContract
+    private function bootScope(Context $root): Context
     {
         if ($this->comprootClass === null) {
             return $root;

@@ -56,7 +56,7 @@ final class Context implements ContextContract
 
     /**
      * The bare scope-tree children this scope created via `child`/`withCarried`/
-     * `withDeadline` (NOT the framed fibers `spawn`/`parallel` mint — those settle
+     * `withDeadline` (NOT the framed fibers `spawn`/`parallel`/`parallelProcess` mint — those settle
      * their own `Completion` through `runFramed`). A bare node has no run-framed
      * reap of its own, so it exits — and fires its `onReap` teardown — when its
      * CREATING scope reaps, cascaded LIFO from `reap`. That is what makes
@@ -225,7 +225,7 @@ final class Context implements ContextContract
     /**
      * Track a bare scope node so it reaps (and fires its `onReap`) when this scope
      * reaps — the consumer-facing derivers (`child`/`withCarried`/`withDeadline`)
-     * route through here; the framed children of `spawn`/`parallel` do NOT (they reap
+     * route through here; the framed children of `spawn`/`parallel`/`parallelProcess` do NOT (they reap
      * through `runFramed` with their own `Completion`).
      */
     private function adoptScope(self $node): self
@@ -352,7 +352,7 @@ final class Context implements ContextContract
      * value for its own subtree only; this scope is untouched. The value stays
      * opaque — core never looks inside it.
      */
-    public function withCarried(mixed $value): ContextContract
+    public function withCarried(mixed $value): self
     {
         $child = $this->adoptScope($this->newChild());
         $child->carried = $value;
@@ -599,14 +599,22 @@ final class Context implements ContextContract
     }
 
     /**
-     * Run several `Runnable`s cross-process CONCURRENTLY — one fiber per work, each
-     * calling `runProcess`, all spawned and in flight at once. Every fiber parks on
-     * its child's reply, so the siblings run in parallel; a done-counter resumes the
-     * calling fiber once the last reply lands. Results are positional and FLAT: each
-     * element is that work's raw `runProcess` return, with no `parallel`-style
-     * `Completed` wrapping. The same `$cross` overrides are handed to every child.
-     * Like `parallel`, it throws `LogicException` outside a scheduled fiber: with no
-     * caller to park, nothing would ever fill the results.
+     * Run several `Runnable`s cross-process CONCURRENTLY — each work in its own framed
+     * child of a nursery under this context, one fiber per work, all spawned and in
+     * flight at once. Every fiber parks on its child's reply, so the siblings run in
+     * parallel; a done-counter resumes the calling fiber once the last slot settles.
+     * The same `$cross` overrides are handed to every child.
+     *
+     * Each work's frame is bound to its own context, so this context's deadline or
+     * cancel releases its park: the forked child is killed and reaped, and the slot
+     * settles `Cancelled`. Results are positional and FLAT, one per work:
+     *   - the frame completed    -> the raw `runProcess` return (its `Completion` or `Refused`)
+     *   - the frame did not      -> the frame's own `Cancelled` / `Threw` / `HostFault`
+     * A job that fails inside its child is a returned `Completion`, so it cancels
+     * nothing. A parent-side defect in a slot (a projection throw → `Threw`, or a
+     * `HostFault`) cancels the live siblings as `Cancelled(SiblingFault)`, as `parallel`
+     * does. Like `parallel`, it throws `LogicException` outside a scheduled fiber: with
+     * no caller to park, nothing would ever fill the results.
      *
      * @param list<Runnable> $works
      * @param list<Projectable> $cross
@@ -624,10 +632,20 @@ final class Context implements ContextContract
         $done = 0;
         $parent = \Fiber::getCurrent()
             ?? throw new \LogicException('Context::parallelProcess must run inside a scheduled fiber');
+        $nursery = $this->newChild();
 
         foreach ($works as $index => $work) {
-            $fiber = new \Fiber(function () use ($work, $cross, $index, &$results, &$done, $total, $parent): void {
-                $results[$index] = $this->runProcess($work, $cross);
+            $child = $nursery->newChild();
+            $fiber = new \Fiber(function () use ($work, $cross, $child, $index, &$results, &$done, $total, $parent, $nursery): void {
+                $completion = $this->runFramed(
+                    static fn (self $framed): Completion|Refused => $framed->runProcess($work, $cross),
+                    $child,
+                );
+                $settled = $completion instanceof Completed ? $completion->value : null;
+                $results[$index] = $settled instanceof Completion || $settled instanceof Refused ? $settled : $completion;
+                if ($completion instanceof Threw || $completion instanceof HostFault) {
+                    $nursery->cancelWith(CancelCause::SiblingFault);
+                }
                 $done++;
                 if ($done === $total) {
                     $this->scheduler->enqueue($parent);
@@ -638,7 +656,11 @@ final class Context implements ContextContract
 
         \Fiber::suspend();
 
-        /** @var list<Completion|Refused> $results */
+        /**
+         * Every slot is filled by the time the last child resumes us above.
+         *
+         * @var list<Completion|Refused> $results
+         */
         return $results;
     }
 
