@@ -28,6 +28,9 @@ final class Scheduler
     /** The largest single read from the signal handle; a signal frame is a few dozen bytes. */
     private const int SIGNAL_READ = 4096;
 
+    /** How long {@see awaitSignalSubscription} waits for the `subscribed` frame. */
+    private const int SUBSCRIPTION_WAIT_NS = 250_000_000;
+
     /** @var list<array{0: \Fiber<mixed, mixed, mixed, mixed>, 1: mixed}> fibers ready to start/resume with a value */
     private array $ready = [];
 
@@ -408,6 +411,33 @@ final class Scheduler
         $this->reactor->close($handle);
     }
 
+    /**
+     * Wait up to 250 ms for the watch's `{"kind":"subscribed"}` frame, the host's word that
+     * a signal from here on is framed rather than forcing the exit. Returns the moment it
+     * arrives. A signal frame read first is handed to the watch callback and the wait goes
+     * on; an end of stream ends the watch and the wait; with no frame in the bound the
+     * watch stays live. A no-op when no watch is live. Call it before {@see run}, so the
+     * loop starts its fibers subscribed.
+     */
+    public function awaitSignalSubscription(): void
+    {
+        $deadline = hrtime(true) + self::SUBSCRIPTION_WAIT_NS;
+        while ($this->signalWatch !== null) {
+            $remainingNs = $deadline - hrtime(true);
+            if ($remainingNs <= 0) {
+                return;
+            }
+            foreach ($this->reactor->poll($remainingNs) as $event) {
+                if ($this->signalWatch === null || $event['handle'] !== $this->signalWatch['handle'] || !$event['readable']) {
+                    continue;
+                }
+                if ($this->serviceSignalWatch()) {
+                    return;
+                }
+            }
+        }
+    }
+
     /** Whether a signal watch is live on this scheduler. */
     public function isWatchingSignals(): bool
     {
@@ -551,25 +581,33 @@ final class Scheduler
     /**
      * Read what the signal handle has ready and hand each complete signal frame's cause to
      * the watch callback. An end of stream, or a length prefix no frame can have, ends the
-     * watch and closes the handle.
+     * watch and closes the handle. Returns whether a `subscribed` frame was among them.
+     *
+     * @phpstan-impure
      */
-    private function serviceSignalWatch(): void
+    private function serviceSignalWatch(): bool
     {
         if ($this->signalWatch === null) {
-            return;
+            return false;
         }
         $chunk = $this->reactor->read($this->signalWatch['handle'], self::SIGNAL_READ);
         if ($chunk === '') {
             $this->unwatchSignals();
 
-            return;
+            return false;
         }
         $this->signalWatch['buffer'] .= $chunk;
         $onSignal = $this->signalWatch['onSignal'];
         $causes = [];
+        $subscribed = false;
         try {
             while (($body = Frame::tryTake($this->signalWatch['buffer'])) !== null) {
-                $cause = self::signalCause($body);
+                $frame = json_decode($body, true);
+                if (!is_array($frame)) {
+                    continue;
+                }
+                $subscribed = $subscribed || ($frame['kind'] ?? null) === 'subscribed';
+                $cause = self::signalCause($frame);
                 if ($cause !== null) {
                     $causes[] = $cause;
                 }
@@ -580,13 +618,18 @@ final class Scheduler
         foreach ($causes as $cause) {
             $onSignal($cause);
         }
+
+        return $subscribed;
     }
 
-    /** The cause a signal frame body names, or null for any other body. */
-    private static function signalCause(string $body): ?CancelCause
+    /**
+     * The cause a decoded signal frame names, or null for any other frame.
+     *
+     * @param array<mixed> $frame
+     */
+    private static function signalCause(array $frame): ?CancelCause
     {
-        $frame = json_decode($body, true);
-        if (!is_array($frame) || ($frame['kind'] ?? null) !== 'signal') {
+        if (($frame['kind'] ?? null) !== 'signal') {
             return null;
         }
 

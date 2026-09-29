@@ -18,6 +18,12 @@ declare(strict_types=1);
  *   8) eof_on_the_signal_handle_unwatches — the far end closing ends the watch
  *   9) no_endpoint_runs_without_signals — `tryOpen('signals')` is null and `run()` works
  *  10) interrupt_and_terminate_cross_the_fork_codec
+ *  11) subscribed_frame_ends_the_subscription_wait_at_once — the ack is consumed, the watch stays
+ *  12) signal_before_the_ack_still_cancels — its cause reaches the callback, the wait goes on to the ack
+ *  13) signal_without_an_ack_waits_out_the_bound — the cause is dispatched and the wait runs ~250 ms
+ *  14) eof_before_the_ack_unwatches — the wait ends at once and the watch is gone
+ *  15) no_frame_gives_up_at_the_bound — the wait ends at ~250 ms and the watch stays live
+ *  16) no_endpoint_pays_no_subscription_wait — a trivial `Runtime::run` returns in < 50 ms
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/signals.php
@@ -241,6 +247,152 @@ try {
             "{$case}: Cancelled({$cause->name}) crosses the codec intact",
         );
     }
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$subscribed = Frame::encode(json_encode(['kind' => 'subscribed'], JSON_THROW_ON_ERROR));
+
+/**
+ * A scheduler watching a fresh socket pair, with `$frames` already written to it (and the
+ * write end closed when `$close`). Returns the scheduler, the write end, and the list the
+ * watch callback appends each cause to.
+ *
+ * @param list<string> $frames
+ * @return array{0: Scheduler, 1: int, 2: \ArrayObject<int, CancelCause>}
+ */
+$watched = static function (array $frames, bool $close = false): array {
+    $scheduler = new Scheduler();
+    $pair = $scheduler->pipe();
+    foreach ($frames as $bytes) {
+        $scheduler->fdWrite($pair['write'], $bytes);
+    }
+    if ($close) {
+        $scheduler->closeHandle($pair['write']);
+    }
+    /** @var \ArrayObject<int, CancelCause> $causes */
+    $causes = new \ArrayObject();
+    $scheduler->watchSignals($pair['read'], static function (CancelCause $cause) use ($causes): void {
+        $causes[] = $cause;
+    });
+
+    return [$scheduler, $pair['write'], $causes];
+};
+
+/** Milliseconds `awaitSignalSubscription` took on `$scheduler`. */
+$timedWait = static function (Scheduler $scheduler): float {
+    $t0 = hrtime(true);
+    $scheduler->awaitSignalSubscription();
+
+    return (hrtime(true) - $t0) / 1_000_000;
+};
+
+$case = 'subscribed_frame_ends_the_subscription_wait_at_once';
+try {
+    [$scheduler, $write, $causes] = $watched([$subscribed]);
+    $elapsedMs = $timedWait($scheduler);
+    $assert($elapsedMs < 50.0, "{$case}: the wait returned on the ack (elapsed {$elapsedMs} ms)");
+    $assert($scheduler->isWatchingSignals(), "{$case}: the watch stays live after the ack");
+    $assert(count($causes) === 0, "{$case}: the ack is not a signal");
+    $scheduler->fdWrite($write, $frame('interrupt'));
+    $scheduler->enqueue(new \Fiber(static function (): void {
+        Time::sleep(0.05);
+    }));
+    $scheduler->run();
+    $assert(
+        count($causes) === 1 && $causes[0] === CancelCause::Interrupt,
+        "{$case}: a signal after the ack reaches the callback (got " . count($causes) . ' causes)',
+    );
+    $scheduler->unwatchSignals();
+    $scheduler->closeHandle($write);
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'signal_before_the_ack_still_cancels';
+try {
+    [$scheduler, $write, $causes] = $watched([$frame('terminate'), $subscribed]);
+    $elapsedMs = $timedWait($scheduler);
+    $assert(
+        count($causes) === 1 && $causes[0] === CancelCause::Terminate,
+        "{$case}: the signal frame's cause reached the callback (got " . count($causes) . ' causes)',
+    );
+    $assert($elapsedMs < 50.0, "{$case}: the ack after it ended the wait (elapsed {$elapsedMs} ms)");
+    $assert($scheduler->isWatchingSignals(), "{$case}: the watch stays live");
+    $scheduler->unwatchSignals();
+    $scheduler->closeHandle($write);
+
+    $cause = $causeOf(static function (ContextContract $c) use ($frame, $subscribed): void {
+        assert($c instanceof Context);
+        $scheduler = Scheduler::current();
+        $pair = $scheduler->pipe();
+        $scheduler->fdWrite($pair['write'], $frame('interrupt') . $subscribed);
+        $scheduler->watchSignals($pair['read'], static function (CancelCause $cause) use ($c): void {
+            $c->cancelWith($cause);
+        });
+        $scheduler->awaitSignalSubscription();
+        Time::sleep(10.0);
+    });
+    $assert($cause === CancelCause::Interrupt, "{$case}: the dispatched cause cancels the run (got " . ($cause?->name ?? 'none') . ')');
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'signal_without_an_ack_waits_out_the_bound';
+try {
+    [$scheduler, $write, $causes] = $watched([$frame('interrupt')]);
+    $elapsedMs = $timedWait($scheduler);
+    $assert(
+        count($causes) === 1 && $causes[0] === CancelCause::Interrupt,
+        "{$case}: the signal frame's cause reached the callback (got " . count($causes) . ' causes)',
+    );
+    $assert($elapsedMs >= 240.0 && $elapsedMs < 500.0, "{$case}: the wait went on for the ack until the bound (elapsed {$elapsedMs} ms)");
+    $assert($scheduler->isWatchingSignals(), "{$case}: the watch stays live");
+    $scheduler->unwatchSignals();
+    $scheduler->closeHandle($write);
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'eof_before_the_ack_unwatches';
+try {
+    [$scheduler, , $causes] = $watched([], true);
+    $elapsedMs = $timedWait($scheduler);
+    $assert($elapsedMs < 50.0, "{$case}: the wait ended on EOF (elapsed {$elapsedMs} ms)");
+    $assert(!$scheduler->isWatchingSignals(), "{$case}: the watch ended");
+    $assert(count($causes) === 0, "{$case}: EOF is not a signal");
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'no_frame_gives_up_at_the_bound';
+try {
+    [$scheduler, $write, $causes] = $watched([]);
+    $elapsedMs = $timedWait($scheduler);
+    $assert($elapsedMs >= 240.0 && $elapsedMs < 500.0, "{$case}: the wait gave up at the bound (elapsed {$elapsedMs} ms)");
+    $assert($scheduler->isWatchingSignals(), "{$case}: the watch stays live");
+    $scheduler->fdWrite($write, $frame('terminate'));
+    $scheduler->enqueue(new \Fiber(static function (): void {
+        Time::sleep(0.05);
+    }));
+    $scheduler->run();
+    $assert(
+        count($causes) === 1 && $causes[0] === CancelCause::Terminate,
+        "{$case}: a later signal frame still reaches the callback (got " . count($causes) . ' causes)',
+    );
+    $scheduler->unwatchSignals();
+    $scheduler->closeHandle($write);
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'no_endpoint_pays_no_subscription_wait';
+try {
+    $t0 = hrtime(true);
+    $result = new Runtime()->run(static fn (): string => 'ran');
+    $elapsedMs = (hrtime(true) - $t0) / 1_000_000;
+    $assert($result === 'ran', "{$case}: run() returned the main value");
+    $assert($elapsedMs < 50.0, "{$case}: run() without the endpoint returned at once (elapsed {$elapsedMs} ms)");
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }

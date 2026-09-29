@@ -297,7 +297,10 @@ the mechanism against the test host's `echo` endpoint.
 - **PHP side:** `Native\Duplex` is the only caller of `ripht_duplex_open`. `open()` raises a refusal as
   `ReactorFault`; `tryOpen()` maps `unknown_endpoint` (and a missing native) to `null` for an optional
   endpoint, which is how `Runtime::run` subscribes to `signals` (frames
-  `{"kind":"signal","signal":"interrupt"|"terminate"}`; end of stream ends the watch).
+  `{"kind":"signal","signal":"interrupt"|"terminate"}`; end of stream ends the watch). Every
+  subscription opens with one `{"kind":"subscribed"}` frame, written once the host registered the
+  subscriber and never preceded by a signal frame; `run()` waits up to 250 ms for it before `$main`
+  starts, and only when `tryOpen` returned a handle.
 - **Endpoint registry = a GENERIC `name → handler` map carrying OPAQUE frame bytes.** ripht NEVER
   knows a frame's schema and NEVER names a specific real endpoint — the endpoint set and the frame
   wire are CONSUMER POLICY. The test host (`crates/ripht-php-test-host`) registers a `"echo"` TEST endpoint

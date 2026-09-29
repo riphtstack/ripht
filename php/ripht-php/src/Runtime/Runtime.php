@@ -140,6 +140,10 @@ final class Runtime implements RuntimeContract
      * observes cancels the root with `Interrupt` or `Terminate`, every parked fiber releases
      * with that cause, and `run()` rethrows it as a `CancelSignal`. A deterministic Runtime
      * never subscribes, and a host without the endpoint leaves the loop without signals.
+     *
+     * With a handle open, `$main` starts once the host acknowledged the subscription, or
+     * after at most 250 ms without the acknowledgement: from then on a signal is framed to
+     * the loop, never a forced exit. A run with no handle does not wait.
      */
     private function watchSignals(Scheduler $scheduler, Context $root): void
     {
@@ -153,6 +157,7 @@ final class Runtime implements RuntimeContract
         $scheduler->watchSignals($handle, static function (CancelCause $cause) use ($root): void {
             $root->cancelWith($cause);
         });
+        $scheduler->awaitSignalSubscription();
     }
 
     /** Await the children spawned on `$main`'s scope, then those spawned on the root. */

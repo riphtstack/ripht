@@ -7,6 +7,8 @@ declare(strict_types=1);
  *   1) the_host_registers_the_signals_endpoint — `tryOpen('signals')` returns a handle
  *   2) a_quiet_watch_lets_run_return — `Runtime::run` watches for signals while it runs,
  *      returns its main value, and ends the watch on its way out
+ *   3) main_starts_on_the_acknowledgement — `$main` starts < 50 ms after `run()` is entered,
+ *      subscribed: the host's `subscribed` frame ends the wait, not its 250 ms bound
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   bin/ripht run tests/signals_host.php
@@ -55,6 +57,22 @@ try {
     $assert($result === 'ran', "{$case}: run() returned the main value");
     $assert($elapsedMs < 1_000.0, "{$case}: the watch never held the loop open (elapsed {$elapsedMs} ms)");
     $assert($inside instanceof Scheduler && !$inside->isWatchingSignals(), "{$case}: run() ended the watch on its way out");
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'main_starts_on_the_acknowledgement';
+try {
+    $startedNs = null;
+    $watching = null;
+    $t0 = hrtime(true);
+    new Runtime()->run(static function () use (&$startedNs, &$watching): void {
+        $startedNs = hrtime(true);
+        $watching = Scheduler::current()->isWatchingSignals();
+    });
+    $entryMs = $startedNs === null ? null : ($startedNs - $t0) / 1_000_000;
+    $assert($watching === true, "{$case}: \$main ran subscribed");
+    $assert($entryMs !== null && $entryMs < 50.0, "{$case}: \$main started on the ack (entry " . var_export($entryMs, true) . ' ms)');
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }

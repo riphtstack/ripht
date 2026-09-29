@@ -37,7 +37,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   `null`, and the loop then runs without signals). The first SIGINT or SIGTERM the host observes
   cancels the root with `CancelCause::Interrupt` or `CancelCause::Terminate`; every parked fiber
   releases with that cause (descendants keep it, it never reads as `ParentCancel`), and `run()`
-  rethrows it as `CancelSignal`. A deterministic Runtime never subscribes. Signals reach the loop only
+  rethrows it as `CancelSignal`. With the endpoint open, `$main` starts once the host acknowledged the
+  subscription (its `subscribed` frame), or after at most 250 ms without it, so a signal sent as
+  `$main` starts is delivered to the loop rather than forcing the exit; a run without the endpoint
+  never waits. A deterministic Runtime never subscribes. Signals reach the loop only
   when it waits: fibers that keep each other ready without parking, or a CPU loop, see the cancel at
   their next park.
 - `Scheduler::watchSignals(int $handle, \Closure(CancelCause): void $onSignal)` ·

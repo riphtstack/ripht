@@ -1,4 +1,6 @@
 //! `test-host --signals` observes SIGINT and SIGTERM the way `ripht run` does.
+//! A signal sent as `$main` starts unwinds the run cooperatively, since
+//! `Runtime::run` holds the subscription's acknowledgement before `$main` runs.
 //! Its `echo` endpoint can hold its end open after EOF, which keeps a cancelled
 //! duplex channel draining for the whole drain bound: a second signal ends the
 //! process without waiting on that drain.
@@ -7,7 +9,7 @@
 
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -19,9 +21,14 @@ const CASE_DEADLINE: Duration = Duration::from_secs(30);
 
 const READY_DEADLINE: Duration = Duration::from_secs(20);
 
-/// How long after `READY` the Runtime's `"signals"` subscription may take to
-/// register, and the first signal's cancel to reach the channel's drain.
+/// How long the first signal's cancel may take to reach the channel's drain.
 const SETTLE: Duration = Duration::from_millis(300);
+
+/// How many runs signal themselves as `$main` starts.
+const SELF_SIGNAL_RUNS: usize = 50;
+
+/// The line the self-signalling fixture's `onReap` prints.
+const REAPED_LINE: &str = "REAPED";
 
 /// The line a forced exit writes, whichever signal forced it.
 const FORCED_EXIT_LINE: &str = "exiting without PHP shutdown";
@@ -112,7 +119,6 @@ fn a_second_signal_preempts_an_in_flight_duplex_drain() {
         );
     }
 
-    thread::sleep(SETTLE);
     send(&child, libc::SIGTERM);
     thread::sleep(SETTLE);
     send(&child, libc::SIGTERM);
@@ -132,4 +138,47 @@ fn a_second_signal_preempts_an_in_flight_duplex_drain() {
         "the second signal waited on the drain: {after_second:?}"
     );
     assert!(stderr.contains(FORCED_EXIT_LINE), "{stderr}");
+}
+
+#[test]
+fn a_signal_as_main_starts_is_cooperative() {
+    let sources = ripht_php_sources();
+    let sources = sources
+        .to_str()
+        .expect("the ripht-php sources path is UTF-8");
+
+    for run in 1..=SELF_SIGNAL_RUNS {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_test-host"))
+            .arg(fixture("signals_self_term.php"))
+            .arg(format!("RIPHT_PHP_SOURCES={sources}"))
+            .arg("--signals")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn test-host");
+        let mut stderr = child.stderr.take().expect("stderr pipe");
+        let drain = thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+
+            text
+        });
+        let status = wait_bounded(&mut child);
+        let stderr = drain.join().expect("stderr reader");
+
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGTERM),
+            "run {run}: {status:?}; stderr {stderr}"
+        );
+        assert!(
+            !stderr.contains(FORCED_EXIT_LINE),
+            "run {run}: the signal forced the exit; stderr {stderr}"
+        );
+        assert!(
+            stderr.lines().any(|line| line == REAPED_LINE),
+            "run {run}: onReap did not run; stderr {stderr}"
+        );
+    }
 }

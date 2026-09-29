@@ -203,9 +203,19 @@ fn first_signal() -> Option<ObservedSignal> {
     observed(FIRST.load(Ordering::Acquire))
 }
 
-/// The duplex frame for `signal`: a big-endian `u32` length, then the JSON body.
+/// The body of the frame that opens every subscription.
+const SUBSCRIBED_BODY: &str = r#"{"kind":"subscribed"}"#;
+
+/// The duplex frame for `signal`.
 fn signal_frame(signal: ObservedSignal) -> Vec<u8> {
-    let body = format!(r#"{{"kind":"signal","signal":"{}"}}"#, signal_name(signal));
+    frame(&format!(
+        r#"{{"kind":"signal","signal":"{}"}}"#,
+        signal_name(signal)
+    ))
+}
+
+/// A duplex frame: a big-endian `u32` length, then the JSON `body`.
+fn frame(body: &str) -> Vec<u8> {
     let length = u32::try_from(body.len()).unwrap_or(u32::MAX);
     let mut frame = Vec::with_capacity(4 + body.len());
 
@@ -485,23 +495,7 @@ fn deliver(signal: ObservedSignal) -> bool {
     let mut delivered = false;
 
     for subscriber in subscribers().iter() {
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
-        #[cfg(target_os = "macos")]
-        let flags = libc::MSG_DONTWAIT;
-
-        // SAFETY: the subscriber's socket is open while it is registered, and the
-        // lock is held; the buffer is `frame`, valid for its length.
-        let sent = unsafe {
-            libc::send(
-                subscriber.stream.as_raw_fd(),
-                frame.as_ptr().cast(),
-                frame.len(),
-                flags,
-            )
-        };
-
-        if usize::try_from(sent).is_ok_and(|sent| sent == frame.len()) {
+        if send_whole(&subscriber.stream, &frame) {
             delivered = true;
         } else {
             let _ = subscriber.stream.shutdown(std::net::Shutdown::Both);
@@ -509,6 +503,28 @@ fn deliver(signal: ObservedSignal) -> bool {
     }
 
     delivered
+}
+
+/// Sends `frame` on `stream` in one non-blocking call. Returns whether all of
+/// it was sent.
+fn send_whole(stream: &UnixStream, frame: &[u8]) -> bool {
+    #[cfg(target_os = "linux")]
+    let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+    #[cfg(target_os = "macos")]
+    let flags = libc::MSG_DONTWAIT;
+
+    // SAFETY: `stream` is an open socket borrowed for the call; the buffer is
+    // `frame`, valid for its length.
+    let sent = unsafe {
+        libc::send(
+            stream.as_raw_fd(),
+            frame.as_ptr().cast(),
+            frame.len(),
+            flags,
+        )
+    };
+
+    usize::try_from(sent).is_ok_and(|sent| sent == frame.len())
 }
 
 /// Why [`wait_readable`] returned.
@@ -666,6 +682,8 @@ impl SignalWatch {
 ///
 /// A PHP runtime opens it to receive SIGINT and SIGTERM as frames while its run
 /// is live: `[u32-BE length]{"kind":"signal","signal":"interrupt"|"terminate"}`.
+/// Every subscription opens with one `[u32-BE length]{"kind":"subscribed"}`
+/// frame, written once the subscriber is registered; no signal frame precedes it.
 /// It frames nothing unless the process observes signals
 /// ([`EngineProcess::observe_signals`](super::EngineProcess::observe_signals));
 /// until then, and when the script's own `pcntl_signal` handlers own both
@@ -695,10 +713,16 @@ impl EngineExtension for SignalEndpoint {
 }
 
 /// Serves one `"signals"` subscription: registers a duplicate of the socket as
-/// a subscriber, reads until PHP closes its end, then deregisters. Bytes PHP
-/// sends are discarded. In a process whose watcher is not live — one that never
+/// a subscriber and writes the `subscribed` frame under one hold of the
+/// subscriber lock, reads until PHP closes its end, then deregisters; a
+/// `subscribed` frame that cannot be written ends the subscription instead.
+/// Bytes PHP sends are discarded. In a process whose watcher is not live — one that never
 /// observed signals, or a forked child — it returns at once and PHP reads
 /// end-of-file.
+///
+/// [`deliver`] takes the same lock, so a signal frame never precedes the
+/// `subscribed` frame: a signal PHP sees after it is cooperative, and a signal
+/// before it met no subscriber and forced the exit.
 ///
 /// The socket stays blocking for this read; the watcher's writes are
 /// non-blocking per call.
@@ -713,7 +737,15 @@ fn serve_subscriber(fd: OwnedFd) {
     };
     let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
 
-    subscribers().push(Subscriber { id, stream: writer });
+    {
+        let mut subscribers = subscribers();
+
+        if !send_whole(&writer, &frame(SUBSCRIBED_BODY)) {
+            return;
+        }
+
+        subscribers.push(Subscriber { id, stream: writer });
+    }
 
     let mut reader = &stream;
     let mut discard = [0_u8; 256];
@@ -738,7 +770,9 @@ mod tests {
 
     use ripht_host::process::events::ObservedSignal;
 
-    use super::{Action, Event, State, on_event, on_settle, release, signal_frame};
+    use super::{
+        Action, Event, SUBSCRIBED_BODY, State, frame, on_event, on_settle, release, signal_frame,
+    };
     use crate::extension::floor::{duplex, reactor, test_globals};
 
     fn nonblocking(fd: RawFd) -> bool {
@@ -856,6 +890,18 @@ mod tests {
     fn the_frame_is_length_prefixed_json() {
         let frame = signal_frame(ObservedSignal::Terminate);
         let body = br#"{"kind":"signal","signal":"terminate"}"#;
+
+        assert_eq!(
+            &frame[..4],
+            &u32::try_from(body.len()).expect("fits").to_be_bytes()
+        );
+        assert_eq!(&frame[4..], body);
+    }
+
+    #[test]
+    fn the_subscribed_frame_is_length_prefixed_json() {
+        let frame = frame(SUBSCRIBED_BODY);
+        let body = br#"{"kind":"subscribed"}"#;
 
         assert_eq!(
             &frame[..4],

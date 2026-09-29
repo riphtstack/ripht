@@ -417,10 +417,13 @@ fn a_pcntl_fork_child_signal_does_not_force_the_parent() {
     );
 }
 
-/// Opens the `"signals"` endpoint and prints `READY`; `$signals` is its handle.
+/// Opens the `"signals"` endpoint, reads its `subscribed` frame, and prints
+/// `READY`; `$signals` is its handle.
 const SUBSCRIBE: &str = r#"<?php
     $signals = ripht_duplex_open('signals')['handle'];
     ripht_fd_arm($signals, true, false);
+    ripht_fd_poll(10_000_000_000);
+    ripht_fd_read($signals, 4096);
     fwrite(STDERR, "READY\n");
 "#;
 
@@ -759,10 +762,6 @@ fn runtime_application(body: &str) -> TempDir {
     root
 }
 
-/// How long the Runtime's `"signals"` subscription may take to register after
-/// the script printed `READY`: the endpoint's handler thread registers it.
-const SUBSCRIPTION_SETTLE: Duration = Duration::from_millis(100);
-
 /// The line a forced exit writes, whichever signal forced it.
 const FORCED_EXIT_LINE: &str = "exiting without PHP shutdown";
 
@@ -789,8 +788,6 @@ fn assert_cooperative_unwind(signal: libc::c_int) {
     let (mut child, _stdout) = spawn_quiet_stdout(application.path());
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
-
-    thread::sleep(SUBSCRIPTION_SETTLE);
 
     let exited = signal_and_wait(&mut child, signal, stderr);
     let stderr = text(&exited.stderr);
@@ -843,8 +840,6 @@ fn std_flags_are_blocking_after_a_cooperative_signal_exit() {
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
 
-    thread::sleep(SUBSCRIPTION_SETTLE);
-
     let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
     let flags = open_file_flags(&held).expect("F_GETFL on the held write end");
     let stderr = text(&exited.stderr);
@@ -890,8 +885,6 @@ fn a_runtime_busy_loop_is_forced_within_the_bound() {
         .expect("ripht run starts");
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
-
-    thread::sleep(SUBSCRIPTION_SETTLE);
 
     let exited = signal_and_wait(&mut child, libc::SIGTERM, stderr);
     let flags = open_file_flags(&held).expect("F_GETFL on the held write end");
@@ -948,7 +941,6 @@ fn a_second_signal_forces_at_once_through_the_runtime() {
     let stderr = child.stderr.take().expect("stderr pipe");
     let stderr = await_ready(&mut child, stderr);
 
-    thread::sleep(SUBSCRIPTION_SETTLE);
     send(&child, libc::SIGINT);
     stderr.await_line("REAPING", Duration::from_secs(1));
 
