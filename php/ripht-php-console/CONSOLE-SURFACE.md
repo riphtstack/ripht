@@ -318,6 +318,10 @@ finally
 - **Held output is bounded at 1 MiB** (`Session\OutputHold`). Past it, bytes are counted and dropped; the
   next console call throws `ConsoleFault::outputOverflow($dropped)`; after restore the held output is
   written, then one line naming the dropped count. Output is never interleaved with a draw.
+- **One component draws per session at a time.** `render()` replaces the session's whole frame, and every
+  prompt reads the one event channel. Two components drawing, or two prompts reading, in the same
+  session overwrite each other's frame and split the keys. Run components one after another, or give each
+  its own session. Composing several components into one frame is planned.
 - **Single terminal owner.** While a session is open, fd 1 and fd 2 are the handler's. Buffered PHP output
   is held as above. **fd-level writers are unsupported during a session**: `Std::out()`/`Std::err()`, direct
   `fwrite(STDERR)`, child processes, and engine warnings written straight to a descriptor. They bypass
