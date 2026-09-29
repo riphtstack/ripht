@@ -71,7 +71,7 @@ $run = static function (string $case, bool $pty, string $keys, float $keysAfter)
 
     $process = proc_open($command, [0 => $stdin, 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
     if (!is_resource($process)) {
-        return ['stdout' => '', 'stderr' => 'proc_open failed', 'timedOut' => false];
+        return ['stdout' => '', 'stderr' => 'proc_open failed', 'timedOut' => false, 'exitCode' => null];
     }
 
     $streams = [1 => $pipes[1], 2 => $pipes[2]];
@@ -84,6 +84,7 @@ $run = static function (string $case, bool $pty, string $keys, float $keysAfter)
     $deadline = $start + 20.0;
     $timedOut = false;
     $exitedAt = null;
+    $exitCode = null;
     while ($streams !== []) {
         $read = array_values($streams);
         $write = null;
@@ -106,8 +107,12 @@ $run = static function (string $case, bool $pty, string $keys, float $keysAfter)
         }
 
         $now = microtime(true);
-        if ($exitedAt === null && !proc_get_status($process)['running']) {
-            $exitedAt = $now;
+        if ($exitedAt === null) {
+            $status = proc_get_status($process);
+            if (!$status['running']) {
+                $exitedAt = $now;
+                $exitCode = $status['exitcode'];
+            }
         }
         if ($exitedAt !== null && $now - $exitedAt > 1.0) {
             break;
@@ -119,12 +124,30 @@ $run = static function (string $case, bool $pty, string $keys, float $keysAfter)
         }
     }
 
+    // The child has exited but its last bytes can still be in flight through script(1) and the pipe:
+    // drain every stream to end-of-file (bounded) before deciding what the case printed.
+    if (!$timedOut) {
+        foreach ($streams as $fd => $stream) {
+            stream_set_blocking($stream, true);
+            stream_set_timeout($stream, 5);
+            $rest = stream_get_contents($stream);
+            if (is_string($rest)) {
+                $captured[$fd] .= $rest;
+            }
+        }
+    }
+
     foreach ($pipes as $pipe) {
         fclose($pipe);
     }
-    proc_close($process);
+    $closed = proc_close($process);
 
-    return ['stdout' => $captured[1], 'stderr' => $captured[2], 'timedOut' => $timedOut];
+    return [
+        'stdout' => $captured[1],
+        'stderr' => $captured[2],
+        'timedOut' => $timedOut,
+        'exitCode' => $exitCode ?? $closed,
+    ];
 };
 
 /**
@@ -235,6 +258,56 @@ $cases = [
             $check($cooked($r['stty'] ?? null), 'last_render_reaches_the_terminal: the terminal is cooked as soon as session() returns');
         },
     ],
+    'input_takes_typed_keys' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => "abc\r",
+        'keysAfter' => 1.0,
+        'checks' => static function (array $r) use ($check, $cooked): void {
+            $check(($r['answer'] ?? null) === 'abc', 'input_takes_typed_keys: typing abc then Enter answers abc');
+            $check($cooked($r['stty'] ?? null), 'input_takes_typed_keys: the terminal is cooked after the prompt');
+        },
+    ],
+    'select_follows_arrow_keys' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => "\x1b[B\x1b[B\r",
+        'keysAfter' => 1.0,
+        'checks' => static function (array $r) use ($check, $cooked): void {
+            $check(($r['answer'] ?? null) === 'three', 'select_follows_arrow_keys: Down, Down, Enter picks the third choice');
+            $check($cooked($r['stty'] ?? null), 'select_follows_arrow_keys: the terminal is cooked after the prompt');
+        },
+    ],
+    'confirm_takes_y' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => "y\r",
+        'keysAfter' => 1.0,
+        'checks' => static function (array $r) use ($check, $cooked): void {
+            $check(($r['answer'] ?? null) === true, 'confirm_takes_y: y then Enter confirms');
+            $check($cooked($r['stty'] ?? null), 'confirm_takes_y: the terminal is cooked after the prompt');
+        },
+    ],
+    'spinner_returns_its_work' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check, $cooked): void {
+            $check(($r['result'] ?? null) === 'done', 'spinner_returns_its_work: the work\'s result comes back');
+            $check(str_contains($output, 'Working'), 'spinner_returns_its_work: the spinner is drawn while the work runs');
+            $check($cooked($r['stty'] ?? null), 'spinner_returns_its_work: the terminal is cooked after the spinner');
+        },
+    ],
+    'resize_arrives_as_an_event' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r) use ($check): void {
+            $check(($r['size'] ?? null) === ['columns' => 100, 'rows' => 30], 'resize_arrives_as_an_event: the new size arrives as a ResizeEvent');
+        },
+    ],
     'over_cap_render_refuses_before_emitting' => [
         'pty' => true,
         'alt' => false,
@@ -273,7 +346,14 @@ foreach ($cases as $name => $case) {
     $decoded = $result($ran['stdout']);
     $results[$name] = $decoded;
     if (is_string($decoded)) {
-        $check(false, "{$name}: prints one well-formed RESULT line ({$decoded}); stderr: " . trim($ran['stderr']));
+        $check(false, sprintf(
+            '%s: prints one well-formed RESULT line (%s); exit %s; stderr: %s; last output: %s',
+            $name,
+            $decoded,
+            var_export($ran['exitCode'], true),
+            trim($ran['stderr']),
+            json_encode(substr($ran['stdout'], -2048)),
+        ));
 
         continue;
     }
