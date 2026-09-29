@@ -210,6 +210,7 @@ pub mod process {
     #[cfg(unix)]
     pub use ripht_host::process::ProcessSignalOutcome;
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub use ripht_host::process::events::{
         EventBatch, ObservedSignal, ProcessEvent, ProcessEventError, ProcessEventOptions,
         ProcessEventWait, WakeReceiver, WakeSender, WakeStatus, WatchToken, WorkToken,
