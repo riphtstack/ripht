@@ -399,9 +399,8 @@ the mechanism against the test host's `echo` endpoint.
   waiter with `ReactorFault('duplex_flush_timeout')`; the channel stays open and its output stays queued.
   With output unwritten on a closed channel, or when the channel tears down (close, the endpoint's EOF,
   or a cancellation's drain) before it is written, `flush` throws `ReactorFault('duplex_closed')`. A
-  cancellation's drain discards pending output and records whether it discarded any
-  (`Duplex::$outputDropped`); once it has, every later `flush` throws `ReactorFault('duplex_closed')`
-  although nothing is pending. `close()` discards nothing — unwritten output stays pending, so the
+  cancellation's drain discards pending output; once a drain has discarded any, every later `flush`
+  on that channel throws `ReactorFault('duplex_closed')` although nothing is pending. `close()` discards nothing — unwritten output stays pending, so the
   first rule already makes a later `flush` throw. A cancel on the caller's scope propagates as its `CancelSignal`. A
   flush from the channel's own inbound handler throws `LogicException`: that handler runs on the only
   fiber that writes. No new native.

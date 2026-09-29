@@ -728,8 +728,10 @@ impl EngineExtension for SignalEndpoint {
 /// `subscribed` frame: a signal PHP sees after it is cooperative, and a signal
 /// before it met no subscriber and forced the exit.
 ///
-/// The socket stays blocking for this read; the watcher's writes are
-/// non-blocking per call.
+/// The read waits in a blocking socket with a 50 ms receive timeout
+/// ([`SUBSCRIBER_READ_TICK`]) and re-reads after each, so a missed end-of-stream
+/// wakeup delays it at most one tick; the watcher's writes are non-blocking per
+/// call.
 ///
 /// Public for a host that registers the `"signals"` endpoint under its own
 /// extension and runs this handler from its own.

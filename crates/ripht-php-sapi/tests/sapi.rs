@@ -3499,7 +3499,7 @@ fn module_entry_is_registered_with_the_engine() {
 const DESCRIPTOR_CENSUS: &str = if cfg!(target_os = "linux") {
     r#"for fd in /proc/$$/fd/*; do id=$(stat -L -c '%i' "$fd" 2>/dev/null) && echo "${fd##*/} $id"; done; true"#
 } else {
-    r#"for fd in /dev/fd/*; do id=$(stat -L -f '%i' "$fd" 2>/dev/null) && echo "${fd##*/} $id"; done; true"#
+    r#"for fd in /dev/fd/*; do if [ "${fd##*/}" = 2 ]; then id=$(stat -L -f '%i' "$fd"); else id=$(stat -L -f '%i' "$fd" 2>/dev/null); fi && echo "${fd##*/} $id"; done; true"#
 };
 
 fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
@@ -3535,6 +3535,7 @@ fn spawned_child_inherits_no_request_stdio_duplicates() {
         .args(["-c", DESCRIPTOR_CENSUS])
         .stdin(std::process::Stdio::inherit())
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
         .output()
         .expect("failed to spawn the baseline census");
     assert!(baseline.status.success());
