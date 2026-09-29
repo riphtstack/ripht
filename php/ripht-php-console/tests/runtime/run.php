@@ -295,6 +295,18 @@ $cases = [
             $check($distinct <= 40, "progress_moves_while_work_holds_the_cpu: 1000 reports are not 1000 writes ({$distinct} distinct percentages)");
         },
     ],
+    'ignored_events_emit_nothing' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'steps' => [['IGNORE-LIST', str_repeat("\x1b[B", 5) . "\r"]],
+        'checks' => static function (array $r) use ($check): void {
+            $check(($r['answer'] ?? null) === 'three', 'ignored_events_emit_nothing: five Downs then Enter pick the last item');
+            $emits = $r['emits'] ?? null;
+            $check($emits === 3, 'ignored_events_emit_nothing: only the three distinct views are sent (' . json_encode($emits) . ' emits)');
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,
@@ -324,12 +336,12 @@ foreach ($cases as $name => $case) {
     $results[$name] = $decoded;
     if (is_string($decoded)) {
         $check(false, sprintf(
-            '%s: prints one well-formed RESULT line (%s); exit %s; stderr: %s; last output: %s',
+            '%s: prints one well-formed RESULT line (%s); exit %s; stderr: %s; uncaught or last output: %s',
             $name,
             $decoded,
             var_export($ran['exitCode'], true),
             trim($ran['stderr']),
-            json_encode(substr($ran['stdout'], -2048)),
+            json_encode(preg_match('/Uncaught [^\n]*/', $ran['stdout'], $uncaught) === 1 ? $uncaught[0] : substr($ran['stdout'], -2048)),
         ));
 
         continue;

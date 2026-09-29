@@ -62,6 +62,9 @@ final class DuplexConsole implements Console
 
     private int $emittedBytes = 0;
 
+    /** The last body sent, so a composed frame identical to it is not sent again. */
+    private ?string $lastBody = null;
+
     /** The default region: what this console's own render, clear and events act on. */
     private readonly Region $main;
 
@@ -223,7 +226,10 @@ final class DuplexConsole implements Console
         return $region;
     }
 
-    /** @internal emits the frame every region composes: the open regions' elements, in order */
+    /**
+     * @internal emits the frame every region composes: the open regions' elements, in order. A
+     * body identical to the last one sent is skipped; the handler still shows that frame.
+     */
     public function compose(): void
     {
         $elements = [];
@@ -233,7 +239,12 @@ final class DuplexConsole implements Console
                 $elements[] = $slot;
             }
         }
-        $this->emit(SessionWire::render($elements));
+        $body = SessionWire::render($elements);
+        if ($body === $this->lastBody) {
+            return;
+        }
+        $this->emit($body);
+        $this->lastBody = $body;
     }
 
     /** @internal gives `$region` focus: key events go to it until it closes or another subscribes */

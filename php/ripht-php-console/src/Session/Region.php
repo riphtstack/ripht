@@ -60,6 +60,11 @@ final class Region implements Console
         return $this->events;
     }
 
+    /**
+     * Shows `$element` in this region. A frame that comes out identical to the last one sent is
+     * dropped by the session, after encoding: comparing the encoded body is cheaper than comparing
+     * two equal element trees, whose lists a prompt rebuilds on every view.
+     */
     public function render(Element $element): void
     {
         $this->guard();
@@ -70,6 +75,9 @@ final class Region implements Console
     public function clear(): void
     {
         $this->guard();
+        if ($this->slot === null) {
+            return;
+        }
         $this->slot = null;
         $this->session->compose();
     }
