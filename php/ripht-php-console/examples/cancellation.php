@@ -5,9 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * CANCELLATION — one model, non-Consumer. A deadline and a Ctrl-C both surface as the SAME `Cancelled`
- * outcome, and the terminal is restored either way (the console session's handler restores it). In a real app
- * (Phase 5):
+ * CANCELLATION — one model. A deadline and a Ctrl-C both surface as the SAME `Cancelled`
+ * outcome, and the terminal is restored either way (the console session's handler restores it). Under `ripht run`:
  *
  *   new Runtime()->run(static function (Context $c): void {
  *       [$name] = $c->withDeadline(5.0)->parallel([
@@ -17,11 +16,11 @@ namespace Ripht\Console\Examples;
  *   });
  *
  * Here we draw one representative frame of that bounded prompt with a note on the single cancellation
- * model. The live deadline/Ctrl-C behavior arrives at Phase 5.
+ * model; the live deadline/Ctrl-C behavior needs the Ripht runtime's console session.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/cancellation.php
- *   composer -d php run example:cancellation
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/cancellation.php
+ *   composer run example:cancellation
  */
 
 require __DIR__ . '/../vendor/autoload.php';

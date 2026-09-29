@@ -119,7 +119,6 @@ fn only_reply(exchange: &Value) -> Value {
     serde_json::from_str(frames[0].as_str().expect("frame text")).expect("the frame is JSON")
 }
 
-// S4-T1 — the c24 successor
 #[test]
 fn ripht_run_off_tty_refuses_terminal_unavailable() {
     let app = application(OFF_TTY, false);
@@ -130,9 +129,9 @@ fn ripht_run_off_tty_refuses_terminal_unavailable() {
     assert_eq!(reply["refused"], "terminal_unavailable");
 }
 
-// S4-T2 — a fork child boots with the same endpoint set (open-to-any-unit) and is refused off a
-// terminal. Headless, the parent's stdout is a pipe too, so this can't isolate the child's
-// stdin=/dev/null rule; the pty proof (S4-T4) asserts that on a real terminal.
+// A fork child boots with the same endpoint set and is refused off a terminal. Headless, the
+// parent's stdout is a pipe too, so this can't isolate the child's stdin=/dev/null rule;
+// `console_pty.rs` asserts that on a real terminal.
 #[test]
 fn a_fork_child_reaches_the_console_endpoint_and_is_refused_off_tty() {
     let app = application(FORK_PARENT, true);

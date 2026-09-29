@@ -5,7 +5,7 @@ declare(strict_types=1);
 /**
  * PROMPT REDUCERS — the pure state machines for Confirm and Select, replayed with synthetic events.
  *
- * Run: ~/.ripht/php/bin/php php/tests/prompt_reducers.php
+ * Run (from the package root): ~/.ripht/php/bin/php tests/prompt_reducers.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * SPINNER — a spinner animating while background work runs, non-Consumer. In a real app (Phase 5):
+ * SPINNER — a spinner animating while background work runs. Under `ripht run`:
  *
  *   $result = Spinner::fromEnv($ctx->carried())->run($ctx, 'building the runtime store',
  *       static fn (Context $c): string => build_the_store($c));
@@ -18,9 +18,9 @@ namespace Ripht\Console\Examples;
  * redraw), run the Rust `gallery` example from the
  * Ripht repository root: `cargo run -p ripht-console --example gallery`.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/spinner.php
- *   composer -d php run example:spinner
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/spinner.php
+ *   composer run example:spinner
  */
 
 require __DIR__ . '/../vendor/autoload.php';

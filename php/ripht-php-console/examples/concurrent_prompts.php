@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * CONCURRENT PROMPTS — THE HEADLINE, non-Consumer. A MultiSelect and a background fetch (shown with a
+ * CONCURRENT PROMPTS — THE HEADLINE. A MultiSelect and a background fetch (shown with a
  * Spinner) run CONCURRENTLY under one Context, on the reactor, zero-poll: the user navigates the list
  * while the fetch runs and the spinner animates. A Ctrl-C cancels the WHOLE scope — every fiber settles
  * as one Cancelled and the terminal restores. No blocking PHP prompt library can do this.
  *
- * In a real app (Phase 5):
+ * Under `ripht run`:
  *
  *   new Runtime()->run(static function (Context $c): void {
  *       [$features, $defaults] = $c->parallel([
@@ -19,12 +19,12 @@ namespace Ripht\Console\Examples;
  *       ]);
  *   });
  *
- * Here we draw one representative frame of the two widgets composed under that scope. Live concurrency +
- * one-Cancelled-for-all arrive at Phase 5 (the `ripht_term_*` event channel + a live host).
+ * Here we draw one representative frame of the two widgets composed under that scope. Live concurrency and
+ * one-Cancelled-for-all need the Ripht runtime's console session.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/concurrent_prompts.php
- *   composer -d php run example:concurrent_prompts
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/concurrent_prompts.php
+ *   composer run example:concurrent_prompts
  */
 
 require __DIR__ . '/../vendor/autoload.php';

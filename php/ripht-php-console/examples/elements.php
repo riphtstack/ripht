@@ -5,16 +5,17 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * ELEMENTS — a render-intent drawn through the engine, non-Consumer. A tool states its output as a tree
+ * ELEMENTS — a render-intent drawn through the engine. A tool states its output as a tree
  * of Element VALUES — headings, a table, and the interactive widgets (spinner, progress, input, choice
  * list) — and {@see Renderer::draw()} encodes it to the versioned wire and hands it to the compiled Rust
  * engine, which decodes and draws it. PHP emits reified state; it never builds a byte, a glyph, or a
- * color. This is the exact path a real app takes (the engine is the in-process native at Phase 3; here
- * it is the sibling `ripht-console-render` binary — same wire, same renderer).
+ * color. This is the exact path a real app takes (under `ripht run` the engine draws in-process over
+ * the console session; here it is the package's `ripht-console-render` binary — same wire, same
+ * renderer).
  *
- * Run (from the ripht-php-console crate root):
- *   ~/.ripht/php/bin/php php/examples/elements.php
- *   composer -d php run example:elements
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/elements.php
+ *   composer run example:elements
  */
 
 require __DIR__ . '/../vendor/autoload.php';

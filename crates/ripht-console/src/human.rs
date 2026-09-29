@@ -43,9 +43,8 @@ fn fold(value: &str, room: usize) -> Vec<&str> {
 /// Shortens `value` to `width` display columns, ending in `ellipsis` when it had
 /// to cut.
 ///
-/// Consumed by the byte-writing `surface` and the redrawable `live` region;
-/// held here beside `fold` so every width decision stays in one module.
-#[allow(dead_code)] // surface/live consume this as they land.
+/// Held here beside `fold` so every width decision stays in one module.
+#[allow(dead_code)] // No caller in this crate.
 pub(crate) fn truncate(value: &str, width: usize, ellipsis: &str) -> String {
     if value.width() <= width {
         return value.to_string();

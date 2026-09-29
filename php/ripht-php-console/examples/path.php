@@ -5,17 +5,17 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * PATH — a path prompt with filesystem completions, non-Consumer. In a real app (Phase 5):
+ * PATH — a path prompt with filesystem completions. Under `ripht run`:
  *
  *   $dir = Path::fromEnv($ctx->carried(), 'project directory', $completer)->run($ctx); // string
  *
  * A text field plus completion suggestions the reducer computed (the `$completer` maps a partial path to
  * candidates); the engine draws the field, the cursor, and the muted completions beneath it. Here we
- * draw one representative frame. Live completion arrives at Phase 5.
+ * draw one representative frame. Live completion needs the Ripht runtime.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/path.php
- *   composer -d php run example:path
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/path.php
+ *   composer run example:path
  */
 
 require __DIR__ . '/../vendor/autoload.php';

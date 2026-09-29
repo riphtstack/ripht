@@ -6,11 +6,10 @@ declare(strict_types=1);
  * INPUT REDUCER — the pure interaction state machine, verified with synthetic terminal events.
  *
  * No natives, no terminal: Input::reduce is a pure (state, event) -> state function, so the whole
- * keyboard behavior of the input prompt is checked by replaying events and asserting the state. This
- * is the "verified now" half of the reactor-native prompt — run() wiring to the live Console is
- * Phase-5.
+ * keyboard behavior of the input prompt is checked by replaying events and asserting the state.
+ * run()'s wiring to a live Console needs the Ripht runtime and is not exercised here.
  *
- * Run: ~/.ripht/php/bin/php php/tests/input_reducer.php
+ * Run (from the package root): ~/.ripht/php/bin/php tests/input_reducer.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

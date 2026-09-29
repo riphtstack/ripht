@@ -99,7 +99,7 @@ fn run_on_pty(application: &std::path::Path, slave: &OwnedFd, master: OwnedFd) -
     (output, status.success())
 }
 
-// S4-T4 — plus the fork-child stdin rule S4-T2 can't isolate headless
+// Also asserts the fork-child stdin rule, which headless `console_endpoint.rs` can't isolate.
 #[test]
 fn a_console_session_draws_in_process_and_restores_the_pty() {
     let app = tempfile::tempdir().expect("temporary application directory");

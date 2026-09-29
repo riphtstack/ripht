@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * MULTISELECT — a multi-choice list with Space to toggle, non-Consumer. In a real app (Phase 5):
+ * MULTISELECT — a multi-choice list with Space to toggle. Under `ripht run`:
  *
  *   $features = MultiSelect::fromEnv($ctx->carried(), 'features', [
  *       new Choice('Authentication', 'auth'), new Choice('Caching', 'cache'),
@@ -14,11 +14,11 @@ namespace Ripht\Console\Examples;
  *
  * Like Select but each visible item carries a checkbox; the reducer owns the active index and which are
  * selected, the engine owns the checkbox glyphs and the highlight. Here we draw one representative frame
- * (auth + queue checked, queue active). Live toggling arrives at Phase 5.
+ * (auth + queue checked, queue active). Live toggling needs the Ripht runtime.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/multiselect.php
- *   composer -d php run example:multiselect
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/multiselect.php
+ *   composer run example:multiselect
  */
 
 require __DIR__ . '/../vendor/autoload.php';

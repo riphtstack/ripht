@@ -87,7 +87,7 @@ pub enum Align {
     /// Left-aligned (the default).
     #[default]
     Start,
-    /// Right-aligned — for counts and sizes. Consumed by the renderer once it lands.
+    /// Right-aligned — for counts and sizes.
     #[cfg_attr(not(test), allow(dead_code))]
     End,
 }

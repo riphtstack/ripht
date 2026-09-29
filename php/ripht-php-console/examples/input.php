@@ -5,18 +5,18 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * INPUT — a single-line text prompt, non-Consumer. In a real app (Phase 5) this is one call:
+ * INPUT — a single-line text prompt. Under `ripht run` this is one call:
  *
  *   $name = Input::fromEnv($ctx->carried(), 'project name')->run($ctx); // string
  *
  * The component is a pure reducer + a `view()` that packs state into an {@see InputField} render-intent;
  * the engine owns the prompt marker, the cursor glyph, and its placement. Here we draw one
- * representative frame of that widget through the engine. Live keystrokes arrive at Phase 5 (the
- * `ripht_term_*` event channel feeding the reducer).
+ * representative frame of that widget through the engine. Live keystrokes need the Ripht runtime,
+ * whose console session feeds terminal events to the reducer.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/input.php
- *   composer -d php run example:input
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/input.php
+ *   composer run example:input
  */
 
 require __DIR__ . '/../vendor/autoload.php';

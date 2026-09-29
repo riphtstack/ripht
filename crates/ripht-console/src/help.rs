@@ -206,10 +206,10 @@ mod tests {
             color: true,
             width: None,
         };
-        let rendered = render("consumer info\nripht info", "consumer", viewport);
+        let rendered = render("acme info\nripht info", "acme", viewport);
         let lines: Vec<&str> = rendered.lines().collect();
 
-        // The `consumer` line is accented (carries an escape); the `ripht` line is a
+        // The `acme` line is accented (carries an escape); the `ripht` line is a
         // plain row.
         assert!(lines[0].contains('\u{1b}'), "{rendered:?}");
         assert!(!lines[1].contains('\u{1b}'), "{rendered:?}");

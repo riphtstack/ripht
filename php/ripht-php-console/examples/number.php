@@ -5,17 +5,17 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * NUMBER — a bounded number stepper, non-Consumer. In a real app (Phase 5):
+ * NUMBER — a bounded number stepper. Under `ripht run`:
  *
  *   $workers = Number::fromEnv($ctx->carried(), 'workers', min: 1.0, max: 16.0, step: 1.0)->run($ctx);
  *
  * The reducer owns the value text and stepping/validation against the bounds; the engine draws the
  * label, the value, and a muted bounds hint. Here we draw one representative frame. Live stepping
- * arrives at Phase 5.
+ * needs the Ripht runtime.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/number.php
- *   composer -d php run example:number
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/number.php
+ *   composer run example:number
  */
 
 require __DIR__ . '/../vendor/autoload.php';

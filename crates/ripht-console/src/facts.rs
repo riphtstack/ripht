@@ -146,7 +146,7 @@ mod tests {
         })
     }
 
-    // E1-T2 (resolution half; the session half draws with them)
+    // The resolution half: `session::tests` draws a frame with these facts.
     #[test]
     fn snapshot_values_resolve_to_the_same_facts_the_environment_would() {
         let facts = Facts::resolve(
@@ -182,7 +182,6 @@ mod tests {
         println!("ORACLE={choice:?}");
     }
 
-    // E1-T4
     #[test]
     fn color_precedence_matches_anstream() {
         let non_terminal_rows: &[&[(&str, &str)]] = &[

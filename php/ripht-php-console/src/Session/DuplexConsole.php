@@ -154,9 +154,8 @@ final class DuplexConsole implements Console
      * Ends the session; idempotent. The handler sees EOF and restores the terminal on its own thread.
      *
      * `Duplex::close()` only requests the teardown, so this returns before the handler has finished
-     * restoring the terminal, and output written straight after it can race the restore. Once the
-     * core's `Duplex::finish()` lands (core C2), this calls it instead, and returns only after the
-     * handler has restored the terminal.
+     * restoring the terminal, and output written straight after it can race the restore. `Duplex` has
+     * no call that waits for the restore.
      */
     public function close(): void
     {

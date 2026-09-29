@@ -1,8 +1,5 @@
-# Analyzes src at level max @ PHP 8.4 (this lib's floor). The Contract types are pure
-# value objects and enums; the Native adapters (Phase 3) will add `scanFiles` for the
-# console-native stub once those natives land. Prompt-component behavior is verified by
-# execution against the real ripht runtime, not static analysis, for the same reason the
-# ripht-php stage tests are execution-gated.
+# Analyzes src and examples at level max @ PHP 8.4 (this lib's floor). Prompt-component
+# behavior is verified by executing the tests, not by static analysis.
 parameters:
     level: max
     phpVersion: 80400

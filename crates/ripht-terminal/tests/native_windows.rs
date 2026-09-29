@@ -1,4 +1,4 @@
-//! Native Windows console and ConPTY acceptance proof.
+//! Native Windows console and ConPTY capability, event, and restoration proof.
 
 #![cfg(windows)]
 

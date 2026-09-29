@@ -12,7 +12,7 @@ declare(strict_types=1);
  * content, and an oversized render is refused before it would reach the transport. No natives, no
  * terminal.
  *
- * Run: ~/.ripht/php/bin/php php/tests/session_wire.php
+ * Run (from the package root): ~/.ripht/php/bin/php tests/session_wire.php
  */
 
 require __DIR__ . '/../vendor/autoload.php';

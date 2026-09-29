@@ -5,18 +5,18 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * THEMING — a Brand plus the chrome it drives, non-Consumer. A tool supplies its own accent ladder and
+ * THEMING — a Brand plus the chrome it drives. A tool supplies its own accent ladder and
  * mark glyphs; the engine renders every prompt and report with them. Semantic COLORS (green=success)
  * and box-drawing stay engine-owned — a brand is chrome + markers only, never a hex for a verdict.
  *
- * The Brand is injected into the engine at the capability seam ({@see \Ripht\Console\Contract\Console::brand()},
- * wired at Phase 3), not carried on the render-intent wire — so through this dev transport the engine
- * draws the chrome showcase with its own default brand. The Facts block below reads back the custom
+ * The Brand reaches the engine through the console session's config frame
+ * ({@see \Ripht\Console\Contract\Console::brand()}), not on the render-intent wire — so through the
+ * standalone renderer the engine draws the chrome showcase with its own default brand. The Facts block below reads back the custom
  * brand's configured values so you can see what a consumer supplies.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/theming.php
- *   composer -d php run example:theming
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/theming.php
+ *   composer run example:theming
  */
 
 require __DIR__ . '/../vendor/autoload.php';

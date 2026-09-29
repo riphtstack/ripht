@@ -1192,7 +1192,6 @@ mod tests {
             .collect()
     }
 
-    // T1
     #[test]
     fn a_session_opens_draws_and_tears_down_in_reverse_order() {
         let log = Log::default();
@@ -1212,7 +1211,6 @@ mod tests {
         assert_eq!(log[3..], ["leave alt", "restore raw"]);
     }
 
-    // T2
     #[test]
     fn a_panic_still_restores_the_terminal_and_closes_the_socket() {
         let log = Log::default();
@@ -1236,7 +1234,6 @@ mod tests {
         );
     }
 
-    // T3
     #[test]
     fn a_config_without_a_brand_is_refused_before_the_terminal_is_touched() {
         let log = Log::default();
@@ -1252,7 +1249,6 @@ mod tests {
         assert!(log_of(&log).is_empty(), "the terminal was never opened");
     }
 
-    // T4
     #[test]
     fn a_config_with_an_unknown_field_is_refused() {
         let mut value = config("inline");
@@ -1264,7 +1260,6 @@ mod tests {
         );
     }
 
-    // T5
     #[test]
     fn the_session_draws_with_the_config_brand() {
         let log = Log::default();
@@ -1285,7 +1280,6 @@ mod tests {
         );
     }
 
-    // T6
     #[test]
     fn a_bad_render_frame_is_drawn_as_a_diagnostic_and_the_session_continues() {
         let log = Log::default();
@@ -1306,7 +1300,6 @@ mod tests {
         assert!(draws[1].contains("recovered"));
     }
 
-    // T7
     #[test]
     fn a_frame_that_is_not_json_is_drawn_as_a_diagnostic() {
         let log = Log::default();
@@ -1326,7 +1319,6 @@ mod tests {
         );
     }
 
-    // T8
     #[test]
     fn the_last_frame_before_close_is_drawn() {
         let log = Log::default();
@@ -1343,7 +1335,6 @@ mod tests {
         assert!(draws(&log).last().unwrap().contains("last"));
     }
 
-    // T9
     #[test]
     fn terminal_events_are_forwarded_and_a_resize_redraws() {
         let log = Log::default();
@@ -1384,7 +1375,6 @@ mod tests {
         assert_eq!(draws(&log).len(), 2, "the resize redrew the shown frame");
     }
 
-    // T10
     #[test]
     fn an_oversized_frame_ends_the_session_with_a_refusal() {
         let log = Log::default();
@@ -1401,7 +1391,6 @@ mod tests {
         assert_eq!(log_of(&log), ["enter raw", "restore raw"]);
     }
 
-    // T11
     #[test]
     fn a_close_before_the_config_ends_quietly() {
         let log = Log::default();
@@ -1414,7 +1403,6 @@ mod tests {
         assert!(log_of(&log).is_empty());
     }
 
-    // T12
     #[test]
     fn a_redraw_keeps_the_unchanged_leading_lines() {
         let shown = vec!["a".to_string(), "b".to_string(), "c".to_string()];
@@ -1425,7 +1413,6 @@ mod tests {
         assert_eq!(first_change(&[], &["a"]), 0);
     }
 
-    // T13
     #[test]
     fn glyphs_are_interned_once_and_capped() {
         let mut glyphs = BTreeSet::new();
@@ -1446,7 +1433,7 @@ mod tests {
         );
     }
 
-    // Shared fixture: ripht-php's sandbox test sends this file verbatim, so this crate keeps it valid.
+    // Shared fixture: the PHP console tests send this file verbatim, so this crate keeps it valid.
     #[test]
     fn the_shared_config_fixture_decodes_to_the_default_brand() {
         let fixture = include_str!("../tests/fixtures/session-config.json");
@@ -1457,7 +1444,6 @@ mod tests {
         assert_eq!(config.brand, Brand::default());
     }
 
-    // E1-T1
     #[test]
     fn the_session_draw_path_reads_no_environment() {
         let source = include_str!("session.rs");
@@ -1485,7 +1471,7 @@ mod tests {
         );
     }
 
-    // E1-T2 (session half; `facts::tests` covers the resolution)
+    // The session half: `facts::tests` covers how these facts resolve.
     #[test]
     fn config_env_facts_reach_the_drawn_frame() {
         let log = Log::default();
@@ -1507,7 +1493,6 @@ mod tests {
         assert!(drawn.contains("\u{1b}["), "color from TERM: {drawn:?}");
     }
 
-    // E1-T3
     #[test]
     fn an_env_map_that_is_not_exactly_the_allowlist_is_refused() {
         let mut extra = config("inline");
@@ -1528,7 +1513,6 @@ mod tests {
         assert!(details.iter().all(|detail| !detail.contains("SECRET")));
     }
 
-    // E1-T5
     #[test]
     fn a_background_process_is_refused_the_terminal() {
         let own = ProcessGroupId::new(100).unwrap();
@@ -1549,7 +1533,6 @@ mod tests {
         assert!(require_foreground(None).is_err());
     }
 
-    // T14
     #[test]
     fn frames_match_the_duplex_byte_layout() {
         // serde_json writes object keys sorted, so the body is `{"ready":true,"v":1}`.
@@ -1562,7 +1545,6 @@ mod tests {
         );
     }
 
-    // T15
     #[test]
     fn a_peer_that_stops_reading_cannot_freeze_the_terminal() {
         let log = Log::default();
@@ -1589,7 +1571,6 @@ mod tests {
         );
     }
 
-    // T16
     #[test]
     fn pending_resizes_coalesce_latest_wins_and_keys_stay_lossless() {
         let mut pending = Pending::default();
@@ -1612,7 +1593,6 @@ mod tests {
         );
     }
 
-    // T17
     #[test]
     fn a_detail_never_echoes_frame_content() {
         let mut unknown = config("inline");
@@ -1632,7 +1612,6 @@ mod tests {
         assert!(long.detail.len() <= MAX_DETAIL);
     }
 
-    // T18
     #[test]
     fn a_timed_out_write_resumes_mid_frame() {
         /// Accepts at most three bytes per call and times out on every other call. A writer that never

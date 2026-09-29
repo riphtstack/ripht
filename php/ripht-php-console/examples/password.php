@@ -5,17 +5,17 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * PASSWORD — a masked input, non-Consumer. In a real app (Phase 5):
+ * PASSWORD — a masked input. Under `ripht run`:
  *
  *   $secret = Password::fromEnv($ctx->carried(), 'passphrase')->run($ctx); // string
  *
  * Password is Input with `mask` set: the reducer keeps the real value, and the engine substitutes the
  * mask glyph for each character when drawing. Here we draw one representative frame; live keystrokes
- * arrive at Phase 5.
+ * need the Ripht runtime.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/password.php
- *   composer -d php run example:password
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/password.php
+ *   composer run example:password
  */
 
 require __DIR__ . '/../vendor/autoload.php';

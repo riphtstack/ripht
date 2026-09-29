@@ -13,8 +13,8 @@ use Ripht\Console\Render\ElementKind;
  * bytes. PHP never builds ANSI.
  *
  * A CLOSED, sealed vocabulary: the only implementations are the variant classes in
- * `Ripht\Console\Render`. A consumer composes from the ratified variant set and NEVER
- * subclasses `Element` — inventing a render primitive is mechanism (a ratified addition to
+ * `Ripht\Console\Render`. A consumer composes from the surface's variant set and NEVER
+ * subclasses `Element` — inventing a render primitive is mechanism (an addition to
  * {@see ElementKind} + the surface), not a consumer extension. Branch on `$kind`, then read
  * the matching variant's fields — the same idiom as {@see TerminalEvent} and `Completion`.
  */

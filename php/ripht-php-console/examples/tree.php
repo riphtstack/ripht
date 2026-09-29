@@ -5,17 +5,17 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * TREE — a navigable tree selector, non-Consumer. In a real app (Phase 5):
+ * TREE — a navigable tree selector. Under `ripht run`:
  *
  *   $picked = Tree::fromEnv($ctx->carried(), $items)->run($ctx);
  *
  * The reducer flattens the tree honoring the expanded set and tracks the cursor; the engine owns the
  * indent, the expand/collapse and leaf markers, and the highlight. Here we draw one representative frame
- * of the visible nodes. Live navigation (a full-screen, alt-screen widget) arrives at Phase 5.
+ * of the visible nodes. Live navigation (a full-screen, alt-screen widget) needs the Ripht runtime.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/tree.php
- *   composer -d php run example:tree
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/tree.php
+ *   composer run example:tree
  */
 
 require __DIR__ . '/../vendor/autoload.php';

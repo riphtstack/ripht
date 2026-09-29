@@ -4,8 +4,8 @@
 //! This is the Rust half of the wire contract — PHP `Ripht\Console\Render\Wire` is the encoder, and the
 //! field names here match it 1:1. Each element is read destructively and any leftover key is refused, so
 //! a wire the engine does not understand becomes an `Err(String)`, never a panic: the caller renders the
-//! reason as a diagnostic rather than dying inside a foreign frame. The in-process `ripht_console_render`
-//! native (Phase 3) will share this per-kind logic over PHP values; here the transport is a JSON pipe.
+//! reason as a diagnostic rather than dying inside a foreign frame. The console session and the
+//! `ripht-console-render` binary both decode through here.
 
 use serde_json::{Map, Value};
 
@@ -18,8 +18,8 @@ pub const VERSION: u64 = 1;
 
 /// Decode a `{v, elements}` envelope into an [`Element`] tree.
 ///
-/// A version the engine does not know is refused as a value (an `Err` the caller renders), the one
-/// guarantee Consumer's unversioned terminal wire could not make.
+/// A version the engine does not know is refused as a value (an `Err` the caller renders), so a wire
+/// from a newer encoder is reported rather than misread.
 pub fn decode(value: Value) -> Result<Vec<Element>, String> {
     let Value::Object(mut envelope) = value else {
         return Err("render wire must be an object".to_string());

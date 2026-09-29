@@ -12,7 +12,7 @@ namespace Ripht\Console\Theme;
  *
  * Semantic colors and box-drawing are NOT here — they are universal, owned by the engine, so a
  * reader never has to learn a tool's palette to tell an error from a note. **`Brand` TYPE lives
- * in this lib; `Brand` VALUES are the consumer's** (e.g. consumer `Tui`).
+ * in this lib; `Brand` VALUES are the consumer's**.
  */
 final readonly class Brand
 {

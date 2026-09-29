@@ -5,7 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * PROGRESS — a progress bar driven by a work callback, non-Consumer. In a real app (Phase 5):
+ * PROGRESS — a progress bar driven by a work callback. Under `ripht run`:
  *
  *   $result = Progress::fromEnv($ctx->carried())->run($ctx, 'downloading dependencies',
  *       static function (Context $c, callable $report): int {
@@ -19,9 +19,9 @@ namespace Ripht\Console\Examples;
  * Here we draw one representative frame. To watch the bar fill IN PLACE right now, run the Rust `gallery`
  * example from the Ripht repository root: `cargo run -p ripht-console --example gallery`.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/progress.php
- *   composer -d php run example:progress
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/progress.php
+ *   composer run example:progress
  */
 
 require __DIR__ . '/../vendor/autoload.php';

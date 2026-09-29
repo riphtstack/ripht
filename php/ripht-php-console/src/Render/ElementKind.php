@@ -10,8 +10,8 @@ namespace Ripht\Console\Render;
  * {@see \Ripht\Console\Terminal\TerminalEventKind} and ripht-php's `CompletionStatus`.
  *
  * This is the CLOSED render vocabulary: the report elements plus the interactive widgets.
- * A consumer never adds one — inventing a render primitive is mechanism, a ratified addition
- * to this enum + the surface, never a consumer subclass. Backed by the lowercase `kind` token
+ * A consumer never adds one — inventing a render primitive is mechanism, an addition to this
+ * enum + the surface, never a consumer subclass. Backed by the lowercase `kind` token
  * the Rust render-intent decoder matches on.
  */
 enum ElementKind: string

@@ -1,11 +1,10 @@
 //! The compiled render endpoint: read a render-intent wire (`{v, elements}` JSON) on stdin, decode it,
 //! and draw it to stdout with the engine's renderer.
 //!
-//! This is the standalone, pipe-fed counterpart to the in-process `ripht_console_render` native — same
-//! wire, same [`wire::decode`], same [`human::render`]. A PHP tool (or anything) pipes the wire it built
-//! here and the bytes written back are exactly what the native will draw once it lands; only the
-//! transport differs (a process pipe now, an in-process call at Phase 3). Color depth and width are read
-//! from the connected terminal, so inheriting a tty on stdout gives the real styled output.
+//! This is the standalone, pipe-fed render path: a PHP tool (or anything) pipes the wire it built here
+//! and gets back what [`human::render`] draws for it, decoded by the same [`wire::decode`] the console
+//! session uses. Color depth and width are read from the connected terminal, so inheriting a tty on
+//! stdout gives the real styled output.
 //!
 //! Usage: `<emit wire> | ripht-console-render [ascii]` (`ascii` forces the no-color / ASCII fallback).
 

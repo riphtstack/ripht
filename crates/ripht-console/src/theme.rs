@@ -115,7 +115,7 @@ impl Default for Brand {
             chevron: ("\u{25b8}", ">"),
             star: ("\u{2726}", "*"),
             // The semantic markers default to the engine's own set (success reuses the
-            // star, as Consumer's did); a brand overrides any of them, never the colors.
+            // star); a brand overrides any of them, never the colors.
             success: ("\u{2726}", "*"),
             error: ("\u{2715}", "x"),
             warn: ("\u{25b2}", "!"),
@@ -689,10 +689,9 @@ mod tests {
         assert_eq!(theme.error(), Theme::default().error());
     }
 
-    /// The default brand preserves the engine's historical glyph values, so existing
-    /// output is byte-for-byte unchanged by the widening (success still reuses the star).
+    /// The default brand draws the engine's own marker glyphs, and success reuses the star.
     #[test]
-    fn the_default_brand_preserves_the_historical_glyphs() {
+    fn the_default_brand_draws_the_engine_glyphs() {
         let theme = Theme::new(Depth::Full, Glyphs::Unicode, Ground::Dark, Brand::default());
 
         assert_eq!(theme.success_glyph(), theme.star());

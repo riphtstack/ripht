@@ -188,7 +188,6 @@ mod tests {
         (writer, reader)
     }
 
-    // E1-T7
     #[test]
     fn a_nonblocking_fd1_under_backpressure_still_gets_every_byte() {
         let (mut writer, mut reader) = full_nonblocking_pair();
@@ -221,7 +220,6 @@ mod tests {
         assert_eq!(tail, expected.as_slice(), "byte-exact, no gaps, no repeats");
     }
 
-    // E1-T8
     #[test]
     fn an_fd1_that_never_drains_fails_within_the_bound() {
         let (mut writer, reader) = full_nonblocking_pair();

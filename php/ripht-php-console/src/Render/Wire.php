@@ -15,7 +15,7 @@ use Ripht\Console\Contract\Element;
  * the single source of truth for the field names — PHP never hand-crafts a wire array elsewhere.
  *
  * Versioned (`v`): the engine refuses a version it does not know, as a value (a rendered diagnostic),
- * never a crash. This is the one thing Consumer's terminal wire lacked; §10 requires it.
+ * never a crash (§10).
  */
 final class Wire
 {

@@ -5,16 +5,16 @@ declare(strict_types=1);
 namespace Ripht\Console\Examples;
 
 /**
- * CONFIRM — a yes/no prompt, non-Consumer. In a real app (Phase 5):
+ * CONFIRM — a yes/no prompt. Under `ripht run`:
  *
  *   $ok = Confirm::fromEnv($ctx->carried(), 'proceed with install?', default: true)->run($ctx); // bool
  *
  * The reducer flips a boolean on arrow/y/n; the engine draws both options with the selected one accented
- * and the other muted. Here we draw one representative frame; live keys arrive at Phase 5.
+ * and the other muted. Here we draw one representative frame; live keys need the Ripht runtime.
  *
- * Run:
- *   ~/.ripht/php/bin/php php/examples/confirm.php
- *   composer -d php run example:confirm
+ * Run (from the package root):
+ *   ~/.ripht/php/bin/php examples/confirm.php
+ *   composer run example:confirm
  */
 
 require __DIR__ . '/../vendor/autoload.php';

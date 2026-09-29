@@ -12,7 +12,6 @@ use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-// S4-T3
 #[test]
 fn ripht_without_the_console_feature_has_no_console_endpoint() {
     let app = tempfile::tempdir().expect("temporary application directory");
