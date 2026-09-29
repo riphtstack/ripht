@@ -95,6 +95,12 @@ pub(crate) fn open(endpoint: &str) -> Result<u64, String> {
     Ok(handle)
 }
 
+/// Tracks `joiner` as a running handler, as [`open`] does for the thread it spawns.
+#[cfg(test)]
+pub(crate) fn track_handler(joiner: JoinHandle<()>) {
+    handlers().push(joiner);
+}
+
 /// Runs `handler` on its own thread. A panic stops at `catch_unwind` inside the
 /// thread body: the handler's socket end drops during the unwind, so the peer reads
 /// EOF, and the panic never reaches the thread boundary or the process.

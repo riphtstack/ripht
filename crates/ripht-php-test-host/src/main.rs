@@ -2,13 +2,16 @@
 //! test-only duplex endpoints.
 //!
 //! ```text
-//! test-host <script> [KEY=VALUE…] [--no-fp-secret]
+//! test-host <script> [KEY=VALUE…] [--no-fp-secret] [--signals]
 //! -> EngineProcess::enter(floor, echo)   a fork child boots here and exits
+//!    with --signals, the "signals" endpoint too
 //! -> fork boot from the script's Composer project, if any
 //! -> ephemeral fingerprint secret, unless --no-fp-secret
 //! -> start: sapi_name cli, max_execution_time 0
+//! -> with --signals, observe SIGINT and SIGTERM
 //! -> run the script, KEY=VALUE pairs as its environment
-//! -> print the buffered body, exit with the script's status
+//! -> print the buffered body, exit with the script's status,
+//!    or by the signal once one was observed
 //! ```
 //!
 //! Test policy only: this binary stands in for `ripht run` wherever a test script

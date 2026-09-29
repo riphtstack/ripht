@@ -564,7 +564,9 @@ fn stop_watching() {
 /// Releases what PHP holds without waiting on the thread running it: closes the
 /// reactor's handles unless its lock stays busy for `reset_wait`, joins duplex
 /// handlers for up to `join`, and restores the standard descriptors' flags. Each
-/// step runs whatever the one before it managed.
+/// step runs whatever the one before it managed. The reset restores the flags
+/// too; the restore after the join covers a descriptor PHP adopts while the
+/// handlers are joined, since PHP keeps running on its own thread.
 fn release(reset_wait: Duration, join: Duration) {
     let _ = reactor::reset_within(reset_wait, RESET_RETRY);
     let _ = duplex::join_handlers(join);
@@ -730,12 +732,35 @@ fn serve_subscriber(fd: OwnedFd) {
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::thread;
     use std::time::{Duration, Instant};
 
     use ripht_host::process::events::ObservedSignal;
 
     use super::{Action, Event, State, on_event, on_settle, release, signal_frame};
-    use crate::extension::floor::{reactor, test_globals};
+    use crate::extension::floor::{duplex, reactor, test_globals};
+
+    fn nonblocking(fd: RawFd) -> bool {
+        // SAFETY: F_GETFL only reads the open-file flags of `fd`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+
+        assert!(flags >= 0, "F_GETFL on {fd}");
+
+        flags & libc::O_NONBLOCK != 0
+    }
+
+    /// A pipe's write end, standing in for fd 0, 1, or 2 so the test never
+    /// changes the runner's own descriptors, adopted non-blocking.
+    fn adopted_pipe() -> (std::io::PipeReader, OwnedFd) {
+        let (reader, writer) = std::io::pipe().expect("pipe");
+        let source = OwnedFd::from(writer);
+
+        reactor::adopt_as_std(source.as_raw_fd()).expect("adopt the pipe");
+        assert!(nonblocking(source.as_raw_fd()), "adoption sets O_NONBLOCK");
+
+        (reader, source)
+    }
 
     const SIGNAL: Event = Event::Signal { subscribed: true };
     const UNSUBSCRIBED: Event = Event::Signal { subscribed: false };
@@ -859,5 +884,52 @@ mod tests {
                 started.elapsed()
             );
         });
+    }
+
+    #[test]
+    fn the_forced_release_leaves_the_flags_blocking_with_the_reactor_lock_busy() {
+        let _globals = test_globals();
+        let (_reader, source) = adopted_pipe();
+
+        reactor::hold_lock_while(|| {
+            release(Duration::from_millis(10), Duration::from_millis(10));
+        });
+
+        assert!(
+            !nonblocking(source.as_raw_fd()),
+            "the adopted descriptor is still non-blocking after a release that never took the reactor lock"
+        );
+
+        reactor::reset();
+    }
+
+    /// PHP keeps running while the forced exit joins duplex handlers, so a
+    /// standard descriptor can be adopted after the reactor was reset. A handler
+    /// stands in for that adoption: it waits for the reset's restore, adopts the
+    /// descriptor again, and ends inside the join window.
+    #[test]
+    fn an_adoption_during_the_handler_join_is_restored_too() {
+        let _globals = test_globals();
+        let (_reader, source) = adopted_pipe();
+        let fd = source.as_raw_fd();
+
+        duplex::track_handler(thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+
+            while nonblocking(fd) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            reactor::adopt_as_std(fd).expect("adopt the pipe again");
+        }));
+
+        release(Duration::from_millis(100), Duration::from_secs(5));
+
+        assert!(
+            !nonblocking(fd),
+            "an adoption that landed during the handler join outlived the release"
+        );
+
+        reactor::reset();
     }
 }

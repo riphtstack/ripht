@@ -177,6 +177,13 @@ pub(crate) fn hold_lock_while(body: impl FnOnce()) {
     body();
 }
 
+/// Adopts `source` the way [`adopt_std`] adopts a standard descriptor, so a
+/// test can use a pipe in place of fd 0, 1, or 2.
+#[cfg(test)]
+pub(crate) fn adopt_as_std(source: RawFd) -> Result<u64, String> {
+    adopt_descriptor(source)
+}
+
 /// Restores the original `F_GETFL` flags of every standard descriptor an
 /// [`adopt_std`] made non-blocking. Each record is consumed, so a second call is a
 /// no-op; a later adoption records the (restored) flags afresh. The lock is held

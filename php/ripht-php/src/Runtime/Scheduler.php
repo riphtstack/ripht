@@ -503,7 +503,10 @@ final class Scheduler
                 /**
                  * A blind `usleep` bounded by the soonest timer/deadline. Correct
                  * because this branch is reached only with no fd parked and no signal
-                 * watch live, so nothing the loop consumes can end the wait early.
+                 * watch live, so nothing the loop consumes can end the wait early. A
+                 * signal handler running on this thread can: `usleep` then returns
+                 * early, only the timers already due fire, and the loop waits again
+                 * for the rest.
                  */
                 $waitUs = intdiv($wake - $this->now(), 1_000);
                 if ($waitUs > 0) {
