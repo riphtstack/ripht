@@ -216,8 +216,8 @@ $assert($closeCount($logNoOp) === 1, 'no-op: the close hook fired exactly once (
  * ---- a refused half-close reaches the finish caller ------------------------------
  * The write side is shut directly first; the endpoint holds its end open, so the channel
  * stays up. A host that refuses a repeated shutdown (macOS: ENOTCONN) makes finish's own
- * half-close refuse; a host that accepts it lets finish reach its bound instead, so only
- * the refusing case is asserted.
+ * half-close refuse; a host that accepts it cannot exercise the case, which is reported
+ * as skipped.
  */
 $logRefused = [];
 $probe = null;
@@ -234,9 +234,12 @@ new Runtime()->run(static function (Context $c) use (&$logRefused, &$probe, &$re
         $refusedFinish = $e::class . ': ' . $e->getMessage();
     }
 });
+$skipped = [];
 if (($probe['ok'] ?? false) !== true) {
     $expected = ReactorFault::class . ': fd_shutdown_write: ' . ($probe['reason'] ?? '');
     $assert($refusedFinish === $expected, 'refused: finish rethrew the half-close refusal (' . ($refusedFinish ?? 'returned') . ')');
+} else {
+    $skipped[] = 'refused: this host accepts a repeated SHUT_WR, so a refused half-close cannot be induced';
 }
 $assert($closeCount($logRefused) === 1, 'refused: the close hook fired exactly once (' . $closeCount($logRefused) . ')');
 
@@ -259,5 +262,6 @@ $assert(($refusals['negative'] ?? null) === 'fd_shutdown_write: bad_handle', 'na
 echo json_encode([
     'ok' => $failures === [],
     'failures' => $failures,
+    'skipped' => $skipped,
 ], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

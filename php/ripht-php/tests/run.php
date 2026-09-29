@@ -5,7 +5,8 @@ declare(strict_types=1);
 /**
  * The stage runner (`composer test`). It runs every stage script under `tests/` and every
  * example under `examples/`, each in its own host process, prints one PASS/FAIL line per
- * stage and a summary, and exits non-zero when any stage fails. There is no filter: the
+ * stage (and a SKIP line for each case a passing stage reports as skipped) and a summary,
+ * and exits non-zero when any stage fails. There is no filter: the
  * gate is always the whole suite.
  *
  * Every `tests/*.php` except this runner is a stage, discovered by glob and run in name
@@ -99,6 +100,7 @@ $tail = static function (string $label, string $bytes): string {
 
 $width = max(array_map(static fn(Stage $stage): int => strlen($stage->name()), $stages));
 $failed = [];
+$skipped = 0;
 foreach ($stages as $stage) {
     $capture = Capture::of($stage, $root, STAGE_TIMEOUT_SECONDS);
     $failure = $stage->check->judge($stage, $capture);
@@ -106,6 +108,10 @@ foreach ($stages as $stage) {
     $line = sprintf('%-4s  %-' . $width . 's  %-9s  %6s s', $failure === null ? 'PASS' : 'FAIL', $stage->name(), $host, $capture->seconds());
     if ($failure === null) {
         echo $line, "\n";
+        foreach (Check::skipped($capture->stdout) as $case) {
+            echo "      SKIP  {$case}\n";
+            $skipped++;
+        }
         continue;
     }
     $failed[] = $stage->name();
@@ -118,5 +124,6 @@ foreach ($stages as $stage) {
 $total = count($stages);
 $passed = $total - count($failed);
 echo "\n{$passed}/{$total} stages passed";
+echo $skipped === 0 ? '' : "; {$skipped} case(s) skipped";
 echo $failed === [] ? "\n" : '; FAILED: ' . implode(', ', $failed) . "\n";
 exit($failed === [] ? 0 : 1);

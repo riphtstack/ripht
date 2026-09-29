@@ -9,6 +9,7 @@ namespace Ripht\Tests\Runner;
  * otherwise; every check requires exit code 0 first.
  *
  * `Report` reads the JSON report a stage script prints last and requires `ok === true`.
+ * A report may list `skipped` cases this host cannot exercise; the runner prints each one.
  * `Marker` is the example contract: stdout contains the example's result marker.
  * `StdStreaming` is the std-streaming gate: the stdout sentinels and report, plus the
  * 256 KiB `i % 251` payload framed on stderr and compared byte-exact.
@@ -63,6 +64,18 @@ enum Check
                 : "stdout is missing the marker {$stage->marker}",
             self::StdStreaming => self::streamingFailure($capture),
         };
+    }
+
+    /**
+     * The cases a stage's report lists as `skipped`, each a reason string.
+     *
+     * @return list<string>
+     */
+    public static function skipped(string $stdout): array
+    {
+        $skipped = self::lastReport($stdout)['skipped'] ?? [];
+
+        return is_array($skipped) ? array_values(array_filter($skipped, is_string(...))) : [];
     }
 
     private static function reportFailure(string $stdout): ?string
