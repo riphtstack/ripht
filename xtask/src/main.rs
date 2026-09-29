@@ -438,6 +438,11 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             "process",
             &["--no-default-features", "--features", "process"],
             &[
+                "axum",
+                "hyper",
+                "tower",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-php-sapi",
@@ -448,6 +453,11 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             "watch",
             &["--no-default-features", "--features", "watch"],
             &[
+                "axum",
+                "hyper",
+                "tower",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-php-sapi",
@@ -500,10 +510,17 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
             "native-functions",
             &["--no-default-features", "--features", "native-functions"],
             // `native-functions` carries the PHP-runtime floor, whose process-events
-            // natives sit on `ripht-host`'s process layer, so it implies `process` and
-            // this row allows exactly what the `process` row allows. `ripht-host` pulls
-            // `axum` and `ripht-php-protocol` unconditionally, so neither is on this list.
-            &["ripht-app", "ripht-php-ast", "ripht-php-worker"],
+            // natives sit on `ripht-host`'s process layer without its `http` feature.
+            // `ripht-php-sapi` depends on `ripht-runtime-manifest`, so this row allows it.
+            &[
+                "axum",
+                "hyper",
+                "tower",
+                "ripht-php-protocol",
+                "ripht-app",
+                "ripht-php-ast",
+                "ripht-php-worker",
+            ],
         ),
         (
             "private-process-events",
@@ -513,6 +530,11 @@ fn run_minimal_consumer_matrix(workspace: &Path) -> DynResult<()> {
                 "private-process-events",
             ],
             &[
+                "axum",
+                "hyper",
+                "tower",
+                "ripht-php-protocol",
+                "ripht-runtime-manifest",
                 "ripht-app",
                 "ripht-php-ast",
                 "ripht-php-sapi",

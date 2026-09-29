@@ -11,7 +11,7 @@ clap.workspace = true
 ctrlc.workspace = true
 getrandom.workspace = true
 httparse.workspace = true
-ripht-host.workspace = true
+ripht-host = { workspace = true, features = ["http"] }
 ripht-build.workspace = true
 ripht-php-protocol.workspace = true
 ripht-runtime-manifest.workspace = true

@@ -19,38 +19,62 @@ exclude = [
 ]
 
 [features]
-runtime-bundle = ["dep:ripht-build"]
+default = ["http"]
+# The HTTP host: routing, static assets, the worker pool, and shutdown. Without it the
+# crate is the process layer alone (`process`, `child_output`, `managed_service`,
+# `service_endpoint`, `watch`).
+http = [
+    "dep:axum",
+    "dep:cap-fs-ext",
+    "dep:cap-std",
+    "dep:http",
+    "dep:http-body",
+    "dep:http-body-util",
+    "dep:http-range",
+    "dep:httpdate",
+    "dep:mime_guess",
+    "dep:percent-encoding",
+    "dep:ripht-php-protocol",
+    "dep:ripht-runtime-manifest",
+    "dep:strict-path",
+    "dep:tokio-stream",
+    "dep:tokio-util",
+    "dep:tower",
+    "dep:tracing",
+    "dep:windows-sys",
+]
+runtime-bundle = ["http", "dep:ripht-build", "dep:sha2"]
 watch = ["dep:blake3", "dep:notify"]
 
 [dependencies]
-axum.workspace = true
+axum = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-cap-fs-ext.workspace = true
-cap-std.workspace = true
+cap-fs-ext = { workspace = true, optional = true }
+cap-std = { workspace = true, optional = true }
 getrandom.workspace = true
-http-body.workspace = true
-http-body-util.workspace = true
-http-range.workspace = true
-httpdate.workspace = true
-http.workspace = true
-mime_guess.workspace = true
+http-body = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+http-range = { workspace = true, optional = true }
+httpdate = { workspace = true, optional = true }
+http = { workspace = true, optional = true }
+mime_guess = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
-percent-encoding.workspace = true
+percent-encoding = { workspace = true, optional = true }
 processkit.workspace = true
-ripht-php-protocol.workspace = true
+ripht-php-protocol = { workspace = true, optional = true }
 ripht-build = { workspace = true, optional = true }
-ripht-runtime-manifest.workspace = true
+ripht-runtime-manifest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-strict-path.workspace = true
+sha2 = { workspace = true, optional = true }
+strict-path = { workspace = true, optional = true }
 sysinfo.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = { workspace = true, features = ["io"] }
-tokio-stream.workspace = true
-tracing.workspace = true
-tower.workspace = true
+tokio-util = { workspace = true, features = ["io"], optional = true }
+tokio-stream = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -63,7 +87,7 @@ socket2.workspace = true
 rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Globalization"] }
+windows-sys = { workspace = true, features = ["Win32_Globalization"], optional = true }
 
 [dev-dependencies]
 ripht-php-sapi.workspace = true
@@ -76,6 +100,7 @@ tracing-subscriber.workspace = true
 name = "request_map"
 path = "tests/request_map.rs"
 harness = false
+required-features = ["http"]
 
 [[test]]
 name = "process_events"
@@ -91,6 +116,7 @@ harness = false
 name = "php_host_trace"
 path = "tests/php_host_trace.rs"
 harness = false
+required-features = ["http"]
 
 [[test]]
 name = "runtime_bundle"
@@ -101,3 +127,54 @@ required-features = ["runtime-bundle"]
 name = "runtime_build"
 path = "tests/runtime_build.rs"
 required-features = ["runtime-bundle"]
+
+[[test]]
+name = "extension_names"
+path = "tests/extension_names.rs"
+required-features = ["http"]
+
+[[test]]
+name = "fact_delivery"
+path = "tests/fact_delivery.rs"
+required-features = ["http"]
+
+[[test]]
+name = "host_http"
+path = "tests/host_http.rs"
+required-features = ["http"]
+
+[[test]]
+name = "host_runtime"
+path = "tests/host_runtime.rs"
+required-features = ["http"]
+
+[[test]]
+name = "pool_serve_facade"
+path = "tests/pool_serve_facade.rs"
+required-features = ["http"]
+
+[[test]]
+name = "runtime_facts"
+path = "tests/runtime_facts.rs"
+required-features = ["http"]
+
+[[example]]
+name = "echo_host"
+required-features = ["http"]
+
+[[example]]
+name = "php_host"
+required-features = ["http"]
+
+[[example]]
+name = "pool_tuning"
+required-features = ["http"]
+
+[[example]]
+name = "static_serve"
+required-features = ["http"]
+
+[[bin]]
+name = "ripht-host-smoke"
+path = "src/bin/ripht-host-smoke.rs"
+required-features = ["http"]

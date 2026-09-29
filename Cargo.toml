@@ -77,7 +77,7 @@ percent-encoding = "2.3"
 processkit = { version = "3.3.1", default-features = false, features = ["process-control"] }
 ripht = { version = "0.3.0-beta.1", path = "crates/ripht" }
 ripht-app = { version = "0.3.0-beta.1", path = "crates/ripht-app" }
-ripht-host = { version = "0.3.0-beta.1", path = "crates/ripht-host" }
+ripht-host = { version = "0.3.0-beta.1", path = "crates/ripht-host", default-features = false }
 ripht-terminal = { version = "0.3.0-beta.1", path = "crates/ripht-terminal" }
 ripht-console = { path = "crates/ripht-console" }
 ripht-php-ast = { version = "0.3.0-beta.1", path = "crates/ripht-php-ast" }
