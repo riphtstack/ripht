@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <fcntl.h>
 #include <sys/time.h>
 #include <unistd.h>
 #include <main/php.h>
@@ -347,6 +348,22 @@ static void ripht_register_stdio_cleanup(
     zend_register_resource(cleanup, ripht_stdio_cleanup_resource_type);
 }
 
+/* A duplicate the request opened must not outlive the request in a process PHP
+ * spawns. Descriptors 0, 1, and 2 are the process's own and keep their flags.
+ * A failed fcntl leaves the descriptor inheritable and nothing else changed. */
+static void ripht_stdio_set_cloexec(php_socket_t fd) {
+    int flags;
+
+    if (fd <= STDERR_FILENO) {
+        return;
+    }
+
+    flags = fcntl(fd, F_GETFD);
+    if (flags != -1) {
+        (void) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
 static zend_resource *ripht_register_stream_constant(
     php_stream *stream,
     const char *name,
@@ -410,6 +427,9 @@ void ripht_sapi_register_cli_file_handles(void) {
      * resource shutdown, immediately before their ordinary destructors run. A
      * script that calls `fclose(STDOUT)` still closes its own copy; the next
      * request opens a fresh one.
+     *
+     * Each duplicate is close-on-exec, so a process the script spawns inherits
+     * the process's descriptors 0, 1, and 2 and none of the request's copies.
      */
 
     if (stream_in == NULL || stream_out == NULL || stream_err == NULL) {
@@ -460,6 +480,10 @@ void ripht_sapi_register_cli_file_handles(void) {
     ) {
         err_fd = STDERR_FILENO;
     }
+
+    ripht_stdio_set_cloexec(in_fd);
+    ripht_stdio_set_cloexec(out_fd);
+    ripht_stdio_set_cloexec(err_fd);
 
     if (in_fd == STDIN_FILENO) {
         stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;

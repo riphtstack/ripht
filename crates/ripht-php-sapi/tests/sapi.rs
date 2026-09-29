@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 mod support;
 
@@ -3490,6 +3492,76 @@ fn module_entry_is_registered_with_the_engine() {
     );
 }
 
+/// One `fd inode` line per descriptor the shell holds. The directory handle
+/// the glob reads is closed before `stat` runs, so it never appears. Darwin's
+/// `/dev/fd` reports its own device for every entry, so the inode alone is
+/// the identity.
+const DESCRIPTOR_CENSUS: &str = if cfg!(target_os = "linux") {
+    r#"for fd in /proc/$$/fd/*; do id=$(stat -L -c '%i' "$fd" 2>/dev/null) && echo "${fd##*/} $id"; done; true"#
+} else {
+    r#"for fd in /dev/fd/*; do id=$(stat -L -f '%i' "$fd" 2>/dev/null) && echo "${fd##*/} $id"; done; true"#
+};
+
+fn parse_descriptor_census(census: &str) -> BTreeMap<i32, String> {
+    census
+        .lines()
+        .map(|line| {
+            let (fd, identity) = line
+                .split_once(' ')
+                .expect("census line is `fd inode`");
+            let fd = fd
+                .parse()
+                .expect("census fd is a number");
+
+            (fd, identity.to_owned())
+        })
+        .collect()
+}
+
+/// A process spawned during a request inherits the process's standard
+/// descriptors and none of the duplicates the request opened for `STDIN`,
+/// `STDOUT`, and `STDERR`. The baseline is the same census spawned by this
+/// test process, so descriptors the test harness holds cancel out. The one
+/// descriptor PHP may add is the primary script itself: the engine opens it
+/// with mode `rb`, which is not close-on-exec.
+fn spawned_child_inherits_no_request_stdio_duplicates() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script_path = php_script_path("descriptor_child_inherits.php");
+
+    let baseline = std::process::Command::new("sh")
+        .args(["-c", DESCRIPTOR_CENSUS])
+        .stdout(std::process::Stdio::piped())
+        .output()
+        .expect("failed to spawn the baseline census");
+    assert!(baseline.status.success());
+    let baseline =
+        parse_descriptor_census(&String::from_utf8_lossy(&baseline.stdout));
+
+    let exec = CliRequest::new()
+        .with_arg(DESCRIPTOR_CENSUS)
+        .build(&script_path)
+        .expect("failed to build CLI request");
+    let result = RiphtSapi::execute(exec)
+        .expect("descriptor_child_inherits.php execution failed");
+    assert_eq!(result.exit_status(), 0, "{}", result.body_string());
+    let inherited = parse_descriptor_census(&result.body_string());
+
+    let script = std::fs::metadata(&script_path)
+        .expect("the fixture script is readable");
+    let script_identity = script.ino().to_string();
+    let leaked: Vec<(&i32, &String)> = inherited
+        .iter()
+        .filter(|(fd, identity)| {
+            !baseline.contains_key(fd) && **identity != script_identity
+        })
+        .collect();
+
+    assert!(
+        leaked.is_empty(),
+        "a child spawned by the request inherited {leaked:?}; baseline {baseline:?}"
+    );
+}
+
 static CARRIER_CASES: &[support::Case] = &[
     ("execute_hello_php", execute_hello_php),
     (
@@ -3772,6 +3844,10 @@ static CARRIER_CASES: &[support::Case] = &[
         "module_entry_is_registered_with_the_engine",
         module_entry_is_registered_with_the_engine,
     ),
+    (
+        "spawned_child_inherits_no_request_stdio_duplicates",
+        spawned_child_inherits_no_request_stdio_duplicates,
+    ),
 ];
 
 fn configure_engine() {
@@ -3781,5 +3857,5 @@ fn configure_engine() {
 
 #[test]
 fn sapi_cases_run_on_one_carrier() {
-    support::run_on_carrier("sapi", CARRIER_CASES, 83, configure_engine);
+    support::run_on_carrier("sapi", CARRIER_CASES, 84, configure_engine);
 }
