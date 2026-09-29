@@ -43,6 +43,9 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
   or drop (`floor/process.rs:147-152`), when a fork child's boot PHP returns (`floor/fork.rs:326`), and in a serve
   worker after EVERY request — fatal, timeout, and abort included — before the host hears the request is
   done (`crates/ripht-php-worker/src/worker.rs:367`, `:387`; hook set at `serve.rs:298`).
+- **One reactor per process, any carrier thread.** PHP can run on several OS threads under the engine's
+  occupancy rule (never two at once), so the reactor is process-global rather than thread-local: every
+  carrier thread sees the same handles. Occupancy means natives never contend for its lock.
 
 ## CPU / blocking offload
 
@@ -115,6 +118,11 @@ Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
 - `ripht_reactor_watch(string waiter, int pid): {ok, token}` · `ripht_reactor_unwatch(waiter, token)`.
 - `ripht_reactor_notify(string sender): {ok, status}` — cross-fork wake (coalescing).
 - `ripht_reactor_consume_work(waiter, token)` · `ripht_reactor_close(handle)`.
+- **A waiter belongs to the thread that created it.** The process-events layer keeps its state per
+  thread (`crates/ripht-host/src/process/capabilities.rs:31-33`), so a waiter token validates only there:
+  `wait`/`watch`/`unwatch`/`consume_work`/`close` from any other thread refuse `wrong_thread`, and
+  `notify` given a waiter token refuses `wrong_kind` (`:555`, `:601`, `:639-646`). The natives pass
+  these refusals through verbatim.
 
 ## outbound network
 
