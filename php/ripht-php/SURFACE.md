@@ -26,7 +26,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   Context, run `$main` as the root fiber (bound to the scope it is handed), drive to completion, and
   return `$main`'s value. A `throw new Ripht\Unwind($v)` from `$main` returns `$v` once every child is
   awaited (a success: children are awaited, never cancelled). Any other throw from `$main` cancels the
-  whole tree, awaits the children, reaps the root, and is then rethrown from `run()`. The await is
+  whole tree, awaits the children, reaps the root, and is then rethrown from `run()`. A cancellation
+  that reaches `$main` is rethrown as `Ripht\Runtime\CancelSignal`, carrying its `CancelCause` (`->cause`)
+  and optional `->detail`. A child spawned but not yet started when the tree is cancelled settles
+  `Cancelled` without running its body, so it registers no `onReap` (as in `parallel`). The await is
   cooperative: a child that never parks (a CPU loop) holds it, and nothing forces it to exit. A
   deterministic construction (virtual time + controllable ordering) exists for reproducible tests.
 - `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
