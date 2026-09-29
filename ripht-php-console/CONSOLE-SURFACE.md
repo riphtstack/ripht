@@ -65,8 +65,7 @@ owner**. Changes after v1.0 are ratified by both sides.
 > session: `Session\DuplexConsole` over `Ripht\Duplex` (§5.2). **The library never writes the scope's
 > carried value**, which belongs to the application. The Console travels only as an explicit argument.
 > Owner rulings: the pipe `Native\Renderer` stays alongside the in-process path; the `ripht` binary's
-> `console` feature is off by default until Phase 5 (**pending owner reconfirmation**: a conflicting "on by default"
-> answer was relayed separately).
+> `console` feature is ~~off by default until Phase 5~~ — superseded 2026-09-28: **on by default** (owner reconfirmed).
 
 Machine-checkable form: `php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -453,4 +452,4 @@ and the boundary review signed the plan (`.roadmap/plan-console-e1.md`); the bou
 
 **v1.7 — 2026-09-28.** §5.2: `DuplexConsole` and the `session()` bracket, the never-write-carried rule, the 1 MiB
 output hold, the single-owner rule for fd-level writers, and the serve-worker reason. The owner approved the
-round, with the renderer kept and `console` off by default (pending owner reconfirmation). The boundary source gate is pending.
+round, with the renderer kept and `console` ~~off~~ **on** by default (owner reconfirmed 2026-09-28). The boundary source gate is pending.
