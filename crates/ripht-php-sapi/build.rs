@@ -35,11 +35,11 @@ use std::path::{Path, PathBuf};
 
 use ripht_runtime_manifest::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LinkPlanInput,
-    LinkPlanOutput, PHP_PREFIX_ENV, PhpPrefix, PrefixSelectionError,
-    PrefixValidationError, StaticPhpLinkOwner, cargo_plan_from_bytes,
-    docs_rs_enabled, fallback_prefixes, generate_link_plan,
-    invalid_prefix_message, missing_prefix_message, php_include_dir,
-    sapi_shim_defines, select_php_prefix,
+    LinkPlanOutput, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV, PHP_VERSION_HEADER,
+    PhpPrefix, PrefixSelectionError, PrefixValidationError, StaticPhpLinkOwner,
+    cargo_plan_from_bytes, docs_rs_enabled, fallback_prefixes,
+    generate_link_plan, invalid_prefix_message, missing_prefix_message,
+    php_include_dir, php_version_id, sapi_shim_defines, select_php_prefix,
 };
 
 /// The most nodes one request's trace can hold.
@@ -83,6 +83,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed={TRACER_TEST_HOOKS_FEATURE_ENV}");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
+    println!("cargo:rustc-check-cfg=cfg(php_8_6)");
 
     let link_owner = StaticPhpLinkOwner::from_consumer_feature(
         env::var_os(CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV).is_some(),
@@ -136,8 +137,29 @@ fn main() {
 
     emit_link_plan(&prefix, link_owner, &target_os, &target_arch, &target_env);
 
+    emit_php_version_cfg(prefix.path());
     compile_sapi_shim(prefix.path());
     generate_bindgen_validation(prefix.path());
+}
+
+/// Emits `cfg(php_8_6)` when the prefix's headers declare PHP 8.6 or later, so
+/// the hand-declared layouts in `sapi/ffi.rs` follow the headers being linked.
+///
+/// A prefix without a readable `PHP_VERSION_ID` keeps the pre-8.6 layouts; the
+/// bindgen size and offset tests refuse a mismatch against the real headers.
+fn emit_php_version_cfg(prefix: &Path) {
+    if let Some(include_dir) = php_include_dir(prefix) {
+        println!(
+            "cargo:rerun-if-changed={}",
+            include_dir
+                .join(PHP_VERSION_HEADER)
+                .display()
+        );
+    }
+
+    if php_version_id(prefix).is_some_and(|id| id >= PHP_8_6_VERSION_ID) {
+        println!("cargo:rustc-cfg=php_8_6");
+    }
 }
 
 fn find_php_prefix(
@@ -377,6 +399,7 @@ fn generate_bindgen_validation(php_prefix: &Path) {
         .allowlist_type("_zend_llist")
         .allowlist_type("_zend_llist_element")
         .allowlist_type("_sapi_request_parse_body_context")
+        .allowlist_type("_zend_function_entry")
         .opaque_type("_zval_struct")
         .opaque_type("_zend_array")
         .opaque_type("_zend_object")
@@ -384,7 +407,8 @@ fn generate_bindgen_validation(php_prefix: &Path) {
         .opaque_type("_zend_class_entry")
         .opaque_type("_zend_fcall_info_cache")
         .opaque_type("_zend_function")
-        .opaque_type("_zend_function_entry")
+        .opaque_type("_zend_execute_data")
+        .opaque_type("_zend_internal_arg_info")
         .opaque_type("_zend_module_entry")
         .opaque_type("_php_stream")
         .opaque_type("_sapi_post_entry")

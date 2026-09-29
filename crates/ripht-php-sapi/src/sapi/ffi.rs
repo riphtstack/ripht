@@ -236,7 +236,11 @@ pub struct zend_function_entry {
     pub handler: zif_handler,
     pub arg_info: *const c_void,
     pub num_args: u32,
-    // `uint64_t` since PHP 8.6 (Zend/zend_API.h).
+    // `uint64_t` since PHP 8.6 (Zend/zend_API.h), which also widens the entry
+    // stride from 48 to 56 bytes on 64-bit targets.
+    #[cfg(not(php_8_6))]
+    pub flags: u32,
+    #[cfg(php_8_6)]
     pub flags: u64,
     pub frameless_function_infos: *const c_void,
     pub doc_comment: *const c_char,
@@ -352,22 +356,54 @@ pub struct sapi_request_info {
     pub auth_password: *mut c_char,
     pub auth_digest: *mut c_char,
     pub argv0: *mut c_char,
+    #[cfg(not(php_8_6))]
     pub current_user: *mut c_char,
+    #[cfg(not(php_8_6))]
     pub current_user_length: c_int,
+    // A `zend_string` carrying its own length since PHP 8.6 (main/SAPI.h).
+    #[cfg(php_8_6)]
+    pub current_user: *mut zend_string,
     pub argc: c_int,
     pub argv: *mut *mut c_char,
     pub proto_num: c_int,
 }
 
-/// The PHP 8.6 layout (main/SAPI.h): the flag fields sit beside `read_post_bytes`, and the
-/// header callback is a single `zend_fcall_info_cache`.
+/// The pre-8.6 layout (main/SAPI.h).
+#[cfg(not(php_8_6))]
 #[repr(C)]
 pub struct sapi_globals_struct {
     pub server_context: *mut c_void,
     pub request_info: sapi_request_info,
     pub sapi_headers: sapi_headers_struct,
     pub read_post_bytes: i64,
-    // C `bool` in the header; `u8` has the same size and ABI and keeps existing callers unchanged.
+    pub post_read: u8,
+    pub headers_sent: u8,
+    pub global_stat: zend_stat_t,
+    pub default_mimetype: *mut c_char,
+    pub default_charset: *mut c_char,
+    pub rfc1867_uploaded_files: *mut HashTable,
+    pub post_max_size: i64,
+    pub options: c_int,
+    pub sapi_started: bool,
+    pub global_request_time: c_double,
+    pub known_post_content_types: HashTable,
+    pub callback_func: zval,
+    pub fci_cache: zend_fcall_info_cache,
+    pub request_parse_body_context: sapi_request_parse_body_context,
+}
+
+/// The PHP 8.6 layout (main/SAPI.h): the flag fields sit beside
+/// `read_post_bytes`, and the header callback is a single
+/// `zend_fcall_info_cache`.
+#[cfg(php_8_6)]
+#[repr(C)]
+pub struct sapi_globals_struct {
+    pub server_context: *mut c_void,
+    pub request_info: sapi_request_info,
+    pub sapi_headers: sapi_headers_struct,
+    pub read_post_bytes: i64,
+    // C `bool` in the header; `u8` has the same size and ABI, so callers read
+    // both layouts alike.
     pub post_read: u8,
     pub headers_sent: u8,
     pub sapi_started: bool,
@@ -944,6 +980,65 @@ mod bindgen_tests {
         sapi_headers
     );
 
+    // Every field whose position differs between the pre-8.6 and 8.6 layouts,
+    // plus the whole-struct sizes, so each `php_8_6` arm is proven against the
+    // headers of the prefix being linked.
+    bindgen_offset_test!(
+        test_sapi_globals_read_post_bytes,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        read_post_bytes
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_post_read,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        post_read
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_headers_sent,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        headers_sent
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_sapi_started,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        sapi_started
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_options,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        options
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_global_stat,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        global_stat
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_post_max_size,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        post_max_size
+    );
+
+    bindgen_offset_test!(
+        test_sapi_globals_known_post_content_types,
+        sapi_globals_struct,
+        bindgen_validation::_sapi_globals_struct,
+        known_post_content_types
+    );
+
     bindgen_offset_test!(
         test_sapi_globals_request_parse_body_context,
         sapi_globals_struct,
@@ -952,18 +1047,39 @@ mod bindgen_tests {
     );
 
     #[test]
-    fn test_zend_function_entry_size() {
-        assert_eq!(
-            std::mem::size_of::<zend_function_entry>(),
-            std::mem::size_of::<bindgen_validation::_zend_function_entry>()
-        );
-    }
-
-    #[test]
     fn test_sapi_globals_size() {
         assert_eq!(
             std::mem::size_of::<sapi_globals_struct>(),
             std::mem::size_of::<bindgen_validation::_sapi_globals_struct>()
+        );
+    }
+
+    bindgen_offset_test!(
+        test_function_entry_num_args,
+        zend_function_entry,
+        bindgen_validation::_zend_function_entry,
+        num_args
+    );
+
+    bindgen_offset_test!(
+        test_function_entry_flags,
+        zend_function_entry,
+        bindgen_validation::_zend_function_entry,
+        flags
+    );
+
+    bindgen_offset_test!(
+        test_function_entry_doc_comment,
+        zend_function_entry,
+        bindgen_validation::_zend_function_entry,
+        doc_comment
+    );
+
+    #[test]
+    fn test_zend_function_entry_size() {
+        assert_eq!(
+            std::mem::size_of::<zend_function_entry>(),
+            std::mem::size_of::<bindgen_validation::_zend_function_entry>()
         );
     }
 
@@ -994,4 +1110,41 @@ mod bindgen_tests {
         bindgen_validation::sapi_request_info,
         content_length
     );
+
+    bindgen_offset_test!(
+        test_request_info_current_user,
+        sapi_request_info,
+        bindgen_validation::sapi_request_info,
+        current_user
+    );
+
+    bindgen_offset_test!(
+        test_request_info_argc,
+        sapi_request_info,
+        bindgen_validation::sapi_request_info,
+        argc
+    );
+
+    bindgen_offset_test!(
+        test_request_info_proto_num,
+        sapi_request_info,
+        bindgen_validation::sapi_request_info,
+        proto_num
+    );
+
+    #[test]
+    fn test_request_info_size() {
+        assert_eq!(
+            std::mem::size_of::<sapi_request_info>(),
+            std::mem::size_of::<bindgen_validation::sapi_request_info>()
+        );
+    }
+
+    #[test]
+    fn test_sapi_module_size() {
+        assert_eq!(
+            std::mem::size_of::<sapi_module_struct>(),
+            std::mem::size_of::<bindgen_validation::_sapi_module_struct>()
+        );
+    }
 }

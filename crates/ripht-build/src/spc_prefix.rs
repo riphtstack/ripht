@@ -4111,7 +4111,20 @@ mod core_extension_tests {
 
         assert_eq!(
             names,
-            ["core", "date", "hash", "json", "lexbor", "opcache", "pcre", "random", "reflection", "spl", "standard", "uri"],
+            [
+                "core",
+                "date",
+                "hash",
+                "json",
+                "lexbor",
+                "opcache",
+                "pcre",
+                "random",
+                "reflection",
+                "spl",
+                "standard",
+                "uri"
+            ],
         );
     }
 

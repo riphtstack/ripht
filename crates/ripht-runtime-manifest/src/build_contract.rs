@@ -57,6 +57,10 @@ pub const REQUIRED_PHP_HEADERS: [&str; 6] = [
 ];
 
 const PHP_CONFIG_HEADER: &str = "main/php_config.h";
+/// The header declaring `PHP_VERSION_ID`, relative to the PHP include directory.
+pub const PHP_VERSION_HEADER: &str = "main/php_version.h";
+/// The first `PHP_VERSION_ID` carrying the PHP 8.6 layouts and runtime contract.
+pub const PHP_8_6_VERSION_ID: u32 = 80_600;
 const PHP_ARCHIVE_MAGIC: &[u8; 8] = b"!<arch>\n";
 const ARCHIVE_HEADER_LEN: u64 = 60;
 const MAX_ARCHIVE_MEMBER_NAME_LEN: usize = 4_096;
@@ -327,7 +331,8 @@ pub enum PrefixValidationError {
     MissingStaticLibrary,
     /// The required PHP headers are absent.
     MissingHeaders,
-    /// The compiled JIT or Swoole stdext contract is invalid.
+    /// The compiled JIT or Swoole stdext contract for the prefix's PHP version
+    /// is invalid.
     StaticRuntimeContract(String),
     /// No target-supported link-plan source is available.
     LinkPlanSource(String),
@@ -436,8 +441,9 @@ fn validate_php_prefix_result(
     }
     // Prefix consumption/selection carries no recipe, and the SAPI does not
     // depend on Swoole/stdext/JIT — a usable prefix needs only libphp.a, the
-    // headers, and a link plan. The Swoole runtime contract is enforced at
-    // build time, keyed on the recipe, not here.
+    // headers, and a link plan. The Swoole runtime requirements are enforced
+    // at build time, keyed on the recipe; only the version-keyed refusal of
+    // stdext on PHP 8.6 applies here.
     validate_static_runtime_contract(prefix, false)
         .map_err(PrefixValidationError::StaticRuntimeContract)?;
 
@@ -881,21 +887,54 @@ pub fn validate_runtime_prefix(
         .map_err(|error| error.to_string())
 }
 
+/// Returns the `PHP_VERSION_ID` declared by the prefix's `main/php_version.h`.
+///
+/// `None` when the prefix has no complete include directory, no version header,
+/// or no parsable `#define PHP_VERSION_ID` line. Callers treat `None` as a
+/// pre-8.6 prefix, so a fixture prefix without the header keeps the 8.5 rules.
+pub fn php_version_id(prefix: &Path) -> Option<u32> {
+    let header = php_include_dir(prefix)?.join(PHP_VERSION_HEADER);
+    let text = fs::read_to_string(header).ok()?;
+
+    text.lines().find_map(|line| {
+        let mut tokens = line.split_whitespace();
+        match (tokens.next(), tokens.next(), tokens.next(), tokens.next()) {
+            (Some("#define"), Some("PHP_VERSION_ID"), Some(value), None) => value.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
 /// Validates the compiled JIT and Swoole stdext relationship promised by the
 /// installed runtime. Whether JIT is enabled is an engine-state assertion and
 /// is intentionally verified by executing PHP rather than by reading ini.
 ///
-/// The contract is opt-in via `require_swoole_runtime`. `ripht-php-sapi` has no
-/// runtime dependence on Swoole, stdext, or JIT — those objects are only
-/// whole-archive-linked, never called — so a generic Swoole-free prefix is
-/// valid. The requirement belongs to a Swoole-bundling product runtime, so a build keys
-/// it on whether its own resolved extension set includes `swoole`; a caller
-/// with no such set (prefix consumption/selection) passes `false`.
+/// The rules are keyed on the prefix's `PHP_VERSION_ID` (see [`php_version_id`]):
+///
+/// | PHP version | Required with `require_swoole_runtime` | Refused for every caller |
+/// |---|---|---|
+/// | below 8.6, or no version header | `HAVE_JIT 1`, `zend_jit.o`, `swoole_stdext.o` | nothing |
+/// | 8.6 and later | `HAVE_JIT 1`, `zend_jit.o` | a `#define SW_STDEXT` line |
+///
+/// With stdext compiled in, PHP 8.6 crashes entering a Swoole coroutine, so an
+/// 8.6 prefix defining `SW_STDEXT` is refused even when the Swoole runtime is
+/// not required. Stdext is detected by its configured macro, not its object:
+/// `swoole_stdext.o` is archived whether or not `SW_STDEXT` is defined.
+///
+/// The remaining requirements are opt-in via `require_swoole_runtime`.
+/// `ripht-php-sapi` has no runtime dependence on Swoole, stdext, or JIT — those
+/// objects are only whole-archive-linked, never called — so a generic
+/// Swoole-free prefix is valid. The requirement belongs to a Swoole-bundling
+/// product runtime, so a build keys it on whether its own resolved extension
+/// set includes `swoole`; a caller with no such set (prefix
+/// consumption/selection) passes `false`.
 pub fn validate_static_runtime_contract(
     prefix: &Path,
     require_swoole_runtime: bool,
 ) -> Result<(), String> {
-    if !require_swoole_runtime {
+    let php_8_6 = php_version_id(prefix).filter(|id| *id >= PHP_8_6_VERSION_ID);
+
+    if !require_swoole_runtime && php_8_6.is_none() {
         return Ok(());
     }
 
@@ -903,12 +942,35 @@ pub fn validate_static_runtime_contract(
         "RIPHT_STATIC_PHP_HEADERS_MISSING: required PHP headers are missing".to_string()
     })?;
     let config_path = include_dir.join(PHP_CONFIG_HEADER);
-    let config = fs::read_to_string(&config_path).map_err(|error| {
-        format!(
-            "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {}: {error}",
-            config_path.display()
-        )
-    })?;
+    let config = match fs::read_to_string(&config_path) {
+        Ok(config) => config,
+        Err(_) if !require_swoole_runtime => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {}: {error}",
+                config_path.display()
+            ));
+        }
+    };
+
+    if let Some(version_id) = php_8_6 {
+        let stdext = config
+            .lines()
+            .any(|line| line.split_whitespace().take(2).eq(["#define", "SW_STDEXT"]));
+
+        if stdext {
+            return Err(format!(
+                "RIPHT_STATIC_PHP_STDEXT_ENABLED: {} defines SW_STDEXT; PHP_VERSION_ID {version_id} \
+                 (8.6 or later) requires Swoole built without stdext",
+                config_path.display(),
+            ));
+        }
+    }
+
+    if !require_swoole_runtime {
+        return Ok(());
+    }
+
     let have_jit = config
         .lines()
         .any(|line| line.split_whitespace().eq(["#define", "HAVE_JIT", "1"]));
@@ -922,9 +984,14 @@ pub fn validate_static_runtime_contract(
 
     let archive_path = prefix.join("lib/libphp.a");
     let members = archive_members(&archive_path)?;
+    let required: &[&str] = if php_8_6.is_some() {
+        &[JIT_ARCHIVE_MEMBER]
+    } else {
+        &[JIT_ARCHIVE_MEMBER, STDEXT_ARCHIVE_MEMBER]
+    };
 
-    for required in [JIT_ARCHIVE_MEMBER, STDEXT_ARCHIVE_MEMBER] {
-        if !members.contains(required) {
+    for required in required {
+        if !members.contains(*required) {
             return Err(format!(
                 "RIPHT_STATIC_PHP_ARCHIVE_MEMBER_MISSING: {} must contain {required}",
                 archive_path.display()

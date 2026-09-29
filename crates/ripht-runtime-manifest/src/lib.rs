@@ -15,12 +15,13 @@ mod runtime_profile;
 pub use build_contract::{
     CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV, LINK_PLAN, LINUX_REQUIRED_LINK_DIRECTIVES,
     LinkPlanArchive, LinkPlanInput, LinkPlanOutput, LinkPlanPlatformInputs, LinkPlanSourceInputs,
-    LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_PREFIX_ENV, PhpPrefix,
-    PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StagedLinkPlan,
-    StaticPhpLinkOwner, ValidatedLinkPlan, cargo_plan, cargo_plan_from_bytes,
-    complete_generated_platform_directives, docs_rs_enabled, fallback_prefixes, inspect_link_plan,
-    inspect_link_plan_from_bytes, invalid_prefix_message, link_plan_input, missing_prefix_message,
-    php_include_dir, propagating_directive, sapi_shim_defines, select_php_prefix, staged_link_plan,
+    LinkPlanTarget, MACOS_REQUIRED_LINK_DIRECTIVES, PHP_8_6_VERSION_ID, PHP_PREFIX_ENV,
+    PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
+    REQUIRED_PHP_HEADERS, StagedLinkPlan, StaticPhpLinkOwner, ValidatedLinkPlan, cargo_plan,
+    cargo_plan_from_bytes, complete_generated_platform_directives, docs_rs_enabled,
+    fallback_prefixes, inspect_link_plan, inspect_link_plan_from_bytes, invalid_prefix_message,
+    link_plan_input, missing_prefix_message, php_include_dir, php_version_id,
+    propagating_directive, sapi_shim_defines, select_php_prefix, staged_link_plan,
     staged_link_plan_entry, validate_runtime_prefix, validate_static_runtime_contract,
 };
 pub use link_plan_gen::{GenerateError, archive_name, generate as generate_link_plan};
