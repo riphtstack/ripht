@@ -214,36 +214,62 @@ fn whole(elements: &[Element], viewport: Viewport) -> String {
 /// the bottom, with a muted line counting what was cut.
 fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
     let lines = |rendered: &str| rendered.matches('\n').count();
-    let mut pieces: Vec<String> = elements
-        .iter()
-        .map(|element| whole(std::slice::from_ref(element), viewport))
-        .collect();
-    if pieces.iter().map(|piece| lines(piece)).sum::<usize>() <= height {
-        return pieces.concat();
-    }
+    let one =
+        |element: &Element, viewport: Viewport| whole(std::slice::from_ref(element), viewport);
 
-    let fixed: usize = elements
+    // A long list is drawn only once its room is known: its natural height is its header plus one
+    // line per item, so a ten-thousand-item list costs a count here, not ten thousand lines.
+    let mut pieces: Vec<Option<String>> = elements
+        .iter()
+        .map(|element| (!windowed(element)).then(|| one(element, viewport)))
+        .collect();
+    let natural: Vec<usize> = elements
         .iter()
         .zip(&pieces)
-        .filter(|(element, _)| !windowed(element))
-        .map(|(_, piece)| lines(piece))
-        .sum();
-    let mut lists: Vec<usize> = (0..elements.len())
-        .filter(|&index| windowed(&elements[index]))
+        .map(|(element, piece)| {
+            piece
+                .as_deref()
+                .map_or_else(|| listed_lines(element), lines)
+        })
         .collect();
-    lists.sort_by_key(|&index| lines(&pieces[index]));
 
-    let mut room = height.saturating_sub(fixed);
-    for (taken, &index) in lists.iter().enumerate() {
-        let share = (room / (lists.len() - taken)).min(lines(&pieces[index]));
-        room -= share;
-        pieces[index] = whole(
-            std::slice::from_ref(&elements[index]),
-            viewport.with_height(Some(share)),
-        );
+    if natural.iter().sum::<usize>() > height {
+        let fixed: usize = (0..elements.len())
+            .filter(|&index| !windowed(&elements[index]))
+            .map(|index| natural[index])
+            .sum();
+        let mut lists: Vec<usize> = (0..elements.len())
+            .filter(|&index| windowed(&elements[index]))
+            .collect();
+        lists.sort_by_key(|&index| natural[index]);
+
+        let mut room = height.saturating_sub(fixed);
+        for (taken, &index) in lists.iter().enumerate() {
+            let share = (room / (lists.len() - taken)).min(natural[index]);
+            room -= share;
+            pieces[index] = Some(one(&elements[index], viewport.with_height(Some(share))));
+        }
     }
 
-    clip(pieces.concat(), height, viewport)
+    let framed: String = elements
+        .iter()
+        .zip(pieces)
+        .map(|(element, piece)| piece.unwrap_or_else(|| one(element, viewport)))
+        .collect();
+
+    clip(framed, height, viewport)
+}
+
+/// The lines a windowed list takes when drawn whole: a choice list's header and items, or a tree's
+/// nodes.
+fn listed_lines(element: &Element) -> usize {
+    match element {
+        Element::ChoiceList { items, .. } | Element::MultiChoiceList { items, .. } => {
+            1 + items.len()
+        }
+        Element::Tree { nodes, .. } => nodes.len(),
+        _ => 0,
+    }
 }
 
 /// Whether an element draws a list the engine windows to a height.
@@ -1542,5 +1568,18 @@ mod tests {
 
         assert!(line_count(&rendered) <= 3, "{rendered}");
         assert!(rendered.contains("item-120"), "{rendered}");
+    }
+
+    #[test]
+    fn items_that_break_lines_still_fit_the_height() {
+        let tall = Element::ChoiceList {
+            label: "Pick".to_string(),
+            items: (0..40).map(|index| format!("item-{index}\nsecond line")).collect(),
+            active: 20,
+            filter: None,
+        };
+        let rendered = fitted(&[tall], 12);
+
+        assert!(line_count(&rendered) <= 12, "{rendered}");
     }
 }
