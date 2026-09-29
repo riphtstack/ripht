@@ -82,9 +82,17 @@ pub(crate) fn process_run() -> Result<(u64, i64), String> {
 
 /// Ends the request-scoped floor state: wakes any thread parked in the reactor's
 /// poll, closes every reactor handle, and restores the standard descriptors'
-/// original flags. Idempotent. Runs at shutdown and before a fork child exits.
+/// original flags. Idempotent. Runs at shutdown, before a fork child exits, and
+/// after every request a serve worker runs.
 pub(crate) fn reset() {
     reactor::reset();
+}
+
+/// The serve worker's after-request hook: [`reset`], so no handle a request
+/// opened — including one a PHP fatal abandoned — can be named by the next.
+#[cfg(feature = "serve")]
+pub(crate) fn request_reset() {
+    reset();
 }
 
 /// Serializes the unit tests that touch the floor's process-global state.

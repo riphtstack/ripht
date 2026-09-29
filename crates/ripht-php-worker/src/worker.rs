@@ -131,6 +131,9 @@ pub enum WorkerError {
     /// The frame channel could not be separated from diagnostic output.
     #[error("reserving stdout for protocol frames: {0}")]
     ProtocolStream(#[source] io::Error),
+    /// The request channel could not be taken off descriptor 0.
+    #[error("reserving stdin for request frames: {0}")]
+    RequestStream(#[source] io::Error),
     /// The consumer's bootstrap failed.
     #[error("worker bootstrap failed: {0}")]
     Bootstrap(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -160,6 +163,14 @@ pub enum WorkerError {
         /// The configured limit.
         limit: usize,
     },
+    /// The consumer's after-request hook panicked.
+    ///
+    /// The hook resets state the next request must not see, so a hook that did
+    /// not finish leaves that state unknown. The worker stops rather than run
+    /// another request on it; the host answers the request that was in flight
+    /// as a worker failure and starts a replacement.
+    #[error("the after-request hook panicked: {0}")]
+    AfterRequest(String),
 }
 
 /// Drives one worker process from handshake to clean end of stream.
@@ -168,6 +179,7 @@ pub struct PhpWorker<I, B> {
     buffer_limit: usize,
     extensions: String,
     relay: Option<RelaySource>,
+    after_request: Option<fn()>,
     payload: PhantomData<fn() -> I>,
 }
 
@@ -186,6 +198,7 @@ where
             buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
             extensions: String::new(),
             relay: None,
+            after_request: None,
             payload: PhantomData,
         }
     }
@@ -214,6 +227,19 @@ where
         self
     }
 
+    /// Runs `hook` after every request, before the host is told it is done.
+    ///
+    /// Every ending — normal completion, a PHP fatal, a timeout, a host abort, a
+    /// closed client, or a request that could not be mapped — passes through
+    /// the hook before the completion that lets the host send the next
+    /// request, so state the hook clears can never reach request N+1. A hook
+    /// that panics ends the worker with [`WorkerError::AfterRequest`].
+    #[must_use]
+    pub fn after_request(mut self, hook: fn()) -> Self {
+        self.after_request = Some(hook);
+        self
+    }
+
     /// Samples the consumer's shutdown state for each relay-capable frame.
     ///
     /// A host learns that PHP asked to shut down from the response frames
@@ -235,8 +261,8 @@ where
     /// *request* is not one of these — it is answered with a status and the
     /// worker stays available.
     pub fn serve(self) -> Result<(), WorkerError> {
-        let mut stdin = io::stdin();
-        let init: WorkerInit<I> = read_frame(&mut stdin)
+        let mut requests = request_stream().map_err(WorkerError::RequestStream)?;
+        let init: WorkerInit<I> = read_frame(&mut requests)
             .map_err(WorkerError::Init)?
             .ok_or(WorkerError::MissingInit)?;
 
@@ -256,8 +282,8 @@ where
         // pool it can serve, and the pool has already counted the slot.
         let engine = (self.bootstrap)(init.payload)
             .map_err(|error| WorkerError::Bootstrap(Box::new(error)))?;
-        let input =
-            WorkerInput::<PhpRequestFrame>::spawn(stdin, identity).map_err(WorkerError::Input)?;
+        let input = WorkerInput::<PhpRequestFrame>::spawn(requests, identity)
+            .map_err(WorkerError::Input)?;
 
         write_frame(
             &mut output,
@@ -337,6 +363,9 @@ where
                         );
                     let report = RiphtSapi::execute_with_sink_and_options(context, sink, options)
                         .map_err(WorkerError::Execution)?;
+
+                    run_after_request(self.after_request)?;
+
                     let completed = input
                         .complete(request_id, request_identity)
                         .map_err(WorkerError::Input)?;
@@ -355,6 +384,8 @@ where
                         });
                     }
 
+                    run_after_request(self.after_request)?;
+
                     let completed = input
                         .complete(request_id, request_identity)
                         .map_err(WorkerError::Input)?;
@@ -371,6 +402,28 @@ where
 
         Ok(())
     }
+}
+
+/// Runs the consumer's after-request hook, if one is set.
+///
+/// The loop is plain Rust with no PHP or C frame above it, so a panic here
+/// could not cross FFI; it is caught to turn it into a typed worker failure
+/// rather than an unwind out of [`PhpWorker::serve`]. A `fn()` captures
+/// nothing, so it is `UnwindSafe` without an assertion.
+fn run_after_request(hook: Option<fn()>) -> Result<(), WorkerError> {
+    let Some(hook) = hook else {
+        return Ok(());
+    };
+
+    std::panic::catch_unwind(hook).map_err(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a non-string panic payload".to_string());
+
+        WorkerError::AfterRequest(message)
+    })
 }
 
 /// Applies a host-sent selection, treating an empty one as "stop tracing".
@@ -454,6 +507,54 @@ where
     sink.send_headers(status, &headers) == SinkResult::Continue
         && sink.write(body) == SinkResult::Continue
         && sink.finish() == SinkResult::Continue
+}
+
+/// Reserves stdin for request frames and gives descriptor 0 `/dev/null`.
+///
+/// The request frames arrive on the inherited stdin, and descriptor 0 is not
+/// private to the worker: under the `embed` SAPI name every request's `STDIN`
+/// constant is a plain `dup(0)`, which is not close-on-exec, so a script that
+/// reads `STDIN` races the input thread for frames, and a process a request
+/// spawns inherits a descriptor for the host's request pipe. The frames move to
+/// a close-on-exec duplicate that only the input thread reads, and descriptor 0
+/// becomes `/dev/null`, which is what a PHP request in a worker then sees.
+#[cfg(not(unix))]
+fn request_stream() -> io::Result<std::fs::File> {
+    Err(io::Error::other(
+        "separating request frames from application stdin needs descriptor \
+         duplication and replacement, which this platform does not provide",
+    ))
+}
+
+#[cfg(unix)]
+fn request_stream() -> io::Result<std::fs::File> {
+    use std::os::fd::AsFd;
+
+    let stdin = io::stdin();
+    let null = std::fs::File::open("/dev/null")?;
+
+    separate_input_stream(stdin.as_fd(), null.as_fd())
+}
+
+#[cfg(unix)]
+fn separate_input_stream(
+    request_transport: std::os::fd::BorrowedFd<'_>,
+    replacement: std::os::fd::BorrowedFd<'_>,
+) -> io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    // `try_clone_to_owned` duplicates with `F_DUPFD_CLOEXEC`, so the stream
+    // this returns never crosses an exec.
+    let request_stream = request_transport.try_clone_to_owned()?;
+
+    // SAFETY: `dup2` borrows two integer descriptors for the duration of the
+    // call. A successful call makes `request_transport` refer to the same open
+    // file description as `replacement` without consuming either.
+    if unsafe { libc::dup2(replacement.as_raw_fd(), request_transport.as_raw_fd()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(request_stream.into())
 }
 
 /// Reserves stdout for protocol frames and restores application stdout.
@@ -587,6 +688,47 @@ mod tests {
                 .extensions,
             "host-control@1;metrics@0.3.1"
         );
+    }
+
+    static HOOK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn after_request_hook() {
+        HOOK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A worker runs no hook until one is set, and runs the one it is given.
+    #[test]
+    fn the_after_request_hook_defaults_to_none_and_is_kept() {
+        assert!(unstarted_worker().after_request.is_none());
+
+        let hook = unstarted_worker()
+            .after_request(after_request_hook)
+            .after_request
+            .expect("the hook is kept");
+        let before = HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+
+        hook();
+
+        assert_eq!(
+            HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst),
+            before + 1
+        );
+    }
+
+    fn panicking_hook() {
+        panic!("reset failed");
+    }
+
+    /// A hook that panics becomes a worker failure naming the panic, not an
+    /// unwind out of the request loop.
+    #[test]
+    fn a_panicking_after_request_hook_is_a_worker_failure() {
+        assert!(run_after_request(None).is_ok());
+        assert!(run_after_request(Some(after_request_hook)).is_ok());
+        assert!(matches!(
+            run_after_request(Some(panicking_hook)),
+            Err(WorkerError::AfterRequest(message)) if message == "reset failed"
+        ));
     }
 
     /// Absence of the variable is not a worker, and neither is a wrong value.
@@ -728,6 +870,72 @@ mod tests {
 
         assert_eq!(response, b"response-frame");
         assert_eq!(application, b"application-stdout");
+    }
+
+    /// The request frames move to a private close-on-exec stream, and the
+    /// descriptor they arrived on reads the replacement instead.
+    #[cfg(unix)]
+    #[test]
+    fn request_frames_move_off_the_inherited_descriptor() {
+        let (mut request_reader, mut request_writer) = pipe();
+        let (replacement_reader, mut replacement_writer) = pipe();
+        let request_reader_fd = request_reader.as_raw_fd();
+
+        let mut request_stream =
+            separate_input_stream(request_reader.as_fd(), replacement_reader.as_fd())
+                .expect("separate input stream");
+
+        request_writer
+            .write_all(b"request-frame")
+            .expect("write request frame");
+        replacement_writer
+            .write_all(b"replacement")
+            .expect("write replacement");
+        drop(request_writer);
+        drop(replacement_writer);
+        drop(replacement_reader);
+
+        let mut request = Vec::new();
+        request_stream
+            .read_to_end(&mut request)
+            .expect("read request stream");
+        let mut replaced = Vec::new();
+        request_reader
+            .read_to_end(&mut replaced)
+            .expect("read the replaced descriptor");
+
+        assert_eq!(request, b"request-frame");
+        assert_eq!(replaced, b"replacement");
+        assert!(
+            close_on_exec(request_stream.as_raw_fd()),
+            "the request stream must not cross an exec"
+        );
+        assert_ne!(request_stream.as_raw_fd(), request_reader_fd);
+    }
+
+    /// Neither transport stream a worker keeps crosses an exec, so a process
+    /// a request spawns cannot read request frames or write response frames.
+    #[cfg(unix)]
+    #[test]
+    fn response_frames_use_a_close_on_exec_stream() {
+        let (_response_reader, response_transport) = pipe();
+        let (_application_reader, application_transport) = pipe();
+
+        let response_stream =
+            separate_output_streams(response_transport.as_fd(), application_transport.into())
+                .expect("separate output streams");
+
+        assert!(close_on_exec(response_stream.as_raw_fd()));
+    }
+
+    #[cfg(unix)]
+    fn close_on_exec(descriptor: std::os::fd::RawFd) -> bool {
+        // SAFETY: `fcntl` with `F_GETFD` only reads the descriptor flags.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+
+        assert!(flags >= 0, "F_GETFD: {}", io::Error::last_os_error());
+
+        flags & libc::FD_CLOEXEC != 0
     }
 
     #[cfg(unix)]

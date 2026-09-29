@@ -227,6 +227,79 @@ pub fn run_application_worker_with(
     .map_err(ApplicationWorkerError::worker)
 }
 
+/// Runs the standard worker half of [`serve`] inside an entered
+/// [`EngineProcess`](crate::advanced::extension::EngineProcess).
+///
+/// Enter the process first in `main`, before [`is_worker_process`]: a child that
+/// `ripht_process_run` spawns inherits this worker's environment, so it must be
+/// dispatched by `EngineProcess::enter` before the worker branch is reached.
+///
+/// The worker bootstrap starts the engine through
+/// [`EngineProcess::start`](crate::advanced::extension::EngineProcess::start)
+/// with the `embed` SAPI name, which registers the entered set's native
+/// functions and ignores `SIGPIPE`. The handshake announces a fingerprint of the
+/// entered set, so the host's [`ServeBuilder::extensions`] must name the same
+/// set. After every request, before the host is told it is done, the runtime
+/// floor's handles are closed, so a handle id one request opened is refused
+/// `unknown_handle` in the next.
+///
+/// Set the fork boot and fingerprint secret on `process` before calling this.
+///
+/// # Errors
+///
+/// Returns [`ApplicationWorkerErrorKind::Worker`] for every failure: engine
+/// startup runs inside the worker bootstrap, so a start failure such as
+/// [`SapiError::NativeFunctionCollision`](ripht_php_sapi::SapiError::NativeFunctionCollision)
+/// or an engine already started in this process is in the source chain, and the
+/// host sees the worker exit before it is ready. A panic in the after-request
+/// reset ends the worker with the same kind.
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub fn run_application_worker_in(
+    process: &crate::extension::floor::EngineProcess,
+) -> Result<(), ApplicationWorkerError> {
+    ripht_php_worker::PhpWorker::new(|init: ApplicationWorkerInit| {
+        let bundle = RuntimeBundle::load(init.runtime_root())?;
+        let current = std::env::current_exe()?.canonicalize()?;
+        let expected = bundle
+            .root()
+            .join(bundle.metadata().artifacts().worker().as_str())
+            .canonicalize()?;
+        if current != expected {
+            return Err(ApplicationWorkerBootstrapError::ExecutableMismatch {
+                expected,
+                actual: current,
+            });
+        }
+        let metadata = bundle.metadata();
+        let php_extensions = metadata
+            .extensions()
+            .iter()
+            .map(|extension| extension.name().to_string())
+            .collect();
+        let runtime = ripht_php_worker::WorkerRuntimeIdentity::try_new(
+            metadata.runtime_fingerprint(),
+            metadata.php_version(),
+            php_extensions,
+        )?;
+
+        // Explicit: Swoole gates its runtime on this SAPI name, so a new default must not reach it.
+        process.start(
+            ripht_php_sapi::SapiConfig::new()
+                .sapi_name("embed")
+                .function_tracing(ripht_php_worker::trace_observer_requested()),
+        )?;
+
+        Ok(ripht_php_worker::WorkerEngine { runtime })
+    })
+    .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()))
+    .after_request(crate::extension::floor::request_reset)
+    .serve()
+    .map_err(ApplicationWorkerError::worker)
+}
+
 #[cfg(feature = "native-functions")]
 fn configure_worker_engine(
     config: ripht_php_sapi::SapiConfig,
@@ -836,6 +909,11 @@ enum ApplicationWorkerBootstrapError {
     Io(std::io::Error),
     RuntimeIdentity(ripht_php_worker::WorkerRuntimeIdentityError),
     EngineStartup(ripht_php_sapi::SapiError),
+    #[cfg(all(
+        feature = "native-functions",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    EngineProcess(crate::extension::floor::EngineProcessError),
     ExecutableMismatch {
         expected: std::path::PathBuf,
         actual: std::path::PathBuf,
@@ -853,6 +931,11 @@ impl fmt::Display for ApplicationWorkerBootstrapError {
                 write!(formatter, "validating runtime identity: {error}")
             }
             Self::EngineStartup(error) => write!(formatter, "starting the PHP engine: {error}"),
+            #[cfg(all(
+                feature = "native-functions",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            Self::EngineProcess(error) => write!(formatter, "starting the engine process: {error}"),
             Self::ExecutableMismatch { expected, actual } => write!(
                 formatter,
                 "worker executable {} does not match runtime artifact {}",
@@ -870,6 +953,11 @@ impl Error for ApplicationWorkerBootstrapError {
             Self::Io(error) => Some(error),
             Self::RuntimeIdentity(error) => Some(error),
             Self::EngineStartup(error) => Some(error),
+            #[cfg(all(
+                feature = "native-functions",
+                any(target_os = "linux", target_os = "macos")
+            ))]
+            Self::EngineProcess(error) => Some(error),
             Self::ExecutableMismatch { .. } => None,
         }
     }
@@ -896,6 +984,24 @@ impl From<ripht_php_worker::WorkerRuntimeIdentityError> for ApplicationWorkerBoo
 impl From<ripht_php_sapi::SapiError> for ApplicationWorkerBootstrapError {
     fn from(error: ripht_php_sapi::SapiError) -> Self {
         Self::EngineStartup(error)
+    }
+}
+
+/// An engine that would not start reads exactly as it does from
+/// [`run_application_worker_with`]; the other process failures keep their own
+/// variant.
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl From<crate::extension::floor::EngineProcessError> for ApplicationWorkerBootstrapError {
+    fn from(error: crate::extension::floor::EngineProcessError) -> Self {
+        match error {
+            crate::extension::floor::EngineProcessError::Engine(error) => {
+                Self::EngineStartup(error)
+            }
+            error => Self::EngineProcess(error),
+        }
     }
 }
 

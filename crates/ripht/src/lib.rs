@@ -104,6 +104,13 @@ pub use serve::{
     run_application_worker_with, serve,
 };
 
+#[cfg(all(
+    feature = "serve",
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub use serve::run_application_worker_in;
+
 #[cfg(feature = "serve")]
 pub use ripht_host::{
     PoolConfig, PoolConfigBuilder, PoolConfigError, RestartPolicy, ShutdownOutcome, ShutdownPhase,
