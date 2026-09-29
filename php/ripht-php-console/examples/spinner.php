@@ -10,9 +10,9 @@ namespace Ripht\Console\Examples;
  *   $result = Spinner::fromEnv($ctx->carried())->run($ctx, 'building the runtime store',
  *       static fn (Context $c): string => build_the_store($c));
  *
- * The caller supplies reified state — a message and a `frame` number bumped on a frame clock; the engine
- * owns the braille frame set and its ASCII fallback, rendering `frames[frame % len]`. The animation runs
- * on a fiber under the work's scope, so finishing the work cancels the frame loop.
+ * The caller supplies reified state — a message only. Inside a session the engine owns the braille frame
+ * set, its ASCII fallback and the clock, so the spinner is rendered once and keeps turning while the work
+ * holds the CPU; the line is cleared when the work settles.
  *
  * Here we draw one representative frame. To watch it animate IN PLACE right now (the engine owns the
  * redraw), run the Rust `gallery` example from the
@@ -35,7 +35,7 @@ use Ripht\Console\Render\Spinner;
 function spinner_demo(): array
 {
     // Frame 7 of the engine's braille set — the number is all PHP supplies; the glyph is the engine's.
-    return [new Spinner('building the runtime store', 7)];
+    return [new Spinner('building the runtime store')];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {

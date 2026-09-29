@@ -64,7 +64,7 @@ if (($open['ok'] ?? false) === true) {
     write_frame($handle, json_encode($config, JSON_THROW_ON_ERROR));
     $ready = next_frame($handle, $buffer);
     write_frame($handle, json_encode([
-        'v' => 1,
+        'v' => 2,
         'elements' => [['kind' => 'message', 'tone' => 'success', 'text' => 'PTY-PROOF', 'hint' => null]],
     ], JSON_THROW_ON_ERROR));
     usleep(300_000);

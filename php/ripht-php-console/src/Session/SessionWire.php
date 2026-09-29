@@ -22,11 +22,11 @@ use Ripht\Console\Theme\Swatch;
  * (`[u32-BE len][body]`) is the transport's job; every method here deals in one JSON body.
  *
  * ```text
- * PHP -> config    {"v":1,"mode":…,"brand":{…},"env":{…}}        config()
- * PHP <- ready     {"v":1,"ready":true}                          decode() -> Ready
- * PHP -> render …  {"v":1,"elements":[…]}                        render()
- * PHP <- event …   {"v":1,"event":{"kind":"key"|"resize",…}}     decode() -> TerminalEvent
- * PHP <- refusal   {"v":1,"refused":<code>,"detail":<text>}      decode() -> Refusal
+ * PHP -> config    {"v":2,"mode":…,"brand":{…},"env":{…}}        config()
+ * PHP <- ready     {"v":2,"ready":true}                          decode() -> Ready
+ * PHP -> render …  {"v":2,"elements":[…]}                        render()
+ * PHP <- event …   {"v":2,"event":{"kind":"key"|"resize",…}}     decode() -> TerminalEvent
+ * PHP <- refusal   {"v":2,"refused":<code>,"detail":<text>}      decode() -> Refusal
  * ```
  *
  * Decoding is destructive with the Rust decoder's discipline: every known field is taken out of its

@@ -20,7 +20,7 @@ use Ripht\Console\Contract\Element;
 final class Wire
 {
     /** The render-intent wire version the engine is expected to accept. */
-    public const int VERSION = 1;
+    public const int VERSION = 2;
 
     /**
      * @param  list<Element> $elements
@@ -84,7 +84,7 @@ final class Wire
                 ],
             ],
             $element instanceof Message => ['kind' => $kind, 'tone' => $element->tone->value, 'text' => $element->text, 'hint' => $element->hint],
-            $element instanceof Spinner => ['kind' => $kind, 'message' => $element->message, 'frame' => $element->frame],
+            $element instanceof Spinner => ['kind' => $kind, 'message' => $element->message],
             $element instanceof Progress => ['kind' => $kind, 'message' => $element->message, 'ratio' => $element->ratio],
             $element instanceof InputField => ['kind' => $kind, 'label' => $element->label, 'value' => $element->value, 'cursor' => $element->cursor, 'mask' => $element->mask],
             $element instanceof Confirm => ['kind' => $kind, 'label' => $element->label, 'value' => $element->value],

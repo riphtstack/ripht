@@ -125,7 +125,7 @@ fn ripht_run_off_tty_refuses_terminal_unavailable() {
 
     let reply = only_reply(&ripht_run(app.path()));
 
-    assert_eq!(reply["v"], 1);
+    assert_eq!(reply["v"], 2);
     assert_eq!(reply["refused"], "terminal_unavailable");
 }
 

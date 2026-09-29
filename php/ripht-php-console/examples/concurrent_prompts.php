@@ -46,7 +46,7 @@ function concurrent_prompts_demo(): array
     return [
         new Heading('Enable features', Level::Section),
         new MultiChoiceList('features', ['auth', 'cache', 'queue'], 1, [0]),
-        new Spinner('loading defaults', 4),
+        new Spinner('loading defaults'),
     ];
 }
 

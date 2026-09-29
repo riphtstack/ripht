@@ -34,10 +34,10 @@ $check = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-$ready = new SessionProtocol()->receive('{"v":1,"ready":true}');
+$ready = new SessionProtocol()->receive('{"v":2,"ready":true}');
 $check($ready instanceof ReadyFrame, 'a ready body classifies as ReadyFrame');
 
-$refused = new SessionProtocol()->receive('{"v":1,"refused":"terminal_unavailable","detail":"x"}');
+$refused = new SessionProtocol()->receive('{"v":2,"refused":"terminal_unavailable","detail":"x"}');
 $check(
     $refused instanceof RefusedFrame && $refused->refusal->code === RefusalCode::TerminalUnavailable,
     'a refusal body classifies as RefusedFrame carrying terminal_unavailable',
@@ -46,8 +46,8 @@ $check(
 $protocol = new SessionProtocol();
 $malformed = [
     'a body that is not JSON' => 'not json',
-    'a wrong v' => '{"v":2,"ready":true}',
-    'an unknown field' => '{"v":1,"ready":true,"extra":1}',
+    'a wrong v' => '{"v":3,"ready":true}',
+    'an unknown field' => '{"v":2,"ready":true,"extra":1}',
 ];
 foreach ($malformed as $label => $body) {
     try {
@@ -61,8 +61,8 @@ $check($protocol->badFrames() === 3, 'three malformed bodies count three bad fra
 
 $protocol = new SessionProtocol();
 $sequence = array_map($protocol->receive(...), [
-    '{"v":1,"event":{"kind":"key","code":null,"char":"a","ctrl":false,"alt":false,"shift":false,"meta":false}}',
-    '{"v":1,"event":{"kind":"resize","columns":80,"rows":24}}',
+    '{"v":2,"event":{"kind":"key","code":null,"char":"a","ctrl":false,"alt":false,"shift":false,"meta":false}}',
+    '{"v":2,"event":{"kind":"resize","columns":80,"rows":24}}',
 ]);
 $check(
     $sequence[0] instanceof EventFrame && $sequence[0]->event instanceof KeyEvent

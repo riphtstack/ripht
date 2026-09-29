@@ -14,7 +14,7 @@ use crate::element::{
 };
 
 /// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
-pub const VERSION: u64 = 1;
+pub const VERSION: u64 = 2;
 
 /// Decode a `{v, elements}` envelope into an [`Element`] tree.
 ///
@@ -88,7 +88,8 @@ fn element(value: Value) -> Result<Element, String> {
         },
         "spinner" => Element::Spinner {
             message: string(take(&mut fields, "message")?, "message")?,
-            frame: count(take(&mut fields, "frame")?, "frame")?,
+            // The wire carries no frame: whoever draws the spinner owns its clock.
+            frame: 0,
         },
         "progress" => Element::Progress {
             message: string(take(&mut fields, "message")?, "message")?,
@@ -361,7 +362,7 @@ mod tests {
     #[test]
     fn decodes_a_heading() {
         let elements = decode_str(
-            r#"{"v":1,"elements":[{"kind":"heading","text":"Runtime","level":"title"}]}"#,
+            r#"{"v":2,"elements":[{"kind":"heading","text":"Runtime","level":"title"}]}"#,
         )
         .unwrap();
         assert!(
@@ -373,8 +374,8 @@ mod tests {
     fn decodes_every_widget_kind() {
         // One of each widget variant, so a field-name drift between the PHP encoder and this decoder
         // fails here rather than silently at render time.
-        let json = r#"{"v":1,"elements":[
-            {"kind":"spinner","message":"m","frame":3},
+        let json = r#"{"v":2,"elements":[
+            {"kind":"spinner","message":"m"},
             {"kind":"progress","message":"m","ratio":0.42},
             {"kind":"input_field","label":"l","value":"v","cursor":1,"mask":false},
             {"kind":"confirm","label":"l","value":true},
@@ -388,6 +389,25 @@ mod tests {
     }
 
     #[test]
+    fn a_spinner_carries_no_frame_and_decodes_at_frame_zero() {
+        // The engine owns the spinner's clock; the wire carries only the message.
+        let elements =
+            decode_str(r#"{"v":2,"elements":[{"kind":"spinner","message":"m"}]}"#).unwrap();
+        assert!(matches!(&elements[0], Element::Spinner { message, frame: 0 } if message == "m"));
+
+        let error =
+            decode_str(r#"{"v":2,"elements":[{"kind":"spinner","message":"m","frame":3}]}"#)
+                .unwrap_err();
+        assert!(error.contains("unknown render field: frame"), "{error}");
+    }
+
+    #[test]
+    fn refuses_a_version_one_wire() {
+        let error = decode_str(r#"{"v":1,"elements":[]}"#).unwrap_err();
+        assert!(error.contains("version 1"), "{error}");
+    }
+
+    #[test]
     fn refuses_an_unknown_version_without_panicking() {
         let error = decode_str(r#"{"v":99,"elements":[]}"#).unwrap_err();
         assert!(error.contains("version 99"), "{error}");
@@ -395,14 +415,14 @@ mod tests {
 
     #[test]
     fn refuses_an_unknown_kind() {
-        let error = decode_str(r#"{"v":1,"elements":[{"kind":"widget9000"}]}"#).unwrap_err();
+        let error = decode_str(r#"{"v":2,"elements":[{"kind":"widget9000"}]}"#).unwrap_err();
         assert!(error.contains("widget9000"), "{error}");
     }
 
     #[test]
     fn refuses_an_unknown_field() {
         let error = decode_str(
-            r#"{"v":1,"elements":[{"kind":"confirm","label":"l","value":true,"extra":1}]}"#,
+            r#"{"v":2,"elements":[{"kind":"confirm","label":"l","value":true,"extra":1}]}"#,
         )
         .unwrap_err();
         assert!(error.contains("unknown render field: extra"), "{error}");
@@ -411,7 +431,7 @@ mod tests {
     #[test]
     fn refuses_a_missing_field() {
         let error =
-            decode_str(r#"{"v":1,"elements":[{"kind":"confirm","label":"l"}]}"#).unwrap_err();
+            decode_str(r#"{"v":2,"elements":[{"kind":"confirm","label":"l"}]}"#).unwrap_err();
         assert!(error.contains("missing render field: value"), "{error}");
     }
 }

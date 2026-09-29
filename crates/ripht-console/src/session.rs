@@ -1,17 +1,17 @@
 //! The console render endpoint: one terminal session served over one duplex socket.
 //!
 //! PHP opens a duplex to this endpoint and speaks `[u32-BE len][body]` frames, each body one JSON
-//! value. The first frame PHP sends is the session config — `{"v":1,"mode":"inline"|"alt","brand":…}` —
+//! value. The first frame PHP sends is the session config — `{"v":2,"mode":"inline"|"alt","brand":…}` —
 //! and every frame after it is a `{v, elements}` render wire ([`wire::decode`]). This end answers with
 //! one ready frame once the terminal is set up, then one event frame per terminal input event, and a
 //! refusal frame if the session ends for a reason other than PHP closing it:
 //!
 //! ```text
-//! PHP  -> config            {"v":1,"mode":"alt","brand":{…}}
-//! PHP  <- ready             {"v":1,"ready":true}
-//! PHP  -> render …          {"v":1,"elements":[…]}
-//! PHP  <- event …           {"v":1,"event":{"kind":"key",…}}
-//! PHP  <- refusal (maybe)   {"v":1,"refused":"<code>","detail":"<text>"}
+//! PHP  -> config            {"v":2,"mode":"alt","brand":{…}}
+//! PHP  <- ready             {"v":2,"ready":true}
+//! PHP  -> render …          {"v":2,"elements":[…]}
+//! PHP  <- event …           {"v":2,"event":{"kind":"key",…}}
+//! PHP  <- refusal (maybe)   {"v":2,"refused":"<code>","detail":"<text>"}
 //! ```
 //!
 //! The ready frame exists because the duplex may coalesce PHP's outbound frames latest-wins: a render
@@ -67,6 +67,10 @@ pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 /// How long the terminal thread waits on input before it looks at the socket again. It bounds the delay
 /// between a render frame arriving and it being drawn.
 const INPUT_POLL: Duration = Duration::from_millis(20);
+
+/// How often a shown spinner advances one frame. The engine owns the clock, so the spinner keeps
+/// turning while PHP is busy and costs PHP nothing.
+const SPINNER_TICK: Duration = Duration::from_millis(80);
 
 /// Render frames queued between the reader and terminal threads. The terminal thread draws only the
 /// newest of whatever is queued, so a small bound is enough; a full queue backs up into the socket.
@@ -295,6 +299,10 @@ fn serve<T: SessionTerminal>(
     )?;
 
     let mut shown: Vec<Element> = Vec::new();
+    // When the shown frame first held a spinner, and when it was last drawn. The clock keeps running
+    // across renders that still show a spinner, so a changed message never restarts the rotation.
+    let mut clock: Option<Instant> = None;
+    let mut drawn_at = Instant::now();
 
     loop {
         let mut latest = None;
@@ -316,11 +324,23 @@ fn serve<T: SessionTerminal>(
 
         if let Some(body) = latest {
             shown = elements_of(&body);
+            clock = shown
+                .iter()
+                .any(|element| matches!(element, Element::Spinner { .. }))
+                .then(|| clock.unwrap_or_else(Instant::now));
+            animate(&mut shown, clock);
             draw(terminal, &shown, facts, brand)?;
+            drawn_at = Instant::now();
         }
 
         if closed {
             return Ok(());
+        }
+
+        if clock.is_some() && drawn_at.elapsed() >= SPINNER_TICK {
+            animate(&mut shown, clock);
+            draw(terminal, &shown, facts, brand)?;
+            drawn_at = Instant::now();
         }
 
         let Some(event) = terminal
@@ -333,6 +353,7 @@ fn serve<T: SessionTerminal>(
         let resize = matches!(event, TerminalEvent::Resize(_));
         if resize && !shown.is_empty() {
             draw(terminal, &shown, facts, brand)?;
+            drawn_at = Instant::now();
         }
 
         if let Some(event) = encode_event(&event) {
@@ -354,6 +375,21 @@ fn draw<T: SessionTerminal>(
     terminal
         .draw(&rendered)
         .map_err(|detail| Refusal::new(RefusalCode::TerminalFailed, detail))
+}
+
+/// Sets every spinner's frame from the session clock: one frame per [`SPINNER_TICK`] since the
+/// first spinner appeared.
+fn animate(elements: &mut [Element], clock: Option<Instant>) {
+    let Some(start) = clock else {
+        return;
+    };
+    let now = (start.elapsed().as_millis() / SPINNER_TICK.as_millis()) as usize;
+
+    for element in elements {
+        if let Element::Spinner { frame, .. } = element {
+            *frame = now;
+        }
+    }
 }
 
 /// A render frame's elements, or one error message when it does not decode. A bad frame is shown, not
@@ -1165,11 +1201,11 @@ mod tests {
 
     /// A colorless, ascii terminal, so drawn text is plain and predictable.
     fn config(mode: &str) -> Value {
-        json!({"v": 1, "mode": mode, "brand": brand(), "env": env(&[("TERM", "dumb"), ("LANG", "C")])})
+        json!({"v": 2, "mode": mode, "brand": brand(), "env": env(&[("TERM", "dumb"), ("LANG", "C")])})
     }
 
     fn render(text: &str) -> Value {
-        json!({"v": 1, "elements": [{"kind": "message", "tone": "success", "text": text, "hint": null}]})
+        json!({"v": 2, "elements": [{"kind": "message", "tone": "success", "text": text, "hint": null}]})
     }
 
     fn key(code: TerminalKeyCode, modifiers: TerminalKeyModifiers) -> TerminalEvent {
@@ -1198,7 +1234,7 @@ mod tests {
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
         php.send(&config("alt"));
-        assert_eq!(php.receive(), Some(json!({"v": 1, "ready": true})));
+        assert_eq!(php.receive(), Some(json!({"v": 2, "ready": true})));
         php.send(&render("hello"));
         php.close();
 
@@ -1239,7 +1275,7 @@ mod tests {
         let log = Log::default();
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
-        php.send(&json!({"v": 1, "mode": "inline"}));
+        php.send(&json!({"v": 2, "mode": "inline"}));
 
         let refusal = php.receive().expect("a refusal frame");
         assert_eq!(refusal["refused"], "config_invalid");
@@ -1333,6 +1369,94 @@ mod tests {
         finished(&outcome).unwrap().unwrap();
 
         assert!(draws(&log).last().unwrap().contains("last"));
+    }
+
+    fn spinner(message: &str) -> Value {
+        json!({"v": 2, "elements": [{"kind": "spinner", "message": message}]})
+    }
+
+    #[test]
+    fn one_spinner_frame_animates_until_the_session_closes() {
+        let log = Log::default();
+        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+
+        php.send(&config("inline"));
+        php.receive();
+        php.send(&spinner("waiting"));
+        thread::sleep(Duration::from_millis(500));
+        php.close();
+        php.receive();
+        finished(&outcome).unwrap().unwrap();
+
+        let drawn = draws(&log);
+        let glyphs: BTreeSet<&String> = drawn.iter().collect();
+        assert!(
+            drawn.len() >= 5 && drawn.iter().all(|draw| draw.contains("waiting")),
+            "one inbound frame animates at the engine's clock: {drawn:?}"
+        );
+        assert!(
+            glyphs.len() >= 3,
+            "successive draws show successive frames: {drawn:?}"
+        );
+    }
+
+    #[test]
+    fn without_a_spinner_nothing_redraws() {
+        let log = Log::default();
+        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+
+        php.send(&config("inline"));
+        php.receive();
+        php.send(&render("still"));
+        thread::sleep(Duration::from_millis(300));
+        php.close();
+        php.receive();
+        finished(&outcome).unwrap().unwrap();
+
+        assert_eq!(
+            draws(&log).len(),
+            1,
+            "no clock runs without an animated element"
+        );
+    }
+
+    #[test]
+    fn the_spinner_clock_stops_when_the_session_closes() {
+        let log = Log::default();
+        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+
+        php.send(&config("inline"));
+        php.receive();
+        php.send(&spinner("closing"));
+        php.close();
+        php.receive();
+        finished(&outcome).unwrap().unwrap();
+        let at_close = draws(&log).len();
+        thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(at_close, 1, "the close lands before the first tick is due");
+        assert_eq!(
+            draws(&log).len(),
+            at_close,
+            "nothing draws after the session ends"
+        );
+    }
+
+    #[test]
+    fn a_version_one_config_is_refused() {
+        let log = Log::default();
+        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+        let mut value = config("inline");
+        value["v"] = json!(1);
+
+        php.send(&value);
+
+        let refusal = php.receive().expect("a refusal frame");
+        assert_eq!(refusal["refused"], "config_invalid");
+        assert_eq!(refusal["detail"], "config.v must be 2");
+        assert_eq!(php.receive(), None);
+        assert!(finished(&outcome).unwrap().is_err());
+        assert!(log_of(&log).is_empty(), "the terminal was never opened");
     }
 
     #[test]
@@ -1478,7 +1602,7 @@ mod tests {
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
         let colorful = env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]);
-        php.send(&json!({"v": 1, "mode": "inline", "brand": brand(), "env": colorful}));
+        php.send(&json!({"v": 2, "mode": "inline", "brand": brand(), "env": colorful}));
         php.receive();
         php.send(&render("done"));
         php.close();
@@ -1535,13 +1659,13 @@ mod tests {
 
     #[test]
     fn frames_match_the_duplex_byte_layout() {
-        // serde_json writes object keys sorted, so the body is `{"ready":true,"v":1}`.
-        let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":1}";
+        // serde_json writes object keys sorted, so the body is `{"ready":true,"v":2}`.
+        let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":2}";
 
-        assert_eq!(encode_frame(&json!({"v": 1, "ready": true})), fixture);
+        assert_eq!(encode_frame(&json!({"v": 2, "ready": true})), fixture);
         assert_eq!(
             read_frame(&mut &fixture[..]).unwrap(),
-            Some(br#"{"ready":true,"v":1}"#.to_vec())
+            Some(br#"{"ready":true,"v":2}"#.to_vec())
         );
     }
 
@@ -1639,7 +1763,7 @@ mod tests {
         }
 
         let frame =
-            encode_frame(&json!({"v": 1, "event": {"kind": "resize", "columns": 80, "rows": 24}}));
+            encode_frame(&json!({"v": 2, "event": {"kind": "resize", "columns": 80, "rows": 24}}));
         let mut writer = Choppy {
             written: Vec::new(),
             calls: 0,

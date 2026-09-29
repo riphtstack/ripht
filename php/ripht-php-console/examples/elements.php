@@ -48,7 +48,7 @@ function elements_demo(): array
             [[new Text('swoole'), new Text('2.1M')], [new Text('pdo'), new Text('0.4M')]],
             0,
         ),
-        new Spinner('building the runtime store', 3),
+        new Spinner('building the runtime store'),
         new Progress('downloading', 0.42),
         new InputField('project name', 'grace', 5, false),
         new ChoiceList('pick a driver', ['mysql', 'pgsql', 'sqlite'], 1, null),

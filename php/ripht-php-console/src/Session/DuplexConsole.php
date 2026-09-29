@@ -173,19 +173,31 @@ final class DuplexConsole implements Console
         $this->emit(SessionWire::render([]));
     }
 
-    /** How many frames this session has handed to the duplex. */
+    /**
+     * How many frames this session has handed to the duplex.
+     *
+     * @internal a measurement counter, not part of the console surface
+     */
     public function emits(): int
     {
         return $this->emits;
     }
 
-    /** The total body bytes of those frames. */
+    /**
+     * The total body bytes of those frames.
+     *
+     * @internal a measurement counter, not part of the console surface
+     */
     public function emittedBytes(): int
     {
         return $this->emittedBytes;
     }
 
-    /** How many times the duplex loop woke; see {@see Duplex::wakeCount()}. */
+    /**
+     * How many times the duplex loop woke; see {@see Duplex::wakeCount()}.
+     *
+     * @internal a measurement counter, not part of the console surface
+     */
     public function wakes(): int
     {
         return $this->duplex->wakeCount();
