@@ -113,6 +113,31 @@ impl Fixture {
         fs::set_permissions(&composer, fs::Permissions::from_mode(0o755))
             .expect("make composer executable");
 
+        // macOS assesses a file the first time it is executed, one file at a time
+        // across the whole system, and the new process waits at dyld until that
+        // finishes. Every executable `ripht serve` starts is new to this fixture, so
+        // run each once here: a long assessment queue then slows the fixture instead
+        // of spending READY_BOUND and the worker's startup timeout.
+        for program in [
+            PathBuf::from(env!("CARGO_BIN_EXE_ripht")),
+            store.join("current/worker"),
+            composer.clone(),
+        ] {
+            let status = Command::new(&program)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap_or_else(|error| panic!("run {}: {error}", program.display()));
+
+            assert!(
+                status.success(),
+                "{} --version: {status}",
+                program.display()
+            );
+        }
+
         Self {
             temp,
             store,

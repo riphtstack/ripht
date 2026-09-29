@@ -898,6 +898,16 @@ fn run_serve(
         .enable_all()
         .build()?;
     runtime.block_on(async move {
+        // Marks the start of worker startup: on macOS a worker binary new to the
+        // machine is assessed on its first run, so the gap to `server.ready` can
+        // reach the worker startup timeout.
+        tracing::info!(
+            target: "ripht::server",
+            event = "server.starting",
+            workers = workers.get(),
+            "ripht starting {} worker(s)",
+            workers.get()
+        );
         let server = server.start().await?;
         let local_address = server.local_address();
         let control = server.control();
