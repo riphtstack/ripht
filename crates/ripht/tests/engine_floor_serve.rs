@@ -44,7 +44,9 @@ use ripht::extension::{
 };
 use ripht::{App, PoolConfig, RunningServer, RuntimeBundle, WorkerCount};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use support::serve_fixture::{PHP_VERSION, request, response_body, stop, write_runtime_bundle};
 
@@ -62,6 +64,13 @@ const START_BOUND: Duration = Duration::from_secs(60);
 
 /// How long one HTTP exchange may take, a fork round trip included.
 const REQUEST_BOUND: Duration = Duration::from_secs(20);
+
+/// How long a read of `STDIN` may take in a worker, where it must meet end of
+/// file at once rather than wait on the host's request pipe.
+const STDIN_EOF_BOUND: Duration = Duration::from_millis(200);
+
+/// The size of the request body the `php://input` case posts.
+const INPUT_BODY_LENGTH: usize = 24 * 1024;
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
@@ -219,6 +228,14 @@ async fn drive() -> Result<bool, Box<dyn Error>> {
             "sigpipe_ignored_in_the_worker",
             sigpipe_ignored_in_the_worker(address).await,
         ),
+        (
+            "request_body_arrives_intact_through_php_input",
+            request_body_arrives_intact_through_php_input(address).await,
+        ),
+        (
+            "stdin_in_a_serve_worker_reads_eof_immediately",
+            stdin_in_a_serve_worker_reads_eof_immediately(address).await,
+        ),
     ] {
         match outcome {
             Ok(()) => println!("test {name} ... ok"),
@@ -332,6 +349,66 @@ async fn sigpipe_ignored_in_the_worker(address: SocketAddr) -> CaseResult {
 
     ensure(reported["sigpipe_ignored"] == true, || {
         format!("SIGPIPE is not ignored in the worker: {reported}")
+    })
+}
+
+/// The request body reaches PHP as `php://input` byte for byte. The body opens
+/// with what reads as a worker frame, a big-endian length and a JSON payload,
+/// and repeats one midway, so a body that were parsed as frames, or cut at a
+/// frame boundary, would change its length or its digest.
+async fn request_body_arrives_intact_through_php_input(address: SocketAddr) -> CaseResult {
+    let body = frame_shaped_body();
+    let expected_sha256 = hex_sha256(&body);
+    let (status, reply) = post(address, "/?case=input", &body).await?;
+    let text = String::from_utf8_lossy(&reply);
+
+    ensure(status == 200, || {
+        format!("the input request answered {status}: {text}")
+    })?;
+
+    let reported: Value = serde_json::from_slice(&reply)
+        .map_err(|error| format!("the input reply is not JSON: {error}: {text}"))?;
+
+    ensure(reported["length"] == body.len(), || {
+        format!(
+            "php://input held a different length than the {} bytes sent: {reported}",
+            body.len()
+        )
+    })?;
+    ensure(reported["sha256"] == expected_sha256.as_str(), || {
+        format!("php://input held different bytes than were sent ({expected_sha256}): {reported}")
+    })
+}
+
+/// A request's `STDIN` in a serve worker is `/dev/null`: a read returns no bytes
+/// at once and reaches end of file, and the next request is still served, so the
+/// read consumed no request frame.
+async fn stdin_in_a_serve_worker_reads_eof_immediately(address: SocketAddr) -> CaseResult {
+    let reported = get_json(address, "/?case=stdin").await?;
+
+    ensure(reported["read_hex"] == "", || {
+        format!("reading STDIN returned bytes: {reported}")
+    })?;
+    ensure(reported["eof"] == true, || {
+        format!("STDIN was not at end of file after the read: {reported}")
+    })?;
+
+    let elapsed = reported["elapsed_ns"]
+        .as_u64()
+        .map(Duration::from_nanos)
+        .ok_or_else(|| format!("the stdin reply reported no elapsed time: {reported}"))?;
+
+    ensure(elapsed < STDIN_EOF_BOUND, || {
+        format!("reading STDIN took {elapsed:?}, over {STDIN_EOF_BOUND:?}: {reported}")
+    })?;
+
+    let (status, body) = get(address, "/?case=ping").await?;
+
+    ensure(status == 200 && body == b"pong", || {
+        format!(
+            "the request after the STDIN read answered {status}: {}",
+            String::from_utf8_lossy(&body)
+        )
     })
 }
 
@@ -487,6 +564,24 @@ switch ($_GET['case'] ?? '') {
     case 'sigpipe':
         echo json_encode(['sigpipe_ignored' => ripht_test_sigpipe_ignored()]);
         break;
+    case 'input':
+        $input = file_get_contents('php://input');
+        echo json_encode([
+            'length' => $input === false ? null : strlen($input),
+            'sha256' => $input === false ? null : hash('sha256', $input),
+        ]);
+        break;
+    case 'stdin':
+        $started = hrtime(true);
+        $read = fread(STDIN, 8192);
+        $eof = feof(STDIN);
+        $elapsed = hrtime(true) - $started;
+        echo json_encode([
+            'read_hex' => $read === false ? null : bin2hex($read),
+            'eof' => $eof,
+            'elapsed_ns' => $elapsed,
+        ]);
+        break;
     default:
         http_response_code(404);
 }
@@ -499,13 +594,75 @@ switch ($_GET['case'] ?? '') {
 /// Sends one `GET` and returns the status and decoded body.
 async fn get(address: SocketAddr, path: &str) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
     let reply = within(REQUEST_BOUND, path, request(address, path)).await??;
-    let status = reply
+
+    Ok((status_of(&reply)?, response_body(&reply)?))
+}
+
+/// Sends one `POST` of `body` and returns the status and decoded body.
+async fn post(
+    address: SocketAddr,
+    path: &str,
+    body: &[u8],
+) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
+    let exchange = async {
+        let mut stream = tokio::net::TcpStream::connect(address).await?;
+        let head = format!(
+            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+
+        stream.write_all(head.as_bytes()).await?;
+        stream.write_all(body).await?;
+
+        let mut reply = Vec::new();
+
+        stream.read_to_end(&mut reply).await?;
+
+        Ok::<_, io::Error>(reply)
+    };
+    let reply = within(REQUEST_BOUND, path, exchange).await??;
+
+    Ok((status_of(&reply)?, response_body(&reply)?))
+}
+
+/// The status code of a raw HTTP/1.1 response.
+fn status_of(reply: &[u8]) -> Result<u16, Box<dyn Error>> {
+    reply
         .get(9..12)
         .and_then(|digits| std::str::from_utf8(digits).ok())
         .and_then(|digits| digits.parse::<u16>().ok())
-        .ok_or_else(|| format!("no status line: {}", String::from_utf8_lossy(&reply)))?;
+        .ok_or_else(|| format!("no status line: {}", String::from_utf8_lossy(reply)).into())
+}
 
-    Ok((status, response_body(&reply)?))
+/// A body that opens with a well-formed worker frame, a big-endian `u32`
+/// length and its JSON payload, carries a second one midway, and fills the rest
+/// with every byte value in turn.
+fn frame_shaped_body() -> Vec<u8> {
+    let payload = br#"{"kind":"request","id":1,"method":"GET","path":"/"}"#;
+    let length = u32::try_from(payload.len()).expect("the payload length fits a frame header");
+    let mut frame = length.to_be_bytes().to_vec();
+
+    frame.extend_from_slice(payload);
+
+    let mut body = frame.clone();
+
+    while body.len() < INPUT_BODY_LENGTH {
+        if body.len() == INPUT_BODY_LENGTH / 2 {
+            body.extend_from_slice(&frame);
+        }
+
+        body.push(body.len().to_le_bytes()[0]);
+    }
+
+    body
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Sends one `GET` that must answer 200 with a JSON body, and parses it.
