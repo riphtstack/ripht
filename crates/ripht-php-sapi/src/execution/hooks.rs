@@ -122,10 +122,9 @@ pub trait ExecutionHooks {
         let _ = message;
     }
 
-    /// Reserved: the engine does not currently call this method.
+    /// Reserved for connection-liveness checks; the engine does not call it.
     ///
-    /// It exists for forward compatibility with connection-liveness
-    /// checks; today, client-disconnect signaling goes through
+    /// Client-disconnect signaling goes through
     /// [`ExecutionControl::mark_client_closed`](crate::ExecutionControl::mark_client_closed)
     /// or a sink returning [`SinkResult::Closed`](crate::SinkResult::Closed).
     fn is_connection_alive(&self) -> bool {

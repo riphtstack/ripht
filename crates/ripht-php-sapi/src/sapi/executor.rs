@@ -67,8 +67,8 @@ pub enum ExecutionError {
     )]
     ShutDown,
 
-    /// Another caller occupies the engine. The variant name remains for
-    /// compatibility; serialized calls may run on different threads.
+    /// Another caller occupies the engine. Serialized calls may run on
+    /// different threads; the refusal is about overlap, not thread identity.
     #[error(
         "PHP call attempted while another caller is inside the engine; non-ZTS PHP \
          permits one engine call at a time"
@@ -834,8 +834,8 @@ impl RequestGuard {
     }
 
     /// Ends the request, restores between-requests state, and reclaims the
-    /// context. Mirrors the pre-guard teardown order: request shutdown, exit
-    /// status read, context reclaim, global cleanup.
+    /// context, in order: request shutdown, exit status read, context reclaim,
+    /// global cleanup.
     unsafe fn teardown(
         ctx_ptr: *mut ServerContext,
         trace_session: Option<u64>,

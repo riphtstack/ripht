@@ -21,8 +21,8 @@ $two = new ReflectionFunction('ripht_arity_two');
 $results['two_required'] = $two->getNumberOfRequiredParameters();
 $results['two_total'] = $two->getNumberOfParameters();
 
-// The handlers must still run and return, so a metadata fix cannot have been
-// bought by breaking the call path.
+// The handlers must still run and return, so correct metadata cannot come at
+// the cost of the call path.
 $results['none_returns'] = ripht_arity_none();
 $results['two_returns'] = ripht_arity_two('a', 'b');
 $results['none_extra_returns'] = ripht_arity_none('extra');
@@ -30,7 +30,7 @@ $results['two_extra_returns'] = ripht_arity_two('a', 'b', 'extra');
 
 // A rejected extra argument must not finalize the active response. The JSON
 // emitted below is the proof: if the handler reaches its side effect, this body
-// is no longer delivered.
+// is not delivered.
 $results['finish_extra_returns'] = fastcgi_finish_request('extra');
 
 echo json_encode($results), "\n";

@@ -1613,7 +1613,7 @@ fn execute_streaming_sink_events_flush_does_not_finish() {
     assert_eq!(String::from_utf8_lossy(&body), "alphaomega");
 }
 
-fn execute_remains_buffered_compatible_after_sink_api() {
+fn execute_stays_buffered_alongside_the_sink_api() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("hello.php");
 
@@ -1690,11 +1690,10 @@ fn cli_request_populates_argv_and_argc_like_php_cli() {
 
 /// An argument is a byte string, not text.
 ///
-/// The CLI argv registration was `Into<String>` at its public edge while every
-/// layer beneath it -- `ServerVarsCString`, `register_cli_arg_globals`, and the C
-/// shim's ptr+len pairs -- already carried bytes. A host holding an `OsString`
-/// therefore had to narrow it lossily to say it, and PHP received U+FFFD where
-/// the caller had given a stray byte.
+/// Every layer of CLI argv registration -- the public builder,
+/// `ServerVarsCString`, `register_cli_arg_globals`, and the C shim's ptr+len
+/// pairs -- carries bytes. A host holding an `OsString` passes it without
+/// narrowing, and PHP receives the stray byte the caller gave, not U+FFFD.
 fn cli_request_preserves_argument_bytes_that_are_not_utf8() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("cli_argv_bytes.php");
@@ -2844,9 +2843,9 @@ fn test_streaming_large_output() {
     );
 }
 
-// Tests for internal SAPI state (post_read flag, server_context cleanup)
-// have been moved to src/sapi/callbacks.rs unit tests since they require
-// access to internal FFI types.
+// Internal SAPI state (post_read flag, server_context cleanup) is covered by
+// the src/sapi/callbacks.rs unit tests, which can reach the internal FFI
+// types.
 
 fn test_header_edge_cases_duplicate_set_cookie_headers() {
     RiphtSapi::start().expect("engine failed to start");
@@ -3594,8 +3593,8 @@ static CARRIER_CASES: &[support::Case] = &[
         execute_streaming_sink_events_flush_does_not_finish,
     ),
     (
-        "execute_remains_buffered_compatible_after_sink_api",
-        execute_remains_buffered_compatible_after_sink_api,
+        "execute_stays_buffered_alongside_the_sink_api",
+        execute_stays_buffered_alongside_the_sink_api,
     ),
     ("post_request_works", post_request_works),
     (

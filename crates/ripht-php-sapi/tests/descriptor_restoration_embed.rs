@@ -7,7 +7,7 @@
 //! Without a stream-local ownership rule, Zend releases the three resources
 //! but preserves those two handles, leaking two descriptors per invocation.
 //!
-//! The regression lives in one test binary and one test because configuration
+//! This guard lives in one test binary and one test because configuration
 //! is process-global and Swoole does not support changing carrier threads.
 
 mod support;

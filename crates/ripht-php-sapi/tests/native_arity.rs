@@ -120,11 +120,10 @@ fn php_reports_the_declared_required_argument_count() {
             panic!("native_arity.php did not emit JSON ({error}): {body}")
         });
 
-    // The count Rust declared is the count PHP reports. Under the previous
-    // encoding row 0 held `ptr::dangling()`, which for an align-1 type is the
-    // address 1 — so every native built through `return_type` reported one
-    // required argument regardless of what it took, including the ones taking
-    // none.
+    // The count Rust declared is the count PHP reports. If row 0 held
+    // `ptr::dangling()` — the address 1 for an align-1 type — every native
+    // built through `return_type` would report one required argument
+    // regardless of what it took, including the ones taking none.
     assert_eq!(
         parsed["none_required"], 0,
         "a zero-argument native reports the wrong required count: {body}"
@@ -142,8 +141,8 @@ fn php_reports_the_declared_required_argument_count() {
     );
     assert_eq!(parsed["two_total"], 2, "unexpected parameter count: {body}");
 
-    // And the call path still works — the metadata fix must not have been
-    // bought by breaking dispatch.
+    // And the call path still works: correct metadata must not come at the
+    // cost of dispatch.
     assert_eq!(parsed["none_returns"], "none", "{body}");
     assert_eq!(parsed["two_returns"], "two", "{body}");
     assert_eq!(

@@ -390,10 +390,10 @@ void ripht_sapi_register_cli_file_handles(void) {
      * `php_stream_url_wrap_php` branches on the SAPI name. Under `cli`, and
      * under the staged PHP 8.5 `micro` patch, the first open wraps the process
      * standard descriptor directly and later opens return duplicates. Under
-     * every other name -- ours is `embed` -- each open returns a `dup()`.
-     * Verified by interposing `dup` and reading the backtrace: three calls per
-     * request, `dup(0)`, `dup(1)`, `dup(2)`, all from
-     * `php_stream_url_wrap_php` by way of this function.
+     * every other name -- ours is `embed` -- each open returns a `dup()`
+     * (measured: an interposed `dup` sees three calls per request, `dup(0)`,
+     * `dup(1)`, `dup(2)`, all from `php_stream_url_wrap_php` by way of this
+     * function).
      *
      * When the wrapper returns a duplicate, the stream owns a handle that
      * nothing else refers to, and the flag only prevents that duplicate from
@@ -409,7 +409,7 @@ void ripht_sapi_register_cli_file_handles(void) {
      * registered after both streams clears that flag during Zend's reverse
      * resource shutdown, immediately before their ordinary destructors run. A
      * script that calls `fclose(STDOUT)` still closes its own copy; the next
-     * request opens a fresh one. roadmap item and roadmap item.
+     * request opens a fresh one.
      */
 
     if (stream_in == NULL || stream_out == NULL || stream_err == NULL) {

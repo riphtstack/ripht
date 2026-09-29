@@ -4,9 +4,8 @@
 // rather than merely being non-empty.
 
 // A namespace the include pattern will NOT match, so "only selected functions
-// appear" is a real assertion. An earlier version declared this inside
-// `Traced` while claiming otherwise, which made that check vacuous — the
-// function matched, appeared in the tree, and the test passed anyway.
+// appear" is a real assertion. Declaring this inside `Traced` would make that
+// check vacuous: the function would match, appear in the tree, and pass.
 namespace Other;
 
 function untraced_helper(int $n): int

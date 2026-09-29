@@ -52,7 +52,6 @@ impl SyslogLevel {
     }
 
     /// `Warning` or more severe.
-    /// `Warning` or more severe.
     pub fn is_warning_or_worse(&self) -> bool {
         self.is_error_or_worse() || matches!(self, Self::Warning)
     }

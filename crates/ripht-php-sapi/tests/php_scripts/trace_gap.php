@@ -7,9 +7,10 @@
 // calls may well be a function already interned, which records fine. Its parent
 // is then a frame that has no node.
 //
-// Reading the parent straight off the frame stack made such a node a root at
-// non-zero depth, which is not a tree: `depth == parent.depth + 1` fails, and a
-// consumer walking from the roots sees a fragment floating in the middle.
+// Reading the parent straight off the frame stack would make such a node a
+// root at non-zero depth, which is not a tree: `depth == parent.depth + 1`
+// fails, and a consumer walking from the roots sees a fragment floating in the
+// middle.
 //
 // The cycle A -> B -> C -> A is what forces the shape. C is reached last, so it
 // is the one that loses the interning race, and the A beneath it is already

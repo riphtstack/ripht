@@ -42,14 +42,6 @@ use ripht_runtime_manifest::{
     sapi_shim_defines, select_php_prefix,
 };
 
-/// C sources compiled into the SAPI shim archive.
-///
-/// These live as tracked files rather than as a string literal in this script.
-/// A raw string delimited by `r#"` terminates on the byte sequence `"#`, so a C
-/// string or `#pragma` containing it would silently close the literal and
-/// surface as a Rust syntax error a hundred lines later. Tracked files also give
-/// per-file rebuild granularity — touching one shim function no longer reruns
-/// the link plan's archive hashing — and let clang tooling see the sources.
 /// The most nodes one request's trace can hold.
 ///
 /// Defined here so the C tracer and the Rust surface cannot disagree: C
@@ -58,6 +50,14 @@ use ripht_runtime_manifest::{
 const MAX_TRACE_NODES: u32 = 65_536;
 const TRACER_TEST_HOOKS_FEATURE_ENV: &str = "CARGO_FEATURE_TRACER_TEST_HOOKS";
 
+/// C sources compiled into the SAPI shim archive.
+///
+/// Tracked files, not a string literal in this script: a raw string delimited
+/// by `r#"` terminates on the byte sequence `"#`, so a C string or `#pragma`
+/// containing it would silently close the literal and surface as a Rust syntax
+/// error a hundred lines later. Tracked files also give per-file rebuild
+/// granularity — touching one shim function does not rerun the link plan's
+/// archive hashing — and let clang tooling see the sources.
 const SHIM_SOURCES: [&str; 3] = [
     "csrc/ripht_sapi_shim.c",
     "csrc/ripht_module.c",

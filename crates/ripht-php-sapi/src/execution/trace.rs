@@ -40,7 +40,7 @@ pub const MAX_TRACE_NODES: u32 = limits::MAX_TRACE_NODES;
 
 /// The most include or exclude patterns a selection can carry, each.
 ///
-/// Mirrors the ceiling the matcher enforces; `patterns_ceiling_matches_the_engine`
+/// Mirrors the ceiling the matcher enforces; `the_pattern_ceiling_matches_the_engine`
 /// asserts the two agree. Exceeding it is [`TraceError::TooManyPatterns`], which
 /// is a different problem from a pattern the engine could not parse.
 pub const MAX_TRACE_PATTERNS: usize = 32;
@@ -188,8 +188,8 @@ impl FunctionTrace {
     /// Copies one completed trace session before the C side releases it.
     ///
     /// Two bulk copies, not one call per node: a real request produces tens of
-    /// thousands, and per-node FFI plus per-node formatting was the spike's
-    /// largest avoidable cost.
+    /// thousands, and per-node FFI plus per-node formatting is the largest
+    /// avoidable cost on this path.
     pub(crate) fn drain_session(session: u64) -> Self {
         // SAFETY: every call below reads one completed session on the engine
         // thread. The borrowed slices are valid until that session is released,
@@ -297,8 +297,7 @@ impl FunctionTrace {
     ///
     /// Filling the table honestly needs a fixture declaring thousands of
     /// functions. The path this reaches decides whether a call nested beneath
-    /// an unrecorded one still joins the tree — leaving it unreachable would
-    /// leave that unchecked, and it was wrong once.
+    /// an unrecorded one still joins the tree, which is otherwise unchecked.
     ///
     /// Not part of the supported surface. Dropping the returned guard restores
     /// the default.
@@ -862,8 +861,8 @@ mod tests {
     /// The whole selection contract, with no PHP boot.
     ///
     /// This is the part of the tracer most likely to be subtly wrong and the
-    /// only part that can be tested fast, which is why the matcher was split
-    /// out with `zend_string` deliberately absent from its signature.
+    /// only part that can be tested fast, which is why the matcher's signature
+    /// deliberately omits `zend_string`.
     #[test]
     fn selection_contract() {
         fn selects(scope: Option<&str>, method: &str) -> bool {

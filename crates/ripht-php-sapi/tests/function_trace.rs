@@ -151,10 +151,9 @@ fn patterns_select_and_the_tree_is_well_formed() {
                     trace.nodes()[parent].depth + 1,
                     "node {index} is not exactly one level below its parent"
                 );
-                // Containment. Written as a plain comparison on purpose: an
-                // earlier draft of this check elsewhere read
-                // `child <= max(parent, child)`, a tautology that asserted
-                // nothing and passed for weeks.
+                // Containment. A plain comparison on purpose:
+                // `child <= max(parent, child)` is a tautology that asserts
+                // nothing.
                 assert!(
                     node.elapsed_ns <= trace.nodes()[parent].elapsed_ns,
                     "node {index} ({}) outlives its parent ({})",
@@ -423,8 +422,8 @@ fn exceeding_the_depth_cap_truncates_without_corrupting_the_tree() {
     );
     // The load-bearing one. Frames past the depth cap have no stack slot, so
     // their ends must be absorbed by the overflow counter rather than popping
-    // a frame they do not own. Under the previous name-comparison guard this
-    // was non-zero — and nothing about the tree's shape revealed it.
+    // a frame they do not own. A name-comparison guard leaves this non-zero,
+    // and nothing about the tree's shape reveals it.
     assert_eq!(
         trace.unbalanced(),
         0,
@@ -520,9 +519,10 @@ fn filling_the_node_arena_truncates_without_corrupting_the_tree() {
 ///
 /// Reached here through name-table pressure rather than by shrinking the table:
 /// the fixture cycles `A -> B -> C -> A`, so whichever function loses the
-/// interning race has an already-interned one beneath it. Under the previous
-/// derivation that node became a root at non-zero depth — a fragment floating
-/// in the middle of the tree, which every structural check below rejects.
+/// interning race has an already-interned one beneath it. Deriving the parent
+/// from the selected rather than the recorded ancestor would make that node a
+/// root at non-zero depth — a fragment floating in the middle of the tree,
+/// which every structural check below rejects.
 #[cfg(feature = "tracer-test-hooks")]
 fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     let _engine = engine();
@@ -559,7 +559,7 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
     {
         match node.parent {
             // Only the first node may be a root. Anything else claiming no
-            // parent is a fragment, which is what the old derivation produced.
+            // parent is a fragment.
             None => assert_eq!(
                 node.depth, 0,
                 "node {index} ({}) is a root at depth {}",
@@ -587,9 +587,9 @@ fn a_recorded_call_beneath_an_unrecorded_one_stays_attached() {
 
 /// One pattern past the ceiling is a full table, not a malformed pattern.
 ///
-/// Both refusals used to return the same value, so a host adding a routine
-/// framework selection was told one of its perfectly good patterns was
-/// unparseable — and the whole selection was cleared on the way out.
+/// The two refusals return different values. Reporting a full table as a
+/// malformed pattern would tell a host adding a routine framework selection
+/// that one of its perfectly good patterns is unparseable.
 fn a_selection_past_the_ceiling_reports_the_ceiling() {
     let _engine = engine();
 

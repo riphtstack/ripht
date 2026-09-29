@@ -1,8 +1,6 @@
 /* Ripht's per-function tracer.
  *
- * The mechanism was proved in `ripht-spikes/tracer-rig` and measured across
- * `observer-findings-2026-08-07` Q1-Q14. Findings that shape lines here rather
- * than merely informing them:
+ * Measured engine behavior that shapes lines here:
  *
  *   A function is *declined* by returning `{NULL, NULL}` from the init handler,
  *   which the engine caches for the rest of the request. Installing real
@@ -11,13 +9,13 @@
  *   time the handler runs. Every gate in this file is therefore in `rt_init`.
  *
  *   The init handler runs once per distinct function *per request*, and
- *   allocating in it was the single largest cost increment measured. Nothing on
+ *   allocating in it is the single largest cost increment (measured). Nothing on
  *   that path allocates: patterns are parsed at set time into fixed segments and
  *   compared against the engine's own `zend_string` bytes in place.
  *
- *   Functions are keyed by `zend_function*`, never by name. A first pass keyed
- *   on names reported one "get" for a whole framework -- 1,015 calls across
- *   every container, collection and repository in the request.
+ *   Functions are keyed by `zend_function*`, never by name. Keying on names
+ *   merges every "get" in a framework into one entry -- 1,015 calls across
+ *   every container, collection and repository in one measured request.
  *
  *   Names are copied inside the request. `php_request_shutdown` frees the
  *   op_arrays of non-cached functions, so reading `common.scope` at report time
@@ -632,12 +630,12 @@ static void rt_begin(zend_execute_data *execute_data) {
 
 /* Pops exactly the frame this end belongs to.
  *
- * An earlier version compared the top node's interned name against the ending
- * function's. That is a weaker approximation and it is wrong for recursion: a
- * recursive frame whose begin was dropped has the *same* name as the node on
- * top, so the guard matched and closed the outer frame early. It also meant
- * every end paid a hash probe -- tens of thousands per request -- on the one
- * path the whole design exists to keep cheap. Exact accounting needs neither.
+ * Exact accounting, not a name comparison. Comparing the top node's interned
+ * name against the ending function's is wrong for recursion: a recursive frame
+ * whose begin was dropped has the *same* name as the node on top, so the guard
+ * would match and close the outer frame early. It would also make every end pay
+ * a hash probe -- tens of thousands per request -- on the one path the whole
+ * design exists to keep cheap.
  */
 static void rt_end(zend_execute_data *execute_data, zval *retval) {
     rt_fiber_state *fiber = rt_active_fiber;

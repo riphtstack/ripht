@@ -136,9 +136,9 @@ static ARGINFO_INT: [ArgInfo; 2] = [
     ArgInfo::required(c"value".as_ptr(), NativeType::Mixed),
 ];
 
-// Takes nothing, so it requires nothing. Before the row-0 count was explicit
-// this declared one required argument, and PHP would have refused the very
-// call the example demonstrates.
+// Takes nothing, so it requires nothing: row 0 declares zero required
+// arguments. A nonzero count would make PHP refuse the very call the example
+// demonstrates.
 static ARGINFO_ARRAY_RETURN: [ArgInfo; 1] =
     [ArgInfo::return_type(NativeType::Array, 0)];
 

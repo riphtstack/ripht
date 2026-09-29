@@ -102,7 +102,7 @@ impl Drop for StartupEnvironmentMask {
 /// exclusion*, not thread affinity — and the difference matters, because a
 /// coroutine host hands one logical execution between OS threads as it runs.
 /// Swoole creates a thread per coroutine and serializes PHP across them, so an
-/// affinity check refuses every callback it makes while a exclusion check
+/// affinity check refuses every callback it makes while an exclusion check
 /// admits exactly the ones that are safe.
 ///
 /// Ripht enforces the half it can see: no two threads inside Ripht's own code.
@@ -212,9 +212,8 @@ pub(crate) enum EntryKind {
 ///
 /// [`SapiError::WrongThread`] when another thread is inside engine code, and
 /// for an [`EntryKind::Outer`] entry when an execution is already in flight.
-/// Overlap is the one thing this can prove, and proving it is the point: the
-/// previous thread-affinity check refused legitimate hand-offs, while this
-/// refuses only genuine overlap.
+/// Overlap is the one thing this can prove: a thread-affinity check would
+/// refuse legitimate hand-offs, while this refuses only genuine overlap.
 pub(crate) fn enter_engine(kind: EntryKind) -> Result<EngineEntry, SapiError> {
     let current = std::thread::current().id();
     let mut state = occupancy();
@@ -891,8 +890,8 @@ impl RiphtSapi {
     /// Reads a PHP INI value; `None` when the key is unknown or the engine is
     /// not started.
     pub fn get_ini(key: &str) -> Option<String> {
-        // Reachable before the engine is up now that this is an associated
-        // function; a `zend_ini_string` call then would read a dead engine.
+        // As an associated function this is reachable before the engine is
+        // up; a `zend_ini_string` call then would read a dead engine.
         Self::currently_ready().ok()?;
 
         #[cfg(feature = "tracing")]

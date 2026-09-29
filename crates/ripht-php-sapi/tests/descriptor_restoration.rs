@@ -1,26 +1,27 @@
 //! **`execute()` returns the descriptor table to its pre-request state.**
 //!
-//! It did not, until 2026-09-06. Every request opened three descriptors and
-//! returned none — `dup(0)`, `dup(1)`, `dup(2)`, taken by
-//! `php_stream_url_wrap_php` when `ripht_sapi_register_cli_file_handles` asks
-//! for `php://stdin`, `php://stdout` and `php://stderr`, and never released
-//! because all three were marked `PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE`.
+//! `ripht_sapi_register_cli_file_handles` asks for `php://stdin`,
+//! `php://stdout` and `php://stderr`, and `php_stream_url_wrap_php` answers
+//! each with a descriptor of its own — `dup(0)`, `dup(1)`, `dup(2)`. Every
+//! request must release all three.
 //!
-//! That flag is copied from php-cli, where it is correct: under the `cli` SAPI
-//! name the wrapper hands back `STDIN_FILENO`/`STDOUT_FILENO`/`STDERR_FILENO`
-//! themselves, so closing the stream would close the process's own standard
-//! streams. Under every other name — ours is `embed`, because Swoole requires
-//! one of its four — the wrapper returns a `dup`, and the flag only prevents
-//! that duplicate from ever being released.
+//! php-cli marks these streams `PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE`, which is
+//! correct there: under the `cli` SAPI name the wrapper hands back
+//! `STDIN_FILENO`/`STDOUT_FILENO`/`STDERR_FILENO` themselves, so closing the
+//! stream would close the process's own standard streams. Under every other
+//! name — ours is `embed`, because Swoole requires one of its four — the
+//! wrapper returns a `dup`, and that flag would keep the duplicate from ever
+//! being released.
 //!
-//! Invisible in a process that runs one script and exits, which is why it went
-//! unnoticed. Fatal in a worker: three per request, linear, no plateau, a
-//! 245,760-entry table gone in roughly 80,000 requests, and the failure
-//! arriving as an `EMFILE` in unrelated code.
+//! A leak here is invisible in a process that runs one script and exits. In a
+//! worker it is fatal: three per request, linear, no plateau, a 245,760-entry
+//! table gone in roughly 80,000 requests (measured), and the failure arriving
+//! as an `EMFILE` in unrelated code.
 //!
-//! **This file is a guard, not a measurement.** It fails against the pre-fix
-//! behavior and it fails against an over-eager fix that closes a descriptor the
-//! engine still owns — the second is the more dangerous direction, so the
+//! **This file is a guard, not a measurement.** It fails when a request leaks
+//! descriptors, and it fails against an over-eager reclamation that closes a
+//! descriptor the engine still owns — the second is the more dangerous
+//! direction, so the
 //! process's own standard streams and a script's own open file are both checked
 //! explicitly rather than assumed.
 
@@ -71,8 +72,8 @@ fn engine() {
 }
 
 /// The count is the whole point, so it is asserted at a scale where a leak
-/// cannot hide in noise. Two hundred requests of a script that does nothing
-/// would have shown 605 descriptors before the fix.
+/// cannot hide in noise: at three descriptors per request, two hundred requests
+/// of a script that does nothing would leave six hundred behind.
 fn two_hundred_requests_leave_the_table_where_they_found_it() {
     engine();
     let path = script("descriptor_plain.php");
@@ -93,8 +94,8 @@ fn two_hundred_requests_leave_the_table_where_they_found_it() {
 
     assert_eq!(
         after, booted,
-        "200 requests moved the descriptor set. Before roadmap item this grew by \
-         three per request, linearly, with no plateau."
+        "200 requests moved the descriptor set. A leak here grows by three \
+         per request, linearly, with no plateau."
     );
 }
 
@@ -228,8 +229,7 @@ impl ResponseSink for CountingSink {
 /// `ripht-php-worker` serves every request through
 /// `execute_with_sink_and_options`, and each of the three public entry points
 /// registers the standard streams separately. A guard that only exercises
-/// `execute` would have proved the fix on the one path a long-lived worker
-/// never takes.
+/// `execute` would prove nothing about the path a long-lived worker takes.
 fn the_sink_path_the_worker_uses_leaves_the_table_where_it_found_it() {
     engine();
     let path = script("descriptor_plain.php");

@@ -540,11 +540,11 @@ impl ArgInfo {
     ) -> Self {
         Self {
             // Not a pointer to anything — an integer PHP reads out of the
-            // pointer-shaped slot. `without_provenance` says exactly that;
-            // this field previously held `ptr::dangling()`, which for an
-            // align-1 type is the address `1`, so every function built through
-            // this constructor silently claimed one required argument no matter
-            // what it declared.
+            // pointer-shaped slot. `without_provenance` says exactly that.
+            // `ptr::dangling()` would be wrong here: for an align-1 type it is
+            // the address `1`, so every function built through this
+            // constructor would claim one required argument no matter what it
+            // declared.
             name: ptr::without_provenance(required_num_args as usize),
             type_info: type_info(native_type, allow_null),
             default_value: ptr::null(),
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[cfg(feature = "serde")]
     #[test]
-    fn serde_json_objects_keep_the_existing_array_projection() {
+    fn serde_json_objects_project_as_php_arrays() {
         let value = PhpValue::try_from(serde_json::json!({"name": "ripht"}))
             .expect("JSON object should convert");
 

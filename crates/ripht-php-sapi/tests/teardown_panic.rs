@@ -8,10 +8,10 @@
 //! than as the INI error that actually happened.
 //!
 //! The worse case — the same panic arriving *during* an unwind, where a double
-//! panic aborts — is not constructible through today's API: `finish()` forgets
-//! the guard on success, PHP-driven sink calls are contained at the C boundary,
-//! and no `execute_*` method accepts both custom hooks and a custom sink. The
-//! guard covers it anyway; this test pins the half that is reachable.
+//! panic aborts — is not constructible through the public API: `finish()`
+//! forgets the guard on success, PHP-driven sink calls are contained at the C
+//! boundary, and no `execute_*` method accepts both custom hooks and a custom
+//! sink. The guard covers it anyway; this test pins the half that is reachable.
 //!
 //! Own binary, because the unguarded form is one bad `Drop` away from aborting.
 

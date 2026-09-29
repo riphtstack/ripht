@@ -894,7 +894,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_defaults_match_prior_constants() {
+    fn resolve_carries_the_documented_defaults() {
         let resolved = SapiConfig::default()
             .resolve()
             .unwrap();

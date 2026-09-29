@@ -190,7 +190,7 @@ pub trait PhpSapiAdapter {
     }
 }
 
-// Implementations for existing adapters
+// Implementations for the built-in adapters
 impl PhpSapiAdapter for WebRequest {
     fn build(
         self,
@@ -210,8 +210,6 @@ impl PhpSapiAdapter for CliRequest {
             .map_err(AdapterError::from)
     }
 }
-
-// AdapterError and PhpSapiAdapter are already defined in this module and public
 
 #[cfg(test)]
 mod tests;

@@ -93,8 +93,8 @@ impl CliRequest {
     ///
     /// Bytes, not `String` -- argv carries raw bytes end to end (the internal
     /// `ServerVars::cli_argv` path is byte-exact). `&str` and `String`
-    /// satisfy the bound, so string callers are unaffected; a caller holding an
-    /// `OsString` passes `into_vec()` and keeps every byte the shell gave it.
+    /// satisfy the bound; a caller holding an `OsString` passes `into_vec()`
+    /// and keeps every byte the shell gave it.
     #[must_use]
     pub fn with_arg(mut self, s: impl Into<Vec<u8>>) -> Self {
         self.argv.push(s.into());

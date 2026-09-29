@@ -204,8 +204,7 @@ impl ServerVars {
     /// Takes bytes rather than `String` because an operating system argument is
     /// a byte string: PHP hands `$argv` entries straight through, and a caller
     /// that has to spell them as UTF-8 first has already lost anything that was
-    /// not. `&str` and `String` still satisfy the bound, so ordinary callers read
-    /// the same as before.
+    /// not. `&str` and `String` also satisfy the bound.
     pub fn cli_argv<I, S>(&mut self, args: I) -> &mut Self
     where
         I: IntoIterator<Item = S>,

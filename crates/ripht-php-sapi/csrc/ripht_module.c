@@ -3,8 +3,7 @@
  * This owns process-lifetime Zend registrations: the function observer and
  * the private resource destructor that restores invocation-owned stdio before
  * resource shutdown. `zend_observer_fcall_register()` may only be called from
- * a module MINIT, and resource types belong to a module number. Confirmed
- * against php-src
+ * a module MINIT, and resource types belong to a module number. In php-src
  * `main/main.c`: `zend_observer_startup()` at :2230, the additional module is
  * registered at :2342, MINITs run at :2354, and `zend_observer_post_startup()`
  * freezes handle offsets at :2380.
@@ -63,18 +62,16 @@ static PHP_MINIT_FUNCTION(ripht) {
 static PHP_MSHUTDOWN_FUNCTION(ripht) {
     (void) type;
     (void) module_number;
-    /* Where the tracer's arenas are released. Reachable on the engine's error
-     * paths only because startup failures after `php_module_startup` succeeds
-     * now run `php_module_shutdown` rather than tearing down as if it had
-     * failed. */
+    /* Where the tracer's arenas are released. Also reached on the engine's
+     * error paths: a startup failure after `php_module_startup` succeeds runs
+     * `php_module_shutdown`, not a teardown that assumes startup failed. */
     ripht_tracer_mshutdown();
     return SUCCESS;
 }
 
-/* `functions` is deliberately NULL. Native functions continue to arrive through
- * `sapi_module.additional_functions`, which is where they have always been --
- * moving them here would change registration order and module attribution for
- * every existing native, which is unrelated blast radius. */
+/* `functions` is deliberately NULL. Native functions arrive through
+ * `sapi_module.additional_functions`; registering them here would change their
+ * registration order and module attribution. */
 static zend_module_entry ripht_module = {
     STANDARD_MODULE_HEADER,
     "ripht",
