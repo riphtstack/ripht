@@ -33,6 +33,7 @@ $results = new Runtime()->run(static fn (Context $c): array => $c->parallel([
 | `Io` · `Cpu` · `Time` · `Net` | transparent primitives — each parks the fiber internally, no await |
 | `Contract\Completion` | the raw 4-case signal: `Completed` \| `Cancelled` \| `Threw` \| `HostFault` |
 | scope carry | `carried`/`withCarried` — one opaque, consumer-typed value per scope, overridable by subtree |
+| `Local\Key` · `Local\Slot` | typed fiber-local values, inherited by spawned fibers per an explicit `Inheritance` policy |
 | `Wire` · `Registry` | project any `Projectable` to inert versioned data; rehydrate-or-`Refused` (gated) |
 | `Context::runProcess` | run a `Runnable` in a real sibling process; `Completion` projected back |
 | `SocketTransport` | a cancellable remote request over the reactor |
@@ -82,11 +83,12 @@ composer -d php/ripht-php run example              # the plain-PHP app
 
 ## Examples
 
-Eight runnable examples in `examples/` (`composer -d php/ripht-php run example:<name>`):
+Nine runnable examples in `examples/` (`composer -d php/ripht-php run example:<name>`):
 `plain_app` (concurrent I/O + CPU) · `streaming` (Channel backpressure + select) · `worker_pool`
 (cross-process jobs + Registry gate + comproot) · `supervision` (the 4-case Completion + cancel) ·
 `capabilities` (carried-scope dependency binding) · `remote_call` (cancellable Transport) · `interop` (the
-opt-in Revolt bridge) · `config_resolution` (consumer-side config resolver + redaction).
+opt-in Revolt bridge) · `config_resolution` (consumer-side config resolver + redaction) · `fiber_local`
+(request id + log collector as fiber-local values).
 
 ## Status
 

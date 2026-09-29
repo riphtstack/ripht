@@ -90,6 +90,7 @@ array_push(
     Stage::example('examples/remote_call.php', 'PONG:PING'),
     Stage::example('examples/interop.php', 'amp-coroutine-ran'),
     Stage::example('examples/config_resolution.php', '"secret_masked"'),
+    Stage::example('examples/fiber_local.php', '"mixed": false'),
 );
 
 $tail = static function (string $label, string $bytes): string {

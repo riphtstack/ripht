@@ -38,7 +38,8 @@
         "example:capabilities": "bin/ripht run examples/capabilities.php",
         "example:remote_call": "bin/ripht run examples/remote_call.php",
         "example:interop": "bin/ripht run examples/interop.php",
-        "example:config_resolution": "bin/ripht run examples/config_resolution.php"
+        "example:config_resolution": "bin/ripht run examples/config_resolution.php",
+        "example:fiber_local": "bin/ripht run examples/fiber_local.php"
     },
     "scripts-descriptions": {
         "test": "Run every stage (tests/*.php) and every example through its host; needs `cargo xtask php-runtime` first.",
@@ -51,6 +52,7 @@
         "example:capabilities": "Hierarchical provide/get/need + subtree override + bindVerb.",
         "example:remote_call": "SocketTransport against a local fixture + deadline client-abort.",
         "example:interop": "The opt-in Ripht\\Interop\\Revolt bridge running an Amp coroutine.",
-        "example:config_resolution": "Consumer-side config resolver (defaults<files<per-env<envVars<secrets + ${VAR}) → typed Env + Redact masking."
+        "example:config_resolution": "Consumer-side config resolver (defaults<files<per-env<envVars<secrets + ${VAR}) → typed Env + Redact masking.",
+        "example:fiber_local": "Fiber-local request id + log collector (Ripht\\Local Key and Slot) across concurrent requests."
     }
 }
