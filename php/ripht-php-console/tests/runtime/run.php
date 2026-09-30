@@ -307,6 +307,23 @@ $cases = [
             $check($emits === 3, 'ignored_events_emit_nothing: only the three distinct views are sent (' . json_encode($emits) . ' emits)');
         },
     ],
+    'batch_sends_one_frame' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $check(($r['batched'] ?? null) === 1, 'batch_sends_one_frame: seven region changes in one batch send one frame (' . json_encode($r['batched'] ?? null) . ')');
+            $check(($r['loose'] ?? null) === 7, 'batch_sends_one_frame: the same changes outside a batch send seven (' . json_encode($r['loose'] ?? null) . ')');
+            $check(($r['nested'] ?? null) === 1, 'batch_sends_one_frame: a nested batch sends once, at its outermost end (' . json_encode($r['nested'] ?? null) . ')');
+            $check(($r['thrown'] ?? null) === 1 && ($r['caught'] ?? null) === true, 'batch_sends_one_frame: a batch that throws still sends its changes, then rethrows');
+            $batchedFrame = array_filter(explode("\x1b[J", $output), static fn (string $f): bool => str_contains($f, 'BATCHED-PANEL-0'));
+            $check(
+                $batchedFrame !== [] && str_contains((string) reset($batchedFrame), 'BATCHED-PANEL-6'),
+                'batch_sends_one_frame: the one batched frame carries every region',
+            );
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,

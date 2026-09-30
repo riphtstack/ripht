@@ -65,6 +65,12 @@ final class DuplexConsole implements Console
     /** The last body sent, so a composed frame identical to it is not sent again. */
     private ?string $lastBody = null;
 
+    /** How many {@see self::batch()} calls are open; while any is, a change marks the frame dirty. */
+    private int $batching = 0;
+
+    /** Whether a region changed inside the open batch, so its end owes one composed frame. */
+    private bool $dirty = false;
+
     /** The default region: what this console's own render, clear and events act on. */
     private readonly Region $main;
 
@@ -232,6 +238,11 @@ final class DuplexConsole implements Console
      */
     public function compose(): void
     {
+        if ($this->batching > 0) {
+            $this->dirty = true;
+
+            return;
+        }
         $elements = [];
         foreach ($this->regions as $region) {
             $slot = $region->slot();
@@ -245,6 +256,33 @@ final class DuplexConsole implements Console
         }
         $this->emit($body);
         $this->lastBody = $body;
+    }
+
+    /**
+     * Runs `$apply` and sends the frame its region changes make, once, when it returns. Renders,
+     * clears and closes inside `$apply` only mark the frame changed; a nested batch sends at the
+     * outermost end. When `$apply` throws, the changes it made are still sent before the exception
+     * reaches the caller, so the terminal never lags the regions.
+     *
+     * @template T
+     * @param callable(): T $apply
+     * @return T
+     */
+    public function batch(callable $apply): mixed
+    {
+        $this->guard();
+        $this->batching++;
+        try {
+            return $apply();
+        } finally {
+            $this->batching--;
+            if ($this->batching === 0 && $this->dirty) {
+                $this->dirty = false;
+                if ($this->live()) {
+                    $this->compose();
+                }
+            }
+        }
     }
 
     /** @internal gives `$region` focus: key events go to it until it closes or another subscribes */
@@ -262,7 +300,7 @@ final class DuplexConsole implements Console
         $keep = static fn (Region $r): bool => $r !== $region;
         $this->regions = array_values(array_filter($this->regions, $keep));
         $this->focused = array_values(array_filter($this->focused, $keep));
-        if ($shown && !$this->ended && $this->refusal === null && !$this->overflowed) {
+        if ($shown && $this->live()) {
             $this->compose();
         }
     }
@@ -350,6 +388,12 @@ final class DuplexConsole implements Console
             $this->overflowed = true;
             $this->duplex->close();
         }
+    }
+
+    /** Whether the session can still send: not ended, refused, or overflowed. */
+    private function live(): bool
+    {
+        return !$this->ended && $this->refusal === null && !$this->overflowed;
     }
 
     /**
