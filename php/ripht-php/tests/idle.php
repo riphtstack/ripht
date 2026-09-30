@@ -92,7 +92,7 @@ $runtime = new Runtime(idle: Idle::after(0.03, static function () use (&$fireAt)
     $fireAt[] = hrtime(true);
 }));
 $doneAt = $runtime->run(static function (): int {
-    Cpu::run(40_000_000);
+    Cpu::burn(40_000_000);
 
     return hrtime(true);
 });

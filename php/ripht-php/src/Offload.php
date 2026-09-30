@@ -15,7 +15,7 @@ use Ripht\Runtime\Scheduler;
  * scheduler keeps serving other fibers and timers meanwhile. Straight-line, no await.
  *
  * The job set is host policy: a host registers jobs by name in Rust, and PHP passes bytes in and
- * gets bytes back. Unlike {@see Cpu::run}, which runs a fixed built-in loop, the work is whatever
+ * gets bytes back. Unlike {@see Cpu::burn}, which runs a fixed built-in loop, the work is whatever
  * the named job does. Off-carrier PHP work is `Context::runProcess`.
  *
  * Outcomes: the reply bytes; {@see JobFailed} when the job returned an error; a

@@ -17,7 +17,7 @@ use Ripht\Time;
 $results = new Runtime()->run(static fn (Context $c): array => $c->parallel([
     static function (Context $x): string {
         Time::sleep(0.02);      // parks the fiber; other fibers keep running — no await
-        Cpu::run(3_000_000);    // CPU work OFF the carrier thread
+        Cpu::burn(3_000_000);   // burn CPU OFF the carrier thread
         return 'done';
     },
     static fn (Context $x): string => Io::read($someHandle), // parks until readable

@@ -40,7 +40,7 @@ function plain_app_demo(): array
                 /** Simulate I/O latency — parks; other fibers run. */
                 Time::sleep(0.02);
                 /** CPU work OFF the carrier thread. */
-                Cpu::run(3_000_000);
+                Cpu::burn(3_000_000);
                 return ['source' => $name, 'len' => strlen($name)];
             },
             $sources,

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /**
  * Transparent primitives. Straight-line PHP (no async/await): Io::read PARKS
- * on a real socket and wakes when data arrives; Cpu::run offloads CPU work OFF the
+ * on a real socket and wakes when data arrives; Cpu::burn burns CPU OFF the
  * carrier thread and the scheduler keeps serving other fibers while it runs.
  * (A stage test reaches Scheduler::current()->pipe() for a raw socket pair; real
  * apps get handles from Net, Std, and Duplex.)
@@ -64,7 +64,7 @@ $ticks = 0;
 $cpu = new Runtime()->run(static function (Context $c) use (&$ticks): array {
     return $c->parallel([
         static function (Context $x): void {
-            Cpu::run(300_000_000);
+            Cpu::burn(300_000_000);
         },
         static function (Context $x) use (&$ticks): int {
             for ($i = 0; $i < 5; $i++) {
@@ -76,7 +76,7 @@ $cpu = new Runtime()->run(static function (Context $c) use (&$ticks): array {
         },
     ]);
 });
-$assert($cpu[0] instanceof Completed, 'Cpu::run offload completed');
+$assert($cpu[0] instanceof Completed, 'Cpu::burn offload completed');
 $assert(
     $cpu[1] instanceof Completed && $cpu[1]->value === 5,
     'the ticker made full progress while CPU work was offloaded (off-thread)',

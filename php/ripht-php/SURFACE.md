@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.12
+# ripht-php SURFACE contract — v1.13
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -219,12 +219,18 @@ Static facades over the ambient scheduler; the caller writes straight-line code:
   `Io::readAll(int $handle): string` (to EOF), `Io::readExactly(int $handle, int $len): string` (exactly
   `$len` or throws on early EOF / negative length). `Io::accept(int $handle): int` is **RESERVED** — it
   throws; a server accept loop needs a listener native the `ripht_*` floor does not provide.
-- `Cpu::run(int $workUnits): void` — offload CPU work (Rust-side work-units) OFF the carrier thread; the
+- ~~`Cpu::run(int $workUnits): void` — offload CPU work (Rust-side work-units) OFF the carrier thread; the
   fiber parks until done (`ripht_offload_thread`). It takes work-UNITS, **never a PHP closure**: the
   engine is non-ZTS, so a closure cannot run off the carrier — accepting one and running it inline would
   silently freeze every fiber (the exact opposite of the contract). Off-carrier PHP work is
   `Context::runProcess(Runnable)` (process isolation). Cpu = off-carrier Rust; runProcess = off-carrier
-  PHP; neither ever silently runs on the carrier.
+  PHP; neither ever silently runs on the carrier.~~ — superseded 2026-09-29 (v1.13) by
+  [`Cpu::burn`](#cpu-burn), a rename: the method runs a fixed built-in loop and does no caller work.
+- <a id="cpu-burn"></a>`Cpu::burn(int $iterations): void` — run `$iterations` passes of a built-in Rust
+  busy loop on a helper thread, OFF the carrier; the fiber parks until it ends (`ripht_offload_thread`).
+  It computes nothing: a known amount of real CPU load that never stalls the runtime (tests, examples,
+  load probes). No PHP runs off the carrier — the engine is non-ZTS. Real Rust work is a named job through
+  `Offload::call`; off-carrier PHP work is `Context::runProcess(Runnable)` (process isolation).
 - `Offload::call(string $job, string $input): string` — run a NAMED Rust job the host registered
   (`registry.offload()?.job(...)`) on the floor's thread pool, OFF the carrier; the fiber parks until the
   one reply and gets its bytes back (`ripht_offload_call`, CONTRACT.md § offload jobs). Bytes in, bytes out,
@@ -342,7 +348,7 @@ The four variants (match with `instanceof` for variant-specific extras):
 
 ## Cross-process execution (real fork — CPU/fault isolation)
 
-Distinct from `Cpu::run` (Rust work-unit offload on a thread). Runs a serializable unit in a sibling
+Distinct from `Cpu::burn` and `Offload::call` (Rust work on a thread). Runs a serializable unit in a sibling
 PROCESS and returns its outcome as a `Completion` (classified exactly like an in-process one) — this is
 the honest home for running a PHP unit off the carrier:
 
