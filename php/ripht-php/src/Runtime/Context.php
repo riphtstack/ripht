@@ -551,6 +551,12 @@ final class Context implements ContextContract
      * The codec round-trip is deliberate: encoding then decoding in memory drives the
      * exact framing and canonical-JSON path the spawn takes, where a NaN, a `"1"`-vs-`1`,
      * a float, or a key-order bug would otherwise hide behind a live object reference.
+     * The reply crosses through the same codec as a real child: the settled
+     * `Completion|Refused` is encoded with the child's own {@see ProcessCodec} functions
+     * and decoded with {@see ProcessCodec::decodeReply}, so a backed enum case returns as
+     * its value, a `JsonSerializable` as its serialized form, and a value JSON cannot
+     * carry as `HostFault('return_not_wire_safe')`, exactly as from a spawned child. The
+     * reply's identity and timing come from this side, as they do for a real child.
      *
      * The far unit runs with an empty fiber-local record, as a spawned child starts with
      * none: nothing bound by the caller crosses. The boot file is loaded through the same
@@ -572,7 +578,13 @@ final class Context implements ContextContract
         /** @var Init $init */
         $init = json_decode(substr($framed, 4, $header[1]), true, 512, JSON_THROW_ON_ERROR);
 
-        return $this->scheduler->isolated(fn (): Completion|Refused => ForkCore::produce($init, $this));
+        $started = $this->scheduler->now();
+        $result = $this->scheduler->isolated(fn (): Completion|Refused => ForkCore::produce($init, $this));
+        $reply = $result instanceof Refused
+            ? ProcessCodec::encodeRefused($result->class, $result->reason)
+            : ProcessCodec::encodeCompletion($result);
+
+        return ProcessCodec::decodeReply($reply, $workWire['id'], $started, $this->scheduler->now());
     }
 
     /**

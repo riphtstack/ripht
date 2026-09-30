@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.13
+# ripht-php SURFACE contract — v1.14
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -419,6 +419,12 @@ the honest home for running a PHP unit off the carrier:
   per app per process here too (the same per-realpath cache), so the far unit shares the parent's static
   state: this path proves the wiring, and isolation is proven only by real crossings and
   `Testing\Apps::assertReproducible`.
+  - **The reply crosses through the same codec as a real child** (v1.14). The far unit's settled
+    `Completion|Refused` is encoded with the child's own `ProcessCodec::encodeCompletion` /
+    `encodeRefused` and decoded with `ProcessCodec::decodeReply`, so a deterministic crossing returns
+    what a spawned child would: a backed enum case as its value, a `JsonSerializable` as its serialized
+    form, a non-wire-safe return as `HostFault('return_not_wire_safe')`. The reply's identity and timing
+    are the parent's, as for a real child. `tests/crossing_fidelity.php` holds both paths to one result.
 - Reserved: a durable pre-forked worker pool over this.
 
 ## Apps and boot files
