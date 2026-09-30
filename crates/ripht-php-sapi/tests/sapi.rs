@@ -3620,6 +3620,49 @@ fn spawned_child_inherits_no_request_stdio_duplicates() {
     );
 }
 
+/// A fiber reports errors at the same level as the code that starts it.
+///
+/// A fiber takes its `error_reporting` from the INI entry, and on PHP 8.6 an
+/// entry nobody set reads as 0 there, which silences every warning and fatal
+/// inside the fiber. The engine's INI defaults give the entry a value.
+fn fiber_reports_warnings_and_fatals_at_the_outer_level() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script_path = php_script_path("fiber_errors.php");
+    let script = script_path.to_string_lossy();
+
+    let exec = CliRequest::new()
+        .build(&script_path)
+        .expect("failed to build CLI request");
+    let result =
+        RiphtSapi::execute(exec).expect("fiber_errors.php execution failed");
+    let body = result.body_string();
+
+    let mut lines = body.lines();
+    let outside = lines
+        .next()
+        .and_then(|line| line.strip_prefix("outside="))
+        .expect("the level outside the fiber");
+    let inside = lines
+        .next()
+        .and_then(|line| line.strip_prefix("inside="))
+        .expect("the level inside the fiber");
+
+    assert_ne!(outside, "0", "{body}");
+    assert_eq!(inside, outside, "{body}");
+    assert!(
+        body.contains(&format!("fiber warning in {script} on line 14")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "Class RiphtFiberChild cannot extend final class RiphtFiberFinal \
+             in {script}(15) : eval()'d code on line 1"
+        )),
+        "{body}"
+    );
+    assert_eq!(result.exit_status(), 255, "{body}");
+}
+
 static CARRIER_CASES: &[support::Case] = &[
     ("execute_hello_php", execute_hello_php),
     (
@@ -3914,6 +3957,10 @@ static CARRIER_CASES: &[support::Case] = &[
         "spawned_child_inherits_no_request_stdio_duplicates",
         spawned_child_inherits_no_request_stdio_duplicates,
     ),
+    (
+        "fiber_reports_warnings_and_fatals_at_the_outer_level",
+        fiber_reports_warnings_and_fatals_at_the_outer_level,
+    ),
 ];
 
 fn configure_engine() {
@@ -3923,5 +3970,5 @@ fn configure_engine() {
 
 #[test]
 fn sapi_cases_run_on_one_carrier() {
-    support::run_on_carrier("sapi", CARRIER_CASES, 86, configure_engine);
+    support::run_on_carrier("sapi", CARRIER_CASES, 87, configure_engine);
 }

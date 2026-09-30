@@ -620,6 +620,8 @@ impl RiphtSapi {
                     Some(callbacks::ripht_sapi_ub_write);
                 ffi::sapi_module.flush = Some(callbacks::ripht_sapi_flush);
                 ffi::sapi_module.sapi_error = Some(ffi::ripht_sapi_error_shim);
+                ffi::sapi_module.ini_defaults =
+                    Some(ffi::ripht_sapi_ini_defaults);
 
                 ffi::sapi_module.header_handler =
                     Some(callbacks::ripht_sapi_header_handler);

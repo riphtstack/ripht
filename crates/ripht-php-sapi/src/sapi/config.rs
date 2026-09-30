@@ -105,6 +105,14 @@ pub fn validate_ini_directive(
 /// [`ini_entry`](Self::ini_entry) appends to these;
 /// [`ini_entries`](Self::ini_entries) replaces the whole set.
 ///
+/// These entries are parsed after php.ini and override it. One default sits
+/// in the layer below php.ini instead, so php.ini and these entries both
+/// override it, and replacing the set above does not remove it:
+///
+/// | Entry | Default | Meaning |
+/// |---|---|---|
+/// | `error_reporting` | `E_ALL`, as a number | report everything, inside fibers too; `ini_get` reads the number rather than `""` |
+///
 /// # Examples
 ///
 /// ```no_run

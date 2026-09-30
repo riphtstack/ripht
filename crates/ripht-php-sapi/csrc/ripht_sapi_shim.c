@@ -353,6 +353,36 @@ void ripht_sapi_error_shim(int type, const char *error_msg, ...) {
     (void) error_msg;
 }
 
+/* The SAPI's INI defaults, which `php_init_config` stores before it parses
+ * php.ini, the scan directory and the SAPI's own entries, so each of those
+ * overrides them.
+ *
+ * `error_reporting` defaults to the E_ALL of the headers built against. A
+ * fiber takes its level from this entry when it starts. On PHP 8.6 an entry
+ * nobody set reads as the empty string rather than NULL, so the fiber's E_ALL
+ * fallback never fires and it runs at level 0, silencing every warning and
+ * fatal raised inside it. The value is written as a number because constant
+ * names are expanded only in parsed INI text, never in these defaults.
+ *
+ * Pure C: no Rust frame sits under this callback, so no unwind can cross it. */
+void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
+    char digits[24];
+    int length = snprintf(digits, sizeof(digits), "%d", E_ALL);
+    zval value;
+
+    if (length <= 0 || (size_t) length >= sizeof(digits)) {
+        return;
+    }
+
+    ZVAL_NEW_STR(&value, zend_string_init(digits, (size_t) length, true));
+    zend_hash_str_update(
+        configuration_hash,
+        "error_reporting",
+        sizeof("error_reporting") - 1,
+        &value
+    );
+}
+
 void ripht_sapi_set_skip_shebang(uint8_t skip) {
     CG(skip_shebang) = skip != 0;
 }

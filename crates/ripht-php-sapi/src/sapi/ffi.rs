@@ -853,6 +853,12 @@ unsafe extern "C" {
         error_msg: *const c_char,
         ...
     );
+    /// The SAPI's INI defaults, installed as `sapi_module.ini_defaults`.
+    ///
+    /// PHP calls it once, from `php_init_config`, with the persistent
+    /// configuration hash before php.ini and `sapi_module.ini_entries` are
+    /// parsed into that hash, so both override what it stores. Pure C.
+    pub fn ripht_sapi_ini_defaults(configuration_hash: *mut HashTable);
     pub fn ripht_sapi_register_cli_file_handles();
     pub fn ripht_sapi_register_cli_args(
         track_vars_array: *mut zval,
