@@ -141,8 +141,10 @@ pub trait PhpSapiAdapter {
             return Err(AdapterError::ScriptNotFound(path));
         }
 
-        // Try to canonicalize, but fall back to original path if it fails
-        Ok(std::fs::canonicalize(&path).unwrap_or(path))
+        // Try to canonicalize, but fall back to original path if it fails.
+        // `dunce` strips the `\\?\` verbatim prefix Windows canonicalization
+        // adds, which PHP would otherwise see in `__FILE__`.
+        Ok(dunce::canonicalize(&path).unwrap_or(path))
     }
 
     /// Validate a configuration field is not empty.

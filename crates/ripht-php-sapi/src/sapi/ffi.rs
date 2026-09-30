@@ -676,6 +676,20 @@ pub const RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET: c_int = 2;
 pub const RIPHT_LAYOUT_STAT_SIZE: c_int = 3;
 #[allow(dead_code)]
 pub const RIPHT_LAYOUT_STAT_ALIGN: c_int = 4;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_SIZE: c_int = 5;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_HANDLER_OFFSET: c_int = 6;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_ARG_INFO_OFFSET: c_int = 7;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_NUM_ARGS_OFFSET: c_int = 8;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_FLAGS_OFFSET: c_int = 9;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_FRAMELESS_OFFSET: c_int = 10;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_FUNCTION_ENTRY_DOC_COMMENT_OFFSET: c_int = 11;
 
 // SAFETY: These declarations match the linked PHP and Ripht C shim headers;
 // callers uphold each function's pointer and engine-lifecycle contracts.
@@ -804,8 +818,9 @@ unsafe extern "C" {
 
     /// The C compiler's `sizeof`/`offsetof`/`_Alignof` for one
     /// `RIPHT_LAYOUT_*` selector, or 0 for an unknown one. Test-only, like the
-    /// tracer checks above: it proves the `sapi_globals_struct` and
-    /// `zend_stat_t` mirrors on a host where bindgen cannot run.
+    /// tracer checks above: it proves the `sapi_globals_struct`,
+    /// `zend_stat_t`, and `zend_function_entry` mirrors on a host where
+    /// bindgen cannot run or cannot lay a structure out.
     #[allow(dead_code)]
     pub fn ripht_sapi_layout(which: c_int) -> usize;
 
@@ -1018,6 +1033,56 @@ mod tests {
             "sapi_globals_struct size"
         );
     }
+
+    /// `zend_function_entry` tables are read by PHP at MINIT with the stride
+    /// the C compiler chose, so every offset and the size are checked against
+    /// it. On MSVC `handler` is a `__vectorcall` function pointer that bindgen
+    /// does not lay out, which leaves this the only layout proof there.
+    #[test]
+    fn function_entry_layout_matches_c() {
+        use std::mem::offset_of;
+
+        let c_layout = |which| {
+            // SAFETY: the probe reads a compile-time constant.
+            unsafe { ripht_sapi_layout(which) }
+        };
+
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_HANDLER_OFFSET),
+            offset_of!(zend_function_entry, handler),
+            "handler offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_ARG_INFO_OFFSET),
+            offset_of!(zend_function_entry, arg_info),
+            "arg_info offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_NUM_ARGS_OFFSET),
+            offset_of!(zend_function_entry, num_args),
+            "num_args offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_FLAGS_OFFSET),
+            offset_of!(zend_function_entry, flags),
+            "flags offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_FRAMELESS_OFFSET),
+            offset_of!(zend_function_entry, frameless_function_infos),
+            "frameless_function_infos offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_DOC_COMMENT_OFFSET),
+            offset_of!(zend_function_entry, doc_comment),
+            "doc_comment offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_FUNCTION_ENTRY_SIZE),
+            std::mem::size_of::<zend_function_entry>(),
+            "zend_function_entry size"
+        );
+    }
 }
 
 #[cfg(all(test, bindgen_available))]
@@ -1152,33 +1217,41 @@ mod bindgen_tests {
         );
     }
 
-    bindgen_offset_test!(
-        test_function_entry_num_args,
-        zend_function_entry,
-        bindgen_validation::_zend_function_entry,
-        num_args
-    );
+    // On MSVC `handler` is a `__vectorcall` function pointer that bindgen
+    // does not lay out; `function_entry_layout_matches_c` holds the compiler's
+    // own numbers there.
+    #[cfg(not(windows))]
+    mod function_entry {
+        use super::*;
 
-    bindgen_offset_test!(
-        test_function_entry_flags,
-        zend_function_entry,
-        bindgen_validation::_zend_function_entry,
-        flags
-    );
-
-    bindgen_offset_test!(
-        test_function_entry_doc_comment,
-        zend_function_entry,
-        bindgen_validation::_zend_function_entry,
-        doc_comment
-    );
-
-    #[test]
-    fn test_zend_function_entry_size() {
-        assert_eq!(
-            std::mem::size_of::<zend_function_entry>(),
-            std::mem::size_of::<bindgen_validation::_zend_function_entry>()
+        bindgen_offset_test!(
+            test_function_entry_num_args,
+            zend_function_entry,
+            bindgen_validation::_zend_function_entry,
+            num_args
         );
+
+        bindgen_offset_test!(
+            test_function_entry_flags,
+            zend_function_entry,
+            bindgen_validation::_zend_function_entry,
+            flags
+        );
+
+        bindgen_offset_test!(
+            test_function_entry_doc_comment,
+            zend_function_entry,
+            bindgen_validation::_zend_function_entry,
+            doc_comment
+        );
+
+        #[test]
+        fn test_zend_function_entry_size() {
+            assert_eq!(
+                std::mem::size_of::<zend_function_entry>(),
+                std::mem::size_of::<bindgen_validation::_zend_function_entry>()
+            );
+        }
     }
 
     bindgen_offset_test!(

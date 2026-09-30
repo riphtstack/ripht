@@ -482,7 +482,9 @@ impl WebRequest {
             return Err(WebRequestError::ScriptNotFound(script_path));
         }
 
-        let script_filename = std::fs::canonicalize(&script_path)
+        // `dunce` keeps the `\\?\` verbatim prefix out of `SCRIPT_FILENAME` on
+        // Windows.
+        let script_filename = dunce::canonicalize(&script_path)
             .unwrap_or_else(|_| script_path.clone());
 
         let uri = self.uri.unwrap_or_else(|| {

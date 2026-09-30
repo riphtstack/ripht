@@ -238,7 +238,9 @@ fn test_custom_adapter_success() {
         .build(&script_path)
         .expect("should build successfully");
 
-    assert_eq!(context.script_path, script_path);
+    let canonical =
+        dunce::canonicalize(&script_path).expect("canonical script path");
+    assert_eq!(context.script_path, canonical);
 
     let has_required = context
         .server_vars

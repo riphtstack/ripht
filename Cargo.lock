@@ -1948,6 +1948,7 @@ dependencies = [
  "bindgen",
  "cc",
  "criterion",
+ "dunce",
  "http",
  "libc",
  "memchr",

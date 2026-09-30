@@ -77,6 +77,13 @@ zend_string *ripht_sapi_string_init_interned(
 #define RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET 2
 #define RIPHT_LAYOUT_STAT_SIZE 3
 #define RIPHT_LAYOUT_STAT_ALIGN 4
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_SIZE 5
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_HANDLER_OFFSET 6
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_ARG_INFO_OFFSET 7
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_NUM_ARGS_OFFSET 8
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_FLAGS_OFFSET 9
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_FRAMELESS_OFFSET 10
+#define RIPHT_LAYOUT_FUNCTION_ENTRY_DOC_COMMENT_OFFSET 11
 
 /* `_Alignof` needs C11, which MSVC's default C mode does not enable; the
  * offset of a member placed after one byte is its alignment everywhere. */
@@ -88,7 +95,10 @@ typedef struct {
 /* The compiler's view of the structures Rust mirrors by hand. `zend_stat_t`
  * is `struct stat` on Unix and PHP's own `php_win32_ioutil_stat_t` on Windows,
  * and it sits inside `sapi_globals_struct`, so a wrong mirror shifts every
- * `SG()` field after it. Returns 0 for an unknown selector. */
+ * `SG()` field after it. `zend_function_entry` is here because on MSVC its
+ * `handler` is a `ZEND_FASTCALL` (`__vectorcall`) function pointer, and only
+ * the compiler that builds PHP lays that out authoritatively. Returns 0 for an
+ * unknown selector. */
 size_t ripht_sapi_layout(int which) {
     switch (which) {
         case RIPHT_LAYOUT_SAPI_GLOBALS_SIZE:
@@ -101,6 +111,20 @@ size_t ripht_sapi_layout(int which) {
             return sizeof(zend_stat_t);
         case RIPHT_LAYOUT_STAT_ALIGN:
             return offsetof(ripht_stat_align_probe, stat);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_SIZE:
+            return sizeof(zend_function_entry);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_HANDLER_OFFSET:
+            return offsetof(zend_function_entry, handler);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_ARG_INFO_OFFSET:
+            return offsetof(zend_function_entry, arg_info);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_NUM_ARGS_OFFSET:
+            return offsetof(zend_function_entry, num_args);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_FLAGS_OFFSET:
+            return offsetof(zend_function_entry, flags);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_FRAMELESS_OFFSET:
+            return offsetof(zend_function_entry, frameless_function_infos);
+        case RIPHT_LAYOUT_FUNCTION_ENTRY_DOC_COMMENT_OFFSET:
+            return offsetof(zend_function_entry, doc_comment);
         default:
             return 0;
     }
