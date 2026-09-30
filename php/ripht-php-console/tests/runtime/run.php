@@ -55,15 +55,19 @@ $check = static function (bool $cond, string $label) use (&$failures): void {
 
 require __DIR__ . '/harness.php';
 
-$run = static fn (string $case, bool $pty, string $keys, float $keysAfter, array $steps): array
-    => runtime_case($ripht, $script, $case, $pty, $keys, $keysAfter, $steps);
+$run = static fn (string $case, bool $pty, string $keys, float $keysAfter, array $steps, array $signals, bool $reportExit): array
+    => runtime_case($ripht, $script, $case, $pty, $keys, $keysAfter, $steps, $signals, $reportExit);
 $result = runtime_result(...);
 
 /**
  * Every case: whether it runs on a pty, whether its session is on the alternate screen, the keys
  * typed into it and when, and the checks on its decoded RESULT and raw stdout.
  *
- * @var array<string, array{pty: bool, alt: bool, keys: string, keysAfter: float, steps?: list<array{string, string}>, checks: \Closure(array<mixed>, string): void}> $cases
+ * A case ended by a signal prints no RESULT line (`'result' => false`); its checks read the raw output,
+ * where the wrapping shell (`reportExit`) printed `EXIT:<status>` and the terminal's modes, and the
+ * harness's timing.
+ *
+ * @var array<string, array{pty: bool, alt: bool, keys: string, keysAfter: float, steps?: list<array{string, string}>, signals?: list<array{string, int}>, reportExit?: bool, result?: bool, checks: \Closure(array<mixed>, string, array<string, mixed>): void}> $cases
  */
 /**
  * True when `stty -a` output shows canonical mode and echo on: the bare tokens `icanon` and `echo`,
@@ -76,6 +80,20 @@ $cooked = static function (mixed $stty): bool {
     $tokens = preg_split('/\s+/', $stty) ?: [];
 
     return in_array('icanon', $tokens, true) && in_array('echo', $tokens, true);
+};
+
+/**
+ * After `$marker`, the run ended with `EXIT:$status`, the alternate screen was left and the cursor shown
+ * again, and the terminal the shell read afterwards is cooked.
+ */
+$restored = static function (string $name, string $output, string $marker, int $status) use ($check, $cooked): void {
+    $from = strpos($output, $marker);
+    $after = $from === false ? '' : substr($output, $from);
+    $check(preg_match('/EXIT:(\d+)/', $after, $exit) === 1 && (int) $exit[1] === $status, "{$name}: the run ends by the signal, status {$status} (" . ($exit[1] ?? 'none') . ')');
+    $check(str_contains($after, "\x1b[?1049l"), "{$name}: the alternate screen is left after the signal");
+    $check(str_contains($after, "\x1b[?25h"), "{$name}: the cursor is shown again after the signal");
+    $modes = strstr($after, 'EXIT:');
+    $check($modes !== false && $cooked(str_replace("\r", '', $modes)), "{$name}: the terminal is cooked once the run has ended");
 };
 
 $cases = [
@@ -360,6 +378,44 @@ $cases = [
             $check(str_contains($last, 'item-10'), 'layout_holds_its_cells_through_a_resize: the list keeps its active item after the resize');
         },
     ],
+    'sigterm_mid_prompt_restores' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'signals' => [['SIGNAL-TARGET', SIGTERM]],
+        'reportExit' => true,
+        'result' => false,
+        'checks' => static function (array $r, string $output) use ($restored): void {
+            $restored('sigterm_mid_prompt_restores', $output, 'SIGNAL-TARGET', 143);
+        },
+    ],
+    'sigint_mid_prompt_restores' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'signals' => [['SIGNAL-TARGET', SIGINT]],
+        'reportExit' => true,
+        'result' => false,
+        'checks' => static function (array $r, string $output) use ($restored): void {
+            $restored('sigint_mid_prompt_restores', $output, 'SIGNAL-TARGET', 130);
+        },
+    ],
+    'sigterm_in_busy_php_restores' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'signals' => [['BUSY-TARGET', SIGTERM]],
+        'reportExit' => true,
+        'result' => false,
+        'checks' => static function (array $r, string $output, array $ran) use ($check, $restored): void {
+            $restored('sigterm_in_busy_php_restores', $output, 'BUSY-TARGET', 143);
+            $took = is_float($ran['signalledAt'] ?? null) && is_float($ran['exitedAt'] ?? null) ? $ran['exitedAt'] - $ran['signalledAt'] : null;
+            $check($took !== null && $took < 3.0, 'sigterm_in_busy_php_restores: the forced exit ends the run within 3 s of the signal (' . ($took === null ? 'untimed' : round($took, 2) . ' s') . ')');
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,
@@ -378,9 +434,15 @@ $outerBefore = $outerTty ? shell_exec('stty -g') : null;
 /** @var array<string, array<mixed>|string> $results */
 $results = [];
 foreach ($cases as $name => $case) {
-    $ran = $run("{$package}/tests/runtime/cases/{$name}.php", $case['pty'], $case['keys'], $case['keysAfter'], $case['steps'] ?? []);
+    $ran = $run("{$package}/tests/runtime/cases/{$name}.php", $case['pty'], $case['keys'], $case['keysAfter'], $case['steps'] ?? [], $case['signals'] ?? [], $case['reportExit'] ?? false);
     if ($ran['timedOut']) {
         $check(false, "{$name}: finishes within 20 s");
+
+        continue;
+    }
+
+    if (($case['result'] ?? true) === false) {
+        ($case['checks'])([], $ran['stdout'], $ran);
 
         continue;
     }
@@ -400,7 +462,7 @@ foreach ($cases as $name => $case) {
         continue;
     }
 
-    ($case['checks'])($decoded, $ran['stdout']);
+    ($case['checks'])($decoded, $ran['stdout'], $ran);
 
     if ($case['alt']) {
         $enter = strpos($ran['stdout'], "\x1b[?1049h");

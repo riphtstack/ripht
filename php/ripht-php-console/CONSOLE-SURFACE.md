@@ -321,7 +321,12 @@ changed, and v3 adds the §10 spans and `layout` shapes.
   — superseded 2026-09-29: `ripht run` now observes SIGINT and SIGTERM (ripht-php SURFACE, `Runtime::run`).
   The first signal cancels cooperatively, and a session's duplex drains, waiting up to 1.5 s for the
   handler's EOF and restore. A second signal, or 2 s with no exit, forces the exit, with the handler's
-  `Drop` restore running inside a 500 ms join. The restore on a real pty is not yet proven by a console test.
+  `Drop` restore running inside a 500 ms join. ~~The restore on a real pty is not yet proven by a console test.~~
+  — superseded 2026-09-29: proven on a real pty by `tests/runtime` cases `sigterm_mid_prompt_restores`
+  (exit 143, 0.03 s after the signal), `sigint_mid_prompt_restores` (exit 130) and
+  `sigterm_in_busy_php_restores` (PHP spinning without parking, so the forced exit ends it: exit 143,
+  about 2.0 s after the signal). Each checks that the alternate screen is left, the cursor is shown, and
+  the terminal is cooked afterwards.
 - ~~**Environment — owed before Phase 3 draws in-process:** today each draw measures the viewport through
   `Viewport::of`, which reads `COLUMNS`, `CI`, `COLORTERM`, `TERM`, `COLORFGBG` and `RIPHT_THEME` from the
   process environment (`terminal.rs:83,121`, `theme.rs:392-479`). In-process that runs on the handler

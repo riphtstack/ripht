@@ -17,12 +17,25 @@ declare(strict_types=1);
  * the marker appears in stdout after the point where the previous step's marker was seen, so a case
  * under load is never typed at before it is ready.
  *
+ * `$signals` send a signal the same way: each `[marker, signal]` goes, once its marker appears, to the
+ * process the case named by printing `PID:<pid>` before its session opened.
+ *
+ * `$reportExit` runs the case under `sh -c`, which prints `EXIT:<status>` and then `stty -a` for the same
+ * terminal after the case ends, however it ended. The shell leads the pty's session, so the terminal
+ * outlives the case: macOS revokes a pty once its session leader exits, and a killed case can report
+ * nothing itself.
+ *
  * @param list<array{string, string}> $steps
- * @return array{stdout: string, stderr: string, timedOut: bool, exitCode: int|null}
+ * @param list<array{string, int}> $signals
+ * @return array{stdout: string, stderr: string, timedOut: bool, exitCode: int|null, signalledAt: float|null, exitedAt: float|null}
  */
-function runtime_case(string $ripht, string $script, string $case, bool $pty, string $keys, float $keysAfter, array $steps = []): array
+function runtime_case(string $ripht, string $script, string $case, bool $pty, string $keys, float $keysAfter, array $steps = [], array $signals = [], bool $reportExit = false): array
 {
     $command = [$ripht, 'run', $case];
+    if ($reportExit) {
+        $run = implode(' ', array_map(escapeshellarg(...), $command));
+        $command = ['sh', '-c', "{$run}; echo \"EXIT:\$?\"; stty -a"];
+    }
     if ($pty) {
         $command = PHP_OS_FAMILY === 'Darwin'
             ? [$script, '-q', '/dev/null', ...$command]
@@ -32,7 +45,7 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
 
     $process = proc_open($command, [0 => $stdin, 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
     if (!is_resource($process)) {
-        return ['stdout' => '', 'stderr' => 'proc_open failed', 'timedOut' => false, 'exitCode' => null];
+        return ['stdout' => '', 'stderr' => 'proc_open failed', 'timedOut' => false, 'exitCode' => null, 'signalledAt' => null, 'exitedAt' => null];
     }
 
     $streams = [1 => $pipes[1], 2 => $pipes[2]];
@@ -45,6 +58,8 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
     $deadline = $start + 20.0;
     $seen = 0;
     $typed = '';
+    $signalSeen = 0;
+    $signalledAt = null;
     $timedOut = false;
     $exitedAt = null;
     $exitCode = null;
@@ -70,6 +85,15 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
                 $seen = $at + strlen($steps[0][0]);
                 $typed .= $steps[0][1];
                 array_shift($steps);
+            }
+        }
+        if ($signals !== []) {
+            $at = strpos($captured[1], $signals[0][0], $signalSeen);
+            if ($at !== false && preg_match('/PID:(\d+)/', $captured[1], $pid) === 1) {
+                $signalSeen = $at + strlen($signals[0][0]);
+                posix_kill((int) $pid[1], $signals[0][1]);
+                $signalledAt = microtime(true);
+                array_shift($signals);
             }
         }
         if ($pty && $typed !== '') {
@@ -100,6 +124,10 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
         }
     }
 
+    // Both streams at end-of-file before a status poll saw the exit: the child's end closed as it
+    // exited, so that is when it ended.
+    $exitedAt ??= $timedOut ? null : microtime(true);
+
     // The child has exited but its last bytes can still be in flight through script(1) and the pipe:
     // drain every stream to end-of-file (bounded) before deciding what the case printed.
     if (!$timedOut) {
@@ -123,6 +151,8 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
         'stderr' => $captured[2],
         'timedOut' => $timedOut,
         'exitCode' => $exitCode ?? $closed,
+        'signalledAt' => $signalledAt,
+        'exitedAt' => $exitedAt,
     ];
 }
 
