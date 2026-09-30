@@ -8,9 +8,10 @@ use Ripht\Memory\Snapshot;
 use Ripht\Native\Memory as NativeMemory;
 
 /**
- * Process memory facts: the Zend heap and the resident set size, read together into one
- * {@see Snapshot}. The resident figures come from the `ripht_process_memory` native and are
- * null on a host without it.
+ * Process memory facts: the Zend heap, the resident set size, and the Rust heap counters, read
+ * together into one {@see Snapshot}. The resident figures and the Rust counters come from the
+ * `ripht_process_memory` native and are null on a host without it; the Rust counters are also
+ * null when the host binary does not install the counting allocator.
  */
 final class Memory
 {
@@ -33,6 +34,9 @@ final class Memory
             heapPeakReserved: memory_get_peak_usage(true),
             rss: $resident['rss'] ?? null,
             peakRss: $resident['peakRss'] ?? null,
+            rustUsed: $resident['rustUsed'] ?? null,
+            rustAllocations: $resident['rustAllocations'] ?? null,
+            rustAllocatedTotal: $resident['rustAllocatedTotal'] ?? null,
         );
     }
 }

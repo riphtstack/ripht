@@ -643,9 +643,11 @@ a separate anti-replay layer, not the fingerprint's core job.
 
 ## process memory (`ripht_process_memory`)
 
-Proven by the `memory` stage and the `floor/memory.rs` unit tests.
+Proven by the `memory` stage, the `floor/memory.rs` and `crates/ripht/src/alloc.rs` unit tests, and
+`crates/ripht/tests/alloc_counters_installed.rs`.
 
-- `ripht_process_memory(): {ok:true, rss:int, peak_rss:int}` — the resident set size of the whole
+- `ripht_process_memory(): {ok:true, rss:int, peak_rss:int, rust_used?:int, rust_allocations?:int,
+  rust_allocated_total?:int}` — the resident set size of the whole
   process and its peak, in bytes, or the refusal `rss_unavailable: <os error>` when the kernel read fails.
   It reads libc on Unix and `K32GetProcessMemoryInfo` on Windows (`crates/ripht/src/extension/floor/memory.rs`):
 
@@ -656,6 +658,27 @@ Proven by the `memory` stage and the `floor/memory.rs` unit tests.
   | Windows | `K32GetProcessMemoryInfo(GetCurrentProcess())` → `WorkingSetSize` | the same call's `PeakWorkingSetSize` |
 
   The two figures are sampled separately, so `peak_rss` is reported as at least `rss`.
+- **Rust heap counters, present only when the host binary installs `CountingAllocator`.** Only a binary
+  names its `#[global_allocator]`, so the floor cannot count Rust allocations itself. A host binary that
+  installs `ripht::alloc::CountingAllocator<A>` gets three more ok keys, read from
+  `ripht::alloc::counters()` (`crates/ripht/src/alloc.rs`); without the wrapper the keys are absent, never
+  zero, so the shape is a strict superset. The shipped `ripht` installs it over `System`
+  (`crates/ripht-cli/src/main.rs`).
+
+  | key | meaning |
+  |---|---|
+  | `rust_used` | bytes in Rust allocations not yet freed, at their requested sizes (a resize moves it by the size difference) |
+  | `rust_allocations` | Rust allocations not yet freed (a resize keeps the count) |
+  | `rust_allocated_total` | bytes handed out since process start, never decreasing: each allocation adds its size, each resize its new size |
+
+  The wrapper updates the counters with relaxed atomics after the inner allocator succeeds, in one of 16
+  shards on separate 128-byte lines, chosen per thread, so concurrent threads rarely share a cache line.
+  A read sums the shards without a lock. The loads are separate, so a reading taken while other threads
+  allocate may pair one update with the state before another; the sums are clamped so the live figures are
+  never below zero and `rust_allocated_total` is never below `rust_used`. The counters become readable
+  at the wrapper's first allocation, which the Rust runtime makes before `main`, so a host that installs
+  the wrapper never answers without them. PHP's Zend heap and C libraries' direct `malloc` calls stay
+  outside the counters; `rss` covers them.
 - The resident size covers the Zend heap, the Rust host, loaded libraries, and thread stacks. The heap
   alone is PHP's own `memory_get_usage()` family, which `Ripht\Memory::snapshot()` reads beside this
   native (SURFACE.md § Memory).
@@ -665,7 +688,8 @@ Proven by the `memory` stage and the `floor/memory.rs` unit tests.
   whose offsets depend on compile flags, so the floor does not read them; exposing them would need an
   allocator Ripht owns.
 - `Ripht\Native\Memory::tryRead()` is the only caller. It returns null without the native or on
-  `rss_unavailable`, and raises `ReactorFault` on any other refusal.
+  `rss_unavailable`, and raises `ReactorFault` on any other refusal. It maps the three Rust keys to
+  `rustUsed`, `rustAllocations`, and `rustAllocatedTotal`, each null when its key is absent.
 
 ## offload jobs (`ripht_offload_call`)
 

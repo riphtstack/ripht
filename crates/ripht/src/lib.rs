@@ -95,6 +95,8 @@ pub mod execution {
     };
 }
 
+pub mod alloc;
+
 /// PHP CLI command parsing with byte-preserving operands and program arguments.
 #[cfg(feature = "run")]
 pub mod command;

@@ -96,10 +96,12 @@ function ripht_fingerprint_mint(string $canonical_body): array {}
 function ripht_fingerprint_verify(string $canonical_body, string $fp): array {}
 
 /**
- * Process memory: the resident set size of the whole process and its peak, in bytes.
- * Refuses `rss_unavailable: <os error>` when the kernel read fails.
+ * Process memory: the resident set size of the whole process and its peak, in bytes, plus
+ * the Rust heap counters (`rust_used`, `rust_allocations`, `rust_allocated_total`) when the
+ * host binary installs the counting allocator. Refuses `rss_unavailable: <os error>` when the
+ * kernel read fails.
  *
- * @return array{ok: true, rss: int, peak_rss: int}|array{protocol: int, kind: string, reason: string}
+ * @return array{ok: true, rss: int, peak_rss: int, rust_used?: int, rust_allocations?: int, rust_allocated_total?: int}|array{protocol: int, kind: string, reason: string}
  */
 function ripht_process_memory(): array {}
 

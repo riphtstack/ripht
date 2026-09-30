@@ -16,6 +16,11 @@
 //! The kernel samples the two figures separately, so the peak is reported as at
 //! least the current size. A failed read is the refusal reason
 //! `rss_unavailable: <os error>`.
+//!
+//! A host binary that installs [`crate::alloc::CountingAllocator`] also gets the Rust
+//! heap counters: `rust_used` (live bytes), `rust_allocations` (live allocations), and
+//! `rust_allocated_total` (bytes handed out since start). Without the wrapper the three
+//! keys are absent, never zero.
 
 use std::io;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -24,6 +29,7 @@ use std::mem::MaybeUninit;
 use ripht_php_sapi::native::PhpValue;
 
 use super::protocol;
+use crate::alloc::AllocCounters;
 
 /// The process resident set size now and at its peak, in bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,18 +50,42 @@ pub(super) fn read() -> Result<Resident, String> {
 }
 
 /// The value `ripht_process_memory` answers with: `{ok, rss, peak_rss}` or the
-/// refusal.
-pub(super) fn value(read: Result<Resident, String>) -> PhpValue {
-    match read {
-        Ok(resident) => protocol::ok_value([
-            ("rss", PhpValue::from(saturating_int(resident.rss))),
+/// refusal. When the host binary installs [`CountingAllocator`], `rust` is its reading
+/// ([`crate::alloc::counters`]) and the ok shape also carries `rust_used`,
+/// `rust_allocations`, and `rust_allocated_total`; without it those keys are absent.
+///
+/// [`CountingAllocator`]: crate::alloc::CountingAllocator
+pub(super) fn value(read: Result<Resident, String>, rust: Option<AllocCounters>) -> PhpValue {
+    let resident = match read {
+        Ok(resident) => resident,
+        Err(reason) => return protocol::refused_value(&reason),
+    };
+
+    let mut fields = vec![
+        ("rss", PhpValue::from(saturating_int(resident.rss))),
+        (
+            "peak_rss",
+            PhpValue::from(saturating_int(resident.peak_rss)),
+        ),
+    ];
+    if let Some(rust) = rust {
+        fields.extend([
             (
-                "peak_rss",
-                PhpValue::from(saturating_int(resident.peak_rss)),
+                "rust_used",
+                PhpValue::from(saturating_int(rust.live_bytes as u64)),
             ),
-        ]),
-        Err(reason) => protocol::refused_value(&reason),
+            (
+                "rust_allocations",
+                PhpValue::from(saturating_int(rust.live_allocations as u64)),
+            ),
+            (
+                "rust_allocated_total",
+                PhpValue::from(saturating_int(rust.total_allocated)),
+            ),
+        ]);
     }
+
+    protocol::ok_value(fields)
 }
 
 fn refusal(error: io::Error) -> String {
@@ -194,6 +224,7 @@ mod tests {
     use ripht_php_sapi::native::PhpValue;
 
     use super::{Resident, read, refusal, value};
+    use crate::alloc::{self, AllocCounters};
     use crate::extension::floor::protocol;
 
     const MIB: u64 = 1 << 20;
@@ -231,15 +262,56 @@ mod tests {
         };
 
         assert_eq!(
-            value(Ok(resident)),
+            value(Ok(resident), None),
             protocol::ok_value([
                 ("rss", PhpValue::from(4096_i64)),
                 ("peak_rss", PhpValue::from(8192_i64)),
             ])
         );
         assert_eq!(
-            value(Err("rss_unavailable: denied".to_string())),
+            value(Err("rss_unavailable: denied".to_string()), None),
             protocol::refused_value("rss_unavailable: denied")
+        );
+    }
+
+    #[test]
+    fn installed_rust_counters_add_three_keys_after_the_resident_figures() {
+        let resident = Resident {
+            rss: 4096,
+            peak_rss: 8192,
+        };
+        let rust = AllocCounters {
+            live_bytes: 640,
+            live_allocations: 3,
+            total_allocated: 1024,
+        };
+
+        assert_eq!(
+            value(Ok(resident), Some(rust)),
+            protocol::ok_value([
+                ("rss", PhpValue::from(4096_i64)),
+                ("peak_rss", PhpValue::from(8192_i64)),
+                ("rust_used", PhpValue::from(640_i64)),
+                ("rust_allocations", PhpValue::from(3_i64)),
+                ("rust_allocated_total", PhpValue::from(1024_i64)),
+            ])
+        );
+        assert_eq!(
+            value(Err("rss_unavailable: denied".to_string()), Some(rust)),
+            protocol::refused_value("rss_unavailable: denied")
+        );
+    }
+
+    #[test]
+    fn a_process_without_the_counting_allocator_answers_without_the_rust_keys() {
+        let resident = Resident {
+            rss: 4096,
+            peak_rss: 8192,
+        };
+
+        assert_eq!(
+            value(Ok(resident), alloc::counters()),
+            value(Ok(resident), None)
         );
     }
 

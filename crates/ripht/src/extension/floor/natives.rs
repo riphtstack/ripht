@@ -33,7 +33,9 @@
 //!   `secret_unavailable`; verify constant-time compares and returns `{ok}`,
 //!   `fingerprint_invalid`, or `secret_unavailable` ([`super::mac`]).
 //! - **process memory** (`ripht_process_memory`): the process resident set size and
-//!   its peak in bytes, `{ok, rss, peak_rss}`, or the refusal
+//!   its peak in bytes, `{ok, rss, peak_rss}`, plus `rust_used`, `rust_allocations`,
+//!   and `rust_allocated_total` when the host binary installs
+//!   [`CountingAllocator`](crate::alloc::CountingAllocator), or the refusal
 //!   `rss_unavailable: <os error>` ([`super::memory`]).
 //! - **offload jobs** (`ripht_offload_call`): runs a NAMED Rust job on the floor's
 //!   thread pool with a copy of PHP's input and answers with a reactor handle the
@@ -1017,10 +1019,12 @@ unsafe extern "C" fn zif_fingerprint_verify(
 }
 
 /// `ripht_process_memory(): array` → `{ok: true, rss: int, peak_rss: int}` in bytes,
-/// or the refusal `rss_unavailable: <os error>`.
+/// or the refusal `rss_unavailable: <os error>`. The ok shape also carries
+/// `rust_used`, `rust_allocations`, and `rust_allocated_total` when
+/// [`crate::alloc::counters`] reads `Some`.
 ///
-/// Reads the kernel's figures for the whole process ([`memory::read`]); it takes no
-/// PHP value and holds nothing past the call.
+/// Reads the kernel's figures for the whole process ([`memory::read`]) and the Rust
+/// heap counters; it takes no PHP value and holds nothing past the call.
 unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value: *mut ReturnValue) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
@@ -1028,7 +1032,7 @@ unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value:
             execute_data,
             return_value,
             protocol::refused_value("internal_error"),
-            |_call| Ok(memory::value(memory::read())),
+            |_call| Ok(memory::value(memory::read(), crate::alloc::counters())),
         )
     };
 }

@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.21
+# ripht-php SURFACE contract — v1.22
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -608,6 +608,10 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   `ripht_process_memory` native (CONTRACT.md § process memory). `rss`/`peakRss` are null on a host
   without that native or when the kernel read fails; `peakRss` is at least `rss`. A native refusal
   other than `rss_unavailable` throws `Ripht\Native\ReactorFault`.
+- `Snapshot` also carries `?int rustUsed`, `?int rustAllocations`, `?int rustAllocatedTotal` (constructor
+  defaults `null`) — the Rust heap: bytes and allocations not yet freed, and bytes handed out since process
+  start (never decreasing, so at least `rustUsed`). They are null unless the host binary installs Ripht's
+  `CountingAllocator`; `bin/ripht` does. PHP's heap and C libraries' `malloc` stay outside them.
 - **Reserved is not separable.** `heapReserved` counts every 2 MiB chunk the Zend heap holds, live or
   cached for reuse, plus huge blocks. A drop in `heapUsed` need not show there, and `gc_mem_caches()`
   may keep an emptied chunk cached again, so `heapReserved` need not drop after it either.

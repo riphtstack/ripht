@@ -20,6 +20,10 @@ namespace Ripht\Memory;
  * - `rss` and `peakRss` cover the whole process — the heap, the Rust host, loaded libraries,
  *   and thread stacks — and are null when the host registers no memory native or the kernel
  *   read failed. `peakRss` is at least `rss`.
+ * - `rustUsed`, `rustAllocations`, and `rustAllocatedTotal` count the Rust heap: the bytes and
+ *   the number of Rust allocations not yet freed, and the bytes handed out since process
+ *   start (never decreasing). They are null unless the host binary installs Ripht's counting
+ *   allocator; `bin/ripht` does. PHP's heap and C libraries' `malloc` stay outside them.
  *
  * Chunk-level facts (how many chunks are live and how many cached) are private to the Zend
  * allocator; reading them would need an allocator Ripht owns, so they are not exposed.
@@ -33,5 +37,8 @@ final class Snapshot
         private(set) int $heapPeakReserved,
         private(set) ?int $rss,
         private(set) ?int $peakRss,
+        private(set) ?int $rustUsed = null,
+        private(set) ?int $rustAllocations = null,
+        private(set) ?int $rustAllocatedTotal = null,
     ) {}
 }

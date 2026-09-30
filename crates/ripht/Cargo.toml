@@ -83,6 +83,11 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 
 [[test]]
+name = "alloc_counters_installed"
+path = "tests/alloc_counters_installed.rs"
+harness = false
+
+[[test]]
 name = "stable_serve"
 path = "tests/stable_serve.rs"
 harness = false

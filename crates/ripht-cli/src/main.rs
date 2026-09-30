@@ -29,6 +29,11 @@ mod runtime_args;
 
 const DEFAULT_PROBE_PATH: &str = "/";
 
+/// Counts the Rust heap so `ripht_process_memory` can report it beside the resident size.
+#[global_allocator]
+static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
+    ripht::alloc::CountingAllocator::new(std::alloc::System);
+
 #[derive(Debug, Parser)]
 #[command(name = "ripht", version, about = "PHP-first application host")]
 struct Cli {
