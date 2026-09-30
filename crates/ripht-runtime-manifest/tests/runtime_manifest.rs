@@ -15,6 +15,10 @@ use ripht_runtime_manifest::{
     prefix_candidates, propagating_directive, sapi_shim_defines, select_php_prefix,
     selected_prefix_message, validate_runtime_prefix, validate_static_runtime_contract,
 };
+use ripht_runtime_manifest::{
+    WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
+    propagating_directive_for_target, windows_crt_static_required,
+};
 
 #[test]
 fn schema_five_plan_resolves_only_the_declared_final_prefix() {
@@ -599,31 +603,25 @@ fn unsupported_targets_fail_before_prefix_or_plan_validation() {
 
     assert_eq!(
         select_php_prefix(
-            "windows",
+            "freebsd",
             "x86_64",
-            "msvc",
+            "",
             &PrefixCandidates::Explicit(prefix.clone()),
         ),
         Err(PrefixSelectionError::UnsupportedTarget(
-            "windows".to_string()
+            "freebsd".to_string()
         ))
     );
     assert!(
-        link_plan_input(&prefix, "windows")
+        link_plan_input(&prefix, "freebsd")
             .expect_err("unsupported target")
             .contains("RIPHT_STATIC_PHP_TARGET_UNSUPPORTED")
     );
-    let error = match cargo_plan_from_bytes(
-        "windows",
-        "x86_64",
-        "msvc",
-        &prefix,
-        b"{}",
-        "unsupported plan",
-    ) {
-        Ok(_) => panic!("unsupported plan target must fail"),
-        Err(error) => error,
-    };
+    let error =
+        match cargo_plan_from_bytes("freebsd", "x86_64", "", &prefix, b"{}", "unsupported plan") {
+            Ok(_) => panic!("unsupported plan target must fail"),
+            Err(error) => error,
+        };
     assert!(error.contains("unsupported"));
 
     let _ = fs::remove_dir_all(prefix);
@@ -1388,4 +1386,404 @@ fn write_macos_directives_plan(prefix: &Path, directives: Vec<String>) -> PathBu
 
 fn hash(value: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(value.as_ref()))
+}
+
+#[test]
+fn windows_sapi_shim_defines_select_the_static_php_api() {
+    assert_eq!(
+        sapi_shim_defines("windows"),
+        &[
+            "ZEND_WIN32",
+            "PHP_WIN32",
+            "WIN32",
+            "_WINDOWS",
+            "WINDOWS",
+            "_MBCS",
+            "_USE_MATH_DEFINES",
+            "PHP_EXPORTS",
+            "LIBZEND_EXPORTS",
+            "SAPI_EXPORTS",
+            "TSRM_EXPORTS",
+        ]
+    );
+}
+
+#[test]
+fn windows_crt_static_is_required() {
+    assert_eq!(windows_crt_static_required("crt-static"), Ok(()));
+    assert_eq!(
+        windows_crt_static_required("fxsr,sse,sse2,crt-static"),
+        Ok(())
+    );
+
+    for features in ["", "fxsr,sse,sse2", "crt-static-like"] {
+        let error = windows_crt_static_required(features).expect_err("no crt-static");
+        assert!(
+            error.starts_with("RIPHT_WINDOWS_CRT_STATIC_REQUIRED"),
+            "{error}"
+        );
+        assert!(error.contains("+crt-static"), "{error}");
+    }
+}
+
+#[test]
+fn windows_prefix_is_selected_through_its_staged_plan() {
+    let prefix = windows_prefix("selected");
+
+    let selected = select_php_prefix(
+        "windows",
+        "x86_64",
+        "msvc",
+        &PrefixCandidates::Explicit(prefix.clone()),
+    )
+    .expect("a complete Windows prefix is selected");
+
+    assert!(matches!(selected.input(), LinkPlanInput::Staged(_)));
+    let directives = &selected.plan().directives;
+    for expected in [
+        "rustc-link-lib=static:-bundle=php8embed",
+        "rustc-link-lib=static:-bundle=libssl",
+        "rustc-link-lib=static:-bundle=zlib_a",
+        "rustc-link-lib=dylib=ws2_32",
+    ] {
+        assert!(
+            directives.iter().any(|directive| directive == expected),
+            "missing {expected}: {directives:?}"
+        );
+    }
+    assert!(
+        !directives
+            .iter()
+            .any(|directive| directive.starts_with("rustc-link-arg=")),
+        "every archive must propagate: {directives:?}"
+    );
+    assert!(validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc").is_ok());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_prefix_with_only_libphp_a_is_refused() {
+    let prefix = windows_prefix("libphp-only");
+    fs::remove_file(prefix.join(WINDOWS_EMBED_LIBRARY)).expect("remove embed library");
+    write_static_archive(&prefix, &["zend_jit.o"]);
+
+    assert_eq!(
+        select_php_prefix(
+            "windows",
+            "x86_64",
+            "msvc",
+            &PrefixCandidates::Explicit(prefix.clone()),
+        ),
+        Err(PrefixSelectionError::ExplicitInvalid {
+            prefix: prefix.clone(),
+            cause: PrefixValidationError::MissingWindowsEmbedLibrary,
+        })
+    );
+    assert!(
+        PrefixValidationError::MissingWindowsEmbedLibrary
+            .to_string()
+            .contains(WINDOWS_EMBED_LIBRARY)
+    );
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_prefix_without_a_staged_plan_is_refused() {
+    let prefix = windows_prefix("no-plan");
+    fs::remove_file(prefix.join("lib").join(LINK_PLAN)).expect("remove plan");
+
+    let error = link_plan_input(&prefix, "windows").expect_err("Windows has no derivation");
+    assert!(error.contains("RIPHT_LINK_PLAN_REQUIRED"), "{error}");
+    assert!(error.contains("Windows"), "{error}");
+    assert!(error.contains(LINK_PLAN), "{error}");
+
+    let Err(PrefixSelectionError::ExplicitInvalid {
+        cause: PrefixValidationError::LinkPlanSource(detail),
+        ..
+    }) = select_php_prefix(
+        "windows",
+        "x86_64",
+        "msvc",
+        &PrefixCandidates::Explicit(prefix.clone()),
+    )
+    else {
+        panic!("a Windows prefix without a plan must be refused for its plan");
+    };
+    assert_eq!(detail, error);
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_gnu_is_refused() {
+    let prefix = windows_prefix("gnu");
+
+    assert_eq!(
+        select_php_prefix(
+            "windows",
+            "x86_64",
+            "gnu",
+            &PrefixCandidates::Explicit(prefix.clone()),
+        ),
+        Err(PrefixSelectionError::UnsupportedTarget(
+            "windows-gnu".to_string()
+        ))
+    );
+    let plan = write_windows_plan(&prefix, "gnu", windows_directives());
+    assert!(cargo_plan("windows", "x86_64", "gnu", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_plan_refuses_each_missing_floor_directive() {
+    let prefix = windows_prefix("floor");
+
+    for missing in WINDOWS_REQUIRED_LINK_DIRECTIVES {
+        let directives = windows_directives()
+            .into_iter()
+            .filter(|directive| directive != missing)
+            .collect();
+        let plan = write_windows_plan(&prefix, "msvc", directives);
+        let error = cargo_plan("windows", "x86_64", "msvc", &prefix, &plan)
+            .expect_err("an incomplete Windows plan must be refused");
+
+        assert!(
+            error.contains(missing),
+            "the refusal should name {missing}: {error}"
+        );
+    }
+
+    let mut doubled = windows_directives();
+    doubled.push(WINDOWS_REQUIRED_LINK_DIRECTIVES[0].to_string());
+    let plan = write_windows_plan(&prefix, "msvc", doubled);
+    assert!(cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_plan_refuses_unix_and_undeclared_linker_inputs() {
+    let prefix = windows_prefix("directives");
+    fs::write(prefix.join("lib/libphp.a"), b"archive").expect("unix archive");
+    let baseline = write_windows_plan(&prefix, "msvc", windows_directives());
+    assert!(
+        cargo_plan("windows", "x86_64", "msvc", &prefix, &baseline).is_ok(),
+        "the baseline Windows plan must be accepted, so each refusal below is its own"
+    );
+
+    for directive in [
+        "rustc-link-arg={prefix}/lib/libphp.a",
+        "rustc-link-arg=-lssl",
+        "rustc-link-arg=-Wl,--whole-archive",
+        "rustc-link-arg={prefix}/lib/unlisted.lib",
+        "rustc-link-arg=/INCLUDE:lxb_url_parse",
+        "rustc-link-arg=C:\\php\\lib\\php8embed.lib",
+        "rustc-link-lib=framework=CoreFoundation",
+        "rustc-link-lib=static=libssl",
+    ] {
+        let mut directives = windows_directives();
+        directives.push(directive.to_string());
+        let plan = write_windows_plan(&prefix, "msvc", directives);
+
+        assert!(
+            cargo_plan("windows", "x86_64", "msvc", &prefix, &plan).is_err(),
+            "expected rejection: {directive}"
+        );
+    }
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_prefix_requires_compiled_jit() {
+    let prefix = windows_prefix("no-jit");
+    write_php_config_contents(&prefix, b"#define HAVE_OPCACHE 1\n");
+
+    let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc")
+        .expect_err("a Windows prefix without HAVE_JIT must be refused");
+    assert!(error.contains("HAVE_JIT"), "{error}");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_prefix_refuses_swoole_stdext() {
+    let prefix = windows_prefix("stdext");
+    write_php_config_contents(&prefix, b"#define HAVE_JIT 1\n#define SW_STDEXT 1\n");
+
+    let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc")
+        .expect_err("a Windows prefix defining SW_STDEXT must be refused");
+    assert!(error.contains("RIPHT_STATIC_PHP_STDEXT_ENABLED"), "{error}");
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_prefix_falls_back_to_the_generated_windows_config_header() {
+    let prefix = windows_prefix("config-w32");
+    fs::remove_file(prefix.join("include/php/main/php_config.h")).expect("remove php_config.h");
+    fs::write(
+        prefix.join("include/php/main/config.w32.h"),
+        b"#define HAVE_JIT 1\n",
+    )
+    .expect("config.w32.h");
+    assert!(validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc").is_ok());
+
+    fs::write(prefix.join("include/php/main/config.w32.h"), b"\n").expect("config.w32.h");
+    assert!(validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc").is_err());
+    let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_prefix_requires_its_platform_headers() {
+    for header in WINDOWS_REQUIRED_PHP_HEADERS {
+        let prefix = windows_prefix("headers");
+        fs::remove_file(prefix.join("include/php").join(header)).expect("remove header");
+
+        let error = validate_runtime_prefix(&prefix, "windows", "x86_64", "msvc")
+            .expect_err("an incomplete Windows header tree must be refused");
+        assert!(
+            error.contains(header),
+            "the refusal should name {header}: {error}"
+        );
+        let _ = fs::remove_dir_all(prefix);
+    }
+}
+
+#[test]
+fn windows_prefix_messages_name_the_windows_contract() {
+    let missing = missing_prefix_message("windows");
+    let invalid = invalid_prefix_message(Path::new("C:/php"), "windows");
+    let selected = selected_prefix_message("8.5", Path::new("C:/php"), "windows");
+
+    for message in [&missing, &invalid, &selected] {
+        assert!(message.contains("lib/php8embed.lib"), "{message}");
+        assert!(message.contains(LINK_PLAN), "{message}");
+        assert!(message.contains("+crt-static"), "{message}");
+        assert!(message.contains("windows-php-prefix"), "{message}");
+        assert!(!message.contains("libphp.a"), "{message}");
+        assert!(!message.contains("php-config"), "{message}");
+    }
+    assert!(missing.contains("%USERPROFILE%\\.ripht\\php"), "{missing}");
+    assert!(!missing.contains("/usr/local"), "{missing}");
+}
+
+#[test]
+fn windows_archive_directives_propagate_without_a_lib_prefix() {
+    assert_eq!(
+        propagating_directive_for_target(
+            "windows",
+            "rustc-link-arg=C:/php/lib/php8embed.lib".to_string()
+        ),
+        Ok("rustc-link-lib=static:-bundle=php8embed".to_string())
+    );
+    assert_eq!(
+        propagating_directive_for_target(
+            "windows",
+            "rustc-link-arg=C:/php/lib/libssl.lib".to_string()
+        ),
+        Ok("rustc-link-lib=static:-bundle=libssl".to_string())
+    );
+    assert_eq!(
+        propagating_directive_for_target("windows", "rustc-link-lib=dylib=ws2_32".to_string()),
+        Ok("rustc-link-lib=dylib=ws2_32".to_string())
+    );
+    assert!(
+        propagating_directive_for_target("windows", "rustc-link-arg=/x/.lib".to_string()).is_err()
+    );
+    assert!(
+        propagating_directive("rustc-link-arg=-Wl,/opt/php/lib/php8embed.lib".to_string()).is_err()
+    );
+    assert_eq!(
+        propagating_directive_for_target(
+            "macos",
+            "rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string()
+        ),
+        propagating_directive("rustc-link-arg=/opt/php/lib/libclang_rt.osx.a".to_string())
+    );
+}
+
+#[test]
+fn generated_windows_platform_floor_is_exactly_once() {
+    let mut directives = vec![
+        "rustc-link-lib=dylib=ws2_32".to_string(),
+        "rustc-link-lib=dylib=secur32".to_string(),
+        "rustc-link-lib=dylib=ws2_32".to_string(),
+    ];
+
+    complete_generated_platform_directives("windows", &mut directives);
+
+    for required in WINDOWS_REQUIRED_LINK_DIRECTIVES.into_iter().chain([
+        "rustc-link-lib=dylib=secur32",
+        "rustc-link-lib=dylib=crypt32",
+        "rustc-link-lib=dylib=gdi32",
+        "rustc-link-lib=dylib=userenv",
+    ]) {
+        assert_eq!(
+            directives
+                .iter()
+                .filter(|directive| directive.as_str() == required)
+                .count(),
+            1,
+            "generated Windows plans must carry {required} exactly once"
+        );
+    }
+}
+
+/// A Windows prefix shaped like a staged spc v3 embed build: `php8embed.lib`,
+/// dependency `.lib`s, the complete header tree, and a staged plan.
+fn windows_prefix(name: &str) -> PathBuf {
+    let prefix = std::env::temp_dir().join(format!(
+        "ripht-build-contract-{}-windows-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&prefix);
+    fs::create_dir_all(prefix.join("lib")).expect("lib");
+    for (library, bytes) in WINDOWS_ARCHIVES {
+        fs::write(prefix.join("lib").join(library), bytes).expect("library");
+    }
+    for header in REQUIRED_PHP_HEADERS
+        .into_iter()
+        .chain(WINDOWS_REQUIRED_PHP_HEADERS)
+    {
+        let path = prefix.join("include/php").join(header);
+        fs::create_dir_all(path.parent().expect("header parent")).expect("header directory");
+        fs::write(path, b"header").expect("header");
+    }
+    write_php_config_header(&prefix);
+    write_windows_plan(&prefix, "msvc", windows_directives());
+    prefix
+}
+
+const WINDOWS_ARCHIVES: [(&str, &[u8]); 3] = [
+    ("php8embed.lib", b"embed"),
+    ("libssl.lib", b"ssl"),
+    ("zlib_a.lib", b"zlib"),
+];
+
+fn windows_directives() -> Vec<String> {
+    let mut directives = vec!["rustc-link-search=native={prefix}/lib".to_string()];
+    directives.extend(
+        WINDOWS_ARCHIVES.map(|(library, _)| format!("rustc-link-arg={{prefix}}/lib/{library}")),
+    );
+    directives.extend(WINDOWS_REQUIRED_LINK_DIRECTIVES.map(str::to_string));
+    directives
+}
+
+fn write_windows_plan(prefix: &Path, env: &str, directives: Vec<String>) -> PathBuf {
+    let archives = WINDOWS_ARCHIVES
+        .iter()
+        .map(|(library, _)| {
+            serde_json::json!({
+                "path": format!("lib/{library}"),
+                "sha256": hash(fs::read(prefix.join("lib").join(library)).expect("library bytes")),
+            })
+        })
+        .collect::<Vec<_>>();
+    let plan = serde_json::json!({
+        "schema_version": 5,
+        "target": {"os": "windows", "arch": "x86_64", "env": env},
+        "archives": archives,
+        "directives": directives,
+        "directives_sha256": hash(format!("{}\n", directives.join("\n"))),
+        "platform_inputs": {"compiler_sha256": "", "sdk_sha256": ""}
+    });
+    let path = prefix.join("lib").join(LINK_PLAN);
+    fs::write(&path, serde_json::to_vec(&plan).expect("json")).expect("plan");
+    path
 }

@@ -18,11 +18,66 @@ pub const PHP_VERSION_SELECTORS: [&str; 2] = ["8.5", "8.6"];
 pub const CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV: &str = "CARGO_FEATURE_CONSUMER_LINKS_STATIC_PHP";
 
 /// Returns preprocessor definitions required by the SAPI shim on a target OS.
+///
+/// Every entry is a bare define. The same list reaches bindgen as `-D` flags,
+/// so the shim and the layout validation read the headers identically.
+///
+/// On Windows, php-src passes `ZEND_WIN32`/`PHP_WIN32` as compiler flags rather
+/// than defining them in a header, and the `*_EXPORTS` defines turn `PHPAPI`,
+/// `ZEND_API`, `SAPI_API` and `TSRM_API` from `dllimport` into plain
+/// declarations — the prefix is one static `php8embed.lib`, with no DLL to
+/// import from.
 pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
     match target_os {
         "linux" => &["_GNU_SOURCE"],
+        "windows" => &[
+            "ZEND_WIN32",
+            "PHP_WIN32",
+            "WIN32",
+            "_WINDOWS",
+            "WINDOWS",
+            "_MBCS",
+            "_USE_MATH_DEFINES",
+            "PHP_EXPORTS",
+            "LIBZEND_EXPORTS",
+            "SAPI_EXPORTS",
+            "TSRM_EXPORTS",
+        ],
         _ => &[],
     }
+}
+
+/// The static PHP library a prefix must carry for `target_os`, relative to
+/// the prefix.
+pub fn php_static_library(target_os: &str) -> &'static str {
+    match target_os {
+        "windows" => WINDOWS_EMBED_LIBRARY,
+        _ => UNIX_STATIC_LIBRARY,
+    }
+}
+
+const UNIX_STATIC_LIBRARY: &str = "lib/libphp.a";
+
+/// The static-CRT requirement of the Windows MSVC target.
+///
+/// `target_features` is Cargo's comma-separated `CARGO_CFG_TARGET_FEATURE`.
+/// The prefix is built `/MT`; a dynamic-CRT Rust binary would carry a second C
+/// runtime, and file descriptors PHP opens would be invisible to the other.
+pub fn windows_crt_static_required(target_features: &str) -> Result<(), String> {
+    if target_features
+        .split(',')
+        .any(|feature| feature == "crt-static")
+    {
+        return Ok(());
+    }
+
+    Err(
+        "RIPHT_WINDOWS_CRT_STATIC_REQUIRED: the Windows PHP prefix is built with the static \
+         CRT (/MT), so the Rust target must link it too; build with \
+         -C target-feature=+crt-static (the workspace .cargo/config.toml sets it for \
+         x86_64-pc-windows-msvc; a RUSTFLAGS environment variable replaces that setting)"
+            .to_string(),
+    )
 }
 /// The link plan Ripht writes and prefers to read.
 pub const LINK_PLAN: &str = "ripht-link-plan.json";
@@ -43,6 +98,56 @@ pub const LINUX_REQUIRED_LINK_DIRECTIVES: [&str; 5] = [
     "rustc-link-lib=dylib=c",
     "rustc-link-lib=dylib=resolv",
 ];
+
+/// The verified Windows MSVC floor: the system import libraries
+/// `php8embed.lib` references.
+pub const WINDOWS_REQUIRED_LINK_DIRECTIVES: [&str; 10] = [
+    "rustc-link-lib=dylib=kernel32",
+    "rustc-link-lib=dylib=user32",
+    "rustc-link-lib=dylib=advapi32",
+    "rustc-link-lib=dylib=shell32",
+    "rustc-link-lib=dylib=ole32",
+    "rustc-link-lib=dylib=ws2_32",
+    "rustc-link-lib=dylib=dnsapi",
+    "rustc-link-lib=dylib=psapi",
+    "rustc-link-lib=dylib=bcrypt",
+    "rustc-link-lib=dylib=pathcch",
+];
+
+/// System libraries a generated Windows plan adds beyond the floor.
+///
+/// `spc spc-config --libs` omits them while the extension archives reference
+/// them. They are completed at generation time and not required by validation,
+/// because a prefix built without those extensions does not need them.
+const WINDOWS_GENERATED_LINK_DIRECTIVES: [&str; 4] = [
+    "rustc-link-lib=dylib=secur32",
+    "rustc-link-lib=dylib=crypt32",
+    "rustc-link-lib=dylib=gdi32",
+    "rustc-link-lib=dylib=userenv",
+];
+
+/// The static embed SAPI library of a Windows prefix, relative to the prefix.
+pub const WINDOWS_EMBED_LIBRARY: &str = "lib/php8embed.lib";
+
+/// Headers a Windows prefix must ship beyond [`REQUIRED_PHP_HEADERS`].
+///
+/// The PHP headers themselves include these on `PHP_WIN32`, and an spc install
+/// tree omits some of them, so a prefix missing one is refused here rather
+/// than failing as a C compile error.
+pub const WINDOWS_REQUIRED_PHP_HEADERS: [&str; 4] = [
+    "main/php_version.h",
+    "win32/ioutil.h",
+    "main/streams/php_stream_context.h",
+    "ext/standard/info.h",
+];
+
+/// Configuration headers a Windows prefix may carry, in the order they are read.
+///
+/// php-src's Windows build generates `main/config.w32.h`; static-php-cli's
+/// header install copies it to `main/php_config.h`
+/// (`src/Package/Target/php/windows.php:861-864` at `932096fe`), so that copy is
+/// read first and the generated original is the fallback.
+const WINDOWS_CONFIG_HEADERS: [&str; 2] = [PHP_CONFIG_HEADER, "main/config.w32.h"];
 /// Headers a prefix must ship for this crate to build against it.
 ///
 /// Exported because consumers validate prefixes too — `ripht-host` checks a
@@ -344,8 +449,12 @@ pub enum PrefixSelectionError {
 pub enum PrefixValidationError {
     /// `lib/libphp.a` is absent or is not a regular file.
     MissingStaticLibrary,
+    /// `lib/php8embed.lib` is absent or is not a regular file.
+    MissingWindowsEmbedLibrary,
     /// The required PHP headers are absent.
     MissingHeaders,
+    /// Headers from [`WINDOWS_REQUIRED_PHP_HEADERS`] are absent.
+    MissingWindowsHeaders(Vec<&'static str>),
     /// The compiled JIT or Swoole stdext contract for the prefix's PHP version
     /// is invalid.
     StaticRuntimeContract(String),
@@ -366,7 +475,15 @@ impl std::fmt::Display for PrefixValidationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingStaticLibrary => formatter.write_str("lib/libphp.a is not a regular file"),
+            Self::MissingWindowsEmbedLibrary => {
+                write!(formatter, "{WINDOWS_EMBED_LIBRARY} is not a regular file")
+            }
             Self::MissingHeaders => formatter.write_str("required PHP headers are missing"),
+            Self::MissingWindowsHeaders(headers) => write!(
+                formatter,
+                "RIPHT_STATIC_PHP_HEADERS_MISSING: the Windows prefix is missing include/php/{}",
+                headers.join(", include/php/")
+            ),
             Self::StaticRuntimeContract(detail) => formatter.write_str(detail),
             Self::LinkPlanSource(detail) => formatter.write_str(detail),
             Self::InvalidDerivedLinkPlan(detail) => {
@@ -538,19 +655,23 @@ fn validate_php_prefix_result(
     target_arch: &str,
     target_env: &str,
 ) -> Result<PhpPrefix, PrefixValidationError> {
-    if !regular_file(&prefix.join("lib/libphp.a")) {
-        return Err(PrefixValidationError::MissingStaticLibrary);
+    if target_os == "windows" {
+        validate_windows_prefix(prefix)?;
+    } else {
+        if !regular_file(&prefix.join(UNIX_STATIC_LIBRARY)) {
+            return Err(PrefixValidationError::MissingStaticLibrary);
+        }
+        if php_include_dir(prefix).is_none() {
+            return Err(PrefixValidationError::MissingHeaders);
+        }
+        // Prefix consumption/selection carries no recipe, and the SAPI does not
+        // depend on Swoole/stdext/JIT — a usable prefix needs only libphp.a, the
+        // headers, and a link plan. The Swoole runtime requirements are enforced
+        // at build time, keyed on the recipe; only the version-keyed refusal of
+        // stdext on PHP 8.6 applies here.
+        validate_static_runtime_contract(prefix, false)
+            .map_err(PrefixValidationError::StaticRuntimeContract)?;
     }
-    if php_include_dir(prefix).is_none() {
-        return Err(PrefixValidationError::MissingHeaders);
-    }
-    // Prefix consumption/selection carries no recipe, and the SAPI does not
-    // depend on Swoole/stdext/JIT — a usable prefix needs only libphp.a, the
-    // headers, and a link plan. The Swoole runtime requirements are enforced
-    // at build time, keyed on the recipe; only the version-keyed refusal of
-    // stdext on PHP 8.6 applies here.
-    validate_static_runtime_contract(prefix, false)
-        .map_err(PrefixValidationError::StaticRuntimeContract)?;
 
     let input =
         link_plan_input(prefix, target_os).map_err(PrefixValidationError::LinkPlanSource)?;
@@ -595,12 +716,72 @@ fn validate_php_prefix_result(
     })
 }
 
+/// The Windows prefix contract: `php8embed.lib`, the complete header tree, and
+/// compiled JIT without Swoole stdext.
+///
+/// The JIT capability is read from the configuration header only. The Unix
+/// archive-member check cannot apply: an MSVC `.lib` is not an `ar` archive
+/// this contract parses, so it is never opened here.
+fn validate_windows_prefix(prefix: &Path) -> Result<(), PrefixValidationError> {
+    if !regular_file(&prefix.join(WINDOWS_EMBED_LIBRARY)) {
+        return Err(PrefixValidationError::MissingWindowsEmbedLibrary);
+    }
+    let include_dir = php_include_dir(prefix).ok_or(PrefixValidationError::MissingHeaders)?;
+    let missing = WINDOWS_REQUIRED_PHP_HEADERS
+        .into_iter()
+        .filter(|header| !regular_file(&include_dir.join(header)))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        return Err(PrefixValidationError::MissingWindowsHeaders(missing));
+    }
+
+    let Some(config_path) = WINDOWS_CONFIG_HEADERS
+        .into_iter()
+        .map(|header| include_dir.join(header))
+        .find(|path| regular_file(path))
+    else {
+        return Err(PrefixValidationError::StaticRuntimeContract(format!(
+            "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {} has neither include/php/{}",
+            prefix.display(),
+            WINDOWS_CONFIG_HEADERS.join(" nor include/php/")
+        )));
+    };
+    let config = fs::read_to_string(&config_path).map_err(|error| {
+        PrefixValidationError::StaticRuntimeContract(format!(
+            "RIPHT_STATIC_PHP_JIT_HEADER_MISSING: {}: {error}",
+            config_path.display()
+        ))
+    })?;
+
+    if config
+        .lines()
+        .any(|line| line.split_whitespace().take(2).eq(["#define", "SW_STDEXT"]))
+    {
+        return Err(PrefixValidationError::StaticRuntimeContract(format!(
+            "RIPHT_STATIC_PHP_STDEXT_ENABLED: {} defines SW_STDEXT; the Windows runtime \
+             carries no Swoole",
+            config_path.display()
+        )));
+    }
+    if !config
+        .lines()
+        .any(|line| line.split_whitespace().eq(["#define", "HAVE_JIT", "1"]))
+    {
+        return Err(PrefixValidationError::StaticRuntimeContract(format!(
+            "RIPHT_STATIC_PHP_JIT_HEADER_MISMATCH: {} must declare #define HAVE_JIT 1",
+            config_path.display()
+        )));
+    }
+
+    Ok(())
+}
+
 /// Selects the only link-plan source supported for `target_os`.
 pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, String> {
-    if !matches!(target_os, "macos" | "linux") {
+    if !matches!(target_os, "macos" | "linux" | "windows") {
         return Err(format!(
             "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking is \
-             supported on macos and linux, not {target_os}"
+             supported on macos, linux and windows-msvc, not {target_os}"
         ));
     }
 
@@ -612,6 +793,11 @@ pub fn link_plan_input(prefix: &Path, target_os: &str) -> Result<LinkPlanInput, 
         return Err(format!(
             "RIPHT_LINK_PLAN_REQUIRED: Linux requires a staged schema-5 \
              lib/{LINK_PLAN}; bin/php-config derivation is unavailable"
+        ));
+    }
+    if target_os == "windows" {
+        return Err(format!(
+            "RIPHT_LINK_PLAN_REQUIRED: Windows requires a staged schema-5 lib/{LINK_PLAN}"
         ));
     }
 
@@ -666,7 +852,12 @@ pub fn select_php_prefix(
     target_env: &str,
     candidates: &PrefixCandidates,
 ) -> Result<PhpPrefix, PrefixSelectionError> {
-    if !matches!(target_os, "macos" | "linux") {
+    if target_os == "windows" && target_env != "msvc" {
+        return Err(PrefixSelectionError::UnsupportedTarget(format!(
+            "windows-{target_env}"
+        )));
+    }
+    if !matches!(target_os, "macos" | "linux" | "windows") {
         return Err(PrefixSelectionError::UnsupportedTarget(
             target_os.to_string(),
         ));
@@ -699,8 +890,32 @@ pub fn select_php_prefix(
     }
 }
 
+/// What a Windows prefix carries, shared by every Windows prefix diagnostic.
+const WINDOWS_PREFIX_REQUIREMENTS: &str = "\
+- lib/php8embed.lib (the embed SAPI, core and extensions as one static /MT library)
+- lib/*.lib (the static libraries PHP was linked against)
+- include/php/ (the complete header tree, including win32/ and ext/standard/)
+- a staged schema-5 lib/ripht-link-plan.json (no derivation on Windows)
+The windows-php-prefix CI workflow artifact is such a prefix. The Cargo target
+must be x86_64-pc-windows-msvc with -C target-feature=+crt-static.";
+
 /// Builds the diagnostic shown when no fallback prefix is usable.
 pub fn missing_prefix_message(target_os: &str) -> String {
+    if target_os == "windows" {
+        return format!(
+            "Could not locate a static PHP build to link against.\n\
+             \n\
+             {PHP_PREFIX_ENV} is unset, and no fallback prefix was usable:\n\
+             - %USERPROFILE%\\.ripht\\php\n\
+             - %USERPROFILE%\\.local\\php\n\
+             \n\
+             Set {PHP_PREFIX_ENV} to a prefix containing:\n\
+             {WINDOWS_PREFIX_REQUIREMENTS}\n\
+             \n\
+             See README.md \"Getting a PHP prefix\"."
+        );
+    }
+
     let directive_source = match target_os {
         "macos" => {
             format!("- bin/php-config, or a staged schema-5 lib/{LINK_PLAN}")
@@ -732,6 +947,16 @@ pub fn missing_prefix_message(target_os: &str) -> String {
 
 /// Explains a prefix that was named explicitly but cannot be used.
 pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
+    if target_os == "windows" {
+        return format!(
+            "{PHP_PREFIX_ENV} points to an unusable PHP prefix: {}\n\
+             Target windows requires:\n\
+             {WINDOWS_PREFIX_REQUIREMENTS}\n\
+             See README.md \"Getting a PHP prefix\".",
+            prefix.display()
+        );
+    }
+
     let directive_source = match target_os {
         "macos" => {
             format!("bin/php-config or a valid schema-5 lib/{LINK_PLAN}")
@@ -752,6 +977,17 @@ pub fn invalid_prefix_message(prefix: &Path, target_os: &str) -> String {
 /// Explains a prefix that a [`PHP_VERSION_ENV`] selector names but cannot be
 /// used.
 pub fn selected_prefix_message(version: &str, prefix: &Path, target_os: &str) -> String {
+    if target_os == "windows" {
+        return format!(
+            "{PHP_VERSION_ENV}={version} selects an unusable PHP prefix: {}\n\
+             No other prefix stands in for PHP {version}; set {PHP_PREFIX_ENV} to\n\
+             link one elsewhere. Target windows requires:\n\
+             {WINDOWS_PREFIX_REQUIREMENTS}\n\
+             See README.md \"Getting a PHP prefix\".",
+            prefix.display()
+        );
+    }
+
     let directive_source = match target_os {
         "macos" => {
             format!("bin/php-config or a valid schema-5 lib/{LINK_PLAN}")
@@ -839,9 +1075,12 @@ pub fn inspect_link_plan_from_bytes(
     bytes: &[u8],
     label: &str,
 ) -> Result<ValidatedLinkPlan, String> {
-    if !matches!(target_os, "macos" | "linux") {
+    if !matches!(
+        (target_os, target_env),
+        ("macos" | "linux", _) | ("windows", "msvc")
+    ) {
         return Err(format!(
-            "static PHP link plans are unsupported for target OS {target_os}"
+            "static PHP link plans are unsupported for target {target_os}/{target_env}"
         ));
     }
 
@@ -930,7 +1169,7 @@ pub fn inspect_link_plan_from_bytes(
         .iter()
         .map(|directive| resolve_directive(directive, &expanded, &paths, target_os, target_arch))
         .collect::<Result<Vec<_>, _>>()?;
-    let directives = propagating_directives(directives)?;
+    let directives = propagating_directives(target_os, directives)?;
 
     Ok(ValidatedLinkPlan {
         sha256: format!("{:x}", Sha256::digest(bytes)),
@@ -954,6 +1193,7 @@ fn validate_platform_directives(
     let required = match target_os {
         "macos" => MACOS_REQUIRED_LINK_DIRECTIVES.to_vec(),
         "linux" => LINUX_REQUIRED_LINK_DIRECTIVES.to_vec(),
+        "windows" => WINDOWS_REQUIRED_LINK_DIRECTIVES.to_vec(),
         _ => Vec::new(),
     };
     let invalid = required
@@ -982,12 +1222,20 @@ fn validate_platform_directives(
 /// Consumers validate the hashed plan exactly as supplied and never call this:
 /// repairing directives after identity verification would make the emitted
 /// linker inputs differ from the plan whose provenance was authenticated.
+///
+/// On Windows this appends the [`WINDOWS_REQUIRED_LINK_DIRECTIVES`] floor and
+/// the system libraries `spc spc-config --libs` omits, each exactly once.
 pub fn complete_generated_platform_directives(target_os: &str, directives: &mut Vec<String>) {
-    if target_os != "macos" {
-        return;
-    }
+    let required: Vec<&str> = match target_os {
+        "macos" => MACOS_REQUIRED_LINK_DIRECTIVES.to_vec(),
+        "windows" => WINDOWS_REQUIRED_LINK_DIRECTIVES
+            .into_iter()
+            .chain(WINDOWS_GENERATED_LINK_DIRECTIVES)
+            .collect(),
+        _ => return,
+    };
 
-    for required in MACOS_REQUIRED_LINK_DIRECTIVES {
+    for required in required {
         let mut retained = false;
         directives.retain(|directive| {
             if directive != required {
@@ -1065,6 +1313,11 @@ pub fn php_version_id(prefix: &Path) -> Option<u32> {
 /// product runtime, so a build keys it on whether its own resolved extension
 /// set includes `swoole`; a caller with no such set (prefix
 /// consumption/selection) passes `false`.
+///
+/// Every caller passing `true` builds a Unix prefix: the member check parses
+/// `lib/libphp.a` as an `ar` archive. A Windows prefix is validated by prefix
+/// selection instead, which reads the configuration header and never opens the
+/// MSVC library.
 pub fn validate_static_runtime_contract(
     prefix: &Path,
     require_swoole_runtime: bool,
@@ -1291,8 +1544,12 @@ fn resolve_directive(
     if !directive.starts_with("rustc-link-") || directive.contains(['\n', '\r']) {
         return Err("link plan contains an invalid Cargo directive".to_string());
     }
+    let windows = target_os == "windows";
     let linux_toolchain_library = target_os == "linux" && directive == "rustc-link-arg=-lstdc++";
     let values = directive.split([',', '=']).collect::<Vec<_>>();
+    if windows && !windows_directive_shape(directive) {
+        return Err("link plan contains a directive the Windows target refuses".to_string());
+    }
     if directive.starts_with("rustc-link-lib=")
         && !directive.starts_with("rustc-link-lib=dylib=")
         && !directive.starts_with("rustc-link-lib=framework=")
@@ -1313,8 +1570,9 @@ fn resolve_directive(
             continue;
         }
         let archive = path.to_string();
+        let suffix = if windows { ".lib" } else { ".a" };
         if !archive.starts_with("lib/")
-            || !archive.ends_with(".a")
+            || !archive.ends_with(suffix)
             || !safe_relative(Path::new(&archive))
             || !archives.iter().any(|declared| declared.as_str() == archive)
         {
@@ -1326,6 +1584,28 @@ fn resolve_directive(
         return Err("link plan contains an unresolved or machine-specific path".to_string());
     }
     Ok(resolved)
+}
+
+/// The directive forms a Windows plan may carry, before path checks.
+///
+/// Only a `{prefix}/lib/*.lib` library argument, an import library by name,
+/// and the prefix search path. `rustc-link-arg` does not reach a downstream
+/// binary, so a linker flag there would apply to this crate's own targets
+/// alone; flags `ripht.exe` needs are emitted from the shim instead.
+fn windows_directive_shape(directive: &str) -> bool {
+    if directive.contains('\\') {
+        return false;
+    }
+    if let Some(argument) = directive.strip_prefix("rustc-link-arg=") {
+        return argument
+            .strip_prefix("{prefix}/lib/")
+            .and_then(|name| name.strip_suffix(".lib"))
+            .is_some_and(|stem| !stem.is_empty() && !stem.contains(['/', ',', '=', ':']));
+    }
+    if let Some(name) = directive.strip_prefix("rustc-link-lib=dylib=") {
+        return !name.is_empty() && !name.contains(['/', ',', '=', ':', '.']);
+    }
+    directive == "rustc-link-search=native={prefix}/lib"
 }
 
 /// Rewrites archive-bearing linker args into propagating `-l` directives.
@@ -1344,7 +1624,7 @@ fn resolve_directive(
 /// same propagating directive. Any other archive-bearing linker arg is a hard
 /// error rather than a pass-through: an untranslated raw arg would silently
 /// reinstate the disjoint-scope breakage for that plan's target.
-fn propagating_directives(resolved: Vec<String>) -> Result<Vec<String>, String> {
+fn propagating_directives(target_os: &str, resolved: Vec<String>) -> Result<Vec<String>, String> {
     let mut propagated = Vec::with_capacity(resolved.len());
     let mut index = 0;
 
@@ -1374,18 +1654,46 @@ fn propagating_directives(resolved: Vec<String>) -> Result<Vec<String>, String> 
             continue;
         }
 
-        propagated.push(propagating_directive(resolved[index].clone())?);
+        propagated.push(propagating_directive_for_target(
+            target_os,
+            resolved[index].clone(),
+        )?);
         index += 1;
     }
 
     Ok(propagated)
 }
 
-/// Converts an archive linker argument into a propagating Cargo directive.
+/// Converts an archive linker argument into a propagating Cargo directive,
+/// with the archive naming of macOS and Linux.
 pub fn propagating_directive(resolved: String) -> Result<String, String> {
+    propagating_directive_for_target("macos", resolved)
+}
+
+/// Converts an archive linker argument into a propagating Cargo directive for
+/// `target_os`.
+///
+/// Unix archives are `lib<name>.a` and link as `<name>`. An MSVC library is
+/// `<name>.lib` with no `lib` prefix to strip — `php8embed.lib` links as
+/// `php8embed`, `libssl.lib` as `libssl` — and has no whole-archive form here.
+pub fn propagating_directive_for_target(
+    target_os: &str,
+    resolved: String,
+) -> Result<String, String> {
     let Some(argument) = resolved.strip_prefix("rustc-link-arg=") else {
         return Ok(resolved);
     };
+    if target_os == "windows" {
+        if let Some(name) = msvc_library_name(argument) {
+            return Ok(format!("rustc-link-lib=static:-bundle={name}"));
+        }
+        if carries_archive(argument) {
+            return Err(format!(
+                "unsupported archive-bearing linker argument: {argument}"
+            ));
+        }
+        return Ok(resolved);
+    }
     let archive = if let Some(path) = argument.strip_prefix("-Wl,-force_load,") {
         Some(("+whole-archive,-bundle", path))
     } else {
@@ -1407,15 +1715,29 @@ pub fn propagating_directive(resolved: String) -> Result<String, String> {
         return Ok(format!("rustc-link-lib=static:-bundle={name}"));
     }
 
-    let carries_archive = argument.split(',').any(|token| {
-        token.ends_with(".a") || token.contains("force_load") || token.contains("whole-archive")
-    });
-    if carries_archive {
+    if carries_archive(argument) {
         return Err(format!(
             "unsupported archive-bearing linker argument: {argument}"
         ));
     }
     Ok(resolved)
+}
+
+fn carries_archive(argument: &str) -> bool {
+    argument.split(',').any(|token| {
+        token.ends_with(".a")
+            || token.ends_with(".lib")
+            || token.contains("force_load")
+            || token.contains("whole-archive")
+    })
+}
+
+fn msvc_library_name(path: &str) -> Option<&str> {
+    Path::new(path)
+        .file_name()?
+        .to_str()?
+        .strip_suffix(".lib")
+        .filter(|name| !name.is_empty())
 }
 
 fn static_archive_name(path: &str) -> Option<&str> {

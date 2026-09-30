@@ -1,15 +1,19 @@
 //! Build script for ripht-php-sapi crate.
 //!
-//! This crate statically links PHP's embed SAPI library (`libphp.a`).
+//! This crate statically links PHP's embed SAPI library (`libphp.a`, or
+//! `php8embed.lib` on Windows).
 //!
 //! # PHP Discovery
 //!
 //! The build expects a PHP installation prefix (build root) that contains:
-//! - `lib/libphp.a` (PHP embed SAPI built as static library)
+//! - `lib/libphp.a` (PHP embed SAPI built as static library); on Windows
+//!   `lib/php8embed.lib`
 //! - `include/php/` (PHP headers for FFI validation)
 //!
 //! macOS derives linker inputs from the prefix's own `bin/php-config` when no
-//! plan is staged. Linux requires a staged schema-5 link plan.
+//! plan is staged. Linux and Windows require a staged schema-5 link plan.
+//! Windows supports the MSVC target environment only, built with
+//! `-C target-feature=+crt-static`.
 //!
 //! Configure which PHP build to use via environment variables:
 //! - `RIPHT_PHP_SAPI_PREFIX` - Path to PHP build root; wins over any selector
@@ -17,7 +21,8 @@
 //!   unusable; `8.5` or unset searches the fallbacks below; any other value
 //!   fails
 //!
-//! If neither names a prefix, the build script checks these fallback locations:
+//! If neither names a prefix, the build script checks these fallback locations
+//! (`HOME` is `%USERPROFILE%` on a Windows host that leaves `HOME` unset):
 //! - `~/.ripht/php` (project-recommended location)
 //! - `~/.local/php` (common user install location)
 //! - `/usr/local` (system location)
@@ -32,6 +37,12 @@
 //! # Documentation Builds
 //!
 //! When `DOCS_RS` is set (docs.rs builds), this script skips all PHP discovery/linking.
+//!
+//! # Layout validation
+//!
+//! A bindgen failure is a warning by default, because layout validation needs
+//! libclang. `RIPHT_REQUIRE_BINDGEN=1` makes it fatal, for builds whose proof
+//! depends on the generated layouts.
 
 use std::env;
 use std::path::{Path, PathBuf};
@@ -42,8 +53,9 @@ use ripht_runtime_manifest::{
     PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError, PrefixValidationError,
     StaticPhpLinkOwner, cargo_plan_from_bytes, docs_rs_enabled,
     generate_link_plan, invalid_prefix_message, missing_prefix_message,
-    php_include_dir, php_version_id, prefix_candidates, sapi_shim_defines,
-    select_php_prefix, selected_prefix_message,
+    php_include_dir, php_static_library, php_version_id, prefix_candidates,
+    sapi_shim_defines, select_php_prefix, selected_prefix_message,
+    windows_crt_static_required,
 };
 
 /// The most nodes one request's trace can hold.
@@ -53,6 +65,7 @@ use ripht_runtime_manifest::{
 /// is a second policy waiting to drift from this one.
 const MAX_TRACE_NODES: u32 = 65_536;
 const TRACER_TEST_HOOKS_FEATURE_ENV: &str = "CARGO_FEATURE_TRACER_TEST_HOOKS";
+const REQUIRE_BINDGEN_ENV: &str = "RIPHT_REQUIRE_BINDGEN";
 
 /// C sources compiled into the SAPI shim archive.
 ///
@@ -87,6 +100,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=DOCS_RS");
     println!("cargo:rerun-if-env-changed=CC");
     println!("cargo:rerun-if-env-changed={TRACER_TEST_HOOKS_FEATURE_ENV}");
+    println!("cargo:rerun-if-env-changed={REQUIRE_BINDGEN_ENV}");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
     println!("cargo:rustc-check-cfg=cfg(php_8_6)");
 
@@ -107,6 +121,9 @@ fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target_os == "windows" {
+        require_windows_msvc_static_crt(&target_env);
+    }
     let prefix = find_php_prefix(&target_os, &target_arch, &target_env);
 
     println!("Using PHP prefix: {}", prefix.path().display());
@@ -129,22 +146,38 @@ fn main() {
             .join("bin/php-config")
             .display()
     );
-    let libphp_path = lib_dir.join("libphp.a");
-    if !libphp_path.exists() {
+    let library = php_static_library(&target_os);
+    let library_path = prefix.path().join(library);
+    if !library_path.exists() {
         panic!(
-            "ripht-php-sapi requires static linking but libphp.a was not found at: {}\n\
-             Set RIPHT_PHP_SAPI_PREFIX to a PHP prefix containing lib/libphp.a (embed SAPI built as static).",
-            libphp_path.display()
+            "ripht-php-sapi requires static linking but {library} was not found at: {}\n\
+             Set {PHP_PREFIX_ENV} to a PHP prefix containing {library} (embed SAPI built as static).",
+            library_path.display()
         );
     }
 
-    println!("Linking against: {}", libphp_path.display());
+    println!("Linking against: {}", library_path.display());
 
     emit_link_plan(&prefix, link_owner, &target_os, &target_arch, &target_env);
 
     emit_php_version_cfg(prefix.path());
     compile_sapi_shim(prefix.path());
-    generate_bindgen_validation(prefix.path());
+    generate_bindgen_validation(prefix.path(), &target_os);
+}
+
+/// Refuses a Windows target other than MSVC with the static CRT, before any
+/// prefix is read.
+fn require_windows_msvc_static_crt(target_env: &str) {
+    if target_env != "msvc" {
+        panic!(
+            "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking on Windows \
+             supports the msvc target environment only, not windows-{target_env}"
+        );
+    }
+    let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    if let Err(error) = windows_crt_static_required(&features) {
+        panic!("{error}");
+    }
 }
 
 /// Emits `cfg(php_8_6)` when the prefix's headers declare PHP 8.6 or later, so
@@ -182,7 +215,13 @@ fn find_php_prefix(
     target_env: &str,
 ) -> PhpPrefix {
     let explicit = env::var_os(PHP_PREFIX_ENV).map(PathBuf::from);
-    let home = env::var("HOME").ok();
+    let home = env::var("HOME")
+        .ok()
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| env::var("USERPROFILE").ok())
+                .flatten()
+        });
     let version = env::var_os(PHP_VERSION_ENV).map(|value| {
         value
             .to_string_lossy()
@@ -226,7 +265,7 @@ fn find_php_prefix(
         Err(PrefixSelectionError::UnsupportedTarget(target)) => {
             panic!(
                 "RIPHT_STATIC_PHP_TARGET_UNSUPPORTED: static PHP linking is \
-                 supported on macos and linux, not {target}"
+                 supported on macos, linux and windows (msvc only), not {target}"
             );
         }
     }
@@ -364,13 +403,19 @@ fn compile_sapi_shim(php_prefix: &Path) {
         .compile("ripht_sapi_shim");
 }
 
-fn generate_bindgen_validation(php_prefix: &Path) {
+fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
     use std::fs;
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let output_path = out_dir.join("bindgen_validation.rs");
 
     let Some(include_dir) = php_include_dir(php_prefix) else {
+        if bindgen_required() {
+            panic!(
+                "{REQUIRE_BINDGEN_ENV}=1: PHP headers not found under {}",
+                php_prefix.display()
+            );
+        }
         println!(
             "cargo:warning=PHP SAPI.h not found, writing stub bindgen_validation.rs"
         );
@@ -423,6 +468,11 @@ fn generate_bindgen_validation(php_prefix: &Path) {
         .clang_arg(format!("-I{}", zend_include.display()))
         .clang_arg(format!("-I{}", tsrm_include.display()))
         .clang_arg(format!("-I{}", include_dir.display()))
+        .clang_args(
+            sapi_shim_defines(target_os)
+                .iter()
+                .map(|define| format!("-D{define}")),
+        )
         .allowlist_type("_sapi_globals_struct")
         .allowlist_type("_sapi_module_struct")
         .allowlist_type("sapi_request_info")
@@ -463,6 +513,11 @@ fn generate_bindgen_validation(php_prefix: &Path) {
             println!("cargo:rustc-cfg=bindgen_available");
         }
         Err(e) => {
+            if bindgen_required() {
+                panic!(
+                    "{REQUIRE_BINDGEN_ENV}=1: bindgen generation failed: {e}"
+                );
+            }
             println!("cargo:warning=Bindgen generation failed: {}", e);
             fs::write(
                 &output_path,
@@ -471,4 +526,9 @@ fn generate_bindgen_validation(php_prefix: &Path) {
             .expect("Failed to write error stub");
         }
     }
+}
+
+/// Whether a bindgen failure fails the build instead of warning.
+fn bindgen_required() -> bool {
+    env::var(REQUIRE_BINDGEN_ENV).is_ok_and(|value| value == "1")
 }

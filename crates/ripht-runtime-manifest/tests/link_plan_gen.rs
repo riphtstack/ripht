@@ -13,7 +13,10 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-use ripht_runtime_manifest::generate_link_plan;
+use ripht_runtime_manifest::{
+    GenerateError, LINK_PLAN as CURRENT_LINK_PLAN, WINDOWS_REQUIRED_LINK_DIRECTIVES,
+    cargo_plan_from_bytes as validate_plan, generate_link_plan, generate_windows_link_plan,
+};
 
 #[cfg(target_os = "macos")]
 use ripht_runtime_manifest::{LINK_PLAN, cargo_plan_from_bytes};
@@ -142,4 +145,189 @@ fn an_unverified_target_is_refused() {
         message.contains("macOS only") && message.contains("linux"),
         "the refusal should name the limit and the target: {message}"
     );
+}
+
+/// `spc spc-config --libs` for a Windows embed build, as the CI job captures it.
+const WINDOWS_SPC_LIBS: &str = r#"/LIBPATH:"D:\a\x\buildroot\lib" php8embed.lib libssl.lib libcrypto.lib zlib_a.lib kernel32.lib ole32.lib user32.lib advapi32.lib shell32.lib ws2_32.lib dnsapi.lib psapi.lib bcrypt.lib"#;
+
+const WINDOWS_PREFIX_LIBRARIES: [&str; 4] =
+    ["php8embed.lib", "libssl.lib", "libcrypto.lib", "zlib_a.lib"];
+
+fn windows_prefix(name: &str, libraries: &[&str]) -> std::path::PathBuf {
+    let prefix = std::env::temp_dir().join(format!(
+        "ripht-link-plan-gen-{}-windows-{name}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&prefix);
+    std::fs::create_dir_all(prefix.join("lib")).expect("lib");
+    for library in libraries {
+        std::fs::write(prefix.join("lib").join(library), library.as_bytes()).expect("library");
+    }
+    std::fs::write(prefix.join("lib/README.txt"), b"not an archive").expect("unrelated file");
+    prefix
+}
+
+fn plan_json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes).expect("generated plan is JSON")
+}
+
+#[test]
+fn windows_generation_maps_spc_config_libs_onto_a_valid_plan() {
+    let prefix = windows_prefix("maps", &WINDOWS_PREFIX_LIBRARIES);
+
+    let bytes = generate_windows_link_plan("x86_64", "msvc", &prefix, WINDOWS_SPC_LIBS)
+        .expect("generation succeeds over the fixture");
+    let plan = plan_json(&bytes);
+
+    assert_eq!(plan["schema_version"], 5);
+    assert_eq!(
+        plan["target"],
+        serde_json::json!({"os": "windows", "arch": "x86_64", "env": "msvc"})
+    );
+    let mut expected = vec![
+        "rustc-link-search=native={prefix}/lib".to_string(),
+        "rustc-link-arg={prefix}/lib/php8embed.lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libssl.lib".to_string(),
+        "rustc-link-arg={prefix}/lib/libcrypto.lib".to_string(),
+        "rustc-link-arg={prefix}/lib/zlib_a.lib".to_string(),
+    ];
+    expected.extend(
+        [
+            "kernel32", "ole32", "user32", "advapi32", "shell32", "ws2_32", "dnsapi", "psapi",
+            "bcrypt", "pathcch", "secur32", "crypt32", "gdi32", "userenv",
+        ]
+        .map(|library| format!("rustc-link-lib=dylib={library}")),
+    );
+    assert_eq!(
+        plan["directives"],
+        serde_json::to_value(&expected).expect("directives")
+    );
+    let archives = plan["archives"]
+        .as_array()
+        .expect("archives")
+        .iter()
+        .map(|archive| archive["path"].as_str().expect("path").to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        archives,
+        [
+            "lib/libcrypto.lib",
+            "lib/libssl.lib",
+            "lib/php8embed.lib",
+            "lib/zlib_a.lib"
+        ]
+    );
+
+    let resolved = validate_plan(
+        "windows",
+        "x86_64",
+        "msvc",
+        &prefix,
+        &bytes,
+        "generated plan",
+    )
+    .expect("the generated plan satisfies the contract");
+    for library in ["php8embed", "libssl", "libcrypto", "zlib_a"] {
+        let directive = format!("rustc-link-lib=static:-bundle={library}");
+        assert!(
+            resolved.directives.contains(&directive),
+            "missing {directive}"
+        );
+    }
+    for required in WINDOWS_REQUIRED_LINK_DIRECTIVES {
+        assert!(
+            resolved
+                .directives
+                .iter()
+                .any(|directive| directive == required)
+        );
+    }
+    let _ = std::fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_generation_stages_the_static_library_over_an_import_stub() {
+    let prefix = windows_prefix("import-stub", &["php8embed.lib", "zstd.lib", "zstd_a.lib"]);
+
+    let bytes = generate_windows_link_plan("x86_64", "msvc", &prefix, "php8embed.lib zstd.lib")
+        .expect("generation");
+    let directives = plan_json(&bytes)["directives"].clone();
+    let directives = directives.as_array().expect("directives");
+
+    assert!(directives.contains(&serde_json::json!("rustc-link-arg={prefix}/lib/zstd_a.lib")));
+    assert!(!directives.contains(&serde_json::json!("rustc-link-arg={prefix}/lib/zstd.lib")));
+    assert!(
+        validate_plan(
+            "windows",
+            "x86_64",
+            "msvc",
+            &prefix,
+            &bytes,
+            "generated plan"
+        )
+        .is_ok()
+    );
+    let _ = std::fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_generation_skips_quoted_library_paths() {
+    let prefix = windows_prefix("quoted", &["php8embed.lib"]);
+
+    let bytes = generate_windows_link_plan(
+        "x86_64",
+        "msvc",
+        &prefix,
+        r#"/LIBPATH:"C:\Program Files\x\lib" php8embed.lib"#,
+    )
+    .expect("a quoted path with spaces is one token");
+    assert!(
+        validate_plan(
+            "windows",
+            "x86_64",
+            "msvc",
+            &prefix,
+            &bytes,
+            "generated plan"
+        )
+        .is_ok()
+    );
+    let _ = std::fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn windows_generation_refuses_what_it_cannot_map() {
+    let prefix = windows_prefix("refusals", &WINDOWS_PREFIX_LIBRARIES);
+
+    for token in [
+        "-lssl",
+        "/NODEFAULTLIB:libcmt",
+        "C:\\x\\foo.lib",
+        "libfoo.a",
+    ] {
+        let error = generate_windows_link_plan(
+            "x86_64",
+            "msvc",
+            &prefix,
+            &format!("php8embed.lib {token}"),
+        )
+        .expect_err("an unmapped token is refused");
+        assert!(
+            matches!(&error, GenerateError::UnknownToken(found) if found == token),
+            "{token}: {error}"
+        );
+    }
+
+    assert!(matches!(
+        generate_windows_link_plan("x86_64", "msvc", &prefix, "  "),
+        Err(GenerateError::NoLibs(_))
+    ));
+    let error = generate_windows_link_plan("x86_64", "msvc", &prefix, "libssl.lib kernel32.lib")
+        .expect_err("a list without the embed library is refused");
+    assert!(error.to_string().contains("php8embed.lib"), "{error}");
+    let error = generate_windows_link_plan("x86_64", "gnu", &prefix, WINDOWS_SPC_LIBS)
+        .expect_err("windows-gnu is refused");
+    assert!(error.to_string().contains("msvc"), "{error}");
+    assert!(!prefix.join("lib").join(CURRENT_LINK_PLAN).exists());
+    let _ = std::fs::remove_dir_all(prefix);
 }

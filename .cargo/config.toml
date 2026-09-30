@@ -4,3 +4,9 @@
 # ripht-runtime-manifest). Set RIPHT_PHP_SAPI_PREFIX to point at another prefix,
 # e.g. one produced by `ripht runtime build`.
 MACOSX_DEPLOYMENT_TARGET = { value = "12.0", force = false }
+
+# The Windows PHP prefix is built with the static CRT (/MT). A dynamic-CRT Rust
+# binary would carry a second C runtime with its own descriptor table;
+# ripht-php-sapi's build script refuses the target without this feature.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

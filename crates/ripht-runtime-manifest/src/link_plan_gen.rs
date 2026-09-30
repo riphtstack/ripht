@@ -41,9 +41,31 @@
 //! why the mapping is not `static=` — the contract rejects that spelling
 //! outright.
 //!
+//! # Windows
+//!
+//! [`generate_windows`] translates `spc spc-config --libs` output instead,
+//! because a Windows prefix has no `php-config`:
+//!
+//! ```text
+//! rustc-link-search=native={prefix}/lib
+//! …spc-config --libs, token by token:
+//!     /LIBPATH:"…"               → skipped; the search path above replaces it
+//!     X.lib in {prefix}/lib      → rustc-link-arg={prefix}/lib/X.lib
+//!                                  (X_a.lib instead when both exist)
+//!     any other X.lib            → rustc-link-lib=dylib=x
+//! Windows floor + system libraries spc omits, once each
+//! ```
+//!
+//! **The static library wins over an import stub.** spc can leave `X.lib`
+//! beside `X_a.lib`; the first may be a DLL import library, and linking it would
+//! make `ripht.exe` depend on a DLL the prefix does not ship.
+//!
+//! **System libraries are lowercased.** MSVC resolves import libraries
+//! case-insensitively, and the floor is compared as exact strings.
+//!
 //! # Platform
 //!
-//! macOS only. Every rule above was verified on macOS arm64 and nowhere else;
+//! [`generate`] is macOS only. Every rule above was verified on macOS arm64 and nowhere else;
 //! Linux needs archive spellings the contract currently refuses. On any other
 //! target this refuses and says a plan file is required, because a wrong plan
 //! that happens to link is far worse than an honest refusal.
@@ -56,6 +78,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::build_contract::complete_generated_platform_directives;
+
+/// File name of the Windows embed SAPI library inside the prefix's `lib/`.
+const EMBED_LIBRARY: &str = "php8embed.lib";
 
 /// Why a plan could not be derived from a prefix.
 #[derive(Debug)]
@@ -80,6 +105,13 @@ pub enum GenerateError {
     },
     /// The prefix's `lib/` could not be read.
     Archives(String),
+    /// The Windows library list names no `php8embed.lib` present in the prefix.
+    NoEmbedLibrary,
+    /// Windows generation was asked for a target environment other than MSVC.
+    UnsupportedWindowsEnv {
+        /// Cargo's `CARGO_CFG_TARGET_ENV`.
+        env: String,
+    },
 }
 
 impl std::fmt::Display for GenerateError {
@@ -120,6 +152,15 @@ impl std::fmt::Display for GenerateError {
             Self::Archives(why) => {
                 write!(f, "reading the prefix's lib/: {why}")
             }
+            Self::NoEmbedLibrary => write!(
+                f,
+                "the library list names no {EMBED_LIBRARY} present in the prefix's lib/, and \
+                 the embed SAPI is the library the plan exists to link"
+            ),
+            Self::UnsupportedWindowsEnv { env } => write!(
+                f,
+                "Windows link-plan generation supports the msvc target environment only, not {env:?}"
+            ),
         }
     }
 }
@@ -272,7 +313,12 @@ fn read_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
 /// name will not decode is refused: it belongs in the plan, the plan is JSON,
 /// and skipping it would drop a linker input silently.
 pub fn archive_name(entry: &OsStr) -> Result<Option<String>, GenerateError> {
-    if !entry.as_encoded_bytes().ends_with(b".a") {
+    suffixed_archive_name(entry, ".a")
+}
+
+/// [`archive_name`] for a given archive suffix: `.a` on Unix, `.lib` for MSVC.
+fn suffixed_archive_name(entry: &OsStr, suffix: &str) -> Result<Option<String>, GenerateError> {
+    if !entry.as_encoded_bytes().ends_with(suffix.as_bytes()) {
         return Ok(None);
     }
 
@@ -295,16 +341,19 @@ pub fn archive_name(entry: &OsStr) -> Result<Option<String>, GenerateError> {
 /// without a rebuild is the failure this pins down.
 fn archives(prefix: &Path) -> Result<Vec<serde_json::Value>, GenerateError> {
     read_lib(prefix)?
-        .into_iter()
-        .map(|name| {
-            let bytes = std::fs::read(prefix.join("lib").join(&name))
-                .map_err(|error| GenerateError::Archives(error.to_string()))?;
-            Ok(json!({
-                "path": format!("lib/{name}"),
-                "sha256": format!("{:x}", Sha256::digest(&bytes)),
-            }))
-        })
+        .iter()
+        .map(|name| archive_record(prefix, name))
         .collect()
+}
+
+/// One `lib/<name>` archive record with its digest.
+fn archive_record(prefix: &Path, name: &str) -> Result<serde_json::Value, GenerateError> {
+    let bytes = std::fs::read(prefix.join("lib").join(name))
+        .map_err(|error| GenerateError::Archives(error.to_string()))?;
+    Ok(json!({
+        "path": format!("lib/{name}"),
+        "sha256": format!("{:x}", Sha256::digest(&bytes)),
+    }))
 }
 
 /// sha256 over each directive followed by a newline — the contract's own
@@ -317,4 +366,141 @@ fn directives_digest(directives: &[String]) -> String {
         hasher.update(b"\n");
     }
     format!("{:x}", hasher.finalize())
+}
+
+/// Derives a Windows MSVC plan for `prefix` from `spc spc-config --libs`
+/// output, returning it as schema-5 JSON.
+///
+/// Pure over its inputs: it reads the prefix's `lib/` listing and archive bytes
+/// and runs nothing. The bytes are validated by `cargo_plan_from_bytes` like
+/// any staged plan; nothing here is trusted on its own.
+pub fn generate_windows(
+    target_arch: &str,
+    target_env: &str,
+    prefix: &Path,
+    spc_libs: &str,
+) -> Result<Vec<u8>, GenerateError> {
+    if target_env != "msvc" {
+        return Err(GenerateError::UnsupportedWindowsEnv {
+            env: target_env.to_string(),
+        });
+    }
+
+    let tokens = windows_tokens(spc_libs);
+    if tokens.is_empty() {
+        return Err(GenerateError::NoLibs(prefix.to_path_buf()));
+    }
+
+    let libraries = read_windows_lib(prefix)?;
+    let mut directives = vec!["rustc-link-search=native={prefix}/lib".to_string()];
+    let mut embed = false;
+
+    for token in tokens {
+        if token
+            .get(..9)
+            .is_some_and(|flag| flag.eq_ignore_ascii_case("/LIBPATH:"))
+        {
+            continue;
+        }
+        let Some(stem) = msvc_library_stem(&token) else {
+            return Err(GenerateError::UnknownToken(token));
+        };
+
+        let static_first = [format!("{stem}_a.lib"), format!("{stem}.lib")];
+        let staged = static_first.iter().find_map(|candidate| {
+            libraries
+                .iter()
+                .find(|library| library.eq_ignore_ascii_case(candidate))
+        });
+        let directive = match staged {
+            Some(library) => {
+                embed |= library.eq_ignore_ascii_case(EMBED_LIBRARY);
+                format!("rustc-link-arg={{prefix}}/lib/{library}")
+            }
+            None => format!("rustc-link-lib=dylib={}", stem.to_ascii_lowercase()),
+        };
+        if !directives.contains(&directive) {
+            directives.push(directive);
+        }
+    }
+
+    if !embed {
+        return Err(GenerateError::NoEmbedLibrary);
+    }
+    complete_generated_platform_directives("windows", &mut directives);
+
+    let archives = libraries
+        .iter()
+        .map(|name| archive_record(prefix, name))
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = json!({
+        "schema_version": 5,
+        "target": { "os": "windows", "arch": target_arch, "env": target_env },
+        "archives": archives,
+        "directives": directives,
+        "directives_sha256": directives_digest(&directives),
+        // Ripht records no compiler or SDK identity; the prefix's provenance
+        // lives beside it, not in the plan.
+        "platform_inputs": { "compiler_sha256": "", "sdk_sha256": "" },
+    });
+
+    Ok(plan.to_string().into_bytes())
+}
+
+/// Splits `spc-config` output on whitespace outside double quotes, so a
+/// quoted `/LIBPATH:"C:\Program Files\…"` stays one token.
+fn windows_tokens(libs: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+
+    for character in libs.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            _ if character.is_whitespace() && !quoted => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// The stem of a bare `X.lib` token, or `None` for anything else — a flag, a
+/// path, or a Unix spelling.
+fn msvc_library_stem(token: &str) -> Option<&str> {
+    let split = token.len().checked_sub(4)?;
+    if !token.is_char_boundary(split) || !token[split..].eq_ignore_ascii_case(".lib") {
+        return None;
+    }
+    let stem = &token[..split];
+    let plain = !stem.is_empty()
+        && stem.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '-' | '.')
+        });
+    plain.then_some(stem)
+}
+
+/// Every `lib/*.lib` in the prefix, sorted.
+fn read_windows_lib(prefix: &Path) -> Result<Vec<String>, GenerateError> {
+    let mut names = Vec::new();
+    let entries = std::fs::read_dir(prefix.join("lib"))
+        .map_err(|error| GenerateError::Archives(error.to_string()))?;
+
+    for entry in entries {
+        let entry = entry.map_err(|error| GenerateError::Archives(error.to_string()))?;
+        if let Some(name) = suffixed_archive_name(&entry.file_name(), ".lib")? {
+            names.push(name);
+        }
+    }
+    names.sort();
+    Ok(names)
 }
