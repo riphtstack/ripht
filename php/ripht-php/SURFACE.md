@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.18
+# ripht-php SURFACE contract — v1.19
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -164,6 +164,11 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
 
 Per-fiber values for code that takes no parameters (a property hook, a render, a deep helper), held by
 the scheduler that owns the fibers. Only code holding the typed key object reads it.
+
+Local keys carry **execution context** — what is running now (a request id, a trace span, a render
+tracker). **Configuration stays on the scope tree** (`withCarried` / `carried()`): an override there is
+audited (`onScopeDerived`), crosses processes (the app's config slice), and is resolved once at the
+dispatch edge. A `Local` key holding config gives up all three for ambient reads (v1.19).
 
 - `Local\Key<T>` — immutable. `new Key(Inheritance $inheritance)` (required, no default).
   - `with(T $value, callable(): R $body): R` — bind for `$body`'s extent in the current fiber and return
