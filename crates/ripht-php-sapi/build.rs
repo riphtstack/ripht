@@ -462,45 +462,47 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
             .expect("Failed to write bindgen wrapper");
     }
 
-    let bindings = bindgen::Builder::default()
-        .header(wrapper_path.to_string_lossy())
-        .clang_arg(format!("-I{}", main_include.display()))
-        .clang_arg(format!("-I{}", zend_include.display()))
-        .clang_arg(format!("-I{}", tsrm_include.display()))
-        .clang_arg(format!("-I{}", include_dir.display()))
-        .clang_args(
-            sapi_shim_defines(target_os)
-                .iter()
-                .map(|define| format!("-D{define}")),
-        )
-        .allowlist_type("_sapi_globals_struct")
-        .allowlist_type("_sapi_module_struct")
-        .allowlist_type("sapi_request_info")
-        .allowlist_type("_sapi_headers_struct")
-        .allowlist_type("sapi_header_struct")
-        .allowlist_type("_zend_llist")
-        .allowlist_type("_zend_llist_element")
-        .allowlist_type("_sapi_request_parse_body_context")
-        .allowlist_type("_zend_function_entry")
-        .allowlist_function("php_execute_script")
-        .opaque_type("_zval_struct")
-        .opaque_type("_zend_array")
-        .opaque_type("_zend_object")
-        .opaque_type("_zend_string")
-        .opaque_type("_zend_class_entry")
-        .opaque_type("_zend_fcall_info_cache")
-        .opaque_type("_zend_function")
-        .opaque_type("_zend_execute_data")
-        .opaque_type("_zend_internal_arg_info")
-        .opaque_type("_zend_module_entry")
-        .opaque_type("_php_stream")
-        .opaque_type("_sapi_post_entry")
-        .derive_debug(true)
-        .derive_default(false)
-        .layout_tests(false)
-        .generate_comments(false)
-        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
-        .generate();
+    let bindings = generate_catching_panic(|| {
+        bindgen::Builder::default()
+            .header(wrapper_path.to_string_lossy())
+            .clang_arg(format!("-I{}", main_include.display()))
+            .clang_arg(format!("-I{}", zend_include.display()))
+            .clang_arg(format!("-I{}", tsrm_include.display()))
+            .clang_arg(format!("-I{}", include_dir.display()))
+            .clang_args(
+                sapi_shim_defines(target_os)
+                    .iter()
+                    .map(|define| format!("-D{define}")),
+            )
+            .allowlist_type("_sapi_globals_struct")
+            .allowlist_type("_sapi_module_struct")
+            .allowlist_type("sapi_request_info")
+            .allowlist_type("_sapi_headers_struct")
+            .allowlist_type("sapi_header_struct")
+            .allowlist_type("_zend_llist")
+            .allowlist_type("_zend_llist_element")
+            .allowlist_type("_sapi_request_parse_body_context")
+            .allowlist_type("_zend_function_entry")
+            .allowlist_function("php_execute_script")
+            .opaque_type("_zval_struct")
+            .opaque_type("_zend_array")
+            .opaque_type("_zend_object")
+            .opaque_type("_zend_string")
+            .opaque_type("_zend_class_entry")
+            .opaque_type("_zend_fcall_info_cache")
+            .opaque_type("_zend_function")
+            .opaque_type("_zend_execute_data")
+            .opaque_type("_zend_internal_arg_info")
+            .opaque_type("_zend_module_entry")
+            .opaque_type("_php_stream")
+            .opaque_type("_sapi_post_entry")
+            .derive_debug(true)
+            .derive_default(false)
+            .layout_tests(false)
+            .generate_comments(false)
+            .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+            .generate()
+    });
 
     match bindings {
         Ok(b) => {
@@ -525,6 +527,41 @@ fn generate_bindgen_validation(php_prefix: &Path, target_os: &str) {
             )
             .expect("Failed to write error stub");
         }
+    }
+}
+
+/// Runs bindgen and reports a panic inside it as an error.
+///
+/// With its default `runtime` feature, bindgen panics instead of returning
+/// `Err` when libclang cannot be loaded, so a host without LLVM would fail the
+/// build even though layout validation is optional. The default panic hook is
+/// swapped out for the call so the expected panic does not print a
+/// backtrace notice; its message is returned and reaches the build warning.
+fn generate_catching_panic(
+    generate: impl FnOnce() -> Result<bindgen::Bindings, bindgen::BindgenError>,
+) -> Result<bindgen::Bindings, String> {
+    use std::panic::{self, AssertUnwindSafe};
+
+    let default_hook = panic::take_hook();
+    panic::set_hook(Box::new(|_| {}));
+    // AssertUnwindSafe is sound here: after a caught panic, nothing the
+    // closure touched is observed again. The builder is consumed by the call,
+    // and the only follow-up is writing the stub file or failing the build.
+    let outcome = panic::catch_unwind(AssertUnwindSafe(generate));
+    panic::set_hook(default_hook);
+
+    match outcome {
+        Ok(result) => result.map_err(|error| error.to_string()),
+        Err(payload) => Err(payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| {
+                payload
+                    .downcast_ref::<&str>()
+                    .copied()
+            })
+            .unwrap_or("bindgen panicked")
+            .to_owned()),
     }
 }
 
