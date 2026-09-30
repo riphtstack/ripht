@@ -25,6 +25,10 @@ switch ($action) {
         echo json_encode(['will_exit' => true, 'code' => 42]);
         exit(42);
 
+    case 'exit_zero':
+        echo json_encode(['will_exit' => true, 'code' => 0]);
+        exit(0);
+
     case 'die_message':
         echo json_encode(['will_die' => true]);
         die('Dying with message');

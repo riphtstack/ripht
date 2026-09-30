@@ -790,7 +790,7 @@ unsafe extern "C" {
         str: *mut c_char,
         dest_array: *mut zval,
     );
-    pub fn php_execute_script(primary_file: *mut zend_file_handle) -> c_int;
+    pub fn php_execute_script(primary_file: *mut zend_file_handle) -> bool;
     pub fn ripht_sapi_execute_inline(
         source: *const c_char,
         length: usize,
@@ -934,6 +934,9 @@ mod bindgen_tests {
     #![allow(improper_ctypes)]
     #![allow(non_camel_case_types)]
     #![allow(non_upper_case_globals)]
+    // The generated module redeclares engine functions over its own
+    // struct types so their signatures can be compared with the manual ones.
+    #![allow(clashing_extern_declarations)]
 
     mod bindgen_validation {
         include!(concat!(env!("OUT_DIR"), "/bindgen_validation.rs"));
@@ -1138,6 +1141,21 @@ mod bindgen_tests {
             std::mem::size_of::<sapi_request_info>(),
             std::mem::size_of::<bindgen_validation::sapi_request_info>()
         );
+    }
+
+    /// Fails to compile when the declared return type of
+    /// `php_execute_script` differs from the header's `bool`: a C `bool`
+    /// defines only the low byte of the return register, so reading it as
+    /// `c_int` reads undefined bits.
+    #[test]
+    fn php_execute_script_return_type_matches_header() {
+        fn same_return<A, B, R>(
+            _header: unsafe extern "C" fn(A) -> R,
+            _declared: unsafe extern "C" fn(B) -> R,
+        ) {
+        }
+
+        same_return(bindgen_validation::php_execute_script, php_execute_script);
     }
 
     #[test]

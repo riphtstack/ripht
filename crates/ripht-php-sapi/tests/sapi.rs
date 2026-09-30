@@ -2718,6 +2718,55 @@ fn execute_with_hooks_reports_fatal_script_failure() {
     assert_eq!(*statuses.lock().unwrap(), vec![false]);
 }
 
+// `exit(0)` and `die('message')` unwind the script, so `php_execute_script`
+// returns false for them while the exit status stays 0. PHP CLI, CGI and FPM
+// all discard that return value; success here must follow the exit status.
+fn execute_with_sink_reports_exit_zero_as_php_success() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script_path = php_script_path("shutdown_behavior.php");
+    let events = Arc::new(std::sync::Mutex::new(Vec::<SinkEvent>::new()));
+
+    let exec = WebRequest::get()
+        .with_uri("/shutdown_behavior.php?action=exit_zero")
+        .build(&script_path)
+        .expect("failed to build exit-zero WebRequest");
+    let report = RiphtSapi::execute_with_sink(
+        exec,
+        RecordingSink::new(Arc::clone(&events)),
+    )
+    .expect("exit-zero sink request execution failed");
+
+    assert_eq!(report.exit_status, 0);
+    assert!(report.php_success);
+    assert!(!report.aborted);
+}
+
+fn execute_with_hooks_reports_die_message_as_script_success() {
+    RiphtSapi::start().expect("engine failed to start");
+    let script_path = php_script_path("shutdown_behavior.php");
+    let statuses = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+
+    let exec = WebRequest::get()
+        .with_uri("/shutdown_behavior.php?action=die_message")
+        .build(&script_path)
+        .expect("failed to build die-message WebRequest");
+    let result = RiphtSapi::execute_with_hooks(
+        exec,
+        ScriptStatusHooks {
+            statuses: Arc::clone(&statuses),
+        },
+    )
+    .expect("die-message hooks request execution failed");
+
+    assert_eq!(result.exit_status(), 0);
+    assert!(
+        result
+            .body_string()
+            .ends_with("Dying with message")
+    );
+    assert_eq!(*statuses.lock().unwrap(), vec![true]);
+}
+
 fn streaming_exit_status_reports_php_fatal_error() {
     RiphtSapi::start().expect("engine failed to start");
     let script_path = php_script_path("shutdown_behavior.php");
@@ -3779,6 +3828,14 @@ static CARRIER_CASES: &[support::Case] = &[
         execute_with_hooks_reports_fatal_script_failure,
     ),
     (
+        "execute_with_sink_reports_exit_zero_as_php_success",
+        execute_with_sink_reports_exit_zero_as_php_success,
+    ),
+    (
+        "execute_with_hooks_reports_die_message_as_script_success",
+        execute_with_hooks_reports_die_message_as_script_success,
+    ),
+    (
         "streaming_exit_status_reports_php_fatal_error",
         streaming_exit_status_reports_php_fatal_error,
     ),
@@ -3864,5 +3921,5 @@ fn configure_engine() {
 
 #[test]
 fn sapi_cases_run_on_one_carrier() {
-    support::run_on_carrier("sapi", CARRIER_CASES, 84, configure_engine);
+    support::run_on_carrier("sapi", CARRIER_CASES, 86, configure_engine);
 }

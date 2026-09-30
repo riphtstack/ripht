@@ -392,13 +392,18 @@ fn generate_bindgen_validation(php_prefix: &Path) {
     let php_header = include_dir
         .join("main")
         .join("php.h");
+    let php_main_header = include_dir
+        .join("main")
+        .join("php_main.h");
     let wrapper_content = format!(
         r#"
 #include "{}"
 #include "{}"
+#include "{}"
 "#,
         php_header.display(),
-        sapi_header.display()
+        sapi_header.display(),
+        php_main_header.display()
     );
 
     // Write only when the content differs. bindgen's CargoCallbacks emits a
@@ -427,6 +432,7 @@ fn generate_bindgen_validation(php_prefix: &Path) {
         .allowlist_type("_zend_llist_element")
         .allowlist_type("_sapi_request_parse_body_context")
         .allowlist_type("_zend_function_entry")
+        .allowlist_function("php_execute_script")
         .opaque_type("_zval_struct")
         .opaque_type("_zend_array")
         .opaque_type("_zend_object")

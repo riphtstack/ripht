@@ -405,14 +405,14 @@ impl Executor {
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            let exec_result = Self::run_script(&script_cstr);
+            Self::run_script(&script_cstr);
             (*ctx_ptr).observe_control_state();
 
             #[cfg(feature = "tracing")]
             trace!("Shutting down request");
 
             let (mut server_ctx, exit_status) = guard.finish();
-            let success = exec_result != ffi::FAILURE && exit_status == 0;
+            let success = exit_status == 0;
 
             server_ctx.finalize_response();
 
@@ -501,10 +501,8 @@ impl Executor {
             #[cfg(feature = "tracing")]
             trace!("Executing script");
 
-            let exec_result = Self::run_script(&script_cstr);
-            let script_exit_status = ffi::ripht_php_sapi_exit_status();
-            let success =
-                exec_result != ffi::FAILURE && script_exit_status == 0;
+            Self::run_script(&script_cstr);
+            let success = ffi::ripht_php_sapi_exit_status() == 0;
             hooks
                 .borrow_mut()
                 .on_script_executed(success);
@@ -625,6 +623,14 @@ impl Executor {
 
     /// Runs the PHP script via `php_execute_script`.
     ///
+    /// # Outcome
+    ///
+    /// The engine's `bool` result is discarded, as PHP CLI, CGI and FPM
+    /// discard it: `exit()` and `die()` unwind the script and make it false
+    /// even when the exit status is 0, while every fatal error, parse error,
+    /// uncaught exception and unopenable primary file already sets the exit
+    /// status to 255. Callers read success from the exit status alone.
+    ///
     /// # Bailout audit
     ///
     /// The C calls between `php_request_startup` and `php_execute_script`
@@ -635,7 +641,7 @@ impl Executor {
     /// execution — so a `zend_bailout` here cannot longjmp across the
     /// executor's Rust frames; the failure mode is process-fatal, matching
     /// embed-SAPI norms for out-of-memory during request setup.
-    unsafe fn run_script(script_cstr: &CString) -> i32 {
+    unsafe fn run_script(script_cstr: &CString) {
         // SAFETY: The caller owns the initialized engine and active request.
         // `script_cstr` and the stack-local file handle live through every
         // synchronous PHP call below.
@@ -656,10 +662,9 @@ impl Executor {
             ffi::ripht_sapi_disable_script_chdir();
 
             let handoff = super::EngineHandoff::begin();
-            let exec_result = ffi::php_execute_script(&mut file_handle);
+            let _ = ffi::php_execute_script(&mut file_handle);
             drop(handoff);
             ffi::zend_destroy_file_handle(&mut file_handle);
-            exec_result
         }
     }
 
