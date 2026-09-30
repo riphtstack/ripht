@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * TEXT MARKUP — styled text built from markup, and its wire shape.
+ * RENDER VALUES — styled text built from markup, layouts, and their wire shapes.
  *
  * Markup parses once, into the same spans value Text::spans() builds, so the cases compare the parsed
  * spans. Bad markup throws a ConsoleFault naming the problem. A plain Text keeps its `{text, muted}`
@@ -16,7 +16,10 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\Child;
+use Ripht\Console\Render\Layout;
+use Ripht\Console\Render\Pane;
 use Ripht\Console\Render\Role;
+use Ripht\Console\Render\Size;
 use Ripht\Console\Render\Span;
 use Ripht\Console\Render\Text;
 use Ripht\Console\Render\Wire;
@@ -74,6 +77,33 @@ $check(
     'styled text sends {spans}',
 );
 $check(Text::spans([new Span('a', Role::Warn), new Span('b', Role::Info)])->text === 'ab', 'spans() joins the parts into its text');
+
+$layout = Layout::column([
+    Pane::fixed(2, Layout::row([Pane::grow(1, new Child(new Text('a')))], gap: 1)),
+    Pane::grow(3, new Child(new Text('b'))),
+], gap: 1);
+$check(
+    Wire::encode([$layout])['elements'][0] === [
+        'kind' => 'layout',
+        'direction' => 'column',
+        'gap' => 1,
+        'children' => [
+            ['size' => ['fixed' => 2], 'element' => [
+                'kind' => 'layout',
+                'direction' => 'row',
+                'gap' => 1,
+                'children' => [['size' => ['grow' => 1], 'element' => ['kind' => 'child', 'text' => ['text' => 'a', 'muted' => false]]]],
+            ]],
+            ['size' => ['grow' => 3], 'element' => ['kind' => 'child', 'text' => ['text' => 'b', 'muted' => false]]],
+        ],
+    ],
+    'a nested layout encodes to the shape the engine decodes',
+);
+try {
+    Size::fixed(Size::MAX + 1);
+    $check(false, 'a size past the wire maximum throws');
+} catch (\InvalidArgumentException) {
+}
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

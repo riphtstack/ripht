@@ -20,6 +20,8 @@ anstyle-query = "=1.1.5"
 console.workspace = true
 ripht-terminal.workspace = true
 serde_json.workspace = true
+# Pinned exactly: the layout container's boxes come from taffy's flexbox solver.
+taffy = { version = "=0.14.0", default-features = false, features = ["std", "taffy_tree", "flexbox"] }
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 

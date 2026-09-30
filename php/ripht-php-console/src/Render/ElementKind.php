@@ -35,4 +35,5 @@ enum ElementKind: string
     case NumberField = 'number_field';
     case PathField = 'path_field';
     case Tree = 'tree';
+    case Layout = 'layout';
 }

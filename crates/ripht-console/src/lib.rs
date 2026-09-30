@@ -32,6 +32,7 @@ pub mod facts;
 pub mod help;
 pub mod human;
 pub mod json;
+mod layout;
 pub mod live;
 pub mod report;
 pub mod schema;

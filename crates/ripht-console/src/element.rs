@@ -491,6 +491,35 @@ pub enum Element {
         /// The highlighted node, indexed into `nodes`.
         cursor: usize,
     },
+    /// Children side by side (a row) or stacked (a column), each given a share of the layout's
+    /// direction by its [`Size`]. The engine sizes every child to the terminal and draws it inside
+    /// its box, so a list in a short box windows and text in a narrow one folds.
+    Layout {
+        /// Which way the children run.
+        direction: Direction,
+        /// Columns (a row) or lines (a column) between neighboring children.
+        gap: usize,
+        /// Each child and its share of the layout's direction.
+        children: Vec<(Size, Element)>,
+    },
+}
+
+/// Which way a [`Element::Layout`]'s children run.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Direction {
+    /// Side by side.
+    Row,
+    /// Stacked.
+    Column,
+}
+
+/// How much of a layout's direction one child takes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Size {
+    /// A share of the room left after the fixed children, in proportion to the other shares.
+    Grow(u16),
+    /// Exactly this many columns (in a row) or lines (in a column).
+    Fixed(u16),
 }
 
 impl Element {
@@ -785,6 +814,18 @@ impl Element {
                 value: flattened(value),
                 cursor,
                 completions: completions.into_iter().map(flattened).collect(),
+            },
+            Self::Layout {
+                direction,
+                gap,
+                children,
+            } => Self::Layout {
+                direction,
+                gap,
+                children: children
+                    .into_iter()
+                    .map(|(size, child)| (size, child.flattened()))
+                    .collect(),
             },
             Self::Tree { nodes, cursor } => Self::Tree {
                 nodes: nodes

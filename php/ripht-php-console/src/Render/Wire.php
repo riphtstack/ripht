@@ -100,6 +100,18 @@ final class Wire
                 ),
                 'cursor' => $element->cursor,
             ],
+            $element instanceof Layout => [
+                'kind' => $kind,
+                'direction' => $element->direction->value,
+                'gap' => $element->gap,
+                'children' => array_map(
+                    static fn (Pane $pane): array => [
+                        'size' => $pane->size->grows ? ['grow' => $pane->size->amount] : ['fixed' => $pane->size->amount],
+                        'element' => self::element($pane->element),
+                    ],
+                    $element->panes,
+                ),
+            ],
             // Unreachable: Element is sealed to the variants above. Loud rather than a silent empty
             // element so a new variant added without a wire arm fails here, not on the engine side.
             default => throw new \LogicException('no wire encoding for element: ' . $element::class),

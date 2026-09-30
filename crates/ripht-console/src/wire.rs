@@ -10,7 +10,8 @@
 use serde_json::{Map, Value};
 
 use crate::element::{
-    Align, Column, Element, Level, Role, RuleStatus, StatusEmphasis, Text, Tone, TreeNode,
+    Align, Column, Direction, Element, Level, Role, RuleStatus, Size, StatusEmphasis, Text, Tone,
+    TreeNode,
 };
 
 /// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
@@ -43,8 +44,17 @@ pub fn decode(value: Value) -> Result<Vec<Element>, String> {
     elements.into_iter().map(element).collect()
 }
 
-/// One element: pull `kind`, decode its reified state, then refuse any field left unread.
+/// How deep layouts may nest inside one another before the wire is refused.
+const MAX_LAYOUT_DEPTH: usize = 16;
+
+/// One top-level element.
 fn element(value: Value) -> Result<Element, String> {
+    element_at(value, 0)
+}
+
+/// One element, `depth` layouts deep: pull `kind`, decode its reified state, then refuse any field
+/// left unread.
+fn element_at(value: Value, depth: usize) -> Result<Element, String> {
     let Value::Object(mut fields) = value else {
         return Err("each render element must be an object".to_string());
     };
@@ -134,6 +144,18 @@ fn element(value: Value) -> Result<Element, String> {
             nodes: tree_nodes(take(&mut fields, "nodes")?)?,
             cursor: count(take(&mut fields, "cursor")?, "cursor")?,
         },
+        "layout" => {
+            if depth >= MAX_LAYOUT_DEPTH {
+                return Err(format!(
+                    "render layouts nest deeper than {MAX_LAYOUT_DEPTH}"
+                ));
+            }
+            Element::Layout {
+                direction: direction(take(&mut fields, "direction")?)?,
+                gap: count(take(&mut fields, "gap")?, "gap")?,
+                children: layout_children(take(&mut fields, "children")?, depth + 1)?,
+            }
+        }
         other => return Err(format!("unknown render element kind: {other}")),
     };
 
@@ -169,6 +191,55 @@ fn text(value: Value) -> Result<Text, String> {
     } else {
         Text::new(body)
     })
+}
+
+fn direction(value: Value) -> Result<Direction, String> {
+    match value.as_str() {
+        Some("row") => Ok(Direction::Row),
+        Some("column") => Ok(Direction::Column),
+        _ => Err("render layout direction must be \"row\" or \"column\"".to_string()),
+    }
+}
+
+/// A layout's children: each `{size: {grow: n} | {fixed: n}, element}`.
+fn layout_children(value: Value, depth: usize) -> Result<Vec<(Size, Element)>, String> {
+    array(value, "children")?
+        .into_iter()
+        .map(|child| {
+            let Value::Object(mut fields) = child else {
+                return Err("render layout child must be an object".to_string());
+            };
+            let size = size(take(&mut fields, "size")?)?;
+            let element = element_at(take(&mut fields, "element")?, depth)?;
+            finish(fields)?;
+
+            Ok((size, element))
+        })
+        .collect()
+}
+
+fn size(value: Value) -> Result<Size, String> {
+    let Value::Object(mut fields) = value else {
+        return Err("render layout size must be an object".to_string());
+    };
+    let size = match (fields.remove("grow"), fields.remove("fixed")) {
+        (Some(share), None) => Size::Grow(extent(share, "grow")?),
+        (None, Some(extent_value)) => Size::Fixed(extent(extent_value, "fixed")?),
+        _ => {
+            return Err(
+                "render layout size must be exactly one of {\"grow\": n} or {\"fixed\": n}"
+                    .to_string(),
+            );
+        }
+    };
+    finish(fields)?;
+
+    Ok(size)
+}
+
+fn extent(value: Value, field: &str) -> Result<u16, String> {
+    u16::try_from(count(value, field)?)
+        .map_err(|_| format!("render layout {field} must be at most {}", u16::MAX))
 }
 
 fn span(value: Value) -> Result<(String, Role), String> {
@@ -492,5 +563,60 @@ mod tests {
         let empty =
             decode_str(r#"{"v":3,"elements":[{"kind":"child","text":{"spans":[]}}]}"#).unwrap_err();
         assert!(empty.contains("must not be empty"), "{empty}");
+    }
+
+    #[test]
+    fn decodes_a_nested_layout() {
+        let elements = decode_str(
+            r#"{"v":3,"elements":[{"kind":"layout","direction":"column","gap":1,"children":[
+                {"size":{"fixed":2},"element":{"kind":"layout","direction":"row","gap":0,"children":[
+                    {"size":{"grow":1},"element":{"kind":"child","text":{"text":"a","muted":false}}}
+                ]}},
+                {"size":{"grow":3},"element":{"kind":"child","text":{"text":"b","muted":false}}}
+            ]}]}"#,
+        )
+        .unwrap();
+        let Element::Layout {
+            direction: Direction::Column,
+            gap: 1,
+            children,
+        } = &elements[0]
+        else {
+            panic!("a column layout");
+        };
+
+        assert_eq!(children[0].0, Size::Fixed(2));
+        assert!(matches!(
+            children[0].1,
+            Element::Layout {
+                direction: Direction::Row,
+                ..
+            }
+        ));
+        assert_eq!(children[1].0, Size::Grow(3));
+    }
+
+    #[test]
+    fn refuses_layouts_nested_past_the_cap_and_bad_sizes() {
+        let mut nested = r#"{"kind":"child","text":{"text":"x","muted":false}}"#.to_string();
+        for _ in 0..=MAX_LAYOUT_DEPTH {
+            nested = format!(
+                r#"{{"kind":"layout","direction":"row","gap":0,"children":[{{"size":{{"grow":1}},"element":{nested}}}]}}"#
+            );
+        }
+        let deep = decode_str(&format!(r#"{{"v":3,"elements":[{nested}]}}"#)).unwrap_err();
+        assert!(deep.contains("nest deeper than 16"), "{deep}");
+
+        let both = decode_str(
+            r#"{"v":3,"elements":[{"kind":"layout","direction":"row","gap":0,"children":[{"size":{"grow":1,"fixed":2},"element":{"kind":"child","text":{"text":"x","muted":false}}}]}]}"#,
+        )
+        .unwrap_err();
+        assert!(both.contains("exactly one of"), "{both}");
+
+        let huge = decode_str(
+            r#"{"v":3,"elements":[{"kind":"layout","direction":"row","gap":0,"children":[{"size":{"fixed":70000},"element":{"kind":"child","text":{"text":"x","muted":false}}}]}]}"#,
+        )
+        .unwrap_err();
+        assert!(huge.contains("at most 65535"), "{huge}");
     }
 }

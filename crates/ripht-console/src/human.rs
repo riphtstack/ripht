@@ -227,7 +227,7 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
         .map(|(element, piece)| {
             piece
                 .as_deref()
-                .map_or_else(|| listed_lines(element), lines)
+                .map_or_else(|| listed_lines(element, viewport), lines)
         })
         .collect();
 
@@ -258,14 +258,17 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
     clip(framed, height, viewport)
 }
 
-/// The lines a windowed list takes when drawn whole: a choice list's header and items, or a tree's
-/// nodes.
-fn listed_lines(element: &Element) -> usize {
+/// The lines a windowed element takes when drawn whole: a choice list's header and items, a tree's
+/// nodes, or whatever a layout draws with no height limit.
+fn listed_lines(element: &Element, viewport: Viewport) -> usize {
     match element {
         Element::ChoiceList { items, .. } | Element::MultiChoiceList { items, .. } => {
             1 + items.len()
         }
         Element::Tree { nodes, .. } => nodes.len(),
+        Element::Layout { .. } => whole(std::slice::from_ref(element), viewport)
+            .lines()
+            .count(),
         _ => 0,
     }
 }
@@ -274,7 +277,10 @@ fn listed_lines(element: &Element) -> usize {
 fn windowed(element: &Element) -> bool {
     matches!(
         element,
-        Element::ChoiceList { .. } | Element::MultiChoiceList { .. } | Element::Tree { .. }
+        Element::ChoiceList { .. }
+            | Element::MultiChoiceList { .. }
+            | Element::Tree { .. }
+            | Element::Layout { .. }
     )
 }
 
@@ -386,6 +392,11 @@ fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
         Element::Tree { nodes, cursor } => {
             crate::widget::render_tree(out, nodes, *cursor, viewport);
         }
+        Element::Layout {
+            direction,
+            gap,
+            children,
+        } => crate::layout::render(out, *direction, *gap, children, viewport),
     }
 }
 

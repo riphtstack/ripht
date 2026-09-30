@@ -341,6 +341,25 @@ $cases = [
             );
         },
     ],
+    'layout_holds_its_cells_through_a_resize' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'steps' => [['FULL-WIDTH-ROW', str_repeat("\x1b[B", 10)]],
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $check(($r['active'] ?? null) === 10, 'layout_holds_its_cells_through_a_resize: ten Downs reach the list in its pane');
+            $visible = static fn (string $line): string => (string) preg_replace('/\x1b\[[0-9;?]*[A-Za-z]/', '', $line);
+            $pieces = explode("\x1b[J", $output);
+            $last = (string) end($pieces);
+            $lines = array_filter(array_map($visible, explode("\n", str_replace("\r", '', $last))), static fn (string $l): bool => trim($l) !== '');
+            $check($lines !== [] && max(array_map('mb_strwidth', $lines)) <= 60, 'layout_holds_its_cells_through_a_resize: every line of the re-laid-out frame fits 60 columns');
+            $facts = array_values(array_filter($lines, static fn (string $l): bool => str_contains($l, 'FACT-VALUE')));
+            // At 60 columns the facts pane starts at 60 - 24 = 36.
+            $check($facts !== [] && mb_strpos($facts[0], 'queue') >= 36, 'layout_holds_its_cells_through_a_resize: the facts pane moves to its new column');
+            $check(str_contains($last, 'item-10'), 'layout_holds_its_cells_through_a_resize: the list keeps its active item after the resize');
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,
