@@ -5,6 +5,7 @@ declare(strict_types=1);
 use Ripht\App;
 use Ripht\Boot;
 use Ripht\Fixtures\Boom;
+use Ripht\Fixtures\EchoesFloat;
 use Ripht\Fixtures\ReturnsSample;
 use Ripht\Registry;
 
@@ -15,6 +16,7 @@ use Ripht\Registry;
  */
 $registry = new Registry();
 $registry->declare(ReturnsSample::class);
+$registry->declare(EchoesFloat::class);
 $registry->declare(Boom::class);
 
 return new App(

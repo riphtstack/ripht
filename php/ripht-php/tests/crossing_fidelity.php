@@ -12,6 +12,9 @@ declare(strict_types=1);
  * `JsonSerializable`, a closure inside an array (JSON carries it as an empty object), a
  * value JSON cannot carry at all (`INF` inside an array), and a throw.
  *
+ * Floats keep their type across both crossings: `2.0` returns as float `2.0` and `-0.0` as
+ * float `-0.0`, and a float field of the work (`2.0`, `-0.0`) reaches the far unit intact.
+ *
  * The deterministic refusals stay as they were: a unit the app does not declare is
  * `Refused(undeclared)`, and an app the Runtime does not declare is `Refused(unknown_app)`.
  *
@@ -28,6 +31,7 @@ use Ripht\Contract\Context;
 use Ripht\Contract\Runnable;
 use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\Boom;
+use Ripht\Fixtures\EchoesFloat;
 use Ripht\Fixtures\ReturnsSample;
 use Ripht\Outcome\Completed;
 use Ripht\Outcome\HostFault;
@@ -53,6 +57,8 @@ $units = [
     'closure' => new ReturnsSample('closure'),
     'infinite' => new ReturnsSample('infinite'),
     'threw' => new Boom('fidelity-boom'),
+    'float_field' => new EchoesFloat(2.0),
+    'negative_zero_field' => new EchoesFloat(-0.0),
 ];
 
 /**
@@ -107,6 +113,8 @@ $expected = [
     'closure' => Completed::class,
     'infinite' => HostFault::class,
     'threw' => Threw::class,
+    'float_field' => Completed::class,
+    'negative_zero_field' => Completed::class,
 ];
 foreach ($outcomes as $mode => $byUnit) {
     foreach ($expected as $name => $class) {
@@ -131,6 +139,17 @@ foreach ($outcomes as $mode => $byUnit) {
             && $nested->value === ['outer' => ['point' => ['x' => 1, 'y' => 2], 'list' => [1, 2.5, 'three']]],
         "{$mode}: a nested JsonSerializable crosses back as its serialized array",
     );
+    foreach (['float', 'float_field'] as $name) {
+        $float = $byUnit[$name];
+        $assert($float instanceof Completed && $float->value === 2.0, "{$mode} {$name}: 2.0 crosses as float 2.0");
+    }
+    foreach (['negative_zero', 'negative_zero_field'] as $name) {
+        $zero = $byUnit[$name];
+        $assert(
+            $zero instanceof Completed && $zero->value === -0.0 && fdiv(1, $zero->value) === -INF,
+            "{$mode} {$name}: -0.0 crosses as float -0.0, sign kept",
+        );
+    }
     $threw = $byUnit['threw'];
     $assert(
         $threw instanceof Threw && $threw->class === 'RuntimeException' && $threw->message === 'fidelity-boom',

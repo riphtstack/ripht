@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.14
+# ripht-php SURFACE contract — v1.15
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -406,6 +406,11 @@ the honest home for running a PHP unit off the carrier:
 - A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
   scalar/array), same as its ctor Args — a non-projectable object return can't cross (a spawned child
   replies `HostFault('return_not_wire_safe')`).
+- **Floats keep their type across a crossing** (v1.15). The init and reply bodies are encoded with
+  `JSON_PRESERVE_ZERO_FRACTION`: a unit returning `2.0` or `-0.0` gets back float `2.0` / `-0.0`, not
+  int `2` / `0`, and a work's float field `-0.0` reaches the far unit as `-0.0` (its fingerprint was
+  minted over that float, so an int `0` would refuse as `fingerprint_invalid`). `ProcessCodec::PROTOCOL`
+  is unchanged: the decoder reads bodies with and without the fraction alike.
 - ~~**Deterministic in-process crossing.** Under a deterministic `Runtime`, `runProcess` runs the same
   logical crossing on the current scheduler as a coroutine — project → v7 codec round-trip → fingerprint
   verify → Registry allowlist → comproot-built far `Env` → run — through the shared `Runtime\ForkCore`

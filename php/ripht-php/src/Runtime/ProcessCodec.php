@@ -46,6 +46,9 @@ final class ProcessCodec
      * writes the result over the socket; the deterministic in-process path
      * ({@see Context::crossInProcess}) round-trips it through {@see Frame}.
      *
+     * Floats keep their type, so a float field of a wire such as `-0.0` decodes far-side
+     * to the same float the fingerprint was minted over, never to the integer `0`.
+     *
      * `app` is carried for diagnostics; the child boots from `boot_path` alone. `secret_keys`
      * is redaction metadata for the child's egress and is never part of the `Boot`.
      *
@@ -66,10 +69,14 @@ final class ProcessCodec
             'secret_keys' => $entry->secretKeys,
             'runnable_wire' => $runnableWire,
             'crossed_wire' => $crossedWires,
-        ], JSON_THROW_ON_ERROR);
+        ], JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
     }
 
-    /** Project a settled `Completion` to a versioned reply body (child side). */
+    /**
+     * Project a settled `Completion` to a versioned reply body (child side). Floats keep
+     * their type: `2.0` encodes as `2.0` and `-0.0` as `-0.0`, never as the integers `2`
+     * and `0`.
+     */
     public static function encodeCompletion(Completion $completion): string
     {
         $payload = match (true) {
@@ -91,12 +98,12 @@ final class ProcessCodec
         $payload['protocol'] = self::PROTOCOL;
 
         try {
-            return json_encode($payload, JSON_THROW_ON_ERROR);
+            return json_encode($payload, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
         } catch (\JsonException) {
             /** A non-wire-safe return value can't cross back — surface as HostFault. */
             return json_encode(
                 ['protocol' => self::PROTOCOL, 'kind' => 'hostfault', 'reason' => 'return_not_wire_safe'],
-                JSON_THROW_ON_ERROR,
+                JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION,
             );
         }
     }
