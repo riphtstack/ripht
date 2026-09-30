@@ -19,14 +19,18 @@ pub const CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV: &str = "CARGO_FEATURE_CONSUMER_
 
 /// Returns preprocessor definitions required by the SAPI shim on a target OS.
 ///
-/// Every entry is a bare define. The same list reaches bindgen as `-D` flags,
-/// so the shim and the layout validation read the headers identically.
+/// Every entry is a define as the compiler receives it (`NAME` or `NAME=value`).
+/// The same list reaches bindgen as `-D` flags, so the shim and the layout
+/// validation read the headers identically.
 ///
-/// On Windows, php-src passes `ZEND_WIN32`/`PHP_WIN32` as compiler flags rather
-/// than defining them in a header, and the `*_EXPORTS` defines turn `PHPAPI`,
-/// `ZEND_API`, `SAPI_API` and `TSRM_API` from `dllimport` into plain
-/// declarations — the prefix is one static `php8embed.lib`, with no DLL to
-/// import from.
+/// On Windows, php-src passes these as compiler flags rather than defining them
+/// in a header (`win32/build/confutils.js`): `ZEND_WIN32`/`PHP_WIN32`, the
+/// release-build `NDEBUG` and `ZEND_DEBUG=0`, and
+/// `ENABLE_INTSAFE_SIGNED_FUNCTIONS`, which exposes the `<intsafe.h>`
+/// `LongLongAdd`/`LongLongSub` that `zend_operators.h` calls. The `*_EXPORTS`
+/// defines turn `PHPAPI`, `ZEND_API`, `SAPI_API` and `TSRM_API` from
+/// `dllimport` into plain declarations — the prefix is one static
+/// `php8embed.lib`, with no DLL to import from.
 pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
     match target_os {
         "linux" => &["_GNU_SOURCE"],
@@ -42,6 +46,9 @@ pub fn sapi_shim_defines(target_os: &str) -> &'static [&'static str] {
             "LIBZEND_EXPORTS",
             "SAPI_EXPORTS",
             "TSRM_EXPORTS",
+            "NDEBUG",
+            "ZEND_DEBUG=0",
+            "ENABLE_INTSAFE_SIGNED_FUNCTIONS",
         ],
         _ => &[],
     }

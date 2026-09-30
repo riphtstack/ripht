@@ -1417,6 +1417,9 @@ fn windows_sapi_shim_defines_select_the_static_php_api() {
             "LIBZEND_EXPORTS",
             "SAPI_EXPORTS",
             "TSRM_EXPORTS",
+            "NDEBUG",
+            "ZEND_DEBUG=0",
+            "ENABLE_INTSAFE_SIGNED_FUNCTIONS",
         ]
     );
 }

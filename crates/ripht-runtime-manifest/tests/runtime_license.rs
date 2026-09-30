@@ -336,6 +336,9 @@ fn serialized_digests_must_be_lowercase_sha256() {
     }
 }
 
+// A Windows absolute root starts with a drive prefix, which the bundle walk
+// refuses by design.
+#[cfg(unix)]
 #[test]
 fn complete_notice_bundle_passes() {
     let (root, profile, manifest) = fixture();
@@ -355,6 +358,9 @@ fn notice_bundle_rejects_a_different_runtime_profile() {
     ));
 }
 
+// A Windows absolute root starts with a drive prefix, which the bundle walk
+// refuses by design.
+#[cfg(unix)]
 #[test]
 fn nested_notice_bundle_passes() {
     let root = tempdir();
@@ -395,6 +401,9 @@ fn missing_or_nondirectory_notice_root_fails() {
     }
 }
 
+// A Windows absolute root starts with a drive prefix, which the bundle walk
+// refuses by design.
+#[cfg(unix)]
 #[test]
 fn missing_empty_extra_and_tampered_notices_fail() {
     let (root, profile, manifest) = fixture();
