@@ -1,14 +1,15 @@
 //! Descriptor ownership under the SAPI name used by the serving host.
 //!
 //! `php_stream_url_wrap_php` gives the embed SAPI duplicates of descriptors
-//! 0, 1, and 2 for the request constants. Swoole's request-shutdown function
-//! then marks `STDOUT` and `STDERR` with `PHP_STREAM_FLAG_NO_CLOSE`
-//! (`ext/swoole/ext-src/php_swoole.cc`, `PHP_RSHUTDOWN_FUNCTION(swoole)`).
-//! Without a stream-local ownership rule, Zend releases the three resources
-//! but preserves those two handles, leaking two descriptors per invocation.
+//! 0, 1, and 2 for the request constants. An extension's request-shutdown
+//! function may then mark `STDOUT` and `STDERR` with `PHP_STREAM_FLAG_NO_CLOSE`
+//! (Swoole does, in `PHP_RSHUTDOWN_FUNCTION(swoole)`). Without a stream-local
+//! ownership rule, Zend releases the three resources but preserves those two
+//! handles, leaking two descriptors per invocation.
 //!
 //! This guard lives in one test binary and one test because configuration
-//! is process-global and Swoole does not support changing carrier threads.
+//! is process-global (and a Swoole build does not support changing carrier
+//! threads).
 
 #![cfg(unix)]
 

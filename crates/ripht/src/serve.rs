@@ -240,7 +240,7 @@ pub fn run_application_worker_with(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ApplicationWorkerError> {
     let function_tracing = take_worker_markers();
-    // Explicit: Swoole gates its runtime on this SAPI name, so a new default must not reach it.
+    // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
     let config = ripht_php_sapi::SapiConfig::new()
         .sapi_name("embed")
         .function_tracing(function_tracing);
@@ -342,7 +342,7 @@ pub fn run_application_worker_in(
             php_extensions,
         )?;
 
-        // Explicit: Swoole gates its runtime on this SAPI name, so a new default must not reach it.
+        // Explicit: a Swoole build gates its runtime on this SAPI name, so a new default must not reach it.
         process.start(
             ripht_php_sapi::SapiConfig::new()
                 .sapi_name("embed")

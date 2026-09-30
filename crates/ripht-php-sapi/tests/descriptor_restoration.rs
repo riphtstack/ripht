@@ -9,7 +9,8 @@
 //! correct there: under the `cli` SAPI name the wrapper hands back
 //! `STDIN_FILENO`/`STDOUT_FILENO`/`STDERR_FILENO` themselves, so closing the
 //! stream would close the process's own standard streams. Under every other
-//! name — ours is `embed`, because Swoole requires one of its four — the
+//! name — ours is `embed`, the SAPI Ripht is, and one of the four a Swoole
+//! build requires — the
 //! wrapper returns a `dup`, and that flag would keep the duplicate from ever
 //! being released.
 //!

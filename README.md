@@ -526,8 +526,8 @@ platform link-plan source:
 
 macOS can derive the schema-5 link plan from `bin/php-config`. Linux requires
 the staged `lib/ripht-link-plan.json`. The contract also checks the required
-headers, archive digests, target identity, compiled JIT support, and the Swoole
-static extension.
+headers, archive digests, target identity, compiled JIT support, and, for a
+Swoole build, the Swoole static extension.
 
 The `build` feature defines provider-neutral recipes and immutable build locks.
 `ripht::advanced::build` runs the reviewed Static PHP CLI provider, validates its
