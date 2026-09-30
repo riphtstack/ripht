@@ -8,8 +8,9 @@ use Ripht\Outcome\Refused;
 
 /**
  * A boot the root cannot perform: a boot file that is missing, returns no `App`, throws,
- * or loads itself, and an `Apps` declaration that breaks its naming rules. `reason` is the
- * same token a far-side `Refused` carries for the boot-file cases.
+ * or loads itself, an `AppEntry` config that is not wire-safe data, and an `Apps`
+ * declaration that breaks its naming rules. `reason` is the same token a far-side
+ * `Refused` carries for the boot-file cases.
  */
 final class BootRefused extends \RuntimeException
 {
@@ -39,6 +40,12 @@ final class BootRefused extends \RuntimeException
     public static function reentered(string $path): self
     {
         return new self('boot_reentered', $path, "boot file loaded itself while it was evaluated: {$path}");
+    }
+
+    /** The message names the path only: a config value may be a secret and never enters it. */
+    public static function configNotData(string $path): self
+    {
+        return new self('config_not_data', $path, "app config is not wire-safe data: {$path}");
     }
 
     public static function appNameInvalid(string $name): self

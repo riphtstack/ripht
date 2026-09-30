@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.16
+# ripht-php SURFACE contract — v1.17
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -471,7 +471,8 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
 - **`Ripht\AppEntry`** (`final readonly`) — `path` (the boot file, `realpath`'d at construction),
   `array $config` (that app's config slice) and `list<string> $secretKeys` (that app's redaction manifest).
   A crossing carries this slice and nothing from any other app, so an `indexer` child cannot see `main`'s
-  config.
+  config. The config must be [wire-safe data](#wire-safe-return) (v1.17); anything else throws
+  `BootRefused(config_not_data)` at construction, whose message names the resolved path and no config value.
 - **Evaluated at most once per process.** `Runtime\BootFile::load(string $path, Boot $boot): App|Refused`
   (internal) caches by real path, so two spellings of one file share one evaluation, and it keeps the
   outcome whatever it was. That holds for the root boot, every in-process crossing, a second Runtime, and
@@ -488,7 +489,8 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
   itself while evaluating). Parent side: `unknown_app` (no declared app by that name, or no apps at all),
   checked before any other check or spawn. At the root, the same boot failures throw
   **`Ripht\BootRefused`** (a `RuntimeException`; `reason`, `path`), as do an `AppEntry` for a missing file
-  (`boot_missing`), a bad app name (`app_name_invalid`), and an `Apps` without `main` (`app_main_missing`).
+  (`boot_missing`) or with a config that is not wire-safe data (`config_not_data`), a bad app name
+  (`app_name_invalid`), and an `Apps` without `main` (`app_main_missing`).
 - **`Registry::manifest(): array<class-string, list<string>>`** — the declared classes and their granted
   capability tokens, sorted; two registries that allow the same things compare equal.
 - **No leak, and what enforces it.** Parent heap → child: structural (a crossing is a fresh process that

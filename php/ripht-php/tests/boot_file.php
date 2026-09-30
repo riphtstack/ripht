@@ -15,8 +15,10 @@ declare(strict_types=1);
  *  - INIT FRAME: exactly `protocol`, `app`, `boot_path`, `config_snapshot`, `secret_keys`,
  *    `runnable_wire`, `crossed_wire`; no class name crosses outside the wires.
  *  - REFUSALS: far-side boot failures are `Refused` values (`boot_missing`, `boot_invalid`,
- *    `boot_failed`, `boot_reentered`, class `''`); a root boot failure throws `BootRefused`;
- *    a crossing into an undeclared app is refused parent-side (`unknown_app`).
+ *    `boot_failed`, `boot_reentered`, class `''`); a root boot failure throws `BootRefused`,
+ *    as does an `AppEntry` whose config is not wire-safe data (`config_not_data`, naming
+ *    the path and no config value); a crossing into an undeclared app is refused
+ *    parent-side (`unknown_app`).
  *  - ISOLATION: a crossing into `indexer` sees `indexer`'s slice, never `main`'s, and a
  *    unit only `main` declares is refused in `indexer`.
  *  - REPRODUCIBILITY: `Testing\Apps::assertReproducible` passes for a wrapper boot file and
@@ -35,8 +37,10 @@ use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
 use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\BootLog;
+use Ripht\Fixtures\Heat;
 use Ripht\Fixtures\LocalOnly;
 use Ripht\Fixtures\NeedsMultiplier;
+use Ripht\Fixtures\Point;
 use Ripht\Fixtures\ReportsBootLog;
 use Ripht\Fixtures\ReportsConfig;
 use Ripht\Outcome\Completed;
@@ -222,6 +226,55 @@ $badName = $rootError(static fn (): Apps => new Apps(...['Main' => new AppEntry(
 $assert($badName?->reason === 'app_name_invalid', 'an app name outside the extension-name grammar throws BootRefused(app_name_invalid)');
 $noMain = $rootError(static fn (): Apps => new Apps(indexer: new AppEntry("{$boot}/indexer.php")));
 $assert($noMain?->reason === 'app_main_missing', 'an Apps without main throws BootRefused(app_main_missing)');
+
+/**
+ * 5b) CONFIG IS DATA: an AppEntry whose config is not wire-safe data throws
+ *     BootRefused(config_not_data) at construction, naming the resolved path and never a
+ *     config value; a config of data constructs.
+ */
+$secret = 'tok-9f3c-secret';
+$closureHolder = new \stdClass();
+$closureHolder->token = $secret;
+$closureHolder->hook = static fn (): string => 'hook';
+$plainObject = new class ($secret) {
+    public function __construct(
+        public string $token,
+    ) {}
+};
+$refusedConfigs = [
+    'a closure' => ['token' => $secret, 'hook' => static fn (): string => 'hook'],
+    'a closure nested in an array' => ['token' => $secret, 'deep' => ['hooks' => [static fn (): int => 1]]],
+    'a plain object' => ['token' => $secret, 'object' => $plainObject],
+    'INF' => ['token' => $secret, 'limit' => INF],
+    'a stdClass holding a closure' => ['holder' => $closureHolder],
+];
+foreach ($refusedConfigs as $label => $config) {
+    $refused = $rootError(static fn (): AppEntry => new AppEntry("{$boot}/counted.php", config: $config));
+    $assert($refused?->reason === 'config_not_data', "a config holding {$label} throws BootRefused(config_not_data)");
+    $assert(
+        $refused?->path === realpath("{$boot}/counted.php"),
+        "the config_not_data refusal for {$label} names the resolved boot path",
+    );
+    $assert(
+        $refused !== null && !str_contains($refused->getMessage(), $secret),
+        "the config_not_data message for {$label} carries no config value",
+    );
+}
+
+$scalars = new \stdClass();
+$scalars->host = 'db.local';
+$scalars->port = 5432;
+$acceptedConfigs = [
+    'scalars' => ['name' => 'svc', 'port' => 8080, 'ratio' => 0.5, 'debug' => false, 'none' => null],
+    'nested arrays' => ['db' => ['primary' => ['host' => 'a', 'ports' => [1, 2]]]],
+    'a backed enum' => ['heat' => Heat::Hot],
+    'a JsonSerializable of data' => ['origin' => new Point(1, 2)],
+    'a stdClass of scalars' => ['conn' => $scalars],
+];
+foreach ($acceptedConfigs as $label => $config) {
+    $built = $rootError(static fn (): AppEntry => new AppEntry("{$boot}/counted.php", config: $config));
+    $assert($built === null, "a config of {$label} constructs" . ($built ? ': ' . $built->getMessage() : ''));
+}
 
 /** 6) runProcess without apps, or into an undeclared app, refuses parent-side. */
 foreach (['deterministic' => true, 'real' => false] as $mode => $deterministic) {
