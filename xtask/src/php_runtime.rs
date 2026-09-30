@@ -8,10 +8,20 @@
 //! Each binary is built by its own `cargo build -p <package>` so features never unify across the
 //! three packages: the `ripht` placed in `php/` is exactly the `ripht` a user installs. The
 //! caller's environment reaches Cargo untouched, including `CARGO_TARGET_DIR` and offline mode.
+//!
+//! `--php-version <VERSION>` builds a second `ripht` for an application that needs another PHP
+//! version. It builds `ripht` alone, sets `RIPHT_PHP_VERSION` so the SAPI build selects that
+//! version's prefix, and installs one file, `php/ripht-php/bin/ripht<VERSION without the dot>`
+//! (`8.6` installs `bin/ripht86`). Cargo builds it in `<target dir>/php-<VERSION>`, where the
+//! target dir is the caller's `CARGO_TARGET_DIR` or the workspace `target`: one target dir per
+//! prefix, so the two builds never overwrite each other's SAPI artifacts. The accepted versions
+//! are the SAPI build's `RIPHT_PHP_VERSION` values. The flag refuses to run when the caller sets
+//! `RIPHT_PHP_SAPI_PREFIX`, because an explicit prefix wins over the version selector and the
+//! installed binary would carry whatever PHP that prefix holds under a name that claims another.
 
 use std::{
     env,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -19,6 +29,9 @@ use std::{
 
 use cargo_metadata::{MetadataCommand, TargetKind};
 use clap::Args;
+use ripht_runtime_manifest::{
+    PHP_PREFIX_ENV, PHP_VERSION_ENV, PHP_VERSION_SELECTORS, PhpVersionSelectionError,
+};
 
 use crate::{DynResult, find_executable};
 
@@ -30,6 +43,49 @@ pub(crate) struct PhpRuntime {
     /// Build the binaries with the release profile.
     #[arg(long)]
     release: bool,
+    /// Build only `ripht`, linked against the prefix this PHP version selects, and install it as
+    /// `php/ripht-php/bin/ripht<VERSION without the dot>`.
+    #[arg(long, value_name = "VERSION")]
+    php_version: Option<String>,
+}
+
+/// The PHP version one versioned run links `ripht` against, and where Cargo builds it.
+#[derive(Debug)]
+struct VersionedBuild {
+    version: &'static str,
+    target_dir: PathBuf,
+}
+
+/// Validates a requested version against the caller's environment before anything is built.
+fn versioned_build(
+    workspace: &Path,
+    requested: &str,
+    explicit_prefix: Option<&OsStr>,
+    caller_target_dir: Option<&Path>,
+) -> DynResult<VersionedBuild> {
+    if let Some(prefix) = explicit_prefix {
+        return Err(io::Error::other(format!(
+            "php-runtime: --php-version {requested} refuses {PHP_PREFIX_ENV}={}: an explicit \
+             prefix wins over {PHP_VERSION_ENV}, so the installed binary would link that prefix's \
+             PHP under a name that claims {requested}; unset {PHP_PREFIX_ENV} to build it",
+            prefix.display()
+        ))
+        .into());
+    }
+
+    let Some(version) = PHP_VERSION_SELECTORS
+        .into_iter()
+        .find(|selector| *selector == requested)
+    else {
+        let unsupported = PhpVersionSelectionError::Unsupported(requested.to_string());
+        return Err(io::Error::other(format!("php-runtime: --php-version: {unsupported}")).into());
+    };
+
+    let target_root = caller_target_dir.map_or_else(|| workspace.join("target"), Path::to_path_buf);
+    Ok(VersionedBuild {
+        version,
+        target_dir: target_root.join(format!("php-{version}")),
+    })
 }
 
 /// One workspace binary the PHP packages execute.
@@ -66,13 +122,32 @@ struct Install {
 
 pub(crate) fn run(args: PhpRuntime) -> DynResult<()> {
     let workspace = crate::workspace_root()?;
-    let executables = RuntimeExecutables {
-        ripht: build(&workspace, &RIPHT, args.release)?,
-        test_host: build(&workspace, &TEST_HOST, args.release)?,
-        console_render: build(&workspace, &CONSOLE_RENDER, args.release)?,
+    let written = match args.php_version.as_deref() {
+        Some(requested) => {
+            let versioned = versioned_build(
+                &workspace,
+                requested,
+                env::var_os(PHP_PREFIX_ENV).as_deref(),
+                env::var_os("CARGO_TARGET_DIR").as_deref().map(Path::new),
+            )?;
+            let ripht = build(&workspace, &RIPHT, args.release, Some(&versioned))?;
+            write_all(versioned_install_plan(
+                &workspace,
+                &ripht,
+                versioned.version,
+            ))?
+        }
+        None => {
+            let executables = RuntimeExecutables {
+                ripht: build(&workspace, &RIPHT, args.release, None)?,
+                test_host: build(&workspace, &TEST_HOST, args.release, None)?,
+                console_render: build(&workspace, &CONSOLE_RENDER, args.release, None)?,
+            };
+            install_all(&workspace, &executables)?
+        }
     };
 
-    for destination in install_all(&workspace, &executables)? {
+    for destination in written {
         println!("{}", destination.display());
     }
     Ok(())
@@ -80,8 +155,13 @@ pub(crate) fn run(args: PhpRuntime) -> DynResult<()> {
 
 /// Writes every planned file and returns the destinations in the order written.
 fn install_all(workspace: &Path, executables: &RuntimeExecutables) -> DynResult<Vec<PathBuf>> {
+    write_all(install_plan(workspace, executables))
+}
+
+/// Copies each install in order and returns the destinations written.
+fn write_all(plan: impl IntoIterator<Item = Install>) -> DynResult<Vec<PathBuf>> {
     let mut written = Vec::new();
-    for install in install_plan(workspace, executables) {
+    for install in plan {
         copy(&install)?;
         written.push(install.destination);
     }
@@ -115,6 +195,15 @@ fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install;
             console.join("tests/fixtures/session-config.json"),
         ),
     ]
+}
+
+/// The single copy of a versioned run: `ripht` beside the default one, suffixed with the version.
+fn versioned_install_plan(workspace: &Path, ripht: &Path, version: &str) -> [Install; 1] {
+    let name = format!("ripht{}", version.replace('.', ""));
+    [Install {
+        source: ripht.to_path_buf(),
+        destination: workspace.join("php/ripht-php/bin").join(name),
+    }]
 }
 
 /// Writes one planned file, replacing whatever is there.
@@ -153,7 +242,12 @@ fn copy(install: &Install) -> DynResult<()> {
 }
 
 /// Builds one binary alone and returns the executable Cargo reported for it.
-fn build(workspace: &Path, binary: &RuntimeBinary, release: bool) -> DynResult<PathBuf> {
+fn build(
+    workspace: &Path,
+    binary: &RuntimeBinary,
+    release: bool,
+    versioned: Option<&VersionedBuild>,
+) -> DynResult<PathBuf> {
     let package_id = MetadataCommand::new()
         .current_dir(workspace)
         .no_deps()
@@ -169,23 +263,14 @@ fn build(workspace: &Path, binary: &RuntimeBinary, release: bool) -> DynResult<P
             ))
         })?;
 
-    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")));
-    command
-        .current_dir(workspace)
-        .args(["build", "--package", binary.package, "--bin", binary.target])
-        .arg("--message-format=json-render-diagnostics")
-        .stdin(Stdio::null())
-        .stderr(Stdio::inherit());
-    if release {
-        command.arg("--release");
-    }
-
-    let output = command.output().map_err(|error| {
-        io::Error::other(format!(
-            "php-runtime: could not start cargo for {}: {error}",
-            binary.target
-        ))
-    })?;
+    let output = build_command(workspace, binary, release, versioned)
+        .output()
+        .map_err(|error| {
+            io::Error::other(format!(
+                "php-runtime: could not start cargo for {}: {error}",
+                binary.target
+            ))
+        })?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
             "php-runtime: build of {} ({}) failed with {}",
@@ -207,6 +292,35 @@ fn build(workspace: &Path, binary: &RuntimeBinary, release: bool) -> DynResult<P
         ))
         .into()
     })
+}
+
+/// The `cargo build` for one binary. Only a versioned build adds to the caller's environment.
+fn build_command(
+    workspace: &Path,
+    binary: &RuntimeBinary,
+    release: bool,
+    versioned: Option<&VersionedBuild>,
+) -> Command {
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| OsString::from("cargo")));
+    command
+        .current_dir(workspace)
+        .args(["build", "--package", binary.package, "--bin", binary.target])
+        .arg("--message-format=json-render-diagnostics")
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit());
+    if release {
+        command.arg("--release");
+    }
+    if let Some(VersionedBuild {
+        version,
+        target_dir,
+    }) = versioned
+    {
+        command
+            .env(PHP_VERSION_ENV, version)
+            .env("CARGO_TARGET_DIR", target_dir);
+    }
+    command
 }
 
 #[cfg(test)]
@@ -322,5 +436,127 @@ mod tests {
 
         assert!(error.starts_with("php-runtime: copy "), "{error}");
         assert!(error.contains("absent"), "{error}");
+    }
+
+    fn versioned(workspace: &Path) -> VersionedBuild {
+        VersionedBuild {
+            version: "8.6",
+            target_dir: workspace.join("target/php-8.6"),
+        }
+    }
+
+    fn command_env(command: &Command) -> Vec<(&OsStr, Option<&OsStr>)> {
+        command.get_envs().collect()
+    }
+
+    #[test]
+    fn cli_parses_php_version() {
+        let arguments = ["xtask", "php-runtime", "--php-version", "8.6"];
+        let Task::PhpRuntime(args) = Cli::try_parse_from(arguments).unwrap().command else {
+            panic!("unexpected task for {arguments:?}");
+        };
+        assert_eq!(args.php_version.as_deref(), Some("8.6"));
+        assert!(!args.release);
+    }
+
+    #[test]
+    fn versioned_install_plan_is_one_copy_to_the_suffixed_ripht() {
+        let workspace = Path::new("/workspace");
+        let built = workspace.join("target/php-8.6/debug/ripht");
+
+        let plan = versioned_install_plan(workspace, &built, "8.6");
+
+        let [install] = &plan;
+        assert_eq!(install.source, built);
+        assert_eq!(
+            install.destination,
+            workspace.join("php/ripht-php/bin/ripht86")
+        );
+    }
+
+    #[test]
+    fn versioned_build_suffixes_the_caller_target_dir_or_the_workspace_target() {
+        let workspace = Path::new("/workspace");
+
+        let default = versioned_build(workspace, "8.6", None, None).unwrap();
+        let caller =
+            versioned_build(workspace, "8.6", None, Some(Path::new("/elsewhere"))).unwrap();
+
+        assert_eq!(default.version, "8.6");
+        assert_eq!(default.target_dir, workspace.join("target/php-8.6"));
+        assert_eq!(caller.target_dir, Path::new("/elsewhere/php-8.6"));
+    }
+
+    #[test]
+    fn versioned_command_builds_only_ripht_with_the_selector_and_its_own_target_dir() {
+        let workspace = Path::new("/workspace");
+        let versioned = versioned(workspace);
+
+        let command = build_command(workspace, &RIPHT, false, Some(&versioned));
+
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            &args[..5],
+            ["build", "--package", "ripht-cli", "--bin", "ripht"]
+        );
+        let env = command_env(&command);
+        assert!(env.contains(&(OsStr::new(PHP_VERSION_ENV), Some(OsStr::new("8.6")))));
+        assert!(env.contains(&(
+            OsStr::new("CARGO_TARGET_DIR"),
+            Some(workspace.join("target/php-8.6").as_os_str())
+        )));
+        assert_eq!(env.len(), 2, "{env:?}");
+    }
+
+    #[test]
+    fn unversioned_command_passes_the_caller_environment_untouched() {
+        let workspace = Path::new("/workspace");
+
+        let command = build_command(workspace, &TEST_HOST, true, None);
+
+        let args = command.get_args().collect::<Vec<_>>();
+        assert_eq!(
+            args,
+            [
+                "build",
+                "--package",
+                "ripht-php-test-host",
+                "--bin",
+                "test-host",
+                "--message-format=json-render-diagnostics",
+                "--release",
+            ]
+        );
+        assert!(command_env(&command).is_empty());
+    }
+
+    #[test]
+    fn an_explicit_prefix_refuses_the_versioned_build() {
+        let error = versioned_build(
+            Path::new("/workspace"),
+            "8.6",
+            Some(OsStr::new("/opt/php")),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+
+        assert!(
+            error.starts_with("php-runtime: --php-version 8.6 refuses"),
+            "{error}"
+        );
+        assert!(error.contains(PHP_PREFIX_ENV), "{error}");
+        assert!(error.contains("/opt/php"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_version_refuses_the_versioned_build() {
+        let error = versioned_build(Path::new("/workspace"), "8.7", None, None)
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.starts_with("php-runtime: --php-version"), "{error}");
+        assert!(error.contains("RIPHT_PHP_VERSION_UNSUPPORTED"), "{error}");
+        assert!(error.contains("8.5, 8.6"), "{error}");
     }
 }
