@@ -11,9 +11,11 @@ use tempfile::TempDir;
 
 fn tempdir() -> TempDir {
     let root = if cfg!(target_os = "macos") {
-        "/private/tmp"
+        std::path::PathBuf::from("/private/tmp")
+    } else if cfg!(unix) {
+        std::path::PathBuf::from("/tmp")
     } else {
-        "/tmp"
+        std::env::temp_dir()
     };
     tempfile::Builder::new().tempdir_in(root).unwrap()
 }
