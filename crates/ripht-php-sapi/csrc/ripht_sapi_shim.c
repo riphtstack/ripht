@@ -597,12 +597,18 @@ void ripht_sapi_register_cli_file_handles(void) {
      * here.
      *
      * Without the flag the request's resource destructor normally closes each
-     * stream, which closes the duplicate and nothing else. Swoole's RSHUTDOWN
-     * marks stdout and stderr with PHP_STREAM_FLAG_NO_CLOSE. A private resource
-     * registered after both streams clears that flag during Zend's reverse
-     * resource shutdown, immediately before their ordinary destructors run. A
-     * script that calls `fclose(STDOUT)` still closes its own copy; the next
-     * request opens a fresh one.
+     * stream, which closes the duplicate and nothing else. An extension may mark
+     * stdout and stderr with PHP_STREAM_FLAG_NO_CLOSE in its RSHUTDOWN (Swoole
+     * does). A private resource registered after both streams clears that flag
+     * during Zend's reverse resource shutdown, immediately before their ordinary
+     * destructors run. A script that calls `fclose(STDOUT)` still closes its own
+     * copy; the next request opens a fresh one.
+     *
+     * A stream that holds the process descriptor itself (0, 1, or 2, as the
+     * cli and micro paths hand out for the first stream) is marked
+     * PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE instead, so the request's resource
+     * destructor leaves the process descriptor open for the next request and
+     * for the host.
      *
      * Each duplicate is close-on-exec, so a process the script spawns inherits
      * the process's descriptors 0, 1, and 2 and none of the request's copies.
@@ -666,6 +672,12 @@ void ripht_sapi_register_cli_file_handles(void) {
 
     if (in_fd == STDIN_FILENO) {
         stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
+    if (out_fd == STDOUT_FILENO) {
+        stream_out->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
+    }
+    if (err_fd == STDERR_FILENO) {
+        stream_err->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;
     }
 
     (void) ripht_register_stream_constant(
