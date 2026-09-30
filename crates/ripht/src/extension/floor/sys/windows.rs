@@ -14,8 +14,9 @@
 //! error after about 2 s; until then `peer_addr` already names the target, so a
 //! connect's outcome is read from `SO_ERROR` alone.
 //!
-//! Standard streams refuse `unsupported_platform`: [`adopt_std`] mints no handle,
-//! so no call ever receives `std = true`.
+//! A standard-stream handle is the PHP end of a relay pair
+//! ([`windows_std`](super::windows_std)): it reads like any socket, and one
+//! [`send`] on it writes at most one relay chunk.
 
 use std::io::{self, Read, Write};
 use std::mem::MaybeUninit;
@@ -27,7 +28,7 @@ use windows_sys::Win32::Networking::WinSock::{
     POLLERR, POLLHUP, POLLIN, POLLRDNORM, SOCKET, WSAPOLLFD, WSAPoll,
 };
 
-use super::super::protocol::UNSUPPORTED_PLATFORM;
+use super::windows_std;
 
 /// Mints a connected loopback TCP pair, both ends non-inheritable and
 /// `TCP_NODELAY`. Both ends are blocking, except that `first_nonblocking` makes
@@ -124,12 +125,9 @@ pub(crate) fn connect_outcome(socket: &OwnedSocket) -> Result<(), String> {
     }
 }
 
-/// Reads into `buffer` once.
-pub(crate) fn recv(socket: &OwnedSocket, buffer: &mut [u8], std: bool) -> io::Result<usize> {
-    if std {
-        return Err(refused_io());
-    }
-
+/// Reads into `buffer` once. A standard-stream handle is a socket too, so `std`
+/// changes nothing here.
+pub(crate) fn recv(socket: &OwnedSocket, buffer: &mut [u8], _std: bool) -> io::Result<usize> {
     let socket = SockRef::from(socket);
 
     (&*socket).read(buffer)
@@ -137,14 +135,20 @@ pub(crate) fn recv(socket: &OwnedSocket, buffer: &mut [u8], std: bool) -> io::Re
 
 /// Writes `bytes` once; returns the count written. Windows raises no signal on a
 /// write to a closed peer; the write fails instead.
+///
+/// A standard-stream handle (`std`) writes at most one relay chunk per call and
+/// counts what it wrote against its stream. Windows accepts a whole large send
+/// into a small send buffer, so without the cap a large write would never meet
+/// `WouldBlock`.
 pub(crate) fn send(socket: &OwnedSocket, bytes: &[u8], std: bool) -> io::Result<usize> {
-    if std {
-        return Err(refused_io());
+    if !std {
+        return (&*SockRef::from(socket)).write(bytes);
     }
 
-    let socket = SockRef::from(socket);
+    let written = (&*SockRef::from(socket)).write(windows_std::capped(bytes))?;
+    windows_std::accepted(socket, written);
 
-    (&*socket).write(bytes)
+    Ok(written)
 }
 
 /// Half-closes a socket's write side (`SD_SEND`): the peer reads EOF once it
@@ -189,18 +193,6 @@ pub(crate) fn peer_closed(socket: &OwnedSocket) -> bool {
             io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
         ),
     }
-}
-
-/// Refuses `unsupported_platform`: no standard stream is adopted on Windows.
-pub(crate) fn adopt_std(_which: i32) -> Result<OwnedSocket, String> {
-    Err(UNSUPPORTED_PLATFORM.to_string())
-}
-
-/// Nothing to restore: no standard stream is ever adopted.
-pub(crate) fn std_reset() {}
-
-fn refused_io() -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, UNSUPPORTED_PLATFORM)
 }
 
 #[cfg(test)]

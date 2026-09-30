@@ -156,6 +156,14 @@ pub(crate) fn reset() {
     reactor::reset();
 }
 
+/// Waits up to `bound` for the stdout relay to deliver every byte PHP's stdout
+/// handles accepted, so a write to stdout made next lands after them. Gives up
+/// silently when the bound passes, as when the reader of stdout stalls.
+#[cfg(windows)]
+pub(crate) fn stdout_barrier(bound: std::time::Duration) {
+    let _ = sys::std_barrier(1, bound);
+}
+
 /// The serve worker's after-request hook: [`reset`], so no handle a request
 /// opened — including one a PHP fatal abandoned — can be named by the next.
 #[cfg(feature = "serve")]

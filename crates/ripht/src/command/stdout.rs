@@ -20,6 +20,10 @@ use std::io::{self, Write};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const STALL_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long one chunk waits for the stdout relay before it is written anyway.
+#[cfg(all(windows, feature = "native-functions"))]
+const RELAY_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// fd 1, written one whole chunk at a time.
 ///
 /// While a script executes, host code must not write to `std`'s stdout: those
@@ -49,8 +53,13 @@ impl Write for ChunkStdout {
         fd1::write_fully(bytes, STALL_BOUND)
     }
 
+    /// On Windows a PHP stdout handle writes through a relay thread, so the
+    /// chunk first waits for the relay to deliver what it accepted.
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(all(windows, feature = "native-functions"))]
+        crate::extension::floor::stdout_barrier(RELAY_BOUND);
+
         let mut stdout = io::stdout().lock();
 
         stdout.write_all(bytes)?;

@@ -492,6 +492,10 @@ pub fn adopt(fd: OwnedFd) -> Result<u64, String> {
 /// [`sys::std_reset`] (run by [`reset`], and so at every request end and at
 /// shutdown) puts them back. Closing the handle alone does not restore them.
 ///
+/// On Windows the handle is instead one end of a loopback pair whose other end a
+/// relay thread bridges to the stream, so no descriptor flag changes; a `write`
+/// on it takes at most one relay chunk ([`sys::adopt_std`]).
+///
 /// While a std handle is adopted, the whole process sees that descriptor
 /// non-blocking: adopting fd 2 lets Rust panic messages, `eprintln!`, and libc
 /// diagnostics written to fd 2 fail with `EAGAIN` and be dropped under pipe

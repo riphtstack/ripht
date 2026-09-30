@@ -409,7 +409,9 @@ impl PreparedCommand {
     /// fd 1. A non-blocking fd 1 that is full waits for writability and resumes
     /// from the byte it reached; the write fails only when 30 seconds pass
     /// without progress. Elsewhere each chunk is written and flushed through
-    /// `std`'s `Stdout`.
+    /// `std`'s `Stdout`; on Windows with the runtime floor it first waits up to
+    /// 2 seconds for bytes PHP wrote through a stdout handle to be delivered, so
+    /// they land before the chunk.
     ///
     /// A write failure is handled as in [`Self::execute_to_writer`].
     ///
