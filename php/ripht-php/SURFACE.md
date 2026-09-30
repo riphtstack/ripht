@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.20
+# ripht-php SURFACE contract — v1.21
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -553,6 +553,10 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   included; their constructors mark the config (and `AppEntry::$secretKeys`) `#[\SensitiveParameter]`, so a stack
   trace carries a `SensitiveParameterValue`. Limit: `json_encode`, `serialize` and `var_export` ignore
   `__debugInfo`, and a direct property read returns the real config.
+- **Context dumps hide closures** (v1.21). `var_dump` / `print_r` of a `Context` show the `onReap` hooks as a
+  count, `onScopeDerived` / `onTeardownFault` / the progress sink as whether each is set, the parent as its
+  object id, and the scheduler as its class name; no closure (and so no object a closure binds) appears. The
+  carried value and the `Apps` appear as themselves, so their own `__debugInfo` applies.
 - **The resolver is consumer code.** Layering, interpolation, and file loading live in the app
   (`examples/config_resolution.php` is the reference); ripht-php takes only the resolved snapshot.
 

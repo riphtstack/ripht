@@ -119,6 +119,41 @@ final class Context implements ContextContract
         private readonly ?Apps $apps = null,
     ) {}
 
+    /**
+     * What `var_dump` and `print_r` show for a scope. A closure dump prints its bound `$this`
+     * with every property, and a teardown hook or sink is often a closure bound to a module
+     * object that holds secrets, so no closure appears here: the teardown hooks show as a
+     * count and each sink as whether it is installed. The parent shows as its object id only,
+     * because walking it would dump the whole tree and its hooks again. The scheduler shows as
+     * its class name, and the progress sink as whether this scope sets one, since both reach
+     * the scheduler's fibers and every other scope. The carried value (resolved the way
+     * {@see carried} resolves it) and the apps appear as themselves, so their own
+     * `__debugInfo` applies; a carried closure shows as its class name.
+     *
+     * @return array<string, mixed>
+     */
+    public function __debugInfo(): array
+    {
+        $carried = $this->carried();
+
+        return [
+            'parent' => $this->parent === null ? null : spl_object_id($this->parent),
+            'deadlineAt' => $this->deadlineAt,
+            'cancelled' => $this->cancelled,
+            'cancelCause' => $this->cancelCause,
+            'reaped' => $this->reaped,
+            'scopeChildren' => count($this->scopeChildren),
+            'liveChildren' => $this->liveChildren,
+            'reapHooks' => count($this->reapHooks),
+            'onScopeDerived' => $this->onScopeDerived !== null,
+            'onTeardownFault' => $this->onTeardownFault !== null,
+            'progress' => $this->progress !== null,
+            'carried' => $carried instanceof \Closure ? \Closure::class : $carried,
+            'apps' => $this->apps,
+            'scheduler' => $this->scheduler::class,
+        ];
+    }
+
     public function spawn(callable $work): void
     {
         $this->liveChildren++;
