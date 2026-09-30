@@ -37,8 +37,8 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 
 /**
  * 1) runProcess under a deadline that fires mid-work: prompt Cancelled(Deadline),
- *    child killed + reaped. The far-side unit sleeps 3s; the 150ms deadline fires
- *    first, and the parent's cancel-cleanup SIGKILLs and waits the child.
+ *    child killed + reaped. The far-side unit sleeps 6s; the 1s deadline, which leaves
+ *    room for a loaded machine to fork and boot the child, fires first, and the parent's cancel-cleanup SIGKILLs and waits the child.
  */
 $pidFile = tempnam(sys_get_temp_dir(), 'ripht_cancel_cleanup_pid_');
 if ($pidFile === false) {
@@ -49,7 +49,7 @@ $t0 = hrtime(true);
 $results = new Runtime(
     apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/app.php')),
 )->run(static function (Context $c) use ($pidFile): array {
-    return $c->withDeadline(0.15)->parallel([
+    return $c->withDeadline(1.0)->parallel([
         static fn (Context $x): mixed => $x->runProcess(new SlowPidWriter($pidFile)),
     ]);
 });
@@ -61,8 +61,8 @@ $assert(
     'a runProcess whose child outlives the deadline settles Cancelled(Deadline)',
 );
 $assert(
-    $runProcessMs < 1_500.0,
-    "the deadline settled the runProcess promptly (~150ms), not at the 3s far-side sleep (elapsed {$runProcessMs}ms)",
+    $runProcessMs < 3_000.0,
+    "the deadline settled the runProcess promptly (~1s), not at the 6s far-side sleep (elapsed {$runProcessMs}ms)",
 );
 
 $childPid = (int) file_get_contents($pidFile);

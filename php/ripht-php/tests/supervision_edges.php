@@ -130,7 +130,8 @@ $assert(
 
 /**
  * 5) A caller's deadline cancels a `parallelProcess` batch over real forks. Each far-side
- *    unit records its pid and sleeps 3 s; the 0.3 s deadline settles both slots `Cancelled`.
+ *    unit records its pid and sleeps 6 s; the 1 s deadline settles both slots `Cancelled`. The deadline
+ *    leaves room for a loaded machine to fork and boot each child before it is cancelled.
  *    `posix_kill($pid, 0)` fails only once a pid is gone from the process table, which a
  *    zombie is not, so it proves each child was killed AND reaped; `pcntl_waitpid(-1, …,
  *    WNOHANG)` returning `-1` (no children) or `0` (none exited) proves no exited child
@@ -146,7 +147,7 @@ foreach ([0, 1] as $slot) {
     $pidFiles[$slot] = $pidFile;
 }
 $t0 = hrtime(true);
-$deadlined = $crossing(false)->run(static fn (Context $c): array => $c->withDeadline(0.3)->parallelProcess([
+$deadlined = $crossing(false)->run(static fn (Context $c): array => $c->withDeadline(1.0)->parallelProcess([
     new SlowPidWriter($pidFiles[0]),
     new SlowPidWriter($pidFiles[1]),
 ]));
@@ -158,7 +159,7 @@ $assert(
     ),
     'parallel_process_deadline_settles_cancelled: both slots settled Cancelled(Deadline)',
 );
-$assert($elapsedMs < 2_000.0, "parallel_process_deadline_settles_cancelled: bounded by the deadline (elapsed {$elapsedMs}ms)");
+$assert($elapsedMs < 4_000.0, "parallel_process_deadline_settles_cancelled: bounded by the deadline (elapsed {$elapsedMs}ms)");
 foreach ($pidFiles as $slot => $pidFile) {
     $pid = (int) file_get_contents($pidFile);
     unlink($pidFile);
@@ -301,7 +302,7 @@ foreach ([0, 1] as $slot) {
     $windowPidFiles[$slot] = $pidFile;
 }
 $t0 = hrtime(true);
-$windowDeadlined = $crossing(false)->run(static fn (Context $c): array => $c->withDeadline(0.3)->parallelProcess(
+$windowDeadlined = $crossing(false)->run(static fn (Context $c): array => $c->withDeadline(1.0)->parallelProcess(
     [new SlowPidWriter($windowPidFiles[0]), new SlowPidWriter($windowPidFiles[1])],
     maxInFlight: 1,
 ));
@@ -313,7 +314,7 @@ $assert(
     ),
     'parallel_process_max_in_flight_deadline: both slots settled Cancelled(Deadline)',
 );
-$assert($elapsedMs < 2_000.0, "parallel_process_max_in_flight_deadline: bounded by the deadline (elapsed {$elapsedMs}ms)");
+$assert($elapsedMs < 4_000.0, "parallel_process_max_in_flight_deadline: bounded by the deadline (elapsed {$elapsedMs}ms)");
 $firstPid = (int) file_get_contents($windowPidFiles[0]);
 $secondPid = (string) file_get_contents($windowPidFiles[1]);
 array_map(unlink(...), $windowPidFiles);

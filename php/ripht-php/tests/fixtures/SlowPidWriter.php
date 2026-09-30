@@ -23,7 +23,7 @@ final readonly class SlowPidWriter implements Runnable
     public function __invoke(Context $context): int
     {
         file_put_contents($this->pidFile, (string) (getmypid() ?: 0));
-        Time::sleep(3.0);
+        Time::sleep(6.0);
 
         return 1;
     }
