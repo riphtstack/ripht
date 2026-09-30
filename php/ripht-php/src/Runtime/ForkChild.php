@@ -16,10 +16,12 @@ use Ripht\Outcome\Refused;
  * PHP shutdown so the fresh child leaves the parent's world untouched.
  *
  * This class owns ONLY the fork transport: the inherited socket, the reply framing, and
- * the hard exit. The logical crossing — comproot re-location, Registry rebuild,
- * fingerprint- and allowlist-gated rehydration, far `Env`, and the run — lives in
+ * the hard exit. The logical crossing — loading the app's boot file, fingerprint- and
+ * allowlist-gated rehydration, the far env, and the run — lives in
  * {@see ForkCore}, so the deterministic in-process path ({@see Context::runProcess}) runs
  * the byte-identical crossing without a spawn.
+ *
+ * @phpstan-import-type Init from ProcessCodec
  */
 final class ForkChild
 {
@@ -69,7 +71,7 @@ final class ForkChild
         }
 
         try {
-            /** @var array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init */
+            /** @var Init $init */
             $init = json_decode($initBody, true, 512, JSON_THROW_ON_ERROR);
         } catch (\JsonException) {
             return ProcessCodec::encodeRefused('', 'init_frame_corrupt');

@@ -7,7 +7,7 @@ namespace Ripht\Fixtures;
 use Ripht\Contract\Context;
 use Ripht\Contract\Runnable;
 
-/** Reads the crossed Note the comproot merged — proves a named override crossed. */
+/** Reads the crossed Note the app's env merged — proves a named override crossed. */
 final readonly class ReadsNote implements Runnable
 {
     public function __invoke(Context $context): string

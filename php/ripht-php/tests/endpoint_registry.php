@@ -24,8 +24,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Contract\Context;
-use Ripht\Fixtures\EndpointComproot;
 use Ripht\Fixtures\OpensEndpoint;
 use Ripht\Outcome\Completed;
 use Ripht\Outcome\HostFault;
@@ -105,9 +106,7 @@ $case = 'fork_child_opens_contributed_endpoint';
 try {
     $unit = new OpensEndpoint($endpoint, $markerPath());
     $runtime = new Runtime(
-        registry: new EndpointComproot()->registry(),
-        comprootClass: EndpointComproot::class,
-        autoloadPath: __DIR__ . '/../vendor/autoload.php',
+        apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/endpoint.php')),
     );
     $outcome = $runtime->run(static fn (Context $c): mixed => $c->runProcess($unit));
     $assert($outcome instanceof Completed, "{$case}: the fork child completed ({$describe($outcome)})");

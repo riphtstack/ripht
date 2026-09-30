@@ -21,10 +21,11 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
 use Ripht\Fixtures\Adder;
-use Ripht\Fixtures\AppComproot;
 use Ripht\Fixtures\Boom;
 use Ripht\Fixtures\CarriesObject;
 use Ripht\Fixtures\SlowAdder;
@@ -47,12 +48,9 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-$autoloadPath = __DIR__ . '/../vendor/autoload.php';
 $crossing = static fn (bool $deterministic): Runtime => new Runtime(
     deterministic: $deterministic,
-    registry: new AppComproot()->registry(),
-    comprootClass: AppComproot::class,
-    autoloadPath: $autoloadPath,
+    apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/app.php')),
 );
 
 /** 1) `Unwind($v)` from `$main` is its return value. */

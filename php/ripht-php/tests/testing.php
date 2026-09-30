@@ -8,8 +8,8 @@ declare(strict_types=1);
  *
  *  - IN-PROCESS FORK MODE: under a DETERMINISTIC runtime, `runProcess` runs the
  *    byte-identical logical crossing on the current scheduler as a coroutine instead of
- *    spawning an OS sibling — project → v7 codec round-trip → fingerprint verify →
- *    Registry allowlist → comproot-built far Env → run. A forged fingerprint and an
+ *    spawning an OS sibling — project → fork body codec round-trip → boot-file load →
+ *    fingerprint verify → Registry allowlist → app-built far env → run. A forged fingerprint and an
  *    unlisted class still refuse in-process, because the SAME `ForkCore` runs both paths.
  *  - DETERMINISTIC REPRODUCIBILITY: the same deterministic run twice is identical.
  *  - FAKE-VIA-withCarried: a unit resolves a fake dependency from the carried Env — the
@@ -25,10 +25,11 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
 use Ripht\Fixtures\Adder;
-use Ripht\Fixtures\AppComproot;
 use Ripht\Fixtures\AppEnv;
 use Ripht\Fixtures\Boom;
 use Ripht\Fixtures\Doubler;
@@ -71,26 +72,22 @@ $threwLogic = static function (callable $probe): bool {
 };
 
 $parentPid = getmypid() ?: 0;
-$autoloadPath = __DIR__ . '/../vendor/autoload.php';
+$appBoot = __DIR__ . '/fixtures/boot/app.php';
 
 /**
- * A DETERMINISTIC runtime carrying the same fork inputs runprocess.php uses — the comproot supplies
- * the far allowlist, the config snapshot carries the multiplier factor, and the autoload
- * path lets the in-process crossing re-locate the fixtures. Deterministic, so `runProcess`
- * takes the in-process path instead of an OS spawn.
+ * A DETERMINISTIC runtime with the same app runprocess.php uses — its boot file supplies
+ * the far allowlist and the env, and its config slice carries the multiplier factor.
+ * Deterministic, so `runProcess` takes the in-process path instead of an OS spawn.
  */
 $deterministic = static fn (): Runtime => new Runtime(
     deterministic: true,
-    registry: new AppComproot()->registry(),
-    comprootClass: AppComproot::class,
-    configSnapshot: ['factor' => 10],
-    autoloadPath: $autoloadPath,
+    apps: Apps::single(new AppEntry($appBoot, config: ['factor' => 10])),
 );
 
 /**
  * 1) IN-PROCESS FORK MODE: a Registry-allowlisted Runnable returns a real Completion
  *    WITHOUT an OS spawn — it ran in THIS process (same pid), yet went through the real
- *    crossing: the comproot-built Env supplies the config-derived Multiplier, and a named
+ *    crossing: the app-built env supplies the config-derived Multiplier, and a named
  *    crossed Note reaches the far Env.
  */
 $inproc = $deterministic()->run(static function (Context $c): array {
@@ -105,11 +102,11 @@ $assert($ok instanceof Completed && is_array($ok->value) && $ok->value['sum'] ==
 $assert($ok instanceof Completed && is_array($ok->value) && $ok->value['pid'] === $parentPid, 'it ran IN-PROCESS (same pid) — no OS spawn');
 $assert(
     $inproc['multiplier'] instanceof Completed && $inproc['multiplier']->value === 30,
-    'the config snapshot crossed as data in-process: the Multiplier factor (10) applied (3*10)',
+    'the config slice crossed as data in-process: the Multiplier factor (10) applied (3*10)',
 );
 $assert(
     $inproc['noted'] instanceof Completed && $inproc['noted']->value === 'crossed-hello',
-    'a named crossed override reaches the comproot-built far Env in-process',
+    'a named crossed override reaches the app-built far env in-process',
 );
 
 /**
@@ -117,14 +114,15 @@ $assert(
  *    `fp`, and hand the init straight to the shared `ForkCore` (the exact core the
  *    in-process path calls): it refuses at rehydrate before the Runnable is constructed.
  */
-$deterministic()->run(static function (Context $c) use ($assert, $autoloadPath): void {
+$deterministic()->run(static function (Context $c) use ($assert, $appBoot): void {
     $forgedWire = Wire::project(new Adder(1, 2));
     $forgedWire['fp'] = str_repeat('00', 32);
     $forged = ForkCore::produce([
         'protocol' => ProcessCodec::PROTOCOL,
-        'autoload_path' => $autoloadPath,
-        'comproot_class' => AppComproot::class,
+        'app' => 'main',
+        'boot_path' => $appBoot,
         'config_snapshot' => ['factor' => 10],
+        'secret_keys' => [],
         'runnable_wire' => $forgedWire,
         'crossed_wire' => [],
     ], $c);

@@ -183,9 +183,11 @@ named, autoloadable class-string) or crosses as projected DATA. **Linux and macO
   the version-led init frame over `handle`, PARK the calling fiber on `handle` readable, read the reply
   frame, decode it to a `Completion`, and reap `pid`. The park reuses the fd-readiness reactor
   (`parkOnReadable`), so it yields to the scheduler and is deadline-cancel-aware (a deadline releases the
-  park → PHP kills + reaps the child). **`autoload_path`, `comproot_class`, `config_snapshot`,
-  `runnable_wire`, `crossed_wire` ALL travel in that init frame OVER THE SOCKET** — never argv/env
-  (`config_snapshot` can exceed `ARG_MAX`; argv payload leaks in `ps`).
+  park → PHP kills + reaps the child). ~~**`autoload_path`, `comproot_class`, `config_snapshot`,
+  `runnable_wire`, `crossed_wire` ALL travel in that init frame OVER THE SOCKET**~~ — superseded 2026-09-29, see [§ Child boot by path](#child-boot-by-path) —
+  **`protocol`, `app`, `boot_path`, `config_snapshot`, `secret_keys`, `runnable_wire`, `crossed_wire` ALL
+  travel in that init frame OVER THE SOCKET** — never argv/env (`config_snapshot` can exceed `ARG_MAX`;
+  argv payload leaks in `ps`).
 - **The `handle` is an ordinary reactor fd handle** — the SAME opaque handle a socketpair / `ripht_net_connect`
   returns, operated by the existing `ripht_fd_arm` / `ripht_fd_poll` / `ripht_fd_read` / `ripht_fd_write` /
   `ripht_fd_close` (no new handle-protocol natives; `ripht_process_run` is the only addition). **Its WAKE is
@@ -198,12 +200,18 @@ named, autoloadable class-string) or crosses as projected DATA. **Linux and macO
   `WNOHANG`-then-`SIGKILL` concern, not the native's); Process-Events matters only to an asynchronous reap.
   Rust owns spawn + fd-inheritance + the handle; PHP owns the frame protocol + park + reap +
   locate/instantiate/rehydrate/invoke.
-- **Far-side allowlist source:** the child rebuilds its gating `Registry` by reading it off the comproot
+- ~~**Far-side allowlist source:** the child rebuilds its gating `Registry` by reading it off the comproot
   when the comproot also implements `Ripht\Contract\RegistryProvider::registry(): Registry` (a comproot
   without it → empty registry → every crossing `Refused`, a safe closed default). The parent's `Registry`
-  is NOT inherited (no heap); it is REBUILT far-side, allowlist-before-instantiate.
+  is NOT inherited (no heap); it is REBUILT far-side, allowlist-before-instantiate.~~ — superseded 2026-09-29, see [§ Child boot by path](#child-boot-by-path)
+- **Far-side allowlist source:** `App::$registry`, from the boot file the init frame's `boot_path` names.
+  The parent's `Registry` is NOT inherited (no heap); the child builds it by evaluating that boot file,
+  before any wire rehydrates (allowlist-before-instantiate).
 
-  **Framing — REUSES the `ripht-php-worker` protocol v7 (byte-identical, zero new framing):**
+  **Framing — REUSES the `ripht-php-worker` protocol v7 envelope (byte-identical, zero new framing):**
+  the body carries its own `protocol`, the fork body schema version (`ProcessCodec::PROTOCOL`, 8),
+  independent of the worker's v7; a reader on another body version fails closed (child: refusal
+  `init_protocol_mismatch`; parent: `HostFault('reply_protocol_mismatch')`).
   - **Envelope = `[u32 big-endian length][body]`** (v7's exact frame; `worker_response.rs` frames as
     `(body.len() as u32).to_be_bytes()`, the stream is length-prefixed). The `{ok,kind,…}` /
     `{protocol,kind:'refused',…}` shapes below are the BODY; the u32-BE length is the envelope.
@@ -232,13 +240,18 @@ named, autoloadable class-string) or crosses as projected DATA. **Linux and macO
     (per-call, not once at process start — a hot-reloaded/long-lived parent hands each child the snapshot
     current at its spawn; the child is deterministic w.r.t. the snapshot it was handed), and must be a
     **serialized deterministic blob** (same discipline as the wires — no live config object, no lazy disk
-    callbacks). The child assembles `ReproducingFacts` = locally-derived fields + the passed
-    `config_snapshot`; it NEVER touches config on disk.
+    callbacks). ~~The child assembles `ReproducingFacts` = locally-derived fields + the passed
+    `config_snapshot`; it NEVER touches config on disk.~~ — superseded 2026-09-29, see [§ Child boot by path](#child-boot-by-path) The child assembles the `Boot` =
+    locally-derived fields + the passed `config_snapshot` (the crossed app's slice only); it NEVER
+    touches config on disk.
   - **Refusal placement splits by when it is knowable** (both surface as `Refused` from `runProcess`, never
     an exception over the socket, never silent base): `crossesFork()` false on a NAMED `$cross` value →
     PARENT-SIDE fast-refuse in `runProcess` BEFORE the native spawns (no wasted process); a non-autoloadable
-    / unlisted `Runnable` (or crossed override) class → CHILD-SIDE refusal frame (the allowlist lives in the
-    Registry the comproot rebuilds via `RegistryProvider`, known only after the child's comproot runs).
+    / unlisted `Runnable` (or crossed override) class → CHILD-SIDE refusal frame (~~the allowlist lives in the
+    Registry the comproot rebuilds via `RegistryProvider`, known only after the child's comproot runs~~
+    — superseded 2026-09-29, see [§ Child boot by path](#child-boot-by-path) — the allowlist is the registry the app's boot file builds, known only after the child
+    evaluates it). An `app` the Runtime did not declare is refused PARENT-SIDE (`unknown_app`) before any
+    other check or spawn.
 
 **Child-boot protocol, Rust part (`floor/fork.rs:305-361`):** strip the two env markers → read the preamble
 → install the parent's endpoint table and the preamble's secret → start the engine (SAPI `cli`,
@@ -248,16 +261,16 @@ exit(\Ripht\Runtime\ForkChild::main());` → the floor reset, then exit with PHP
 only when `ForkChild::main()` returns without replying; after a reply it hard-exits by self-`SIGKILL`
 (`src/Runtime/ForkChild.php:53`).
 
-**Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):**
-0. read the handle Rust adopted from `RIPHT_FORK_CHILD_HANDLE`, READ the parent's version-led init frame
+**Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):** ~~(steps 0–6 below)~~ — superseded 2026-09-29, see [§ Child boot by path](#child-boot-by-path)
+0. ~~read the handle Rust adopted from `RIPHT_FORK_CHILD_HANDLE`, READ the parent's version-led init frame
    off the socket, and verify `protocol` — a mismatch → refuse fast before interpreting any wire. The init
-   frame carries `autoload_path`, `comproot_class`, `config_snapshot`, `runnable_wire`, `crossed_wire`.
-1. `require <autoload_path>` — a SPAWN INPUT (the child needs it before the comproot class can resolve),
-   never a `HostFacts` field.
-2. resolve `comproot_class` (a `Ripht\Contract\Comproot` class-string) via the autoloader → instantiate.
-3. rehydrate `crossed_wire` → the NAMED crossed overrides, **allowlist-before-instantiate** (an unlisted
-   or non-`Projectable` class never autoloads → refusal frame). `null`/empty → no overrides.
-4. `$comproot($reproducingFacts, $crossed)` → the far `Env`. **The comproot MUST be a PURE FUNCTION of
+   frame carries `autoload_path`, `comproot_class`, `config_snapshot`, `runnable_wire`, `crossed_wire`.~~
+1. ~~`require <autoload_path>` — a SPAWN INPUT (the child needs it before the comproot class can resolve),
+   never a `HostFacts` field.~~
+2. ~~resolve `comproot_class` (a `Ripht\Contract\Comproot` class-string) via the autoloader → instantiate.~~
+3. ~~rehydrate `crossed_wire` → the NAMED crossed overrides, **allowlist-before-instantiate** (an unlisted
+   or non-`Projectable` class never autoloads → refusal frame). `null`/empty → no overrides.~~
+4. ~~`$comproot($reproducingFacts, $crossed)` → the far `Env`. **The comproot MUST be a PURE FUNCTION of
    `(ReproducingFacts, crossed)`** — no ambient reads (no I/O, globals, clock, random, or process
    identity); an ambient read breaks the seal-after-boot rule. This is what makes two children given the
    same `(facts, crossed)` produce the same far `Env` — required for correctness, retries, and remote
@@ -265,11 +278,42 @@ only when `ForkChild::main()` returns without replying; after a reply it hard-ex
    enforces the side-effect-free + deterministic part. `$crossed` is the parent-projected, wire-carried,
    rehydrated named override set — explicit data, no identity read, so it does not weaken the gate.
    `buildFingerprint` is the runtime/build identity (static prefix + extension set), distinct from the
-   operation fingerprint.
-5. rehydrate `runnable_wire` → the `Runnable`, same allowlist-before-instantiate gate (inline/anonymous
-   or unlisted class → refusal frame — only a named, autoloadable, allowlisted class can cross).
-6. run the `Runnable` under a scope carrying the far `Env`, project its `Completion` back over the
-   socket as the reply frame, hard-exit before any PHP shutdown.
+   operation fingerprint.~~
+5. ~~rehydrate `runnable_wire` → the `Runnable`, same allowlist-before-instantiate gate (inline/anonymous
+   or unlisted class → refusal frame — only a named, autoloadable, allowlisted class can cross).~~
+6. ~~run the `Runnable` under a scope carrying the far `Env`, project its `Completion` back over the
+   socket as the reply frame, hard-exit before any PHP shutdown.~~
+
+### Child boot by path
+
+**Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):**
+0. read the handle Rust adopted from `RIPHT_FORK_CHILD_HANDLE`, READ the parent's version-led init frame
+   off the socket, and verify `protocol` (the fork body schema, 8) — a mismatch → refusal
+   `init_protocol_mismatch` before interpreting any wire. The init frame carries exactly `protocol`,
+   `app` (the name, for diagnostics), `boot_path` (the real path the root resolved for that app),
+   `config_snapshot` (that app's config slice), `secret_keys` (that app's redaction manifest),
+   `runnable_wire`, `crossed_wire`. No class name crosses outside the wires.
+1. build the `Boot` through `Runtime\FactsBuilder::build($config_snapshot)` — locally-derived fields plus
+   the passed slice; never read from disk.
+2. load `boot_path` through `Runtime\BootFile` — evaluated at most once per process (real-path keyed),
+   with `$boot` in scope; the file returns a `Ripht\App`. Failures are refusal frames with class `''`:
+   `boot_missing`, `boot_invalid` (no `App` returned), `boot_failed` (threw; never evaluated again),
+   `boot_reentered` (loaded itself). The app's autoloader is already loaded by the Rust preamble step.
+3. rehydrate `crossed_wire` through `App::$registry` → the NAMED crossed overrides,
+   **allowlist-before-instantiate** (an unlisted or non-`Projectable` class never autoloads → refusal
+   frame). Empty → `null`.
+4. `($app->env)($boot, $crossed)` → the far env. **The env closure MUST be a PURE FUNCTION of
+   `(Boot, crossed)`** — no ambient reads (no I/O, globals, clock, random, or process identity), and no
+   static or global state that grows per call. `Ripht\Testing\Apps::assertReproducible` checks both in
+   fresh processes; a consumer-side static-analysis rule is the recommended complement.
+5. rehydrate `runnable_wire` through `App::$registry` → the `Runnable`, same gate (inline/anonymous or
+   unlisted class → refusal frame).
+6. run the `Runnable` under a scope carrying the far env, project its `Completion` back over the socket
+   as the reply frame, hard-exit before any PHP shutdown.
+
+One process boots one app: each crossing is its own spawn and names exactly one `boot_path`. The
+deterministic in-process path runs steps 1–6 in the parent (through the same `ForkCore` and the same
+per-process `BootFile` cache), so it proves the wiring, not isolation.
 
 **Frame shapes** (versioned value protocol, refusal-as-value — same discipline as the rest of this
 file): the reply is a `Completion` frame (`{protocol, ok:true, kind: completed|threw|cancelled|hostfault,

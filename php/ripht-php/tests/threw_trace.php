@@ -13,7 +13,7 @@ declare(strict_types=1);
  *    first frame is the real throw site (this file's basename + a plausible line).
  *  - CROSSES THE WIRE: a deterministic in-process crossing (`runProcess` → `crossInProcess`
  *    → `ForkCore` → the far unit throws) returns a `Threw` still carrying frames captured
- *    far-side; and the v7 reply codec (`encodeCompletion`→`decodeReply`) round-trips frames
+ *    far-side; and the fork body reply codec (`encodeCompletion`→`decodeReply`) round-trips frames
  *    verbatim — the honest encode/decode proof (the deterministic path codecs the INIT, not
  *    the reply, so the reply wire is proven directly here, and end-to-end by runprocess.php's
  *    real spawn).
@@ -27,9 +27,10 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
-use Ripht\Fixtures\AppComproot;
 use Ripht\Fixtures\Boom;
 use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
@@ -42,8 +43,6 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
         $failures[] = $label;
     }
 };
-
-$autoloadPath = __DIR__ . '/../vendor/autoload.php';
 
 /**
  * 1) LOCAL CATCH: a unit body throwing in-process settles as `Threw`, and the catch captured
@@ -74,10 +73,7 @@ $assert($local instanceof Threw && $local->err() === 'RuntimeException: local-bo
  */
 $deterministic = static fn (): Runtime => new Runtime(
     deterministic: true,
-    registry: new AppComproot()->registry(),
-    comprootClass: AppComproot::class,
-    configSnapshot: ['factor' => 10],
-    autoloadPath: $autoloadPath,
+    apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/app.php', config: ['factor' => 10])),
 );
 $crossed = $deterministic()->run(static fn (Context $c): Completion|Refused => $c->runProcess(new Boom('cross-boom')));
 $assert($crossed instanceof Threw, 'a far-side throw crosses back as Threw (in-process)');
@@ -89,7 +85,7 @@ $assert(
 );
 
 /**
- * 2b) CROSSES THE WIRE (reply codec): the v7 reply body serializes frames OUT and rehydrates
+ * 2b) CROSSES THE WIRE (reply codec): the fork body reply serializes frames OUT and rehydrates
  *     them IN verbatim. The deterministic path above round-trips the INIT frame, not the reply,
  *     so the reply wire is proven directly here; runprocess.php's real spawn proves it end-to-end.
  */
@@ -108,7 +104,7 @@ $origin = new Threw(
 $rehydrated = ProcessCodec::decodeReply(ProcessCodec::encodeCompletion($origin), 'id-w', 1, 2);
 $assert(
     $rehydrated instanceof Threw && $rehydrated->frames === $origin->frames,
-    'encodeCompletion→decodeReply round-trips frames verbatim (the v7 reply wire)',
+    'encodeCompletion→decodeReply round-trips frames verbatim (the fork body reply wire)',
 );
 
 /**

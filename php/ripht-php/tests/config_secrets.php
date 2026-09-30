@@ -4,20 +4,20 @@ declare(strict_types=1);
 
 /**
  * Config secrets: the `secretKeys` carry + the `Redact` egress utility + the runnable
- * resolver example. `secretKeys` is a SEPARATE carried manifest (egress/redaction metadata),
- * NOT a `ReproducingFacts` field: the comproot never reads it. It is threaded Runtime →
- * Context like `configSnapshot`, and crosses BESIDE `config_snapshot` in the fork init frame
- * so a fork child's traces can redact too. The resolver itself is consumer code (the
- * example).
+ * resolver example. An app's `secretKeys` is a SEPARATE manifest (egress/redaction
+ * metadata) on its `AppEntry`, NOT a `Boot` field: the app's env never reads it. It is
+ * threaded Runtime → Context with the declared apps, and crosses BESIDE that app's
+ * `config_snapshot` in the fork init frame so a fork child's traces can redact too. The
+ * resolver itself is consumer code (the example).
  *
  *  - REDACT: `Redact::apply` masks each listed key, leaves the rest, preserves key order,
  *    and never masks a non-listed key.
  *  - CARRY: `ProcessCodec::encodeInit` carries `secret_keys` immediately beside
- *    `config_snapshot`; a Context threads its `secretKeys` immutably to derived scopes; a
- *    deterministic `runProcess` with `secretKeys` set still Completes.
- *  - NOT A FACT: `ReproducingFacts` has NO `secretKeys` field — config crosses as a fact,
- *    the secret manifest does not.
- *  - EXAMPLE: the runnable resolver example layers/interpolates a snapshot, the comproot
+ *    `config_snapshot`; a Context threads its apps (and their `secretKeys`) immutably to
+ *    derived scopes; a deterministic `runProcess` with `secretKeys` set still Completes.
+ *  - NOT A FACT: `Boot` has NO `secretKeys` field — config crosses as a fact, the secret
+ *    manifest does not.
+ *  - EXAMPLE: the runnable resolver example layers/interpolates a snapshot, the app's env
  *    types it into an Env, a config-derived value surfaces, and `Redact` masks the secret.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
@@ -26,14 +26,14 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
+use Ripht\Boot;
 use Ripht\Config\Redact;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
 use Ripht\Fixtures\Adder;
-use Ripht\Fixtures\AppComproot;
-use Ripht\Fixtures\ConfigComproot;
 use Ripht\Fixtures\ReportsFacts;
-use Ripht\Fork\ReproducingFacts;
 use Ripht\Outcome\Completed;
 use Ripht\Outcome\Refused;
 use Ripht\Runtime\Context as ConcreteContext;
@@ -48,7 +48,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-$autoloadPath = __DIR__ . '/../vendor/autoload.php';
+$boot = __DIR__ . '/fixtures/boot';
 
 /**
  * 1) REDACT: a listed key is masked, the rest are untouched, and the key order is preserved.
@@ -67,7 +67,8 @@ $assert($untouched === ['a' => 1, 'b' => 2], 'Redact never masks a key absent fr
  *    immediately BESIDE `config_snapshot`, carrying the given manifest verbatim.
  */
 $wire = ['v' => 1, 'class' => 'X', 'args' => [], 'id' => 'id-1', 'caps' => [], 'fp' => 'fp-1'];
-$initJson = ProcessCodec::encodeInit('/app/autoload.php', 'App\\Root', ['db' => 'x', 'factor' => 10], ['db', 'token'], $wire, []);
+$entry = new AppEntry("{$boot}/app.php", config: ['db' => 'x', 'factor' => 10], secretKeys: ['db', 'token']);
+$initJson = ProcessCodec::encodeInit('main', $entry, $wire, []);
 $init = json_decode($initJson, true, 512, JSON_THROW_ON_ERROR);
 $assert(is_array($init) && ($init['secret_keys'] ?? null) === ['db', 'token'], 'the init frame carries secret_keys with the given manifest');
 $initKeys = is_array($init) ? array_keys($init) : [];
@@ -79,15 +80,18 @@ $assert(
 );
 
 /**
- * 3) CARRY — threading: a Context stores the manifest it was built with and copies it
- *    immutably onto every derived scope (like configSnapshot). This is the only observable
- *    point of the carry, since no far-side code reads it.
+ * 3) CARRY — threading: a Context stores the apps it was built with, each app's secret
+ *    keys included, and copies them immutably onto every derived scope. This is the only
+ *    observable point of the carry, since no far-side code reads it.
  */
-$root = new ConcreteContext(new Scheduler(true), secretKeys: ['alpha', 'beta']);
+$threaded = Apps::single(new AppEntry("{$boot}/app.php", secretKeys: ['alpha', 'beta']));
+$root = new ConcreteContext(new Scheduler(true), apps: $threaded);
 $child = $root->child();
-$secretKeysProp = new ReflectionProperty(ConcreteContext::class, 'secretKeys');
-$assert($secretKeysProp->getValue($root) === ['alpha', 'beta'], 'a Context stores the secretKeys manifest it was constructed with');
-$assert($secretKeysProp->getValue($child) === ['alpha', 'beta'], 'a derived scope inherits the secretKeys manifest immutably (copied down)');
+$appsProp = new ReflectionProperty(ConcreteContext::class, 'apps');
+$rootApps = $appsProp->getValue($root);
+$childApps = $appsProp->getValue($child);
+$assert($rootApps instanceof Apps && $rootApps->get('main')?->secretKeys === ['alpha', 'beta'], "a Context stores its apps with each app's secretKeys");
+$assert($childApps === $rootApps, 'a derived scope inherits the apps immutably (copied down)');
 
 /**
  * 4) CARRY — end to end: a deterministic runProcess with secretKeys set on the Runtime still
@@ -95,11 +99,7 @@ $assert($secretKeysProp->getValue($child) === ['alpha', 'beta'], 'a derived scop
  */
 $crossing = new Runtime(
     deterministic: true,
-    registry: new AppComproot()->registry(),
-    comprootClass: AppComproot::class,
-    configSnapshot: ['factor' => 10],
-    secretKeys: ['factor'],
-    autoloadPath: $autoloadPath,
+    apps: Apps::single(new AppEntry("{$boot}/app.php", config: ['factor' => 10], secretKeys: ['factor'])),
 )->run(static fn (Context $c): Completion|Refused => $c->runProcess(new Adder(20, 22)));
 $assert(
     $crossing instanceof Completed && is_array($crossing->value) && ($crossing->value['sum'] ?? null) === 42,
@@ -107,27 +107,23 @@ $assert(
 );
 
 /**
- * 5) NOT A FACT: the config crosses as data (facts.config), but `ReproducingFacts` has NO
- *    secretKeys field — the manifest is egress metadata, never a fact the comproot reads.
+ * 5) NOT A FACT: the config crosses as data (facts.config), but `Boot` has NO secretKeys
+ *    field — the manifest is egress metadata, never a fact the app's env reads.
  */
 $factsOut = new Runtime(
     deterministic: true,
-    registry: new ConfigComproot()->registry(),
-    comprootClass: ConfigComproot::class,
-    configSnapshot: ['label' => 'secret-demo'],
-    secretKeys: ['label'],
-    autoloadPath: $autoloadPath,
+    apps: Apps::single(new AppEntry("{$boot}/config.php", config: ['label' => 'secret-demo'], secretKeys: ['label'])),
 )->run(static fn (Context $c): Completion|Refused => $c->runProcess(new ReportsFacts()));
 $facts = $factsOut instanceof Completed ? $factsOut->value : null;
-$assert($facts instanceof ReproducingFacts, 'the crossing returned the far ReproducingFacts');
-$assert($facts instanceof ReproducingFacts && $facts->config === ['label' => 'secret-demo'], 'the config snapshot crossed as a fact (facts.config)');
+$assert($facts instanceof Boot, 'the crossing returned the far Boot');
+$assert($facts instanceof Boot && $facts->config === ['label' => 'secret-demo'], 'the config slice crossed as a fact (facts.config)');
 $assert(
-    property_exists(ReproducingFacts::class, 'secretKeys') === false,
-    'ReproducingFacts has NO secretKeys field — the manifest is NOT a fact the comproot can read',
+    property_exists(Boot::class, 'secretKeys') === false,
+    'Boot has NO secretKeys field — the manifest is NOT a fact the env can read',
 );
 
 /**
- * 6) EXAMPLE: the runnable resolver example produces a snapshot the comproot types into an
+ * 6) EXAMPLE: the runnable resolver example produces a snapshot the app's env types into an
  *    Env, a config-derived value surfaces, and Redact masks the secret before the log line.
  *    Reusing the example proves it end-to-end without duplicating the resolver here.
  */

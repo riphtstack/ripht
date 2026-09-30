@@ -7,7 +7,7 @@ namespace Ripht\Fixtures;
 use Ripht\Contract\Context;
 use Ripht\Contract\Runnable;
 
-/** Binds a dependency from the far Env the comproot built — proves the comproot ran far-side. */
+/** Binds a dependency from the far Env the app's env closure built — proves it ran far-side. */
 final readonly class NeedsDoubler implements Runnable
 {
     public function __construct(

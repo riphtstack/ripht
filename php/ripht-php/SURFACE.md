@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.8
+# ripht-php SURFACE contract — v1.9
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -53,11 +53,15 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   timer-only wait polls the reactor bounded by the soonest timer or deadline instead of sleeping, so
   a frame wakes it at once. A wait with only blocked fibers stays a deadlock (`HostFault('deadlock')`);
   a frame already waiting is read first, so a signal delivered before the deadlock wins.
-- `Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
+- ~~`Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
   ?\Closure $onTeardownFault = null, ?string $comprootClass = null, array $configSnapshot = [],
   list<string> $secretKeys = [], ?string $autoloadPath = null)` — the fork and config inputs are covered
   under § Cross-process execution and § Config; `$registry` is the process-crossing allowlist for `runProcess`
-  (core input, seeded to the root Context, inherited immutable); `$onScopeDerived` is the consumer's
+  (core input, seeded to the root Context, inherited immutable);~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
+- `Runtime(bool $deterministic = false, ?\Closure $onScopeDerived = null, ?\Closure $onTeardownFault = null,
+  ?Apps $apps = null)` — `$apps` declares the boot files this Runtime can run (§ Apps and boot files): the
+  root boots `main`, and `runProcess` crosses into any declared app by name; it is seeded to the root
+  Context and inherited immutable. `$onScopeDerived` is the consumer's
   `(Context $parent, Context $child)` sink for scope-derivation tracing, fired on every `withCarried`;
   `$onTeardownFault` is its DUAL — an `(int $scope, FaultSnapshot $fault, Completion $completion)`
   diagnostic sink, seeded to the root and inherited immutable down the whole tree, that RECEIVES a
@@ -317,7 +321,7 @@ the honest home for running a PHP unit off the carrier:
 
 - `Runnable extends Projectable` — the unit of cross-process work: a `__invoke(Context): mixed` that also
   projects (a closure can't cross a fork, so it's a Projectable, not a callable).
-- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; Linux and macOS only —
+- ~~**The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; Linux and macOS only —
   see `CONTRACT.md` § Rust-owned forking). It has
   nothing from the parent, so it re-runs a DECLARED composition root to rebuild its world: set
   `Runtime(?string $comprootClass)` to a re-locatable `Ripht\Contract\Comproot` class-string. The child
@@ -325,15 +329,28 @@ the honest home for running a PHP unit off the carrier:
   off the same comproot when it implements `Ripht\Contract\RegistryProvider` (without it → empty registry →
   every crossing `Refused`, a safe closed default). `ReproducingFacts` = host facts + the injected
   `config_snapshot`; it structurally EXCLUDES process identity (`IdentityFacts`, with `ForkRole`
-  `Root`/`ForkedChild`), so base `Env` reproduces.
-- `Context::runProcess(Runnable $work, list<Projectable> $cross = []): Completion|Refused` — project →
+  `Root`/`ForkedChild`), so base `Env` reproduces.~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
+- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; Linux and macOS only —
+  see `CONTRACT.md` § Rust-owned forking). It has nothing from the parent, so it boots the app it was
+  spawned for from that app's boot file: the file returns a `Ripht\App` whose `registry` is the far
+  allowlist and whose `env` builds the far env from a `Boot` (host facts + that app's config slice) and
+  the crossed overrides. `Boot` has no process-identity field, so the env reproduces (§ Apps and boot files).
+- ~~`Context::runProcess(Runnable $work, list<Projectable> $cross = []): Completion|Refused` — project →
   spawn a fresh re-exec'd child → rebuild the far `Env` via the comproot → rehydrate `$work` (Registry-
   gated, allowlist-before-instantiate) → invoke under the far `Env` → project the `Completion` back; or
-  `Refused` when a class is unlisted/non-autoloadable or a NAMED `$cross` value can't cross. `$cross` names
+  `Refused` when a class is unlisted/non-autoloadable or a NAMED `$cross` value can't cross.~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
+- `Context::runProcess(Runnable $work, list<Projectable> $cross = [], string $app = 'main'): Completion|Refused`
+  — refuse `unknown_app` parent-side when the Runtime declares no app named `$app` → project → spawn a
+  fresh re-exec'd child → load that app's boot file → build the far env with `App::$env` → rehydrate
+  `$work` (gated by that app's `Registry`, allowlist-before-instantiate) → invoke under the far env →
+  project the `Completion` back; or `Refused` when the boot file refuses, a class is
+  unlisted/non-autoloadable, or a NAMED `$cross` value can't cross. The init frame carries only `$app`'s
+  config slice and secret keys. `$cross` names
   what crosses EXPLICITLY at the call (each a `Projectable` + Registry-allowlisted — a runtime override
   reaches the far subtree this way; `carried()` NEVER auto-crosses a fork). The calling fiber parks;
   cancellation-aware (a deadline kills + reaps the child).
-- `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = [], ?int $maxInFlight = null): list<Completion|Refused>`
+- `Context::parallelProcess(list<Runnable> $works, list<Projectable> $cross = [], ?int $maxInFlight = null, string $app = 'main'): list<Completion|Refused>`
+  — every work crosses into the declared app `$app`
   — throws `LogicException` outside a scheduled fiber (as `parallel` does) — run N Runnables across
   sibling processes concurrently, each in its own supervised child context, and return the FLAT
   results. `$maxInFlight` (> 0) bounds how many children run at once, as in `parallel`: each finishing
@@ -348,19 +365,83 @@ the honest home for running a PHP unit off the carrier:
   double-unwrap (read `$r->ok` / `$r->value()` directly, after an `instanceof Refused` check on the union).
   - **Only a named, autoloadable, allowlisted class crosses.** An inline/anonymous `Runnable` (or `$cross`
     value) has no resolvable class-string for the child's autoloader → `Refused` at projection. Refusal
-    splits by knowability: a `crossesFork()`-false `$cross` value → parent-side, before the spawn; an
-    unlisted class → child-side, after the comproot rebuilds the allowlist.
+    splits by knowability: an undeclared `$app` or a `crossesFork()`-false `$cross` value → parent-side,
+    before the spawn; an unlisted class → child-side, where the app's boot file builds the allowlist
+    (~~after the comproot rebuilds the allowlist~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)).
   - **Refusal placement + fork-safety marker `ScopeCarrier::crossesFork(): bool`** is the consumer's intent
     marker; the real gate is Projectable + Registry.
 - A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
   scalar/array), same as its ctor Args — a non-projectable object return can't cross (a spawned child
   replies `HostFault('return_not_wire_safe')`).
-- **Deterministic in-process crossing.** Under a deterministic `Runtime`, `runProcess` runs the same
+- ~~**Deterministic in-process crossing.** Under a deterministic `Runtime`, `runProcess` runs the same
   logical crossing on the current scheduler as a coroutine — project → v7 codec round-trip → fingerprint
   verify → Registry allowlist → comproot-built far `Env` → run — through the shared `Runtime\ForkCore`
   the spawned child also calls, skipping only the OS spawn. A forged fingerprint or an unlisted class
-  refuses in-process exactly as in a spawned child.
+  refuses in-process exactly as in a spawned child.~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
+- **Deterministic in-process crossing.** Under a deterministic `Runtime`, `runProcess` runs the same
+  logical crossing on the current scheduler as a coroutine — project → fork body codec round-trip →
+  boot-file load → fingerprint verify → Registry allowlist → far env from `App::$env` → run — through the
+  shared `Runtime\ForkCore` the spawned child also calls, skipping only the OS spawn. A forged fingerprint
+  or an unlisted class refuses in-process exactly as in a spawned child. Each boot file is evaluated once
+  per app per process here too (the same per-realpath cache), so the far unit shares the parent's static
+  state: this path proves the wiring, and isolation is proven only by real crossings and
+  `Testing\Apps::assertReproducible`.
 - Reserved: a durable pre-forked worker pool over this.
+
+## Apps and boot files
+
+An app is a boot file: a PHP file that returns a `Ripht\App`. A Runtime declares its apps once, at the
+root; a crossing names the app it runs in.
+
+```php
+$runtime = new Runtime(apps: new Apps(
+    main:    new AppEntry(__DIR__ . '/boot/main.php',    config: $mainConfig),
+    indexer: new AppEntry(__DIR__ . '/boot/indexer.php', config: $indexerConfig, secretKeys: ['search_token']),
+));
+$ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
+```
+
+- **`Ripht\App`** (`final readonly`) — `Registry $registry` (the app's crossing allowlist) and
+  `\Closure(Boot, ?list<object>): mixed $env` (builds the value a scope of the app carries, from a `Boot`
+  and the crossed overrides, `null` when nothing crossed). `env` runs for the root and for every crossing
+  and must be a pure function of its two inputs.
+- **`Ripht\Boot`** (`final readonly`) — `buildFingerprint`, `cwd`, `envVars` (minus the fork-reserved
+  vars), `config` (the app's config slice), `os`, `arch`. Identical in the root and in a fresh child of the
+  same binary; no process-identity field. Every field but `config` reproduces only while the process does
+  not `putenv()`/`chdir()` after boot. Built by `Runtime\FactsBuilder::build(array $config): Boot`.
+- **`Ripht\Apps`** (`final readonly`) — an immutable name → `AppEntry` map, built with named arguments.
+  A name follows the extension-name grammar (1–64 bytes of `[a-z0-9_-]`, first a lowercase letter), and
+  an app named `main` is required; `Apps::single(AppEntry)` names its entry `main`. `get(string): ?AppEntry`,
+  `names(): list<string>`, `Apps::MAIN`.
+- **`Ripht\AppEntry`** (`final readonly`) — `path` (the boot file, `realpath`'d at construction),
+  `array $config` (that app's config slice) and `list<string> $secretKeys` (that app's redaction manifest).
+  A crossing carries this slice and nothing from any other app, so an `indexer` child cannot see `main`'s
+  config.
+- **Evaluated at most once per process.** `Runtime\BootFile::load(string $path, Boot $boot): App|Refused`
+  (internal) caches by real path, so two spellings of one file share one evaluation, and it keeps the
+  outcome whatever it was. That holds for the root boot, every in-process crossing, a second Runtime, and
+  the deterministic runtime (once per app per process there too); a spawned child evaluates its own copy
+  once and boots exactly one app. The cache is unbounded by design, one entry per distinct boot file:
+  eviction would evaluate a file twice.
+- **The file's scope.** A boot file runs in its own scope with one variable, `$boot` (the `Boot` of the
+  load that evaluates it). It may require other files, and it may read `$boot` — a host library's boot
+  file can read the app's own boot file path from `$boot->config`, require it, and return the `App` it
+  builds. Only the returned `App` is the contract. What a file reads from `$boot` at evaluation stays fixed
+  for the process; config meant to vary per crossing belongs in `App::$env`.
+- **Refusals.** Far side, as `Refused` values with class `''`: `boot_missing` · `boot_invalid` (returned
+  something other than an `App`) · `boot_failed` (threw; never evaluated again) · `boot_reentered` (loaded
+  itself while evaluating). Parent side: `unknown_app` (no declared app by that name, or no apps at all),
+  checked before any other check or spawn. At the root, the same boot failures throw
+  **`Ripht\BootRefused`** (a `RuntimeException`; `reason`, `path`), as do an `AppEntry` for a missing file
+  (`boot_missing`), a bad app name (`app_name_invalid`), and an `Apps` without `main` (`app_main_missing`).
+- **`Registry::manifest(): array<class-string, list<string>>`** — the declared classes and their granted
+  capability tokens, sorted; two registries that allow the same things compare equal.
+- **No leak, and what enforces it.** Parent heap → child: structural (a crossing is a fresh process that
+  receives only projected wires). One app's config or secrets → another: per-app slices (above). One app →
+  another inside one child: structural (each crossing is its own process, booting one app). Boot file →
+  ambient state: `Testing\Apps::assertReproducible` (§ Testing), run per app in CI. A static-analysis rule
+  that forbids static-property and global writes in boot files (for example a mago lint) complements it;
+  it is recommended for consumers, and Ripht does not enforce it.
 
 ## Channel — bounded fiber-to-fiber streaming (no native)
 
@@ -382,15 +463,25 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 
 ## Config — root boot, secret keys, redaction
 
-- **Root boot.** With `$comprootClass` set, `Runtime::run` mirrors a fork child at the ROOT: it requires
+- ~~**Root boot.** With `$comprootClass` set, `Runtime::run` mirrors a fork child at the ROOT: it requires
   `$autoloadPath`, builds `ReproducingFacts` through the one shared `Runtime\FactsBuilder`
   (`$configSnapshot` as `config`, the fork-reserved env vars stripped from `envVars`), invokes the
   comproot for the base `Env`, and runs `$main` under a scope carrying it. Root facts and fork facts are
   identical by construction. With no comproot, `$main` runs bare and `carried()` is `null`; a comproot
-  with no autoload path, or a class that is not a `Comproot`, is a boot error.
-- **`$secretKeys`** is a PARALLEL redaction manifest naming the top-level config keys whose values are
+  with no autoload path, or a class that is not a `Comproot`, is a boot error.~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
+- ~~**`$secretKeys`** is a PARALLEL redaction manifest naming the top-level config keys whose values are
   secret. It is threaded onto every scope and crosses BESIDE `config_snapshot` in the fork init frame,
-  but it is never a `ReproducingFacts` field — the comproot never reads it.
+  but it is never a `ReproducingFacts` field — the comproot never reads it.~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
+- **Root boot.** With `apps` declared, `Runtime::run` boots `main` at the ROOT exactly as a crossing boots
+  its app: it builds a `Boot` through the one shared `Runtime\FactsBuilder` (`main`'s config slice as
+  `config`, the fork-reserved env vars stripped from `envVars`), loads the boot file, calls `App::$env` with
+  no crossed overrides, and runs `$main` under a scope carrying the result. Root `Boot` and crossing `Boot`
+  are identical by construction. With no apps, `$main` runs bare and `carried()` is `null`. A boot file
+  that is missing, returns no `App`, throws, or loads itself throws `Ripht\BootRefused` (§ Apps and boot
+  files).
+- **`AppEntry::$secretKeys`** is a PARALLEL redaction manifest naming the top-level keys of that app's
+  config slice whose values are secret. It crosses BESIDE `config_snapshot` in the fork init frame (only
+  for the app being crossed into), but it is never a `Boot` field — the env never reads it.
 - **`Ripht\Config\Redact::apply(array $config, list<string> $secretKeys): array`** — pure: masks each
   listed top-level key with `Redact::MASK` (`'[redacted]'`), keeps every other value and the key order. A
   trace, teardown-fault report, or config dump calls it before the snapshot leaves the process.
@@ -445,8 +536,20 @@ Testing needs no framework: the seams production uses ARE the test surface.
   reports the mode. It runs `runProcess` in-process (§ Cross-process execution) and closes `Net::connect`
   (§ Transparent primitives).
 - **Fakes through the carrier.** Build the `Env` with the fake in place and hand it to a scope with
-  `withCarried($fakeEnv)` (or a test `Comproot` over a test `configSnapshot`); the unit resolves it at
-  dispatch exactly as in production.
+  `withCarried($fakeEnv)` (~~or a test `Comproot` over a test `configSnapshot`~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files) — or a
+  test boot file whose env reads a test config slice); the unit resolves it at dispatch exactly as in
+  production.
+- **`Ripht\Testing\Apps::assertReproducible(Apps $apps, string $name, Boot $boot): void`** — the
+  no-leak check for one app, run in CI outside any running `Runtime` (it spawns its own processes). It
+  boots the app in two fresh processes from the same `Boot` and compares the registry manifest
+  (`Registry::manifest()`) and the env value, projected to plain data (every property, closures by
+  declaration site and captured variables); any ambient read — the clock, a global, host state outside
+  the `Boot` — shows up as a difference. One process then builds the env `Testing\Apps::BUILDS` (5) more
+  times and requires every static property of the classes the boot loaded, the `$GLOBALS` keys, and
+  `memory_get_usage()` (within `Testing\Probe::MEMORY_BOUND`, 64 KiB) to stay put. It throws
+  `Ripht\Testing\NotReproducible` (a `LogicException`) whose `subject` names what differed or grew:
+  `registry.…` or `env.…` (the path of the first difference), `Class::$property`, `$GLOBALS[…]`, `memory`,
+  or `boot` when the file refused in the fresh process.
 - **`Ripht\Testing\Outcome`** — thin assertions over a settled `Completion`: `assertOk`, `value`,
   `assertThrew(?class-string)`, `assertCancelled(?CancelCause)`, `assertHostFault`. Each throws a
   `LogicException` naming the expected and actual outcome.

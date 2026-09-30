@@ -39,6 +39,25 @@ final class Registry
     }
 
     /**
+     * The declared classes and the capability tokens each is granted, sorted, so two
+     * registries that allow the same things compare equal.
+     *
+     * @return array<class-string, list<string>>
+     */
+    public function manifest(): array
+    {
+        $manifest = [];
+        foreach ($this->granted as $class => $caps) {
+            $tokens = array_map(Wire::capabilityToken(...), $caps);
+            sort($tokens);
+            $manifest[$class] = $tokens;
+        }
+        ksort($manifest);
+
+        return $manifest;
+    }
+
+    /**
      * Rebuild a wire value, or refuse it as a value. Every gate is checked before
      * a single object is constructed. The return is the rebuilt object, or a
      * `Refused` (itself an object — the return type is `object` because PHP forbids

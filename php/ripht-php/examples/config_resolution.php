@@ -8,12 +8,13 @@ namespace Ripht\Examples;
  * CONFIG RESOLUTION — a plain PHP app on ripht-php. It is the generality proof for the
  * config model: a CONSUMER-SIDE resolver (the functions below) layers `defaults < files < per-env < envVars < secrets`, does `${VAR}`
  * interpolation, and key-sorts the result into a deterministic snapshot. That snapshot is
- * handed to the Runtime as `configSnapshot`, and the secret-tagged keys as `secretKeys`.
- * The comproot types the snapshot into an `AppSettings`, `$main` unwraps it via
- * `AppSettings::of($ctx)`, and `Ripht\Config\Redact` masks a secret before a log line.
+ * handed to the Runtime as the `main` app's config slice, and the secret-tagged keys as
+ * its `secretKeys`. The app's boot file types the slice into an `AppSettings`, `$main`
+ * unwraps it via `AppSettings::of($ctx)`, and `Ripht\Config\Redact` masks a secret
+ * before a log line.
  *
  * The resolver lives HERE, in the app: config resolution is the consumer's job, and this
- * example is the reference pattern for the framework-agnostic `configSnapshot` +
+ * example is the reference pattern for the framework-agnostic `AppEntry` config slice +
  * `secretKeys` seam.
  *
  * Run (from php/ripht-php):
@@ -23,10 +24,11 @@ namespace Ripht\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Config\Redact;
 use Ripht\Contract\Context;
 use Ripht\Examples\ConfigResolution\AppSettings;
-use Ripht\Examples\ConfigResolution\SettingsComproot;
 use Ripht\Runtime\Runtime;
 
 /**
@@ -52,10 +54,7 @@ function config_resolution_demo(): array
     $snapshot = resolve_config(__DIR__ . '/config', $env['APP_ENV'], $env, $secrets);
 
     $runtime = new Runtime(
-        comprootClass: SettingsComproot::class,
-        configSnapshot: $snapshot,
-        secretKeys: $secretKeys,
-        autoloadPath: __DIR__ . '/../vendor/autoload.php',
+        apps: Apps::single(new AppEntry(__DIR__ . '/ConfigResolution/boot.php', config: $snapshot, secretKeys: $secretKeys)),
     );
 
     /** @var array<string, mixed> $result */

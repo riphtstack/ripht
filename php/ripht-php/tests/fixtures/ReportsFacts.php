@@ -4,17 +4,17 @@ declare(strict_types=1);
 
 namespace Ripht\Fixtures;
 
+use Ripht\Boot;
 use Ripht\Contract\Context;
 use Ripht\Contract\Runnable;
-use Ripht\Fork\ReproducingFacts;
 
 /**
- * Returns the exact `ReproducingFacts` the far comproot built, so a crossing's facts can
+ * Returns the exact `Boot` the far app's env received, so a crossing's facts can
  * be compared field-for-field against the root-boot facts — the determinism guardrail.
  */
 final readonly class ReportsFacts implements Runnable
 {
-    public function __invoke(Context $context): ReproducingFacts
+    public function __invoke(Context $context): Boot
     {
         return ConfigEnv::of($context)->facts;
     }

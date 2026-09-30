@@ -9,7 +9,7 @@ use Ripht\Contract\Context;
 /**
  * The consumer-owned environment carried on the far scope: an opaque `mixed` to core,
  * a typed shape here. `of()` binds it from the scope's carried value at the dispatch
- * boundary, failing loudly when the comproot never established one.
+ * boundary, failing loudly when the app never established one.
  */
 final readonly class WorkerEnv
 {

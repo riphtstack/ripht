@@ -7,7 +7,7 @@ declare(strict_types=1);
  * memory and hands it to a fork child directly, so no process in the tree carries it in
  * its environment. The script cannot read the secret, so it asserts on the environment
  * keys instead, in the root and in a real `runProcess` child: `getenv('RIPHT_FP_SECRET')`
- * is false, no `getenv()` key and no `ReproducingFacts::$envVars` key names the secret,
+ * is false, no `getenv()` key and no `Boot::$envVars` key names the secret,
  * and a wire minted in the root still verifies in the child.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
@@ -16,8 +16,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Contract\Context;
-use Ripht\Fixtures\ConfigComproot;
 use Ripht\Fixtures\ConfigEnv;
 use Ripht\Fixtures\FingerprintWire;
 use Ripht\Fixtures\ReportsSecretEnv;
@@ -45,10 +46,7 @@ $parentPid = getmypid() ?: 0;
 
 /** A real-spawn runtime: not deterministic, so `runProcess` forks a sibling process. */
 $runtime = new Runtime(
-    registry: new ConfigComproot()->registry(),
-    comprootClass: ConfigComproot::class,
-    configSnapshot: ['label' => 'secret-out-of-band'],
-    autoloadPath: __DIR__ . '/../vendor/autoload.php',
+    apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/config.php', config: ['label' => 'secret-out-of-band'])),
 );
 
 $out = $runtime->run(static function (Context $c): array {
@@ -64,7 +62,7 @@ $child = is_array($out) ? ($out['child'] ?? null) : null;
 /** ROOT: the process env and the root-boot facts carry no secret key. */
 $assert(getenv('RIPHT_FP_SECRET') === false, 'root: getenv(RIPHT_FP_SECRET) is false');
 $assert(!$namesSecret(array_keys(getenv())), 'root: no getenv() key names the secret');
-$assert(!$namesSecret($rootFactsKeys), 'root: no ReproducingFacts envVars key names the secret');
+$assert(!$namesSecret($rootFactsKeys), 'root: no Boot envVars key names the secret');
 
 /** CHILD: a real sibling process, with the same absence, and the root-minted wire verifies. */
 $report = $child instanceof Completed && is_array($child->value) ? $child->value : null;
@@ -75,7 +73,7 @@ $assert(
 );
 $assert($report !== null && $report['secretEnv'] === false, 'child: getenv(RIPHT_FP_SECRET) is false');
 $assert($report !== null && !$namesSecret($report['envKeys']), 'child: no getenv() key names the secret');
-$assert($report !== null && !$namesSecret($report['factsKeys']), 'child: no ReproducingFacts envVars key names the secret');
+$assert($report !== null && !$namesSecret($report['factsKeys']), 'child: no Boot envVars key names the secret');
 $assert(
     $report !== null && $report['verified'] === true,
     'child: a wire minted in the root verifies in the child (the secret crossed out of band)',

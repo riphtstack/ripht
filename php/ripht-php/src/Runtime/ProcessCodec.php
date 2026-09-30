@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
+use Ripht\AppEntry;
 use Ripht\Contract\Completion;
 use Ripht\Outcome\Cancelled;
 use Ripht\Outcome\CancelCause;
@@ -23,43 +24,46 @@ use Ripht\Outcome\Threw;
  * all carry `protocol`, so a reader reads the version without first knowing which kind it
  * is. A refusal body has no `ok`/`kind` beyond `kind: 'refused'`; a `Completion` body
  * carries `kind` in `completed|threw|cancelled|hostfault`.
+ *
+ * @phpstan-type WireBody array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}
+ * @phpstan-type Init array{protocol?: int, app?: string, boot_path?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: WireBody, crossed_wire?: list<WireBody>}
+ * @phpstan-type Projected array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}
  */
 final class ProcessCodec
 {
-    /** The reply/init body schema version (the `ripht-php-worker` v7 lineage). */
-    public const int PROTOCOL = 7;
+    /**
+     * The fork body schema version, carried by the init body and by both reply kinds. A
+     * reader on another version refuses (child side) or reports a host fault (parent side).
+     */
+    public const int PROTOCOL = 8;
 
     /**
      * Encode the parent's version-led INIT body, the single source of truth for the init
-     * shape both fork paths build: the child's re-location inputs (autoload path, comproot
-     * class, the captured config snapshot, and the `secret_keys` manifest) plus the
-     * projected wires (the `Runnable` and the named crossed overrides). The spawned path
-     * ({@see Context::runProcess}) writes the result over the socket; the deterministic
-     * in-process path ({@see Context::crossInProcess}) round-trips it through {@see Frame}.
+     * shape both fork paths build: the app's name, its resolved boot path, that app's config
+     * slice and secret keys, and the projected wires (the `Runnable` and the named crossed
+     * overrides). No class name crosses outside the wires: the child learns its app only
+     * from the boot file the path names. The spawned path ({@see Context::runProcess})
+     * writes the result over the socket; the deterministic in-process path
+     * ({@see Context::crossInProcess}) round-trips it through {@see Frame}.
      *
-     * `secret_keys` rides BESIDE `config_snapshot`: it is egress/redaction metadata a
-     * child's traces mask by, NEVER a fact the comproot reads (it is absent from
-     * `ReproducingFacts`).
+     * `app` is carried for diagnostics; the child boots from `boot_path` alone. `secret_keys`
+     * is redaction metadata for the child's egress and is never part of the `Boot`.
      *
-     * @param array<string, mixed> $configSnapshot
-     * @param list<string> $secretKeys
-     * @param array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string} $runnableWire
-     * @param list<array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}> $crossedWires
+     * @param Projected $runnableWire
+     * @param list<Projected> $crossedWires
      */
     public static function encodeInit(
-        string $autoloadPath,
-        string $comprootClass,
-        array $configSnapshot,
-        array $secretKeys,
+        string $app,
+        AppEntry $entry,
         array $runnableWire,
         array $crossedWires,
     ): string {
         return json_encode([
             'protocol' => self::PROTOCOL,
-            'autoload_path' => $autoloadPath,
-            'comproot_class' => $comprootClass,
-            'config_snapshot' => $configSnapshot,
-            'secret_keys' => $secretKeys,
+            'app' => $app,
+            'boot_path' => $entry->path,
+            'config_snapshot' => $entry->config,
+            'secret_keys' => $entry->secretKeys,
             'runnable_wire' => $runnableWire,
             'crossed_wire' => $crossedWires,
         ], JSON_THROW_ON_ERROR);

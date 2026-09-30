@@ -19,8 +19,8 @@ use Ripht\Outcome\Threw;
  *
  * Faking a dependency needs NO mock framework and no helper here — the override IS the
  * test seam. Build the far `Env` with the fake in place and hand it to the scope with
- * `$context->withCarried($fakeEnv)` (or a test `Comproot` that builds the `Env` from a
- * test `configSnapshot`), then run the unit under that scope. That is the EXACT path
+ * `$context->withCarried($fakeEnv)` (or a test boot file whose env reads a test config
+ * slice), then run the unit under that scope. That is the EXACT path
  * production uses: a unit always resolves its dependencies from the carried `Env` at
  * dispatch, so a test drives the real resolution and the outcome reflects the fake. These
  * assertions then check that outcome.

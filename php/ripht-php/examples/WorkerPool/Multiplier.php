@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Examples\WorkerPool;
 
-/** A dependency rebuilt fresh in each child by the comproot (never forked live). */
+/** A dependency rebuilt fresh in each child by the app's env (never forked live). */
 final class Multiplier
 {
     public function __construct(

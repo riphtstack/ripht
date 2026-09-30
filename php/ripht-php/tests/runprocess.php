@@ -5,9 +5,9 @@ declare(strict_types=1);
 /**
  * Context::runProcess(Runnable): real cross-process EXECUTION in a FRESH
  * re-exec'd sibling process (no parent heap). The unit is projected, a sibling is
- * spawned by the `ripht_process_run` native, the child re-locates the app comproot
- * by class-string, rebuilds the base Env, rehydrates the Runnable through the
- * comproot's Registry (gated), runs it, and projects its Completion back. A named
+ * spawned by the `ripht_process_run` native, the child loads the app's boot file,
+ * builds the far env, rehydrates the Runnable through the app's Registry (gated),
+ * runs it, and projects its Completion back. A named
  * override that will not cross a fork is Refused parent-side (no process spawned); an
  * unlisted Runnable is Refused child-side. The calling fiber parks while the sibling
  * works. Nothing the caller binds fiber-locally reaches the far unit, spawned or
@@ -19,12 +19,13 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Outcome\Completed;
 use Ripht\Contract\Context;
 use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
 use Ripht\Fixtures\Adder;
-use Ripht\Fixtures\AppComproot;
 use Ripht\Fixtures\Boom;
 use Ripht\Fixtures\LocalOnly;
 use Ripht\Fixtures\NeedsDoubler;
@@ -47,19 +48,12 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 };
 
 $parentPid = getmypid() ?: 0;
-$autoloadPath = __DIR__ . '/../vendor/autoload.php';
-
 /**
- * One Runtime for the whole stage: the comproot supplies the far allowlist (its
- * Registry), the config snapshot carries a multiplier factor, and the autoload path
- * lets each fresh child re-locate the fixtures.
+ * One app for the whole stage: its boot file supplies the far allowlist (its Registry)
+ * and the env, and its config slice carries a multiplier factor.
  */
-$runtime = static fn (): Runtime => new Runtime(
-    registry: new AppComproot()->registry(),
-    comprootClass: AppComproot::class,
-    configSnapshot: ['factor' => 10],
-    autoloadPath: $autoloadPath,
-);
+$apps = Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/app.php', config: ['factor' => 10]));
+$runtime = static fn (): Runtime => new Runtime(apps: $apps);
 
 $out = $runtime()->run(static function (Context $c): array {
     return [
@@ -81,7 +75,7 @@ $threw = $out['threw'];
 $assert($threw instanceof Threw && $threw->class === 'RuntimeException', 'a far-side throw returns as Threw');
 $assert($threw instanceof Threw && ($threw->provenance['crossed_process'] ?? false) === true, 'the Threw is marked crossed_process');
 
-/** 3) CHILD-SIDE refusal: an undeclared Runnable is Refused after the comproot's Registry rebuilds, never run. */
+/** 3) CHILD-SIDE refusal: an undeclared Runnable is Refused by the app's Registry, never run. */
 $refused = $out['refused'];
 $assert($refused instanceof Refused && $refused->reason === 'undeclared', 'an undeclared Runnable is Refused(undeclared) child-side, never run');
 
@@ -116,7 +110,7 @@ $assert($par[1] instanceof Completed && $par[1]->value === 5, 'the ticker comple
 $assert($ticks === 5, 'the ticker ran while runProcess parked (the carrier was not blocked)');
 
 /**
- * 6) The comproot built the far Env from ReproducingFacts + the config snapshot, and a
+ * 6) The app's env closure built the far env from the Boot and its config slice, and a
  *    NAMED $cross override crossed and was merged onto it.
  */
 $env = $runtime()->run(static function (Context $c): array {
@@ -129,19 +123,19 @@ $env = $runtime()->run(static function (Context $c): array {
 });
 $assert(
     $env['doubler'] instanceof Completed && $env['doubler']->value === 42,
-    'the comproot-built Env supplies the Doubler far-side (21*2)',
+    'the app-built env supplies the Doubler far-side (21*2)',
 );
 $assert(
     $env['multiplier'] instanceof Completed && $env['multiplier']->value === 30,
-    'the config snapshot crossed as data: the Multiplier factor (10) applied (3*10)',
+    'the config slice crossed as data: the Multiplier factor (10) applied (3*10)',
 );
 $assert(
     $env['noteless'] instanceof Completed && $env['noteless']->value === 'none',
-    'with no crossed Note the comproot merges nothing',
+    'with no crossed Note the env merges nothing',
 );
 $assert(
     $env['noted'] instanceof Completed && $env['noted']->value === 'crossed-hello',
-    'a named crossed override reaches the comproot and is merged onto the far Env',
+    'a named crossed override reaches the env closure and is merged onto the far env',
 );
 
 /**
@@ -156,13 +150,7 @@ $probe = static fn (Runtime $mode): array => $mode->run(
     ]),
 );
 $probes = [
-    'deterministic' => $probe(new Runtime(
-        deterministic: true,
-        registry: new AppComproot()->registry(),
-        comprootClass: AppComproot::class,
-        configSnapshot: ['factor' => 10],
-        autoloadPath: $autoloadPath,
-    )),
+    'deterministic' => $probe(new Runtime(deterministic: true, apps: $apps)),
     'real' => $probe($runtime()),
 ];
 $farSides = [];

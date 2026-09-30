@@ -19,10 +19,11 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Outcome\Cancelled;
 use Ripht\Outcome\CancelCause;
 use Ripht\Contract\Context;
-use Ripht\Fixtures\AppComproot;
 use Ripht\Fixtures\SlowPidWriter;
 use Ripht\Runtime\Runtime;
 use Ripht\SocketTransport;
@@ -45,11 +46,8 @@ if ($pidFile === false) {
     exit(1);
 }
 $t0 = hrtime(true);
-$autoloadPath = __DIR__ . '/../vendor/autoload.php';
 $results = new Runtime(
-    registry: new AppComproot()->registry(),
-    comprootClass: AppComproot::class,
-    autoloadPath: $autoloadPath,
+    apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/app.php')),
 )->run(static function (Context $c) use ($pidFile): array {
     return $c->withDeadline(0.15)->parallel([
         static fn (Context $x): mixed => $x->runProcess(new SlowPidWriter($pidFile)),

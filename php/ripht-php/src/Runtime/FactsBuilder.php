@@ -4,27 +4,24 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
-use Ripht\Fork\ReproducingFacts;
+use Ripht\Boot;
 
 /**
- * The ONE builder of a fork's REPRODUCING facts, called with the SAME-source inputs at
- * root boot ({@see Runtime::run}) and at a fork crossing ({@see ForkCore::produce}). That
- * single call site is the determinism enforcer: identical `(configSnapshot, autoloadPath)`
- * in a fresh child of the same binary yields a byte-identical `ReproducingFacts` by
- * construction, which is exactly what lets a fork re-run reproduce the parent's base `Env`.
+ * The one builder of a `Boot`, called with the same config slice at root boot
+ * ({@see Runtime::run}) and at a crossing ({@see ForkCore::produce}). A fresh child of the
+ * same binary given the same slice builds an identical `Boot`, which is what lets an app's
+ * env reproduce across processes.
  *
- * Every field but `config` is derived LOCALLY and is reproducing only under the
- * seal-after-boot immutability (no post-boot `putenv`/`chdir`); `config` is the one field
- * that crosses as data because it is disk-read and outside that immutability.
+ * Every field but `config` is derived locally, and reproduces only while the process does
+ * not `putenv()` or `chdir()` after boot; `config` crosses as data.
  *
- * The fork-reserved transport vars are OWNED here — they are stripped from `envVars` so a
- * comproot never sees them even on the fork path. {@see ForkCore} re-exports `HANDLE_ENV`
- * for the fork transport, a one-way ForkCore→FactsBuilder dependency that keeps the builder
- * and the crossing core acyclic.
+ * The fork transport's reserved variables are stripped from `envVars` here, so an env
+ * never sees them. {@see ForkCore} re-exports `HANDLE_ENV` for the transport, which keeps
+ * the dependency one-way, from the crossing core to this builder.
  */
 final class FactsBuilder
 {
-    /** The fork-reserved env vars, stripped from `ReproducingFacts::$envVars` so a comproot never sees them. */
+    /** The fork-reserved env vars, stripped from `Boot::$envVars`. */
     public const string MARKER_ENV = 'RIPHT_FORK_CHILD';
 
     public const string FD_ENV = 'RIPHT_FORK_CHILD_FD';
@@ -32,22 +29,18 @@ final class FactsBuilder
     public const string HANDLE_ENV = 'RIPHT_FORK_CHILD_HANDLE';
 
     /**
-     * Build the reproducing facts from the two SAME-source inputs both call sites pass:
-     * the host-materialized config snapshot (crossed as data) and the app autoload path
-     * (whose directory is the app root). Everything else — the runtime/build fingerprint,
-     * cwd, the fork-reserved-stripped env, os, and arch — is derived locally and is
-     * identical in a fresh child of the same binary.
+     * Build the `Boot` for an app's config slice. The build fingerprint, cwd, environment,
+     * os and arch are derived locally and are identical in a fresh child of the same binary.
      *
-     * @param array<string, mixed> $configSnapshot
+     * @param array<string, mixed> $config
      */
-    public static function build(array $configSnapshot, string $autoloadPath): ReproducingFacts
+    public static function build(array $config): Boot
     {
-        return new ReproducingFacts(
+        return new Boot(
             buildFingerprint: self::buildFingerprint(),
             cwd: getcwd() ?: '',
             envVars: self::localEnv(),
-            config: $configSnapshot,
-            appRoot: dirname($autoloadPath),
+            config: $config,
             os: PHP_OS_FAMILY,
             arch: php_uname('m'),
         );
@@ -63,9 +56,8 @@ final class FactsBuilder
     }
 
     /**
-     * The application environment with the fork-reserved transport vars removed, so a
-     * comproot cannot read them even here. At root and on the in-process path they are
-     * simply absent, so the strip is a harmless no-op.
+     * The application environment with the fork-reserved transport vars removed. At root
+     * and on the in-process path they are absent, so the strip is a no-op there.
      *
      * @return array<string, string>
      */

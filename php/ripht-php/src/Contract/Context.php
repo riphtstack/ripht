@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Contract;
 
+use Ripht\Apps;
 use Ripht\Channel\SelectResult;
 use Ripht\Outcome\Refused;
 use Ripht\Progress;
@@ -144,29 +145,28 @@ interface Context
 
     /**
      * Execute a `Runnable` in a REAL FRESH SIBLING PROCESS (a re-exec'd child with no
-     * parent heap — CPU/fault isolation): project it, spawn the sibling, and far-side
-     * the child re-locates the app's `Comproot` by class-string, rebuilds the base
-     * `Env` from `ReproducingFacts`, rehydrates the `Runnable` through the tier's
-     * `Registry` (gated, allowlist-before-instantiate), runs it under a scope carrying
-     * that `Env`, and projects its `Completion` back. Returns the `Completion` (so the
-     * consumer classifies it exactly like an in-process one), or `Refused` — either a
-     * PARENT-SIDE fast-refuse of a named `$cross` value that is not `Projectable` or
-     * whose `crossesFork()` is false (no process spawned), or a CHILD-SIDE refusal of a
-     * `Runnable`/crossed class the far `Registry` does not allow. The calling fiber
+     * parent heap — CPU/fault isolation), inside the declared app named `$app`: project
+     * it, spawn the sibling, and far-side the child loads that app's boot file (once per
+     * process), builds the far env from a `Boot` and the crossed overrides, rehydrates
+     * the `Runnable` through the app's `Registry` (gated, allowlist-before-instantiate),
+     * runs it under a scope carrying that env, and projects its `Completion` back.
+     * Returns the `Completion` (so the consumer classifies it exactly like an in-process
+     * one), or `Refused` — either PARENT-SIDE (an `$app` the Runtime did not declare is
+     * `unknown_app`; a named `$cross` value whose `crossesFork()` is false is
+     * `does_not_cross_fork`; no process is spawned) or CHILD-SIDE (a boot file refusal, or
+     * a `Runnable`/crossed class the app's `Registry` does not allow). The calling fiber
      * parks until the sibling finishes; cancellation-aware (the deadline kills + reaps
-     * it). Compose N across processes by `parallel([fn($c) => $c->runProcess($a), ...])`.
+     * it).
      *
-     * Nothing crosses implicitly. `$cross` NAMES the projected overrides the child's
-     * `Comproot` merges onto the base `Env`; each must be a `Projectable` the
-     * `Registry` allows, and — when it implements `ScopeCarrier` — declare
-     * `crossesFork() === true`. Everything else the child needs is re-locatable (the
-     * `Comproot` class-string) or derived locally (`ReproducingFacts`). A closure
-     * cannot cross a fresh spawn, which is why the far environment is a re-located
-     * `Comproot`, not a fork-inherited bootstrap.
+     * Nothing crosses implicitly. `$cross` NAMES the projected overrides the app's env
+     * closure receives; each must be a `Projectable` the app's `Registry` allows, and —
+     * when it implements `ScopeCarrier` — declare `crossesFork() === true`. Everything
+     * else the child needs comes from the app's boot file, its config slice, or is
+     * derived locally (`Boot`).
      *
      * @param list<Projectable> $cross
      */
-    public function runProcess(Runnable $work, array $cross = []): Completion|Refused;
+    public function runProcess(Runnable $work, array $cross = [], string $app = Apps::MAIN): Completion|Refused;
 
     /**
      * Run several `Runnable`s cross-process CONCURRENTLY — one `runProcess` per
@@ -174,7 +174,8 @@ interface Context
      * `runProcess` return for that work (`Completion|Refused`), with no
      * `parallel`-style `Completed` wrapping — so `$results[$i]->ok` and
      * `$results[$i]->value` read the outcome directly. `$cross` names the projected
-     * overrides every child merges, exactly as `runProcess` documents. `$maxInFlight`
+     * overrides every child receives and `$app` the declared app every child runs in,
+     * exactly as `runProcess` documents. `$maxInFlight`
      * (> 0) bounds how many children run at once, as in `parallel`: each finishing work
      * launches the next, and null or ≤ 0 launches every work at once. Throws
      * `LogicException` outside a scheduled fiber, exactly like `parallel`.
@@ -183,5 +184,5 @@ interface Context
      * @param list<Projectable> $cross
      * @return list<Completion|Refused>
      */
-    public function parallelProcess(array $works, array $cross = [], ?int $maxInFlight = null): array;
+    public function parallelProcess(array $works, array $cross = [], ?int $maxInFlight = null, string $app = Apps::MAIN): array;
 }

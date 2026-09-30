@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Channel\SelectResult;
 use Ripht\Contract\Channel;
 use Ripht\Contract\Completion;
@@ -21,7 +23,6 @@ use Ripht\Outcome\HostFault;
 use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
 use Ripht\Progress;
-use Ripht\Registry;
 use Ripht\Unwind;
 use Ripht\Wire;
 
@@ -35,15 +36,18 @@ use Ripht\Wire;
  * payload the consumer owns and types, resolved nearest-ancestor-first. Core never
  * inspects, keys, or types it — the consumer binds its typed dependencies from
  * `carried()` at dispatch through its own factory, and never reads `carried()`
- * inside a unit body. The `Registry` is a separate, core-owned field: the
- * process-crossing allowlist `runProcess` gates on, inherited immutably down the
- * tree (a child can never widen it).
+ * inside a unit body. The declared `Apps` are a separate, core-owned field: the apps
+ * `runProcess` can cross into, inherited immutably down the tree (a child can never
+ * add one).
  *
  * Supervision: every work settles as a raw `Completion` — `Completed` |
  * `Cancelled` | `Threw` (unit body) | `HostFault` (reactor/host, distinct). Cancel
  * is an EVENT: a cancelled context releases its parked fibers through the scheduler
  * (deadline / explicit / parent / sibling-fault), `onReap` teardown runs on every
  * path, and a fault in `parallel` cancels its live siblings.
+ *
+ * @phpstan-import-type Init from ProcessCodec
+ * @phpstan-import-type Projected from ProcessCodec
  */
 final class Context implements ContextContract
 {
@@ -92,16 +96,10 @@ final class Context implements ContextContract
     private ?\Fiber $closer = null;
 
     /**
-     * The registry, derivation hook, and the three fork inputs (comproot class,
-     * config snapshot, autoload path) are all COPIED into every child, never read
-     * through the parent — that is what makes them immutable down the chain, exactly
-     * as {@see newChild} documents for the registry.
+     * The derivation hook, the teardown-fault sink, and the declared apps are all COPIED
+     * into every child, never read through the parent — that is what makes them immutable
+     * down the chain, as {@see newChild} documents.
      *
-     * @param array<string, mixed> $configSnapshot the host-materialized config a fork
-     *        child's comproot consumes as data (never re-read from disk)
-     * @param list<string> $secretKeys the config keys whose values are secret — carried
-     *        beside `configSnapshot` for redaction, never read by the comproot (it is not
-     *        a `ReproducingFacts` field)
      * @param ?\Closure(int, FaultSnapshot, Completion): void $onTeardownFault the Runtime-level
      *        diagnostic sink for a teardown hook's swallowed fault — copied into every child like
      *        `onScopeDerived`, so a deep child's teardown fault reaches the same sink. It receives
@@ -116,13 +114,9 @@ final class Context implements ContextContract
         private readonly Scheduler $scheduler,
         private readonly ?self $parent = null,
         private readonly ?int $deadlineAt = null,
-        private readonly ?Registry $registry = null,
         private readonly ?\Closure $onScopeDerived = null,
         private readonly ?\Closure $onTeardownFault = null,
-        private readonly ?string $comprootClass = null,
-        private readonly array $configSnapshot = [],
-        private readonly array $secretKeys = [],
-        private readonly ?string $autoloadPath = null,
+        private readonly ?Apps $apps = null,
     ) {}
 
     public function spawn(callable $work): void
@@ -218,13 +212,9 @@ final class Context implements ContextContract
             $this->scheduler,
             $this,
             $min,
-            $this->registry,
             $this->onScopeDerived,
             $this->onTeardownFault,
-            $this->comprootClass,
-            $this->configSnapshot,
-            $this->secretKeys,
-            $this->autoloadPath,
+            $this->apps,
         ));
     }
 
@@ -243,11 +233,11 @@ final class Context implements ContextContract
 
     /**
      * A concrete child on the same scheduler, inheriting this context's deadline
-     * (internal, self-typed). The `Registry` and the derivation hook are COPIED into
-     * every child, never referenced through the parent: that is what makes the
-     * registry immutable down the chain — a child holds its own copy and has no way
-     * to widen the allowlist it inherited. The teardown-fault sink is copied the same
-     * way, so a deep child's throwing `onReap` reaches the tree's one shared sink.
+     * (internal, self-typed). The declared apps and the derivation hook are COPIED into
+     * every child, never referenced through the parent: that is what makes them
+     * immutable down the chain — a child holds its own copy and has no way to add an app
+     * it did not inherit. The teardown-fault sink is copied the same way, so a deep
+     * child's throwing `onReap` reaches the tree's one shared sink.
      */
     private function newChild(): self
     {
@@ -255,13 +245,9 @@ final class Context implements ContextContract
             $this->scheduler,
             $this,
             $this->deadlineAt,
-            $this->registry,
             $this->onScopeDerived,
             $this->onTeardownFault,
-            $this->comprootClass,
-            $this->configSnapshot,
-            $this->secretKeys,
-            $this->autoloadPath,
+            $this->apps,
         );
     }
 
@@ -352,7 +338,7 @@ final class Context implements ContextContract
 
     /**
      * Derive a real child scope-tree node (via `newChild`, so it is supervised and
-     * inherits this scope's deadline, registry, and derivation hook) whose carried
+     * inherits this scope's deadline, apps, and derivation hook) whose carried
      * slot is SET to `$value`, then fire the tree's `onScopeDerived(parent, child)`
      * hook so a derivation is observable. The child shadows this scope's carried
      * value for its own subtree only; this scope is untouched. The value stays
@@ -374,7 +360,7 @@ final class Context implements ContextContract
      * Derive a child scope-tree node carrying `$sink` as its progress sink — the OUTPUT
      * edge, dual to {@see withCarried}. It routes through {@see adoptScope}/{@see
      * newChild}, so the node is supervised and inherits this scope's deadline and
-     * registry exactly as the carried/deadline derivers do; only the sink is set on it.
+     * apps exactly as the carried/deadline derivers do; only the sink is set on it.
      * The whole subtree spawned under the returned scope resolves the SAME sink through
      * {@see progressSink} (parent-chain walk), so a deep descendant reports up with no
      * re-threading, and a nested `withProgress` shadows it for its own subtree only.
@@ -459,47 +445,39 @@ final class Context implements ContextContract
 
     /**
      * Run a `Runnable` in a REAL FRESH SIBLING PROCESS (a re-exec'd child with no
-     * parent heap — CPU/fault isolation). The unit is projected, a sibling is spawned
-     * by the `ripht_process_run` native, and the parent hands the child everything it
-     * needs over the socket as a version-led init frame: the app autoload path, the
-     * comproot class-string, the captured config snapshot, and the projected wires
-     * (the `Runnable` plus the named crossed overrides). The child re-locates the
-     * comproot, rebuilds the base `Env`, rehydrates the `Runnable` through the
-     * comproot's `Registry` (gated), runs it, and projects its `Completion` back — read
-     * here, decoded, and returned. The calling fiber PARKS on the socket via the fd
-     * reactor, so every other fiber keeps running while the sibling works.
+     * parent heap — CPU/fault isolation), inside the declared app named `$app`. The unit
+     * is projected, a sibling is spawned by the `ripht_process_run` native, and the
+     * parent hands the child everything it needs over the socket as a version-led init
+     * frame: the app's name, its resolved boot path, that app's config slice and secret
+     * keys, and the projected wires (the `Runnable` plus the named crossed overrides).
+     * The child loads the boot file once, builds the far env with the app's env closure,
+     * rehydrates the `Runnable` through the app's `Registry` (gated), runs it, and
+     * projects its `Completion` back — read here, decoded, and returned. The calling
+     * fiber PARKS on the socket via the fd reactor, so every other fiber keeps running
+     * while the sibling works.
      *
-     * Nothing is fork-inherited: a fresh spawn has no parent heap, so the far
-     * environment is a RE-LOCATED comproot (a class-string, never a closure) and the
-     * only per-call data that crosses is the NAMED `$cross` overrides. A `$cross` value
-     * that declares `crossesFork() === false` is a PARENT-SIDE fast-refuse (no process
-     * spawned); an unlisted `Runnable`/crossed class is a CHILD-SIDE `Refused` (its
-     * allowlist lives in the Registry the child's comproot rebuilds).
-     *
-     * Requires a `Registry`, a comproot class, and an autoload path on the Runtime,
-     * inherited immutably onto this context.
+     * Nothing is fork-inherited: a fresh spawn has no parent heap, so the far environment
+     * is rebuilt from the app's boot file, and the only per-call data that crosses is the
+     * NAMED `$cross` overrides. An `$app` the Runtime did not declare is a PARENT-SIDE
+     * `Refused('', 'unknown_app')`, checked first; a `$cross` value that declares
+     * `crossesFork() === false` is a parent-side fast-refuse too (no process spawned); an
+     * unlisted `Runnable`/crossed class is a CHILD-SIDE `Refused` (its allowlist is the
+     * registry the app's boot file builds).
      *
      * @param list<Projectable> $cross
      */
-    public function runProcess(Runnable $work, array $cross = []): Completion|Refused
+    public function runProcess(Runnable $work, array $cross = [], string $app = Apps::MAIN): Completion|Refused
     {
-        if (!$this->registry instanceof Registry) {
-            throw new \LogicException('Context::runProcess requires a Registry on the Runtime');
-        }
-        $comprootClass = $this->comprootClass;
-        if ($comprootClass === null) {
-            throw new \LogicException('Context::runProcess requires a comproot class on the Runtime');
-        }
-        $autoloadPath = $this->autoloadPath;
-        if ($autoloadPath === null) {
-            throw new \LogicException('Context::runProcess requires an autoload path on the Runtime');
+        $entry = $this->apps?->get($app);
+        if ($entry === null) {
+            return new Refused('', 'unknown_app');
         }
 
         /**
          * PARENT-SIDE fast-refuse: a named override that declares it does not cross a
          * fork is refused BEFORE any process is spawned (no wasted sibling). The
          * Registry allowlist for both the overrides and the `Runnable` is enforced
-         * CHILD-SIDE, where the comproot's rebuilt Registry is authoritative.
+         * CHILD-SIDE, where the app's registry is authoritative.
          */
         foreach ($cross as $item) {
             if ($item instanceof ScopeCarrier && !$item->crossesFork()) {
@@ -518,7 +496,7 @@ final class Context implements ContextContract
          * process.
          */
         if ($scheduler->isDeterministic()) {
-            return $this->crossInProcess($autoloadPath, $comprootClass, $workWire, $crossWires);
+            return $this->crossInProcess($app, $entry, $workWire, $crossWires);
         }
 
         $started = $scheduler->now();
@@ -531,14 +509,7 @@ final class Context implements ContextContract
         $handle = $spawn['handle'];
         $pid = $spawn['pid'];
 
-        $initBody = ProcessCodec::encodeInit(
-            $autoloadPath,
-            $comprootClass,
-            $this->configSnapshot,
-            $this->secretKeys,
-            $workWire,
-            $crossWires,
-        );
+        $initBody = ProcessCodec::encodeInit($app, $entry, $workWire, $crossWires);
 
         try {
             /** Write the init frame, then park on the same handle for the reply frame. */
@@ -569,10 +540,10 @@ final class Context implements ContextContract
 
     /**
      * The DETERMINISTIC in-process crossing: instead of spawning an OS sibling, project →
-     * v7-frame-encode → decode → {@see ForkCore::produce} on THIS context as a coroutine.
+     * frame-encode → decode → {@see ForkCore::produce} on THIS context as a coroutine.
      * It exercises the FULL logical crossing — the `[u32-BE len][body]` framing and
-     * canonical JSON, the operation-fingerprint verify, the Registry allowlist, the
-     * comproot-built far `Env`, and the run — with only the OS spawn and fd inheritance
+     * canonical JSON, the boot-file load, the operation-fingerprint verify, the Registry
+     * allowlist, the app-built far env, and the run — with only the OS spawn and fd inheritance
      * skipped, so a deterministic test reproduces the real crossing without a
      * spawned process. A forged fingerprint or an unlisted class refuses here
      * exactly as it would in a spawned child, because the same `ForkCore` verifies both.
@@ -582,26 +553,23 @@ final class Context implements ContextContract
      * a float, or a key-order bug would otherwise hide behind a live object reference.
      *
      * The far unit runs with an empty fiber-local record, as a spawned child starts with
-     * none: nothing bound by the caller crosses.
+     * none: nothing bound by the caller crosses. The boot file is loaded through the same
+     * per-process {@see BootFile} cache, so each app is evaluated once per process here
+     * too, exactly as in a spawned child. The far unit therefore shares this process's
+     * static state: this path proves the wiring, and isolation is proven only by a real
+     * crossing.
      *
-     * @param array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string} $workWire
-     * @param list<array{v: int, class: class-string, args: array<string, mixed>, id: string, caps: list<string>, fp: string}> $crossWires
+     * @param Projected $workWire
+     * @param list<Projected> $crossWires
      */
-    private function crossInProcess(string $autoloadPath, string $comprootClass, array $workWire, array $crossWires): Completion|Refused
+    private function crossInProcess(string $app, AppEntry $entry, array $workWire, array $crossWires): Completion|Refused
     {
-        $initBody = ProcessCodec::encodeInit(
-            $autoloadPath,
-            $comprootClass,
-            $this->configSnapshot,
-            $this->secretKeys,
-            $workWire,
-            $crossWires,
-        );
+        $initBody = ProcessCodec::encodeInit($app, $entry, $workWire, $crossWires);
 
         $framed = Frame::encode($initBody);
         /** @var array{1: int} $header */
         $header = unpack('N', substr($framed, 0, 4));
-        /** @var array{protocol?: int, autoload_path?: string, comproot_class?: string, config_snapshot?: array<string, mixed>, secret_keys?: list<string>, runnable_wire?: array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}, crossed_wire?: list<array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>, fp?: string}>} $init */
+        /** @var Init $init */
         $init = json_decode(substr($framed, 4, $header[1]), true, 512, JSON_THROW_ON_ERROR);
 
         return $this->scheduler->isolated(fn (): Completion|Refused => ForkCore::produce($init, $this));
@@ -612,7 +580,7 @@ final class Context implements ContextContract
      * child of a nursery under this context, one fiber per work. Every fiber parks on its
      * child's reply, so the siblings run in parallel; a done-counter resumes the calling
      * fiber once the last slot settles. The same `$cross` overrides are handed to every
-     * child.
+     * child, and every work crosses into the same declared app, `$app`.
      *
      * `$maxInFlight` (> 0) bounds how many works are in flight at once, as in `parallel`:
      * the first `min($maxInFlight, count($works))` launch at entry and each finishing work
@@ -635,7 +603,7 @@ final class Context implements ContextContract
      * @param list<Projectable> $cross
      * @return list<Completion|Refused>
      */
-    public function parallelProcess(array $works, array $cross = [], ?int $maxInFlight = null): array
+    public function parallelProcess(array $works, array $cross = [], ?int $maxInFlight = null, string $app = Apps::MAIN): array
     {
         $total = count($works);
         if ($total === 0) {
@@ -656,14 +624,14 @@ final class Context implements ContextContract
          */
         $inherit = Scheduler::currentBindings();
 
-        $launch = function () use (&$launch, &$next, &$done, &$results, $total, $works, $cross, $nursery, $parent, $inherit): void {
+        $launch = function () use (&$launch, &$next, &$done, &$results, $total, $works, $cross, $app, $nursery, $parent, $inherit): void {
             $index = $next;
             $next++;
             $child = $nursery->newChild();
             $work = $works[$index];
-            $fiber = $this->scheduler->fiber(function () use ($work, $cross, $child, $index, &$results, &$done, &$next, $total, $parent, $nursery, &$launch): void {
+            $fiber = $this->scheduler->fiber(function () use ($work, $cross, $app, $child, $index, &$results, &$done, &$next, $total, $parent, $nursery, &$launch): void {
                 $completion = $this->runFramed(
-                    static fn (self $framed): Completion|Refused => $framed->runProcess($work, $cross),
+                    static fn (self $framed): Completion|Refused => $framed->runProcess($work, $cross, $app),
                     $child,
                 );
                 $settled = $completion instanceof Completed ? $completion->value : null;

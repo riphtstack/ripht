@@ -12,7 +12,7 @@ use Ripht\Registry;
  * Reports what a fork child can see of the fingerprint secret, and whether a wire minted
  * in the root verifies here. The child can never read the secret itself, so it reports
  * the environment keys instead: the process env from `getenv()` and the `envVars` of the
- * `ReproducingFacts` its comproot received. A root wire that rehydrates in the child
+ * `Boot` its app's env received. A root wire that rehydrates in the child
  * proves the secret reached the child through the host, not through the environment.
  */
 final readonly class ReportsSecretEnv implements Runnable

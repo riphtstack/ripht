@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
-use Ripht\Contract\Comproot;
+use Ripht\Apps;
+use Ripht\BootRefused;
 use Ripht\Contract\Runtime as RuntimeContract;
 use Ripht\Native\Duplex as NativeDuplex;
 use Ripht\Outcome\CancelCause;
-use Ripht\Registry;
+use Ripht\Outcome\Refused;
 use Ripht\Unwind;
 
 /**
@@ -19,23 +20,13 @@ use Ripht\Unwind;
  * construction for reproducible tests. On a host that registers the `signals`
  * endpoint, SIGINT and SIGTERM cancel the root with `Interrupt` and `Terminate`.
  *
- * The `Registry`, `onScopeDerived`, and the three fork inputs belong to the Runtime,
- * not to any capability bag: the registry is the process-crossing allowlist the root
- * context (and every descendant, immutably) carries for `runProcess`, and
- * `onScopeDerived` is the derivation hook fired whenever a scope carries a new value.
- * The fork inputs — `comprootClass` (the re-locatable composition-root class-string a
- * fresh child re-locates and runs), `configSnapshot` (the host-materialized config the
- * child's comproot consumes as data, never re-read from disk), and `autoloadPath` (the
- * app autoloader the child requires before resolving the comproot) — are what a
- * `runProcess` child needs to rebuild its world with no parent heap. All are threaded
- * onto the root context here and inherited down the whole tree.
- *
- * `secretKeys` rides ALONGSIDE `configSnapshot` but is a SEPARATE manifest, not a facts
- * field: it names the config keys whose values are secret, so an egress/redaction step
- * ({@see \Ripht\Config\Redact}) can mask them before a trace or dump leaves the process.
- * The comproot never reads it — it is absent from `ReproducingFacts` — so it is threaded
- * onto the context and crossed beside `config_snapshot` in the fork init frame so a
- * fork child's traces can redact too.
+ * `onScopeDerived`, `onTeardownFault`, and the declared `apps` belong to the Runtime,
+ * not to any capability bag, and are threaded onto the root context and inherited down
+ * the whole tree. `onScopeDerived` is the derivation hook fired whenever a scope carries
+ * a new value. `apps` names the boot files this Runtime can run: the root boots `main`,
+ * and `runProcess` crosses into any declared app by name, carrying only that app's
+ * config slice and secret keys. With no apps, `$main` runs bare and every `runProcess`
+ * is refused parent-side.
  *
  * `onTeardownFault` is the DUAL of `onScopeDerived`: a Runtime-level diagnostic sink,
  * wired here and threaded onto the root context (inherited immutably down the whole tree,
@@ -49,20 +40,11 @@ use Ripht\Unwind;
  */
 final class Runtime implements RuntimeContract
 {
-    /**
-     * @param array<string, mixed> $configSnapshot
-     * @param list<string> $secretKeys the config keys whose values are secret — egress
-     *        metadata for redaction, never read by the comproot
-     */
     public function __construct(
         private readonly bool $deterministic = false,
-        private readonly ?Registry $registry = null,
         private readonly ?\Closure $onScopeDerived = null,
         private readonly ?\Closure $onTeardownFault = null,
-        private readonly ?string $comprootClass = null,
-        private readonly array $configSnapshot = [],
-        private readonly array $secretKeys = [],
-        private readonly ?string $autoloadPath = null,
+        private readonly ?Apps $apps = null,
     ) {}
 
     public static function deterministic(): self
@@ -77,13 +59,9 @@ final class Runtime implements RuntimeContract
             $scheduler,
             null,
             null,
-            $this->registry,
             $this->onScopeDerived,
             $this->onTeardownFault,
-            $this->comprootClass,
-            $this->configSnapshot,
-            $this->secretKeys,
-            $this->autoloadPath,
+            $this->apps,
         );
         $scope = $this->bootScope($root);
         $result = null;
@@ -170,40 +148,29 @@ final class Runtime implements RuntimeContract
     }
 
     /**
-     * The scope `$main` runs under. With a comproot on the Runtime, the ROOT mirrors a
-     * fork child: require the app autoloader (idempotent — a no-op at root, where the app
-     * is already loaded), build the SAME `ReproducingFacts` a fork would via the one
-     * shared {@see FactsBuilder}, invoke the comproot for the base `Env`, and derive a
-     * carried child for it — so the root has a base `Env` exactly as {@see ForkCore}
-     * gives a far unit one under `$host->withCarried($farEnv)`, while the bare root stays
-     * the supervision arbiter. With NO comproot, `$main` runs bare on the root and
-     * `carried()` is `null` — the legitimate no-comproot mode.
+     * The scope `$main` runs under. With apps declared, the root boots `main` exactly as a
+     * crossing boots its app: build the `Boot` from `main`'s config slice through the one
+     * shared {@see FactsBuilder}, load the boot file through {@see BootFile} (once per
+     * process), call the app's env closure with no crossed overrides, and derive a carried
+     * child for the result — while the bare root stays the supervision arbiter. With no
+     * apps, `$main` runs bare on the root and `carried()` is `null`.
      *
-     * A comproot class with no autoload path (or one that is not a `Comproot`) is a BOOT
-     * ERROR, never a silent fallback: the carried-`Env` model is the whole point of
-     * naming a comproot.
+     * A boot file that is missing, returns no `App`, throws, or loads itself is a boot
+     * error, thrown as {@see BootRefused}, never a silent fallback to a bare root.
      */
     private function bootScope(Context $root): Context
     {
-        if ($this->comprootClass === null) {
+        $entry = $this->apps?->get(Apps::MAIN);
+        if ($entry === null) {
             return $root;
         }
-        if ($this->autoloadPath === null) {
-            throw new \LogicException('Runtime with a comproot class requires an autoloadPath to boot the base Env');
-        }
-        require_once $this->autoloadPath;
 
-        $comprootClass = $this->comprootClass;
-        if (!class_exists($comprootClass)) {
-            throw new \LogicException('Runtime comproot class does not exist: ' . $comprootClass);
-        }
-        $comproot = new $comprootClass();
-        if (!$comproot instanceof Comproot) {
-            throw new \LogicException('Runtime comproot class is not a Comproot: ' . $comprootClass);
+        $boot = FactsBuilder::build($entry->config);
+        $app = BootFile::load($entry->path, $boot);
+        if ($app instanceof Refused) {
+            throw BootRefused::from($app, $entry->path, BootFile::fault($entry->path));
         }
 
-        $baseEnv = $comproot(FactsBuilder::build($this->configSnapshot, $this->autoloadPath), null);
-
-        return $root->withCarried($baseEnv);
+        return $root->withCarried(($app->env)($boot, null));
     }
 }

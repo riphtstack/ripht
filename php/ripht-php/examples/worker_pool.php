@@ -7,10 +7,10 @@ namespace Ripht\Examples;
 /**
  * WORKER POOL — cross-process work. Several `Runnable` jobs run in REAL
  * FRESH SIBLING PROCESSES (CPU/fault isolation, no parent heap). Each is gated by the
- * far allowlist the comproot rebuilds (an undeclared job is Refused, never run), and
- * the comproot — re-located by class-string in every child — DERIVES the far scope by
- * carrying a freshly rebuilt dependency from `ReproducingFacts` + the config snapshot
- * (a forked live handle would corrupt, so nothing is inherited). A job binds its typed
+ * far allowlist the app's boot file builds (an undeclared job is Refused, never run),
+ * and the boot file — evaluated once in every child — DERIVES the far scope by carrying
+ * a freshly rebuilt dependency from the `Boot` and the app's config slice (a forked live
+ * handle would corrupt, so nothing is inherited). A job binds its typed
  * dependency from the far scope's `WorkerEnv` at dispatch. Results come back as
  * `Completion`s to classify. Straight-line, no async/await.
  *
@@ -21,13 +21,14 @@ namespace Ripht\Examples;
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
 use Ripht\Outcome\Refused;
 use Ripht\Contract\Runnable;
 use Ripht\Examples\WorkerPool\ForbiddenJob;
 use Ripht\Examples\WorkerPool\ScaleJob;
-use Ripht\Examples\WorkerPool\WorkerComproot;
 use Ripht\Runtime\Runtime;
 
 /**
@@ -39,15 +40,11 @@ function worker_pool_demo(): array
     $refused = false;
 
     /**
-     * The comproot supplies the far allowlist (its Registry) and the base environment;
-     * the config snapshot carries the multiplier factor, and the autoload path lets a
-     * fresh child re-locate the comproot and jobs.
+     * The app's boot file supplies the far allowlist (its Registry) and the base
+     * environment; its config slice carries the multiplier factor.
      */
     $runtime = new Runtime(
-        registry: new WorkerComproot()->registry(),
-        comprootClass: WorkerComproot::class,
-        configSnapshot: ['factor' => 10],
-        autoloadPath: __DIR__ . '/../vendor/autoload.php',
+        apps: Apps::single(new AppEntry(__DIR__ . '/WorkerPool/boot.php', config: ['factor' => 10])),
     );
 
     $runtime->run(static function (Context $c) use (&$results, &$refused): void {
