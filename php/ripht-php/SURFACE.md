@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.9
+# ripht-php SURFACE contract — v1.10
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -53,13 +53,32 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   timer-only wait polls the reactor bounded by the soonest timer or deadline instead of sleeping, so
   a frame wakes it at once. A wait with only blocked fibers stays a deadlock (`HostFault('deadlock')`);
   a frame already waiting is read first, so a signal delivered before the deadlock wins.
+- **Idle.** `Ripht\Runtime\Idle::after(float $seconds, \Closure(): void $callback)` (`$seconds` a
+  positive, finite duration of at least 1 ns, else `Ripht\Runtime\IdleRefused`; fields `afterNs`,
+  `callback`, `private(set)`), passed as `Runtime(idle: …)`, which installs it through
+  `Scheduler::onIdle(int $afterNs, \Closure(): void $callback)` — one per scheduler (a second throws
+  `IdleRefused`, a `LogicException`). An idle period starts when the loop first waits after fibers ran
+  and ends when the next fiber steps; the callback fires **once per idle period** that reaches the
+  threshold, so a loop parked for hours runs it once, not every `$seconds`. The threshold is measured
+  on `Scheduler::now()`: under the deterministic runtime the wait jumps virtual time to the idle due
+  point when it comes before the next wake, so the callback reads `now()` exactly there. While a period
+  is open, the poll, `usleep`, and virtual-jump waits are bounded by the sooner of the next wake and the
+  idle due point. The hook is not a park: it never keeps `run()` alive, never fires while the loop
+  settles a deadlock, and never fires after the loop drained. The callback takes no arguments and runs
+  on the loop outside every fiber (like the signal callback): a park inside it throws, and any throw is
+  caught into `Scheduler::faults()` with the hook left installed. Fiber-local storage is out of reach
+  there (`get`/`with` throw `Unbound`, `find` returns null), as in any loop callback. It may schedule work through a captured `Context::spawn`, which runs next turn and ends
+  the period. `gc_collect_cycles()` there runs collected objects' destructors inline, not in PHP's GC
+  destructor fiber (8.5.10 `Zend/zend_gc.c:2095-2098` branches on `EG(active_fiber)`). Uninstalled,
+  it costs one null check per wait.
 - ~~`Runtime(bool $deterministic = false, ?Registry $registry = null, ?\Closure $onScopeDerived = null,
   ?\Closure $onTeardownFault = null, ?string $comprootClass = null, array $configSnapshot = [],
   list<string> $secretKeys = [], ?string $autoloadPath = null)` — the fork and config inputs are covered
   under § Cross-process execution and § Config; `$registry` is the process-crossing allowlist for `runProcess`
   (core input, seeded to the root Context, inherited immutable);~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
 - `Runtime(bool $deterministic = false, ?\Closure $onScopeDerived = null, ?\Closure $onTeardownFault = null,
-  ?Apps $apps = null)` — `$apps` declares the boot files this Runtime can run (§ Apps and boot files): the
+  ?Apps $apps = null, ?Idle $idle = null)` — `$idle` installs the scheduler idle notification (below).
+  `$apps` declares the boot files this Runtime can run (§ Apps and boot files): the
   root boots `main`, and `runProcess` crosses into any declared app by name; it is seeded to the root
   Context and inherited immutable. `$onScopeDerived` is the consumer's
   `(Context $parent, Context $child)` sink for scope-derivation tracing, fired on every `withCarried`;

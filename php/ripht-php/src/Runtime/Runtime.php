@@ -20,6 +20,9 @@ use Ripht\Unwind;
  * construction for reproducible tests. On a host that registers the `signals`
  * endpoint, SIGINT and SIGTERM cancel the root with `Interrupt` and `Terminate`.
  *
+ * `idle` installs the scheduler idle notification ({@see Idle}): its callback runs on the
+ * loop once per idle period that lasts at least its threshold.
+ *
  * `onScopeDerived`, `onTeardownFault`, and the declared `apps` belong to the Runtime,
  * not to any capability bag, and are threaded onto the root context and inherited down
  * the whole tree. `onScopeDerived` is the derivation hook fired whenever a scope carries
@@ -45,6 +48,7 @@ final class Runtime implements RuntimeContract
         private readonly ?\Closure $onScopeDerived = null,
         private readonly ?\Closure $onTeardownFault = null,
         private readonly ?Apps $apps = null,
+        private readonly ?Idle $idle = null,
     ) {}
 
     public static function deterministic(): self
@@ -92,6 +96,9 @@ final class Runtime implements RuntimeContract
             }
         }, null);
         $scheduler->enqueue($fiber);
+        if ($this->idle !== null) {
+            $scheduler->onIdle($this->idle->afterNs, $this->idle->callback);
+        }
         $this->watchSignals($scheduler, $root);
         try {
             $scheduler->run();

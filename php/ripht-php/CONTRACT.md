@@ -592,7 +592,9 @@ a separate anti-replay layer, not the fingerprint's core job.
   signal wakes a parked fiber on a single kernel wait (the two families above are separate; ripht-php's
   scheduler composes them). The scheduler's timer-only wait branch (`Scheduler::waitForEvents`) uses a
   blind `usleep` bounded by the soonest timer/deadline when no signal watch is live; with one live it
-  polls the fd-readiness reactor bounded the same way, so a `signals` duplex frame ends the wait. `runProcess` parks the caller on the fd-readiness reactor (`parkOnReadable` on the child
+  polls the fd-readiness reactor bounded the same way, so a `signals` duplex frame ends the wait. An installed idle
+  hook (`Runtime(idle: …)`, SURFACE.md § Execution) bounds every one of these waits by its due point too,
+  so the idle callback runs on time on the same kernel wait. `runProcess` parks the caller on the fd-readiness reactor (`parkOnReadable` on the child
   socket-end handle) + `pcntl_waitpid`, so it consumes neither the `ripht_reactor_*` process-events natives
   nor requires the conversion. A consumer that DOES park on process-events (e.g. backing the fork handle
   with `ProcessEventWait`, or a bidirectional channel) must convert that branch to a bounded reactor wait.

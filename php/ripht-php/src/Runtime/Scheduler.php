@@ -91,6 +91,19 @@ final class Scheduler
      */
     private \WeakMap $bindings;
 
+    /**
+     * The idle notification: the callback and the threshold an idle period must reach.
+     *
+     * @var array{afterNs: int, callback: \Closure(): void}|null
+     */
+    private ?array $idle = null;
+
+    /**
+     * When the open idle period reaches its threshold, or `PHP_INT_MAX` once the callback
+     * fired for it; null while no idle period is open.
+     */
+    private ?int $idleDue = null;
+
     private int $virtualNs = 0;
 
     private readonly Reactor $reactor;
@@ -559,6 +572,31 @@ final class Scheduler
         }
     }
 
+    /**
+     * Run `$callback` once per idle period that lasts at least `$afterNs`. An idle period
+     * starts when the loop first waits after fibers ran and ends when the next fiber steps;
+     * it is measured on {@see now}, so under the deterministic clock the wait jumps virtual
+     * time to the due point when it comes before the next wake. The hook is not a park: it
+     * never keeps {@see run} alive, and it never fires while the loop settles a deadlock or
+     * after the loop drained. `$callback` runs on the loop outside every fiber, so a park
+     * inside it throws; any throw is caught into {@see faults} and the hook stays installed.
+     * One per scheduler.
+     *
+     * @param \Closure(): void $callback
+     *
+     * @throws IdleRefused when `$afterNs` is below 1 or a hook is already installed
+     */
+    public function onIdle(int $afterNs, \Closure $callback): void
+    {
+        if ($afterNs < 1) {
+            throw IdleRefused::thresholdNs($afterNs);
+        }
+        if ($this->idle !== null) {
+            throw IdleRefused::alreadyInstalled();
+        }
+        $this->idle = ['afterNs' => $afterNs, 'callback' => $callback];
+    }
+
     /** Whether a signal watch is live on this scheduler. */
     public function isWatchingSignals(): bool
     {
@@ -572,6 +610,10 @@ final class Scheduler
         self::$current = $this;
         try {
             while ($this->ready !== [] || $this->parkedCount() > 0) {
+                /** A fiber about to step ends the open idle period. */
+                if ($this->ready !== []) {
+                    $this->idleDue = null;
+                }
                 while ($this->ready !== []) {
                     [$fiber, $value] = array_shift($this->ready);
                     $this->step($fiber, $value);
@@ -598,7 +640,9 @@ final class Scheduler
      * deadline on an fd-parked fiber still fires. Deadlines that elapse during the
      * wait are caught by step (1) on the next turn. A live signal watch joins every
      * reactor wait, and turns a timer-only wait into one, so a signal frame ends the
-     * wait at once.
+     * wait at once. An installed idle hook bounds the poll, sleep, and virtual jump by
+     * its due point as well, and fires once that point is reached; it never turns the
+     * deadlock branch into a wait.
      */
     private function waitForEvents(): void
     {
@@ -608,9 +652,11 @@ final class Scheduler
 
         $wake = $this->nextWakeNs();
         $signalWait = $this->signalWatch !== null && !$this->deterministic && $wake !== null;
+        $idleDue = $this->idle === null ? null : $this->openIdlePeriod($this->idle['afterNs']);
+        $bound = $idleDue !== null && ($wake === null || $idleDue < $wake) ? $idleDue : $wake;
 
         if ($this->fdParks !== [] || $signalWait) {
-            $timeoutNs = $wake === null ? null : max(0, $wake - $this->now());
+            $timeoutNs = $bound === null ? null : max(0, $bound - $this->now());
             foreach ($this->reactor->poll($timeoutNs) as $event) {
                 $handle = $event['handle'];
                 if ($this->signalWatch !== null && $handle === $this->signalWatch['handle']) {
@@ -638,6 +684,7 @@ final class Scheduler
                 $this->ready[] = [$park['fiber'], ['readable' => $readable, 'writable' => $writable]];
             }
             $this->fireDueTimers($this->now());
+            $this->fireIdleWhenDue($idleDue);
 
             return;
         }
@@ -646,10 +693,10 @@ final class Scheduler
          * A timer due, or a deadline on a timer/blocked-parked fiber to wait for.
          * (A pure deadline fires nothing here; step (1) releases it next turn.)
          */
-        if ($wake !== null) {
+        if ($bound !== null && $wake !== null) {
             if ($this->deterministic) {
                 $this->pollSignalWatchNow();
-                $this->virtualNs = $wake;
+                $this->virtualNs = $bound;
             } else {
                 /**
                  * A blind `usleep` bounded by the soonest timer/deadline. Correct
@@ -659,12 +706,13 @@ final class Scheduler
                  * early, only the timers already due fire, and the loop waits again
                  * for the rest.
                  */
-                $waitUs = intdiv($wake - $this->now(), 1_000);
+                $waitUs = intdiv($bound - $this->now(), 1_000);
                 if ($waitUs > 0) {
                     usleep($waitUs);
                 }
             }
             $this->fireDueTimers($this->now());
+            $this->fireIdleWhenDue($idleDue);
 
             return;
         }
@@ -683,6 +731,40 @@ final class Scheduler
                 return;
             }
             $this->faultDeadlocked();
+        }
+    }
+
+    /**
+     * The due point of the open idle period, opening one at `now() + $afterNs` when none is
+     * open; null once the period's callback fired. A due point past the clock's range
+     * saturates to `PHP_INT_MAX`, which never fires and never bounds a wait.
+     */
+    private function openIdlePeriod(int $afterNs): ?int
+    {
+        if ($this->idleDue === null) {
+            $now = $this->now();
+            $this->idleDue = $now > PHP_INT_MAX - $afterNs ? PHP_INT_MAX : $now + $afterNs;
+        }
+
+        return $this->idleDue === PHP_INT_MAX ? null : $this->idleDue;
+    }
+
+    /**
+     * Run the idle callback when the open period reached `$idleDue`, once: the period's due
+     * point moves to `PHP_INT_MAX` before the call, so it cannot fire again until a fiber
+     * steps. The call is on the loop, outside every fiber; a throw, including the one a park
+     * raises there, is recorded in {@see faults}.
+     */
+    private function fireIdleWhenDue(?int $idleDue): void
+    {
+        if ($idleDue === null || $this->idle === null || $this->now() < $idleDue) {
+            return;
+        }
+        $this->idleDue = PHP_INT_MAX;
+        try {
+            ($this->idle['callback'])();
+        } catch (\Throwable $fault) {
+            $this->faults[] = $fault;
         }
     }
 
