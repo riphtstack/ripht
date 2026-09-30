@@ -254,6 +254,35 @@ jobs:
         shell: pwsh
         run: cargo test --locked -p ripht --features native-functions --lib extension::floor -- --test-threads=1
 
+      # The runner has no PHP; ripht.exe runs Composer itself to install vendor/.
+      - name: Install the PHP package dependencies with ripht.exe
+        id: vendor
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: pwsh
+        env:
+          COMPOSER_VERSION: 2.10.3
+          COMPOSER_SHA256: 7a2d379d5b8ffdaa028580ef26494c36d2feef4b178d3dd1473a4dbc5e17c8d6
+        run: |
+          $env:COMPOSER_HOME = Join-Path $env:RUNNER_TEMP 'composer-home'
+          $env:COMPOSER_CACHE_DIR = Join-Path $env:RUNNER_TEMP 'composer-cache'
+          $phar = Join-Path $env:RUNNER_TEMP 'composer.phar'
+          Invoke-WebRequest -Uri "https://getcomposer.org/download/$env:COMPOSER_VERSION/composer.phar" -OutFile $phar
+          $hash = (Get-FileHash -LiteralPath $phar -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne $env:COMPOSER_SHA256) {
+            Write-Host "::error::composer.phar $env:COMPOSER_VERSION has sha256 $hash, expected $env:COMPOSER_SHA256"
+            exit 1
+          }
+          & .\target\release\ripht.exe run $phar --working-dir php\ripht-php install --no-interaction --no-progress --prefer-dist
+          exit $LASTEXITCODE
+
+      - name: Run the PHP stages with ripht.exe
+        if: ${{ !cancelled() && steps.vendor.outcome == 'success' }}
+        shell: pwsh
+        run: >-
+          .\.github\windows-php\stages.ps1
+          -Ripht (Resolve-Path target\release\ripht.exe)
+          -Root (Resolve-Path php\ripht-php)
+
       # The Windows terminal matrix runs even when a PHP step failed, so one
       # dispatch reports both.
       - name: Run native Crossterm console and ConPTY proof

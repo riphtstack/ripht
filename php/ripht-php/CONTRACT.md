@@ -5,17 +5,25 @@ these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering).
 
 **Where the floor lives.** The 25 natives register inside `ripht` through `RuntimeFloorExtension`
 (extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:75-110`),
-compiled only with the `native-functions` feature on Linux and macOS (`crates/ripht/src/extension/mod.rs:45-49`).
+compiled with the `native-functions` feature on Linux, macOS, and Windows (MSVC) (`crates/ripht/src/extension/mod.rs:46-47`).
 A binary opts in by adding it to its extension set and entering `EngineProcess::enter` first in `main`
 (`floor/process.rs:61-79`). Two host shapes do:
 
-- **`ripht run`** — the CLI (`crates/ripht-cli/src/main.rs:436-454`, set built in `engine.rs:13-18`):
+- **`ripht run`** — the CLI (`crates/ripht-cli/src/main.rs:264-303`, set built in `engine.rs:13-18`):
   SAPI name `cli`, an ephemeral fingerprint secret, and the script's Composer autoload as fork boot
-  (`run.rs:57`, `:80-85`). On Windows the floor is absent and `ripht run` runs without it (`main.rs:456-459`).
+  (`run.rs:57`, `:80-85`). On Windows `ripht run` enters the same floor (`main.rs:307-325`) with an
+  ephemeral secret and no fork boot (`run.rs:67-70`); it is the only `ripht` command there.
 - **A serve worker built on `run_application_worker_in`** (`crates/ripht/src/serve.rs:256-301`): SAPI name
   `embed`, the floor reset after every request (§ fd-readiness reactor). The host sets the fork boot and
   secret on the `EngineProcess` before calling it (`serve.rs:246`). No shipped binary calls it yet; its
   proof is `crates/ripht/tests/engine_floor_serve.rs`.
+
+**Windows.** All 25 natives register with the same arginfo. Fork, signals, and duplex endpoints do not
+exist there (`floor/mod.rs:27-30`): `ripht_duplex_open` refuses every name `unknown_endpoint`
+(`floor/mod.rs:144-150`), and `ripht_process_run` and the six `ripht_reactor_*` natives refuse
+`unsupported_platform` (`floor/mod.rs:130-136`, `floor/natives.rs:433-518`). Reactor handles, std streams,
+outbound TCP, CPU offload, offload jobs, fingerprints, and process memory work; the per-section
+**Windows** notes below state where their behavior differs.
 
 The stage suite also runs under `crates/ripht-php-test-host` (floor + a test-only `echo` endpoint and
 test-only offload jobs; test policy, never shipped). `composer test` (`tests/run.php`) routes each stage to one of the two binaries.
@@ -49,6 +57,15 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
 - **One reactor per process, any carrier thread.** PHP can run on several OS threads under the engine's
   occupancy rule (never two at once), so the reactor is process-global rather than thread-local: every
   carrier thread sees the same handles. Occupancy means natives never contend for its lock.
+- **Windows: a socket pair is loopback TCP** (`floor/sys/windows.rs:42-92`). A listener on `127.0.0.1:0`
+  accepts the connecting end only when the accepted peer address equals that end's local address; a
+  connection from anywhere else is dropped and one more accept is tried, and a second stranger refuses
+  `<label>: peer_mismatch`. Both ends are non-inheritable and set `TCP_NODELAY`. `ripht_fd_socketpair`,
+  offload replies, and the std relays all use this pair.
+- **Windows: closing with unread data resets the connection.** A handle closed while bytes it never read
+  are still queued sends RST, not FIN, so the far side's next read fails with a connection reset
+  (`WSAECONNRESET`, 10054) instead of reading EOF (measured). A close after draining sends FIN and the far
+  side reads EOF, as on Unix.
 
 ## CPU / blocking offload
 
@@ -114,6 +131,33 @@ makes that the right descriptor:
 adopted a diagnostic written under pipe pressure can fail with `EAGAIN` and be dropped, until the reset
 restores the flags (`floor/reactor.rs:578-582`).
 
+**Windows: std streams are relay threads** (`crates/ripht/src/extension/floor/sys/windows_std.rs`). A
+console, pipe, or file handle cannot join the reactor's poller, so `ripht_std_stream` returns one end of a
+loopback socket pair (§ fd-readiness reactor) and one relay thread per stream bridges the other end to
+`GetStdHandle(which)`. The process's own standard handles are never duplicated or modified, so the `dup`
+and `O_NONBLOCK` facts above do not apply: `echo` and diagnostics stay blocking, and there are no flags to
+restore.
+
+- **Output encoding.** On a console the relay writes with `WriteConsoleW`: UTF-8 converted to UTF-16, a
+  sequence split across writes carried to the next chunk, invalid bytes as U+FFFD. The console output code
+  page is never changed. To a pipe or a file the relay writes the raw bytes with `WriteFile`. Output order
+  holds across re-adoptions of the same stream.
+- **16 KiB per-call write cap.** One write on a std handle accepts at most 16 KiB, and the pair buffers
+  are 16 KiB (`:57`, `:116-118`), so `ripht_fd_write` returns a short count and a large `Io::writeAll`
+  parks until the relay drains, as a full pipe parks on Unix. Windows accepts a whole 256 KiB send into a
+  16 KiB send buffer, so the cap is what bounds a write (measured).
+- **`echo` after handle output.** Under `ripht run` each PHP `echo` first waits, up to 2 s, for the stdout
+  relay to deliver every byte PHP's stdout handles accepted (`crates/ripht/src/command/stdout.rs:56-66`),
+  so echoed output lands after them; when the reader of stdout stalls past the bound, the `echo` proceeds.
+- **stdin.** One reader thread, started by the first adoption, reads with `ReadConsoleW` (UTF-16 converted
+  to UTF-8) or `ReadFile`. EOF, or a console line that starts with Ctrl+Z, is latched: every later
+  adoption of stdin reads EOF at once.
+- **Reset.** The floor's reset closes every PHP end, then drains the stdout and stderr relays and waits
+  up to 2 s for them to exit (`:95-104`); a relay still writing past the bound keeps running and the next
+  reset waits on it. Bytes the stdin reader already relayed into a PHP end that PHP never read are dropped
+  at reset.
+- `ripht_fd_shutdown_write` on a std handle refuses `not_socket`, as on Unix.
+
 ## process-events wait (cancellation/lifecycle AS EVENTS — no poll)
 
 Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
@@ -128,6 +172,7 @@ Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
   `wait`/`watch`/`unwatch`/`consume_work`/`close` from any other thread refuse `wrong_thread`, and
   `notify` given a waiter token refuses `wrong_kind` (`:555`, `:601`, `:639-646`). The natives pass
   these refusals through verbatim.
+- **Windows:** all six natives register and refuse `unsupported_platform` (`floor/natives.rs:433-518`).
 
 ## outbound network
 
@@ -146,13 +191,20 @@ The `ripht` floor implements both natives (`floor/natives.rs:749`, `:783`).
 - `ripht_net_connect_result(int handle): {ok:true} | refusal` — check `getsockopt(SO_ERROR)` after a
   writable event: `{ok:true}` once connected, or a refusal (`connect_failed: …`) on a failed connect. Call
   it AFTER the writable park, never before.
+- **Windows** (`floor/sys/windows.rs:101-127`): the connect accepts `WSAEWOULDBLOCK` where Unix accepts
+  `EINPROGRESS`, and the result is the socket's pending `SO_ERROR` (`take_error`) read on the writable
+  wake. `peer_addr` is never consulted: it names the target while the connect is still pending. A
+  refused loopback connect reports only after about 2 s, because Windows retries a refused SYN before it
+  fails the connect (measured), so a deadline shorter than that cancels the connect as `Cancelled` before
+  the `connect_failed` refusal can arrive. A black-holed target never becomes writable; the deadline
+  releases it.
 
 ## Rust-owned forking (`ripht_process_run`)
 
 Runs a `Runnable` in a REAL fresh sibling process. The child is a **fresh spawn with no parent heap**
 (never a copy-on-write fork of the running PHP heap) — so everything it needs is either RE-LOCATABLE (a
-named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: the floor, and so
-`ripht_process_run`, exists on no other platform (`floor/mod.rs:26-27`). The spawn is Rust-owned, in
+named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: on Windows the
+native registers and refuses `unsupported_platform` (`floor/mod.rs:130-136`). The spawn is Rust-owned, in
 `ripht` (`floor/fork.rs`).
 
 - `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
@@ -578,7 +630,8 @@ under a VALID MAC. If a real `list<Capability>` is ever needed far-side, rebuild
 - **Pluggable key file.** `FingerprintSecret::from_key_file(path)` loads a persisted key for a host that
   wants one: a regular file of 16–1024 bytes with no group or other permission bits (0600 or stricter;
   anything looser is refused `Permissive`), and a missing file is `Ok(None)` (`floor/mac.rs:85-127`). No
-  shipped host reads a key file.
+  shipped host reads a key file. The key file is Unix-only (`floor/mac.rs:108-110`); a Windows host uses
+  the ephemeral secret.
 - **Fail-closed.** With no secret installed, mint and verify refuse `secret_unavailable` — there is NO
   hardcoded or default secret anywhere (`floor/mac.rs:13-17`). The test host's `--no-fp-secret` exists to
   prove exactly that (the `fingerprint_fail_closed` stage). NOT per-build: a secret inside the distributed
@@ -594,12 +647,13 @@ Proven by the `memory` stage and the `floor/memory.rs` unit tests.
 
 - `ripht_process_memory(): {ok:true, rss:int, peak_rss:int}` — the resident set size of the whole
   process and its peak, in bytes, or the refusal `rss_unavailable: <os error>` when the kernel read fails.
-  It reads libc only (`crates/ripht/src/extension/floor/memory.rs`):
+  It reads libc on Unix and `K32GetProcessMemoryInfo` on Windows (`crates/ripht/src/extension/floor/memory.rs`):
 
   | OS | `rss` | `peak_rss` |
   |---|---|---|
   | Linux | `/proc/self/statm` field 2 × `sysconf(_SC_PAGESIZE)` | `getrusage(RUSAGE_SELF).ru_maxrss` × 1024 |
   | macOS | `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_resident_size` | `getrusage(RUSAGE_SELF).ru_maxrss` (bytes) |
+  | Windows | `K32GetProcessMemoryInfo(GetCurrentProcess())` → `WorkingSetSize` | the same call's `PeakWorkingSetSize` |
 
   The two figures are sampled separately, so `peak_rss` is reported as at least `rss`.
 - The resident size covers the Zend heap, the Rust host, loaded libraries, and thread stacks. The heap
@@ -647,13 +701,17 @@ Proven by the `offload` stage on the test host, `crates/ripht/tests/engine_exten
   `POLLIN` and reads `POLLHUP` (`:190-203`): on macOS an AF_UNIX stream socket whose peer closed reports
   `POLLHUP` only when an event is requested — `poll` with `events = 0` reports nothing (measured). No
   cancellation reaches the job itself.
+- **Windows.** The offload pair is a loopback TCP pair (§ fd-readiness reactor). A reply written to a
+  closed caller fails with a reset and is ignored the same way; Windows has no `SIGPIPE`. The skip asks
+  `WSAPoll` for a hang-up or an error, and treats readable plus a one-byte peek that reads EOF or a reset
+  as a closed caller (`floor/sys/windows.rs:166-197`).
 - **The registry is extension-shaped and BOOT-FROZEN**, exactly like duplex endpoints. An engine extension
   that declares `Capability::Offload` registers jobs with `registry.offload()?.job(name, job)`
   (`crates/ripht/src/extension/offload.rs:59-91`, `:106-127`), a job being
   `fn(&[u8]) -> Result<Vec<u8>, String>` (`:31-38`). Same name grammar, `InvalidRegistration` for a bad
   name, boot-fatal `RegistrationConflict { capability: Offload }` for a repeated one, `UndeclaredCapability`
-  without the declaration, `CapabilityNotCompiled` off Linux/macOS or without `native-functions`
-  (`extension/set.rs:344-347`). Job names and duplex endpoint names are separate namespaces. An `Offload`
+  without the declaration, `CapabilityNotCompiled` without `native-functions`
+  (`extension/set.rs:336`). Job names and duplex endpoint names are separate namespaces. An `Offload`
   extension enters the worker fingerprint (`extension/fingerprint.rs:34-36`). The set is installed once
   with the duplex endpoints (`floor/mod.rs:50-73`); a fork child boots with the same jobs.
 - **No limits in this version:** no input or reply size cap (the input is copied once) and no pool-size

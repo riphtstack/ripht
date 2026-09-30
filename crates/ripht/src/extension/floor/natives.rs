@@ -822,9 +822,11 @@ unsafe extern "C" fn zif_offload_thread(execute_data: *mut c_void, return_value:
 /// untouched.
 fn spawn_offload(units: u64, write_fd: Owned) {
     thread::spawn(move || {
+        // `black_box(i)` keeps the loop a loop: without it LLVM replaces the sum
+        // with its closed form on x86-64, and the burn returns at once.
         let mut acc = 0_u64;
         for i in 0..units {
-            acc = acc.wrapping_add(i.wrapping_mul(2_654_435_761));
+            acc = acc.wrapping_add(black_box(i).wrapping_mul(2_654_435_761));
         }
         black_box(acc);
 

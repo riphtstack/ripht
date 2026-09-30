@@ -86,13 +86,26 @@ $results['immediate_return'] = ['fired' => $fired, 'real_ms' => $elapsedMs];
 $assert($fired === 0, 'immediate return: never fires');
 $assert($elapsedMs < 250, 'immediate return: run() is not held open by the idle hook');
 
-/** Real clock: fires during a pure fd wait (no timer parked anywhere). */
+/**
+ * Real clock: fires during a pure fd wait (no timer parked anywhere). A burn's work units
+ * take a different time on every CPU and build, so the burn grows until one lasts at least
+ * 90 ms, three times the 30 ms threshold.
+ */
+$burnUnits = 10_000_000;
+while ($burnUnits < 10_000_000_000) {
+    $burnStart = hrtime(true);
+    new Runtime()->run(static fn () => Cpu::burn($burnUnits));
+    if (hrtime(true) - $burnStart >= 90_000_000) {
+        break;
+    }
+    $burnUnits *= 4;
+}
 $fireAt = [];
 $runtime = new Runtime(idle: Idle::after(0.03, static function () use (&$fireAt): void {
     $fireAt[] = hrtime(true);
 }));
-$doneAt = $runtime->run(static function (): int {
-    Cpu::burn(40_000_000);
+$doneAt = $runtime->run(static function () use ($burnUnits): int {
+    Cpu::burn($burnUnits);
 
     return hrtime(true);
 });
