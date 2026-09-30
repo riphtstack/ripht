@@ -79,6 +79,22 @@ force-load form: macOS `-Wl,-force_load,<archive>` or the ordered GNU sequence
 complete form to one propagating static-link directive. Other archive-bearing
 linker argument forms are rejected rather than passed through unvalidated.
 
+### Windows
+
+The Windows prefix is the `windows-php-prefix` artifact of the manually
+dispatched `Windows PHP prefix` workflow
+(`.github/workflows/windows-php-prefix.yml`). It holds `lib/php8embed.lib` (the
+embed SAPI, core and extensions as one static `/MT` library), the other
+`lib/*.lib`, the complete `include/php/` tree and the staged
+`lib/ripht-link-plan.json`; Windows never derives a plan.
+
+1. `gh run download <run-id> -n windows-php-prefix -D <dir>`
+2. Set `RIPHT_PHP_SAPI_PREFIX` to `<dir>`, or place the prefix at
+   `~/.ripht/php` (`%USERPROFILE%\.ripht\php` when `HOME` is unset).
+3. Build for `x86_64-pc-windows-msvc` with `-C target-feature=+crt-static`.
+   The workspace `.cargo/config.toml` sets it; a `RUSTFLAGS` environment
+   variable replaces that setting, and the build refuses a dynamic-CRT target.
+
 ## Function tracing
 
 `SapiConfig::function_tracing(true)` registers Ripht's per-function tracer when

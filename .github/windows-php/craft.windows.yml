@@ -1,0 +1,66 @@
+# The Windows PHP prefix: the embed SAPI, core and every extension below as one
+# static /MT php8embed.lib, built by static-php-cli's `craft` command.
+#
+# Every key is one CraftCommand::validateAndParseCraftFile accepts
+# (src/StaticPHP/Command/CraftCommand.php at the pinned static-php-cli SHA);
+# build-options are checked against build:php's options and download-options
+# against the download command's.
+#
+# Omitted on purpose:
+# - pdo_pgsql: static libpq needs the meson/perl/python toolchain.
+# - readline: the prefix serves embedding, not an interactive shell.
+# - msgpack: ext-msgpack.yml declares `depends: [ext-session]`, and session
+#   stays off (PHP's Windows configure runs --disable-all, so an unlisted
+#   extension is not built).
+# - pcntl, posix, swoole: static-php-cli limits them to Linux and Darwin.
+# Zend OPcache is compiled into PHP 8.5 itself and is not listed.
+php-version: "8.5.10"
+
+extensions:
+  - bcmath
+  - bz2
+  - ctype
+  - curl
+  - dom
+  - exif
+  - ffi
+  - fileinfo
+  - filter
+  - gd
+  - iconv
+  - igbinary
+  - mbstring
+  - mysqli
+  - openssl
+  - pdo_mysql
+  - pdo_sqlite
+  - phar
+  - redis
+  - simplexml
+  - sockets
+  - sodium
+  - sqlite3
+  - tokenizer
+  - xml
+  - xmlreader
+  - xmlwriter
+  - zip
+  - zstd
+
+sapi:
+  - embed
+
+build-options:
+  # NTS: Ripht excludes concurrent callers and links a non-ZTS engine.
+  enable-zts: false
+  # Keeps symbols (/Zi) so a crash inside php8embed.lib is debuggable.
+  no-strip: true
+
+download-options:
+  # Every library is compiled from source with the same /MT toolchain.
+  prefer-binary: false
+
+craft-options:
+  # The workflow runs `doctor --auto-fix` as its own step first.
+  doctor: false
+  download: true
