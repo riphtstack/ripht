@@ -222,6 +222,7 @@ fn schema_five_plan_rejects_target_identity_mismatch() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn schema_five_plan_rejects_symlinked_archives() {
     let prefix = prefix("symlink");
@@ -292,6 +293,7 @@ fn schema_five_plan_rejects_undeclared_or_escaped_prefix_archives() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn prefix_validation_requires_complete_static_php_prefix() {
     let prefix = prefix("validation");
@@ -517,6 +519,7 @@ fn explicit_incomplete_prefix_fails_without_trying_fallbacks() {
     let _ = fs::remove_dir_all(fallback);
 }
 
+#[cfg(unix)]
 #[test]
 fn prefix_selection_uses_the_target_specific_plan_source() {
     let macos_only = prefix("target-macos-derived");
@@ -583,6 +586,7 @@ fn linux_accepts_only_the_canonical_plan_name() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn linux_requires_a_plan_even_when_php_config_exists() {
     let prefix = prefix("linux-plan-required");
@@ -693,6 +697,7 @@ fn prefix_validation_requires_usable_headers() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn prefix_without_a_plan_or_php_config_is_refused() {
     let prefix = prefix("no-directive-source");
@@ -722,6 +727,7 @@ fn prefix_without_a_plan_or_php_config_is_refused() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn fallback_selection_skips_an_unusable_derived_plan() {
     let unusable = prefix("fallback-derived-unusable");
@@ -746,6 +752,7 @@ fn fallback_selection_skips_an_unusable_derived_plan() {
     let _ = fs::remove_dir_all(usable);
 }
 
+#[cfg(unix)]
 #[test]
 fn explicit_prefix_with_an_unusable_derived_plan_fails_immediately() {
     let explicit = prefix("explicit-derived-unusable");
@@ -792,6 +799,7 @@ fn macos_derivation_requires_an_executable_php_config() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn macos_derivation_requires_php_config_linker_output() {
     let prefix = prefix("php-config-empty");
@@ -849,6 +857,7 @@ fn macos_derivation_requires_a_successful_php_config() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn generation_refuses_a_php_config_naming_no_libraries() {
     let prefix = prefix("empty-libs");
@@ -871,6 +880,7 @@ fn generation_refuses_a_php_config_naming_no_libraries() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn generation_places_required_macos_link_inputs_before_compiler_rt() {
     let prefix = prefix("generated-macos-platform-inputs");
@@ -930,6 +940,7 @@ fn generation_places_required_macos_link_inputs_before_compiler_rt() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn generation_refuses_absent_or_ambiguous_compiler_rt() {
     let prefix = prefix("compiler-rt");
@@ -960,6 +971,7 @@ fn generation_refuses_absent_or_ambiguous_compiler_rt() {
     let _ = fs::remove_dir_all(prefix);
 }
 
+#[cfg(unix)]
 #[test]
 fn an_archive_whose_name_will_not_decode_is_refused() {
     use std::os::unix::ffi::OsStrExt;
@@ -1304,6 +1316,7 @@ fn archive_hash(prefix: &Path) -> String {
 }
 
 /// A `bin/php-config` whose `--libs` prints `libs`.
+#[cfg(unix)]
 fn write_php_config(prefix: &Path, libs: &str) {
     use std::os::unix::fs::PermissionsExt;
 
