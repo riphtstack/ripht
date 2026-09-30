@@ -858,10 +858,11 @@ impl RiphtSapi {
             .map_err(|_| SapiError::InvalidIniValue)?;
 
         unsafe {
-            let init = ffi::zend_string_init_interned
-                .expect("zend_string_init_interned is null");
-
-            let name = init(key_cstr.as_ptr(), k_str.len(), true);
+            let name = ffi::ripht_sapi_string_init_interned(
+                key_cstr.as_ptr(),
+                k_str.len(),
+                true,
+            );
 
             if name.is_null() {
                 return Err(SapiError::IniSetFailed(

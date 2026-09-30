@@ -10,6 +10,8 @@
 //! This guard lives in one test binary and one test because configuration
 //! is process-global and Swoole does not support changing carrier threads.
 
+#![cfg(unix)]
+
 mod support;
 
 use std::collections::BTreeSet;

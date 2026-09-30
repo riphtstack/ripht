@@ -3,10 +3,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <strings.h>
 #include <fcntl.h>
+#ifndef PHP_WIN32
+#include <strings.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
 #include <main/php.h>
 #include <main/php_main.h>
 #include <main/php_network.h>
@@ -17,6 +19,92 @@
 #include <Zend/zend_execute.h>
 #include <Zend/zend_extensions.h>
 #include <Zend/zend_ini.h>
+/* After the PHP headers: they include winsock2.h ahead of windows.h, and a
+ * windows.h included first would pull in the conflicting winsock.h. */
+#ifdef PHP_WIN32
+#include <io.h>
+#include <windows.h>
+#endif
+
+/* The MSVC CRT spells the POSIX descriptor calls with a leading underscore. */
+#ifdef PHP_WIN32
+#define ripht_dup _dup
+#define ripht_fdopen _fdopen
+#define ripht_close _close
+#else
+#define ripht_dup dup
+#define ripht_fdopen fdopen
+#define ripht_close close
+#endif
+
+/* The lexbor URL and IDNA entry points are reached only through data tables,
+ * so the MSVC linker drops their objects from the static PHP library unless
+ * the image names them. A `rustc-link-arg` does not reach the final binary of
+ * a dependent crate; a linker directive in this object does. */
+#if defined(PHP_WIN32) && PHP_VERSION_ID >= 80500
+#pragma comment(linker, "/include:lxb_url_parse")
+#pragma comment(linker, "/include:lxb_unicode_idna_init")
+#endif
+
+/* Allocation and interning through the engine's own call sites. Both engine
+ * functions are declared ZEND_FASTCALL, which is `__vectorcall` under MSVC: no
+ * `extern "C"` declaration in Rust can call them there, and the decorated
+ * symbol does not even link. The C compiler holding the headers applies the
+ * right convention on every platform.
+ *
+ * The interning pointer is NULL until `zend_startup` installs it; a NULL
+ * result is what every caller already treats as failure. */
+void *ripht_sapi_emalloc(size_t size) {
+    return emalloc(size);
+}
+
+zend_string *ripht_sapi_string_init_interned(
+    const char *str,
+    size_t size,
+    bool permanent
+) {
+    if (zend_string_init_interned == NULL) {
+        return NULL;
+    }
+
+    return zend_string_init_interned(str, size, permanent);
+}
+
+/* Selectors for `ripht_sapi_layout`. Mirrored by the `RIPHT_LAYOUT_*`
+ * constants in `src/sapi/ffi.rs`. */
+#define RIPHT_LAYOUT_SAPI_GLOBALS_SIZE 0
+#define RIPHT_LAYOUT_GLOBAL_STAT_OFFSET 1
+#define RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET 2
+#define RIPHT_LAYOUT_STAT_SIZE 3
+#define RIPHT_LAYOUT_STAT_ALIGN 4
+
+/* `_Alignof` needs C11, which MSVC's default C mode does not enable; the
+ * offset of a member placed after one byte is its alignment everywhere. */
+typedef struct {
+    char before;
+    zend_stat_t stat;
+} ripht_stat_align_probe;
+
+/* The compiler's view of the structures Rust mirrors by hand. `zend_stat_t`
+ * is `struct stat` on Unix and PHP's own `php_win32_ioutil_stat_t` on Windows,
+ * and it sits inside `sapi_globals_struct`, so a wrong mirror shifts every
+ * `SG()` field after it. Returns 0 for an unknown selector. */
+size_t ripht_sapi_layout(int which) {
+    switch (which) {
+        case RIPHT_LAYOUT_SAPI_GLOBALS_SIZE:
+            return sizeof(sapi_globals_struct);
+        case RIPHT_LAYOUT_GLOBAL_STAT_OFFSET:
+            return offsetof(sapi_globals_struct, global_stat);
+        case RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET:
+            return offsetof(sapi_globals_struct, default_mimetype);
+        case RIPHT_LAYOUT_STAT_SIZE:
+            return sizeof(zend_stat_t);
+        case RIPHT_LAYOUT_STAT_ALIGN:
+            return offsetof(ripht_stat_align_probe, stat);
+        default:
+            return 0;
+    }
+}
 
 int ripht_sapi_execute_inline(const char *source, size_t length) {
     zend_result result = FAILURE;
@@ -43,16 +131,22 @@ static int ripht_sapi_run_stdin(bool lint) {
     zend_file_handle *file_handle;
     zend_result result = FAILURE;
     volatile bool initialized = false;
-    int input_fd = dup(STDIN_FILENO);
+    int input_fd = ripht_dup(STDIN_FILENO);
     FILE *input;
 
     if (input_fd < 0) {
         return -2;
     }
 
-    input = fdopen(input_fd, "rb");
+#ifdef PHP_WIN32
+    /* A duplicate keeps the source descriptor's text mode, which would turn
+     * CRLF into LF and stop at a Ctrl-Z byte in the script source. */
+    (void) _setmode(input_fd, _O_BINARY);
+#endif
+
+    input = ripht_fdopen(input_fd, "rb");
     if (input == NULL) {
-        close(input_fd);
+        ripht_close(input_fd);
         return -2;
     }
 
@@ -350,8 +444,22 @@ static void ripht_register_stdio_cleanup(
 
 /* A duplicate the request opened must not outlive the request in a process PHP
  * spawns. Descriptors 0, 1, and 2 are the process's own and keep their flags.
- * A failed fcntl leaves the descriptor inheritable and nothing else changed. */
+ * A failed call leaves the descriptor inheritable and nothing else changed.
+ * Windows has no close-on-exec flag: the OS handle behind the CRT descriptor
+ * is made non-inheritable instead. */
 static void ripht_stdio_set_cloexec(php_socket_t fd) {
+#ifdef PHP_WIN32
+    intptr_t handle;
+
+    if (fd <= STDERR_FILENO) {
+        return;
+    }
+
+    handle = _get_osfhandle((int) fd);
+    if (handle != -1) {
+        (void) SetHandleInformation((HANDLE) handle, HANDLE_FLAG_INHERIT, 0);
+    }
+#else
     int flags;
 
     if (fd <= STDERR_FILENO) {
@@ -362,6 +470,20 @@ static void ripht_stdio_set_cloexec(php_socket_t fd) {
     if (flags != -1) {
         (void) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
     }
+#endif
+}
+
+/* The MSVC CRT starts every descriptor in text mode, and a duplicate inherits
+ * it: each LF a script writes to STDOUT would reach the host as CRLF. php-cli
+ * sets binary mode on its standard descriptors at startup
+ * (sapi/cli/php_cli.c); these streams need the same on the descriptor they
+ * actually hold. A no-op elsewhere. */
+static void ripht_stdio_set_binary(php_socket_t fd) {
+#ifdef PHP_WIN32
+    (void) _setmode((int) fd, _O_BINARY);
+#else
+    (void) fd;
+#endif
 }
 
 static zend_resource *ripht_register_stream_constant(
@@ -484,6 +606,9 @@ void ripht_sapi_register_cli_file_handles(void) {
     ripht_stdio_set_cloexec(in_fd);
     ripht_stdio_set_cloexec(out_fd);
     ripht_stdio_set_cloexec(err_fd);
+    ripht_stdio_set_binary(in_fd);
+    ripht_stdio_set_binary(out_fd);
+    ripht_stdio_set_binary(err_fd);
 
     if (in_fd == STDIN_FILENO) {
         stream_in->flags |= PHP_STREAM_FLAG_NO_RSCR_DTOR_CLOSE;

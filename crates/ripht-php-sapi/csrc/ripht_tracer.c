@@ -23,6 +23,7 @@
  */
 
 #include <main/php.h>
+#include <Zend/zend_hrtime.h>
 #include <Zend/zend_observer.h>
 
 #include <stdlib.h>
@@ -60,7 +61,17 @@ static int rt_registered = 0;
  *
  * CLOCK_MONOTONIC_RAW, not CLOCK_MONOTONIC: the latter is NTP-slewed, and a
  * slew mid-request shows up as a per-call timing that never happened.
+ *
+ * Windows has no clock_gettime. The engine's own `zend_hrtime` reads
+ * QueryPerformanceCounter there, which is monotonic and never slewed; its scale
+ * is set by `zend_startup_hrtime` during engine startup, before any request
+ * this tracer can observe.
  */
+#ifdef PHP_WIN32
+static uint64_t rt_now_ns(void) {
+    return (uint64_t) zend_hrtime();
+}
+#else
 static uint64_t rt_now_ns(void) {
     /* Zero-initialised because the fields are read unconditionally below. The
      * call cannot fail here — the only documented errors are an invalid clock
@@ -73,6 +84,7 @@ static uint64_t rt_now_ns(void) {
 
     return (uint64_t) ts.tv_sec * 1000000000ULL + (uint64_t) ts.tv_nsec;
 }
+#endif
 
 /* ---- patterns ------------------------------------------------------------ */
 

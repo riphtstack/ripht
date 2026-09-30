@@ -25,6 +25,8 @@
 //! process's own standard streams and a script's own open file are both checked
 //! explicitly rather than assumed.
 
+#![cfg(unix)]
+
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 

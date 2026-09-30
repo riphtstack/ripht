@@ -711,9 +711,6 @@ impl Executor {
                 return Ok(());
             }
 
-            let init =
-                ffi::zend_string_init_interned.expect("PHP not initialized");
-
             for (key, value) in &ctx.ini_overrides {
                 let failed_key = || ExecutionError::IniOverrideFailed {
                     key: key
@@ -723,7 +720,11 @@ impl Executor {
 
                 // SAFETY: Create an interned zend_string for the INI key.
                 // CString::as_ptr() returns a valid null-terminated string.
-                let name = init(key.as_ptr(), key.as_bytes().len(), false);
+                let name = ffi::ripht_sapi_string_init_interned(
+                    key.as_ptr(),
+                    key.as_bytes().len(),
+                    false,
+                );
                 if name.is_null() {
                     return Err(failed_key());
                 }

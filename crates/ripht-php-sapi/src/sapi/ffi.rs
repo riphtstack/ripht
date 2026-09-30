@@ -44,11 +44,41 @@ pub type gid_t = u32;
 #[cfg(unix)]
 pub type zend_stat_t = libc::stat;
 
-#[cfg(not(unix))]
+/// PHP's Win64 `php_win32_ioutil_stat_t` (win32/ioutil.h), which
+/// Zend/zend_stream.h names `zend_stat_t` under `ZEND_WIN32`. It is PHP's own
+/// struct, not the CRT's `struct _stat64`. `repr(C)` inserts the same 4 bytes
+/// of padding after `st_gid` that MSVC does, so `st_rdev` starts at 32.
+#[cfg(all(windows, target_pointer_width = "64"))]
 #[repr(C)]
 pub struct zend_stat_t {
-    _opaque: [u8; 144],
+    pub st_dev: u64,
+    pub st_ino: u64,
+    pub st_mode: u32,
+    pub st_nlink: u32,
+    pub st_uid: u16,
+    pub st_gid: u16,
+    pub st_rdev: u64,
+    pub st_size: i64,
+    pub st_atime: i64,
+    pub st_mtime: i64,
+    pub st_ctime: i64,
 }
+
+// `sapi_globals_struct` embeds this struct, so a wrong size or alignment
+// shifts every `SG()` field after `global_stat`. The C-side proof is the
+// `sapi_globals_layout_matches_c` test.
+#[cfg(all(windows, target_pointer_width = "64"))]
+const _: () = assert!(
+    std::mem::size_of::<zend_stat_t>() == 72
+        && std::mem::align_of::<zend_stat_t>() == 8
+        && std::mem::offset_of!(zend_stat_t, st_rdev) == 32
+        && std::mem::offset_of!(zend_stat_t, st_ctime) == 64
+);
+
+#[cfg(not(any(unix, all(windows, target_pointer_width = "64"))))]
+compile_error!(
+    "ripht-php-sapi mirrors PHP's zend_stat_t only for Unix and 64-bit Windows"
+);
 
 #[repr(C)]
 pub union zend_value {
@@ -585,17 +615,17 @@ pub struct zend_string {
 }
 
 // SAFETY: zend_string is variable-length (val extends past the struct).
-// Allocate with _emalloc(_ZSTR_STRUCT_SIZE(len)), then memcpy.
+// Allocate with emalloc(_ZSTR_STRUCT_SIZE(len)), then memcpy.
 pub const GC_STRING: u32 = 6;
 
 pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
-    // SAFETY: The caller guarantees PHP's allocator is initialized. `_emalloc`
+    // SAFETY: The caller guarantees PHP's allocator is initialized. `emalloc`
     // returns storage for the computed variable-length string, and the source
     // slice remains live through the non-overlapping copy.
     unsafe {
         let struct_size = std::mem::size_of::<zend_string>() - 1 + s.len() + 1;
         let aligned = (struct_size + 7) & !7;
-        let ptr = _emalloc(aligned) as *mut zend_string;
+        let ptr = ripht_sapi_emalloc(aligned) as *mut zend_string;
 
         (*ptr).gc.refcount = 1;
         (*ptr).gc.type_info = GC_STRING | (1 << 8);
@@ -616,15 +646,6 @@ pub unsafe fn zend_string_init_rust(s: &[u8]) -> *mut zend_string {
     }
 }
 
-// Function pointer exported by PHP for creating interned zend_string values.
-pub type zend_string_init_interned_func_t = Option<
-    unsafe extern "C" fn(
-        str: *const c_char,
-        size: usize,
-        permanent: bool,
-    ) -> *mut zend_string,
->;
-
 /// Pattern registration outcomes, mirroring `csrc/ripht_tracer.h`.
 ///
 /// Malformed and full are distinct because they are different problems with
@@ -642,6 +663,19 @@ pub const RIPHT_EXECUTION_TIME_UNLIMITED: c_int = 0;
 /// `ripht_sapi_execution_time_remaining` wrote a reading, which is zero when
 /// the timeout has expired or its state cannot be read.
 pub const RIPHT_EXECUTION_TIME_LIMITED: c_int = 1;
+
+/// `ripht_sapi_layout` selectors, mirroring the `RIPHT_LAYOUT_*` defines in
+/// `csrc/ripht_sapi_shim.c`.
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_SAPI_GLOBALS_SIZE: c_int = 0;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_GLOBAL_STAT_OFFSET: c_int = 1;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET: c_int = 2;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_STAT_SIZE: c_int = 3;
+#[allow(dead_code)]
+pub const RIPHT_LAYOUT_STAT_ALIGN: c_int = 4;
 
 // SAFETY: These declarations match the linked PHP and Ripht C shim headers;
 // callers uphold each function's pointer and engine-lifecycle contracts.
@@ -767,6 +801,13 @@ unsafe extern "C" {
     /// See [`ripht_tracer_node_size`].
     #[allow(dead_code)]
     pub fn ripht_tracer_name_size() -> usize;
+
+    /// The C compiler's `sizeof`/`offsetof`/`_Alignof` for one
+    /// `RIPHT_LAYOUT_*` selector, or 0 for an unknown one. Test-only, like the
+    /// tracer checks above: it proves the `sapi_globals_struct` and
+    /// `zend_stat_t` mirrors on a host where bindgen cannot run.
+    #[allow(dead_code)]
+    pub fn ripht_sapi_layout(which: c_int) -> usize;
 
     /// Non-zero once the tracer's observer is registered.
     ///
@@ -897,7 +938,10 @@ unsafe extern "C" {
         val_len: usize,
         new_val_len: *mut usize,
     ) -> c_uint;
-    pub fn _emalloc(size: usize) -> *mut c_void;
+    /// `emalloc`, called from C. The engine's `_emalloc` is ZEND_FASTCALL,
+    /// which `extern "C"` cannot call under MSVC. Must run while the engine's
+    /// allocator is initialized.
+    pub fn ripht_sapi_emalloc(size: usize) -> *mut c_void;
 
     pub fn php_register_variable_safe(
         var_name: *const c_char,
@@ -909,7 +953,14 @@ unsafe extern "C" {
     // idempotent
     pub fn sapi_send_headers() -> c_int;
 
-    pub static mut zend_string_init_interned: zend_string_init_interned_func_t;
+    /// Calls the engine's `zend_string_init_interned` function pointer from C,
+    /// for the same ZEND_FASTCALL reason as [`ripht_sapi_emalloc`]. Must run
+    /// after module startup, which installs the pointer.
+    pub fn ripht_sapi_string_init_interned(
+        str: *const c_char,
+        size: usize,
+        permanent: bool,
+    ) -> *mut zend_string;
 
     pub static mut sapi_module: sapi_module_struct;
     pub static mut sapi_globals: sapi_globals_struct;
@@ -922,6 +973,44 @@ mod tests {
     #[test]
     fn sapi_header_send_failed_matches_php_header_value() {
         assert_eq!(SAPI_HEADER_SEND_FAILED, 3);
+    }
+
+    /// Every `SG()` field after `global_stat` is read at an offset that
+    /// depends on the `zend_stat_t` mirror, so the mirror and the struct are
+    /// checked against the C compiler that built the shim. Runs without
+    /// libclang, which makes it the layout proof on Windows.
+    #[test]
+    fn sapi_globals_layout_matches_c() {
+        let c_layout = |which| {
+            // SAFETY: the probe reads a compile-time constant.
+            unsafe { ripht_sapi_layout(which) }
+        };
+
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_STAT_SIZE),
+            std::mem::size_of::<zend_stat_t>(),
+            "zend_stat_t size"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_STAT_ALIGN),
+            std::mem::align_of::<zend_stat_t>(),
+            "zend_stat_t alignment"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_GLOBAL_STAT_OFFSET),
+            std::mem::offset_of!(sapi_globals_struct, global_stat),
+            "global_stat offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_DEFAULT_MIMETYPE_OFFSET),
+            std::mem::offset_of!(sapi_globals_struct, default_mimetype),
+            "default_mimetype offset"
+        );
+        assert_eq!(
+            c_layout(RIPHT_LAYOUT_SAPI_GLOBALS_SIZE),
+            std::mem::size_of::<sapi_globals_struct>(),
+            "sapi_globals_struct size"
+        );
     }
 }
 
