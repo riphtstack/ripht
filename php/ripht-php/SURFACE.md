@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.19
+# ripht-php SURFACE contract — v1.20
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -548,6 +548,11 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 - **`Ripht\Config\Redact::apply(array $config, list<string> $secretKeys): array`** — pure: masks each
   listed top-level key with `Redact::MASK` (`'[redacted]'`), keeps every other value and the key order. A
   trace, teardown-fault report, or config dump calls it before the snapshot leaves the process.
+- **Dumps mask config** (v1.20). `var_dump` / `print_r` of an `AppEntry` or `Boot` (or anything holding one,
+  such as a `Context`) show every config key and replace every value with `'[redacted]'`, nested arrays
+  included; their constructors mark the config (and `AppEntry::$secretKeys`) `#[\SensitiveParameter]`, so a stack
+  trace carries a `SensitiveParameterValue`. Limit: `json_encode`, `serialize` and `var_export` ignore
+  `__debugInfo`, and a direct property read returns the real config.
 - **The resolver is consumer code.** Layering, interpolation, and file loading live in the app
   (`examples/config_resolution.php` is the reference); ripht-php takes only the resolved snapshot.
 

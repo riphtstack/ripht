@@ -4,12 +4,16 @@ declare(strict_types=1);
 
 namespace Ripht;
 
+use Ripht\Runtime\Redact;
 use Ripht\Runtime\WireData;
 
 /**
  * One app a Runtime can boot: its boot file, resolved to a real path when the entry is
  * built, plus the config slice and secret keys that belong to that app alone. A crossing
  * into the app carries this slice and nothing from any other app.
+ *
+ * A dump (`var_dump`, `print_r`) shows the config's keys and masks every value; the
+ * properties still read the real config.
  */
 final readonly class AppEntry
 {
@@ -26,7 +30,9 @@ final readonly class AppEntry
      */
     public function __construct(
         string $path,
+        #[\SensitiveParameter]
         public array $config = [],
+        #[\SensitiveParameter]
         public array $secretKeys = [],
     ) {
         $real = realpath($path);
@@ -37,5 +43,15 @@ final readonly class AppEntry
             throw BootRefused::configNotData($real);
         }
         $this->path = $real;
+    }
+
+    /** @return array{path: string, config: array<array-key, mixed>, secretKeys: list<string>} */
+    public function __debugInfo(): array
+    {
+        return [
+            'path' => $this->path,
+            'config' => Redact::shape($this->config),
+            'secretKeys' => $this->secretKeys,
+        ];
     }
 }
