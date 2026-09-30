@@ -1,8 +1,8 @@
 //! The floor's fd-readiness reactor.
 //!
 //! The process-events capability layer has no fd registration and does not expose
-//! its waiter fd, so this is a SEPARATE reactor: a `polling::Poller`
-//! (epoll/kqueue) plus Rust-minted socketpairs. PHP holds only opaque integer
+//! its waiter fd, so this is a SEPARATE reactor: a `polling::Poller` (epoll,
+//! kqueue, or IOCP) plus Rust-minted socket pairs. PHP holds only opaque integer
 //! handles — never a raw fd — matching the reified-value discipline. Every socket
 //! and descriptor call goes through the platform seam ([`sys`]); a handle owns a
 //! [`sys::Owned`].
@@ -188,9 +188,10 @@ pub(crate) fn adopt_as_std(source: std::os::fd::RawFd) -> Result<u64, String> {
     adopt_descriptor(source)
 }
 
-/// Mints a UNIX stream socketpair; returns opaque `(read_id, write_id)` handles.
-/// Both ends are `CLOEXEC` so a concurrent `ripht_process_run` fork+exec never
-/// inherits a live reactor handle (see [`sys::pair`]).
+/// Mints a connected stream pair ([`sys::pair`]); returns opaque
+/// `(read_id, write_id)` handles. Both ends are `CLOEXEC` (non-inheritable on
+/// Windows) so a concurrent `ripht_process_run` fork+exec never inherits a live
+/// reactor handle.
 pub fn socketpair() -> Result<(u64, u64), String> {
     let (a, b) = sys::pair("socketpair", false)?;
 
@@ -288,6 +289,11 @@ pub fn arm(id: u64, readable: bool, writable: bool) -> Result<(), String> {
                 .modify(fd, event)
                 .map_err(|error| format!("modify: {error}"))?;
         } else {
+            // Level mode is supported on every backend the floor builds for: epoll,
+            // kqueue, and Windows IOCP (`polling` 3.11 `iocp/mod.rs`
+            // `supports_level` is `true`; an undrained socket re-reports readable
+            // there, measured).
+            //
             // SAFETY: the fd is owned and kept alive in `fds`; it is deleted
             // before being dropped (see `disarm`/`close`).
             unsafe {
@@ -546,16 +552,44 @@ pub(crate) fn shutdown_write(id: u64) -> Result<(), String> {
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 
     use super::*;
-    use crate::extension::floor::sys::unix::{restore_std_flags, set_nonblocking};
+    #[cfg(unix)]
+    use crate::extension::floor::sys::unix::restore_std_flags;
     use crate::extension::floor::test_globals;
+
+    /// Puts a reactor handle's socket into non-blocking mode.
+    fn set_nonblocking(id: u64) {
+        with_reactor(|reactor| {
+            nonblocking(
+                reactor
+                    .fds
+                    .get(&id)
+                    .ok_or_else(|| "unknown_handle".to_string())?,
+            )
+        })
+        .expect("non-blocking");
+    }
+
+    #[cfg(unix)]
+    fn nonblocking(fd: &Owned) -> Result<(), String> {
+        crate::extension::floor::sys::unix::set_nonblocking(fd)
+    }
+
+    #[cfg(windows)]
+    fn nonblocking(fd: &Owned) -> Result<(), String> {
+        socket2::SockRef::from(fd)
+            .set_nonblocking(true)
+            .map_err(|error| error.to_string())
+    }
 
     /// `F_GETFD` on the descriptor a reactor handle owns (the php_end lives in the
     /// reactor, so it is reached through the reactor lock, never a stored raw fd).
+    #[cfg(unix)]
     fn descriptor_flags(id: u64) -> i32 {
         with_reactor(|reactor| {
             let fd = reactor
@@ -569,12 +603,14 @@ mod tests {
     }
 
     /// `F_GETFL` on an owned descriptor.
+    #[cfg(unix)]
     fn open_file_flags(fd: &OwnedFd) -> i32 {
         // SAFETY: `fd` is owned and valid; F_GETFL only reads the open-file flags.
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) }
     }
 
     /// `F_GETFL` on a raw descriptor number the test owns.
+    #[cfg(unix)]
     fn raw_open_file_flags(fd: RawFd) -> i32 {
         // SAFETY: F_GETFL only reads the open-file flags of `fd`.
         unsafe { libc::fcntl(fd, libc::F_GETFL) }
@@ -584,6 +620,7 @@ mod tests {
     /// carries `FD_CLOEXEC` (so `ripht_process_run`'s re-exec cannot inherit it) and
     /// is non-blocking (so the single-owner loop's one-step write never stalls the
     /// carrier on a full socket), and the endpoint_end carries `FD_CLOEXEC` too.
+    #[cfg(unix)]
     #[test]
     fn duplex_pair_php_end_is_cloexec_and_nonblocking() {
         let _globals = test_globals();
@@ -623,6 +660,7 @@ mod tests {
     }
 
     /// `F_GETFD` on an owned descriptor (the endpoint_end is returned by value).
+    #[cfg(unix)]
     fn descriptor_flags_of(fd: &OwnedFd) -> i32 {
         // SAFETY: `fd` is owned and valid; F_GETFD only reads the descriptor flags.
         unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) }
@@ -648,9 +686,38 @@ mod tests {
         close(write_id).expect("close write end");
     }
 
+    /// An armed pair end reports readable once the other end writes, and keeps
+    /// reporting it while the byte stays unread (level mode).
+    #[test]
+    fn an_armed_end_reports_readable_until_drained() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
+        poll(Some(Duration::ZERO)).expect("drain a pending wake");
+        let (read_id, write_id) = socketpair().expect("socketpair");
+        arm(read_id, true, false).expect("arm");
+
+        assert_eq!(write(write_id, b"x").expect("write"), 1);
+
+        for _ in 0..2 {
+            let ready = poll(Some(Duration::from_secs(5))).expect("poll");
+
+            assert!(
+                ready.iter().any(|fact| fact.id == read_id && fact.readable),
+                "the unread byte keeps the end readable",
+            );
+        }
+
+        assert_eq!(read(read_id, 16).expect("read"), b"x");
+
+        close(read_id).expect("close read end");
+        close(write_id).expect("close write end");
+    }
+
     /// Adopting a descriptor sets `O_NONBLOCK` on the shared open-file
     /// description; the restore puts the ORIGINAL flags back. A pipe stands in for
     /// fd 0/1/2 so the test never flips the test runner's own terminal.
+    #[cfg(unix)]
     #[test]
     fn adopting_a_std_fd_then_restore_leaves_the_original_flags() {
         let _globals = test_globals();
@@ -723,6 +790,31 @@ mod tests {
         let (armed_id, plain_id) = socketpair().expect("socketpair");
         arm(armed_id, true, false).expect("arm");
 
+        reset();
+
+        for id in [armed_id, plain_id] {
+            assert_eq!(
+                write(id, b"x").err().as_deref(),
+                Some("unknown_handle"),
+                "handle {id} must be closed by the reset",
+            );
+        }
+
+        let (after_a, after_b) = socketpair().expect("socketpair after reset");
+        assert!(after_a > plain_id && after_b > plain_id);
+
+        close(after_a).expect("close");
+        close(after_b).expect("close");
+    }
+
+    /// A reset closes an adopted standard-stream handle too, restores its flags,
+    /// and later handles never reuse its id.
+    #[cfg(unix)]
+    #[test]
+    fn reset_closes_an_adopted_handle_and_restores_its_flags() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
         let (read_end, write_end) = std::io::pipe().expect("pipe");
         let source = write_end.into_raw_fd();
         let original = raw_open_file_flags(source);
@@ -730,13 +822,11 @@ mod tests {
 
         reset();
 
-        for id in [armed_id, plain_id, adopted_id] {
-            assert_eq!(
-                write(id, b"x").err().as_deref(),
-                Some("unknown_handle"),
-                "handle {id} must be closed by the reset",
-            );
-        }
+        assert_eq!(
+            write(adopted_id, b"x").err().as_deref(),
+            Some("unknown_handle"),
+            "the adopted handle must be closed by the reset",
+        );
         assert_eq!(
             raw_open_file_flags(source),
             original,
@@ -762,15 +852,7 @@ mod tests {
         open().expect("open reactor");
         let (a, b) = socketpair().expect("socketpair");
         // Non-blocking, so a missing half-close fails the EOF read instead of hanging it.
-        with_reactor(|reactor| {
-            set_nonblocking(
-                reactor
-                    .fds
-                    .get(&b)
-                    .ok_or_else(|| "unknown_handle".to_string())?,
-            )
-        })
-        .expect("b non-blocking");
+        set_nonblocking(b);
 
         shutdown_write(a).expect("shutdown_write");
 
@@ -783,6 +865,7 @@ mod tests {
     }
 
     /// A std-stream handle is a pipe or tty; a pipe stands in for it here.
+    #[cfg(unix)]
     #[test]
     fn shutdown_write_refuses_a_pipe_handle() {
         let _globals = test_globals();
@@ -808,5 +891,25 @@ mod tests {
             shutdown_write(u64::MAX).err().as_deref(),
             Some("unknown_handle"),
         );
+    }
+
+    /// A connect to a local listener reports writable and then connected.
+    #[test]
+    fn connect_to_a_loopback_listener_is_connected() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
+        poll(Some(Duration::ZERO)).expect("drain a pending wake");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+        let port = listener.local_addr().expect("address").port();
+        let id = connect("127.0.0.1", port).expect("the connect starts");
+        arm(id, false, true).expect("arm");
+
+        let ready = poll(Some(Duration::from_secs(5))).expect("poll");
+
+        assert!(ready.iter().any(|fact| fact.id == id && fact.writable));
+        assert_eq!(connect_result(id), Ok(()));
+
+        close(id).expect("close");
     }
 }

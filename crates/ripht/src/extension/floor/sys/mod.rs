@@ -13,8 +13,10 @@
 //! std_reset         puts the standard streams back as the process inherited them
 //! ```
 //!
-//! A reason string a call returns is the refusal value PHP reads. On Windows every
-//! call refuses `unsupported_platform`, so the reactor never holds a handle there.
+//! A reason string a call returns is the refusal value PHP reads. A Unix pair is an
+//! AF_UNIX socketpair; a Windows pair is a verified loopback TCP connection. On
+//! Windows `adopt_std` refuses `unsupported_platform`, so no standard stream is
+//! ever a reactor handle there.
 
 #[cfg(unix)]
 pub(super) mod unix;

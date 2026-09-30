@@ -249,6 +249,11 @@ jobs:
           RIPHT_REQUIRE_BINDGEN: "1"
         run: cargo test --locked -p ripht-php-sapi --lib -- --test-threads=1
 
+      - name: Run the runtime floor unit tests
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: cargo test --locked -p ripht --features native-functions --lib extension::floor -- --test-threads=1
+
       # The Windows terminal matrix runs even when a PHP step failed, so one
       # dispatch reports both.
       - name: Run native Crossterm console and ConPTY proof

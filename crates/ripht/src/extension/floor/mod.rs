@@ -175,7 +175,9 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RuntimeFloorExtension, process_run, reset, test_globals};
+    #[cfg(unix)]
+    use super::process_run;
+    use super::{RuntimeFloorExtension, reset, test_globals};
     use crate::extension::{EngineExtension, ExtensionSet};
 
     #[cfg(unix)]

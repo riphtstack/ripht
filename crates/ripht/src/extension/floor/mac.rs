@@ -36,7 +36,9 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use hmac::{Hmac, Mac};
-use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use sha2::Digest;
+use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 

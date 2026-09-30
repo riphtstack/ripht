@@ -40,7 +40,10 @@
 //! task whose caller already closed ([`sys::peer_closed`]). On Unix it asks `poll`
 //! for `POLLIN` and reads `POLLHUP`: on macOS an AF_UNIX stream socket whose peer
 //! closed reports `POLLHUP` only when some event is requested — with `events = 0`
-//! `poll` reports nothing at all (measured).
+//! `poll` reports nothing at all (measured). On Windows it asks `WSAPoll` the same
+//! question and confirms a bare readable with a one-byte peek. Windows raises no
+//! signal on a write to a closed peer, and a caller that closed with the reply
+//! unread resets the connection, so that write fails and is ignored the same way.
 
 use std::io;
 use std::num::NonZero;
@@ -210,16 +213,18 @@ fn send_all(fd: &Owned, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use std::io::Read;
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
+    #[cfg(windows)]
+    use std::net::TcpStream as Stream;
+    #[cfg(unix)]
+    use std::os::unix::net::UnixStream as Stream;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use super::{REPLY_FAILED, REPLY_OK, REPLY_PANICKED, Task, call, submit, workers};
-    use crate::extension::floor::{reactor, test_globals};
+    use crate::extension::floor::{reactor, sys, test_globals};
     use crate::extension::offload::OffloadJob;
 
     /// How long any reply or barrier may take before the test fails instead of hanging.
@@ -280,11 +285,12 @@ mod tests {
         Ok(vec![0; 1 << 16])
     }
 
-    /// Queues `job` over a fresh socketpair and returns the caller's end.
+    /// Queues `job` over a fresh pair and returns the caller's end.
     /// The read timeout is set before the task is queued: macOS refuses
     /// `SO_RCVTIMEO` with `EINVAL` once the socket's peer has closed.
-    fn submitted(job: OffloadJob, input: &[u8]) -> UnixStream {
-        let (caller, reply) = UnixStream::pair().expect("socketpair");
+    fn submitted(job: OffloadJob, input: &[u8]) -> Stream {
+        let (caller, reply) = sys::pair("test_pair", false).expect("pair");
+        let caller = Stream::from(caller);
 
         caller
             .set_read_timeout(Some(PATIENCE))
@@ -292,14 +298,14 @@ mod tests {
         submit(Task {
             job,
             input: input.to_vec(),
-            reply: OwnedFd::from(reply),
+            reply,
         })
         .expect("the task is queued");
 
         caller
     }
 
-    fn reply_of(mut caller: UnixStream) -> Vec<u8> {
+    fn reply_of(mut caller: Stream) -> Vec<u8> {
         let mut reply = Vec::new();
 
         caller.read_to_end(&mut reply).expect("the reply arrives");
@@ -309,8 +315,10 @@ mod tests {
 
     /// Gives `SIGPIPE` its default action, which ends the process, until dropped;
     /// the drop, a failed assertion's unwind included, restores what it replaced.
+    #[cfg(unix)]
     struct DefaultSigpipe(libc::sighandler_t);
 
+    #[cfg(unix)]
     impl DefaultSigpipe {
         fn install() -> Self {
             // SAFETY: `signal` only swaps this process's SIGPIPE disposition.
@@ -318,6 +326,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for DefaultSigpipe {
         fn drop(&mut self) {
             // SAFETY: restores the disposition `install` replaced.
@@ -329,7 +338,7 @@ mod tests {
     fn assert_the_whole_pool_answers() {
         ARRIVED.store(0, Ordering::SeqCst);
 
-        let callers: Vec<UnixStream> = (0..workers())
+        let callers: Vec<Stream> = (0..workers())
             .map(|_| submitted(every_worker_at_once, b""))
             .collect();
 
@@ -360,7 +369,7 @@ mod tests {
 
         std::panic::set_hook(Box::new(|_| {}));
 
-        let callers: Vec<UnixStream> = (0..=workers()).map(|_| submitted(panics, b"")).collect();
+        let callers: Vec<Stream> = (0..=workers()).map(|_| submitted(panics, b"")).collect();
         let replies: Vec<Vec<u8>> = callers.into_iter().map(reply_of).collect();
 
         std::panic::set_hook(hook);
@@ -372,9 +381,9 @@ mod tests {
         assert_the_whole_pool_answers();
     }
 
-    /// The reply socket is the real one `ripht_offload_call` mints, and `SIGPIPE`
-    /// keeps its default action for the whole test, so a write that raised it
-    /// would end the test process.
+    /// The reply socket is the real one `ripht_offload_call` mints. On Unix
+    /// `SIGPIPE` keeps its default action for the whole test, so a write that
+    /// raised it would end the test process.
     #[test]
     fn a_reply_to_a_closed_caller_leaves_the_worker_and_the_process_running() {
         let _globals = test_globals();
@@ -382,6 +391,7 @@ mod tests {
         reactor::open().expect("the reactor opens");
         CLOSED.store(0, Ordering::SeqCst);
 
+        #[cfg(unix)]
         let _sigpipe = DefaultSigpipe::install();
 
         for _ in 0..workers() {
@@ -413,13 +423,21 @@ mod tests {
 
         RUNS.store(0, Ordering::SeqCst);
 
-        let (caller, reply) = UnixStream::pair().expect("socketpair");
+        let (caller, reply) = sys::pair("test_pair", false).expect("pair");
 
         drop(caller);
+        // A loopback TCP close reaches the other end asynchronously; wait for it
+        // so the pool thread's check sees it.
+        let started = Instant::now();
+
+        while !sys::peer_closed(&reply) {
+            assert!(started.elapsed() < PATIENCE, "the close never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         submit(Task {
             job: counts_runs,
             input: Vec::new(),
-            reply: OwnedFd::from(reply),
+            reply,
         })
         .expect("the task is queued");
 
