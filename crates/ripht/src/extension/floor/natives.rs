@@ -1,5 +1,5 @@
-//! The `ripht_*` native functions the runtime floor registers — 24 in all, across
-//! nine families:
+//! The `ripht_*` native functions the runtime floor registers — 25 in all, across
+//! ten families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the floor's readiness reactor over opaque
 //!   integer handles ([`super::reactor`]).
@@ -35,6 +35,10 @@
 //! - **process memory** (`ripht_process_memory`): the process resident set size and
 //!   its peak in bytes, `{ok, rss, peak_rss}`, or the refusal
 //!   `rss_unavailable: <os error>` ([`super::memory`]).
+//! - **offload jobs** (`ripht_offload_call`): runs a NAMED Rust job on the floor's
+//!   thread pool with a copy of PHP's input and answers with a reactor handle the
+//!   one reply is read from ([`super::offload`]). The job registry is generic
+//!   (name → function, OPAQUE bytes in and out).
 //!
 //! Every handler shares one shape: [`native::invoke`] wraps the body, contains
 //! any panic, and writes a fallback value on failure. A failure is returned as a
@@ -58,13 +62,14 @@ use ripht_php_sapi::native::{
 use super::duplex;
 use super::mac::{self, VerifyOutcome};
 use super::memory;
+use super::offload;
 use super::protocol;
 use super::reactor;
 
 /// The functions the floor registers, in CONTRACT.md order. All data is
 /// `'static`, as PHP retains the name and arginfo pointers for the life of the
 /// process.
-pub static FUNCTIONS: [Function; 24] = [
+pub static FUNCTIONS: [Function; 25] = [
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family below ---
     native(c"ripht_fd_open", zif_fd_open, &FD_NOARG),
@@ -141,6 +146,13 @@ pub static FUNCTIONS: [Function; 24] = [
         c"ripht_process_memory",
         zif_process_memory,
         &PROCESS_MEMORY_ARGINFO,
+    ),
+    // --- offload jobs: a NAMED Rust job on the floor's pool, its one reply read
+    //     from a reactor handle; the job registry is generic (name → function) ---
+    native(
+        c"ripht_offload_call",
+        zif_offload_call,
+        &OFFLOAD_CALL_ARGINFO,
     ),
 ];
 
@@ -243,6 +255,13 @@ static FP_VERIFY_ARGINFO: [ArgInfo; 3] = [
 
 // --- process-memory arginfo (no args) ---
 static PROCESS_MEMORY_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+
+// --- offload-call arginfo. The input is bytes, copied before the call returns ---
+static OFFLOAD_CALL_ARGINFO: [ArgInfo; 3] = [
+    ArgInfo::return_type(NativeType::Array, 2),
+    ArgInfo::required(c"job".as_ptr(), NativeType::String),
+    ArgInfo::required(c"input".as_ptr(), NativeType::String),
+];
 
 // --- fd-readiness arginfo (int handles) ---
 static FD_NOARG: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
@@ -980,6 +999,32 @@ unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value:
     };
 }
 
+/// `ripht_offload_call(string $job, string $input): array` → `{ok: true, handle: int}`
+/// or a refusal VALUE (`unknown_job`, a socketpair reason, or `offload_queue: …`).
+///
+/// Queues the NAMED job with a copy of `$input` on the floor's thread pool and returns
+/// the reactor handle PHP parks on and reads the one reply from ([`offload::call`]).
+/// Both strings are borrowed only for this call; the job never enters the engine.
+unsafe extern "C" fn zif_offload_call(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let job = call.arg_value(1)?.bytes()?;
+                let input = call.arg_value(2)?.bytes()?;
+
+                Ok(match offload::call(job, input) {
+                    Ok(handle) => protocol::ok_value([("handle", PhpValue::from(handle as i64))]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -1147,7 +1192,7 @@ mod tests {
     }
 
     /// CONTRACT.md's native set, transcribed in the order it lists them.
-    const CONTRACT_ORDER: [&str; 24] = [
+    const CONTRACT_ORDER: [&str; 25] = [
         "ripht_fd_open",
         "ripht_fd_socketpair",
         "ripht_fd_arm",
@@ -1172,6 +1217,7 @@ mod tests {
         "ripht_fingerprint_mint",
         "ripht_fingerprint_verify",
         "ripht_process_memory",
+        "ripht_offload_call",
     ];
 
     #[test]

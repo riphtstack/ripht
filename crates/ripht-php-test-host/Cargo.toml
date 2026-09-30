@@ -8,9 +8,10 @@ license = "MIT"
 publish = false
 autobins = false
 
-# Test policy only. The binary contributes the `echo` duplex endpoint the ripht-php
-# test scripts open; it never belongs in `ripht` or `ripht-cli`. The `console`
-# endpoint is proven on the real `ripht` (console is a default ripht-cli feature).
+# Test policy only. The binary contributes the `echo` duplex endpoint and the offload
+# jobs the ripht-php test scripts use; they never belong in `ripht` or `ripht-cli`.
+# The `console` endpoint is proven on the real `ripht` (console is a default ripht-cli
+# feature).
 
 [dependencies]
 libc.workspace = true

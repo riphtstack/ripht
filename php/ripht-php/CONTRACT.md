@@ -3,8 +3,8 @@
 The stable native surface ripht-php's PHP adapters (`Ripht\Native\*`) call. **Consumers never call
 these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering).
 
-**Where the floor lives.** The 24 natives register inside `ripht` through `RuntimeFloorExtension`
-(extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:46-80`),
+**Where the floor lives.** The 25 natives register inside `ripht` through `RuntimeFloorExtension`
+(extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:75-110`),
 compiled only with the `native-functions` feature on Linux and macOS (`crates/ripht/src/extension/mod.rs:45-49`).
 A binary opts in by adding it to its extension set and entering `EngineProcess::enter` first in `main`
 (`floor/process.rs:61-79`). Two host shapes do:
@@ -17,8 +17,8 @@ A binary opts in by adding it to its extension set and entering `EngineProcess::
   secret on the `EngineProcess` before calling it (`serve.rs:246`). No shipped binary calls it yet; its
   proof is `crates/ripht/tests/engine_floor_serve.rs`.
 
-The stage suite also runs under `crates/ripht-php-test-host` (floor + a test-only `echo` endpoint; test
-policy, never shipped). `composer test` (`tests/run.php`) routes each stage to one of the two binaries.
+The stage suite also runs under `crates/ripht-php-test-host` (floor + a test-only `echo` endpoint and
+test-only offload jobs; test policy, never shipped). `composer test` (`tests/run.php`) routes each stage to one of the two binaries.
 
 Every function returns an associative value: a success shape (`{ok:true, …}`) or a refusal VALUE
 (`{protocol, kind:'refused', reason}` — note: NO `ok` key), never a PHP exception across the boundary.
@@ -55,7 +55,8 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
 - `ripht_offload_thread(int work_units): {ok, handle}` — run pure-Rust work on a detached OS thread;
   the returned handle becomes readable when done (park on it via the reactor). The non-ZTS escape hatch:
   CPU/blocking work runs OFF the carrier thread; the reactor stays live. (A sibling-PROCESS offload path
-  is a reserved extension.)
+  is a reserved extension.) Work a host names and registers runs through `ripht_offload_call`
+  (§ offload jobs).
 
 ## std streaming (`ripht_std_stream`)
 
@@ -151,7 +152,7 @@ The `ripht` floor implements both natives (`floor/natives.rs:749`, `:783`).
 Runs a `Runnable` in a REAL fresh sibling process. The child is a **fresh spawn with no parent heap**
 (never a copy-on-write fork of the running PHP heap) — so everything it needs is either RE-LOCATABLE (a
 named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: the floor, and so
-`ripht_process_run`, exists on no other platform (`floor/mod.rs:25-26`). The spawn is Rust-owned, in
+`ripht_process_run`, exists on no other platform (`floor/mod.rs:26-27`). The spawn is Rust-owned, in
 `ripht` (`floor/fork.rs`).
 
 - `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
@@ -357,17 +358,18 @@ the mechanism against the test host's `echo` endpoint.
   `Capability::Duplex` registers endpoints with `registry.duplex()?.endpoint(name, handler)`
   (`crates/ripht/src/extension/duplex.rs:59-92`, `:107-128`); `duplex()` without the declaration is
   `UndeclaredCapability`, and the capability is `CapabilityNotCompiled` off Linux/macOS or without
-  `native-functions` (`extension/set.rs:314-317`). A handler is a `fn(OwnedFd)` that owns its socket end and
+  `native-functions` (`extension/set.rs:344-347`). A handler is a `fn(OwnedFd)` that owns its socket end and
   never enters PHP (`duplex.rs:34-39`). An endpoint name follows the extension-name grammar: 1–64 bytes of
   `[a-z0-9_-]`, first a lowercase letter; a bad name is `InvalidRegistration`. A name already registered,
   by any extension including the same one, is `RegistrationConflict` when the set builds — never
   last-wins, and the reported owner does not depend on the order extensions were added (`duplex.rs:11-18`).
   A `Duplex` extension enters the worker fingerprint beside `PhpNative` ones
-  (`extension/fingerprint.rs:33`), so a serve host and its worker must link the same endpoint set.
-  **Installation:** `EngineProcess::enter` installs the built set's endpoints once, before any PHP runs;
-  until then every open is `unknown_endpoint` (`floor/process.rs:72`, `floor/duplex.rs:10-13`, `:46-56`).
+  (`extension/fingerprint.rs:34-36`), so a serve host and its worker must link the same endpoint set.
+  **Installation:** `EngineProcess::enter` installs the built set once, before any PHP runs — one install
+  that serves both the duplex endpoints and the offload jobs (§ offload jobs); until then every open is
+  `unknown_endpoint` (`floor/mod.rs:50-73`, `floor/process.rs:75`, `floor/duplex.rs:10-13`, `:54-59`).
   **Open-to-any-unit:** any scope may open a registered endpoint, and a `ripht_process_run` fork child boots
-  with the SAME set (`floor/fork.rs:340`) — root ≡ fork. **Handler panics** are contained by `catch_unwind`
+  with the SAME set (`floor/fork.rs:339`) — root ≡ fork. **Handler panics** are contained by `catch_unwind`
   inside the handler's thread — the thread ends, its socket end drops, PHP reads EOF — under
   `panic = "unwind"` only; a binary built with `panic = "abort"` loses that containment
   (`floor/duplex.rs:14-17`, `:98-106`). At `EngineProcess` shutdown the handler threads get a bounded join
@@ -611,6 +613,55 @@ Proven by the `memory` stage and the `floor/memory.rs` unit tests.
 - `Ripht\Native\Memory::tryRead()` is the only caller. It returns null without the native or on
   `rss_unavailable`, and raises `ReactorFault` on any other refusal.
 
+## offload jobs (`ripht_offload_call`)
+
+Proven by the `offload` stage on the test host, `crates/ripht/tests/engine_extension_offload.rs`, and the
+`floor/offload.rs` unit tests.
+
+- `ripht_offload_call(string job, string input): {ok:true, handle:int}` — or a refusal VALUE:
+  `unknown_job` (an unregistered name, or no set installed yet), a socketpair reason, or
+  `offload_queue: <reason>` when the pool cannot start (the handle is closed first). RUST does exactly
+  this (`crates/ripht/src/extension/floor/offload.rs:82-107`): look the name up in the installed set, open
+  the reactor, mint an offload socketpair, register its read end as the returned `handle`, copy `input`
+  (no PHP string outlives the call), and queue the task.
+- **The reply.** A pool thread runs `catch_unwind(|| job(&input))`, writes ONE reply, and drops its end, so
+  PHP reads the reply and then EOF (`:170-188`):
+
+  | Bytes | Meaning | PHP outcome |
+  |---|---|---|
+  | `[0x00][reply]` | the job returned `Ok(reply)` | the reply string |
+  | `[0x01][utf-8 message]` | the job returned `Err(message)` | `Ripht\Offload\JobFailed` (`Threw`), its message naming the job |
+  | `[0x02]` | the job panicked | `ReactorFault('offload: job_panicked')` (`HostFault`) |
+  | nothing | no reply was written | `ReactorFault('offload: no_reply')` (`HostFault`) |
+
+- **The pool.** A fixed pool of `available_parallelism()` threads, started by the first call, fed by one
+  FIFO `mpsc` queue whose receiver sits in a static `Mutex` (`:109-167`). Pool threads never enter the PHP
+  engine, so occupancy is untouched. A job panic is contained on its pool thread, which keeps serving, under
+  `panic = "unwind"` only; the process panic hook still reports it on stderr.
+- **Cancellation discards the result.** A cancelled or deadlined caller's park throws and its handle closes
+  (`Ripht\Offload::call`'s `finally`); a serve worker's per-request reset closes it too. A job already
+  running runs to its end and its reply write fails with `EPIPE`, which is ignored — `SO_NOSIGPIPE` on
+  macOS (`floor/reactor.rs`, `offload_pair`) and `MSG_NOSIGNAL` on Linux keep that write from raising
+  `SIGPIPE` (`floor/offload.rs:205-236`). A queued task whose caller already closed is skipped before it
+  runs; that skip is an optimization, the `EPIPE` discard is the guarantee. The skip polls the reply end for
+  `POLLIN` and reads `POLLHUP` (`:190-203`): on macOS an AF_UNIX stream socket whose peer closed reports
+  `POLLHUP` only when an event is requested — `poll` with `events = 0` reports nothing (measured). No
+  cancellation reaches the job itself.
+- **The registry is extension-shaped and BOOT-FROZEN**, exactly like duplex endpoints. An engine extension
+  that declares `Capability::Offload` registers jobs with `registry.offload()?.job(name, job)`
+  (`crates/ripht/src/extension/offload.rs:59-91`, `:106-127`), a job being
+  `fn(&[u8]) -> Result<Vec<u8>, String>` (`:31-38`). Same name grammar, `InvalidRegistration` for a bad
+  name, boot-fatal `RegistrationConflict { capability: Offload }` for a repeated one, `UndeclaredCapability`
+  without the declaration, `CapabilityNotCompiled` off Linux/macOS or without `native-functions`
+  (`extension/set.rs:344-347`). Job names and duplex endpoint names are separate namespaces. An `Offload`
+  extension enters the worker fingerprint (`extension/fingerprint.rs:34-36`). The set is installed once
+  with the duplex endpoints (`floor/mod.rs:50-73`); a fork child boots with the same jobs.
+- **No limits in this version:** no input or reply size cap (the input is copied once) and no pool-size
+  setting.
+- `Ripht\Native\Offload::call()` is the only caller; a refusal raises `ReactorFault`. The test host
+  registers `reverse`, `fail`, `panic`, `sleep <ms>`, and `size <n>` (`crates/ripht-php-test-host/src/offload.rs`);
+  the shipped `ripht` registers none, so every call there is `unknown_job`.
+
 ## Reserved (contract evolution — pin the shape, implement later)
 
 - **Unified wait:** one native returning fd-readiness OR a process/lifecycle event, so a deadline or a
@@ -624,7 +675,7 @@ Proven by the `memory` stage and the `floor/memory.rs` unit tests.
   nor requires the conversion. A consumer that DOES park on process-events (e.g. backing the fork handle
   with `ProcessEventWait`, or a bidirectional channel) must convert that branch to a bounded reactor wait.
   **Stub lockstep:** the 6 `ripht_reactor_*` process-events natives are Rust-registered (part of the
-  24-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
+  25-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
   (PHPStan-max stays green because they are named only in a Scheduler comment, never called). They MUST be
   added to the stub in the SAME change that first calls one, or PHPStan-max goes red on the first real call.
 - **Monotonic clock native:** a ns clock for cross-process deadlines (`hrtime(true)` suffices in-process;

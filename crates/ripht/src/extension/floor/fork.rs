@@ -36,7 +36,6 @@ use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
-use super::duplex;
 use super::mac::{self, FingerprintSecret};
 use super::process;
 use super::reactor;
@@ -336,8 +335,8 @@ fn boot_child(
     let (fd, preamble) = consume_preamble(fd)?;
 
     // A child is an engine process of its own: it serves the same endpoints and
-    // may fork again with the same autoload file and key.
-    let _ = duplex::install_endpoints(registered);
+    // offload jobs, and may fork again with the same autoload file and key.
+    let _ = super::install(registered);
     wire_entry();
     let _ = FORK_BOOT.set(preamble.autoload.clone());
 

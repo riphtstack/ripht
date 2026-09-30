@@ -1,10 +1,11 @@
-//! `test-host`: runs one ripht-php test script with the runtime floor and the
-//! test-only duplex endpoints.
+//! `test-host`: runs one ripht-php test script with the runtime floor, the
+//! test-only duplex endpoints, and the test-only offload jobs.
 //!
 //! ```text
 //! test-host <script> [KEY=VALUE…] [--no-fp-secret] [--signals]
 //!           [--signals-subscribe-delay=<ms>]
-//! -> EngineProcess::enter(floor, echo)   a fork child boots here and exits
+//! -> EngineProcess::enter(floor, echo, offload jobs)
+//!                                        a fork child boots here and exits
 //!    with --signals, the "signals" endpoint too
 //!    with a subscribe delay, "signals" sleeps <ms> before registering
 //! -> fork boot from the script's Composer project, if any
@@ -27,6 +28,8 @@ mod delayed_signals;
 mod echo;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod host;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod offload;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> ExitCode {

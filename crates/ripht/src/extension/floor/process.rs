@@ -37,7 +37,7 @@ static ENTERED: AtomicBool = AtomicBool::new(false);
 /// [`enter`](Self::enter) must be the first call in `main`, before any thread is
 /// spawned: a process spawned by `ripht_process_run` is this same binary, and it
 /// boots as a fork child from inside `enter`. Everything the floor keeps
-/// process-wide — the endpoint table, the fork boot, the fingerprint secret — is
+/// process-wide — the endpoint and job tables, the fork boot, the fingerprint secret — is
 /// set through this handle once, and [`shutdown`](Self::shutdown) (or `Drop`)
 /// closes what PHP left open.
 #[derive(Debug)]
@@ -51,7 +51,8 @@ impl EngineProcess {
     ///
     /// In a process spawned by `ripht_process_run` this boots the fork child and
     /// exits with its PHP's status; it never returns. Otherwise the set is frozen
-    /// for the life of the process, its duplex endpoints become openable, and
+    /// for the life of the process, its duplex endpoints become openable and its
+    /// offload jobs callable, and
     /// `ripht_process_run` stops refusing `fork_entry_unwired`.
     ///
     /// Call it first in `main`, before any thread exists: the fork child removes
@@ -71,7 +72,7 @@ impl EngineProcess {
 
         let registered: &'static RegisteredExtensions = Box::leak(Box::new(registered));
 
-        duplex::install_endpoints(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
+        super::install(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
         fork::wire_entry();
 
         Ok(Self {

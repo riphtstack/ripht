@@ -29,8 +29,9 @@
 //!
 //! A host also checks that its worker links the same worker-side extensions
 //! it was configured with: the two sides compare a fingerprint of the
-//! [`Capability::PhpNative`] and [`Capability::Duplex`] extensions during the
-//! worker handshake, and a difference in either direction stops startup.
+//! [`Capability::PhpNative`], [`Capability::Duplex`], and [`Capability::Offload`]
+//! extensions during the worker handshake, and a difference in either direction
+//! stops startup.
 
 mod descriptor;
 mod error;
@@ -51,6 +52,11 @@ pub(crate) mod floor;
 pub(crate) mod host;
 #[cfg(all(feature = "serve", feature = "native-functions"))]
 pub(crate) mod host_control;
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) mod offload;
 #[cfg(feature = "native-functions")]
 pub(crate) mod php;
 

@@ -53,9 +53,10 @@ $contract = [
     'ripht_fingerprint_mint' => [1, ['canonical_body' => false]],
     'ripht_fingerprint_verify' => [2, ['canonical_body' => false, 'fp' => false]],
     'ripht_process_memory' => [0, []],
+    'ripht_offload_call' => [2, ['job' => false, 'input' => false]],
 ];
 
-$assert(count($contract) === 24, 'the contract table lists all 24 natives');
+$assert(count($contract) === 25, 'the contract table lists all 25 natives');
 
 foreach ($contract as $name => [$required, $params]) {
     if (!function_exists($name)) {

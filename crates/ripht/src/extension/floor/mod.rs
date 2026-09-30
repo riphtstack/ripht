@@ -1,4 +1,4 @@
-//! The PHP-runtime floor: the 24 `ripht_*` natives a PHP runtime library runs on.
+//! The PHP-runtime floor: the 25 `ripht_*` natives a PHP runtime library runs on.
 //!
 //! [`RuntimeFloorExtension`] registers them through the ordinary extension
 //! registry, as [`Capability::PhpNative`] functions, so a binary opts in by adding
@@ -6,21 +6,22 @@
 //! fingerprint covers it like any other native extension.
 //!
 //! ```text
-//! natives    the 24 registered functions and their arginfo
+//! natives    the 25 registered functions and their arginfo
 //! reactor    process-global fd reactor behind opaque integer handles
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
 //! duplex     opens a registered duplex endpoint for PHP
 //! memory     process resident set size and its peak
+//! offload    runs a registered offload job on the floor's thread pool
 //! fork       ripht_process_run's spawn and the child's boot
 //! signals    SIGINT/SIGTERM handler, watcher, forced exit, "signals" endpoint
 //! process    EngineProcess: the entry that wires all of the above
 //! ```
 //!
 //! Every native answers with a value. A failure is a refusal value such as
-//! `unknown_handle`, `wrong_thread`, `secret_unavailable`, `unknown_endpoint`, or
-//! `fork_entry_unwired`; nothing throws across the boundary and no panic unwinds
-//! into PHP.
+//! `unknown_handle`, `wrong_thread`, `secret_unavailable`, `unknown_endpoint`,
+//! `unknown_job`, or `fork_entry_unwired`; nothing throws across the boundary and
+//! no panic unwinds into PHP.
 //!
 //! The floor exists on Linux and macOS only, where the process-event layer it
 //! builds on exists.
@@ -30,6 +31,7 @@ mod fork;
 mod mac;
 mod memory;
 mod natives;
+mod offload;
 mod process;
 mod protocol;
 mod reactor;
@@ -39,9 +41,36 @@ pub use mac::{FingerprintSecret, SecretError};
 pub use process::{EngineProcess, EngineProcessError, ForkBoot};
 pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal, signal_subscriber};
 
+use std::sync::OnceLock;
+
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
-use super::set::{EngineExtension, ExtensionRegistry};
+use super::set::{EngineExtension, ExtensionRegistry, RegisteredExtensions};
+
+/// The extension set whose duplex endpoints and offload jobs this process serves,
+/// set once.
+static INSTALLED: OnceLock<&'static RegisteredExtensions> = OnceLock::new();
+
+/// A second [`install`] in one process.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AlreadyInstalled;
+
+/// Freezes `registered` as the duplex endpoint and offload job tables this process
+/// serves. The engine entry calls it once, before any PHP runs; the first install
+/// wins.
+///
+/// # Errors
+///
+/// Returns [`AlreadyInstalled`] when a set is already installed; the installed set
+/// is unchanged.
+pub(crate) fn install(registered: &'static RegisteredExtensions) -> Result<(), AlreadyInstalled> {
+    INSTALLED.set(registered).map_err(|_| AlreadyInstalled)
+}
+
+/// The installed extension set, or `None` before [`install`].
+fn installed() -> Option<&'static RegisteredExtensions> {
+    INSTALLED.get().copied()
+}
 
 /// Registers the PHP-runtime floor's native functions.
 ///
@@ -61,6 +90,7 @@ use super::set::{EngineExtension, ExtensionRegistry};
 /// ripht_duplex_open     a registered duplex endpoint as a handle
 /// ripht_fingerprint_*   mint and verify an operation fingerprint
 /// ripht_process_memory  process resident set size and its peak
+/// ripht_offload_call    a registered offload job, its reply on a handle
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeFloorExtension;

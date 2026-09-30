@@ -102,3 +102,12 @@ function ripht_fingerprint_verify(string $canonical_body, string $fp): array {}
  * @return array{ok: true, rss: int, peak_rss: int}|array{protocol: int, kind: string, reason: string}
  */
 function ripht_process_memory(): array {}
+
+/**
+ * Offload jobs: queue the NAMED Rust job with a copy of `$input`; the returned handle becomes
+ * readable with the one reply (`[0x00][bytes]` ok, `[0x01][message]` job error, `[0x02]` panic),
+ * then EOF. Refuses `unknown_job`, a socketpair reason, or `offload_queue: <reason>`.
+ *
+ * @return array{ok: true, handle: int}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_offload_call(string $job, string $input): array {}

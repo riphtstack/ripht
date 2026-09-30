@@ -9,8 +9,8 @@
 //!
 //! The endpoint table is the one the extensions registered through
 //! [`DuplexRegistry`](crate::extension::duplex::DuplexRegistry) while their set was
-//! built. The engine entry hands the built set to [`install_endpoints`] once, before
-//! any PHP runs; until then every open is refused `unknown_endpoint`.
+//! built. The engine entry installs the built set once, before any PHP runs
+//! ([`super::install`]); until then every open is refused `unknown_endpoint`.
 //!
 //! Each opened handler runs inside `catch_unwind`, so a panicking handler ends only
 //! its own thread: its socket end drops and the PHP side reads EOF. That containment
@@ -29,39 +29,18 @@
 use std::io;
 use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::reactor;
-use crate::extension::RegisteredExtensions;
 use crate::extension::duplex::DuplexHandler;
 
 /// How long [`join_handlers`] sleeps between checks for finished handlers.
 const JOIN_POLL: Duration = Duration::from_millis(5);
 
-/// The registered extension set whose endpoints the process serves, set once.
-static ENDPOINTS: OnceLock<&'static RegisteredExtensions> = OnceLock::new();
-
 /// Every handler thread spawned and not yet joined.
 static HANDLERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
-
-/// A second [`install_endpoints`] in one process.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct EndpointsInstalled;
-
-/// Freezes `extensions` as the endpoint table this process serves. The first
-/// install wins.
-///
-/// # Errors
-///
-/// Returns [`EndpointsInstalled`] when a table is already installed; the installed
-/// table is unchanged.
-pub(crate) fn install_endpoints(
-    extensions: &'static RegisteredExtensions,
-) -> Result<(), EndpointsInstalled> {
-    ENDPOINTS.set(extensions).map_err(|_| EndpointsInstalled)
-}
 
 fn handlers() -> MutexGuard<'static, Vec<JoinHandle<()>>> {
     HANDLERS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -73,8 +52,7 @@ fn handlers() -> MutexGuard<'static, Vec<JoinHandle<()>>> {
 /// installed or the name is not in it, a socketpair failure reason, or a
 /// thread-spawn failure reason.
 pub(crate) fn open(endpoint: &str) -> Result<u64, String> {
-    let Some(handler) = ENDPOINTS
-        .get()
+    let Some(handler) = super::installed()
         .and_then(|extensions| extensions.duplex_registrations().endpoint(endpoint))
     else {
         return Err("unknown_endpoint".to_string());

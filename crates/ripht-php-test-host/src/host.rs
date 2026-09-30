@@ -20,6 +20,7 @@ use ripht::process::ObservedSignal;
 
 use crate::delayed_signals::DelayedSignalEndpoint;
 use crate::echo::EchoEndpoint;
+use crate::offload::OffloadJobs;
 
 /// The flag that leaves the fingerprint secret uninstalled, so the fingerprint
 /// natives refuse `secret_unavailable`.
@@ -77,9 +78,9 @@ pub(crate) fn main() -> ExitCode {
     code
 }
 
-/// The floor, `echo`, and the `"signals"` endpoint the flags after the script
-/// ask for: the delayed one when a subscribe delay is given, else the floor's own
-/// with `--signals`.
+/// The floor, `echo`, the test offload jobs, and the `"signals"` endpoint the
+/// flags after the script ask for: the delayed one when a subscribe delay is
+/// given, else the floor's own with `--signals`.
 fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
     let mut signals = false;
     let mut delay = None;
@@ -94,7 +95,8 @@ fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
 
     let set = ExtensionSet::default()
         .extension(RuntimeFloorExtension)
-        .extension(EchoEndpoint);
+        .extension(EchoEndpoint)
+        .extension(OffloadJobs);
 
     Ok(match delay {
         Some(delay) => set.extension(DelayedSignalEndpoint::new(delay)?),

@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.11
+# ripht-php SURFACE contract — v1.12
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -225,6 +225,14 @@ Static facades over the ambient scheduler; the caller writes straight-line code:
   silently freeze every fiber (the exact opposite of the contract). Off-carrier PHP work is
   `Context::runProcess(Runnable)` (process isolation). Cpu = off-carrier Rust; runProcess = off-carrier
   PHP; neither ever silently runs on the carrier.
+- `Offload::call(string $job, string $input): string` — run a NAMED Rust job the host registered
+  (`registry.offload()?.job(...)`) on the floor's thread pool, OFF the carrier; the fiber parks until the
+  one reply and gets its bytes back (`ripht_offload_call`, CONTRACT.md § offload jobs). Bytes in, bytes out,
+  binary-safe, no size limit. A job's error throws `Ripht\Offload\JobFailed` (settles `Threw`; the message
+  names the job and carries the job's text, `$job` is readable); a job panic throws
+  `ReactorFault('offload: job_panicked')`, an unregistered name `ReactorFault('offload_call: unknown_job')`
+  (both settle `HostFault`). Cancellable: a deadline or cancel releases the park and closes the handle; the
+  job runs to its end and its result is discarded. Under `ripht run` no jobs are registered.
 - `Time::sleep(float $seconds): void` (reactor timer) · `Clock::nowNs(): int` (monotonic) ·
   `Clock::now(): float` (seconds) · `Clock::elapsedNs(int $sinceNs): int` · `Clock::elapsed(int $sinceNs): float`.
 - `Net::connect(string $host, int $port, bool $tls = false): int` — an outbound reactor handle, then used

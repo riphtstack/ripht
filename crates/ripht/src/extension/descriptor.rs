@@ -59,8 +59,9 @@ impl fmt::Display for ExtensionName {
 
 /// Returns the naming rule `name` breaks, or `None` when it is a valid name.
 ///
-/// One rule serves every name the registry validates: extension names here, and
-/// duplex endpoint names in the duplex registry, which reports the same text.
+/// One rule serves every name the registry validates: extension names here,
+/// duplex endpoint names in the duplex registry, and offload job names in the
+/// offload registry, which report the same text.
 pub(super) fn name_problem(name: &str) -> Option<&'static str> {
     if name.is_empty() {
         return Some("must not be empty");
@@ -141,7 +142,7 @@ impl fmt::Display for ExtensionVersion {
 /// declaring either is refused with [`ExtensionError::UnsupportedCapability`].
 ///
 /// Capabilities order by declaration: `Host`, `PhpNative`, `Commands`, `Build`,
-/// `Duplex`.
+/// `Duplex`, `Offload`.
 /// [`CapabilitySet::iter`] yields them in that order, and a new capability is
 /// appended after the last one, so an existing order never changes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -159,6 +160,9 @@ pub enum Capability {
     /// Registers named duplex endpoints the worker's PHP can open (requires the
     /// `native-functions` feature on Linux or macOS).
     Duplex,
+    /// Registers named offload jobs the worker's PHP can call (requires the
+    /// `native-functions` feature on Linux or macOS).
+    Offload,
 }
 
 impl Capability {
@@ -171,6 +175,7 @@ impl Capability {
             Self::Commands => "commands",
             Self::Build => "build",
             Self::Duplex => "duplex",
+            Self::Offload => "offload",
         }
     }
 }

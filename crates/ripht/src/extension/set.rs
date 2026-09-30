@@ -12,6 +12,11 @@ use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+use super::offload::OffloadRegistrations;
 #[cfg(feature = "native-functions")]
 use super::php::PhpRegistrations;
 
@@ -105,6 +110,11 @@ pub(super) struct Registrations {
         any(target_os = "linux", target_os = "macos")
     ))]
     duplex: DuplexRegistrations,
+    #[cfg(all(
+        feature = "native-functions",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    offload: OffloadRegistrations,
 }
 
 #[cfg(feature = "serve")]
@@ -152,6 +162,26 @@ impl ExtensionRegistry<'_> {
 impl RegisteredExtensions {
     pub(super) fn duplex_registrations(&self) -> &DuplexRegistrations {
         &self.registrations.duplex
+    }
+}
+
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl ExtensionRegistry<'_> {
+    pub(super) fn offload_parts(&mut self) -> (&ExtensionName, &mut OffloadRegistrations) {
+        (self.extension, &mut self.registrations.offload)
+    }
+}
+
+#[cfg(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl RegisteredExtensions {
+    pub(super) fn offload_registrations(&self) -> &OffloadRegistrations {
+        &self.registrations.offload
     }
 }
 
@@ -311,7 +341,7 @@ fn check_capability(
     let compiled = match capability {
         Capability::Host => cfg!(feature = "serve"),
         Capability::PhpNative => cfg!(feature = "native-functions"),
-        Capability::Duplex => cfg!(all(
+        Capability::Duplex | Capability::Offload => cfg!(all(
             feature = "native-functions",
             any(target_os = "linux", target_os = "macos")
         )),

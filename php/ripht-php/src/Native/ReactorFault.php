@@ -11,7 +11,7 @@ namespace Ripht\Native;
  * mechanism raises it, and the supervision layer maps it to a `HostFault`
  * completion, never a unit-body `Threw`. Kept distinct from every application
  * exception for exactly that routing. Public, unlike the `Native\*` adapters: it escapes
- * {@see \Ripht\Duplex} and {@see \Ripht\Net}, so a consumer may catch it.
+ * {@see \Ripht\Duplex}, {@see \Ripht\Net}, and {@see \Ripht\Offload}, so a consumer may catch it.
  */
 final class ReactorFault extends \RuntimeException
 {

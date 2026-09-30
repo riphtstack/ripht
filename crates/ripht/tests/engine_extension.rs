@@ -18,12 +18,13 @@ use support::{inner_code, inspect, name, refusal_of, set_of};
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
 /// Every capability, in declaration order.
-const IN_ORDER: [Capability; 5] = [
+const IN_ORDER: [Capability; 6] = [
     Capability::Host,
     Capability::PhpNative,
     Capability::Commands,
     Capability::Build,
     Capability::Duplex,
+    Capability::Offload,
 ];
 
 #[derive(Clone, Copy)]
@@ -521,6 +522,23 @@ fn an_uncompiled_duplex_capability_registers_nothing() {
     assert_eq!(registrations, 0);
 }
 
+/// `Offload` needs what `Duplex` needs: `native-functions` on Linux or macOS.
+#[cfg(not(all(
+    feature = "native-functions",
+    any(target_os = "linux", target_os = "macos")
+)))]
+#[test]
+fn refuses_offload_when_it_is_not_compiled() {
+    let error = refusal([descriptor("alpha", 1).declares(Capability::Offload)]);
+
+    assert_eq!(error.code(), "extension.capability_not_compiled");
+    assert!(matches!(
+        &error,
+        ExtensionError::CapabilityNotCompiled { extension, capability, .. }
+            if *extension == name("alpha") && *capability == Capability::Offload
+    ));
+}
+
 #[test]
 fn a_valid_extension_registers_when_the_set_is_valid() {
     let (outcome, registrations) = build_beside_a_valid_extension([descriptor("alpha", 1)]);
@@ -894,6 +912,7 @@ fn capabilities_have_stable_lowercase_names() {
         (Capability::Commands, "commands"),
         (Capability::Build, "build"),
         (Capability::Duplex, "duplex"),
+        (Capability::Offload, "offload"),
     ];
 
     for (capability, expected) in table {
