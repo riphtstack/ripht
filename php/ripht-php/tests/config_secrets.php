@@ -114,7 +114,7 @@ $factsOut = new Runtime(
     deterministic: true,
     apps: Apps::single(new AppEntry("{$boot}/config.php", config: ['label' => 'secret-demo'], secretKeys: ['label'])),
 )->run(static fn (Context $c): Completion|Refused => $c->runProcess(new ReportsFacts()));
-/** The far `Boot` crosses back as its public fields, as from a real child; rebuild it here. */
+/** The far `Boot` crosses back as its field array; rebuild it here. */
 $factsFields = $factsOut instanceof Completed ? $factsOut->value : null;
 $facts = is_array($factsFields) ? new Boot(...$factsFields) : null;
 $assert($facts instanceof Boot, 'the crossing returned the far Boot');

@@ -26,6 +26,19 @@ final readonly class ReturnsSample implements Runnable
             'nested' => ['outer' => ['point' => new Point(1, 2), 'list' => [1, 2.5, 'three']]],
             'closure' => ['run' => static fn (): int => 1],
             'infinite' => ['ratio' => INF],
+            'bare_closure' => static fn (): int => 1,
+            'generator' => (static function (): \Generator {
+                yield 1;
+            })(),
+            'weak_map' => new \WeakMap(),
+            'empty_object' => new Bare(),
+            'public_object' => new Pair(1, 2),
+            'stdclass_closure' => (object) ['id' => 1, 'run' => static fn (): int => 1],
+            'serializes_closure' => new SerializesClosure(),
+            'serialize_fails' => new SerializeFails(),
+            'nested_serializable' => new Segment(new Point(1, 2), new Point(3, 4)),
+            'stdclass_scalars' => (object) ['id' => 1, 'name' => 'one', 'ratio' => 0.5, 'on' => true, 'none' => null],
+            'nested_arrays' => ['a' => [1, [2, [3, ['deep' => true]]]], 'b' => []],
             default => throw new \InvalidArgumentException("unknown sample: {$this->sample}"),
         };
     }

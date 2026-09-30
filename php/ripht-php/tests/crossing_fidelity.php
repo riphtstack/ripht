@@ -9,8 +9,18 @@ declare(strict_types=1);
  * the class and message of a `Threw`, the reason of a `HostFault`. The samples are the
  * value shapes a live reply and a coded one would disagree on: a float with a zero
  * fraction, negative zero, a backed enum case, a nested array holding a
- * `JsonSerializable`, a closure inside an array (JSON carries it as an empty object), a
- * value JSON cannot carry at all (`INF` inside an array), and a throw.
+ * `JsonSerializable`, a value JSON cannot carry at all (`INF` inside an array), and a throw.
+ *
+ * A reply carries data only. A result that is not wire-safe settles as
+ * `HostFault(return_not_wire_safe)` on both paths, never as an empty or partial value: a
+ * closure bare or inside an array, a generator, a `WeakMap`, a plain object with or without
+ * public properties, a `\stdClass` holding a closure, and a `JsonSerializable` whose
+ * serialized form is a closure or which throws. A backed enum, a `JsonSerializable` nested
+ * inside another, a `\stdClass` of scalars, and nested arrays still complete.
+ *
+ * The init side refuses the same way before anything crosses: projecting a unit or a
+ * crossed override whose constructor argument is an object throws
+ * `InvalidArgumentException` from `Wire::project`, on both paths.
  *
  * Floats keep their type across both crossings: `2.0` returns as float `2.0` and `-0.0` as
  * float `-0.0`, and a float field of the work (`2.0`, `-0.0`) reaches the far unit intact.
@@ -31,6 +41,7 @@ use Ripht\Contract\Context;
 use Ripht\Contract\Runnable;
 use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\Boom;
+use Ripht\Fixtures\CarriesObject;
 use Ripht\Fixtures\EchoesFloat;
 use Ripht\Fixtures\ReturnsSample;
 use Ripht\Outcome\Completed;
@@ -56,6 +67,17 @@ $units = [
     'nested' => new ReturnsSample('nested'),
     'closure' => new ReturnsSample('closure'),
     'infinite' => new ReturnsSample('infinite'),
+    'bare_closure' => new ReturnsSample('bare_closure'),
+    'generator' => new ReturnsSample('generator'),
+    'weak_map' => new ReturnsSample('weak_map'),
+    'empty_object' => new ReturnsSample('empty_object'),
+    'public_object' => new ReturnsSample('public_object'),
+    'stdclass_closure' => new ReturnsSample('stdclass_closure'),
+    'serializes_closure' => new ReturnsSample('serializes_closure'),
+    'serialize_fails' => new ReturnsSample('serialize_fails'),
+    'nested_serializable' => new ReturnsSample('nested_serializable'),
+    'stdclass_scalars' => new ReturnsSample('stdclass_scalars'),
+    'nested_arrays' => new ReturnsSample('nested_arrays'),
     'threw' => new Boom('fidelity-boom'),
     'float_field' => new EchoesFloat(2.0),
     'negative_zero_field' => new EchoesFloat(-0.0),
@@ -105,16 +127,30 @@ foreach (array_keys($units) as $name) {
 }
 
 /** 2) The outcome class each sample settles as, on both paths. */
+$notWireSafe = [
+    'closure',
+    'bare_closure',
+    'generator',
+    'weak_map',
+    'empty_object',
+    'public_object',
+    'stdclass_closure',
+    'serializes_closure',
+    'serialize_fails',
+];
 $expected = [
     'float' => Completed::class,
     'negative_zero' => Completed::class,
     'enum' => Completed::class,
     'nested' => Completed::class,
-    'closure' => Completed::class,
     'infinite' => HostFault::class,
     'threw' => Threw::class,
     'float_field' => Completed::class,
     'negative_zero_field' => Completed::class,
+    'nested_serializable' => Completed::class,
+    'stdclass_scalars' => Completed::class,
+    'nested_arrays' => Completed::class,
+    ...array_fill_keys($notWireSafe, HostFault::class),
 ];
 foreach ($outcomes as $mode => $byUnit) {
     foreach ($expected as $name => $class) {
@@ -126,11 +162,25 @@ foreach ($outcomes as $mode => $byUnit) {
         $infinite instanceof HostFault && $infinite->reason === 'return_not_wire_safe',
         "{$mode}: INF inside the returned array is HostFault(return_not_wire_safe)",
     );
-    $closure = $byUnit['closure'];
-    $assert(
-        $closure instanceof Completed && $closure->value === ['run' => []],
-        "{$mode}: a closure inside the returned array crosses back as an empty array",
-    );
+    foreach ($notWireSafe as $name) {
+        $outcome = $byUnit[$name];
+        $assert(
+            $outcome instanceof HostFault && $outcome->reason === 'return_not_wire_safe',
+            "{$mode} {$name}: settles as HostFault(return_not_wire_safe)",
+        );
+    }
+    $data = [
+        'nested_serializable' => ['from' => ['x' => 1, 'y' => 2], 'to' => ['x' => 3, 'y' => 4]],
+        'stdclass_scalars' => ['id' => 1, 'name' => 'one', 'ratio' => 0.5, 'on' => true, 'none' => null],
+        'nested_arrays' => ['a' => [1, [2, [3, ['deep' => true]]]], 'b' => []],
+    ];
+    foreach ($data as $name => $value) {
+        $outcome = $byUnit[$name];
+        $assert(
+            $outcome instanceof Completed && $outcome->value === $value,
+            "{$mode} {$name}: completes with its data",
+        );
+    }
     $enum = $byUnit['enum'];
     $assert($enum instanceof Completed && $enum->value === 'h', "{$mode}: a backed enum case crosses back as its value 'h'");
     $nested = $byUnit['nested'];
@@ -174,6 +224,34 @@ $assert(
         && $refusals['unknown_app']->reason === 'unknown_app',
     'deterministic: an app the Runtime does not declare is Refused(unknown_app)',
 );
+
+/**
+ * 4) A work or a crossed override whose constructor argument is not data throws from its
+ *    projection, on both paths, before any crossing starts.
+ */
+$projection = static fn (Runtime $runtime): array => $runtime->run(static fn (Context $c): array => array_map(
+    static function (callable $call): string {
+        try {
+            $call();
+        } catch (\InvalidArgumentException) {
+            return 'refused';
+        }
+
+        return 'crossed';
+    },
+    [
+        'work' => static fn (): mixed => $c->runProcess(new CarriesObject(static fn (): int => 1)),
+        'override' => static fn (): mixed => $c->runProcess(
+            new ReturnsSample('float'),
+            [new CarriesObject(new \stdClass())],
+        ),
+    ],
+));
+foreach (['deterministic' => true, 'real' => false] as $mode => $deterministic) {
+    foreach ($projection(new Runtime(deterministic: $deterministic, apps: $apps)) as $name => $result) {
+        $assert($result === 'refused', "{$mode} {$name}: an object constructor argument throws from its projection");
+    }
+}
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

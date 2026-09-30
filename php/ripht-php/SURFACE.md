@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.15
+# ripht-php SURFACE contract — v1.16
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -403,9 +403,20 @@ the honest home for running a PHP unit off the carrier:
     (~~after the comproot rebuilds the allowlist~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)).
   - **Refusal placement + fork-safety marker `ScopeCarrier::crossesFork(): bool`** is the consumer's intent
     marker; the real gate is Projectable + Registry.
-- A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
+- ~~A runProcess unit's RETURN crosses the fork back, so it must be **wire-safe** (a Projectable or
   scalar/array), same as its ctor Args — a non-projectable object return can't cross (a spawned child
-  replies `HostFault('return_not_wire_safe')`).
+  replies `HostFault('return_not_wire_safe')`).~~ — superseded 2026-09-29 (v1.16) by
+  [the wire-safe data rule](#wire-safe-return): a `Projectable` or other plain object return no longer crosses.
+- <a id="wire-safe-return"></a>**A runProcess unit's RETURN must be wire-safe data** (v1.16). A value is wire-safe when, recursively,
+  it is `null`, a `bool`, an `int`, a finite `float`, a `string`, a `BackedEnum` (crosses as its value),
+  an `array` or `\stdClass` whose values are all wire-safe (a `\stdClass` crosses as an array), or a
+  `JsonSerializable` whose `jsonSerialize()` result is wire-safe (crosses as that result). Anything else —
+  a closure, generator, `WeakMap`, resource, pure enum, `INF`/`NAN`, any other object including a
+  `Projectable` or a plain object with public properties, a `jsonSerialize()` that throws, or nesting past
+  512 levels — settles as `HostFault('return_not_wire_safe')` on both paths, never as an empty or partial
+  value. A unit returning a plain object returns its fields (`get_object_vars`) or implements
+  `JsonSerializable`. The init side refuses the same values earlier: `Wire::project` throws on a ctor arg
+  that is not a scalar, null, or array of those, before anything crosses.
 - **Floats keep their type across a crossing** (v1.15). The init and reply bodies are encoded with
   `JSON_PRESERVE_ZERO_FRACTION`: a unit returning `2.0` or `-0.0` gets back float `2.0` / `-0.0`, not
   int `2` / `0`, and a work's float field `-0.0` reaches the far unit as `-0.0` (its fingerprint was

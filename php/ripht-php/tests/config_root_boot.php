@@ -86,7 +86,7 @@ $assert($bare === null, 'a Runtime without apps runs $main bare — carried() is
  */
 $forkOutcome = $deterministic()->run(static fn (Context $c): Completion|Refused => $c->runProcess(new ReportsFacts()));
 $assert($forkOutcome instanceof Completed, 'the facts-reporting Runnable crossed and returned a Completed');
-/** The far `Boot` crosses back as its public fields, as from a real child; rebuild it here. */
+/** The far `Boot` crosses back as its field array; rebuild it here. */
 $forkFields = $forkOutcome instanceof Completed ? $forkOutcome->value : null;
 $forkFacts = is_array($forkFields) ? new Boot(...$forkFields) : null;
 $assert($forkFacts instanceof Boot, 'the crossing returned the far Boot');
