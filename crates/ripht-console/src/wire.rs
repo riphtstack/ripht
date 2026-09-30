@@ -10,11 +10,11 @@
 use serde_json::{Map, Value};
 
 use crate::element::{
-    Align, Column, Element, Level, RuleStatus, StatusEmphasis, Text, Tone, TreeNode,
+    Align, Column, Element, Level, Role, RuleStatus, StatusEmphasis, Text, Tone, TreeNode,
 };
 
 /// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
-pub const VERSION: u64 = 2;
+pub const VERSION: u64 = 3;
 
 /// Decode a `{v, elements}` envelope into an [`Element`] tree.
 ///
@@ -143,10 +143,23 @@ fn element(value: Value) -> Result<Element, String> {
 }
 
 /// A `{text, muted}` pair — the wire's every user string travels as one so the engine can mute it.
+/// A text: `{text, muted}`, or `{spans: [{text, role}, …]}` for styled text.
 fn text(value: Value) -> Result<Text, String> {
     let Value::Object(mut fields) = value else {
         return Err("render text must be an object".to_string());
     };
+    if let Some(spans) = fields.remove("spans") {
+        let parts = array(spans, "spans")?
+            .into_iter()
+            .map(span)
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            return Err("render text spans must not be empty".to_string());
+        }
+        finish(fields)?;
+
+        return Ok(Text::styled(parts));
+    }
     let body = string(take(&mut fields, "text")?, "text")?;
     let muted = boolean(take(&mut fields, "muted")?, "muted")?;
     finish(fields)?;
@@ -156,6 +169,19 @@ fn text(value: Value) -> Result<Text, String> {
     } else {
         Text::new(body)
     })
+}
+
+fn span(value: Value) -> Result<(String, Role), String> {
+    let Value::Object(mut fields) = value else {
+        return Err("render text span must be an object".to_string());
+    };
+    let text = string(take(&mut fields, "text")?, "text")?;
+    let token = string(take(&mut fields, "role")?, "role")?;
+    let role =
+        Role::from_token(&token).ok_or_else(|| format!("unknown render text role: {token}"))?;
+    finish(fields)?;
+
+    Ok((text, role))
 }
 
 fn texts(value: Value) -> Result<Vec<Text>, String> {
@@ -362,7 +388,7 @@ mod tests {
     #[test]
     fn decodes_a_heading() {
         let elements = decode_str(
-            r#"{"v":2,"elements":[{"kind":"heading","text":"Runtime","level":"title"}]}"#,
+            r#"{"v":3,"elements":[{"kind":"heading","text":"Runtime","level":"title"}]}"#,
         )
         .unwrap();
         assert!(
@@ -374,7 +400,7 @@ mod tests {
     fn decodes_every_widget_kind() {
         // One of each widget variant, so a field-name drift between the PHP encoder and this decoder
         // fails here rather than silently at render time.
-        let json = r#"{"v":2,"elements":[
+        let json = r#"{"v":3,"elements":[
             {"kind":"spinner","message":"m"},
             {"kind":"progress","message":"m","ratio":0.42},
             {"kind":"input_field","label":"l","value":"v","cursor":1,"mask":false},
@@ -392,19 +418,19 @@ mod tests {
     fn a_spinner_carries_no_frame_and_decodes_at_frame_zero() {
         // The engine owns the spinner's clock; the wire carries only the message.
         let elements =
-            decode_str(r#"{"v":2,"elements":[{"kind":"spinner","message":"m"}]}"#).unwrap();
+            decode_str(r#"{"v":3,"elements":[{"kind":"spinner","message":"m"}]}"#).unwrap();
         assert!(matches!(&elements[0], Element::Spinner { message, frame: 0 } if message == "m"));
 
         let error =
-            decode_str(r#"{"v":2,"elements":[{"kind":"spinner","message":"m","frame":3}]}"#)
+            decode_str(r#"{"v":3,"elements":[{"kind":"spinner","message":"m","frame":3}]}"#)
                 .unwrap_err();
         assert!(error.contains("unknown render field: frame"), "{error}");
     }
 
     #[test]
-    fn refuses_a_version_one_wire() {
-        let error = decode_str(r#"{"v":1,"elements":[]}"#).unwrap_err();
-        assert!(error.contains("version 1"), "{error}");
+    fn refuses_the_previous_wire_version() {
+        let error = decode_str(r#"{"v":2,"elements":[]}"#).unwrap_err();
+        assert!(error.contains("version 2"), "{error}");
     }
 
     #[test]
@@ -415,14 +441,14 @@ mod tests {
 
     #[test]
     fn refuses_an_unknown_kind() {
-        let error = decode_str(r#"{"v":2,"elements":[{"kind":"widget9000"}]}"#).unwrap_err();
+        let error = decode_str(r#"{"v":3,"elements":[{"kind":"widget9000"}]}"#).unwrap_err();
         assert!(error.contains("widget9000"), "{error}");
     }
 
     #[test]
     fn refuses_an_unknown_field() {
         let error = decode_str(
-            r#"{"v":2,"elements":[{"kind":"confirm","label":"l","value":true,"extra":1}]}"#,
+            r#"{"v":3,"elements":[{"kind":"confirm","label":"l","value":true,"extra":1}]}"#,
         )
         .unwrap_err();
         assert!(error.contains("unknown render field: extra"), "{error}");
@@ -431,7 +457,40 @@ mod tests {
     #[test]
     fn refuses_a_missing_field() {
         let error =
-            decode_str(r#"{"v":2,"elements":[{"kind":"confirm","label":"l"}]}"#).unwrap_err();
+            decode_str(r#"{"v":3,"elements":[{"kind":"confirm","label":"l"}]}"#).unwrap_err();
         assert!(error.contains("missing render field: value"), "{error}");
+    }
+
+    #[test]
+    fn decodes_styled_text_spans() {
+        let elements = decode_str(
+            r#"{"v":3,"elements":[{"kind":"child","text":{"spans":[{"text":"desk","role":"accent"},{"text":" 3 open","role":"muted"}]}}]}"#,
+        )
+        .unwrap();
+        let Element::Child { text } = &elements[0] else {
+            panic!("a child");
+        };
+
+        assert_eq!(text.text, "desk 3 open");
+        assert_eq!(
+            text.parts().unwrap(),
+            vec![("desk", Role::Accent), (" 3 open", Role::Muted)]
+        );
+    }
+
+    #[test]
+    fn refuses_an_unknown_role_and_empty_spans() {
+        let unknown = decode_str(
+            r#"{"v":3,"elements":[{"kind":"child","text":{"spans":[{"text":"x","role":"neon"}]}}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            unknown.contains("unknown render text role: neon"),
+            "{unknown}"
+        );
+
+        let empty =
+            decode_str(r#"{"v":3,"elements":[{"kind":"child","text":{"spans":[]}}]}"#).unwrap_err();
+        assert!(empty.contains("must not be empty"), "{empty}");
     }
 }

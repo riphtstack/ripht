@@ -1,17 +1,17 @@
 //! The console render endpoint: one terminal session served over one duplex socket.
 //!
 //! PHP opens a duplex to this endpoint and speaks `[u32-BE len][body]` frames, each body one JSON
-//! value. The first frame PHP sends is the session config — `{"v":2,"mode":"inline"|"alt","brand":…}` —
+//! value. The first frame PHP sends is the session config — `{"v":3,"mode":"inline"|"alt","brand":…}` —
 //! and every frame after it is a `{v, elements}` render wire ([`wire::decode`]). This end answers with
 //! one ready frame once the terminal is set up, then one event frame per terminal input event, and a
 //! refusal frame if the session ends for a reason other than PHP closing it:
 //!
 //! ```text
-//! PHP  -> config            {"v":2,"mode":"alt","brand":{…}}
-//! PHP  <- ready             {"v":2,"ready":true}
-//! PHP  -> render …          {"v":2,"elements":[…]}
-//! PHP  <- event …           {"v":2,"event":{"kind":"key",…}}
-//! PHP  <- refusal (maybe)   {"v":2,"refused":"<code>","detail":"<text>"}
+//! PHP  -> config            {"v":3,"mode":"alt","brand":{…}}
+//! PHP  <- ready             {"v":3,"ready":true}
+//! PHP  -> render …          {"v":3,"elements":[…]}
+//! PHP  <- event …           {"v":3,"event":{"kind":"key",…}}
+//! PHP  <- refusal (maybe)   {"v":3,"refused":"<code>","detail":"<text>"}
 //! ```
 //!
 //! The ready frame exists because the duplex may coalesce PHP's outbound frames latest-wins: a render
@@ -1269,11 +1269,11 @@ mod tests {
 
     /// A colorless, ascii terminal, so drawn text is plain and predictable.
     fn config(mode: &str) -> Value {
-        json!({"v": 2, "mode": mode, "brand": brand(), "env": env(&[("TERM", "dumb"), ("LANG", "C")])})
+        json!({"v": 3, "mode": mode, "brand": brand(), "env": env(&[("TERM", "dumb"), ("LANG", "C")])})
     }
 
     fn render(text: &str) -> Value {
-        json!({"v": 2, "elements": [{"kind": "message", "tone": "success", "text": text, "hint": null}]})
+        json!({"v": 3, "elements": [{"kind": "message", "tone": "success", "text": text, "hint": null}]})
     }
 
     fn key(code: TerminalKeyCode, modifiers: TerminalKeyModifiers) -> TerminalEvent {
@@ -1302,7 +1302,7 @@ mod tests {
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
         php.send(&config("alt"));
-        assert_eq!(php.receive(), Some(json!({"v": 2, "ready": true})));
+        assert_eq!(php.receive(), Some(json!({"v": 3, "ready": true})));
         php.send(&render("hello"));
         php.close();
 
@@ -1343,7 +1343,7 @@ mod tests {
         let log = Log::default();
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
-        php.send(&json!({"v": 2, "mode": "inline"}));
+        php.send(&json!({"v": 3, "mode": "inline"}));
 
         let refusal = php.receive().expect("a refusal frame");
         assert_eq!(refusal["refused"], "config_invalid");
@@ -1440,7 +1440,7 @@ mod tests {
     }
 
     fn spinner(message: &str) -> Value {
-        json!({"v": 2, "elements": [{"kind": "spinner", "message": message}]})
+        json!({"v": 3, "elements": [{"kind": "spinner", "message": message}]})
     }
 
     #[test]
@@ -1511,17 +1511,17 @@ mod tests {
     }
 
     #[test]
-    fn a_version_one_config_is_refused() {
+    fn a_previous_version_config_is_refused() {
         let log = Log::default();
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
         let mut value = config("inline");
-        value["v"] = json!(1);
+        value["v"] = json!(2);
 
         php.send(&value);
 
         let refusal = php.receive().expect("a refusal frame");
         assert_eq!(refusal["refused"], "config_invalid");
-        assert_eq!(refusal["detail"], "config.v must be 2");
+        assert_eq!(refusal["detail"], "config.v must be 3");
         assert_eq!(php.receive(), None);
         assert!(finished(&outcome).unwrap().is_err());
         assert!(log_of(&log).is_empty(), "the terminal was never opened");
@@ -1569,7 +1569,7 @@ mod tests {
 
     fn choices(count: usize, active: usize) -> Value {
         let items: Vec<String> = (0..count).map(|index| format!("item-{index}")).collect();
-        json!({"v": 2, "elements": [
+        json!({"v": 3, "elements": [
             {"kind": "choice_list", "label": "Pick", "items": items, "active": active, "filter": null},
         ]})
     }
@@ -1708,7 +1708,7 @@ mod tests {
         let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
 
         let colorful = env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]);
-        php.send(&json!({"v": 2, "mode": "inline", "brand": brand(), "env": colorful}));
+        php.send(&json!({"v": 3, "mode": "inline", "brand": brand(), "env": colorful}));
         php.receive();
         php.send(&render("done"));
         php.close();
@@ -1767,7 +1767,7 @@ mod tests {
     fn frames_match_the_duplex_byte_layout() {
         // Key order is serde_json's choice, and a build with `preserve_order` keeps insertion order,
         // so the encoded side is checked by its length prefix and its parsed body, not by its bytes.
-        let value = json!({"v": 2, "ready": true});
+        let value = json!({"v": 3, "ready": true});
         let encoded = encode_frame(&value);
         let (prefix, body) = encoded.split_at(4);
 
@@ -1777,10 +1777,10 @@ mod tests {
         );
         assert_eq!(serde_json::from_slice::<Value>(body).unwrap(), value);
 
-        let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":2}";
+        let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":3}";
         assert_eq!(
             read_frame(&mut &fixture[..]).unwrap(),
-            Some(br#"{"ready":true,"v":2}"#.to_vec())
+            Some(br#"{"ready":true,"v":3}"#.to_vec())
         );
     }
 
@@ -1878,7 +1878,7 @@ mod tests {
         }
 
         let frame =
-            encode_frame(&json!({"v": 2, "event": {"kind": "resize", "columns": 80, "rows": 24}}));
+            encode_frame(&json!({"v": 3, "event": {"kind": "resize", "columns": 80, "rows": 24}}));
         let mut writer = Choppy {
             written: Vec::new(),
             calls: 0,
@@ -1922,7 +1922,7 @@ mod tests {
             }
         }
 
-        let body = json!({"v": 2, "elements": []});
+        let body = json!({"v": 3, "elements": []});
         let mut reader = Choppy {
             stream: encode_frame(&body),
             offset: 0,

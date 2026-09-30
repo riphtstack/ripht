@@ -49,6 +49,12 @@ final class ConsoleFault extends \RuntimeException
         ));
     }
 
+    /** Markup given to {@see \Ripht\Console\Render\Text::markup()} that does not parse. */
+    public static function badMarkup(string $reason): self
+    {
+        return new self("console text markup: {$reason}");
+    }
+
     /**
      * An inbound session body that is not a frame this side understands. `$reason` names fields only,
      * never a value from the frame, the same discipline as the Rust decoder's refusal detail.

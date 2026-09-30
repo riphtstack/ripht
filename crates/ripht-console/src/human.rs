@@ -15,7 +15,7 @@ use std::fmt::Write;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
-use crate::element::{Align, Column, Element, Level, RuleStatus, StatusEmphasis, Text, Tone};
+use crate::element::{Align, Column, Element, Level, Role, RuleStatus, StatusEmphasis, Text, Tone};
 use crate::terminal::Viewport;
 use crate::theme::{Glyphs, Theme};
 
@@ -159,28 +159,26 @@ where
 fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewport: Viewport) {
     let theme = viewport.theme;
     let mark = viewport.style(theme.mark());
-    let style = value_style(value, viewport);
     let indent = GUTTER.width() + widest + 2;
     let room = viewport
         .width
         .map_or(usize::MAX, |width| width.saturating_sub(indent));
     let gap = " ".repeat(widest.saturating_sub(label.width()));
-    let lines = fold(&value.text, room);
+    let lines = fold_spans(&value.text, room);
     let hanging = if lines.len() > 1 {
         " ".repeat(indent)
     } else {
         String::new()
     };
 
-    for (line, text) in lines.into_iter().enumerate() {
+    for (line, (start, end)) in lines.into_iter().enumerate() {
         if line == 0 {
-            let _ = writeln!(
-                out,
-                "{GUTTER}{mark}{label}{mark:#}{gap}  {style}{text}{style:#}"
-            );
+            let _ = write!(out, "{GUTTER}{mark}{label}{mark:#}{gap}  ");
         } else {
-            let _ = writeln!(out, "{hanging}{style}{text}{style:#}");
+            out.push_str(&hanging);
         }
+        paint(out, value, start, end, viewport);
+        out.push('\n');
     }
 }
 
@@ -541,15 +539,20 @@ fn write_table(
         for (index, column) in columns.iter().enumerate() {
             let cell = row.get(index);
             let text = cell.map(|cell| cell.text.as_str()).unwrap_or_default();
-            let style = cell
-                .map(|cell| value_style(cell, viewport))
-                .unwrap_or_default();
-            let padded = if index == last && ragged {
-                text.to_owned()
+            let padding = if index == last && ragged {
+                String::new()
             } else {
-                pad(text, widths[index], column.align)
+                " ".repeat(widths[index].saturating_sub(text.width()))
             };
-            let _ = write!(line, "{style}{padded}{style:#}");
+            if column.align == Align::End {
+                line.push_str(&padding);
+            }
+            if let Some(cell) = cell {
+                paint(&mut line, cell, 0, cell.text.len(), viewport);
+            }
+            if column.align == Align::Start {
+                line.push_str(&padding);
+            }
 
             if index != last {
                 line.push_str("  ");
@@ -707,17 +710,17 @@ fn write_listing(
     let indent = GUTTER.width() + glyph.width() + 1;
 
     for item in items {
-        let style = value_style(item, viewport);
-
-        for (line, text) in fold(&item.text, body_room(viewport, glyph.width() + 1))
+        for (line, (start, end)) in fold_spans(&item.text, body_room(viewport, glyph.width() + 1))
             .into_iter()
             .enumerate()
         {
             if line == 0 {
-                let _ = writeln!(out, "{GUTTER}{rule}{glyph}{rule:#} {style}{text}{style:#}");
+                let _ = write!(out, "{GUTTER}{rule}{glyph}{rule:#} ");
             } else {
-                let _ = writeln!(out, "{}{style}{text}{style:#}", " ".repeat(indent));
+                out.push_str(&" ".repeat(indent));
             }
+            paint(out, item, start, end, viewport);
+            out.push('\n');
         }
     }
 
@@ -728,23 +731,24 @@ fn write_child(out: &mut String, text: &Text, viewport: Viewport) {
     let theme = viewport.theme;
     let marker = theme.child_glyph();
     let marker_style = viewport.style(theme.muted());
-    let style = value_style(text, viewport);
     let leading = GUTTER.width() + 2;
     let hanging = leading + marker.width() + 1;
     let room = viewport
         .width
         .map_or(UNMEASURED_CHILD_ROOM, |width| width.saturating_sub(hanging));
 
-    for (line, body) in fold(&text.text, room).into_iter().enumerate() {
+    for (line, (start, end)) in fold_spans(&text.text, room).into_iter().enumerate() {
         if line == 0 {
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{}{marker_style}{marker}{marker_style:#} {style}{body}{style:#}",
+                "{}{marker_style}{marker}{marker_style:#} ",
                 " ".repeat(leading),
             );
         } else {
-            let _ = writeln!(out, "{}{style}{body}{style:#}", " ".repeat(hanging));
+            out.push_str(&" ".repeat(hanging));
         }
+        paint(out, text, start, end, viewport);
+        out.push('\n');
     }
 }
 
@@ -796,6 +800,46 @@ fn pad(text: &str, width: usize, align: Align) -> String {
         Align::Start => format!("{text}{padding}"),
         Align::End => format!("{padding}{text}"),
     }
+}
+
+/// Writes the bytes of `value` from `start` to `end`: plain text in its one style, styled text cut at
+/// every part it crosses, each piece in its role's style.
+fn paint(out: &mut String, value: &Text, start: usize, end: usize, viewport: Viewport) {
+    let parts = value.parts().filter(|parts| !parts.is_empty());
+    let Some(parts) = parts else {
+        let style = value_style(value, viewport);
+        let _ = write!(out, "{style}{}{style:#}", &value.text[start..end]);
+        return;
+    };
+
+    let mut from = 0;
+    for (part, role) in parts {
+        let to = from + part.len();
+        let (a, b) = (from.max(start), to.min(end));
+        if a < b {
+            let style = role_style(role, viewport);
+            let _ = write!(out, "{style}{}{style:#}", &value.text[a..b]);
+        }
+        from = to;
+    }
+}
+
+/// The style a styled part's role is drawn in.
+fn role_style(role: Role, viewport: Viewport) -> anstyle::Style {
+    let theme = viewport.theme;
+    let style = match role {
+        Role::Plain => theme.body(),
+        // A prompt part reads as the brand accent, as a prompt tone does.
+        Role::Accent | Role::Prompt => theme.accent(),
+        Role::Muted => theme.muted(),
+        Role::Success => theme.success(),
+        Role::Info => theme.info(),
+        Role::Warn => theme.warn(),
+        Role::Error => theme.error(),
+        Role::Strong => theme.body().bold(),
+    };
+
+    viewport.style(style)
 }
 
 fn value_style(value: &Text, viewport: Viewport) -> anstyle::Style {
@@ -1583,5 +1627,131 @@ mod tests {
         let rendered = fitted(&[tall], 12);
 
         assert!(line_count(&rendered) <= 12, "{rendered}");
+    }
+
+    fn colored(width: Option<usize>) -> Viewport {
+        Viewport {
+            theme: plain().theme,
+            color: true,
+            width,
+            height: None,
+        }
+    }
+
+    fn desk() -> Text {
+        Text::styled([
+            ("desk", Role::Accent),
+            (" 3 open", Role::Muted),
+            (" !", Role::Strong),
+        ])
+    }
+
+    #[test]
+    fn styled_text_paints_each_part_in_its_role() {
+        let viewport = colored(None);
+        let rendered = render(&[Element::child(desk())], viewport);
+        let accent = role_style(Role::Accent, viewport);
+        let muted = role_style(Role::Muted, viewport);
+        let strong = role_style(Role::Strong, viewport);
+
+        assert!(
+            rendered.contains(&format!("{accent}desk{accent:#}")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains(&format!("{muted} 3 open{muted:#}")),
+            "{rendered:?}"
+        );
+        assert!(
+            rendered.contains(&format!("{strong} !{strong:#}")),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn styled_text_lays_out_exactly_like_its_plain_text() {
+        let long = Text::styled([
+            ("the accent part runs long ", Role::Accent),
+            ("and the muted part keeps going past the edge", Role::Muted),
+        ]);
+        let plain_text = Text::new(long.text.clone());
+        for element in [
+            |t: Text| Element::child(t),
+            |t: Text| element::listing(None, [t]),
+            |t: Text| Element::Facts {
+                title: None,
+                rows: vec![("key".to_string(), t)],
+            },
+        ] {
+            let styled = render(&[element(long.clone())], colored(Some(30)));
+            let unstyled = render(&[element(plain_text.clone())], narrow(30));
+
+            assert_eq!(
+                strip(styled),
+                unstyled,
+                "a fold across a part boundary keeps the plain layout"
+            );
+        }
+    }
+
+    #[test]
+    fn styled_table_cells_keep_their_alignment() {
+        let elements = [Element::Table {
+            columns: vec![Column::new("name"), Column::aligned_end("count")],
+            rows: vec![
+                vec![
+                    Text::styled([("a", Role::Accent)]),
+                    Text::styled([("7", Role::Success)]),
+                ],
+                vec![Text::new("longer"), Text::new("123")],
+            ],
+            hidden: 0,
+        }];
+        let styled = strip(render(&elements, colored(None)));
+        let plain_rows = render(
+            &[Element::Table {
+                columns: vec![Column::new("name"), Column::aligned_end("count")],
+                rows: vec![
+                    vec![Text::new("a"), Text::new("7")],
+                    vec![Text::new("longer"), Text::new("123")],
+                ],
+                hidden: 0,
+            }],
+            plain(),
+        );
+
+        assert_eq!(styled, plain_rows);
+    }
+
+    #[test]
+    fn styled_text_without_color_is_its_plain_text() {
+        assert_eq!(
+            render(&[Element::child(desk())], plain()),
+            render(&[Element::child(Text::new("desk 3 open !"))], plain()),
+        );
+    }
+
+    #[test]
+    fn flattening_a_styled_part_keeps_every_part_whole() {
+        // U+0085 is a two-byte control character that flattens to one byte.
+        let text = Text::styled([("a\u{85}b", Role::Accent), ("tail", Role::Muted)]);
+        let parts = text.parts().expect("whole parts");
+
+        assert_eq!(parts, vec![("a?b", Role::Accent), ("tail", Role::Muted)]);
+    }
+
+    #[test]
+    fn spans_that_do_not_cut_whole_parts_draw_as_plain_text() {
+        let broken = Text {
+            text: "héllo".to_string(),
+            muted: false,
+            spans: vec![element::Span {
+                end: 2,
+                role: Role::Accent,
+            }],
+        };
+        let rendered = render(&[Element::child(broken)], colored(None));
+
+        assert!(strip(rendered).contains("héllo"));
     }
 }

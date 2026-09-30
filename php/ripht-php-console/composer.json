@@ -33,7 +33,10 @@
             "@php tests/input_reducer.php",
             "@php tests/prompt_reducers.php"
         ],
-        "test:wire": "@php tests/session_wire.php",
+        "test:wire": [
+            "@php tests/session_wire.php",
+            "@php tests/text_markup.php"
+        ],
         "test:protocol": "@php tests/session_protocol.php",
         "test:runtime": "@php tests/runtime/run.php",
         "measure:render": "@php tests/runtime/measure.php",

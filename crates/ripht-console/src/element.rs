@@ -124,12 +124,69 @@ impl Column {
 ///
 /// `muted` marks incidental detail — a path, a duration, a count — as visual emphasis rather than a
 /// second severity level.
+///
+/// Styled text keeps `text` as the whole string and records where each styled part ends in `spans`,
+/// so everything that measures or folds text reads the one string whatever its styling. Plain text has
+/// no spans and costs nothing extra.
 #[derive(Clone, Debug)]
 pub struct Text {
-    /// The text itself.
+    /// The text itself: for styled text, every part in order.
     pub text: String,
-    /// Whether the text is incidental detail.
+    /// Whether the text is incidental detail. Styled text styles each part by its role instead.
     pub muted: bool,
+    /// For styled text, each part's role and the byte offset in `text` where the part ends, in order;
+    /// empty for plain text.
+    pub spans: Vec<Span>,
+}
+
+/// Where one styled part of a [`Text`] ends, and the role its bytes are drawn in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Span {
+    /// The byte offset in the text where this part ends; it starts where the previous part ended.
+    pub end: usize,
+    /// The role this part is drawn in.
+    pub role: Role,
+}
+
+/// A styled part's role. The theme decides what each role looks like, as it does for [`Tone`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Ordinary body text.
+    Plain,
+    /// The brand accent.
+    Accent,
+    /// Incidental detail.
+    Muted,
+    /// A good outcome.
+    Success,
+    /// Something worth knowing.
+    Info,
+    /// Something to look at.
+    Warn,
+    /// A failure.
+    Error,
+    /// A prompt's own marking.
+    Prompt,
+    /// Body text given weight.
+    Strong,
+}
+
+impl Role {
+    /// The role for its wire token, the lowercase variant name.
+    pub fn from_token(token: &str) -> Option<Self> {
+        Some(match token {
+            "plain" => Self::Plain,
+            "accent" => Self::Accent,
+            "muted" => Self::Muted,
+            "success" => Self::Success,
+            "info" => Self::Info,
+            "warn" => Self::Warn,
+            "error" => Self::Error,
+            "prompt" => Self::Prompt,
+            "strong" => Self::Strong,
+            _ => return None,
+        })
+    }
 }
 
 impl Text {
@@ -138,6 +195,7 @@ impl Text {
         Self {
             text: flattened(text.into()),
             muted: false,
+            spans: Vec::new(),
         }
     }
 
@@ -146,7 +204,66 @@ impl Text {
         Self {
             text: flattened(text.into()),
             muted: true,
+            spans: Vec::new(),
         }
+    }
+
+    /// Text made of parts, each drawn in its own role.
+    pub fn styled<S: Into<String>>(parts: impl IntoIterator<Item = (S, Role)>) -> Self {
+        let mut text = String::new();
+        let mut spans = Vec::new();
+        for (part, role) in parts {
+            text.push_str(&flattened(part.into()));
+            spans.push(Span {
+                end: text.len(),
+                role,
+            });
+        }
+
+        Self {
+            text,
+            muted: false,
+            spans,
+        }
+    }
+
+    /// This text with every part safe to print. Each part is flattened on its own, since replacing a
+    /// control character can change its byte length and would move every span end after it. Spans
+    /// that don't cut `text` into whole parts (out of order, past its end, or mid-character) can only
+    /// come from a hand-built value; that text is kept, plain.
+    fn flattened(self) -> Self {
+        let Some(parts) = self.parts() else {
+            return Self {
+                text: flattened(self.text),
+                muted: self.muted,
+                spans: Vec::new(),
+            };
+        };
+        if parts.is_empty() {
+            return Self {
+                text: flattened(self.text),
+                ..self
+            };
+        }
+
+        let parts: Vec<(String, Role)> = parts
+            .into_iter()
+            .map(|(part, role)| (part.to_owned(), role))
+            .collect();
+
+        Self::styled(parts)
+    }
+
+    /// The styled parts, in order, or `None` when the spans don't cut `text` into whole parts.
+    pub(crate) fn parts(&self) -> Option<Vec<(&str, Role)>> {
+        let mut start = 0;
+        let mut parts = Vec::with_capacity(self.spans.len());
+        for span in &self.spans {
+            parts.push((self.text.get(start..span.end)?, span.role));
+            start = span.end;
+        }
+
+        (start == self.text.len() || self.spans.is_empty()).then_some(parts)
     }
 }
 
@@ -527,10 +644,7 @@ impl Element {
     /// caller that built one field by field is covered. Idempotent and cheap on already-clean text.
     pub(crate) fn flattened(self) -> Self {
         fn text(value: Text) -> Text {
-            Text {
-                text: flattened(value.text),
-                muted: value.muted,
-            }
+            value.flattened()
         }
 
         match self {

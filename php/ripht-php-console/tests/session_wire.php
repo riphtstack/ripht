@@ -127,17 +127,17 @@ $check(
 $alt = json_decode(SessionWire::config(SessionMode::Alt, Brand::default()), true, 512, JSON_THROW_ON_ERROR);
 $check(is_array($alt) && $alt['mode'] === 'alt', 'config(Alt) carries mode "alt"');
 
-$ready = SessionWire::decode('{"v":2,"ready":true}');
+$ready = SessionWire::decode('{"v":3,"ready":true}');
 $check($ready instanceof Ready, 'the ready frame decodes to Ready');
 
-$refusal = SessionWire::decode('{"v":2,"refused":"peer_stalled","detail":"outbox full"}');
+$refusal = SessionWire::decode('{"v":3,"refused":"peer_stalled","detail":"outbox full"}');
 $check(
     $refusal instanceof Refusal && $refusal->code === RefusalCode::PeerStalled && $refusal->detail === 'outbox full',
     'a refusal frame decodes to Refusal with its code and detail',
 );
 
 $ctrlA = SessionWire::decode(
-    '{"v":2,"event":{"kind":"key","code":null,"char":"a","ctrl":true,"alt":false,"shift":false,"meta":false}}',
+    '{"v":3,"event":{"kind":"key","code":null,"char":"a","ctrl":true,"alt":false,"shift":false,"meta":false}}',
 );
 $check(
     $ctrlA instanceof KeyEvent && $ctrlA->code === null && $ctrlA->char === 'a'
@@ -146,7 +146,7 @@ $check(
 );
 
 $enter = SessionWire::decode(
-    '{"v":2,"event":{"kind":"key","code":"enter","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false}}',
+    '{"v":3,"event":{"kind":"key","code":"enter","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false}}',
 );
 $check(
     $enter instanceof KeyEvent && $enter->code === KeyCode::Enter && $enter->char === null && !$enter->ctrl,
@@ -154,36 +154,36 @@ $check(
 );
 
 $f5 = SessionWire::decode(
-    '{"v":2,"event":{"kind":"key","code":"f5","char":null,"ctrl":false,"alt":false,"shift":true,"meta":false}}',
+    '{"v":3,"event":{"kind":"key","code":"f5","char":null,"ctrl":false,"alt":false,"shift":true,"meta":false}}',
 );
 $check($f5 instanceof KeyEvent && $f5->code === KeyCode::F5 && $f5->shift, 'f5 decodes to KeyCode::F5');
 
 $backTab = SessionWire::decode(
-    '{"v":2,"event":{"kind":"key","code":"backtab","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false}}',
+    '{"v":3,"event":{"kind":"key","code":"backtab","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false}}',
 );
 $check($backTab instanceof KeyEvent && $backTab->code === KeyCode::BackTab, 'backtab decodes to KeyCode::BackTab');
 
-$resize = SessionWire::decode('{"v":2,"event":{"kind":"resize","columns":120,"rows":40}}');
+$resize = SessionWire::decode('{"v":3,"event":{"kind":"resize","columns":120,"rows":40}}');
 $check(
     $resize instanceof ResizeEvent && $resize->columns === 120 && $resize->rows === 40,
     'a resize event decodes to ResizeEvent with its size',
 );
 
-$refuses('{"v":2,"ready":true,"sentinel_key":"sentinel_value"}', 'an unknown top-level field');
+$refuses('{"v":3,"ready":true,"sentinel_key":"sentinel_value"}', 'an unknown top-level field');
 $refuses(
-    '{"v":2,"event":{"kind":"resize","columns":1,"rows":1,"sentinel_key":"sentinel_value"}}',
+    '{"v":3,"event":{"kind":"resize","columns":1,"rows":1,"sentinel_key":"sentinel_value"}}',
     'an unknown event field',
 );
 $refuses('{"v":"sentinel","ready":true}', 'a wrong v');
-$refuses('{"v":3,"ready":true}', 'a newer v');
+$refuses('{"v":4,"ready":true}', 'a newer v');
 $refuses(
-    '{"v":2,"event":{"kind":"key","code":"sentinel_key","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false}}',
+    '{"v":3,"event":{"kind":"key","code":"sentinel_key","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false}}',
     'an unknown key code',
 );
-$refuses('{"v":2,"refused":"sentinel_code","detail":"x"}', 'an unknown refusal code');
-$refuses('{"v":2,"event":{"kind":"sentinel_kind"}}', 'an unknown event kind');
+$refuses('{"v":3,"refused":"sentinel_code","detail":"x"}', 'an unknown refusal code');
+$refuses('{"v":3,"event":{"kind":"sentinel_kind"}}', 'an unknown event kind');
 $refuses('sentinel not json', 'a body that is not JSON');
-$refuses('{"v":1,"ready":true}', 'a version-one frame from an older handler');
+$refuses('{"v":2,"ready":true}', 'a frame from a handler one wire version behind');
 
 $check(
     Wire::encode([new Spinner('sentinel-free')])['elements'] === [['kind' => 'spinner', 'message' => 'sentinel-free']],

@@ -324,6 +324,23 @@ $cases = [
             );
         },
     ],
+    'styled_spans_reach_the_terminal' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $sgr = static fn (string $part): ?string => preg_match('/(\x1b\[[0-9;]*m)' . $part . '\x1b\[0m/', $output, $m) === 1 ? $m[1] : null;
+            $accent = $sgr('SPAN-ACCENT');
+            $muted = $sgr('SPAN-MUTED');
+            $error = $sgr('SPAN-ERROR');
+            $check($accent !== null && $muted !== null && $error !== null, 'styled_spans_reach_the_terminal: each styled part is wrapped in its own style and a reset');
+            $check(
+                $accent !== null && $muted !== null && $error !== null && count(array_unique([$accent, $muted, $error])) === 3,
+                'styled_spans_reach_the_terminal: the three roles draw in three different styles',
+            );
+        },
+    ],
     'undrained_events_end_the_session' => [
         'pty' => true,
         'alt' => false,

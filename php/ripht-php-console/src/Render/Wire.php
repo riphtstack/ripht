@@ -20,7 +20,7 @@ use Ripht\Console\Contract\Element;
 final class Wire
 {
     /** The render-intent wire version the engine is expected to accept. */
-    public const int VERSION = 2;
+    public const int VERSION = 3;
 
     /**
      * @param  list<Element> $elements
@@ -106,9 +106,16 @@ final class Wire
         };
     }
 
-    /** @return array{text: string, muted: bool} */
+    /** @return array{text: string, muted: bool}|array{spans: list<array{text: string, role: string}>} */
     private static function text(Text $text): array
     {
-        return ['text' => $text->text, 'muted' => $text->muted];
+        if ($text->spans === []) {
+            return ['text' => $text->text, 'muted' => $text->muted];
+        }
+
+        return ['spans' => array_map(
+            static fn (Span $span): array => ['text' => $span->text, 'role' => $span->role->value],
+            $text->spans,
+        )];
     }
 }
