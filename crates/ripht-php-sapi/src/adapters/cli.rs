@@ -72,7 +72,6 @@ impl Default for CliRequest {
             ini_overrides: vec![
                 ("register_argc_argv".to_string(), "0".to_string()),
                 ("html_errors".to_string(), "0".to_string()),
-                ("display_errors".to_string(), "1".to_string()),
                 ("implicit_flush".to_string(), "1".to_string()),
                 ("max_input_time".to_string(), "-1".to_string()),
                 ("output_buffering".to_string(), "0".to_string()),
@@ -84,6 +83,9 @@ impl Default for CliRequest {
 
 impl CliRequest {
     /// Creates a CLI request with PHP CLI-style `php.ini` defaults.
+    ///
+    /// As in stock php-cli, `display_errors` is not among them: it comes from
+    /// the startup configuration and `php.ini`.
     #[must_use]
     pub fn new() -> Self {
         Self::default()

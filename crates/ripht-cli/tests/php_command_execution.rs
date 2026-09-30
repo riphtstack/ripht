@@ -605,3 +605,153 @@ fn cli_ini_override_and_text_info_are_observable() {
     );
     assert_eq!(modules, stock.stdout);
 }
+
+/// Occurrences of `needle` across both streams of one run.
+fn diagnostic_count(output: &Output, needle: &str) -> usize {
+    [&output.stdout, &output.stderr]
+        .into_iter()
+        .map(|stream| String::from_utf8_lossy(stream).matches(needle).count())
+        .sum()
+}
+
+fn assert_same_streams(stock: &Output, ripht: &Output) {
+    assert_eq!(
+        String::from_utf8_lossy(&ripht.stdout),
+        String::from_utf8_lossy(&stock.stdout),
+        "stdout differs from stock PHP"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&ripht.stderr),
+        String::from_utf8_lossy(&stock.stderr),
+        "stderr differs from stock PHP"
+    );
+    assert_eq!(ripht.status.code(), stock.status.code());
+}
+
+#[test]
+fn warning_prints_one_diagnostic_on_the_stock_stream() {
+    let warning = "trigger_error('w', E_USER_WARNING);";
+
+    let (stock, ripht) = pair(&["-n".into(), "-r".into(), warning.into()], None, None);
+    assert_same_streams(&stock, &ripht);
+    assert_eq!(diagnostic_count(&ripht, "Warning: w in"), 1);
+    assert!(
+        String::from_utf8_lossy(&ripht.stdout)
+            .contains("\nWarning: w in Command line code on line 1\n")
+    );
+
+    let (stock, ripht) = pair(&["-r".into(), warning.into()], None, None);
+    assert_same_streams(&stock, &ripht);
+}
+
+#[test]
+fn error_ini_defaults_match_stock_php() {
+    let probe = "var_dump(ini_get('display_errors'), ini_get('log_errors'), ini_get('error_log'), error_reporting());";
+
+    for args in [
+        vec!["-n".into(), "-r".into(), probe.into()],
+        vec!["-r".into(), probe.into()],
+    ] {
+        let (stock, ripht) = pair(&args, None, None);
+        assert_same_streams(&stock, &ripht);
+    }
+}
+
+#[test]
+fn uncaught_fatal_prints_once() {
+    let (stock, ripht) = pair(
+        &["-n".into(), "-r".into(), "undefined_fn();".into()],
+        None,
+        None,
+    );
+
+    assert_same_streams(&stock, &ripht);
+    assert_eq!(ripht.status.code(), Some(255));
+    assert_eq!(diagnostic_count(&ripht, "Fatal error: Uncaught Error"), 1);
+}
+
+#[test]
+fn fatal_inside_a_fiber_prints_once_with_its_location() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let script = fs::canonicalize(directory.path())
+        .expect("fixture directory path")
+        .join("fiber_fatal.php");
+    fs::write(
+        &script,
+        b"<?php\n$fiber = new Fiber(function (): void {\n    undefined_fn();\n});\n$fiber->start();\n",
+    )
+    .expect("script");
+
+    let args = vec!["-n".into(), script.clone().into_os_string()];
+    let (stock, ripht) = pair(&args, None, Some(directory.path()));
+
+    assert_same_streams(&stock, &ripht);
+    assert_eq!(ripht.status.code(), Some(255));
+    assert_eq!(diagnostic_count(&ripht, "Fatal error: Uncaught Error"), 1);
+    assert!(String::from_utf8_lossy(&ripht.stdout).contains(&format!(
+        "Call to undefined function undefined_fn() in {}:3",
+        script.display()
+    )));
+}
+
+#[test]
+fn log_errors_directive_restores_the_log_line() {
+    let args = vec![
+        "-n".into(),
+        "-d".into(),
+        "log_errors=1".into(),
+        "-r".into(),
+        "trigger_error('w', E_USER_WARNING);".into(),
+    ];
+    let (stock, ripht) = pair(&args, None, None);
+
+    assert_same_streams(&stock, &ripht);
+    assert!(
+        String::from_utf8_lossy(&ripht.stderr)
+            .contains("PHP Warning:  w in Command line code on line 1")
+    );
+    assert!(
+        String::from_utf8_lossy(&ripht.stdout)
+            .contains("\nWarning: w in Command line code on line 1\n")
+    );
+}
+
+#[test]
+fn display_errors_directive_and_php_ini_win_over_run_defaults() {
+    let warning = "echo ini_get('display_errors'), '|', ini_get('log_errors'), \"\\n\"; trigger_error('w', E_USER_WARNING);";
+
+    let (stock, ripht) = pair(
+        &[
+            "-n".into(),
+            "-d".into(),
+            "display_errors=0".into(),
+            "-r".into(),
+            warning.into(),
+        ],
+        None,
+        None,
+    );
+    assert_same_streams(&stock, &ripht);
+    assert_eq!(diagnostic_count(&ripht, "Warning: w in"), 0);
+
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let ini = directory.path().join("php.ini");
+    fs::write(&ini, b"display_errors=Off\nlog_errors=On\n").expect("ini file");
+    let (stock, ripht) = pair(
+        &[
+            "-c".into(),
+            ini.into_os_string(),
+            "-r".into(),
+            warning.into(),
+        ],
+        None,
+        None,
+    );
+    assert_same_streams(&stock, &ripht);
+    assert_eq!(diagnostic_count(&ripht, "Warning:  w in"), 1);
+    assert_eq!(diagnostic_count(&ripht, "Warning: w in"), 0);
+    assert!(
+        String::from_utf8_lossy(&ripht.stderr)
+            .contains("PHP Warning:  w in Command line code on line 1")
+    );
+}

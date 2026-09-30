@@ -165,7 +165,16 @@ fn configure(startup: CommandStartup, trace_enabled: bool) -> Result<SapiConfig,
                 "PHP executable path is not UTF-8",
             )
         })?;
-    let mut config = SapiConfig::new()
+    // Stock php-cli leaves both error switches below php.ini: `display_errors`
+    // on and `log_errors` off, so each diagnostic prints once, on stdout. The
+    // SAPI's entries turn both on above php.ini, which would print every
+    // diagnostic again on stderr and ignore the user's php.ini. Without them
+    // PHP's own defaults apply, and php.ini, `-c`, `-n` and `-d` override them.
+    let mut defaults = SapiConfig::new();
+    defaults
+        .ini_entries
+        .retain(|(key, _)| !matches!(key.as_str(), "display_errors" | "log_errors"));
+    let mut config = defaults
         .sapi_name("cli")
         .pretty_name("Command Line Interface")
         .function_tracing(trace_enabled)
