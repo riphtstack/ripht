@@ -3,12 +3,14 @@
 //! The process-events capability layer has no fd registration and does not expose
 //! its waiter fd, so this is a SEPARATE reactor: a `polling::Poller`
 //! (epoll/kqueue) plus Rust-minted socketpairs. PHP holds only opaque integer
-//! handles — never a raw fd — matching the reified-value discipline.
+//! handles — never a raw fd — matching the reified-value discipline. Every socket
+//! and descriptor call goes through the platform seam ([`sys`]); a handle owns a
+//! [`sys::Owned`].
 //!
 //! # One process-global reactor
 //!
 //! The reactor is a process-global `Mutex<Option<Reactor>>`. Every field is `Send`
-//! (`Poller`, `OwnedFd`, plain collections), so no `unsafe impl` is needed. It is
+//! (`Poller`, [`sys::Owned`], plain collections), so no `unsafe impl` is needed. It is
 //! global rather than thread-local because PHP runs on several OS threads under
 //! the engine's occupancy state machine (a Swoole coroutine runs its PHP on its own
 //! thread), and a handle minted on one of them must stay valid on the next.
@@ -23,16 +25,25 @@
 //! # Request-scoped reset
 //!
 //! [`reset`] closes every handle and restores the standard descriptors' original
-//! open-file flags ([`restore_std_flags`]). Handle ids are never reused across a
+//! open-file flags ([`sys::std_reset`]). Handle ids are never reused across a
 //! reset — the counter keeps climbing — so an id a request held before a reset is
 //! `unknown_handle` afterwards, never an alias of a newer handle.
 
 use std::collections::{HashMap, HashSet};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::{Duration, Instant};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::sync::TryLockError;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use polling::{Event, Events, PollMode, Poller};
+
+#[cfg(unix)]
+use super::sys::unix::{set_cloexec, suppress_sigpipe};
+use super::sys::{self, Owned};
 
 /// Cross-fork invariant: a forked child MUST NOT touch this reactor and must
 /// `_exit`/be SIGKILLed rather than unwind. Never run the `OwnedFd` destructors on
@@ -42,22 +53,14 @@ use polling::{Event, Events, PollMode, Poller};
 /// simply abandons both.
 static REACTOR: Mutex<Option<Reactor>> = Mutex::new(None);
 
-/// The ORIGINAL `F_GETFL` flags of each standard descriptor an [`adopt_std`] made
-/// non-blocking, keyed by descriptor number and recorded before the first change.
-/// A `dup` shares the open-file description, so the `O_NONBLOCK` an adoption sets
-/// also lands on the terminal or pipe the process inherited; [`restore_std_flags`]
-/// puts every recorded original back so it never outlives the floor.
-static STD_FLAGS: Mutex<Vec<(RawFd, i32)>> = Mutex::new(Vec::new());
-
 struct Reactor {
     /// Shared so [`poll`] can wait on it without holding the reactor lock.
     poller: Arc<Poller>,
-    fds: HashMap<u64, OwnedFd>,
+    fds: HashMap<u64, Owned>,
     armed: HashSet<u64>,
     /// Handles whose descriptor is NOT a socket (a std-stream pipe/tty adopted by
-    /// [`adopt_std`]). [`write`] uses `write` for these — a `send` returns
-    /// `ENOTSOCK` on a pipe — while every socket handle keeps the `send` path with
-    /// its SIGPIPE-suppressing flags.
+    /// [`adopt_std`]). [`read`] and [`write`] pass this to [`sys::recv`] and
+    /// [`sys::send`], which choose the call a standard stream needs.
     non_socket: HashSet<u64>,
     next: u64,
 }
@@ -72,7 +75,7 @@ pub struct Readiness {
 /// Locks a floor global. A poisoned lock is recovered, not propagated: every
 /// critical section leaves its state consistent before any call that could panic,
 /// and a native must answer with a value rather than unwind.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -115,13 +118,14 @@ fn with_reactor<R>(body: impl FnOnce(&mut Reactor) -> Result<R, String>) -> Resu
 /// and safe before the reactor was ever opened.
 pub(crate) fn reset() {
     close_all(&mut lock(&REACTOR));
-    restore_std_flags();
+    sys::std_reset();
 }
 
 /// [`reset`] for a caller that must not wait on the thread running PHP: it
 /// retries the reactor lock every `retry` for at most `wait`, and when the lock
 /// stays busy it leaves the handles open. The standard descriptors' flags are
 /// restored either way. Returns whether the handles were closed.
+#[cfg(unix)]
 pub(crate) fn reset_within(wait: Duration, retry: Duration) -> bool {
     let deadline = Instant::now() + wait;
     let closed = loop {
@@ -148,7 +152,7 @@ pub(crate) fn reset_within(wait: Duration, retry: Duration) -> bool {
         }
     };
 
-    restore_std_flags();
+    sys::std_reset();
 
     closed
 }
@@ -170,7 +174,7 @@ fn close_all(slot: &mut Option<Reactor>) {
 }
 
 /// Runs `body` while holding the reactor lock.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn hold_lock_while(body: impl FnOnce()) {
     let _held = lock(&REACTOR);
 
@@ -179,82 +183,16 @@ pub(crate) fn hold_lock_while(body: impl FnOnce()) {
 
 /// Adopts `source` the way [`adopt_std`] adopts a standard descriptor, so a
 /// test can use a pipe in place of fd 0, 1, or 2.
-#[cfg(test)]
-pub(crate) fn adopt_as_std(source: RawFd) -> Result<u64, String> {
+#[cfg(all(test, unix))]
+pub(crate) fn adopt_as_std(source: std::os::fd::RawFd) -> Result<u64, String> {
     adopt_descriptor(source)
-}
-
-/// Restores the original `F_GETFL` flags of every standard descriptor an
-/// [`adopt_std`] made non-blocking. Each record is consumed, so a second call is a
-/// no-op; a later adoption records the (restored) flags afresh. The lock is held
-/// until every descriptor is restored, so a concurrent call returns only once the
-/// flags are back.
-pub(crate) fn restore_std_flags() {
-    let mut recorded = lock(&STD_FLAGS);
-
-    for (fd, flags) in recorded.drain(..) {
-        // SAFETY: F_SETFL only rewrites the open-file flags of descriptor `fd`; it
-        // touches no memory. A descriptor closed since adoption fails with EBADF,
-        // which is ignored — there is then nothing left to restore.
-        unsafe {
-            libc::fcntl(fd, libc::F_SETFL, flags);
-        }
-    }
-}
-
-/// Records `fd`'s current open-file flags as its original, unless an earlier
-/// adoption already recorded them (that earlier value is the true original).
-fn record_original_flags(fd: RawFd) -> Result<(), String> {
-    let mut recorded = lock(&STD_FLAGS);
-
-    if recorded.iter().any(|(known, _)| *known == fd) {
-        return Ok(());
-    }
-
-    // SAFETY: F_GETFL only reads the open-file flags of descriptor `fd`.
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(format!("fcntl_getfl: {}", std::io::Error::last_os_error()));
-    }
-
-    recorded.push((fd, flags));
-
-    Ok(())
-}
-
-/// Suppresses `SIGPIPE` for writes to a SOCKET `fd` so a closed peer can never kill
-/// the process (Swoole may reinstall the default disposition). On macOS this sets
-/// `SO_NOSIGPIPE` — nix exposes no wrapper for it, so it goes through `libc`
-/// directly. On Linux the same guarantee comes from `MSG_NOSIGNAL` on each `send`,
-/// so this is a deliberate no-op there. A non-socket std-stream handle
-/// ([`adopt_std`]) is NOT covered here — `SO_NOSIGPIPE` is socket-only — and relies
-/// instead on the host ignoring SIGPIPE process-wide.
-fn suppress_sigpipe(fd: &OwnedFd) {
-    #[cfg(target_os = "macos")]
-    {
-        let on: libc::c_int = 1;
-        // SAFETY: `fd` is owned and valid; SO_NOSIGPIPE expects a 4-byte int.
-        unsafe {
-            libc::setsockopt(
-                fd.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const on).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = fd;
 }
 
 /// Mints a UNIX stream socketpair; returns opaque `(read_id, write_id)` handles.
 /// Both ends are `CLOEXEC` so a concurrent `ripht_process_run` fork+exec never
-/// inherits a live reactor handle (see [`cloexec_socketpair`]).
+/// inherits a live reactor handle (see [`sys::pair`]).
 pub fn socketpair() -> Result<(u64, u64), String> {
-    let (a, b) = cloexec_socketpair("socketpair", false)?;
-    suppress_sigpipe(&a);
-    suppress_sigpipe(&b);
+    let (a, b) = sys::pair("socketpair", false)?;
 
     with_reactor(|reactor| {
         let id_a = reactor.next;
@@ -269,17 +207,15 @@ pub fn socketpair() -> Result<(u64, u64), String> {
 
 /// Mints an offload socketpair: the READ side is registered in the reactor and
 /// returned as an opaque handle for PHP to arm with [`arm`]; the WRITE side is
-/// handed back as a raw `OwnedFd` for a worker thread or forked child to signal
+/// handed back as an owned handle for a worker thread or forked child to signal
 /// completion on. Only the read side is reactor state — the write
 /// fd travels to the worker, which touches nothing in the reactor.
 ///
-/// Both ends are `CLOEXEC` (see [`cloexec_socketpair`]): the worker is an in-process
+/// Both ends are `CLOEXEC` (see [`sys::pair`]): the worker is an in-process
 /// thread that never `execve`s, so the flag is invisible to it and simply prevents
 /// either end leaking into a concurrent `ripht_process_run` fork+exec.
-pub fn offload_pair() -> Result<(u64, OwnedFd), String> {
-    let (read_fd, write_fd) = cloexec_socketpair("offload_socketpair", false)?;
-    suppress_sigpipe(&read_fd);
-    suppress_sigpipe(&write_fd);
+pub fn offload_pair() -> Result<(u64, Owned), String> {
+    let (read_fd, write_fd) = sys::pair("offload_socketpair", false)?;
 
     with_reactor(|reactor| {
         let read_id = reactor.next;
@@ -300,48 +236,14 @@ pub fn offload_pair() -> Result<(u64, OwnedFd), String> {
 /// DNS resolution is synchronous (blocking); IP-literal fixtures never reach a
 /// resolver, and async DNS is out of scope for the floor.
 pub fn connect(host: &str, port: u16) -> Result<u64, String> {
-    use std::net::{SocketAddr, ToSocketAddrs};
-
-    use nix::errno::Errno;
-    use nix::sys::socket::{
-        AddressFamily, SockFlag, SockType, SockaddrIn, SockaddrIn6, connect as sys_connect, socket,
-    };
+    use std::net::ToSocketAddrs;
 
     let addr = (host, port)
         .to_socket_addrs()
         .map_err(|error| format!("resolve: {error}"))?
         .next()
         .ok_or_else(|| "resolve: no address".to_string())?;
-
-    let family = match addr {
-        SocketAddr::V4(_) => AddressFamily::Inet,
-        SocketAddr::V6(_) => AddressFamily::Inet6,
-    };
-    // `CLOEXEC` so an in-flight outbound connection is never inherited by a
-    // concurrent `ripht_process_run` fork+exec: set atomically at creation on Linux
-    // (no create→fcntl window), via `set_cloexec` on macOS/Darwin where nix cfg-gates
-    // `SOCK_CLOEXEC` off.
-    #[cfg(target_os = "linux")]
-    let sock_flags = SockFlag::SOCK_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let sock_flags = SockFlag::empty();
-    let fd = socket(family, SockType::Stream, sock_flags, None)
-        .map_err(|error| format!("socket: {error}"))?;
-    #[cfg(not(target_os = "linux"))]
-    set_cloexec(&fd)?;
-    set_nonblocking(&fd)?;
-    suppress_sigpipe(&fd);
-
-    // Initiate; `EINPROGRESS` is the expected non-blocking case (still in flight),
-    // an immediate `Ok` means the peer accepted synchronously (localhost).
-    let initiated = match addr {
-        SocketAddr::V4(v4) => sys_connect(fd.as_raw_fd(), &SockaddrIn::from(v4)),
-        SocketAddr::V6(v6) => sys_connect(fd.as_raw_fd(), &SockaddrIn6::from(v6)),
-    };
-    match initiated {
-        Ok(()) | Err(Errno::EINPROGRESS) => {}
-        Err(error) => return Err(format!("connect: {error}")),
-    }
+    let fd = sys::connect_tcp(addr)?;
 
     with_reactor(|reactor| {
         let id = reactor.next;
@@ -351,40 +253,18 @@ pub fn connect(host: &str, port: u16) -> Result<u64, String> {
     })
 }
 
-/// Reports the outcome of a connect initiated by [`connect`], read from the
-/// socket's pending `SO_ERROR`: `Ok(())` once connected, `Err(reason)` on
-/// failure. Call it after a WRITABLE readiness event — before the socket is
-/// writable `SO_ERROR` is still `0` and this would report success prematurely.
+/// Reports the outcome of a connect initiated by [`connect`]: `Ok(())` once
+/// connected, `Err(reason)` on failure ([`sys::connect_outcome`]). Call it after
+/// a WRITABLE readiness event.
 pub fn connect_result(id: u64) -> Result<(), String> {
-    use nix::sys::socket::{getsockopt, sockopt::SocketError};
-
     with_reactor(|reactor| {
         let fd = reactor
             .fds
             .get(&id)
             .ok_or_else(|| "unknown_handle".to_string())?;
-        let pending =
-            getsockopt(fd, SocketError).map_err(|error| format!("getsockopt: {error}"))?;
-        if pending == 0 {
-            Ok(())
-        } else {
-            Err(format!(
-                "connect_failed: {}",
-                std::io::Error::from_raw_os_error(pending)
-            ))
-        }
+
+        sys::connect_outcome(fd)
     })
-}
-
-/// Puts an owned socket into non-blocking mode, preserving its other open-file
-/// flags. Used so [`connect`] can return before the connection completes.
-fn set_nonblocking(fd: &OwnedFd) -> Result<(), String> {
-    use nix::fcntl::{FcntlArg, OFlag, fcntl};
-
-    let current = fcntl(fd, FcntlArg::F_GETFL).map_err(|error| format!("fcntl_getfl: {error}"))?;
-    let flags = OFlag::from_bits_retain(current) | OFlag::O_NONBLOCK;
-    fcntl(fd, FcntlArg::F_SETFL(flags)).map_err(|error| format!("fcntl_setfl: {error}"))?;
-    Ok(())
 }
 
 /// Arms level-triggered readable/writable interest on a handle.
@@ -471,12 +351,9 @@ pub fn read(id: u64, max: usize) -> Result<Vec<u8>, String> {
             .ok_or_else(|| "unknown_handle".to_string())?;
         let len = max.min(READ_CAP);
         let mut buffer = vec![0_u8; len];
-        // SAFETY: fd is owned and valid; buffer has `len` bytes.
-        let read = unsafe { libc::read(fd.as_raw_fd(), buffer.as_mut_ptr().cast(), len) };
-        if read < 0 {
-            return Err(format!("read: {}", std::io::Error::last_os_error()));
-        }
-        buffer.truncate(read as usize);
+        let read = sys::recv(fd, &mut buffer, reactor.non_socket.contains(&id))
+            .map_err(|error| format!("read: {error}"))?;
+        buffer.truncate(read);
         Ok(buffer)
     })
 }
@@ -484,31 +361,13 @@ pub fn read(id: u64, max: usize) -> Result<Vec<u8>, String> {
 /// Writes bytes to a handle; returns the count written.
 pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
     with_reactor(|reactor| {
-        let raw = reactor
+        let fd = reactor
             .fds
             .get(&id)
-            .ok_or_else(|| "unknown_handle".to_string())?
-            .as_raw_fd();
-        // A socket handle takes `send`, whose flags carry the SIGPIPE guarantee a
-        // plain `write` cannot: `MSG_NOSIGNAL` on Linux, `SO_NOSIGPIPE` (set at
-        // creation, see `suppress_sigpipe`) on macOS. A std-stream handle is a
-        // pipe/tty where `send` returns `ENOTSOCK`, so it takes `write` — SIGPIPE
-        // there is covered by the host's process-wide ignore.
-        let written = if reactor.non_socket.contains(&id) {
-            // SAFETY: `fd` is owned and valid; `bytes` is a valid slice of its length.
-            unsafe { libc::write(raw, bytes.as_ptr().cast(), bytes.len()) }
-        } else {
-            #[cfg(target_os = "linux")]
-            let flags = libc::MSG_NOSIGNAL;
-            #[cfg(not(target_os = "linux"))]
-            let flags = 0;
-            // SAFETY: `fd` is owned and valid; `bytes` is a valid slice of its length.
-            unsafe { libc::send(raw, bytes.as_ptr().cast(), bytes.len(), flags) }
-        };
-        if written < 0 {
-            return Err(format!("write: {}", std::io::Error::last_os_error()));
-        }
-        Ok(written as usize)
+            .ok_or_else(|| "unknown_handle".to_string())?;
+
+        sys::send(fd, bytes, reactor.non_socket.contains(&id))
+            .map_err(|error| format!("write: {error}"))
     })
 }
 
@@ -530,6 +389,7 @@ pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
 ///
 /// Returns a reason when the socketpair, the `CLOEXEC` change, or the preamble
 /// write fails; nothing is registered then.
+#[cfg(unix)]
 pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, OwnedFd), String> {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
@@ -571,16 +431,15 @@ pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, OwnedFd), String> {
 /// applies to. Unlike [`spawn_socketpair`], both ends stay in-process (the php_end in
 /// the reactor, the endpoint end on a Rust handler thread) and neither crosses an
 /// `execve` of its own — but both are still made `CLOEXEC` so an unrelated concurrent
-/// `ripht_process_run` fork+exec cannot inherit them (see [`cloexec_socketpair`]).
+/// `ripht_process_run` fork+exec cannot inherit them (see [`sys::pair`]).
+#[cfg(unix)]
 pub fn duplex_pair() -> Result<(u64, OwnedFd), String> {
     // Both ends `CLOEXEC` so a concurrent `ripht_process_run` fork+exec never
     // inherits the channel; the php_end is ALSO non-blocking so the single-owner
     // loop's one-step write parks-and-resumes on a full socket instead of blocking
     // the carrier thread mid-frame (the no-HOL guarantee). The endpoint_end sets its
     // own non-blocking mode in its handler, so only the php_end is set here.
-    let (php_end, endpoint_end) = cloexec_socketpair("duplex_socketpair", true)?;
-    suppress_sigpipe(&php_end);
-    suppress_sigpipe(&endpoint_end);
+    let (php_end, endpoint_end) = sys::pair("duplex_socketpair", true)?;
 
     with_reactor(|reactor| {
         let id = reactor.next;
@@ -599,6 +458,7 @@ pub fn duplex_pair() -> Result<(u64, OwnedFd), String> {
 /// # Errors
 ///
 /// Returns a reason when the reactor is not open or the `CLOEXEC` change fails.
+#[cfg(unix)]
 pub fn adopt(fd: OwnedFd) -> Result<u64, String> {
     set_cloexec(&fd)?;
     suppress_sigpipe(&fd);
@@ -613,17 +473,17 @@ pub fn adopt(fd: OwnedFd) -> Result<u64, String> {
 
 /// Adopts a DUPLICATE of a standard descriptor — `0`=stdin, `1`=stdout, `2`=stderr
 /// — into the reactor as an opaque handle that behaves exactly like a socketpair
-/// end (`arm`/`poll`/`read`/`write`/`close` all apply). It `dup`s `which` (the
-/// originals 0/1/2 are NEVER touched), sets the duplicate non-blocking and
-/// `CLOEXEC`, and records it as a non-socket so [`write`] uses `write` (a pipe/tty
-/// returns `ENOTSOCK` from `send`). SIGPIPE on that path is guarded process-wide by
+/// end (`arm`/`poll`/`read`/`write`/`close` all apply). [`sys::adopt_std`] `dup`s
+/// `which` (the originals 0/1/2 are NEVER touched) and sets the duplicate
+/// non-blocking and `CLOEXEC`; the handle is recorded as a non-socket so [`write`]
+/// uses `write` (a pipe/tty returns `ENOTSOCK` from `send`). SIGPIPE on that path is guarded process-wide by
 /// the host, not per-fd. Opens the process-global poller first, so a std stream can
 /// be the first handle a process registers.
 ///
 /// NOTE: a `dup` shares the open-file description, so the `O_NONBLOCK` set here also
 /// applies to the original 0/1/2 — and, under a terminal, to the shell's own
 /// description. The original flags are therefore recorded BEFORE the change, and
-/// [`restore_std_flags`] (run by [`reset`], and so at every request end and at
+/// [`sys::std_reset`] (run by [`reset`], and so at every request end and at
 /// shutdown) puts them back. Closing the handle alone does not restore them.
 ///
 /// While a std handle is adopted, the whole process sees that descriptor
@@ -642,22 +502,9 @@ pub fn adopt_std(which: i32) -> Result<u64, String> {
 /// Adopts a duplicate of `source` as a non-socket handle, recording `source`'s
 /// original open-file flags first. [`adopt_std`] is the only production caller;
 /// it validates `source` as a standard descriptor.
-fn adopt_descriptor(source: RawFd) -> Result<u64, String> {
-    use std::os::fd::FromRawFd;
-
+fn adopt_descriptor(source: i32) -> Result<u64, String> {
     open()?;
-    record_original_flags(source)?;
-
-    // SAFETY: `source` is a descriptor number; `dup` only duplicates it and never
-    // touches memory. The returned fd is owned exclusively here (wrapped below).
-    let raw = unsafe { libc::dup(source) };
-    if raw < 0 {
-        return Err(format!("dup: {}", std::io::Error::last_os_error()));
-    }
-    // SAFETY: `raw` is a fresh descriptor just returned by `dup`, owned exclusively here.
-    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    set_nonblocking(&fd)?;
-    set_cloexec(&fd)?;
+    let fd = sys::adopt_std(source)?;
 
     with_reactor(|reactor| {
         let id = reactor.next;
@@ -666,63 +513,6 @@ fn adopt_descriptor(source: RawFd) -> Result<u64, String> {
         reactor.non_socket.insert(id);
         Ok(id)
     })
-}
-
-/// Sets `FD_CLOEXEC` on an owned descriptor (through `libc::fcntl`, the pattern the
-/// build provider already uses) so it is closed automatically at the next `execve`.
-fn set_cloexec(fd: &OwnedFd) -> Result<(), String> {
-    // SAFETY: `fd` is owned and valid; F_GETFD/F_SETFD only read or modify the
-    // descriptor flags, never memory.
-    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
-    if flags < 0 {
-        return Err(format!("fcntl_getfd: {}", std::io::Error::last_os_error()));
-    }
-    if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(format!("fcntl_setfd: {}", std::io::Error::last_os_error()));
-    }
-    Ok(())
-}
-
-/// Mints a `CLOEXEC` AF_UNIX stream socketpair — the one place the platform split
-/// for close-on-exec lives, so every reactor socketpair inherits it identically.
-///
-/// `CLOEXEC` is the reason this helper exists: without it, a socketpair created here
-/// is a live fd at the moment a concurrent `ripht_process_run` fork+exec runs, and
-/// `execve` would carry the descriptor into the spawned child — breaking observable
-/// close (the peer never sees EOF) and leaking a channel across a process boundary.
-///
-/// On Linux the flag is set ATOMICALLY at creation via `SOCK_CLOEXEC`, so there is no
-/// window between `socketpair()` and a follow-up `fcntl` in which that fork+exec could
-/// race. On macOS/Darwin nix cfg-gates `SockFlag::SOCK_CLOEXEC` OFF (it is a
-/// Linux/BSD/Solaris type-flag only, verified against nix 0.31.3's `SockFlag`), so the
-/// atomic form does not compile there and the flag is applied with the [`set_cloexec`]
-/// fcntl right after creation — the same path [`spawn_socketpair`]'s parent end uses.
-///
-/// `first_nonblocking` additionally puts ONLY the first returned end into non-blocking
-/// mode. Non-blocking is not a race-sensitive property (no `execve` can inherit
-/// "blocking-ness"), so it is applied via [`set_nonblocking`] on both platforms rather
-/// than folded into the atomic flags — which also lets it target one end alone, since
-/// `socketpair()` applies its type-flags to both ends indivisibly.
-fn cloexec_socketpair(label: &str, first_nonblocking: bool) -> Result<(OwnedFd, OwnedFd), String> {
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-
-    #[cfg(target_os = "linux")]
-    let flags = SockFlag::SOCK_CLOEXEC;
-    #[cfg(not(target_os = "linux"))]
-    let flags = SockFlag::empty();
-
-    let (a, b) = socketpair(AddressFamily::Unix, SockType::Stream, None, flags)
-        .map_err(|error| format!("{label}: {error}"))?;
-
-    #[cfg(not(target_os = "linux"))]
-    {
-        set_cloexec(&a)?;
-        set_cloexec(&b)?;
-    }
-    if first_nonblocking {
-        set_nonblocking(&a)?;
-    }
-    Ok((a, b))
 }
 
 /// Closes a handle (disarms then drops the fd).
@@ -744,28 +534,24 @@ pub fn close(id: u64) -> Result<(), String> {
 /// tty, which has no write half to shut, so it is refused with `not_socket`.
 pub(crate) fn shutdown_write(id: u64) -> Result<(), String> {
     with_reactor(|reactor| {
-        let raw = reactor
+        let fd = reactor
             .fds
             .get(&id)
-            .ok_or_else(|| "unknown_handle".to_string())?
-            .as_raw_fd();
+            .ok_or_else(|| "unknown_handle".to_string())?;
         if reactor.non_socket.contains(&id) {
             return Err("not_socket".to_string());
         }
-        // SAFETY: `raw` belongs to an `OwnedFd` the reactor holds under this lock, so
-        // it stays open for the call; `shutdown` touches no memory.
-        if unsafe { libc::shutdown(raw, libc::SHUT_WR) } < 0 {
-            return Err(format!("shutdown: {}", std::io::Error::last_os_error()));
-        }
-        Ok(())
+
+        sys::shutdown_write(fd).map_err(|error| format!("shutdown: {error}"))
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
 
     use super::*;
+    use crate::extension::floor::sys::unix::{restore_std_flags, set_nonblocking};
     use crate::extension::floor::test_globals;
 
     /// `F_GETFD` on the descriptor a reactor handle owns (the php_end lives in the

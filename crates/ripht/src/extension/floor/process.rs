@@ -10,19 +10,24 @@
 //! -> … run PHP …
 //! -> shutdown(grace)                    close every handle, join duplex handlers
 //! ```
+//!
+//! On Windows the handle has no fork child, fork boot, signal observation, or
+//! duplex handlers: `enter`, `fingerprint_secret`, `start`, and `shutdown` remain.
 
 use std::error::Error;
 use std::fmt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
 
-use super::duplex;
-use super::fork;
 use super::mac::{self, FingerprintSecret, SecretError};
+#[cfg(unix)]
 use super::signals::{self, ObserveError, SignalWatch};
+#[cfg(unix)]
+use super::{duplex, fork};
 use crate::extension::RegisteredExtensions;
 
 /// How long [`Drop`] waits for duplex handlers when [`EngineProcess::shutdown`] was
@@ -62,6 +67,7 @@ impl EngineProcess {
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+        #[cfg(unix)]
         if fork::is_fork_child() {
             fork::run_child(Box::leak(Box::new(registered)));
         }
@@ -73,6 +79,7 @@ impl EngineProcess {
         let registered: &'static RegisteredExtensions = Box::leak(Box::new(registered));
 
         super::install(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
+        #[cfg(unix)]
         fork::wire_entry();
 
         Ok(Self {
@@ -89,6 +96,7 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::ForkBootAlreadySet`] on a second call and
     /// [`EngineProcessError::AutoloadPath`] when the path cannot be made absolute or
     /// is longer than 4096 bytes.
+    #[cfg(unix)]
     pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
         let autoload = std::path::absolute(&boot.autoload)
             .map_err(|error| EngineProcessError::AutoloadPath(error.to_string()))?;
@@ -119,7 +127,7 @@ impl EngineProcess {
     }
 
     /// Registers the set's native functions with `config`, starts the engine, and
-    /// then ignores `SIGPIPE` process-wide.
+    /// then, on Unix, ignores `SIGPIPE` process-wide.
     ///
     /// The caller chooses the SAPI name: `cli` for a command, `embed` for a worker.
     ///
@@ -130,6 +138,7 @@ impl EngineProcess {
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
         configure_engine(config, self.registered).map_err(EngineProcessError::Engine)?;
         RiphtSapi::start().map_err(EngineProcessError::Engine)?;
+        #[cfg(unix)]
         ignore_sigpipe();
 
         Ok(())
@@ -153,6 +162,7 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::SignalsObserved`] on a second call and
     /// [`EngineProcessError::Signals`] when the self-pipe, the watcher thread, or
     /// a handler cannot be set up.
+    #[cfg(unix)]
     pub fn observe_signals(&self) -> Result<SignalWatch, EngineProcessError> {
         signals::observe().map_err(|error| match error {
             ObserveError::AlreadyObserved => EngineProcessError::SignalsObserved,
@@ -176,7 +186,10 @@ impl EngineProcess {
         self.finished = true;
 
         super::reset();
+        #[cfg(unix)]
         duplex::join_handlers(grace);
+        #[cfg(not(unix))]
+        let _ = grace;
     }
 }
 
@@ -193,11 +206,13 @@ impl Drop for EngineProcess {
 ///
 /// The path is host policy. It is never discovered by walking directories, and a
 /// relative path is made absolute against the working directory when it is set.
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct ForkBoot {
     autoload: PathBuf,
 }
 
+#[cfg(unix)]
 impl ForkBoot {
     /// A fork boot that requires `path`.
     pub fn autoload(path: impl Into<PathBuf>) -> Self {
@@ -275,6 +290,7 @@ pub(crate) fn configure_engine(
 
 /// Ignores `SIGPIPE` process-wide, so a closed reader of a std-stream handle never
 /// kills the process. Runs after `Engine::start`, whose bring-up may reset it.
+#[cfg(unix)]
 pub(crate) fn ignore_sigpipe() {
     // SAFETY: `signal` only sets this process's disposition for SIGPIPE; it touches
     // no Rust memory, and SIG_IGN installs no handler that could run Rust code.

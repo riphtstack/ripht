@@ -10,15 +10,15 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ripht::advanced::extension::EngineProcess;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use ripht::advanced::extension::{EngineProcess, FingerprintSecret, exit_by_signal};
+use ripht::advanced::extension::{FingerprintSecret, exit_by_signal};
 use serde::Serialize;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod composer;
 #[cfg(all(feature = "console", any(target_os = "macos", target_os = "linux")))]
 mod console;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod host_commands;
@@ -301,9 +301,28 @@ fn main() -> ExitCode {
     code
 }
 
+/// Enters the engine process with the floor, runs the command, then drops the
+/// process, closing every floor handle PHP left open before the exit code is
+/// returned.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn main() -> ExitCode {
-    exit_code(run(Cli::parse()))
+    let process = match engine::engine_extensions()
+        .map_err(Box::<dyn Error>::from)
+        .and_then(|registered| EngineProcess::enter(registered).map_err(Box::from))
+    {
+        Ok(process) => process,
+        Err(error) => {
+            eprintln!("error: {error}");
+
+            return ExitCode::from(1);
+        }
+    };
+
+    let code = exit_code(run(Cli::parse(), &process));
+
+    drop(process);
+
+    code
 }
 
 /// Serves requests as a runtime bundle's worker, the half of `ripht serve` and
@@ -364,9 +383,9 @@ fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn run(cli: Cli) -> Result<ExitCode, Box<dyn Error>> {
+fn run(cli: Cli, process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
     match cli.command {
-        CommandKind::Run(args) => run::execute(args, cli.config.as_deref()),
+        CommandKind::Run(args) => run::execute(args, cli.config.as_deref(), process),
         CommandKind::Serve(_) => Err(unsupported_command(false, "serve")),
         CommandKind::Runtime(args) => Err(unsupported_command(args.json, args.label())),
         CommandKind::Ext(args) => Err(match args.command {
@@ -520,6 +539,10 @@ mod tests {
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     #[test]
     fn host_commands_refuse_instead_of_running() {
+        let process =
+            EngineProcess::enter(engine::engine_extensions().expect("the engine extensions build"))
+                .expect("this test enters the engine process once");
+
         for (argv, label) in [
             (vec!["ripht", "serve"], "serve"),
             (vec!["ripht", "runtime"], "runtime"),
@@ -527,7 +550,7 @@ mod tests {
             (vec!["ripht", "ext", "check"], "ext.check"),
             (vec!["ripht", "doctor"], "doctor"),
         ] {
-            let error = run(Cli::try_parse_from(argv).unwrap()).unwrap_err();
+            let error = run(Cli::try_parse_from(argv).unwrap(), &process).unwrap_err();
 
             assert_eq!(error.to_string(), unsupported_platform(label).message);
         }

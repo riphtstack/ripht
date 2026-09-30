@@ -12,10 +12,7 @@ use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 use super::offload::OffloadRegistrations;
 #[cfg(feature = "native-functions")]
 use super::php::PhpRegistrations;
@@ -110,10 +107,7 @@ pub(super) struct Registrations {
         any(target_os = "linux", target_os = "macos")
     ))]
     duplex: DuplexRegistrations,
-    #[cfg(all(
-        feature = "native-functions",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(feature = "native-functions")]
     offload: OffloadRegistrations,
 }
 
@@ -165,20 +159,14 @@ impl RegisteredExtensions {
     }
 }
 
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 impl ExtensionRegistry<'_> {
     pub(super) fn offload_parts(&mut self) -> (&ExtensionName, &mut OffloadRegistrations) {
         (self.extension, &mut self.registrations.offload)
     }
 }
 
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 impl RegisteredExtensions {
     pub(super) fn offload_registrations(&self) -> &OffloadRegistrations {
         &self.registrations.offload
@@ -341,10 +329,11 @@ fn check_capability(
     let compiled = match capability {
         Capability::Host => cfg!(feature = "serve"),
         Capability::PhpNative => cfg!(feature = "native-functions"),
-        Capability::Duplex | Capability::Offload => cfg!(all(
+        Capability::Duplex => cfg!(all(
             feature = "native-functions",
             any(target_os = "linux", target_os = "macos")
         )),
+        Capability::Offload => cfg!(feature = "native-functions"),
         Capability::Commands | Capability::Build => {
             return Err(ExtensionError::UnsupportedCapability {
                 extension: extension.clone(),

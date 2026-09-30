@@ -2,14 +2,15 @@
 //!
 //! PHP's own counters (`memory_get_usage()` and its siblings) cover only the Zend
 //! heap. The resident set size covers the whole process: the Zend heap, the Rust
-//! host, loaded libraries, and every thread stack. It is read from the kernel
-//! with libc alone:
+//! host, loaded libraries, and every thread stack. It is read from the kernel:
 //!
 //! ```text
-//! Linux  rss   /proc/self/statm field 2 (resident pages) × sysconf(_SC_PAGESIZE)
-//!        peak  getrusage(RUSAGE_SELF).ru_maxrss, in KiB
-//! macOS  rss   proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size
-//!        peak  getrusage(RUSAGE_SELF).ru_maxrss, in bytes
+//! Linux    rss   /proc/self/statm field 2 (resident pages) × sysconf(_SC_PAGESIZE)
+//!          peak  getrusage(RUSAGE_SELF).ru_maxrss, in KiB
+//! macOS    rss   proc_pidinfo(PROC_PIDTASKINFO).pti_resident_size
+//!          peak  getrusage(RUSAGE_SELF).ru_maxrss, in bytes
+//! Windows  rss   K32GetProcessMemoryInfo(GetCurrentProcess()).WorkingSetSize
+//!          peak  the same call's PeakWorkingSetSize
 //! ```
 //!
 //! The kernel samples the two figures separately, so the peak is reported as at
@@ -17,6 +18,7 @@
 //! `rss_unavailable: <os error>`.
 
 use std::io;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::mem::MaybeUninit;
 
 use ripht_php_sapi::native::PhpValue;
@@ -116,7 +118,12 @@ fn resident_size() -> io::Result<u64> {
     Ok(info.pti_resident_size)
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn resident_size() -> io::Result<u64> {
+    Ok(process_memory_counters()?.WorkingSetSize as u64)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn resident_size() -> io::Result<u64> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
@@ -142,7 +149,39 @@ fn peak_resident_size() -> io::Result<u64> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn peak_resident_size() -> io::Result<u64> {
+    Ok(process_memory_counters()?.PeakWorkingSetSize as u64)
+}
+
+/// This process's memory counters, whose working set is its resident set.
+#[cfg(windows)]
+fn process_memory_counters()
+-> io::Result<windows_sys::Win32::System::ProcessStatus::PROCESS_MEMORY_COUNTERS> {
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const COUNTERS_SIZE: u32 = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: COUNTERS_SIZE,
+        ..PROCESS_MEMORY_COUNTERS::default()
+    };
+    // SAFETY: `counters` is one writable `PROCESS_MEMORY_COUNTERS` of exactly
+    // `COUNTERS_SIZE` bytes, the size passed as `cb`. `GetCurrentProcess` returns a
+    // pseudo-handle that needs no closing and is always valid for this process.
+    let status =
+        unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, COUNTERS_SIZE) };
+    if status == 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(counters)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn peak_resident_size() -> io::Result<u64> {
     Err(io::Error::from(io::ErrorKind::Unsupported))
 }
@@ -206,12 +245,9 @@ mod tests {
 
     #[test]
     fn a_failed_read_names_the_os_error() {
-        let reason = refusal(io::Error::from_raw_os_error(libc::EPERM));
+        let reason = refusal(io::Error::from_raw_os_error(1));
 
         assert!(reason.starts_with("rss_unavailable: "), "{reason}");
-        assert!(
-            reason.contains(&format!("os error {}", libc::EPERM)),
-            "{reason}"
-        );
+        assert!(reason.contains("os error 1"), "{reason}");
     }
 }

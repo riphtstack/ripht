@@ -1393,6 +1393,8 @@ dependencies = [
  "ripht-terminal",
  "serde",
  "sha2",
+ "socket2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1505,6 +1507,7 @@ version = "0.3.0-beta.1"
 dependencies = [
  "bindgen",
  "cc",
+ "dunce",
  "http",
  "libc",
  "memchr",

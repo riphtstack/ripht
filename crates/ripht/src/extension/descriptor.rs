@@ -161,7 +161,7 @@ pub enum Capability {
     /// `native-functions` feature on Linux or macOS).
     Duplex,
     /// Registers named offload jobs the worker's PHP can call (requires the
-    /// `native-functions` feature on Linux or macOS).
+    /// `native-functions` feature).
     Offload,
 }
 

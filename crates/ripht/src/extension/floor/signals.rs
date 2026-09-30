@@ -45,7 +45,7 @@ use libc::c_int;
 use ripht_host::process::events::ObservedSignal;
 
 use super::protocol::signal_name;
-use super::{duplex, reactor};
+use super::{duplex, reactor, sys};
 use crate::extension::descriptor::{
     Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion,
 };
@@ -590,7 +590,7 @@ fn stop_watching() {
 fn release(reset_wait: Duration, join: Duration) {
     let _ = reactor::reset_within(reset_wait, RESET_RETRY);
     let _ = duplex::join_handlers(join);
-    reactor::restore_std_flags();
+    sys::std_reset();
 }
 
 /// The forced exit: [`release`], one line on stderr, then the signal's default

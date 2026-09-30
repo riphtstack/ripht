@@ -10,10 +10,15 @@
 //! Ripht's other boundaries follow the same reified-value discipline: the worker
 //! protocol v7 handshake and the host facts.
 
+#[cfg(unix)]
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
+#[cfg(unix)]
 use ripht_host::process::capabilities::Event;
+#[cfg(unix)]
 use ripht_host::process::events::ObservedSignal;
 use ripht_php_sapi::native::PhpValue;
 
@@ -27,6 +32,7 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// The reified-value spec requires cross-process deadlines to be minted from a
 /// source that cannot move backward; `Instant` is that source. This
 /// is a display/ordering field, not a wall-clock timestamp.
+#[cfg(unix)]
 pub fn now_ns() -> i64 {
     static BASE: OnceLock<Instant> = OnceLock::new();
     let base = BASE.get_or_init(Instant::now);
@@ -49,6 +55,7 @@ pub fn clamp_timeout(requested: Option<i64>, remaining: Option<Duration>) -> Opt
 }
 
 /// The protocol's name for `signal`: `interrupt` or `terminate`.
+#[cfg(unix)]
 pub(crate) fn signal_name(signal: ObservedSignal) -> &'static str {
     match signal {
         ObservedSignal::Interrupt => "interrupt",
@@ -57,6 +64,7 @@ pub(crate) fn signal_name(signal: ObservedSignal) -> &'static str {
 }
 
 /// Projects one capability event to an inert PHP value.
+#[cfg(unix)]
 fn event_value(event: &Event) -> PhpValue {
     match event {
         Event::WorkReady { token } => PhpValue::assoc([
@@ -85,6 +93,7 @@ fn event_value(event: &Event) -> PhpValue {
 
 /// Projects the batch of events that woke the waiter into a versioned
 /// `EventBatch` value.
+#[cfg(unix)]
 pub fn batch_value(events: &[Event]) -> PhpValue {
     PhpValue::assoc([
         ("protocol", PhpValue::from(PROTOCOL_VERSION)),
@@ -106,9 +115,56 @@ pub fn refused_value(reason: &str) -> PhpValue {
     ])
 }
 
+/// The refusal reason of a native whose mechanism this platform does not provide.
+#[cfg(any(windows, test))]
+pub(crate) const UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
+
+/// The refusal reason `Native\Duplex::tryOpen` reads as an absent endpoint.
+#[cfg(any(windows, test))]
+pub(crate) const UNKNOWN_ENDPOINT: &str = "unknown_endpoint";
+
+/// The answer of a native whose mechanism this platform does not provide.
+#[cfg(any(windows, test))]
+pub(crate) fn unsupported_platform() -> PhpValue {
+    refused_value(UNSUPPORTED_PLATFORM)
+}
+
 /// A `{ok, ...}` value for the non-wait natives (`watch`/`notify`/…).
 pub fn ok_value(pairs: impl IntoIterator<Item = (&'static str, PhpValue)>) -> PhpValue {
     let mut fields = vec![("ok", PhpValue::from(true))];
     fields.extend(pairs);
     PhpValue::assoc(fields)
+}
+
+#[cfg(test)]
+mod tests {
+    use ripht_php_sapi::native::PhpValue;
+
+    use super::{UNKNOWN_ENDPOINT, refused_value, unsupported_platform};
+
+    fn refusal(reason: &str) -> PhpValue {
+        PhpValue::assoc([
+            ("protocol", PhpValue::from(1_i64)),
+            ("kind", PhpValue::from("refused")),
+            ("reason", PhpValue::from(reason)),
+        ])
+    }
+
+    /// A native whose mechanism the platform lacks answers with a refusal value,
+    /// never a throw: the same shape every other refusal has.
+    #[test]
+    fn an_unsupported_platform_answers_with_the_refusal_value() {
+        assert_eq!(unsupported_platform(), refusal("unsupported_platform"));
+        assert_eq!(
+            unsupported_platform(),
+            refused_value("unsupported_platform")
+        );
+    }
+
+    /// `Native\Duplex::tryOpen` reads exactly this reason as an absent endpoint.
+    #[test]
+    fn an_absent_endpoint_is_refused_unknown_endpoint() {
+        assert_eq!(UNKNOWN_ENDPOINT, "unknown_endpoint");
+        assert_eq!(refused_value(UNKNOWN_ENDPOINT), refusal("unknown_endpoint"));
+    }
 }

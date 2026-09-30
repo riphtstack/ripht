@@ -43,19 +43,13 @@ mod set;
 ))]
 pub(crate) mod duplex;
 pub(crate) mod fingerprint;
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 pub(crate) mod floor;
 #[cfg(feature = "serve")]
 pub(crate) mod host;
 #[cfg(all(feature = "serve", feature = "native-functions"))]
 pub(crate) mod host_control;
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 pub(crate) mod offload;
 #[cfg(feature = "native-functions")]
 pub(crate) mod php;

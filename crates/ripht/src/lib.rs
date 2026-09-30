@@ -326,9 +326,9 @@ pub mod advanced {
 
     /// Capability registries handed to extensions while they register.
     ///
-    /// Holds the registry handles (`HostRegistry`, `PhpRegistry`, and on Linux
-    /// and macOS `DuplexRegistry` with its `DuplexHandler` and `OffloadRegistry`
-    /// with its `OffloadJob`), the
+    /// Holds the registry handles (`HostRegistry`, `PhpRegistry`,
+    /// `OffloadRegistry` with its `OffloadJob`, and on Linux and macOS
+    /// `DuplexRegistry` with its `DuplexHandler`), the
     /// types extension routes and functions are written with (`MountPrefix`,
     /// `Router`, `routing`), the functions that give a consumer that owns its
     /// worker or its `ServerBuilder` what the registrations produced
@@ -379,6 +379,19 @@ pub mod advanced {
             any(target_os = "linux", target_os = "macos")
         ))]
         pub use crate::extension::floor::signal_subscriber;
+
+        /// The offload job registry handle and the job type it registers.
+        #[cfg(all(feature = "native-functions", windows))]
+        pub use crate::extension::offload::{OffloadJob, OffloadRegistry};
+
+        /// The PHP-runtime floor's native functions, the secret its operation
+        /// fingerprint is keyed with, and the engine process entry that wires
+        /// the floor's offload jobs and secret.
+        #[cfg(all(feature = "native-functions", windows))]
+        pub use crate::extension::floor::{
+            EngineProcess, EngineProcessError, FingerprintSecret, RuntimeFloorExtension,
+            SecretError,
+        };
 
         /// The validated route prefix a mount is served under, its error, and
         /// the prefix-and-router pair the host consumes.

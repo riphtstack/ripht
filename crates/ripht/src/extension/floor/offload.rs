@@ -37,20 +37,20 @@
 //! ignored, which is how a cancelled caller's result is discarded; `SO_NOSIGPIPE`
 //! on macOS (set by [`reactor::offload_pair`]) and `MSG_NOSIGNAL` on Linux keep that
 //! write from raising `SIGPIPE`. As an optimization a worker also skips a queued
-//! task whose caller already closed. It asks `poll` for `POLLIN` and reads
-//! `POLLHUP`: on macOS an AF_UNIX stream socket whose peer closed reports
-//! `POLLHUP` only when some event is requested — with `events = 0` `poll` reports
-//! nothing at all (measured).
+//! task whose caller already closed ([`sys::peer_closed`]). On Unix it asks `poll`
+//! for `POLLIN` and reads `POLLHUP`: on macOS an AF_UNIX stream socket whose peer
+//! closed reports `POLLHUP` only when some event is requested — with `events = 0`
+//! `poll` reports nothing at all (measured).
 
 use std::io;
 use std::num::NonZero;
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use super::reactor;
+use super::sys::{self, Owned};
 use crate::extension::offload::OffloadJob;
 
 /// The reply status of a job that returned `Ok`.
@@ -72,7 +72,7 @@ static TASKS: Mutex<Option<Receiver<Task>>> = Mutex::new(None);
 struct Task {
     job: OffloadJob,
     input: Vec<u8>,
-    reply: OwnedFd,
+    reply: Owned,
 }
 
 /// Queues `job` with a copy of `input` and returns the reactor handle PHP reads the
@@ -168,7 +168,7 @@ fn next_task() -> Option<Task> {
 
 /// Runs one task and writes its reply, unless its caller already closed.
 fn run(task: Task) {
-    if caller_closed(&task.reply) {
+    if sys::peer_closed(&task.reply) {
         return;
     }
 
@@ -187,44 +187,19 @@ fn run(task: Task) {
     };
 }
 
-/// Reports whether the caller's end of `reply` is closed.
-fn caller_closed(reply: &OwnedFd) -> bool {
-    let mut probe = libc::pollfd {
-        fd: reply.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    // SAFETY: `probe` is one valid `pollfd` naming a descriptor `reply` keeps open
-    // for the call, and a zero timeout never blocks.
-    let ready = unsafe { libc::poll(&raw mut probe, 1, 0) };
-
-    ready > 0 && probe.revents & libc::POLLHUP != 0
-}
-
-fn send_reply(reply: &OwnedFd, status: u8, body: &[u8]) -> io::Result<()> {
+fn send_reply(reply: &Owned, status: u8, body: &[u8]) -> io::Result<()> {
     send_all(reply, &[status])?;
     send_all(reply, body)
 }
 
 /// Sends every byte of `bytes` on the blocking socket `fd`, retrying an
 /// interrupted send.
-fn send_all(fd: &OwnedFd, mut bytes: &[u8]) -> io::Result<()> {
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL;
-    #[cfg(not(target_os = "linux"))]
-    let flags = 0;
-
+fn send_all(fd: &Owned, mut bytes: &[u8]) -> io::Result<()> {
     while !bytes.is_empty() {
-        // SAFETY: `fd` is open for the call and `bytes` is a valid slice of its length.
-        let sent = unsafe { libc::send(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), flags) };
-
-        match usize::try_from(sent) {
+        match sys::send(fd, bytes, false) {
             Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
             Ok(sent) => bytes = &bytes[sent..],
-            Err(_) => {
-                let error = io::Error::last_os_error();
-
+            Err(error) => {
                 if error.kind() != io::ErrorKind::Interrupted {
                     return Err(error);
                 }
@@ -235,7 +210,7 @@ fn send_all(fd: &OwnedFd, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::Read;
     use std::os::fd::OwnedFd;

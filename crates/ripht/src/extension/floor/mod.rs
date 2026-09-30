@@ -16,6 +16,7 @@
 //! fork       ripht_process_run's spawn and the child's boot
 //! signals    SIGINT/SIGTERM handler, watcher, forced exit, "signals" endpoint
 //! process    EngineProcess: the entry that wires all of the above
+//! sys        the platform seam every socket and descriptor call goes through
 //! ```
 //!
 //! Every native answers with a value. A failure is a refusal value such as
@@ -23,10 +24,14 @@
 //! `unknown_job`, or `fork_entry_unwired`; nothing throws across the boundary and
 //! no panic unwinds into PHP.
 //!
-//! The floor exists on Linux and macOS only, where the process-event layer it
-//! builds on exists.
+//! `fork`, `signals`, and `duplex` exist on Unix only, where the process-event
+//! layer they build on exists. Elsewhere the same 25 natives register:
+//! `ripht_process_run` and the six `ripht_reactor_*` natives refuse
+//! `unsupported_platform`, and `ripht_duplex_open` refuses `unknown_endpoint`.
 
+#[cfg(unix)]
 mod duplex;
+#[cfg(unix)]
 mod fork;
 mod mac;
 mod memory;
@@ -35,10 +40,15 @@ mod offload;
 mod process;
 mod protocol;
 mod reactor;
+#[cfg(unix)]
 mod signals;
+mod sys;
 
 pub use mac::{FingerprintSecret, SecretError};
-pub use process::{EngineProcess, EngineProcessError, ForkBoot};
+#[cfg(unix)]
+pub use process::ForkBoot;
+pub use process::{EngineProcess, EngineProcessError};
+#[cfg(unix)]
 pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal, signal_subscriber};
 
 use std::sync::OnceLock;
@@ -112,8 +122,30 @@ impl EngineExtension for RuntimeFloorExtension {
 /// Spawns the child behind `ripht_process_run`, returning its parent-end handle and
 /// pid, or a refusal reason: `fork_entry_unwired` until [`EngineProcess::enter`] ran
 /// and `fork_boot_unavailable` until [`EngineProcess::fork_boot`] was set.
+#[cfg(unix)]
 pub(crate) fn process_run() -> Result<(u64, i64), String> {
     fork::spawn_child()
+}
+
+/// Refuses `ripht_process_run` with `unsupported_platform`: this platform has no
+/// fork child.
+#[cfg(windows)]
+pub(crate) fn process_run() -> Result<(u64, i64), String> {
+    Err(protocol::UNSUPPORTED_PLATFORM.to_string())
+}
+
+/// Opens the registered duplex endpoint `endpoint` behind `ripht_duplex_open`,
+/// returning its handle or a refusal reason.
+#[cfg(unix)]
+pub(crate) fn duplex_open(endpoint: &str) -> Result<u64, String> {
+    duplex::open(endpoint)
+}
+
+/// Refuses `ripht_duplex_open` with `unknown_endpoint`, which PHP reads as an
+/// endpoint that is not registered: this platform has no duplex endpoints.
+#[cfg(windows)]
+pub(crate) fn duplex_open(_endpoint: &str) -> Result<u64, String> {
+    Err(protocol::UNKNOWN_ENDPOINT.to_string())
 }
 
 /// Ends the request-scoped floor state: wakes any thread parked in the reactor's
@@ -146,6 +178,7 @@ mod tests {
     use super::{RuntimeFloorExtension, process_run, reset, test_globals};
     use crate::extension::{EngineExtension, ExtensionSet};
 
+    #[cfg(unix)]
     #[test]
     fn process_run_refuses_until_the_entry_is_wired() {
         assert_eq!(process_run(), Err("fork_entry_unwired".to_string()));

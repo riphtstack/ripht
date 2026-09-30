@@ -27,7 +27,7 @@ extension = []
 serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:ripht-php-worker", "dep:serde"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2"]
+native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:windows-sys"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
@@ -45,15 +45,28 @@ serde = { workspace = true, features = ["derive"], optional = true }
 getrandom = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
+polling = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 
-# The PHP-runtime floor (fd reactor, fork, duplex) exists only where the worker's
+# The PHP-runtime floor's fork, signals, and duplex exist only where the worker's
 # process-event layer does: Linux and macOS.
 # `run` uses `libc` for its standard-output writer on the same targets.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = { workspace = true, optional = true }
 nix = { workspace = true, optional = true, features = ["net", "socket"] }
-polling = { workspace = true, optional = true }
+
+# The PHP-runtime floor's socket, standard-stream, and process-memory calls on Windows.
+[target.'cfg(windows)'.dependencies]
+socket2 = { workspace = true, optional = true }
+windows-sys = { workspace = true, optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 # Runtime generations are built by static-php-cli on macOS and Linux only; the
 # `build`, `serve`, and `runtime-bundle` features refuse to compile anywhere else.

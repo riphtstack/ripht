@@ -14,7 +14,8 @@ use ripht::Engine;
 use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
+use ripht::advanced::extension::ForkBoot;
+use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::command::CommandAction;
 use ripht::command::{self, Command, CommandStartup, IniSelection};
@@ -38,7 +39,7 @@ pub(super) struct RunArgs {
 pub(super) fn execute(
     args: RunArgs,
     config_file: Option<&Path>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))] process: &EngineProcess,
+    process: &EngineProcess,
 ) -> Result<ExitCode, Box<dyn Error>> {
     if config_file.is_some() {
         return Err(io::Error::new(
@@ -65,8 +66,8 @@ pub(super) fn execute(
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        Engine::configure(startup)?;
-        Engine::start()?;
+        process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
+        process.start(startup)?;
     }
 
     if let Some(trace) = trace {

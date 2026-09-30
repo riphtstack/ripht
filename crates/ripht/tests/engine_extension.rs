@@ -522,11 +522,8 @@ fn an_uncompiled_duplex_capability_registers_nothing() {
     assert_eq!(registrations, 0);
 }
 
-/// `Offload` needs what `Duplex` needs: `native-functions` on Linux or macOS.
-#[cfg(not(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-)))]
+/// `Offload` needs `native-functions`.
+#[cfg(not(feature = "native-functions"))]
 #[test]
 fn refuses_offload_when_it_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Offload)]);

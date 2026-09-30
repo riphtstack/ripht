@@ -48,23 +48,25 @@
 
 use std::ffi::{CStr, c_void};
 use std::hint::black_box;
-use std::os::fd::{AsRawFd, OwnedFd};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(unix)]
 use ripht_host::process::ProcessIdentity;
+#[cfg(unix)]
 use ripht_host::process::capabilities;
+#[cfg(unix)]
 use ripht_host::process::events::WakeStatus;
 use ripht_php_sapi::native::{
     self, ArgInfo, Call, Function, Handler, NativeType, PhpValue, ReturnValue,
 };
 
-use super::duplex;
 use super::mac::{self, VerifyOutcome};
 use super::memory;
 use super::offload;
 use super::protocol;
 use super::reactor;
+use super::sys::{self, Owned};
 
 /// The functions the floor registers, in CONTRACT.md order. All data is
 /// `'static`, as PHP retains the name and arginfo pointers for the life of the
@@ -420,6 +422,7 @@ unsafe extern "C" fn zif_reactor_close(execute_data: *mut c_void, return_value: 
     };
 }
 
+#[cfg(unix)]
 fn reactor_wait(waiter: &str, timeout: Option<i64>) -> PhpValue {
     match capabilities::wait(waiter, timeout) {
         Ok(events) => protocol::batch_value(&events),
@@ -427,6 +430,12 @@ fn reactor_wait(waiter: &str, timeout: Option<i64>) -> PhpValue {
     }
 }
 
+#[cfg(windows)]
+fn reactor_wait(_waiter: &str, _timeout: Option<i64>) -> PhpValue {
+    protocol::unsupported_platform()
+}
+
+#[cfg(unix)]
 fn reactor_watch(waiter: &str, raw_pid: i64) -> PhpValue {
     let Ok(pid) = u32::try_from(raw_pid) else {
         return protocol::refused_value("bad_pid");
@@ -442,6 +451,12 @@ fn reactor_watch(waiter: &str, raw_pid: i64) -> PhpValue {
     }
 }
 
+#[cfg(windows)]
+fn reactor_watch(_waiter: &str, _raw_pid: i64) -> PhpValue {
+    protocol::unsupported_platform()
+}
+
+#[cfg(unix)]
 fn reactor_unwatch(waiter: &str, token: &str) -> PhpValue {
     match capabilities::unwatch(waiter, token) {
         Ok(()) => protocol::ok_value([]),
@@ -449,8 +464,14 @@ fn reactor_unwatch(waiter: &str, token: &str) -> PhpValue {
     }
 }
 
+#[cfg(windows)]
+fn reactor_unwatch(_waiter: &str, _token: &str) -> PhpValue {
+    protocol::unsupported_platform()
+}
+
 /// A sender is not a waiter: the capability layer lets any serialized carrier
 /// notify through one.
+#[cfg(unix)]
 fn reactor_notify(sender: &str) -> PhpValue {
     match capabilities::notify(sender) {
         Ok(status) => protocol::ok_value([(
@@ -464,6 +485,12 @@ fn reactor_notify(sender: &str) -> PhpValue {
     }
 }
 
+#[cfg(windows)]
+fn reactor_notify(_sender: &str) -> PhpValue {
+    protocol::unsupported_platform()
+}
+
+#[cfg(unix)]
 fn reactor_consume_work(waiter: &str, token: &str) -> PhpValue {
     match capabilities::consume_work(waiter, token) {
         Ok(()) => protocol::ok_value([]),
@@ -471,11 +498,22 @@ fn reactor_consume_work(waiter: &str, token: &str) -> PhpValue {
     }
 }
 
+#[cfg(windows)]
+fn reactor_consume_work(_waiter: &str, _token: &str) -> PhpValue {
+    protocol::unsupported_platform()
+}
+
+#[cfg(unix)]
 fn reactor_close(handle: &str) -> PhpValue {
     match capabilities::close(handle) {
         Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
+}
+
+#[cfg(windows)]
+fn reactor_close(_handle: &str) -> PhpValue {
+    protocol::unsupported_platform()
 }
 
 /// Reads an optional integer argument at 1-based position `n`: absent or PHP
@@ -779,10 +817,10 @@ unsafe extern "C" fn zif_offload_thread(execute_data: *mut c_void, return_value:
 /// Spawns the detached offload worker: it runs `units` iterations of a pure-Rust
 /// busy loop OFF the carrier thread, then signals completion with one byte on
 /// `write_fd`. Kept a free function — not a closure nested in the handler's
-/// `unsafe { native::invoke(..) }` — so the raw send owns the smallest possible
+/// `unsafe { native::invoke(..) }` — so the thread body stays outside that
 /// `unsafe` scope. The worker never enters the PHP engine, so occupancy is
 /// untouched.
-fn spawn_offload(units: u64, write_fd: OwnedFd) {
+fn spawn_offload(units: u64, write_fd: Owned) {
     thread::spawn(move || {
         let mut acc = 0_u64;
         for i in 0..units {
@@ -790,18 +828,10 @@ fn spawn_offload(units: u64, write_fd: OwnedFd) {
         }
         black_box(acc);
 
-        // Signal completion with one byte. `send` (not `write`) so `MSG_NOSIGNAL`
-        // can suppress SIGPIPE on Linux if PHP already closed the read side; macOS
-        // relies on `SO_NOSIGPIPE`, set on the offload socketpair at creation (see
-        // reactor::offload_pair).
-        let byte = [1_u8];
-        #[cfg(target_os = "linux")]
-        let flags = libc::MSG_NOSIGNAL;
-        #[cfg(not(target_os = "linux"))]
-        let flags = 0;
-        // SAFETY: `write_fd` is an owned, valid fd for this thread; 1 byte.
-        let sent = unsafe { libc::send(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1, flags) };
-        // A negative return is a closed peer (EPIPE) — harmless: dropping `write_fd`
+        // Signal completion with one byte, as a socket send, so SIGPIPE stays
+        // suppressed if PHP already closed the read side (see `sys::send`).
+        let sent = sys::send(&write_fd, &[1_u8], false);
+        // An error is a closed peer (EPIPE) — harmless: dropping `write_fd`
         // below still delivers EOF/readable to the reactor.
         let _ = sent;
     });
@@ -879,7 +909,8 @@ unsafe extern "C" fn zif_net_connect_result(
 /// and the parent-end handle. Takes no arguments: the payload (autoload path,
 /// comproot class, config snapshot, and the projected wires) is PHP-built and travels
 /// over the socket, never argv/env. Refuses `fork_entry_unwired` until the engine
-/// entry has wired the fork.
+/// entry has wired the fork, and `unsupported_platform` where there is no fork
+/// child.
 unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *mut ReturnValue) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
@@ -901,7 +932,8 @@ unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *m
 }
 
 /// `ripht_duplex_open(string $endpoint): array` → `{ok: true, handle: int}` or a
-/// refusal VALUE (`unknown_endpoint`, or a socketpair reason).
+/// refusal VALUE (`unknown_endpoint`, or a socketpair reason). A platform without
+/// duplex endpoints refuses every name `unknown_endpoint`.
 ///
 /// Mints a socketpair, registers the PHP end as an opaque reactor handle, and hands the
 /// other end to the NAMED endpoint's handler on a detached OS thread. The endpoint
@@ -917,7 +949,7 @@ unsafe extern "C" fn zif_duplex_open(execute_data: *mut c_void, return_value: *m
             |call| {
                 let endpoint = call.arg_value(1)?.string()?;
 
-                Ok(match duplex::open(endpoint) {
+                Ok(match super::duplex_open(endpoint) {
                     Ok(handle) => protocol::ok_value([("handle", PhpValue::from(handle as i64))]),
                     Err(reason) => protocol::refused_value(&reason),
                 })
@@ -1028,21 +1060,31 @@ unsafe extern "C" fn zif_offload_call(execute_data: *mut c_void, return_value: *
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
+    #[cfg(unix)]
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::thread;
 
+    #[cfg(unix)]
     use ripht_host::process::capabilities::{self, CapabilityScope};
+    #[cfg(unix)]
     use ripht_host::process::events::ProcessEventOptions;
+    #[cfg(unix)]
     use ripht_php_sapi::native::PhpValue;
 
+    use super::FUNCTIONS;
+    #[cfg(unix)]
     use super::{
-        FUNCTIONS, reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch,
-        reactor_wait, reactor_watch,
+        reactor_close, reactor_consume_work, reactor_notify, reactor_unwatch, reactor_wait,
+        reactor_watch,
     };
+    #[cfg(unix)]
     use crate::extension::floor::protocol;
+    #[cfg(unix)]
     use crate::extension::floor::test_globals;
 
     /// Every refusal code the capability layer can answer a foreign token with.
+    #[cfg(unix)]
     const REFUSALS: [&str; 7] = [
         "wrong_thread",
         "stale_handle",
@@ -1054,6 +1096,7 @@ mod tests {
     ];
 
     /// Names the refusal `answer` carries, or `answered` when it is not a refusal.
+    #[cfg(unix)]
     fn refusal_of(answer: &PhpValue) -> &'static str {
         REFUSALS
             .into_iter()
@@ -1063,6 +1106,7 @@ mod tests {
 
     /// Every reactor native that takes a waiter (plus `notify`, handed the waiter in
     /// a sender's place), called on the current thread, as `name=refusal` lines.
+    #[cfg(unix)]
     fn every_reactor_native(waiter: &str) -> String {
         let pid = i64::from(std::process::id());
         let answers = [
@@ -1084,6 +1128,7 @@ mod tests {
     /// claims the receiver into a waiter, proves the waiter live on A, then thread B
     /// names it with no scope, and — once A's scope is gone, since the layer allows
     /// one scope per process — under a scope of its own.
+    #[cfg(unix)]
     fn off_thread_report(scope: CapabilityScope, receiver: &str) -> String {
         let waiter = match capabilities::after_fork(receiver, ProcessEventOptions::default()) {
             Ok(waiter) => waiter,
@@ -1119,6 +1164,7 @@ mod tests {
     /// (after a fork, the only way the layer mints one), then named from thread B
     /// both without a capability scope and under B's own scope: every call is a
     /// refusal, never a success.
+    #[cfg(unix)]
     #[test]
     fn a_waiter_used_off_its_creating_thread_refuses() {
         let _globals = test_globals();

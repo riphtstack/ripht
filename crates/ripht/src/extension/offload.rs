@@ -17,9 +17,8 @@
 //!
 //! Jobs are registered while the set builds, before any PHP runs, and the built
 //! set is immutable, so the job table is fixed for the life of the process that
-//! built it. The registry exists only on Linux and macOS, where the worker's
-//! fd reactor exists; elsewhere an `Offload` declaration is
-//! [`ExtensionError::CapabilityNotCompiled`].
+//! built it. The registry exists with the `native-functions` feature; without
+//! it an `Offload` declaration is [`ExtensionError::CapabilityNotCompiled`].
 
 use std::collections::BTreeMap;
 use std::fmt;

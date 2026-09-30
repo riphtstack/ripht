@@ -17,15 +17,21 @@
 //!   to, the process environment.
 //!
 //! The secret is either [`FingerprintSecret::ephemeral`] (32 random bytes minted at
-//! boot, the default) or [`FingerprintSecret::from_key_file`] (a private key file).
+//! boot, the default) or, on Unix, `FingerprintSecret::from_key_file` (a private
+//! key file).
 //!
 //! Injectivity of the MAC input is PHP's job (a single typed `json_encode` over the
 //! recursively key-sorted body); this module MACs the exact bytes it is handed.
 
 use std::fmt;
+#[cfg(unix)]
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
+#[cfg(unix)]
+use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -46,6 +52,7 @@ const EPHEMERAL_LENGTH: usize = 32;
 /// The longest key a fork child receives: SHA-256's block size. HMAC hashes any
 /// longer key down to its 32-byte digest before use (RFC 2104 §2), so a longer
 /// installed secret crosses as that digest and MACs identically.
+#[cfg(unix)]
 pub(crate) const MAX_TRANSFER_LENGTH: usize = 64;
 
 /// The secret the process's natives mint and verify with, set once.
@@ -95,6 +102,9 @@ impl FingerprintSecret {
     /// [`SecretError::Permissive`] when its group or other permission bits are set,
     /// [`SecretError::Length`] when it holds fewer than 16 or more than 1024 bytes,
     /// and [`SecretError::Read`] when it cannot be opened or read.
+    ///
+    /// Unix only: the Windows key-file check (ACLs) comes later.
+    #[cfg(unix)]
     pub fn from_key_file(path: &Path) -> Result<Option<Self>, SecretError> {
         let file = match File::open(path) {
             Ok(file) => file,
@@ -128,6 +138,7 @@ impl FingerprintSecret {
     }
 
     /// Wraps the key bytes a fork child received from its parent's preamble.
+    #[cfg(unix)]
     pub(crate) fn from_transferred(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
@@ -135,6 +146,7 @@ impl FingerprintSecret {
     /// The key a fork child is sent: the bytes themselves when they fit in
     /// [`MAX_TRANSFER_LENGTH`], otherwise their SHA-256 digest, which HMAC-SHA256
     /// treats as the same key.
+    #[cfg(unix)]
     fn transfer_key(&self) -> Vec<u8> {
         if self.bytes.len() <= MAX_TRANSFER_LENGTH {
             return self.bytes.clone();
@@ -229,6 +241,7 @@ pub enum VerifyOutcome {
 
 /// The installed secret as the key a fork child is sent, or `None` when no secret
 /// is installed. At most [`MAX_TRANSFER_LENGTH`] bytes.
+#[cfg(unix)]
 pub(crate) fn transfer_key() -> Option<Vec<u8>> {
     INSTALLED.get().map(FingerprintSecret::transfer_key)
 }
@@ -284,7 +297,9 @@ pub fn verify(body: &[u8], fp: &str) -> VerifyOutcome {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -387,6 +402,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_short_secret_transfers_verbatim() {
         let secret = FingerprintSecret::from_transferred(KEY.to_vec());
@@ -397,6 +413,7 @@ mod tests {
     /// A key longer than the block size crosses as its digest, and the digest MACs
     /// exactly as the long key does, so a wire minted in the parent verifies in the
     /// child.
+    #[cfg(unix)]
     #[test]
     fn a_long_secret_transfers_as_an_equivalent_digest() {
         let long = vec![7_u8; MAX_KEY_FILE_LENGTH];
@@ -410,6 +427,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     fn key_file(dir: &tempfile::TempDir, bytes: &[u8], mode: u32) -> std::path::PathBuf {
         let path = dir.path().join("fingerprint.key");
 
@@ -419,6 +437,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     #[test]
     fn key_file_readable_by_group_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -430,6 +449,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_key_file_is_none() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -440,6 +460,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn private_key_file_is_read() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -451,6 +472,7 @@ mod tests {
         assert_eq!(secret.bytes, b"0123456789abcdef-key");
     }
 
+    #[cfg(unix)]
     #[test]
     fn key_file_outside_the_length_bounds_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -469,6 +491,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn key_path_that_is_a_directory_is_refused() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -479,6 +502,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[test]
     fn secret_debug_does_not_print_bytes() {
         let dir = tempfile::tempdir().expect("tempdir");
