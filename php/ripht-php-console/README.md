@@ -86,6 +86,34 @@ static function (Context $ctx, Console $console) use ($choices, $fetch): array {
 Keys go to the region that subscribed to events last (here the `MultiSelect`). `Region::close()` removes a
 region and hands focus back to the one before it.
 
+## A live view
+
+Panes side by side come from `Layout`, and styled text from `Text::markup()`. `batch()` sends each tick's
+changes as one frame:
+
+```php
+static function (Context $ctx, Console $console): void {
+    assert($console instanceof DuplexConsole);
+    $board = $console->region();
+    $status = $console->region();
+
+    foreach ([3, 1, 0] as $open) {
+        $console->batch(static function () use ($board, $status, $open): void {
+            $board->render(Layout::row([
+                Pane::grow(1, new Facts([['desk', Text::markup("[accent]orders[/] [muted]{$open} open[/]")]])),
+                Pane::fixed(24, new Facts([['queue', Text::markup($open > 0 ? '[warn]backed up[/]' : '[success]clear[/]')]])),
+            ], gap: 2));
+            $status->render(new Child(Text::markup("[strong]{$open}[/] tickets waiting")));
+        });
+        Time::sleep(0.5);
+    }
+}
+```
+
+The engine lays the panes out for the terminal and again on every resize. Markup roles
+(`accent`, `muted`, `success`, `warn`, `error`, `info`, `prompt`, `strong`, `plain`) are colored by the
+brand theme.
+
 Current limitations, with measurements, are in [`CONSOLE-SURFACE.md`](CONSOLE-SURFACE.md) §5.2.
 
 ## Setup

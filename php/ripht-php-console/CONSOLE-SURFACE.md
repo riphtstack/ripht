@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.8 (2026-09-29, both sides)
+# CONSOLE-SURFACE — v1.9 (2026-09-29, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -73,6 +73,11 @@ owner**. Changes after v1.0 are ratified by both sides.
 > windowed. **Regions** (§5.2): components running side by side draw into one composed frame, with keys going
 > to the focused region. **`Console::flush()`** (§5.2): a render is on its way before busy work starts.
 > **Emit economy** (§5.2): identical frames are never sent twice.
+
+> **v1.9 (2026-09-29, the CONSUMER foundations asks; boundary-approved plan, owner go):** **batching**
+> (§5.2): several region changes, one composed frame. **Wire v3** (§5.1, §10): styled **text spans**
+> with theme roles, and a **layout** element (panes in rows and columns, laid out in Rust by taffy). A
+> retained element tree with patches is scoped only (§10, "Retained tree"), not built.
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -242,6 +247,10 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 ~~Every body carries `"v":1`.~~ — superseded 2026-09-29 (v1.8): every body carries `"v":2`, and the table
 below shows v2. Each side refuses the other's version: a v1 config is `config_invalid` ("config.v must be
 2"), and PHP counts a v1 frame as malformed.
+~~every body carries `"v":2`~~ — superseded 2026-09-29 (v1.9): every body carries `"v":3`, with the same
+rule one version on. A v2 config is `config_invalid` ("config.v must be 3"). The PHP package and the binary
+hosting the `console` endpoint must be updated together. The bodies below are shown at v2; only `v`
+changed, and v3 adds the §10 spans and `layout` shapes.
 
 | Direction | Body | When |
 |---|---|---|
@@ -371,6 +380,11 @@ finally
   identical one, and clearing an empty region sends nothing. A prompt still renders after every event,
   but an event that leaves its view unchanged (a Down at the last item, a resize it ignores) costs one
   encode and no emit.
+- **[v1.9] `batch(callable(): T): T`** runs its callable and sends the frame the region changes inside it
+  make, once, when it returns. Inside, a render, clear or close only marks the frame changed. A nested
+  batch sends at its outermost end. When the callable throws, its changes are still sent before the
+  exception reaches the caller, so the terminal never lags the regions. A live view updating k regions
+  per tick sends one frame, not k. It is on `DuplexConsole` only; the `Console` interface is unchanged.
 - **Single terminal owner.** While a session is open, fd 1 and fd 2 are the handler's. Buffered PHP output
   is held as above. **fd-level writers are unsupported during a session**: `Std::out()`/`Std::err()`, direct
   `fwrite(STDERR)`, child processes, and engine warnings written straight to a descriptor. They bypass
@@ -464,6 +478,29 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   detail}` · `Listing` · `Child` · `Rule{status}` · `Message{tone,text,hint}`.
 - Supporting: `Tone` · `Level{Title,Section}` · `StatusEmphasis` · `Align{Start,End}` · `Column` ·
   `Text{text,muted}` · `RuleStatus`.
+- **[v1.9] Styled text spans.** A `Text` is `{text, muted}` or, when styled, `{spans: [{text, role}]}`.
+  `role` is one of `plain accent muted success info warn error prompt strong`, resolved by the theme as
+  `Tone` is, so no consumer names a color. On the Rust side, `Text.text` stays the whole string, and span
+  ends are byte offsets into it, so folding, column widths and layout measure the same string, styled or
+  not. PHP builds `Text::spans(list<Span>)`, or `Text::markup('[accent]desk[/] [muted]3 open[/]')`, which
+  parses once at build time: `[[` is a literal `[`, roles don't nest, and an unknown role, an unclosed
+  role or a stray `[/]` throws `ConsoleFault`. A string with no `[` is plain text and is never parsed.
+  **Scope:** spans ride on `Text`, so they cover facts values, table cells, listing items and child
+  lines. `Message`, `Heading`, `Status` and the widget labels stay plain strings.
+- **[v1.9] `layout{direction: row|column, gap, children: [{size: {grow: n} | {fixed: n}, element}]}`.**
+  - Panes side by side or stacked. A `grow` pane takes a share of the room left after the `fixed` panes;
+    a `fixed` pane is exactly n columns in a row, or n lines in a column. A column with a `grow` pane
+    fills the available height.
+  - The engine lays the panes out with taffy's flexbox solver and draws each element inside its box, so a
+    list in a short pane windows and text in a narrow one folds. A row's lines are cut or padded to each
+    box's width by display width, and a cut styled line ends in a reset.
+  - A resize lays the panes out again in the handler, with no round trip to PHP. Layouts nest; deeper
+    than 16 is refused as a value.
+  - PHP: `Layout::row/column(list<Pane>, gap)`, `Pane::grow(n, $element)`, `Pane::fixed(n, $element)`.
+- **[v1.9] Which exception a builder throws.** An argument a caller wrote wrong throws
+  `\InvalidArgumentException`: it's a bug in the call, such as a `Size`/`Pane` share or extent outside
+  0–65535. Content that fails to parse throws `ConsoleFault`, because it can come from data at run time
+  (`Text::markup()`), and `ConsoleFault` is the one type a console caller catches.
 - **`Tone` = the full semantic set: `Success · Error · Warn · Info · Muted · Prompt`** — so the engine owns
   every color and no consumer ever names a hex. This closes `Element`.
 - **[v1.3] Interactive-widget variants (engine-rendered from reified state):** `Spinner{message}` (~~`frame`~~ —
@@ -481,6 +518,18 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   re-emits; the engine renders each intent purely, owning the frame glyph set. Tiny per-frame payloads.~~
   — superseded 2026-09-29 (v1.8): the handler animates a spinner itself (§5.1), so PHP renders it once. A
   `Progress` is redrawn only when the work reports a new ratio.
+- **[v1.9] Retained tree (scoped, not built).** A Rust-kept element tree that PHP updates with
+  set/insert/remove/move patches by node id, so a changed value would cost a few bytes instead of a
+  frame. Before it can be built:
+  - The session's duplex coalesces latest-wins, so patches would need a lossless lane, or sequence
+    numbers with a resync to a full frame.
+  - Ids must be stable and scoped per region, with collisions refused as a value.
+  - A patch should re-lay out only the dirty subtree.
+  - It would be a wire v4 with its own section here.
+
+  The decision is to measure first: with `batch()` and frame dedupe, a multi-region tick is one encode
+  and one emit. It is built only if a measured live view shows frame encode or transfer to be the cost.
+
 **`Element` is a CLOSED, ratified vocabulary.** Consumers compose only from the ratified variant set;
 they never subclass `Element` — inventing a render primitive is mechanism, which is the lib's. If a
 consumer ever needs a primitive the set lacks, that is a ratified addition here, not a consumer extension.
@@ -535,3 +584,7 @@ round, with the renderer kept and `console` ~~off~~ **on** by default (owner rec
 regions and focus (the region API ruling, including close waking a parked reader), `Console::flush()` on
 ripht-php's `Duplex::flush`, and identical frames sent once (RE-5). The boundary review ruled on each
 before it was built; the phase commits went to its gate one by one.
+
+**v1.9 — 2026-09-29.** `batch()` (§5.2), styled text spans and the `layout` element on wire v3 (§5.1, §10),
+and the retained-tree scoping note. These answer the CONSUMER foundations asks. The boundary review approved
+the plan, and the owner gave the go; each part went to the boundary gate as it landed.
