@@ -241,12 +241,17 @@ $plainObject = new class ($secret) {
         public string $token,
     ) {}
 };
+$badName = new \stdClass();
+$badName->{"p\xfe"} = 1;
 $refusedConfigs = [
     'a closure' => ['token' => $secret, 'hook' => static fn (): string => 'hook'],
     'a closure nested in an array' => ['token' => $secret, 'deep' => ['hooks' => [static fn (): int => 1]]],
     'a plain object' => ['token' => $secret, 'object' => $plainObject],
     'INF' => ['token' => $secret, 'limit' => INF],
     'a stdClass holding a closure' => ['holder' => $closureHolder],
+    'a string that is not UTF-8' => ['token' => $secret, 'name' => "caf\xe9"],
+    'a key that is not UTF-8' => ['token' => $secret, "k\xff" => 1],
+    'a stdClass property name that is not UTF-8' => ['token' => $secret, 'holder' => $badName],
 ];
 foreach ($refusedConfigs as $label => $config) {
     $refused = $rootError(static fn (): AppEntry => new AppEntry("{$boot}/counted.php", config: $config));
@@ -270,6 +275,7 @@ $acceptedConfigs = [
     'a backed enum' => ['heat' => Heat::Hot],
     'a JsonSerializable of data' => ['origin' => new Point(1, 2)],
     'a stdClass of scalars' => ['conn' => $scalars],
+    'multibyte UTF-8 keys and values' => ['café' => 'naïve ✓ 日本', 'emoji' => '🚀'],
 ];
 foreach ($acceptedConfigs as $label => $config) {
     $built = $rootError(static fn (): AppEntry => new AppEntry("{$boot}/counted.php", config: $config));

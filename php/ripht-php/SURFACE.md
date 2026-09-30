@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.17
+# ripht-php SURFACE contract — v1.18
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -410,7 +410,8 @@ the honest home for running a PHP unit off the carrier:
 - <a id="wire-safe-return"></a>**A runProcess unit's RETURN must be wire-safe data** (v1.16). A value is wire-safe when, recursively,
   it is `null`, a `bool`, an `int`, a finite `float`, a `string`, a `BackedEnum` (crosses as its value),
   an `array` or `\stdClass` whose values are all wire-safe (a `\stdClass` crosses as an array), or a
-  `JsonSerializable` whose `jsonSerialize()` result is wire-safe (crosses as that result). Anything else —
+  `JsonSerializable` whose `jsonSerialize()` result is wire-safe (crosses as that result). Every string, array key and `\stdClass`
+  property name must be valid UTF-8 (v1.18): JSON carries text only. Anything else —
   a closure, generator, `WeakMap`, resource, pure enum, `INF`/`NAN`, any other object including a
   `Projectable` or a plain object with public properties, a `jsonSerialize()` that throws, or nesting past
   512 levels — settles as `HostFault('return_not_wire_safe')` on both paths, never as an empty or partial

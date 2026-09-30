@@ -39,6 +39,9 @@ final readonly class ReturnsSample implements Runnable
             'nested_serializable' => new Segment(new Point(1, 2), new Point(3, 4)),
             'stdclass_scalars' => (object) ['id' => 1, 'name' => 'one', 'ratio' => 0.5, 'on' => true, 'none' => null],
             'nested_arrays' => ['a' => [1, [2, [3, ['deep' => true]]]], 'b' => []],
+            'bad_utf8' => ['name' => "caf\xe9"],
+            'bad_utf8_key' => ["k\xff" => 1],
+            'multibyte' => ['café' => 'naïve ✓ 日本', 'emoji' => '🚀'],
             default => throw new \InvalidArgumentException("unknown sample: {$this->sample}"),
         };
     }

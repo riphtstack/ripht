@@ -78,6 +78,9 @@ $units = [
     'nested_serializable' => new ReturnsSample('nested_serializable'),
     'stdclass_scalars' => new ReturnsSample('stdclass_scalars'),
     'nested_arrays' => new ReturnsSample('nested_arrays'),
+    'bad_utf8' => new ReturnsSample('bad_utf8'),
+    'bad_utf8_key' => new ReturnsSample('bad_utf8_key'),
+    'multibyte' => new ReturnsSample('multibyte'),
     'threw' => new Boom('fidelity-boom'),
     'float_field' => new EchoesFloat(2.0),
     'negative_zero_field' => new EchoesFloat(-0.0),
@@ -137,6 +140,8 @@ $notWireSafe = [
     'stdclass_closure',
     'serializes_closure',
     'serialize_fails',
+    'bad_utf8',
+    'bad_utf8_key',
 ];
 $expected = [
     'float' => Completed::class,
@@ -148,6 +153,7 @@ $expected = [
     'float_field' => Completed::class,
     'negative_zero_field' => Completed::class,
     'nested_serializable' => Completed::class,
+    'multibyte' => Completed::class,
     'stdclass_scalars' => Completed::class,
     'nested_arrays' => Completed::class,
     ...array_fill_keys($notWireSafe, HostFault::class),
