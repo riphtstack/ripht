@@ -12,7 +12,9 @@ use sha2::{Digest, Sha256};
 
 mod support;
 
-use support::{install_generation, tempdir, write_bundle, write_variant_bundle};
+use support::{
+    install_generation, tempdir, write_bundle, write_swoole_free_bundle, write_variant_bundle,
+};
 
 fn replace_runtime_metadata(root: &Path, metadata: serde_json::Value) {
     let metadata = serde_json::to_string_pretty(&metadata).unwrap();
@@ -179,6 +181,35 @@ fn rejects_a_link_plan_without_boost_asm_swoole_context() {
     assert!(matches!(
         RuntimeBundle::load(temp.path()),
         Err(RuntimeBundleError::LinkPlanSourceMismatch {
+            field: "swoole_coroutine_context",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn loads_a_generation_without_swoole_and_without_a_coroutine_context() {
+    let temp = tempdir().unwrap();
+    write_swoole_free_bundle(temp.path());
+
+    let bundle = RuntimeBundle::load(temp.path()).unwrap();
+
+    assert!(bundle.metadata().extensions().is_empty());
+}
+
+#[test]
+fn rejects_a_coroutine_context_on_a_generation_without_swoole() {
+    let temp = tempdir().unwrap();
+    write_swoole_free_bundle(temp.path());
+    let path = temp.path().join("prefix/lib/ripht-link-plan.json");
+    let mut link_plan: serde_json::Value =
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    link_plan["source_inputs"]["swoole_coroutine_context"] = serde_json::json!("boost asm");
+    replace_link_plan(temp.path(), link_plan);
+
+    assert!(matches!(
+        RuntimeBundle::load(temp.path()),
+        Err(RuntimeBundleError::UnexpectedLinkPlanSource {
             field: "swoole_coroutine_context",
             ..
         })

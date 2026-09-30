@@ -15,9 +15,9 @@ use ripht_build::{
     RuntimeBuildLock, RuntimeGenerationId, RuntimeRecipe, RuntimeStore,
 };
 use ripht_runtime_manifest::{
-    BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests, RuntimeArtifacts,
-    RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata, RuntimeProvenance,
-    RuntimeSapi, RuntimeTargetTriple, ThreadModel,
+    BuiltExtension, BuiltExtensions, ExtensionInputs, ProviderPin, RuntimeArtifactDigests,
+    RuntimeArtifacts, RuntimeLicenseEntry, RuntimeLicenseManifest, RuntimeProfileMetadata,
+    RuntimeProvenance, RuntimeSapi, RuntimeTargetTriple, ThreadModel,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -94,6 +94,7 @@ pub fn metadata(
     build_lock_sha256: &str,
     link_plan_digest: &str,
     provider: &ProviderPin,
+    extensions: BuiltExtensions,
 ) -> RuntimeProfileMetadata {
     RuntimeProfileMetadata::new(
         "sha256:runtime",
@@ -102,7 +103,7 @@ pub fn metadata(
         RuntimeSapi::Embed,
         ThreadModel::Nts,
         RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap(),
-        BuiltExtensions::default(),
+        extensions,
         RuntimeArtifacts::new("prefix", "worker", "php").unwrap(),
         RuntimeArtifactDigests::new(
             "306c6ca7407560340797866e077e053627ad409277d1b9da58106fce4cf717cb",
@@ -210,7 +211,22 @@ pub fn static_php_archive() -> Vec<u8> {
     archive
 }
 
+/// A generation built with the swoole extension, whose link plan records the
+/// boost asm coroutine context.
 pub fn write_bundle(root: &Path) {
+    write_bundle_with_baseline(root, &["swoole"]);
+}
+
+/// A generation built without the swoole extension, whose link plan records no
+/// coroutine context.
+pub fn write_swoole_free_bundle(root: &Path) {
+    write_bundle_with_baseline(root, &[]);
+}
+
+/// A generation built with `baseline` as its requested extensions. The link
+/// plan records the boost asm coroutine context exactly when `baseline` names
+/// swoole, as the static runtime builder does.
+pub fn write_bundle_with_baseline(root: &Path, baseline: &[&str]) {
     fs::create_dir_all(root.join("prefix/include/php/main")).unwrap();
     fs::create_dir_all(root.join("prefix/include/php/Zend")).unwrap();
     fs::create_dir_all(root.join("prefix/lib")).unwrap();
@@ -229,7 +245,12 @@ pub fn write_bundle(root: &Path) {
     let archive = static_php_archive();
     fs::write(root.join("prefix/lib/libphp.a"), &archive).unwrap();
     let archive_digest = format!("{:x}", Sha256::digest(&archive));
-    let extensions = ExtensionInputs::new().resolve().unwrap();
+    let extensions = ExtensionInputs {
+        baseline: baseline.iter().map(|name| name.to_string()).collect(),
+        ..ExtensionInputs::new()
+    }
+    .resolve()
+    .unwrap();
     let runtime_target = RuntimeTargetTriple::new(compatible_runtime_target_triple()).unwrap();
     let recipe = RuntimeRecipe::builder("8.5.0", runtime_target.clone(), extensions)
         .sapi(BuildSapi::Embed)
@@ -243,9 +264,20 @@ pub fn write_bundle(root: &Path) {
         "1".repeat(64),
     )
     .unwrap();
-    let build_lock = RuntimeBuildLock::new(
+    let closure = BuiltExtensions::new(recipe.extensions().iter().map(|extension| {
+        BuiltExtension::builtin(
+            extension.name().clone(),
+            extension.sources().iter().copied(),
+            Some("8.5.0".to_string()),
+        )
+        .unwrap()
+    }))
+    .unwrap();
+    let swoole_coroutine_context = baseline.contains(&"swoole").then_some("boost asm");
+    let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
         &recipe,
         provider.clone(),
+        closure.clone(),
         vec![
             ResolvedArtifact::new(
                 "php",
@@ -283,14 +315,14 @@ pub fn write_bundle(root: &Path) {
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,
                 "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": "boost asm"
+                "swoole_coroutine_context": swoole_coroutine_context
             }
         })
         .to_string(),
     )
     .unwrap();
     let link_plan_digest = format!("{:x}", Sha256::digest(fs::read(link_plan_path).unwrap()));
-    let runtime = metadata(&build_lock_sha256, &link_plan_digest, &provider);
+    let runtime = metadata(&build_lock_sha256, &link_plan_digest, &provider, closure);
     let notice = b"PHP fixture license\n";
     let notice_name = "php_LICENSE.txt";
     let licenses = RuntimeLicenseManifest::new(

@@ -377,11 +377,37 @@ fn validate_link_plan_source(
         source.and_then(|source| source.staticphp_builder_sha256()),
         build_lock.provider().executable_sha256(),
     )?;
-    validate_link_plan_source_field(
-        "swoole_coroutine_context",
+    validate_swoole_coroutine_context(
         source.and_then(|source| source.swoole_coroutine_context()),
-        "boost asm",
+        metadata,
     )
+}
+
+/// A generation whose extension closure includes swoole requires the boost asm
+/// coroutine context; a generation built without swoole carries no coroutine
+/// context at all. The closure is the one the build lock already matched
+/// against the runtime profile.
+fn validate_swoole_coroutine_context(
+    actual: Option<&str>,
+    metadata: &RuntimeProfileMetadata,
+) -> Result<(), RuntimeBundleError> {
+    const FIELD: &str = "swoole_coroutine_context";
+
+    let includes_swoole = metadata
+        .extensions()
+        .iter()
+        .any(|extension| extension.name() == "swoole");
+    if includes_swoole {
+        return validate_link_plan_source_field(FIELD, actual, "boost asm");
+    }
+
+    match actual {
+        None => Ok(()),
+        Some(actual) => Err(RuntimeBundleError::UnexpectedLinkPlanSource {
+            field: FIELD,
+            actual: actual.to_string(),
+        }),
+    }
 }
 
 fn validate_link_plan_source_field(
@@ -767,6 +793,14 @@ pub enum RuntimeBundleError {
         /// Value declared by the link plan, if any.
         actual: Option<String>,
     },
+    /// A staged link plan declares a source field the runtime generation does
+    /// not have.
+    UnexpectedLinkPlanSource {
+        /// Link-plan source field that must be absent.
+        field: &'static str,
+        /// Value declared by the link plan.
+        actual: String,
+    },
     /// A required artifact is not a regular file.
     NotFile {
         /// Human-readable artifact label.
@@ -892,6 +926,10 @@ impl fmt::Display for RuntimeBundleError {
             } => write!(
                 formatter,
                 "link plan source {field} must be {expected:?}, found {actual:?}"
+            ),
+            Self::UnexpectedLinkPlanSource { field, actual } => write!(
+                formatter,
+                "link plan source {field} must be absent, found {actual:?}"
             ),
             Self::NotFile { label, path } => write!(
                 formatter,

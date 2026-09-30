@@ -192,7 +192,7 @@ pub fn write_runtime_bundle(root: &Path, worker_source: &Path) -> Result<String,
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": build_lock_sha256,
                 "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": "boost asm"
+                "swoole_coroutine_context": null
             }
         }))?,
     )?;

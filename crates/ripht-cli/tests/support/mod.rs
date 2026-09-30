@@ -394,6 +394,9 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
         .unwrap()
     }))
     .unwrap();
+    // The builder records the boost asm coroutine context exactly when the
+    // generation includes the swoole extension.
+    let swoole_coroutine_context = baseline.contains(&"swoole").then_some("boost asm");
     let build_lock = RuntimeBuildLock::new_with_resolved_extensions(
         &recipe,
         provider.clone(),
@@ -435,7 +438,7 @@ fn write_bundle_files(root: &Path, baseline: &[&str], worker: &[u8]) {
                 "patched_files_sha256": "3".repeat(64),
                 "build_lock_sha256": &build_lock_sha256,
                 "staticphp_builder_sha256": provider.executable_sha256(),
-                "swoole_coroutine_context": "boost asm"
+                "swoole_coroutine_context": swoole_coroutine_context
             }
         })
         .to_string(),
