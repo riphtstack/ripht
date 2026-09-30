@@ -13,4 +13,11 @@ namespace Ripht\Native;
  * exception for exactly that routing. Public, unlike the `Native\*` adapters: it escapes
  * {@see \Ripht\Duplex} and {@see \Ripht\Net}, so a consumer may catch it.
  */
-final class ReactorFault extends \RuntimeException {}
+final class ReactorFault extends \RuntimeException
+{
+    /** A native refused `$operation` with `$reason`. */
+    public static function refused(string $operation, string $reason): self
+    {
+        return new self("{$operation}: {$reason}");
+    }
+}

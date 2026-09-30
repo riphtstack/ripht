@@ -1,4 +1,4 @@
-//! The PHP-runtime floor: the 23 `ripht_*` natives a PHP runtime library runs on.
+//! The PHP-runtime floor: the 24 `ripht_*` natives a PHP runtime library runs on.
 //!
 //! [`RuntimeFloorExtension`] registers them through the ordinary extension
 //! registry, as [`Capability::PhpNative`] functions, so a binary opts in by adding
@@ -6,11 +6,12 @@
 //! fingerprint covers it like any other native extension.
 //!
 //! ```text
-//! natives    the 23 registered functions and their arginfo
+//! natives    the 24 registered functions and their arginfo
 //! reactor    process-global fd reactor behind opaque integer handles
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
 //! duplex     opens a registered duplex endpoint for PHP
+//! memory     process resident set size and its peak
 //! fork       ripht_process_run's spawn and the child's boot
 //! signals    SIGINT/SIGTERM handler, watcher, forced exit, "signals" endpoint
 //! process    EngineProcess: the entry that wires all of the above
@@ -27,6 +28,7 @@
 mod duplex;
 mod fork;
 mod mac;
+mod memory;
 mod natives;
 mod process;
 mod protocol;
@@ -58,6 +60,7 @@ use super::set::{EngineExtension, ExtensionRegistry};
 /// ripht_process_run     Rust-owned fork of a PHP child
 /// ripht_duplex_open     a registered duplex endpoint as a handle
 /// ripht_fingerprint_*   mint and verify an operation fingerprint
+/// ripht_process_memory  process resident set size and its peak
 /// ```
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RuntimeFloorExtension;

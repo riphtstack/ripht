@@ -94,3 +94,11 @@ function ripht_fingerprint_mint(string $canonical_body): array {}
  * @return array{ok: true}|array{protocol: int, kind: string, reason: string}
  */
 function ripht_fingerprint_verify(string $canonical_body, string $fp): array {}
+
+/**
+ * Process memory: the resident set size of the whole process and its peak, in bytes.
+ * Refuses `rss_unavailable: <os error>` when the kernel read fails.
+ *
+ * @return array{ok: true, rss: int, peak_rss: int}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_process_memory(): array {}

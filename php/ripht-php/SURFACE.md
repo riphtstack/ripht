@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.10
+# ripht-php SURFACE contract — v1.11
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -545,6 +545,22 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   `duplex_open: unknown_endpoint`, `inbound_overflow`, `duplex_finish_timeout`, `duplex_flush_timeout`,
   `duplex_closed`). Supervision maps it to a `HostFault` completion,
   never a unit-body `Threw`; a caller outside supervision may catch it.
+
+## Memory
+
+- `Ripht\Memory::snapshot(): Ripht\Memory\Snapshot` — one reading of the process's memory, in bytes.
+  `Snapshot` fields (`private(set)`): `heapUsed` (`memory_get_usage()`), `heapReserved`
+  (`memory_get_usage(true)`), `heapPeakUsed`, `heapPeakReserved` (the `memory_get_peak_usage()` pair),
+  and `?int rss`, `?int peakRss` — the resident set size of the whole process and its peak, from the
+  `ripht_process_memory` native (CONTRACT.md § process memory). `rss`/`peakRss` are null on a host
+  without that native or when the kernel read fails; `peakRss` is at least `rss`. A native refusal
+  other than `rss_unavailable` throws `Ripht\Native\ReactorFault`.
+- **Reserved is not separable.** `heapReserved` counts every 2 MiB chunk the Zend heap holds, live or
+  cached for reuse, plus huge blocks. A drop in `heapUsed` need not show there, and `gc_mem_caches()`
+  may keep an emptied chunk cached again, so `heapReserved` need not drop after it either.
+- **Chunk-level facts are not exposed.** How many chunks are live and how many cached is private to the
+  Zend allocator (compile-flag-dependent offsets in `struct _zend_mm_heap`); reading it would need an
+  allocator Ripht owns.
 
 ## Testing
 

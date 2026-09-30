@@ -3,8 +3,8 @@
 The stable native surface ripht-php's PHP adapters (`Ripht\Native\*`) call. **Consumers never call
 these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering).
 
-**Where the floor lives.** The 23 natives register inside `ripht` through `RuntimeFloorExtension`
-(extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:41-74`),
+**Where the floor lives.** The 24 natives register inside `ripht` through `RuntimeFloorExtension`
+(extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:46-80`),
 compiled only with the `native-functions` feature on Linux and macOS (`crates/ripht/src/extension/mod.rs:45-49`).
 A binary opts in by adding it to its extension set and entering `EngineProcess::enter` first in `main`
 (`floor/process.rs:61-79`). Two host shapes do:
@@ -151,7 +151,7 @@ The `ripht` floor implements both natives (`floor/natives.rs:749`, `:783`).
 Runs a `Runnable` in a REAL fresh sibling process. The child is a **fresh spawn with no parent heap**
 (never a copy-on-write fork of the running PHP heap) — so everything it needs is either RE-LOCATABLE (a
 named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: the floor, and so
-`ripht_process_run`, exists on no other platform (`floor/mod.rs:22-23`). The spawn is Rust-owned, in
+`ripht_process_run`, exists on no other platform (`floor/mod.rs:25-26`). The spawn is Rust-owned, in
 `ripht` (`floor/fork.rs`).
 
 - `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
@@ -586,6 +586,31 @@ under a VALID MAC. If a real `list<Capability>` is ever needed far-side, rebuild
 unchanged captured wire). If stored-job double-execution matters, add a nonce / one-time-id INTO the MAC —
 a separate anti-replay layer, not the fingerprint's core job.
 
+## process memory (`ripht_process_memory`)
+
+Proven by the `memory` stage and the `floor/memory.rs` unit tests.
+
+- `ripht_process_memory(): {ok:true, rss:int, peak_rss:int}` — the resident set size of the whole
+  process and its peak, in bytes, or the refusal `rss_unavailable: <os error>` when the kernel read fails.
+  It reads libc only (`crates/ripht/src/extension/floor/memory.rs`):
+
+  | OS | `rss` | `peak_rss` |
+  |---|---|---|
+  | Linux | `/proc/self/statm` field 2 × `sysconf(_SC_PAGESIZE)` | `getrusage(RUSAGE_SELF).ru_maxrss` × 1024 |
+  | macOS | `proc_pidinfo(PROC_PIDTASKINFO)` → `pti_resident_size` | `getrusage(RUSAGE_SELF).ru_maxrss` (bytes) |
+
+  The two figures are sampled separately, so `peak_rss` is reported as at least `rss`.
+- The resident size covers the Zend heap, the Rust host, loaded libraries, and thread stacks. The heap
+  alone is PHP's own `memory_get_usage()` family, which `Ripht\Memory::snapshot()` reads beside this
+  native (SURFACE.md § Memory).
+- **Not exposed: chunk counts.** php-src exports `zend_memory_usage`, `zend_memory_peak_usage`,
+  `zend_memory_reset_peak_usage`, `zend_mm_gc`, `zend_mm_get_heap`, `zend_mm_get_storage`, and the
+  custom-handler hooks. The live and cached chunk counts are private fields of `struct _zend_mm_heap`
+  whose offsets depend on compile flags, so the floor does not read them; exposing them would need an
+  allocator Ripht owns.
+- `Ripht\Native\Memory::tryRead()` is the only caller. It returns null without the native or on
+  `rss_unavailable`, and raises `ReactorFault` on any other refusal.
+
 ## Reserved (contract evolution — pin the shape, implement later)
 
 - **Unified wait:** one native returning fd-readiness OR a process/lifecycle event, so a deadline or a
@@ -599,7 +624,7 @@ a separate anti-replay layer, not the fingerprint's core job.
   nor requires the conversion. A consumer that DOES park on process-events (e.g. backing the fork handle
   with `ProcessEventWait`, or a bidirectional channel) must convert that branch to a bounded reactor wait.
   **Stub lockstep:** the 6 `ripht_reactor_*` process-events natives are Rust-registered (part of the
-  23-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
+  24-native floor) but PHP-unconsumed, so they are deliberately ABSENT from `stubs/ripht-natives.php`
   (PHPStan-max stays green because they are named only in a Scheduler comment, never called). They MUST be
   added to the stub in the SAME change that first calls one, or PHPStan-max goes red on the first real call.
 - **Monotonic clock native:** a ns clock for cross-process deadlines (`hrtime(true)` suffices in-process;

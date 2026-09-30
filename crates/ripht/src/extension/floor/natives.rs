@@ -1,5 +1,5 @@
-//! The `ripht_*` native functions the runtime floor registers — 23 in all, across
-//! eight families:
+//! The `ripht_*` native functions the runtime floor registers — 24 in all, across
+//! nine families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the floor's readiness reactor over opaque
 //!   integer handles ([`super::reactor`]).
@@ -32,6 +32,9 @@
 //!   over a PHP-canonicalized wire body — mint returns `{ok, fp}` or refuses
 //!   `secret_unavailable`; verify constant-time compares and returns `{ok}`,
 //!   `fingerprint_invalid`, or `secret_unavailable` ([`super::mac`]).
+//! - **process memory** (`ripht_process_memory`): the process resident set size and
+//!   its peak in bytes, `{ok, rss, peak_rss}`, or the refusal
+//!   `rss_unavailable: <os error>` ([`super::memory`]).
 //!
 //! Every handler shares one shape: [`native::invoke`] wraps the body, contains
 //! any panic, and writes a fallback value on failure. A failure is returned as a
@@ -54,13 +57,14 @@ use ripht_php_sapi::native::{
 
 use super::duplex;
 use super::mac::{self, VerifyOutcome};
+use super::memory;
 use super::protocol;
 use super::reactor;
 
 /// The functions the floor registers, in CONTRACT.md order. All data is
 /// `'static`, as PHP retains the name and arginfo pointers for the life of the
 /// process.
-pub static FUNCTIONS: [Function; 23] = [
+pub static FUNCTIONS: [Function; 24] = [
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family below ---
     native(c"ripht_fd_open", zif_fd_open, &FD_NOARG),
@@ -131,6 +135,12 @@ pub static FUNCTIONS: [Function; 23] = [
         c"ripht_fingerprint_verify",
         zif_fingerprint_verify,
         &FP_VERIFY_ARGINFO,
+    ),
+    // --- process memory: resident set size and its peak, read from the kernel ---
+    native(
+        c"ripht_process_memory",
+        zif_process_memory,
+        &PROCESS_MEMORY_ARGINFO,
     ),
 ];
 
@@ -230,6 +240,9 @@ static FP_VERIFY_ARGINFO: [ArgInfo; 3] = [
     ArgInfo::required(c"canonical_body".as_ptr(), NativeType::String),
     ArgInfo::required(c"fp".as_ptr(), NativeType::String),
 ];
+
+// --- process-memory arginfo (no args) ---
+static PROCESS_MEMORY_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
 
 // --- fd-readiness arginfo (int handles) ---
 static FD_NOARG: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
@@ -950,6 +963,23 @@ unsafe extern "C" fn zif_fingerprint_verify(
     };
 }
 
+/// `ripht_process_memory(): array` → `{ok: true, rss: int, peak_rss: int}` in bytes,
+/// or the refusal `rss_unavailable: <os error>`.
+///
+/// Reads the kernel's figures for the whole process ([`memory::read`]); it takes no
+/// PHP value and holds nothing past the call.
+unsafe extern "C" fn zif_process_memory(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |_call| Ok(memory::value(memory::read())),
+        )
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CStr;
@@ -1117,7 +1147,7 @@ mod tests {
     }
 
     /// CONTRACT.md's native set, transcribed in the order it lists them.
-    const CONTRACT_ORDER: [&str; 23] = [
+    const CONTRACT_ORDER: [&str; 24] = [
         "ripht_fd_open",
         "ripht_fd_socketpair",
         "ripht_fd_arm",
@@ -1141,6 +1171,7 @@ mod tests {
         "ripht_duplex_open",
         "ripht_fingerprint_mint",
         "ripht_fingerprint_verify",
+        "ripht_process_memory",
     ];
 
     #[test]

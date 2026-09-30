@@ -52,9 +52,10 @@ $contract = [
     'ripht_duplex_open' => [1, ['endpoint' => false]],
     'ripht_fingerprint_mint' => [1, ['canonical_body' => false]],
     'ripht_fingerprint_verify' => [2, ['canonical_body' => false, 'fp' => false]],
+    'ripht_process_memory' => [0, []],
 ];
 
-$assert(count($contract) === 23, 'the contract table lists all 23 natives');
+$assert(count($contract) === 24, 'the contract table lists all 24 natives');
 
 foreach ($contract as $name => [$required, $params]) {
     if (!function_exists($name)) {
