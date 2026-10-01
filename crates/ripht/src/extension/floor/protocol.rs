@@ -120,7 +120,6 @@ pub fn refused_value(reason: &str) -> PhpValue {
 pub(crate) const UNSUPPORTED_PLATFORM: &str = "unsupported_platform";
 
 /// The refusal reason `Native\Duplex::tryOpen` reads as an absent endpoint.
-#[cfg(any(windows, test))]
 pub(crate) const UNKNOWN_ENDPOINT: &str = "unknown_endpoint";
 
 /// The answer of a native whose mechanism this platform does not provide.

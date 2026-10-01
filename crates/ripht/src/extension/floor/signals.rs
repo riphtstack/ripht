@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use libc::c_int;
 use ripht_host::process::events::ObservedSignal;
 
+use super::endpoint::DuplexSocket;
 use super::protocol::signal_name;
 use super::{duplex, reactor, sys};
 use crate::extension::descriptor::{
@@ -736,12 +737,14 @@ impl EngineExtension for SignalEndpoint {
 /// Public for a host that registers the `"signals"` endpoint under its own
 /// extension and runs this handler from its own.
 #[doc(hidden)]
-pub fn signal_subscriber(fd: OwnedFd) {
+pub fn signal_subscriber(socket: DuplexSocket) {
     if !watcher_is_live() || !(handler_is_ours(libc::SIGINT) || handler_is_ours(libc::SIGTERM)) {
         return;
     }
 
-    let stream = UnixStream::from(fd);
+    let Ok(stream) = socket.into_std() else {
+        return;
+    };
     let Ok(writer) = stream.try_clone() else {
         return;
     };

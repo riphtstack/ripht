@@ -4,10 +4,7 @@ use std::fmt;
 use super::descriptor::{
     Capability, CapabilitySet, ExtensionDescriptor, ExtensionName, REGISTRY_API,
 };
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
 #[cfg(feature = "serve")]
@@ -102,10 +99,7 @@ pub(super) struct Registrations {
     host: HostRegistrations,
     #[cfg(feature = "native-functions")]
     php: PhpRegistrations,
-    #[cfg(all(
-        feature = "native-functions",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(feature = "native-functions")]
     duplex: DuplexRegistrations,
     #[cfg(feature = "native-functions")]
     offload: OffloadRegistrations,
@@ -139,20 +133,14 @@ impl RegisteredExtensions {
     }
 }
 
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 impl ExtensionRegistry<'_> {
     pub(super) fn duplex_parts(&mut self) -> (&ExtensionName, &mut DuplexRegistrations) {
         (self.extension, &mut self.registrations.duplex)
     }
 }
 
-#[cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#[cfg(feature = "native-functions")]
 impl RegisteredExtensions {
     pub(super) fn duplex_registrations(&self) -> &DuplexRegistrations {
         &self.registrations.duplex
@@ -329,10 +317,7 @@ fn check_capability(
     let compiled = match capability {
         Capability::Host => cfg!(feature = "serve"),
         Capability::PhpNative => cfg!(feature = "native-functions"),
-        Capability::Duplex => cfg!(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        )),
+        Capability::Duplex => cfg!(feature = "native-functions"),
         Capability::Offload => cfg!(feature = "native-functions"),
         Capability::Commands | Capability::Build => {
             return Err(ExtensionError::UnsupportedCapability {

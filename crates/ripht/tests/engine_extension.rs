@@ -484,12 +484,8 @@ fn refuses_php_natives_when_native_functions_are_not_compiled() {
     ));
 }
 
-/// `Duplex` needs `native-functions` and a platform with the worker's
-/// process-event layer, Linux or macOS.
-#[cfg(not(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-)))]
+/// `Duplex` needs `native-functions`.
+#[cfg(not(feature = "native-functions"))]
 #[test]
 fn refuses_duplex_when_it_is_not_compiled() {
     let error = refusal([descriptor("alpha", 1).declares(Capability::Duplex)]);
@@ -506,10 +502,7 @@ fn refuses_duplex_when_it_is_not_compiled() {
     );
 }
 
-#[cfg(not(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-)))]
+#[cfg(not(feature = "native-functions"))]
 #[test]
 fn an_uncompiled_duplex_capability_registers_nothing() {
     let (outcome, registrations) =

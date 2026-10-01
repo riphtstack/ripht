@@ -13,7 +13,7 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::Read;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,7 @@ use ripht::Engine;
 use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
 use ripht::advanced::extension::{
-    DuplexHandler, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
+    DuplexHandler, DuplexSocket, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
     native_functions,
 };
 use ripht::execution::CliRequest;
@@ -97,10 +97,12 @@ const CASES: [Case; 8] = [
 const UNWIRED_CASE: &str = "process_run_refuses_when_the_entry_is_not_wired";
 
 /// Writes the marker file once its peer closes the channel.
-fn mark_on_eof(endpoint: OwnedFd) {
+fn mark_on_eof(endpoint: DuplexSocket) {
     let mut sink = Vec::new();
 
-    let _ = fs::File::from(endpoint).read_to_end(&mut sink);
+    if let Ok(mut stream) = endpoint.into_std() {
+        let _ = stream.read_to_end(&mut sink);
+    }
 
     if let Some(path) = env::var_os(MARKER_ENV) {
         let _ = fs::write(path, b"eof");

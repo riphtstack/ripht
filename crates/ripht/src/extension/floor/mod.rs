@@ -11,6 +11,7 @@
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
 //! duplex     opens a registered duplex endpoint for PHP
+//! endpoint   a duplex endpoint's socket and its std and tokio forms
 //! memory     process resident set size and its peak
 //! offload    runs a registered offload job on the floor's thread pool
 //! fork       ripht_process_run's spawn and the child's boot
@@ -24,13 +25,13 @@
 //! `unknown_job`, or `fork_entry_unwired`; nothing throws across the boundary and
 //! no panic unwinds into PHP.
 //!
-//! `fork`, `signals`, and `duplex` exist on Unix only, where the process-event
-//! layer they build on exists. Elsewhere the same 25 natives register:
+//! `fork` and `signals` exist on Unix only, where the process-event layer they
+//! build on exists. Elsewhere the same 25 natives register, and
 //! `ripht_process_run` and the six `ripht_reactor_*` natives refuse
-//! `unsupported_platform`, and `ripht_duplex_open` refuses `unknown_endpoint`.
+//! `unsupported_platform`.
 
-#[cfg(unix)]
 mod duplex;
+mod endpoint;
 #[cfg(unix)]
 mod fork;
 mod mac;
@@ -44,6 +45,7 @@ mod reactor;
 mod signals;
 mod sys;
 
+pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf};
 pub use mac::{FingerprintSecret, SecretError};
 #[cfg(unix)]
 pub use process::ForkBoot;
@@ -136,16 +138,8 @@ pub(crate) fn process_run() -> Result<(u64, i64), String> {
 
 /// Opens the registered duplex endpoint `endpoint` behind `ripht_duplex_open`,
 /// returning its handle or a refusal reason.
-#[cfg(unix)]
 pub(crate) fn duplex_open(endpoint: &str) -> Result<u64, String> {
     duplex::open(endpoint)
-}
-
-/// Refuses `ripht_duplex_open` with `unknown_endpoint`, which PHP reads as an
-/// endpoint that is not registered: this platform has no duplex endpoints.
-#[cfg(windows)]
-pub(crate) fn duplex_open(_endpoint: &str) -> Result<u64, String> {
-    Err(protocol::UNKNOWN_ENDPOINT.to_string())
 }
 
 /// Ends the request-scoped floor state: wakes any thread parked in the reactor's

@@ -19,24 +19,28 @@
 //!
 //! Endpoints are registered while the set builds, before any PHP runs, and the
 //! built set is immutable, so the endpoint table is fixed for the life of the
-//! process that built it. The registry exists only on Linux and macOS, where
-//! the worker's process-event layer exists; elsewhere a `Duplex` declaration is
+//! process that built it. The registry exists wherever the `native-functions`
+//! feature is compiled; without it a `Duplex` declaration is
 //! [`ExtensionError::CapabilityNotCompiled`].
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::os::fd::OwnedFd;
 
 use super::descriptor::{Capability, ExtensionName, name_problem};
 use super::error::ExtensionError;
+use super::floor::DuplexSocket;
 use super::set::ExtensionRegistry;
 
 /// Serves one opened duplex endpoint.
 ///
 /// The handler owns its end of the socket exclusively and runs on its own OS
-/// thread inside the worker; it must not call into the PHP engine. Dropping
-/// the descriptor closes the endpoint, and PHP reads end-of-file.
-pub type DuplexHandler = fn(OwnedFd);
+/// thread inside the worker; it must not call into the PHP engine. It converts
+/// the socket with [`DuplexSocket::into_std`] or [`DuplexSocket::into_tokio`].
+/// Dropping the socket closes the endpoint, and PHP reads end-of-file.
+///
+/// A non-capturing closure coerces to this type, so a handler can adapt the
+/// socket before calling a function that takes the converted stream.
+pub type DuplexHandler = fn(DuplexSocket);
 
 /// Registers named duplex endpoints the worker's PHP can open.
 ///

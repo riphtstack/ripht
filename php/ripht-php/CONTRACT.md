@@ -5,7 +5,7 @@ these directly** — only ripht-php's adapters do (`SURFACE.md` § Layering).
 
 **Where the floor lives.** The 25 natives register inside `ripht` through `RuntimeFloorExtension`
 (extension `ripht-runtime-floor` 1.0.0, `Capability::PhpNative`; `crates/ripht/src/extension/floor/mod.rs:75-110`),
-compiled with the `native-functions` feature on Linux, macOS, and Windows (MSVC) (`crates/ripht/src/extension/mod.rs:46-47`).
+compiled with the `native-functions` feature on Linux, macOS, and Windows (MSVC) (`crates/ripht/src/extension/mod.rs:43-44`).
 A binary opts in by adding it to its extension set and entering `EngineProcess::enter` first in `main`
 (`floor/process.rs:61-79`). Two host shapes do:
 
@@ -18,12 +18,11 @@ A binary opts in by adding it to its extension set and entering `EngineProcess::
   secret on the `EngineProcess` before calling it (`serve.rs:246`). No shipped binary calls it yet; its
   proof is `crates/ripht/tests/engine_floor_serve.rs`.
 
-**Windows.** All 25 natives register with the same arginfo. Fork, signals, and duplex endpoints do not
-exist there (`floor/mod.rs:27-30`): `ripht_duplex_open` refuses every name `unknown_endpoint`
-(`floor/mod.rs:144-150`), and `ripht_process_run` and the six `ripht_reactor_*` natives refuse
-`unsupported_platform` (`floor/mod.rs:130-136`, `floor/natives.rs:433-518`). Reactor handles, std streams,
-outbound TCP, CPU offload, offload jobs, fingerprints, and process memory work; the per-section
-**Windows** notes below state where their behavior differs.
+**Windows.** All 25 natives register with the same arginfo. Fork and signals do not exist there
+(`floor/mod.rs:28-31`): `ripht_process_run` and the six `ripht_reactor_*` natives refuse
+`unsupported_platform` (`floor/mod.rs:133-137`, `floor/natives.rs:433-518`). Reactor handles, std streams,
+outbound TCP, CPU offload, offload jobs, duplex endpoints, fingerprints, and process memory work; the
+per-section **Windows** notes below state where their behavior differs.
 
 The stage suite also runs under `crates/ripht-php-test-host` (floor + a test-only `echo` endpoint and
 test-only offload jobs; test policy, never shipped). `composer test` (`tests/run.php`) routes each stage to one of the two binaries.
@@ -48,7 +47,7 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
 - `ripht_fd_shutdown_write(int handle): {ok}` — half-close a socket handle's write side (`SHUT_WR`): the
   far side reads EOF, and this side keeps reading and stays armed. Refusals: `not_socket` for a std-stream
   handle, `unknown_handle`, `bad_handle` for a negative id, `shutdown: <os error>` from the call itself.
-- **Handles are request-scoped.** The floor's reset (`floor/reactor.rs:118-137`) closes every handle and
+- **Handles are request-scoped.** The floor's reset (`floor/reactor.rs:119-138`) closes every handle and
   restores the std fds' original flags; the id counter survives it, so an id held before a reset answers
   `unknown_handle` afterwards and is never reused (`:24-29`). The reset runs at `EngineProcess` shutdown
   or drop (`floor/process.rs:147-152`), when a fork child's boot PHP returns (`floor/fork.rs:326`), and in a serve
@@ -95,7 +94,7 @@ work over stdin/stdout/stderr non-blocking and backpressured — the same treatm
   (`crates/ripht/src/command.rs:381`, `:398-399`), so once `Std::out()` is adopted an `echo` into a full
   pipe fails with `EAGAIN` and ends the run with an output error: a script that adopts stdout writes
   through the handle. (3) Adoption is undone by the floor's reset, not by closing the handle: the first
-  adoption of each std fd records its original `F_GETFL` flags (`floor/reactor.rs:157-174`), and the reset
+  adoption of each std fd records its original `F_GETFL` flags (`floor/reactor.rs:158-175`), and the reset
   puts them back (`:136`, `:142-153`) — at `EngineProcess` shutdown, when a fork child's boot PHP returns,
   and at every serve request end. Under `ripht run`, SIGINT and SIGTERM restore the flags on both exit
   paths (§ signals). **Limitation:** a process ended by any other signal skips the reset, so the shared
@@ -204,7 +203,7 @@ The `ripht` floor implements both natives (`floor/natives.rs:749`, `:783`).
 Runs a `Runnable` in a REAL fresh sibling process. The child is a **fresh spawn with no parent heap**
 (never a copy-on-write fork of the running PHP heap) — so everything it needs is either RE-LOCATABLE (a
 named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: on Windows the
-native registers and refuses `unsupported_platform` (`floor/mod.rs:130-136`). The spawn is Rust-owned, in
+native registers and refuses `unsupported_platform` (`floor/mod.rs:133-137`). The spawn is Rust-owned, in
 `ripht` (`floor/fork.rs`).
 
 - `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
@@ -384,7 +383,8 @@ the mechanism against the test host's `echo` endpoint.
 - `ripht_duplex_open(string endpoint): {ok:true, handle:int}` — or a refusal VALUE
   (`unknown_endpoint` for an unregistered name or when no endpoint set is installed, a socketpair
   reason, or `duplex_spawn: …` when the handler thread cannot be created — the handle is closed first). RUST does exactly this: look
-  the name up in the endpoint registry, mint an AF_UNIX socketpair, register the PHP end as an opaque
+  the name up in the endpoint registry, mint a connected pair (an AF_UNIX socketpair on Unix, the
+  loopback TCP pair on Windows; `floor/reactor.rs:434-454`), register the PHP end as an opaque
   reactor `handle` (returned), and hand the OTHER end to the named endpoint's handler on a detached OS
   thread. The handler runs OFF the carrier thread and never enters the PHP engine, so occupancy is
   untouched (exactly like `ripht_offload_thread`).
@@ -408,10 +408,10 @@ the mechanism against the test host's `echo` endpoint.
   `unknown_endpoint`; the `ripht` binary's own endpoint set is its policy (`crates/ripht-cli/src/engine.rs:13-18`).
 - **The registry is extension-shaped and BOOT-FROZEN.** An engine extension that declares
   `Capability::Duplex` registers endpoints with `registry.duplex()?.endpoint(name, handler)`
-  (`crates/ripht/src/extension/duplex.rs:59-92`, `:107-128`); `duplex()` without the declaration is
-  `UndeclaredCapability`, and the capability is `CapabilityNotCompiled` off Linux/macOS or without
-  `native-functions` (`extension/set.rs:344-347`). A handler is a `fn(OwnedFd)` that owns its socket end and
-  never enters PHP (`duplex.rs:34-39`). An endpoint name follows the extension-name grammar: 1–64 bytes of
+  (`crates/ripht/src/extension/duplex.rs:63-96`, `:111-132`); `duplex()` without the declaration is
+  `UndeclaredCapability`, and the capability is `CapabilityNotCompiled` without `native-functions`
+  (`extension/set.rs:320`). A handler is a `fn(DuplexSocket)` that owns its socket end and never enters PHP
+  (`duplex.rs:34-43`); § The handler's socket. An endpoint name follows the extension-name grammar: 1–64 bytes of
   `[a-z0-9_-]`, first a lowercase letter; a bad name is `InvalidRegistration`. A name already registered,
   by any extension including the same one, is `RegistrationConflict` when the set builds — never
   last-wins, and the reported owner does not depend on the order extensions were added (`duplex.rs:11-18`).
@@ -419,13 +419,37 @@ the mechanism against the test host's `echo` endpoint.
   (`extension/fingerprint.rs:34-36`), so a serve host and its worker must link the same endpoint set.
   **Installation:** `EngineProcess::enter` installs the built set once, before any PHP runs — one install
   that serves both the duplex endpoints and the offload jobs (§ offload jobs); until then every open is
-  `unknown_endpoint` (`floor/mod.rs:50-73`, `floor/process.rs:75`, `floor/duplex.rs:10-13`, `:54-59`).
+  `unknown_endpoint` (`floor/mod.rs:61-85`, `floor/process.rs:82`, `floor/duplex.rs:14-17`, `:59-67`).
   **Open-to-any-unit:** any scope may open a registered endpoint, and a `ripht_process_run` fork child boots
   with the SAME set (`floor/fork.rs:339`) — root ≡ fork. **Handler panics** are contained by `catch_unwind`
   inside the handler's thread — the thread ends, its socket end drops, PHP reads EOF — under
   `panic = "unwind"` only; a binary built with `panic = "abort"` loses that containment
-  (`floor/duplex.rs:14-17`, `:98-106`). At `EngineProcess` shutdown the handler threads get a bounded join
-  (`floor/process.rs:147-152`; 1 s on drop).
+  (`floor/duplex.rs:19-21`, `:101-111`). At `EngineProcess` shutdown the handler threads get a bounded join
+  (`floor/process.rs:186-191`; 1 s on drop).
+- **The handler's socket** (`crates/ripht/src/extension/floor/endpoint.rs`; exported from
+  `ripht::advanced::extension`). `DuplexSocket` is the endpoint's end, one type on every platform, so a
+  handler compiles unchanged on Unix and Windows. A non-capturing closure coerces to `fn(DuplexSocket)`, so
+  a handler adapts the socket inline: `|socket: DuplexSocket| serve(socket.into_std()…)`.
+
+  | Call | Result |
+  |---|---|
+  | `into_std()` (`:96-102`) | `DuplexStdStream` in **blocking** mode, whatever mode the socket had: `UnixStream` on Unix, `TcpStream` on Windows |
+  | `into_tokio()` (`:116-122`) | `DuplexStream`, set non-blocking and registered with the current tokio runtime's I/O driver; **panics outside a tokio runtime context** |
+  | `DuplexStream::into_split()` (`:136-138`) | `DuplexReadHalf` + `DuplexWriteHalf` (tokio's owned unix/tcp halves), both `Send + 'static` (asserted at compile time, `:57-66`) |
+  | `poll_shutdown` (stream `:176-178`, write half) | half-close: PHP's end reads EOF, and the read half keeps receiving what PHP writes afterwards |
+  | `DuplexSocket::pair()` (`:83-87`) | a connected pair, both blocking, from the floor's own backend, for tests |
+
+  Errors from `into_std`/`into_tokio` are the OS error; the socket is closed then, so PHP reads EOF (or a
+  reset on Windows, below). `DuplexStream`, `DuplexStdStream`, and the halves are platform aliases or
+  newtypes, never an enum or a boxed trait object.
+- **Windows: endpoints ride the loopback TCP pair** (§ fd-readiness reactor). An endpoint that drops its
+  end with unread data resets the connection: PHP's next read fails with a reset instead of reading EOF.
+  An endpoint that reads until PHP's half-close before it drops closes cleanly. The same holds in the
+  other direction for a PHP close with bytes the endpoint never read.
+- **PENDING — Windows read ticks.** The read-tick text for Windows (how a handler bounds its reads, and
+  whether a read timeout on the loopback pair keeps the socket usable afterwards) is filled in from the
+  Windows timeout measurements. Until then the macOS rule under **Endpoint handlers bound their reads**
+  is the only stated mechanism, and the `console` endpoint stays Unix-only.
 - **The single-owner loop (PHP, {@see \Ripht\Duplex}).** Exactly ONE spawned fiber owns the handle;
   two fibers cannot share it because the reactor's `arm` is last-arm-wins (non-additive) and a park is
   one waiter per handle. The loop parks ONCE per turn on a COMBINED interest
@@ -735,9 +759,9 @@ Proven by the `offload` stage on the test host, `crates/ripht/tests/engine_exten
   `fn(&[u8]) -> Result<Vec<u8>, String>` (`:31-38`). Same name grammar, `InvalidRegistration` for a bad
   name, boot-fatal `RegistrationConflict { capability: Offload }` for a repeated one, `UndeclaredCapability`
   without the declaration, `CapabilityNotCompiled` without `native-functions`
-  (`extension/set.rs:336`). Job names and duplex endpoint names are separate namespaces. An `Offload`
+  (`extension/set.rs:321`). Job names and duplex endpoint names are separate namespaces. An `Offload`
   extension enters the worker fingerprint (`extension/fingerprint.rs:34-36`). The set is installed once
-  with the duplex endpoints (`floor/mod.rs:50-73`); a fork child boots with the same jobs.
+  with the duplex endpoints (`floor/mod.rs:61-85`); a fork child boots with the same jobs.
 - **No limits in this version:** no input or reply size cap (the input is copied once) and no pool-size
   setting.
 - `Ripht\Native\Offload::call()` is the only caller; a refusal raises `ReactorFault`. The test host

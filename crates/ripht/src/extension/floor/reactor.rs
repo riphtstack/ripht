@@ -41,6 +41,7 @@ use std::time::Instant;
 
 use polling::{Event, Events, PollMode, Poller};
 
+use super::endpoint::DuplexSocket;
 #[cfg(unix)]
 use super::sys::unix::{set_cloexec, suppress_sigpipe};
 use super::sys::{self, Owned};
@@ -430,28 +431,25 @@ pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, OwnedFd), String> {
     Ok((id, child_end))
 }
 
-/// Mints a socketpair for a duplex endpoint: end A is registered in the reactor
-/// and returned as an opaque handle for PHP to arm/park/read/write; end B is handed
-/// back as a raw `OwnedFd` for the named endpoint's handler thread. Both ends are
-/// full-duplex AF_UNIX stream sockets — the same socketpair every fd op already
-/// applies to. Unlike [`spawn_socketpair`], both ends stay in-process (the php_end in
-/// the reactor, the endpoint end on a Rust handler thread) and neither crosses an
-/// `execve` of its own — but both are still made `CLOEXEC` so an unrelated concurrent
-/// `ripht_process_run` fork+exec cannot inherit them (see [`sys::pair`]).
-#[cfg(unix)]
-pub fn duplex_pair() -> Result<(u64, OwnedFd), String> {
-    // Both ends `CLOEXEC` so a concurrent `ripht_process_run` fork+exec never
-    // inherits the channel; the php_end is ALSO non-blocking so the single-owner
-    // loop's one-step write parks-and-resumes on a full socket instead of blocking
-    // the carrier thread mid-frame (the no-HOL guarantee). The endpoint_end sets its
-    // own non-blocking mode in its handler, so only the php_end is set here.
+/// Mints a connected pair for a duplex endpoint ([`sys::pair`]): end A is
+/// registered in the reactor and returned as an opaque handle for PHP to
+/// arm/park/read/write; end B is handed back as the [`DuplexSocket`] the named
+/// endpoint's handler thread owns. Both ends stay in-process (the php_end in the
+/// reactor, the endpoint end on a Rust handler thread) and neither crosses an
+/// `execve` of its own — but neither is inheritable, so an unrelated concurrent
+/// `ripht_process_run` fork+exec cannot inherit them.
+pub fn duplex_pair() -> Result<(u64, DuplexSocket), String> {
+    // The php_end is non-blocking so the single-owner loop's one-step write
+    // parks-and-resumes on a full socket instead of blocking the carrier thread
+    // mid-frame (the no-HOL guarantee). The handler picks the endpoint end's mode
+    // when it converts the socket, so only the php_end is set here.
     let (php_end, endpoint_end) = sys::pair("duplex_socketpair", true)?;
 
     with_reactor(|reactor| {
         let id = reactor.next;
         reactor.next += 1;
         reactor.fds.insert(id, php_end);
-        Ok((id, endpoint_end))
+        Ok((id, DuplexSocket(endpoint_end)))
     })
 }
 
@@ -653,7 +651,7 @@ mod tests {
             "I-2: the duplex php_end must be non-blocking",
         );
 
-        let endpoint_fd_flags = descriptor_flags_of(&endpoint_end);
+        let endpoint_fd_flags = descriptor_flags_of(&endpoint_end.0);
         assert!(endpoint_fd_flags >= 0, "F_GETFD on the endpoint_end failed");
         assert!(
             endpoint_fd_flags & libc::FD_CLOEXEC != 0,

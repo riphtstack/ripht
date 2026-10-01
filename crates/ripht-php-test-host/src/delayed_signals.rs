@@ -6,12 +6,11 @@
 //! test can hold the acknowledgement back past the moment PHP opens the endpoint,
 //! whatever the thread timing, and prove what PHP does before it arrives.
 
-use std::os::fd::OwnedFd;
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
-use ripht::advanced::extension::signal_subscriber;
+use ripht::advanced::extension::{DuplexSocket, signal_subscriber};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionVersion,
@@ -59,8 +58,8 @@ impl EngineExtension for DelayedSignalEndpoint {
     }
 }
 
-fn delayed_subscriber(fd: OwnedFd) {
+fn delayed_subscriber(socket: DuplexSocket) {
     thread::sleep(DELAY.get().copied().unwrap_or_default());
 
-    signal_subscriber(fd);
+    signal_subscriber(socket);
 }

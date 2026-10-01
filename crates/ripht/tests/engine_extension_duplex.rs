@@ -1,13 +1,8 @@
-#![cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#![cfg(feature = "native-functions")]
 
 mod support;
 
-use std::os::fd::OwnedFd;
-
-use ripht::advanced::extension::{DuplexHandler, worker_fingerprint};
+use ripht::advanced::extension::{DuplexHandler, DuplexSocket, worker_fingerprint};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionVersion,
@@ -16,7 +11,7 @@ use support::{inspect, name, refusal_of, set_of};
 
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
-fn close(_endpoint: OwnedFd) {}
+fn close(_endpoint: DuplexSocket) {}
 
 const CLOSE: DuplexHandler = close;
 

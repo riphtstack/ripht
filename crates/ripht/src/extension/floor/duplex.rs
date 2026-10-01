@@ -1,7 +1,11 @@
 //! The duplex runtime: what `ripht_duplex_open(endpoint)` does.
 //!
-//! It mints a socketpair, registers the PHP end as an opaque reactor handle, and
-//! hands the OTHER end to the NAMED endpoint's handler on its own OS thread.
+//! It mints a connected pair ([`reactor::duplex_pair`]), registers the PHP end as an
+//! opaque reactor handle, and hands the OTHER end, a
+//! [`DuplexSocket`](super::DuplexSocket), to the NAMED endpoint's handler on its own
+//! OS thread. The pair is an AF_UNIX socketpair on Unix and a loopback TCP connection
+//! on Windows.
+//!
 //! Endpoints carry OPAQUE `[u32-BE len][body]` frame bytes: ripht never interprets a
 //! frame's schema and never names a real endpoint. The handler runs OFF the PHP
 //! thread and never enters the PHP engine, so the occupancy model is untouched —
@@ -27,12 +31,13 @@
 //! read frame.
 
 use std::io;
-use std::os::fd::OwnedFd;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use super::endpoint::DuplexSocket;
+use super::protocol::UNKNOWN_ENDPOINT;
 use super::reactor;
 use crate::extension::duplex::DuplexHandler;
 
@@ -55,9 +60,16 @@ pub(crate) fn open(endpoint: &str) -> Result<u64, String> {
     let Some(handler) = super::installed()
         .and_then(|extensions| extensions.duplex_registrations().endpoint(endpoint))
     else {
-        return Err("unknown_endpoint".to_string());
+        return Err(UNKNOWN_ENDPOINT.to_string());
     };
 
+    open_handler(handler)
+}
+
+/// Opens a duplex channel served by `handler`, as [`open`] does once the name
+/// resolved. Returns the PHP end's handle, a socketpair failure reason, or a
+/// thread-spawn failure reason.
+fn open_handler(handler: DuplexHandler) -> Result<u64, String> {
     reactor::open()?;
     let (handle, endpoint_end) = reactor::duplex_pair()?;
 
@@ -81,7 +93,7 @@ pub(crate) fn open(endpoint: &str) -> Result<u64, String> {
 }
 
 /// Tracks `joiner` as a running handler, as [`open`] does for the thread it spawns.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn track_handler(joiner: JoinHandle<()>) {
     handlers().push(joiner);
 }
@@ -89,11 +101,12 @@ pub(crate) fn track_handler(joiner: JoinHandle<()>) {
 /// Runs `handler` on its own thread. A panic stops at `catch_unwind` inside the
 /// thread body: the handler's socket end drops during the unwind, so the peer reads
 /// EOF, and the panic never reaches the thread boundary or the process.
-fn spawn_handler(handler: DuplexHandler, fd: OwnedFd) -> io::Result<JoinHandle<()>> {
+fn spawn_handler(handler: DuplexHandler, socket: DuplexSocket) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().spawn(move || {
-        // `AssertUnwindSafe` is sound here: the closure owns `fd` outright and shares
-        // no state with any other thread, so nothing observes a half-updated value.
-        let _ = panic::catch_unwind(AssertUnwindSafe(move || handler(fd)));
+        // `AssertUnwindSafe` is sound here: the closure owns `socket` outright and
+        // shares no state with any other thread, so nothing observes a half-updated
+        // value.
+        let _ = panic::catch_unwind(AssertUnwindSafe(move || handler(socket)));
     })
 }
 
@@ -132,30 +145,44 @@ pub(crate) fn join_handlers(grace: Duration) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
-    use std::time::Duration;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
 
-    use super::{handlers, join_handlers, open, spawn_handler};
-    use crate::extension::floor::test_globals;
+    use super::{handlers, join_handlers, open, open_handler, spawn_handler};
+    use crate::extension::floor::endpoint::DuplexSocket;
+    use crate::extension::floor::{reactor, test_globals};
 
-    fn panics(_: OwnedFd) {
+    fn panics(_: DuplexSocket) {
         panic!("contributed handler panicked");
     }
 
-    fn lingers(fd: OwnedFd) {
+    fn lingers(socket: DuplexSocket) {
         std::thread::sleep(Duration::from_millis(400));
-        drop(fd);
+        drop(socket);
+    }
+
+    const MESSAGE: &[u8] = b"round trip";
+
+    /// Writes back the one [`MESSAGE`] it reads, then closes.
+    fn echoes(socket: DuplexSocket) {
+        let Ok(mut stream) = socket.into_std() else {
+            return;
+        };
+        let mut message = [0_u8; MESSAGE.len()];
+
+        if stream.read_exact(&mut message).is_ok() {
+            let _ = stream.write_all(&message);
+        }
     }
 
     #[test]
     fn panicking_handler_ends_its_thread_and_the_peer_sees_eof() {
-        let (endpoint_end, mut peer) = UnixStream::pair().expect("socketpair");
+        let (endpoint_end, peer) = DuplexSocket::pair().expect("pair");
+        let mut peer = peer.into_std().expect("peer into_std");
 
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
-        let joined = spawn_handler(panics, OwnedFd::from(endpoint_end))
+        let joined = spawn_handler(panics, endpoint_end)
             .expect("spawn the handler thread")
             .join();
         std::panic::set_hook(hook);
@@ -179,15 +206,52 @@ mod tests {
         assert_eq!(open("anything").err().as_deref(), Some("unknown_endpoint"));
     }
 
+    /// PHP's end of an opened channel, driven through the reactor as the fd
+    /// natives drive it, gets back what it wrote from the endpoint's thread.
+    #[test]
+    fn an_opened_endpoint_echoes_what_the_php_end_writes() {
+        let _globals = test_globals();
+        let handle = open_handler(echoes).expect("open the echo endpoint");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = Vec::new();
+
+        assert_eq!(
+            reactor::write(handle, MESSAGE).expect("PHP write"),
+            MESSAGE.len()
+        );
+        reactor::arm(handle, true, false).expect("arm");
+
+        loop {
+            assert!(Instant::now() < deadline, "the echo never ended");
+            let ready = reactor::poll(Some(Duration::from_millis(50))).expect("poll");
+
+            if !ready.iter().any(|fact| fact.id == handle && fact.readable) {
+                continue;
+            }
+
+            let bytes = reactor::read(handle, 4096).expect("PHP read");
+
+            if bytes.is_empty() {
+                break;
+            }
+
+            received.extend_from_slice(&bytes);
+        }
+
+        assert_eq!(received, MESSAGE);
+        reactor::close(handle).expect("close the PHP end");
+        assert_eq!(join_handlers(Duration::from_secs(5)), 0);
+    }
+
     #[test]
     fn join_handlers_never_blocks_past_its_grace() {
         let _globals = test_globals();
-        let (endpoint_end, _peer) = UnixStream::pair().expect("socketpair");
-        let joiner = spawn_handler(lingers, OwnedFd::from(endpoint_end)).expect("spawn");
+        let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
+        let joiner = spawn_handler(lingers, endpoint_end).expect("spawn");
 
         handlers().push(joiner);
 
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let still_running = join_handlers(Duration::from_millis(20));
 
         assert!(started.elapsed() < Duration::from_millis(300));

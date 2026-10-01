@@ -11,8 +11,8 @@
 //! -> shutdown(grace)                    close every handle, join duplex handlers
 //! ```
 //!
-//! On Windows the handle has no fork child, fork boot, signal observation, or
-//! duplex handlers: `enter`, `fingerprint_secret`, `start`, and `shutdown` remain.
+//! On Windows the handle has no fork child, fork boot, or signal observation:
+//! `enter`, `fingerprint_secret`, `start`, and `shutdown` remain.
 
 use std::error::Error;
 use std::fmt;
@@ -23,11 +23,12 @@ use std::time::Duration;
 
 use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
 
+use super::duplex;
+#[cfg(unix)]
+use super::fork;
 use super::mac::{self, FingerprintSecret, SecretError};
 #[cfg(unix)]
 use super::signals::{self, ObserveError, SignalWatch};
-#[cfg(unix)]
-use super::{duplex, fork};
 use crate::extension::RegisteredExtensions;
 
 /// How long [`Drop`] waits for duplex handlers when [`EngineProcess::shutdown`] was
@@ -186,10 +187,7 @@ impl EngineProcess {
         self.finished = true;
 
         super::reset();
-        #[cfg(unix)]
         duplex::join_handlers(grace);
-        #[cfg(not(unix))]
-        let _ = grace;
     }
 }
 

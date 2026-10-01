@@ -1394,6 +1394,7 @@ dependencies = [
  "serde",
  "sha2",
  "socket2",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

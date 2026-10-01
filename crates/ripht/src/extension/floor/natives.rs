@@ -936,8 +936,7 @@ unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *m
 }
 
 /// `ripht_duplex_open(string $endpoint): array` → `{ok: true, handle: int}` or a
-/// refusal VALUE (`unknown_endpoint`, or a socketpair reason). A platform without
-/// duplex endpoints refuses every name `unknown_endpoint`.
+/// refusal VALUE (`unknown_endpoint`, or a socketpair reason).
 ///
 /// Mints a socketpair, registers the PHP end as an opaque reactor handle, and hands the
 /// other end to the NAMED endpoint's handler on a detached OS thread. The endpoint

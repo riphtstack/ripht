@@ -34,7 +34,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
@@ -219,14 +218,16 @@ pub trait SessionTerminal {
     fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, String>;
 }
 
-/// The duplex endpoint handler: serves one console session on the real terminal over `fd`.
+/// The socket a session is served over: the blocking std stream a duplex endpoint's socket converts
+/// into.
+pub type SessionSocket = UnixStream;
+
+/// The duplex endpoint handler: serves one console session on the real terminal over `socket`.
 ///
 /// A panic inside the session is contained here, after the terminal guards have restored the terminal
 /// and the socket has been shut down, so it never escapes the handler thread.
-pub fn console_session(fd: OwnedFd) {
-    let _ = panic::catch_unwind(AssertUnwindSafe(|| {
-        session(UnixStream::from(fd), Tty::new())
-    }));
+pub fn console_session(socket: SessionSocket) {
+    let _ = panic::catch_unwind(AssertUnwindSafe(|| session(socket, Tty::new())));
 }
 
 /// Serves one session over `socket`, driving `terminal`.
@@ -238,7 +239,7 @@ pub fn console_session(fd: OwnedFd) {
 ///
 /// Returns the refusal: a bad config, a terminal that could not be taken or driven, a corrupt socket
 /// stream, or a PHP that stopped reading.
-pub fn session<T: SessionTerminal>(socket: UnixStream, terminal: T) -> Result<(), Refusal> {
+pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result<(), Refusal> {
     let broken = |error: io::Error| Refusal::new(RefusalCode::StreamCorrupt, error.to_string());
     socket.set_nonblocking(false).map_err(broken)?;
     socket.set_write_timeout(Some(WRITE_TICK)).map_err(broken)?;

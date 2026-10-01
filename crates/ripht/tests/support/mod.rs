@@ -68,10 +68,7 @@ pub struct Observation {
     pub php_debug: Option<String>,
     /// The `Debug` text of the duplex handle, taken only when `Duplex` was
     /// declared.
-    #[cfg(all(
-        feature = "native-functions",
-        any(target_os = "linux", target_os = "macos")
-    ))]
+    #[cfg(feature = "native-functions")]
     pub duplex_debug: Option<String>,
 }
 
@@ -106,10 +103,7 @@ impl EngineExtension for Inspector {
             None
         };
 
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
+        #[cfg(feature = "native-functions")]
         let duplex_debug = if declared.contains(&Capability::Duplex) {
             Some(format!("{:?}", registry.duplex()?))
         } else {
@@ -128,10 +122,7 @@ impl EngineExtension for Inspector {
                 host_debug,
                 #[cfg(feature = "native-functions")]
                 php_debug,
-                #[cfg(all(
-                    feature = "native-functions",
-                    any(target_os = "linux", target_os = "macos")
-                ))]
+                #[cfg(feature = "native-functions")]
                 duplex_debug,
             });
 

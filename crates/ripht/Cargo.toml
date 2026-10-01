@@ -27,7 +27,7 @@ extension = []
 serve = ["app", "run", "runtime", "process", "runtime-bundle", "extension", "ripht-host/http", "dep:axum", "dep:ripht-php-worker", "dep:serde"]
 runtime-bundle = ["runtime", "dep:ripht-host", "ripht-host/runtime-bundle"]
 build-contract = ["runtime"]
-native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:windows-sys"]
+native-functions = ["run", "extension", "process", "ripht-php-sapi/serde", "dep:getrandom", "dep:hex", "dep:hmac", "dep:libc", "dep:nix", "dep:polling", "dep:sha2", "dep:socket2", "dep:tokio", "dep:windows-sys"]
 private-process-events = ["process"]
 consumer-links-static-php = ["run", "ripht-php-sapi/consumer-links-static-php"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch"]
@@ -47,8 +47,10 @@ hex = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 polling = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+# A duplex endpoint's socket converts into a tokio stream.
+tokio = { workspace = true, optional = true, features = ["net"] }
 
-# The PHP-runtime floor's fork, signals, and duplex exist only where the worker's
+# The PHP-runtime floor's fork and signals exist only where the worker's
 # process-event layer does: Linux and macOS.
 # `run` uses `libc` for its standard-output writer on the same targets.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -80,7 +82,7 @@ ripht-build.workspace = true
 sha2.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt-multi-thread", "signal"] }
 
 [[test]]
 name = "alloc_counters_installed"

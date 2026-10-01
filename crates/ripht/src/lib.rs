@@ -329,8 +329,8 @@ pub mod advanced {
     /// Capability registries handed to extensions while they register.
     ///
     /// Holds the registry handles (`HostRegistry`, `PhpRegistry`,
-    /// `OffloadRegistry` with its `OffloadJob`, and on Linux and macOS
-    /// `DuplexRegistry` with its `DuplexHandler`), the
+    /// `OffloadRegistry` with its `OffloadJob`, and `DuplexRegistry` with its
+    /// `DuplexHandler` and the `DuplexSocket` a handler receives), the
     /// types extension routes and functions are written with (`MountPrefix`,
     /// `Router`, `routing`), the functions that give a consumer that owns its
     /// worker or its `ServerBuilder` what the registrations produced
@@ -349,11 +349,14 @@ pub mod advanced {
         pub use crate::extension::host_control::HostControlExtension;
 
         /// The duplex endpoint registry handle and the handler type it serves.
-        #[cfg(all(
-            feature = "native-functions",
-            any(target_os = "linux", target_os = "macos")
-        ))]
+        #[cfg(feature = "native-functions")]
         pub use crate::extension::duplex::{DuplexHandler, DuplexRegistry};
+
+        /// The socket a duplex handler receives, and its std and tokio forms.
+        #[cfg(feature = "native-functions")]
+        pub use crate::extension::floor::{
+            DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf,
+        };
 
         /// The offload job registry handle and the job type it registers.
         #[cfg(all(

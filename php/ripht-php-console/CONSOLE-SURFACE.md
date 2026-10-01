@@ -43,8 +43,8 @@ owner**. Changes after v1.0 are ratified by both sides.
 > (a PhpValue front-end over `wire.rs`), with no example change. The v1.3 wire contract is unchanged.
 
 > **v1.5 (2026-09-28, owner-ratified; core + boundary review signed):** the console is **one bidirectional
-> duplex endpoint**, `"console"`, served by `ripht_console::session::console_session` (`fn(OwnedFd)`,
-> `crates/ripht-console/src/session.rs`). PHP opens it with the generic `ripht_duplex_open` +
+> duplex endpoint**, `"console"`, served by `ripht_console::session::console_session` (`fn(SessionSocket)`, the
+> blocking std stream a `DuplexSocket` converts into; `crates/ripht-console/src/session.rs`). PHP opens it with the generic `ripht_duplex_open` +
 > `ripht_fd_write`; there are **zero console-named natives**. Terminal control is **fixed at open**: the
 > first frame carries `{mode, brand}`, the handler takes raw mode (and the alternate screen) on its own tty
 > thread and answers ready, and its `Drop` guards restore the terminal on every exit, including a panic.

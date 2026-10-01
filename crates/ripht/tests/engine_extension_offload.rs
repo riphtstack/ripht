@@ -1,13 +1,8 @@
-#![cfg(all(
-    feature = "native-functions",
-    any(target_os = "linux", target_os = "macos")
-))]
+#![cfg(feature = "native-functions")]
 
 mod support;
 
-use std::os::fd::OwnedFd;
-
-use ripht::advanced::extension::{OffloadJob, worker_fingerprint};
+use ripht::advanced::extension::{DuplexSocket, OffloadJob, worker_fingerprint};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionVersion,
@@ -22,7 +17,7 @@ fn echo(input: &[u8]) -> Result<Vec<u8>, String> {
 
 const ECHO: OffloadJob = echo;
 
-fn close(_endpoint: OwnedFd) {}
+fn close(_endpoint: DuplexSocket) {}
 
 /// Declares its capabilities, then registers each listed offload job and duplex
 /// endpoint in order.

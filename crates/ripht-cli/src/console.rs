@@ -8,6 +8,7 @@
 //!
 //! Any other embedder registers the console exactly the same way — this type is the whole integration.
 
+use ripht::advanced::extension::DuplexSocket;
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionVersion,
@@ -32,7 +33,13 @@ impl EngineExtension for ConsoleEndpoint {
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         registry
             .duplex()?
-            .endpoint(ENDPOINT, ripht_console::session::console_session)
+            .endpoint(ENDPOINT, |socket: DuplexSocket| {
+                // A socket that cannot be made a blocking stream is dropped, so PHP reads
+                // end-of-file, as it does when the session's own socket setup fails.
+                if let Ok(stream) = socket.into_std() {
+                    ripht_console::session::console_session(stream);
+                }
+            })
     }
 }
 
