@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.13 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.14 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -92,6 +92,10 @@ owner**. Changes after v1.0 are ratified by both sides.
 
 > **v1.13 (2026-10-01, a fix to v1.8):** room for one line shows the first line cut with `…`, never a bare
 > `… N more lines` (§5.1 "Every frame fits the terminal").
+
+> **v1.14 (2026-10-01, owner-approved design; core and boundary reviewed):** a **capture** session
+> (§5.3): the same handler, decode, layout and render, drawing on no terminal and sending each frame back
+> to PHP as text when asked. It is how a screen is tested on the production path. Additive on wire v3.
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -430,7 +434,10 @@ finally
   the session's first draw — `ripht run` writes each PHP output chunk straight to fd 1.
 - **[v1.11] Platforms:** `ripht run` registers the `console` endpoint on Linux, macOS and Windows. On
   Windows the handler's socket is the non-blocking loopback TCP pair and it waits in `WSAPoll`, never on a
-  socket timeout (ripht-php `CONTRACT.md` § duplex).
+  socket timeout (ripht-php `CONTRACT.md` § duplex). [v1.14] A Windows console write blocks while the
+  window is paused, for example during a QuickEdit text selection: since v1.11, `TerminalOutput` on
+  Windows is one blocking `write_all` and flush (ripht-terminal `output.rs`), so the handler waits until
+  the window is released, PHP's frames coalesce meanwhile, and the restore on exit waits the same way.
 - ~~**CURRENT LIMITATIONS, measured on a real pty** (terminal still raw after `session()` returns; a render
   just before `close()` dropped; pre-session output landing inside the session)~~ — superseded 2026-09-28:
   all three fixed (`Duplex::finish()`; per-chunk stdout under `ripht run`), each pinned by a runtime test
@@ -441,6 +448,52 @@ finally
   a dup of the request pipe). So the tty
   check refuses `terminal_unavailable`. That's what protects a developer's terminal when a worker's fd 1
   is app stdout.
+
+### §5.3 — Capture sessions (v1.14)
+
+A capture session is a `console` session that draws on no terminal. The handler takes the same path as
+for a terminal (decode, layout, render) and sends each frame to PHP as plain text when PHP asks for it,
+so a screen under test runs exactly the code it runs live.
+
+```text
+PHP  -> config   {"v":3,"mode":"capture","columns":C,"rows":R,"brand":{…},"env":{… all null}}
+PHP  <- ready    {"v":3,"ready":true}
+PHP  -> render   {"v":3,"elements":[…]}                       kept; nothing is drawn
+PHP  -> press    {"v":3,"press":{"id":n,"code"|"char",…}}     <- the key event, with "seq":n
+PHP  -> resize   {"v":3,"resize":{"id":n,"columns":c,"rows":r}} <- a resize event, with "seq":n
+PHP  -> flush    {"v":3,"flush":{"id":n}}                     <- {"v":3,"event":{"kind":"frame","seq":n,"text":…}}
+```
+
+- **Deterministic.** The handler reads frames one at a time, in the order PHP sent them, and draws only
+  on a flush: never on a clock, and a spinner's frame does not advance. A frame event is the render of
+  everything sent before its flush, so a test waits on a `seq`, never on time. PHP opens capture sessions
+  `Policy::lossless()`, so no control frame is coalesced away.
+- **Hermetic.** Every frame renders from fixed facts: no color, ASCII glyphs, the session's size, one line
+  short of `rows` as on a terminal. The environment and the process terminal are never read, and the
+  foreground and tty checks are skipped, because there is no terminal to take.
+- **Bounded.** `columns` and `rows` are 1 to 1000, else `config_invalid`. A frame whose text would not fit
+  in one frame (`MAX_FRAME`) ends the session `terminal_failed`. A `press`, `resize` or `flush` that does
+  not decode, or that arrives on an `inline` or `alt` session, ends it `control_invalid`.
+- **Cheap.** Nothing is kept per frame. Open, one frame and close cost about 0.3 ms, and 500 sessions in
+  a row leave the open-descriptor count where it started (`tests/capture_lifecycle.rs`). The handler joins
+  its reader and writer threads before it returns, and a leaked thread would hold its socket clone, so a
+  flat descriptor count also means no thread outlived its session.
+- **Faithful.** At 80 columns, a captured frame is byte-identical to the `ripht-console-render ascii`
+  output for the same elements when the content fits the height (the binary always renders 80 wide; the
+  runtime case `capture_session_runs_the_real_path_off_a_terminal`).
+- **Ordered after the press, not after the screen.** The handler answers a flush as soon as it has echoed
+  the press before it, so a frame can show the screen before it handled the key. The test takes the key
+  (or resize) from `console()->events()` itself and hands it to the screen, letting it render, before it
+  calls `frame()`. A frame taken inside `batch()` shows the state from before the batch.
+- **Fails by name.** A test that never reads the events its presses come back as fills the 1024-deep
+  events channel, and the next call throws `ConsoleFault::overflow()` (the runtime case
+  `capture_unread_events_fail_by_name`). `press()` refuses a key that is not exactly one named key or one
+  character with `\InvalidArgumentException`, before it is sent.
+- **PHP:** `Session\Capture::open(Context, int $columns, int $rows, ?Brand)` and
+  `Capture::session(Context, $columns, $rows, ?Brand, callable(Context, Capture): T)`. On the handle:
+  `console()` is the `DuplexConsole` the screen renders to and reads events from; `press(KeyEvent): int`,
+  `resize(int, int): int` and `frame(): string` (flush, then wait for that frame). `KeyEvent` and
+  `ResizeEvent` carry `?int $seq`: the id of the capture control they answer, `null` from a terminal.
 
 ## §6 — Capability and Context dependency (churn-proof)
 
@@ -645,3 +698,10 @@ fix.
 **v1.13 — 2026-10-01.** A frame or box with room for one line shows its first line cut with `…`, not a
 bare count (§5.1): measured on CONSUMER screens, a one-line hint or failure line wider than the terminal
 showed only "… N more lines". The boundary seat found it and gates the fix.
+
+**v1.14 — 2026-10-01.** Capture sessions (§5.3): the `capture` config mode, the `press`, `resize` and
+`flush` controls, the `frame` event, `seq` on key and resize events, the `control_invalid` refusal, and
+`Session\Capture`. The QuickEdit write pause on Windows, recorded for v1.11's blocking output (§5.2).
+`Mode::Capture` is a new variant of the public `session::Mode`, so a consumer's exhaustive match on it needs
+the new arm. The owner approved the design in place of
+an in-process render native; core and the boundary seat reviewed it.
