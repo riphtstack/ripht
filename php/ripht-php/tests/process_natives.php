@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 /**
  * How a crossing's child ends and who reaps it.
- *   1) A runProcess cancelled by its deadline leaves no child: the pid is gone from the
- *      process table (ESRCH, so neither running nor a zombie), and the child never ran PHP
- *      shutdown.
+ *   1) A runProcess cancelled by its deadline leaves no child: on Unix the pid is gone from
+ *      the process table (ESRCH, so neither running nor a zombie); on Windows the floor has
+ *      waited on the child's handle and holds nothing left to reap, and no process runs
+ *      under the pid. The child never ran PHP shutdown.
  *   2) A successful runProcess leaves no child either, and its child also skipped PHP
  *      shutdown: it replied, then hard-exited.
- *   3) The cancel path's two steps, run against a live spawn: the child dies by SIGKILL and
- *      the reap reports that signal. A kill after that reap sends nothing and answers ok.
+ *   3) The cancel path's two steps, run against a live spawn: the child dies by SIGKILL
+ *      (Windows: TerminateProcess, exit code 1) and the reap reports it. A kill after that
+ *      reap sends nothing and answers ok.
  *   4) Kill and reap refuse a pid the floor did not spawn, without signaling or waiting.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
@@ -52,8 +54,24 @@ $files = static function (string $case): array {
     return ['pid' => $pid, 'marker' => $marker];
 };
 
-$gone = static function (int $pid): bool {
-    return $pid > 0 && posix_kill($pid, 0) === false && posix_get_last_error() === ESRCH_ERRNO;
+$windows = PHP_OS_FAMILY === 'Windows';
+
+/**
+ * Windows keeps an exited pid while any handle to the process is open, so "gone" there is
+ * the floor's own record: the reap waited on the handle and closed it, leaving nothing to
+ * reap, and `tasklist` shows no process under the pid.
+ */
+$gone = static function (int $pid) use ($windows): bool {
+    if ($pid <= 0) {
+        return false;
+    }
+    if ($windows) {
+        $listed = (string) shell_exec("tasklist /FI \"PID eq {$pid}\" /FO CSV /NH");
+
+        return ripht_process_reap($pid) === ['ok' => true] && !str_contains($listed, "\"{$pid}\"");
+    }
+
+    return posix_kill($pid, 0) === false && posix_get_last_error() === ESRCH_ERRNO;
 };
 
 /** 1) cancelled: the 1s deadline fires during the child's 6s sleep. */
@@ -98,7 +116,10 @@ $forking->kill($spawn['pid']);
 $status = $forking->reap($spawn['pid']);
 ripht_fd_close($spawn['handle']);
 
-$assert($status === ['signal' => SIGKILL], 'the killed spawn died by SIGKILL and the reap reports it');
+$assert(
+    $status === ($windows ? ['exit' => 1] : ['signal' => SIGKILL]),
+    'the killed spawn died by the kill and the reap reports it',
+);
 $assert($gone($spawn['pid']), 'the killed spawn is gone from the process table');
 $assert(ripht_process_kill($spawn['pid']) === ['ok' => true], 'a kill after the reap answers ok');
 $assert(ripht_process_reap($spawn['pid']) === ['ok' => true], 'a second reap answers ok with no status');
@@ -113,7 +134,7 @@ foreach ([$parent, 0, -1] as $pid) {
         );
     }
 }
-$assert(posix_kill($parent, 0), 'this process is still running after the refused kill');
+$assert($windows || posix_kill($parent, 0), 'this process is still running after the refused kill');
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

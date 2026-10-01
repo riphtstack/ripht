@@ -391,10 +391,10 @@ pub mod advanced {
 
         /// The PHP-runtime floor's native functions, the secret its operation
         /// fingerprint is keyed with, and the engine process entry that wires
-        /// the floor's offload jobs and secret.
+        /// the floor's fork, offload jobs, and secret.
         #[cfg(all(feature = "native-functions", windows))]
         pub use crate::extension::floor::{
-            EngineProcess, EngineProcessError, FingerprintSecret, RuntimeFloorExtension,
+            EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
             SecretError,
         };
 

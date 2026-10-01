@@ -153,8 +153,12 @@ if ($indexer instanceof AppEntry) {
             $strings[] = $leaf;
         }
     });
+    /** A Windows boot path holds backslashes too; a path to a file is not a class name. */
     $assert(
-        !array_any($strings, static fn (string $s): bool => class_exists($s) || interface_exists($s) || str_contains($s, '\\')),
+        !array_any(
+            $strings,
+            static fn (string $s): bool => !is_file($s) && (class_exists($s) || interface_exists($s) || str_contains($s, '\\')),
+        ),
         'no class name crosses outside the projected wires',
     );
 }

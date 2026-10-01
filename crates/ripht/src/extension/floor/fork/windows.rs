@@ -1,0 +1,634 @@
+//! The Windows arm of the fork: a `CreateProcessW` spawn whose child inherits its
+//! standard streams and one loopback socket and nothing else, and the child's side
+//! of taking that socket over.
+//!
+//! ```text
+//! parent  spawn lock
+//!         -> socket, NUL, stdout, stderr marked inheritable
+//!         -> CreateProcessW  bInheritHandles, HANDLE_LIST = those four
+//!         -> the four marked non-inheritable again
+//!         -> (pid, process HANDLE)
+//! child   SO_TYPE stream + loopback peer, else refused
+//!         -> socket made non-inheritable
+//!         -> preamble read under SO_RCVTIMEO
+//! ```
+//!
+//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` limits what the child inherits to the
+//! listed handles, so a handle another thread made inheritable never reaches it.
+//! Every listed handle must itself be inheritable while `CreateProcessW` runs, and
+//! a handle inheritable at that moment is visible to any list-less spawn running
+//! at the same time; the lock serializes this process's crossings, and the window
+//! closes as soon as `CreateProcessW` returns.
+
+use std::ffi::{OsStr, OsString, c_void};
+use std::io::{self, Read};
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, FromRawHandle, FromRawSocket, OwnedHandle, OwnedSocket, RawHandle,
+};
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use socket2::{SockRef, Type};
+use windows_sys::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+};
+use windows_sys::Win32::Networking::WinSock::{
+    SO_TYPE, SOCKET, SOCKET_ERROR, SOL_SOCKET, WSADATA, WSAGetLastError, WSAStartup, getsockopt,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+};
+
+use super::{ChildBootError, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble};
+
+/// Serializes this process's spawns, so a listed handle is inheritable for one
+/// `CreateProcessW` at a time.
+static SPAWN: Mutex<()> = Mutex::new(());
+
+/// Spawns `program` with `args`, the parent's environment plus `env` and
+/// [`FORK_CHILD_FD`] naming `child_end`'s `SOCKET` value, and returns its pid and
+/// process handle.
+///
+/// The child inherits exactly four handles: stdin on `NUL`, duplicates of the
+/// parent's stdout and stderr (`NUL` for a stream the parent does not have), and
+/// `child_end`, which keeps its value in the child. Every listed handle is
+/// non-inheritable again in this process when this returns.
+///
+/// # Errors
+///
+/// Returns the error a handle or spawn call reported, or `InvalidInput` for an
+/// argument holding a quote; nothing was started then.
+pub(super) fn spawn(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &str)],
+    child_end: &OwnedSocket,
+) -> io::Result<(u32, OwnedHandle)> {
+    let application = wide(program.as_os_str());
+    let mut command_line = command_line(program.as_os_str(), args)?;
+    let socket = child_end.as_raw_socket().to_string();
+    let environment = environment(env, &socket);
+
+    let stdin = open_nul()?;
+    let stdout = duplicate_std(STD_OUTPUT_HANDLE)?;
+    let stderr = duplicate_std(STD_ERROR_HANDLE)?;
+    let inherited: [HANDLE; 4] = [
+        child_end.as_raw_socket() as usize as HANDLE,
+        stdin.as_raw_handle(),
+        stdout.as_raw_handle(),
+        stderr.as_raw_handle(),
+    ];
+
+    let mut attributes = AttributeList::with_handles(&inherited)?;
+    // SAFETY: an all-zero `STARTUPINFOEXW` is a valid value; every field the call
+    // reads is set below.
+    let mut startup: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = inherited[1];
+    startup.StartupInfo.hStdOutput = inherited[2];
+    startup.StartupInfo.hStdError = inherited[3];
+    startup.lpAttributeList = attributes.as_mut_ptr();
+
+    // SAFETY: an all-zero `PROCESS_INFORMATION` is a valid out value.
+    let mut information: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+
+    let created = {
+        let _serialized = SPAWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Err(error) = set_inheritable(&inherited) {
+            clear_inheritable(&inherited);
+
+            return Err(error);
+        }
+
+        // SAFETY: every pointer is valid for the call: `application` and
+        // `environment` are NUL-terminated and outlive it, `command_line` is a
+        // writable NUL-terminated buffer, `startup` names an initialized attribute
+        // list whose handle array (`inherited`) outlives the call, and
+        // `information` is a valid out pointer.
+        let created = unsafe {
+            CreateProcessW(
+                application.as_ptr(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
+                environment.as_ptr().cast::<c_void>(),
+                std::ptr::null(),
+                &raw const startup.StartupInfo,
+                &raw mut information,
+            )
+        };
+        let error = io::Error::last_os_error();
+
+        clear_inheritable(&inherited);
+
+        if created == 0 { Err(error) } else { Ok(()) }
+    };
+
+    drop(attributes);
+    created?;
+
+    // SAFETY: `CreateProcessW` succeeded, so both handles are open and owned by
+    // this process alone from here on.
+    let (process, thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(information.hProcess as RawHandle),
+            OwnedHandle::from_raw_handle(information.hThread as RawHandle),
+        )
+    };
+
+    drop(thread);
+
+    Ok((information.dwProcessId, process))
+}
+
+/// Sets `HANDLE_FLAG_INHERIT` on every handle in `handles`, stopping at the first
+/// failure.
+fn set_inheritable(handles: &[HANDLE]) -> io::Result<()> {
+    for &handle in handles {
+        // SAFETY: each handle is open for the call and owned by the caller;
+        // `SetHandleInformation` only sets its inherit flag.
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    Ok(())
+}
+
+/// Clears `HANDLE_FLAG_INHERIT` on every handle in `handles`, whatever happened
+/// before. A handle whose flag cannot be cleared is closed moments later by its
+/// owner, so a failure here never decides the spawn's outcome: a child already
+/// started must still be recorded and reaped.
+fn clear_inheritable(handles: &[HANDLE]) {
+    for &handle in handles {
+        // SAFETY: each handle is open for the call and owned by the caller;
+        // `SetHandleInformation` only clears its inherit flag.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
+}
+
+/// A `PROC_THREAD_ATTRIBUTE_LIST` holding one `HANDLE_LIST`, deleted on drop. The
+/// handle array it points at must outlive every use of the list.
+struct AttributeList {
+    storage: Vec<usize>,
+}
+
+impl AttributeList {
+    fn with_handles(handles: &[HANDLE]) -> io::Result<Self> {
+        let mut size = 0_usize;
+
+        // SAFETY: a null list with a size out pointer only reports the size needed;
+        // the call fails with `ERROR_INSUFFICIENT_BUFFER` by design.
+        unsafe {
+            InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &raw mut size);
+        }
+
+        let mut list = Self {
+            storage: vec![0; size.div_ceil(size_of::<usize>())],
+        };
+
+        // SAFETY: `storage` is a writable, pointer-aligned buffer of at least
+        // `size` bytes, as the sizing call asked.
+        if unsafe { InitializeProcThreadAttributeList(list.as_mut_ptr(), 1, 0, &raw mut size) } == 0
+        {
+            // Nothing was initialized, so `Drop` must not delete the list.
+            list.storage = Vec::new();
+
+            return Err(io::Error::last_os_error());
+        }
+
+        // SAFETY: the list is initialized; `handles` is valid for
+        // `size_of_val(handles)` bytes and the caller keeps it alive while the list
+        // is used.
+        let updated = unsafe {
+            UpdateProcThreadAttribute(
+                list.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast::<c_void>(),
+                size_of_val(handles),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            )
+        };
+
+        if updated == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        Ok(list)
+    }
+
+    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.storage.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for AttributeList {
+    fn drop(&mut self) {
+        if self.storage.is_empty() {
+            return;
+        }
+
+        // SAFETY: the list was initialized by `InitializeProcThreadAttributeList`
+        // and is deleted once.
+        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) }
+    }
+}
+
+/// Opens the `NUL` device for reading and writing, non-inheritable.
+fn open_nul() -> io::Result<OwnedHandle> {
+    let name = wide(OsStr::new("NUL"));
+
+    // SAFETY: `name` is NUL-terminated and outlives the call; a null security
+    // descriptor makes the handle non-inheritable.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+
+    // SAFETY: `CreateFileW` succeeded, so `handle` is open and owned here alone.
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) })
+}
+
+/// A non-inheritable duplicate of this process's standard handle `which`, or the
+/// `NUL` device when the process has none.
+fn duplicate_std(which: u32) -> io::Result<OwnedHandle> {
+    // SAFETY: `GetStdHandle` only reads the process's standard-handle table.
+    let source = unsafe { GetStdHandle(which) };
+
+    if source.is_null() || source == INVALID_HANDLE_VALUE {
+        return open_nul();
+    }
+
+    let mut duplicate: HANDLE = std::ptr::null_mut();
+
+    // SAFETY: `source` is this process's standard handle, `duplicate` is a valid
+    // out pointer, and the pseudo-handle names this process on both sides.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            source,
+            GetCurrentProcess(),
+            &raw mut duplicate,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+
+    if duplicated == 0 {
+        // A standard handle that cannot be duplicated (a closed console, for
+        // one) is replaced by `NUL` rather than failing the spawn.
+        return open_nul();
+    }
+
+    // SAFETY: `DuplicateHandle` succeeded, so `duplicate` is open and owned here.
+    Ok(unsafe { OwnedHandle::from_raw_handle(duplicate as RawHandle) })
+}
+
+/// `"program" arg ...` as a NUL-terminated UTF-16 command line: the program is
+/// always quoted, an argument only when it is empty or holds whitespace.
+///
+/// # Errors
+///
+/// `InvalidInput` for a program or argument holding `"`, which this quoting does
+/// not escape.
+fn command_line(program: &OsStr, args: &[&OsStr]) -> io::Result<Vec<u16>> {
+    let mut line = Vec::new();
+
+    for (index, part) in std::iter::once(program)
+        .chain(args.iter().copied())
+        .enumerate()
+    {
+        if part.encode_wide().any(|unit| unit == u16::from(b'"')) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "a spawn argument holds a quote",
+            ));
+        }
+
+        if index > 0 {
+            line.push(u16::from(b' '));
+        }
+
+        let quoted = index == 0
+            || part.is_empty()
+            || part
+                .encode_wide()
+                .any(|unit| unit == u16::from(b' ') || unit == u16::from(b'\t'));
+
+        if quoted {
+            line.push(u16::from(b'"'));
+        }
+
+        line.extend(part.encode_wide());
+
+        if quoted {
+            line.push(u16::from(b'"'));
+        }
+    }
+
+    line.push(0);
+
+    Ok(line)
+}
+
+/// The parent's environment with `overrides` and `FORK_CHILD_FD=<socket>` set, as
+/// a sorted, double-NUL-terminated UTF-16 block. Names compare case-insensitively,
+/// as Windows compares them.
+fn environment(overrides: &[(&str, &str)], socket: &str) -> Vec<u16> {
+    let overrides: Vec<(OsString, OsString)> = overrides
+        .iter()
+        .copied()
+        .chain(std::iter::once((FORK_CHILD_FD, socket)))
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+        .collect();
+    let folded = |key: &OsStr| key.to_string_lossy().to_uppercase();
+    let mut variables: Vec<(OsString, OsString)> = std::env::vars_os()
+        .filter(|(key, _)| {
+            !overrides
+                .iter()
+                .any(|(name, _)| folded(name) == folded(key))
+        })
+        .chain(overrides.iter().cloned())
+        .collect();
+
+    variables.sort_by_cached_key(|(key, _)| folded(key));
+
+    let mut block = Vec::new();
+
+    for (key, value) in &variables {
+        block.extend(key.encode_wide());
+        block.push(u16::from(b'='));
+        block.extend(value.encode_wide());
+        block.push(0);
+    }
+
+    block.push(0);
+
+    block
+}
+
+/// `value` as a NUL-terminated UTF-16 string.
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+/// Takes ownership of the socket the parent named, after checking it is a stream
+/// socket connected to a loopback peer, and makes it non-inheritable so nothing
+/// this child spawns receives it.
+pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedSocket, ChildBootError> {
+    let raw = named
+        .and_then(|value| value.to_str())
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value != 0)
+        .ok_or_else(|| ChildBootError::Descriptor(format!("{FORK_CHILD_FD} is not a socket")))?;
+
+    start_winsock().map_err(|error| ChildBootError::Descriptor(error.to_string()))?;
+
+    let kind = stream_type(raw as SOCKET).map_err(ChildBootError::Descriptor)?;
+
+    if kind != i32::from(Type::STREAM) {
+        return Err(ChildBootError::Descriptor(
+            "not a stream socket".to_string(),
+        ));
+    }
+
+    // SAFETY: `raw` is an open socket (`getsockopt` above succeeded on it), the one
+    // the parent listed for this process; nothing else here has claimed it, so this
+    // is its only owner.
+    let socket = unsafe { OwnedSocket::from_raw_socket(raw) };
+    let peer = SockRef::from(&socket)
+        .peer_addr()
+        .map_err(|error| ChildBootError::Descriptor(format!("peer: {error}")))?;
+
+    if !peer
+        .as_socket()
+        .as_ref()
+        .is_some_and(|address| address.ip().is_loopback())
+    {
+        return Err(ChildBootError::Descriptor(
+            "peer is not loopback".to_string(),
+        ));
+    }
+
+    SockRef::from(&socket)
+        .set_no_inherit(true)
+        .map_err(|error| ChildBootError::Descriptor(format!("inherit: {error}")))?;
+
+    Ok(socket)
+}
+
+/// Starts Winsock for this process. Nothing has made a socket call yet in a child
+/// at this point, and `getsockopt` refuses until Winsock is started.
+fn start_winsock() -> io::Result<()> {
+    // SAFETY: an all-zero `WSADATA` is a valid value for `WSAStartup` to fill.
+    let mut data: WSADATA = unsafe { std::mem::zeroed() };
+
+    // SAFETY: `data` is a valid out pointer. Winsock counts starts, so the later
+    // starts `std` and `socket2` make are balanced independently.
+    match unsafe { WSAStartup(0x202, &raw mut data) } {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+/// The `SO_TYPE` of `socket`, or why it could not be read: a value that is not a
+/// socket fails here.
+fn stream_type(socket: SOCKET) -> Result<i32, String> {
+    let mut kind = 0_i32;
+    let mut length = size_of::<i32>() as i32;
+
+    // SAFETY: `kind` and `length` are valid out pointers sized for an `i32`;
+    // `getsockopt` on a value that is not a socket fails without side effects.
+    let read = unsafe {
+        getsockopt(
+            socket,
+            SOL_SOCKET,
+            SO_TYPE,
+            (&raw mut kind).cast(),
+            &raw mut length,
+        )
+    };
+
+    if read == SOCKET_ERROR {
+        // SAFETY: `WSAGetLastError` reads this thread's last Winsock error.
+        let error = unsafe { WSAGetLastError() };
+
+        return Err(io::Error::from_raw_os_error(error).to_string());
+    }
+
+    Ok(kind)
+}
+
+/// Reads the preamble off `socket` within [`PREAMBLE_TIMEOUT`], each read bounded
+/// by the time left, then clears the receive timeout for PHP.
+pub(super) fn consume_preamble(
+    socket: OwnedSocket,
+) -> Result<(OwnedSocket, Preamble), ChildBootError> {
+    let mut reader = DeadlineReader {
+        socket: &socket,
+        deadline: Instant::now() + PREAMBLE_TIMEOUT,
+    };
+    let preamble = read_preamble(&mut reader).map_err(ChildBootError::Preamble)?;
+
+    SockRef::from(&socket)
+        .set_read_timeout(None)
+        .map_err(|error| ChildBootError::Descriptor(format!("read timeout: {error}")))?;
+
+    Ok((socket, preamble))
+}
+
+/// Reads from a socket, failing with `TimedOut` once `deadline` passes.
+struct DeadlineReader<'socket> {
+    socket: &'socket OwnedSocket,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+
+        let socket = SockRef::from(self.socket);
+
+        socket.set_read_timeout(Some(remaining))?;
+
+        (&*socket).read(buffer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::windows::io::AsRawSocket;
+
+    use windows_sys::Win32::Foundation::{GetHandleInformation, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+
+    use super::*;
+    use crate::extension::floor::sys;
+
+    fn inheritable(handle: HANDLE) -> bool {
+        let mut flags = 0_u32;
+
+        // SAFETY: `handle` is open for the call; the flags land in `flags`.
+        assert_ne!(unsafe { GetHandleInformation(handle, &raw mut flags) }, 0);
+
+        flags & HANDLE_FLAG_INHERIT != 0
+    }
+
+    /// The child runs and is reaped through its handle, and the socket it was
+    /// handed is non-inheritable again in the parent.
+    #[test]
+    fn a_spawned_child_is_reaped_through_its_handle() {
+        let (_parent_end, child_end) = sys::pair("spawn_socketpair", false).expect("pair");
+        let comspec = std::env::var_os("ComSpec").expect("ComSpec");
+        let (pid, process) = spawn(
+            Path::new(&comspec),
+            &[OsStr::new("/c"), OsStr::new("exit 5")],
+            &[],
+            &child_end,
+        )
+        .expect("spawn");
+
+        assert_ne!(pid, 0);
+        assert!(!inheritable(child_end.as_raw_socket() as usize as HANDLE));
+
+        // SAFETY: `process` is an open process handle for both calls, and `code` is a
+        // valid out pointer.
+        unsafe {
+            assert_eq!(
+                WaitForSingleObject(process.as_raw_handle(), INFINITE),
+                WAIT_OBJECT_0
+            );
+
+            let mut code = 0_u32;
+
+            assert_ne!(
+                GetExitCodeProcess(process.as_raw_handle(), &raw mut code),
+                0
+            );
+            assert_eq!(code, 5);
+        }
+    }
+
+    #[test]
+    fn the_environment_block_is_sorted_and_overridden() {
+        let block = environment(&[("RIPHT_FORK_CHILD", "1")], "1234");
+        let text = String::from_utf16(&block).expect("utf-16");
+        let entries: Vec<&str> = text.trim_end_matches('\0').split('\0').collect();
+        let keys: Vec<String> = entries
+            .iter()
+            .map(|entry| {
+                entry[..entry[1..].find('=').map_or(entry.len(), |at| at + 1)].to_uppercase()
+            })
+            .collect();
+        let mut sorted = keys.clone();
+
+        sorted.sort();
+
+        assert_eq!(keys, sorted);
+        assert!(block.ends_with(&[0, 0]));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.starts_with("RIPHT_FORK_CHILD_FD="))
+                .count(),
+            1
+        );
+        assert!(entries.contains(&"RIPHT_FORK_CHILD_FD=1234"));
+        assert!(entries.contains(&"RIPHT_FORK_CHILD=1"));
+    }
+
+    #[test]
+    fn the_command_line_quotes_what_needs_it_and_refuses_a_quote() {
+        let line = command_line(
+            OsStr::new(r"C:\a b\ripht.exe"),
+            &[OsStr::new("/c"), OsStr::new("exit 5")],
+        )
+        .expect("no quotes");
+
+        assert_eq!(
+            String::from_utf16(&line).expect("utf-16"),
+            "\"C:\\a b\\ripht.exe\" /c \"exit 5\"\0"
+        );
+        assert!(command_line(OsStr::new("a\"b"), &[]).is_err());
+    }
+}

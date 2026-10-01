@@ -11,8 +11,11 @@ use std::env;
 use std::error::Error;
 use std::fs;
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
@@ -49,6 +52,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 /// A key file secret longer than HMAC's block size, so the fork transfers it as
 /// its digest.
+#[cfg(unix)]
 const LONG_KEY: &[u8] =
     b"engine-floor-known-key-bytes-longer-than-the-sha256-block-size-0123456789";
 
@@ -62,7 +66,7 @@ type Case = (&'static str, fn(EngineProcess) -> CaseResult);
 /// A finished subprocess: its exit code, stdout, and stderr.
 type Finished = (Option<i32>, Vec<u8>, Vec<u8>);
 
-const CASES: [Case; 8] = [
+const CASES: &[Case] = &[
     (
         "process_run_refuses_without_a_fork_boot",
         process_run_refuses_without_a_fork_boot,
@@ -75,7 +79,13 @@ const CASES: [Case; 8] = [
         "preamble_rejects_bad_version_before_engine_start",
         preamble_rejects_bad_version_before_engine_start,
     ),
+    #[cfg(unix)]
     ("child_stdin_is_dev_null", child_stdin_is_dev_null),
+    (
+        "child_environ_has_no_fork_markers",
+        child_environ_has_no_fork_markers,
+    ),
+    #[cfg(unix)]
     (
         "child_environ_has_no_fork_markers_and_no_secret",
         child_environ_has_no_fork_markers_and_no_secret,
@@ -88,6 +98,7 @@ const CASES: [Case; 8] = [
         "shutdown_closes_duplex_handles_before_exit",
         shutdown_closes_duplex_handles_before_exit,
     ),
+    #[cfg(unix)]
     ("start_ignores_sigpipe", start_ignores_sigpipe),
 ];
 
@@ -309,13 +320,13 @@ fn fork_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
         }
         $prefix = floor_read_exact($run['handle'], 4);
         $reply = $prefix === null ? null : floor_read_exact($run['handle'], unpack('N', $prefix)[1]);
-        pcntl_waitpid($run['pid'], $status);
+        $reaped = ripht_process_reap($run['pid']);
         echo json_encode([
             'run' => ['ok' => true],
             'init' => base64_encode($init),
             'parent_mint' => $mint,
             'reply' => $reply === null ? null : json_decode($reply, true),
-            'child_exit' => pcntl_wexitstatus($status),
+            'child_exit' => $reaped['exit'] ?? $reaped,
             'root_secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
         ]);
     "#
@@ -450,6 +461,7 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
 
 /// Spawns this binary as a fork child over a socketpair carrying `preamble`, then
 /// closes the parent end so the child sees EOF after it.
+#[cfg(unix)]
 fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
     use std::io::Write;
 
@@ -472,6 +484,52 @@ fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
     Ok(wait_bounded(child, CASE_BOUND)?)
 }
 
+/// Spawns this binary as a fork child over a loopback pair carrying `preamble`,
+/// then closes the parent end so the child sees EOF after it. The child end is
+/// made inheritable for `Command`, which inherits every inheritable handle.
+#[cfg(windows)]
+fn spawn_crafted_child(preamble: &[u8]) -> Result<Finished, Box<dyn Error>> {
+    use std::io::Write;
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+    use std::os::windows::io::AsRawSocket;
+
+    use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut parent = TcpStream::connect(listener.local_addr()?)?;
+    let (child_end, _) = listener.accept()?;
+    let raw = child_end.as_raw_socket();
+
+    // SAFETY: `raw` is the open socket `child_end` owns for the call;
+    // `SetHandleInformation` only sets its inherit flag.
+    if unsafe {
+        SetHandleInformation(
+            raw as usize as HANDLE,
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+
+    parent.write_all(preamble)?;
+
+    let child = Command::new(env::current_exe()?)
+        .env("RIPHT_FORK_CHILD", "1")
+        .env("RIPHT_FORK_CHILD_FD", raw.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    drop(child_end);
+    drop(parent);
+
+    Ok(wait_bounded(child, CASE_BOUND)?)
+}
+
+#[cfg(unix)]
 fn clear_cloexec(stream: &UnixStream) -> CaseResult {
     // SAFETY: F_GETFD/F_SETFD only read and rewrite the descriptor flags of an fd
     // this test owns.
@@ -487,6 +545,7 @@ fn clear_cloexec(stream: &UnixStream) -> CaseResult {
     Ok(())
 }
 
+#[cfg(unix)]
 fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
     start_forking(&process, FingerprintSecret::ephemeral()?)?;
 
@@ -498,9 +557,29 @@ fn child_stdin_is_dev_null(process: EngineProcess) -> CaseResult {
     })
 }
 
+/// Neither fork marker survives into the child's environment, and the root sees
+/// no secret variable.
+fn child_environ_has_no_fork_markers(process: EngineProcess) -> CaseResult {
+    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+
+    for field in ["marker_absent", "fd_absent", "secret_env_absent"] {
+        ensure(reply[field] == true, || {
+            format!("{field} is false: {reply}")
+        })?;
+    }
+
+    ensure(round_trip["root_secret_env_absent"] == true, || {
+        format!("the root sees a secret variable: {round_trip}")
+    })
+}
+
 /// Neither fork marker survives into the child's environment, and the key — a
 /// known key-file secret here — appears in no name or value of it, nor in the
 /// root's.
+#[cfg(unix)]
 fn child_environ_has_no_fork_markers_and_no_secret(process: EngineProcess) -> CaseResult {
     let directory = tempfile::tempdir()?;
     let key_path = directory.path().join("fingerprint.key");
@@ -595,6 +674,7 @@ fn shutdown_closes_duplex_handles_before_exit(process: EngineProcess) -> CaseRes
 
 /// `start` leaves `SIGPIPE` ignored even when the process began with the default
 /// disposition.
+#[cfg(unix)]
 fn start_ignores_sigpipe(process: EngineProcess) -> CaseResult {
     // SAFETY: `signal` only sets this process's SIGPIPE disposition. The Rust
     // runtime ignores SIGPIPE before `main`; the default is restored so the case
@@ -612,6 +692,7 @@ fn start_ignores_sigpipe(process: EngineProcess) -> CaseResult {
     })
 }
 
+#[cfg(unix)]
 fn sigpipe_disposition() -> Result<libc::sighandler_t, Box<dyn Error>> {
     // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
     let mut current: libc::sigaction = unsafe { std::mem::zeroed() };

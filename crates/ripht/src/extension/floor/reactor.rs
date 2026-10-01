@@ -31,8 +31,6 @@
 
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
-use std::os::fd::OwnedFd;
-#[cfg(unix)]
 use std::sync::TryLockError;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -397,7 +395,6 @@ pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
 ///
 /// Returns a reason when the pair or the preamble write fails; nothing is
 /// registered then.
-#[cfg(unix)]
 pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, Owned), String> {
     let (parent_end, child_end) = sys::pair("spawn_socketpair", false)?;
     let mut unwritten = preamble;
@@ -442,24 +439,27 @@ pub fn duplex_pair() -> Result<(u64, DuplexSocket), String> {
     })
 }
 
-/// Adopts the socketpair end a fork child inherited across its `execve` and returns
-/// its opaque handle, so the child's PHP reads the init frame and writes its reply
-/// through the same `ripht_fd_*` surface every other handle uses. The end is made
-/// `CLOEXEC` here, so no process this child spawns in turn inherits it. Called
-/// once, on the carrier thread, after the child consumed its preamble.
+/// Adopts the socket a fork child inherited and returns its opaque handle, so the
+/// child's PHP reads the init frame and writes its reply through the same
+/// `ripht_fd_*` surface every other handle uses. No process this child spawns in
+/// turn inherits it: on Unix the end is made `CLOEXEC` here, and on Windows the
+/// child's socket check already made it non-inheritable. Called once, on the
+/// carrier thread, after the child consumed its preamble.
 ///
 /// # Errors
 ///
 /// Returns a reason when the reactor is not open or the `CLOEXEC` change fails.
-#[cfg(unix)]
-pub fn adopt(fd: OwnedFd) -> Result<u64, String> {
-    set_cloexec(&fd)?;
-    suppress_sigpipe(&fd);
+pub fn adopt(socket: Owned) -> Result<u64, String> {
+    #[cfg(unix)]
+    {
+        set_cloexec(&socket)?;
+        suppress_sigpipe(&socket);
+    }
 
     with_reactor(|reactor| {
         let id = reactor.next;
         reactor.next += 1;
-        reactor.fds.insert(id, fd);
+        reactor.fds.insert(id, socket);
         Ok(id)
     })
 }
@@ -546,7 +546,7 @@ pub(crate) fn shutdown_write(id: u64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::os::fd::{AsRawFd, IntoRawFd, RawFd};
+    use std::os::fd::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
 
     use super::*;
     #[cfg(unix)]

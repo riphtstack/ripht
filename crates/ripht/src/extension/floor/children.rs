@@ -3,70 +3,87 @@
 //! `ripht_process_hard_exit`.
 //!
 //! ```text
-//! spawn_child  -> record(pid)          Live
-//! kill(pid)    -> SIGKILL exactly pid  Live only; Reaped sends nothing
-//! reap(pid)    -> waitid WNOWAIT pid   unlocked: wait until it is a zombie
-//!              -> waitpid WNOHANG pid  locked: reap and mark Reaped together
+//!              Unix                        Windows
+//! spawn_child  record(pid)                 record(pid, process HANDLE)
+//! kill(pid)    SIGKILL exactly pid         TerminateProcess(handle, 1)
+//! reap(pid)    waitid WNOWAIT, unlocked    WaitForSingleObject, unlocked
+//!              waitpid WNOHANG, locked     GetExitCodeProcess, locked
+//!              -> Reaped                   -> Reaped, handle closed
 //! ```
 //!
 //! Kill and reap act only on a pid this table holds, and only on that pid: never
 //! a process group, never `waitpid(-1)`, so a child some other part of the host
 //! spawned is never signaled or reaped here. A pid is signaled only while it is
 //! `Live`, under the table lock, and the reap that frees it marks it `Reaped`
-//! under that same lock. A zombie keeps its pid, so no kill can reach a process
-//! that reused the pid of a child reaped here. The table remembers the last
+//! under that same lock. A Unix zombie keeps its pid, and on Windows the held
+//! process handle keeps it, so no kill can reach a process that reused the pid of
+//! a child reaped here. On Windows both calls go through the handle and never
+//! through the pid; the reap closes the handle. The table remembers the last
 //! [`REAPED_HISTORY`] reaped pids so a late kill or a second reap of one is a
 //! no-op; an older one is refused [`UNKNOWN_PROCESS`] and is equally not
 //! signaled.
 
-#[cfg(unix)]
 use std::collections::{BTreeMap, VecDeque};
-#[cfg(unix)]
 use std::io;
-#[cfg(unix)]
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The refusal for a pid this process did not spawn, or reaped too long ago to
 /// remember.
-#[cfg(unix)]
 pub(crate) const UNKNOWN_PROCESS: &str = "unknown_process";
 
 /// How many reaped pids the table remembers.
-#[cfg(unix)]
 const REAPED_HISTORY: usize = 1024;
+
+/// The exit code a Windows child ended by [`kill`] reports.
+#[cfg(windows)]
+const TERMINATED_STATUS: u32 = 1;
+
+/// How long a Windows [`kill`] waits for a child that was already exiting.
+#[cfg(windows)]
+const EXITING_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The exit status a hard exit leaves where it cannot leave a signal: 128 plus
 /// `SIGKILL`'s number, the status a shell reports for a SIGKILLed process.
 const HARD_EXIT_STATUS: u8 = 137;
 
 /// One spawned child.
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum Record {
-    /// Spawned and not yet reaped. The Windows spawn adds the process `HANDLE`
-    /// here, so its kill and reap go by handle rather than by pid.
+    /// Spawned and not yet reaped. On Windows its process handle is in
+    /// [`Table::processes`] under the same pid.
     Live,
     /// Reaped; its pid may already belong to another process.
     Reaped,
 }
 
-#[cfg(unix)]
 struct Table {
     records: BTreeMap<u32, Record>,
     reaped: VecDeque<u32>,
+    /// The process handle of every `Live` Windows child. A reap waits on a clone
+    /// of the `Arc` without the table lock; the handle closes when the reap that
+    /// marks the child `Reaped` drops the last clone.
+    #[cfg(windows)]
+    processes: BTreeMap<u32, Arc<OwnedHandle>>,
 }
 
-#[cfg(unix)]
 impl Table {
     const fn new() -> Self {
         Self {
             records: BTreeMap::new(),
             reaped: VecDeque::new(),
+            #[cfg(windows)]
+            processes: BTreeMap::new(),
         }
     }
 
     fn mark_reaped(&mut self, pid: u32) {
         self.records.insert(pid, Record::Reaped);
+        #[cfg(windows)]
+        self.processes.remove(&pid);
         self.reaped.push_back(pid);
 
         while self.reaped.len() > REAPED_HISTORY {
@@ -84,34 +101,29 @@ impl Table {
     }
 }
 
-#[cfg(unix)]
 static TABLE: Mutex<Table> = Mutex::new(Table::new());
 
-#[cfg(unix)]
 fn table() -> MutexGuard<'static, Table> {
     TABLE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a kill did.
-#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Kill {
-    /// `SIGKILL` went to the pid.
+    /// `SIGKILL` went to the pid, or `TerminateProcess` to its handle.
     Sent,
     /// The pid was already reaped here; nothing was sent.
     AlreadyReaped,
 }
 
 /// What a reap observed.
-#[cfg_attr(
-    windows,
-    expect(dead_code, reason = "the Windows spawn's reap constructs it")
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Exit {
-    /// The child called `exit` with this status.
+    /// The child called `exit` with this status. A Windows child always reports
+    /// its exit code here, including [`TERMINATED_STATUS`] after a [`kill`].
     Exited(i32),
     /// The child was ended by this signal.
+    #[cfg_attr(windows, expect(dead_code, reason = "Windows has no signals"))]
     Signaled(i32),
     /// The child was reaped before this call, here or by a reaper outside this
     /// table, so its status is gone.
@@ -274,6 +286,120 @@ fn pid_t(pid: i64) -> Result<libc::pid_t, String> {
         .ok_or_else(|| UNKNOWN_PROCESS.to_string())
 }
 
+/// Records a child [`super::fork::spawn_child`] just spawned, with the process
+/// handle its kill and reap go through. A pid reaped earlier and now reused by
+/// this spawn becomes `Live` again.
+#[cfg(windows)]
+pub(crate) fn record(pid: u32, process: OwnedHandle) {
+    let mut table = table();
+
+    table.records.insert(pid, Record::Live);
+    table.processes.insert(pid, Arc::new(process));
+}
+
+/// The pid as a table key, with its record and, while it is `Live`, its process
+/// handle.
+#[cfg(windows)]
+fn lookup(table: &Table, pid: i64) -> Option<(u32, Option<Arc<OwnedHandle>>)> {
+    let key = u32::try_from(pid).ok()?;
+
+    match table.records.get(&key)? {
+        Record::Live => Some((key, table.processes.get(&key).cloned())),
+        Record::Reaped => Some((key, None)),
+    }
+}
+
+/// Ends the live child `pid` through its process handle with
+/// `TerminateProcess(handle, 1)`.
+///
+/// The handle is cloned out of the table and the call runs without the lock: the
+/// open handle keeps the pid from being reused, so even a reap racing this kill
+/// leaves the call naming the same, already ended, process. A child that is
+/// already exiting refuses termination with `ERROR_ACCESS_DENIED`; the kill then
+/// waits up to [`EXITING_BOUND`] for it to end, and reports it sent.
+///
+/// # Errors
+///
+/// [`UNKNOWN_PROCESS`] for a pid the table does not hold, or `kill: <os error>`.
+#[cfg(windows)]
+pub(crate) fn kill(pid: i64) -> Result<Kill, String> {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+    let Some((_, live)) = lookup(&table(), pid) else {
+        return Err(UNKNOWN_PROCESS.to_string());
+    };
+    let Some(process) = live else {
+        return Ok(Kill::AlreadyReaped);
+    };
+
+    // SAFETY: `process` is an open process handle, kept open by the `Arc` clone
+    // for the call; `TerminateProcess` names exactly that process.
+    if unsafe { TerminateProcess(process.as_raw_handle(), TERMINATED_STATUS) } != 0 {
+        return Ok(Kill::Sent);
+    }
+
+    let error = io::Error::last_os_error();
+    let bound = u32::try_from(EXITING_BOUND.as_millis()).unwrap_or(u32::MAX);
+
+    // SAFETY: as above; the wait is bounded.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), bound) } == WAIT_OBJECT_0 {
+        return Ok(Kill::Sent);
+    }
+
+    Err(format!("kill: {error}"))
+}
+
+/// Waits for the live child `pid` to end and reaps it: its exit code is read after
+/// the wait, and its process handle is closed.
+///
+/// # Errors
+///
+/// [`UNKNOWN_PROCESS`] for a pid the table does not hold, without waiting, or
+/// `reap: <os error>`.
+#[cfg(windows)]
+pub(crate) fn reap(pid: i64) -> Result<Exit, String> {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, INFINITE, WaitForSingleObject,
+    };
+
+    let (key, process) = {
+        let table = table();
+
+        match lookup(&table, pid) {
+            None => return Err(UNKNOWN_PROCESS.to_string()),
+            Some((_, None)) => return Ok(Exit::Unobserved),
+            Some((key, Some(process))) => (key, process),
+        }
+    };
+
+    // Wait without the lock, so a kill from another thread can end the child.
+    // SAFETY: `process` is an open process handle; the `Arc` clone keeps it open
+    // for the whole wait.
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
+        return Err(format!("reap: {}", io::Error::last_os_error()));
+    }
+
+    let mut table = table();
+
+    if table.records.get(&key) != Some(&Record::Live) {
+        return Ok(Exit::Unobserved);
+    }
+
+    let mut code = 0_u32;
+
+    // SAFETY: `process` is open and has ended, so the code read is final rather
+    // than `STILL_ACTIVE`; `code` is a valid out pointer for the call.
+    if unsafe { GetExitCodeProcess(process.as_raw_handle(), &raw mut code) } == 0 {
+        return Err(format!("reap: {}", io::Error::last_os_error()));
+    }
+
+    table.mark_reaped(key);
+
+    Ok(Exit::Exited(code.cast_signed()))
+}
+
 /// Ends this process at once, without engine teardown, destructors, or exit
 /// handlers: `SIGKILL` to itself, as a parent's kill would.
 #[cfg(unix)]
@@ -292,9 +418,17 @@ pub(crate) fn hard_exit() -> ! {
 
 /// Ends this process at once, without engine teardown, destructors, or DLL
 /// detach: `TerminateProcess` on itself, as a parent's kill would.
+///
+/// The floor's handles are closed and its standard-stream relays drained first
+/// ([`super::reset`]). A terminated Windows process resets every socket it still
+/// holds, so its peer reads `10054` and loses whatever it had not read yet, such
+/// as a reply written just before this call; a socket closed beforehand ends with
+/// its data and a FIN, as a Unix socket does when `SIGKILL` closes it.
 #[cfg(windows)]
 pub(crate) fn hard_exit() -> ! {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+
+    super::reset();
 
     // SAFETY: `GetCurrentProcess` returns a pseudo-handle that is always valid for
     // this process, and `TerminateProcess` on it does not return on success.
@@ -487,5 +621,120 @@ mod tests {
         assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
         assert!(libc::WIFSIGNALED(status));
         assert_eq!(libc::WTERMSIG(status), libc::SIGKILL);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::extension::floor::test_globals;
+
+    /// Spawns `cmd /c <script>` and records it with its process handle. The
+    /// returned stdin keeps a `pause` waiting until it is dropped.
+    fn owned(script: &str) -> (i64, Option<std::process::ChildStdin>) {
+        let mut child = Command::new("cmd")
+            .args(["/c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn");
+        let stdin = child.stdin.take();
+        let pid = child.id();
+
+        // SAFETY: `into_raw_handle` hands over the child's open process handle,
+        // which nothing else owns afterwards.
+        record(pid, unsafe {
+            OwnedHandle::from_raw_handle(child.into_raw_handle())
+        });
+
+        (i64::from(pid), stdin)
+    }
+
+    fn is_reaped(pid: i64) -> bool {
+        table().records.get(&(pid as u32)) == Some(&Record::Reaped)
+            && !table().processes.contains_key(&(pid as u32))
+    }
+
+    #[test]
+    fn a_killed_child_is_reaped_with_the_terminated_status() {
+        let _globals = test_globals();
+        let (pid, _stdin) = owned("pause");
+
+        assert_eq!(kill(pid), Ok(Kill::Sent));
+        assert_eq!(reap(pid), Ok(Exit::Exited(1)));
+        assert!(is_reaped(pid));
+    }
+
+    #[test]
+    fn a_child_that_exits_is_reaped_with_its_code() {
+        let _globals = test_globals();
+        let (pid, _stdin) = owned("exit 7");
+
+        assert_eq!(reap(pid), Ok(Exit::Exited(7)));
+    }
+
+    #[test]
+    fn a_kill_after_the_reap_sends_nothing() {
+        let _globals = test_globals();
+        let (pid, _stdin) = owned("pause");
+
+        assert_eq!(kill(pid), Ok(Kill::Sent));
+        assert_eq!(reap(pid), Ok(Exit::Exited(1)));
+        assert_eq!(kill(pid), Ok(Kill::AlreadyReaped));
+        assert_eq!(reap(pid), Ok(Exit::Unobserved));
+    }
+
+    /// A kill of a child that already exited reports it sent: the child is ended.
+    #[test]
+    fn a_kill_of_an_exited_child_is_sent() {
+        let _globals = test_globals();
+        let (pid, _stdin) = owned("exit 3");
+        let started = Instant::now();
+
+        let process = Arc::clone(&table().processes[&(pid as u32)]);
+
+        // SAFETY: `process` is an open process handle for the wait.
+        let waited = unsafe {
+            windows_sys::Win32::System::Threading::WaitForSingleObject(
+                process.as_raw_handle(),
+                10_000,
+            )
+        };
+
+        assert_eq!(waited, windows_sys::Win32::Foundation::WAIT_OBJECT_0);
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        assert_eq!(kill(pid), Ok(Kill::Sent));
+        assert_eq!(reap(pid), Ok(Exit::Exited(3)));
+    }
+
+    #[test]
+    fn pids_the_table_does_not_hold_are_refused() {
+        let _globals = test_globals();
+
+        for pid in [0, -1, i64::MAX, i64::from(std::process::id())] {
+            assert_eq!(kill(pid), Err(UNKNOWN_PROCESS.to_string()));
+            assert_eq!(reap(pid), Err(UNKNOWN_PROCESS.to_string()));
+        }
+    }
+
+    /// A blocking reap of a live child returns once another thread kills it.
+    #[test]
+    fn a_reap_waits_without_holding_the_table() {
+        let _globals = test_globals();
+        let (pid, _stdin) = owned("pause");
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            kill(pid)
+        });
+        let started = Instant::now();
+
+        assert_eq!(reap(pid), Ok(Exit::Exited(1)));
+        assert_eq!(killer.join().expect("killer"), Ok(Kill::Sent));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 }

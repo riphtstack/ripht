@@ -383,8 +383,8 @@ the honest home for running a PHP unit off the carrier:
   every crossing `Refused`, a safe closed default). `ReproducingFacts` = host facts + the injected
   `config_snapshot`; it structurally EXCLUDES process identity (`IdentityFacts`, with `ForkRole`
   `Root`/`ForkedChild`), so base `Env` reproduces.~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
-- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; Linux and macOS only —
-  see `CONTRACT.md` § Rust-owned forking). It has nothing from the parent, so it boots the app it was
+- **The child is a FRESH re-exec'd sibling** (no `pcntl_fork`, no parent heap; Linux, macOS, and
+  Windows — see `CONTRACT.md` § Rust-owned forking). It has nothing from the parent, so it boots the app it was
   spawned for from that app's boot file: the file returns a `Ripht\App` whose `registry` is the far
   allowlist and whose `env` builds the far env from a `Boot` (host facts + that app's config slice) and
   the crossed overrides. `Boot` has no process-identity field, so the env reproduces (§ Apps and boot files).

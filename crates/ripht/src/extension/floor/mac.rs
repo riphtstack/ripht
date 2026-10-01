@@ -36,7 +36,6 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use hmac::{Hmac, Mac};
-#[cfg(unix)]
 use sha2::Digest;
 use sha2::Sha256;
 
@@ -54,7 +53,6 @@ const EPHEMERAL_LENGTH: usize = 32;
 /// The longest key a fork child receives: SHA-256's block size. HMAC hashes any
 /// longer key down to its 32-byte digest before use (RFC 2104 §2), so a longer
 /// installed secret crosses as that digest and MACs identically.
-#[cfg(unix)]
 pub(crate) const MAX_TRANSFER_LENGTH: usize = 64;
 
 /// The secret the process's natives mint and verify with, set once.
@@ -140,7 +138,6 @@ impl FingerprintSecret {
     }
 
     /// Wraps the key bytes a fork child received from its parent's preamble.
-    #[cfg(unix)]
     pub(crate) fn from_transferred(bytes: Vec<u8>) -> Self {
         Self { bytes }
     }
@@ -148,7 +145,6 @@ impl FingerprintSecret {
     /// The key a fork child is sent: the bytes themselves when they fit in
     /// [`MAX_TRANSFER_LENGTH`], otherwise their SHA-256 digest, which HMAC-SHA256
     /// treats as the same key.
-    #[cfg(unix)]
     fn transfer_key(&self) -> Vec<u8> {
         if self.bytes.len() <= MAX_TRANSFER_LENGTH {
             return self.bytes.clone();
@@ -243,7 +239,6 @@ pub enum VerifyOutcome {
 
 /// The installed secret as the key a fork child is sent, or `None` when no secret
 /// is installed. At most [`MAX_TRANSFER_LENGTH`] bytes.
-#[cfg(unix)]
 pub(crate) fn transfer_key() -> Option<Vec<u8>> {
     INSTALLED.get().map(FingerprintSecret::transfer_key)
 }

@@ -26,15 +26,15 @@
 //! `unknown_job`, or `fork_entry_unwired`; nothing throws across the boundary and
 //! no panic unwinds into PHP.
 //!
-//! `fork` and `signals` exist on Unix only, where the process-event layer they
-//! build on exists. Elsewhere the same 28 natives register, and
-//! `ripht_process_run`, `ripht_process_kill`, `ripht_process_reap`, and the six
-//! `ripht_reactor_*` natives refuse `unsupported_platform`.
+//! `signals` exists on Unix only, where the process-event layer it builds on
+//! exists. Elsewhere the same 28 natives register, and the six `ripht_reactor_*`
+//! natives refuse `unsupported_platform`. `fork` and `children` run on every
+//! platform: a Unix child is tracked by its pid, a Windows child by its process
+//! handle.
 
 mod children;
 mod duplex;
 mod endpoint;
-#[cfg(unix)]
 mod fork;
 mod mac;
 mod memory;
@@ -49,9 +49,7 @@ mod sys;
 
 pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf};
 pub use mac::{FingerprintSecret, SecretError};
-#[cfg(unix)]
-pub use process::ForkBoot;
-pub use process::{EngineProcess, EngineProcessError};
+pub use process::{EngineProcess, EngineProcessError, ForkBoot};
 #[cfg(unix)]
 pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal, signal_subscriber};
 
@@ -101,7 +99,7 @@ fn installed() -> Option<&'static RegisteredExtensions> {
 ///                       consume_work, close
 /// ripht_net_connect*    non-blocking outbound TCP connect
 /// ripht_process_run     Rust-owned fork of a PHP child
-/// ripht_process_kill    SIGKILL to a live spawned child
+/// ripht_process_kill    end a live spawned child
 /// ripht_process_reap    wait for a spawned child and reap it
 /// ripht_process_hard_exit
 ///                       end this process without teardown
@@ -130,45 +128,21 @@ impl EngineExtension for RuntimeFloorExtension {
 /// Spawns the child behind `ripht_process_run`, returning its parent-end handle and
 /// pid, or a refusal reason: `fork_entry_unwired` until [`EngineProcess::enter`] ran
 /// and `fork_boot_unavailable` until [`EngineProcess::fork_boot`] was set.
-#[cfg(unix)]
 pub(crate) fn process_run() -> Result<(u64, i64), String> {
     fork::spawn_child()
 }
 
-/// Refuses `ripht_process_run` with `unsupported_platform`: this platform has no
-/// fork child.
-#[cfg(windows)]
-pub(crate) fn process_run() -> Result<(u64, i64), String> {
-    Err(protocol::UNSUPPORTED_PLATFORM.to_string())
-}
-
-/// Sends `SIGKILL` to the live spawned child `pid` behind `ripht_process_kill`.
-/// A pid already reaped here is answered without a signal; any other pid is
-/// refused `unknown_process`.
-#[cfg(unix)]
+/// Ends the live spawned child `pid` behind `ripht_process_kill`: `SIGKILL` on
+/// Unix, `TerminateProcess` through its handle on Windows. A pid already reaped
+/// here is answered without a signal; any other pid is refused `unknown_process`.
 pub(crate) fn process_kill(pid: i64) -> Result<(), String> {
     children::kill(pid).map(drop)
 }
 
-/// Refuses `ripht_process_kill` with `unsupported_platform` until the Windows
-/// spawn records its children.
-#[cfg(windows)]
-pub(crate) fn process_kill(_pid: i64) -> Result<(), String> {
-    Err(protocol::UNSUPPORTED_PLATFORM.to_string())
-}
-
 /// Waits for the spawned child `pid` and reaps it behind `ripht_process_reap`,
 /// returning its exit status or signal, or neither when it was reaped before.
-#[cfg(unix)]
 pub(crate) fn process_reap(pid: i64) -> Result<children::Exit, String> {
     children::reap(pid)
-}
-
-/// Refuses `ripht_process_reap` with `unsupported_platform` until the Windows
-/// spawn records its children.
-#[cfg(windows)]
-pub(crate) fn process_reap(_pid: i64) -> Result<children::Exit, String> {
-    Err(protocol::UNSUPPORTED_PLATFORM.to_string())
 }
 
 /// Ends this process behind `ripht_process_hard_exit`, without engine teardown.
@@ -217,12 +191,10 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::process_run;
     use super::{RuntimeFloorExtension, reset, test_globals};
     use crate::extension::{EngineExtension, ExtensionSet};
 
-    #[cfg(unix)]
     #[test]
     fn process_run_refuses_until_the_entry_is_wired() {
         assert_eq!(process_run(), Err("fork_entry_unwired".to_string()));

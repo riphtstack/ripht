@@ -21,14 +21,14 @@
 //!   before the scope — and these natives pass the refusal through verbatim.
 //!   Nothing can adopt a waiter onto another thread.
 //! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
-//!   sibling over an inherited socketpair, returning `{ok, handle, pid}` — PHP writes
+//!   sibling over an inherited socket, returning `{ok, handle, pid}` — PHP writes
 //!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
 //!   Until the engine entry wires the fork it refuses `fork_entry_unwired`.
 //! - **spawned children** (`ripht_process_kill`, `ripht_process_reap`,
-//!   `ripht_process_hard_exit`): `SIGKILL` to and a reap of exactly one child
-//!   `ripht_process_run` spawned, refusing `unknown_process` for any other pid, and
-//!   a self-kill that ends the process without engine teardown
-//!   ([`super::children`]).
+//!   `ripht_process_hard_exit`): a kill of and a reap of exactly one child
+//!   `ripht_process_run` spawned (by pid on Unix, by process handle on Windows),
+//!   refusing `unknown_process` for any other pid, and a self-kill that ends the
+//!   process without engine teardown ([`super::children`]).
 //! - **duplex** (`ripht_duplex_open`): opens a persistent bidirectional channel to a
 //!   NAMED Rust endpoint over one reactor handle, minting a socketpair and handing one
 //!   end to the endpoint's handler thread ([`super::duplex`]). The endpoint registry is
@@ -939,14 +939,13 @@ unsafe extern "C" fn zif_net_connect_result(
 /// `ripht_process_run(): array` → `{ok: true, handle: int, pid: int}` or a refusal.
 ///
 /// Re-execs `current_exe` as a fresh sibling process (child-boot mode) over an
-/// inherited AF_UNIX socketpair, returning the parent-end reactor handle and the
-/// child pid. PHP writes the version-led init frame over the handle, parks on it for
+/// inherited socket (an AF_UNIX socketpair end on Unix, a loopback TCP end on
+/// Windows), returning the parent-end reactor handle and the child pid. PHP writes the version-led init frame over the handle, parks on it for
 /// the child's reply frame, and reaps the pid — Rust owns only spawn, fd-inheritance,
 /// and the parent-end handle. Takes no arguments: the payload (autoload path,
 /// comproot class, config snapshot, and the projected wires) is PHP-built and travels
 /// over the socket, never argv/env. Refuses `fork_entry_unwired` until the engine
-/// entry has wired the fork, and `unsupported_platform` where there is no fork
-/// child.
+/// entry has wired the fork.
 unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *mut ReturnValue) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
@@ -969,11 +968,11 @@ unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *m
 
 /// `ripht_process_kill(int $pid): array` → `{ok: true}` or a refusal.
 ///
-/// Sends `SIGKILL` to exactly `$pid` when it is a child `ripht_process_run`
-/// spawned and this process has not reaped. A pid reaped here is answered
+/// Ends exactly `$pid` when it is a child `ripht_process_run` spawned and this
+/// process has not reaped: `SIGKILL` on Unix, `TerminateProcess` through the
+/// child's process handle on Windows (exit code 1). A pid reaped here is answered
 /// `{ok: true}` without a signal, since the pid may now belong to another
-/// process. Any other pid is refused `unknown_process`, and
-/// `unsupported_platform` where there is no fork child.
+/// process. Any other pid is refused `unknown_process`.
 unsafe extern "C" fn zif_process_kill(execute_data: *mut c_void, return_value: *mut ReturnValue) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {
@@ -997,10 +996,11 @@ unsafe extern "C" fn zif_process_kill(execute_data: *mut c_void, return_value: *
 /// `{ok: true, signal: int}`, `{ok: true}`, or a refusal.
 ///
 /// Blocks until exactly `$pid`, a child `ripht_process_run` spawned, has ended,
-/// then reaps it and reports its exit status or the signal that ended it. A child
-/// reaped before (here, or by a reaper outside the floor) is `{ok: true}`. Any
-/// other pid is refused `unknown_process` without a wait, and
-/// `unsupported_platform` where there is no fork child.
+/// then reaps it and reports its exit status or the signal that ended it; a
+/// Windows child always reports an exit code, read after the wait, and its process
+/// handle is closed. A child reaped before (here, or by a reaper outside the
+/// floor) is `{ok: true}`. Any other pid is refused `unknown_process` without a
+/// wait.
 unsafe extern "C" fn zif_process_reap(execute_data: *mut c_void, return_value: *mut ReturnValue) {
     // SAFETY: PHP supplies both pointers for this active native invocation.
     let _ = unsafe {

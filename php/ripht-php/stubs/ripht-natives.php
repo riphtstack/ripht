@@ -68,9 +68,10 @@ function ripht_net_connect_result(int $handle): array {}
 function ripht_process_run(): array {}
 
 /**
- * SIGKILL exactly `$pid`, a child `ripht_process_run` spawned and this process has not
- * reaped. A pid reaped here answers `{ok: true}` and is not signaled; any other pid is
- * refused `unknown_process`.
+ * Kill exactly `$pid`, a child `ripht_process_run` spawned and this process has not
+ * reaped: `SIGKILL` on Unix, `TerminateProcess` on its process handle on Windows. A pid
+ * reaped here answers `{ok: true}` and is not signaled; any other pid is refused
+ * `unknown_process`.
  *
  * @return array{ok: true}|array{protocol: int, kind: string, reason: string}
  */

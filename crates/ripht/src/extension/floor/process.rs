@@ -11,12 +11,10 @@
 //! -> shutdown(grace)                    close every handle, join duplex handlers
 //! ```
 //!
-//! On Windows the handle has no fork child, fork boot, or signal observation:
-//! `enter`, `fingerprint_secret`, `start`, and `shutdown` remain.
+//! On Windows the handle has no signal observation; everything else is the same.
 
 use std::error::Error;
 use std::fmt;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -24,7 +22,6 @@ use std::time::Duration;
 use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
 
 use super::duplex;
-#[cfg(unix)]
 use super::fork;
 use super::mac::{self, FingerprintSecret, SecretError};
 #[cfg(unix)]
@@ -68,7 +65,6 @@ impl EngineProcess {
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
     pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
-        #[cfg(unix)]
         if fork::is_fork_child() {
             fork::run_child(Box::leak(Box::new(registered)));
         }
@@ -80,7 +76,6 @@ impl EngineProcess {
         let registered: &'static RegisteredExtensions = Box::leak(Box::new(registered));
 
         super::install(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
-        #[cfg(unix)]
         fork::wire_entry();
 
         Ok(Self {
@@ -97,10 +92,13 @@ impl EngineProcess {
     /// Returns [`EngineProcessError::ForkBootAlreadySet`] on a second call and
     /// [`EngineProcessError::AutoloadPath`] when the path cannot be made absolute or
     /// is longer than 4096 bytes.
-    #[cfg(unix)]
     pub fn fork_boot(&self, boot: ForkBoot) -> Result<(), EngineProcessError> {
         let autoload = std::path::absolute(&boot.autoload)
             .map_err(|error| EngineProcessError::AutoloadPath(error.to_string()))?;
+        // PHP cannot open a verbatim `\\?\` path, which a canonicalized Windows path
+        // is; the plain form names the same file wherever one exists.
+        #[cfg(windows)]
+        let autoload = dunce::simplified(&autoload).to_path_buf();
 
         if autoload.as_os_str().len() > fork::MAX_AUTOLOAD_LENGTH {
             return Err(EngineProcessError::AutoloadPath(format!(
@@ -203,14 +201,13 @@ impl Drop for EngineProcess {
 /// calling `\Ripht\Runtime\ForkChild::main()`.
 ///
 /// The path is host policy. It is never discovered by walking directories, and a
-/// relative path is made absolute against the working directory when it is set.
-#[cfg(unix)]
+/// relative path is made absolute against the working directory when it is set. On
+/// Windows a verbatim `\\?\` path is set in its plain form when one exists.
 #[derive(Clone, Debug)]
 pub struct ForkBoot {
     autoload: PathBuf,
 }
 
-#[cfg(unix)]
 impl ForkBoot {
     /// A fork boot that requires `path`.
     pub fn autoload(path: impl Into<PathBuf>) -> Self {

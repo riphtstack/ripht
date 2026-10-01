@@ -1,25 +1,24 @@
 //! The host itself, on the platforms the runtime floor exists on.
 //!
-//! The fork boot, the `"signals"` endpoint, and signal observation are Unix
-//! only. On Windows a run is the floor, `echo`, and the offload jobs, and the
-//! signal flags refuse.
+//! The `"signals"` endpoint and signal observation are Unix only. On Windows a
+//! run is the floor, `echo`, the offload jobs, and the fork boot, and the signal
+//! flags refuse.
 
 use std::error::Error;
 use std::io::{self, Write};
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 #[cfg(unix)]
 use std::time::Duration;
 
 use ripht::Engine;
-#[cfg(unix)]
 use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::extension::{EngineProcess, FingerprintSecret, RuntimeFloorExtension};
+use ripht::advanced::extension::{
+    EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
+};
 #[cfg(unix)]
-use ripht::advanced::extension::{ForkBoot, SignalEndpoint, exit_by_signal};
+use ripht::advanced::extension::{SignalEndpoint, exit_by_signal};
 use ripht::command;
 use ripht::execution::ExecutionContext;
 use ripht::extension::ExtensionSet;
@@ -204,7 +203,6 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
         return Err(NO_SIGNALS.into());
     }
 
-    #[cfg(unix)]
     if let Some(boot) = script_fork_boot(&std::path::absolute(&arguments.script)?) {
         process.fork_boot(boot)?;
     }
@@ -263,7 +261,6 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
 /// `fork_boot_unavailable`.
 ///
 /// A copy of `ripht run`'s resolution (`crates/ripht-cli/src/run.rs`).
-#[cfg(unix)]
 fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
     let directory = script.parent()?;
     let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;

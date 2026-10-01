@@ -31,24 +31,25 @@ $TailBytes = 2048
 
 # The report stages the Windows floor runs.
 $ReportStages = @(
-    'caps_enums', 'carried_scope', 'channel', 'config_root_boot', 'config_secrets', 'console_endpoint',
-    'contract', 'debug_redaction',
-    'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'fd_read_cap',
+    'boot_file', 'caps_enums', 'carried_scope', 'channel', 'config_root_boot', 'config_secrets', 'console_endpoint',
+    'contract', 'crossing_fidelity', 'debug_redaction',
+    'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'endpoint_registry', 'fd_read_cap',
     'fiber_local', 'fiber_local_bench', 'fiber_local_cancel', 'fiber_local_churn', 'fingerprint',
     'fingerprint_fail_closed', 'generality', 'idle', 'interrupt_exit', 'memory', 'native_registration', 'net_local',
-    'offload', 'parallel_guard', 'primitives', 'progress', 'scheduler', 'scope_reap', 'signals',
-    'supervision_context', 'teardown_fault', 'testing', 'threw_trace', 'unwind'
+    'offload', 'parallel_guard', 'primitives', 'process_natives', 'progress', 'runprocess', 'scheduler', 'scope_reap',
+    'secret_out_of_band', 'signals', 'supervision_context', 'teardown_fault', 'testing', 'threw_trace', 'unwind'
 )
 
 # The report stages that run under the test host, each with the arguments after its script, as
-# tests/run.php assigns them: the duplex stages open its echo endpoint, offload calls its offload
-# jobs, signals needs a host with no signals endpoint, and fingerprint_fail_closed needs a host
-# started without a fingerprint secret.
+# tests/run.php assigns them: the duplex stages and endpoint_registry open its echo endpoint,
+# offload calls its offload jobs, signals needs a host with no signals endpoint, and
+# fingerprint_fail_closed needs a host started without a fingerprint secret.
 $TestHostStages = @{
     'duplex'                  = @()
     'duplex_finish'           = @()
     'duplex_virtual_time'     = @()
     'duplex_flush'            = @()
+    'endpoint_registry'       = @()
     'fingerprint_fail_closed' = @('--no-fp-secret')
     'offload'                 = @()
     'signals'                 = @()
@@ -65,6 +66,7 @@ $StageEnvironment = @{
 $Examples = [ordered]@{
     'plain_app'         = '"sources"'
     'streaming'         = '"streamed_count"'
+    'worker_pool'       = '"refused"'
     'supervision'       = 'cancelled:Deadline'
     'capabilities'      = 'Good day, Grace.'
     'interop'           = 'amp-coroutine-ran'
@@ -73,22 +75,15 @@ $Examples = [ordered]@{
 }
 
 # Scripts the Windows floor does not run yet, with the reason each waits.
-$process = 'crosses a process through runProcess, pcntl or posix'
+$forkFixture = 'starts its TCP fixture server with pcntl_fork and ends it with posix_kill'
 $Deferred = @{
     'tests\signals_host'            = 'opens the signals endpoint, which Windows does not register'
-    'tests\boot_file'               = $process
-    'tests\cancel_cleanup'          = $process
-    'tests\carrier'                 = $process
-    'tests\crossing_fidelity'       = $process
-    'tests\endpoint_registry'       = 'runs under the test host, and its fork-child case opens echo inside runProcess'
-    'tests\io_robustness'           = $process
-    'tests\runprocess'              = $process
-    'tests\process_natives'         = $process
-    'tests\secret_out_of_band'      = $process
-    'tests\supervision_edges'       = $process
-    'tests\transport'               = $process
-    'examples\remote_call'          = $process
-    'examples\worker_pool'          = $process
+    'tests\cancel_cleanup'          = 'checks the cancelled child is gone with posix_kill($pid, 0)'
+    'tests\carrier'                 = 'crosses its process boundary with pcntl_fork and pcntl_waitpid'
+    'tests\io_robustness'           = $forkFixture
+    'tests\supervision_edges'       = 'checks children are gone with posix_kill($pid, 0) and pcntl_waitpid(-1)'
+    'tests\transport'               = $forkFixture
+    'examples\remote_call'          = $forkFixture
 }
 
 $Latin1 = [Text.Encoding]::GetEncoding(28591)

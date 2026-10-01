@@ -10,15 +10,10 @@ use std::process::ExitCode;
 
 use clap::Args;
 use ripht::Engine;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use ripht::advanced::extension::ForkBoot;
-use ripht::advanced::extension::{EngineProcess, FingerprintSecret};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use ripht::command::CommandAction;
-use ripht::command::{self, Command, CommandStartup, IniSelection};
+use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
+use ripht::command::{self, Command, CommandAction, CommandStartup, IniSelection};
 use ripht::execution::FunctionTrace;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use ripht::process::ObservedSignal;
@@ -75,7 +70,6 @@ pub(super) fn execute(
     }
 
     let working_dir = std::env::current_dir()?;
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let script = match &action {
         CommandAction::Script { path, .. } => Some(working_dir.join(path)),
         _ => None,
@@ -83,7 +77,6 @@ pub(super) fn execute(
     let prepared = action.prepare(&working_dir)?;
 
     // `prepare` has confirmed the script exists, so its directory does too.
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(script) = &script
         && let Some(boot) = script_fork_boot(script)
     {
@@ -139,14 +132,12 @@ impl Error for SignalExit {}
 /// ran): the fork boot only matters to a script that forks, so none of these may
 /// stop a script that never does, and a child is never handed a path that is
 /// not there. Without a boot, `ripht_process_run` refuses `fork_boot_unavailable`.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
     directory_fork_boot(script.parent()?)
 }
 
 /// The fork boot for PHP running in `directory`: the autoload file of the
 /// Composer project that holds it, under the same rules as a script's.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn directory_fork_boot(directory: &Path) -> Option<ForkBoot> {
     let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;
     let project = parse_composer(&location).ok()?;

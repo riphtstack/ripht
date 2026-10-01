@@ -34,7 +34,7 @@ final class Forking
         return ['handle' => $result['handle'], 'pid' => $result['pid']];
     }
 
-    /** SIGKILL the spawned child `$pid`; a child already reaped is left alone. */
+    /** Kill the spawned child `$pid` (`SIGKILL` on Unix, its process handle on Windows); a child already reaped is left alone. */
     public function kill(int $pid): void
     {
         $result = ripht_process_kill($pid);

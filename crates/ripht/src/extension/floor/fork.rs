@@ -3,15 +3,23 @@
 //!
 //! ```text
 //! parent  ripht_process_run
-//!         -> socketpair; preamble written to the parent end
-//!         -> spawn current_exe   stdin /dev/null, RIPHT_FORK_CHILD=1, _FD=<n>
+//!         -> pair; preamble written to the parent end
+//!         -> spawn current_exe   stdin null, RIPHT_FORK_CHILD=1, _FD=<n>
 //!         -> (handle, pid)       PHP writes its init frame after the preamble
 //! child   EngineProcess::enter sees RIPHT_FORK_CHILD=1
 //!         -> strip both markers from environ
-//!         -> read exactly the preamble (bounded wait)
-//!         -> install endpoints + secret, start the engine, adopt the fd
+//!         -> check the socket, read exactly the preamble (bounded wait)
+//!         -> install endpoints + secret, start the engine, adopt the socket
 //!         -> require_once <autoload>; exit(\Ripht\Runtime\ForkChild::main())
 //! ```
+//!
+//! The pair is an AF_UNIX socketpair on Unix and a verified loopback TCP
+//! connection on Windows. `_FD` names the descriptor on Unix and the `SOCKET`
+//! value on Windows. The child inherits its standard streams and that one socket
+//! and nothing else: on macOS through `posix_spawn` with
+//! `POSIX_SPAWN_CLOEXEC_DEFAULT`, on Linux by marking every other descriptor
+//! `CLOEXEC` before the `execve`, and on Windows through `CreateProcessW` with a
+//! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`fork/unix.rs`, `fork/windows.rs`).
 //!
 //! The preamble carries what the child's Rust needs before any PHP runs: the
 //! autoload file the host chose and the fingerprint key. Neither ever enters the
@@ -26,7 +34,6 @@
 use std::env;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,13 +51,17 @@ use crate::extension::RegisteredExtensions;
 mod unix;
 #[cfg(unix)]
 use unix as platform;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
 
 /// Set to `1` on a spawned fork child, so its `EngineProcess::enter` boots the
 /// child instead of returning. Stripped from the child's environment at once.
 pub(crate) const FORK_CHILD_MARKER: &str = "RIPHT_FORK_CHILD";
 
-/// The inherited socketpair end's descriptor number, for the child's Rust only.
-/// Stripped from the child's environment at once.
+/// The inherited socket's descriptor number (Unix) or `SOCKET` value (Windows), for
+/// the child's Rust only. Stripped from the child's environment at once.
 pub(crate) const FORK_CHILD_FD: &str = "RIPHT_FORK_CHILD_FD";
 
 /// The child's opaque reactor handle, passed to its PHP as request environment.
@@ -100,7 +111,7 @@ pub(crate) fn wire_entry() {
 /// returns `false` and changes nothing. The path is validated by the caller.
 pub(crate) fn set_boot(autoload: &Path) -> bool {
     FORK_BOOT
-        .set(autoload.as_os_str().as_bytes().to_vec())
+        .set(autoload.as_os_str().as_encoded_bytes().to_vec())
         .is_ok()
 }
 
@@ -139,12 +150,19 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
 
     // The parent's copy of the child end closes here on both paths, leaving the
     // child as the only holder: a child that dies before replying reaches the
-    // parent's read as EOF, never a hang.
+    // parent's read as EOF or a reset, never a hang.
     drop(child_end);
 
     match spawned {
+        #[cfg(unix)]
         Ok(pid) => {
             children::record(pid);
+
+            Ok((handle, i64::from(pid)))
+        }
+        #[cfg(windows)]
+        Ok((pid, process)) => {
+            children::record(pid, process);
 
             Ok((handle, i64::from(pid)))
         }
@@ -358,6 +376,7 @@ fn boot_child(
     process::configure_engine(config, registered)
         .map_err(|error| ChildBootError::Engine(error.to_string()))?;
     RiphtSapi::start().map_err(|error| ChildBootError::Engine(error.to_string()))?;
+    #[cfg(unix)]
     process::ignore_sigpipe();
 
     reactor::open().map_err(ChildBootError::Reactor)?;

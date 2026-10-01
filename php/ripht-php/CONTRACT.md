@@ -15,19 +15,18 @@ A binary opts in by adding it to its extension set and entering `EngineProcess::
 
 - **`ripht run`** — the CLI (`crates/ripht-cli/src/main.rs:264-303`, set built in `engine.rs:13-18`):
   SAPI name `cli`, an ephemeral fingerprint secret, and the script's Composer autoload as fork boot
-  (`run.rs:57`, `:80-85`). On Windows `ripht run` enters the same floor (`main.rs:307-325`) with an
-  ephemeral secret and no fork boot (`run.rs:67-70`); it is the only `ripht` command there.
+  (`run.rs:57`, `:79-84`). On Windows `ripht run` enters the same floor (`main.rs:312-330`) with an
+  ephemeral secret and the same fork boot (`run.rs:63-66`, `:79-84`); it is the only `ripht` command there.
 - **A serve worker built on `run_application_worker_in`** (`crates/ripht/src/serve.rs:256-301`): SAPI name
   `embed`, the floor reset after every request (§ fd-readiness reactor). The host sets the fork boot and
   secret on the `EngineProcess` before calling it (`serve.rs:246`). No shipped binary calls it yet; its
   proof is `crates/ripht/tests/engine_floor_serve.rs`.
 
-**Windows.** All 28 natives register with the same arginfo. Fork and signals do not exist there
-(`floor/mod.rs:29-32`): `ripht_process_run`, `ripht_process_kill`, `ripht_process_reap`, and the six
-`ripht_reactor_*` natives refuse `unsupported_platform` (`floor/mod.rs:137-171`, `floor/natives.rs:465-550`);
-`ripht_process_hard_exit` ends the process with `TerminateProcess` on itself (`floor/children.rs:293-309`).
-Reactor handles, std streams, outbound TCP, CPU offload, offload jobs, duplex endpoints, fingerprints, and
-process memory work; the per-section **Windows** notes below state where their behavior differs.
+**Windows.** All 28 natives register with the same arginfo. Signals do not exist there
+(`floor/mod.rs:29-33`): the six `ripht_reactor_*` natives refuse `unsupported_platform`
+(`floor/natives.rs:459-551`). Reactor handles, std streams, outbound TCP, CPU offload, offload jobs, duplex
+endpoints, fingerprints, process memory, and Rust-owned forking work; the per-section **Windows** notes
+below state where their behavior differs.
 
 The stage suite also runs under `crates/ripht-php-test-host` (floor + a test-only `echo` endpoint and
 test-only offload jobs; test policy, never shipped). `composer test` (`tests/run.php`) routes each stage to one of the two binaries.
@@ -176,7 +175,7 @@ Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
   `wait`/`watch`/`unwatch`/`consume_work`/`close` from any other thread refuse `wrong_thread`, and
   `notify` given a waiter token refuses `wrong_kind` (`:555`, `:601`, `:639-646`). The natives pass
   these refusals through verbatim.
-- **Windows:** all six natives register and refuse `unsupported_platform` (`floor/natives.rs:465-550`).
+- **Windows:** all six natives register and refuse `unsupported_platform` (`floor/natives.rs:459-551`).
 
 ## outbound network
 
@@ -207,33 +206,52 @@ The `ripht` floor implements both natives (`floor/natives.rs:781`, `:815`).
 
 Runs a `Runnable` in a REAL fresh sibling process. The child is a **fresh spawn with no parent heap**
 (never a copy-on-write fork of the running PHP heap) — so everything it needs is either RE-LOCATABLE (a
-named, autoloadable class-string) or crosses as projected DATA. **Linux and macOS only**: on Windows the
-native registers and refuses `unsupported_platform` (`floor/mod.rs:137-142`). The spawn is Rust-owned, in
-`ripht` (`floor/fork.rs`).
+named, autoloadable class-string) or crosses as projected DATA. It runs on Linux, macOS, and Windows. The
+spawn is Rust-owned, in `ripht` (`floor/fork.rs`, with the platform halves in `floor/fork/unix.rs` and
+`floor/fork/windows.rs`).
 
 - `ripht_process_run(): {ok:true, handle:int, pid:int}` — or a refusal VALUE
   (`{protocol, kind:'refused', reason}`): `fork_entry_unwired` when the binary never ran
-  `EngineProcess::enter`, `fork_boot_unavailable` when the host set no fork boot (`floor/fork.rs:120-127`),
+  `EngineProcess::enter`, `fork_boot_unavailable` when the host set no fork boot (`floor/fork.rs:134-142`),
   or a preamble / spawn / current-exe failure. **The native takes NO payload
-  args and does NOT park.** RUST does exactly four things: mint an AF_UNIX socketpair, write the
+  args and does NOT park.** RUST does exactly four things: mint a connected pair (an AF_UNIX socketpair
+  on Unix, the verified loopback TCP pair on Windows; neither end inheritable), write the
   Rust preamble frame to the parent end (below), re-exec
   `current_exe` in a child-mode (NOT `php <script>` — guarantees the identical static prefix + loaded
   extensions, incl. any `EngineExtension`) with the child socket-end inherited and `stdin` = `/dev/null`
-  (only the child-mode marker `RIPHT_FORK_CHILD=1` + the fd NUMBER `RIPHT_FORK_CHILD_FD` cross as env,
-  and the child strips both from its environment before anything else runs, `floor/fork.rs:312-322`), and
-  register the parent socket-end as an opaque reactor `handle`, record `pid` in the children table
-  (§ Spawned children), and return `{handle, pid}` (`floor/fork.rs:120-157`).
+  (`NUL` on Windows) (only the child-mode marker `RIPHT_FORK_CHILD=1` + `RIPHT_FORK_CHILD_FD`, the fd
+  NUMBER on Unix and the `SOCKET` value on Windows, cross as env,
+  and the child strips both from its environment before anything else runs, `floor/fork.rs:329-353`), and
+  register the parent socket-end as an opaque reactor `handle`, record the child in the children table
+  (§ Spawned children), and return `{handle, pid}` (`floor/fork.rs:134-175`). The parent closes its copy
+  of the child end right after the spawn, so the child is the only holder.
+- **The child inherits its standard streams and its socket, nothing else** — no descriptor or handle
+  another thread opened during the spawn reaches it. macOS: `posix_spawn` with
+  `POSIX_SPAWN_CLOEXEC_DEFAULT`, stdin opened on `/dev/null`, stdout and stderr kept, and the socket
+  `dup2`'d to fd 3 (`floor/fork/unix.rs:47-98`). Linux: fork/exec, the child marking every descriptor
+  from 3 up `CLOEXEC` (`close_range`, or one `fcntl` per descriptor on a kernel older than 5.11) and
+  clearing the flag on its socket alone (`floor/fork/unix.rs:306-394`). Windows: `CreateProcessW` with
+  `bInheritHandles` and a `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` of exactly four handles — the socket, `NUL`,
+  and duplicates of stdout and stderr; the four are inheritable only while `CreateProcessW` runs, under a
+  lock that serializes this process's spawns (`floor/fork/windows.rs:57-160`). The child starts with an
+  empty signal mask and `SIGPIPE` at its default action on Unix.
+- **The Windows child checks its socket before reading.** `SO_TYPE` must be a stream and the peer a
+  loopback address; the child then makes the socket non-inheritable and reads the preamble under a
+  receive timeout bounded by the same 5 s (`floor/fork/windows.rs:412-534`). A check that fails ends the
+  child with status 98, as a bad preamble does. On Unix the child `fstat`s the descriptor as a socket
+  (`floor/fork/unix.rs:398-425`).
 - **The Rust preamble precedes PHP's init frame on the socketpair.** One frame `[u32-BE body_len]` whose body
   is `b"RPF"`, version byte `1`, `[u32-BE len][autoload path]`, `[u32-BE len][secret]` (empty when no secret
-  is installed) (`floor/fork.rs:15-23`, `:159-177`). The child's Rust reads exactly that frame within 5 s and
+  is installed) (`floor/fork.rs:24-32`, `:183-202`). The child's Rust reads exactly that frame within 5 s and
   not a byte more, so PHP's init frame that follows is left for PHP; a missing, truncated, over-long, or
   unknown preamble ends the child with status 98 before the engine starts. Neither field ever enters
   environ or argv.
 - **The fork boot is host policy.** The autoload path in the preamble is the one the host set with
-  `EngineProcess::fork_boot` (`floor/process.rs:81-105`); the child requires it and calls
-  `\Ripht\Runtime\ForkChild::main()` (`floor/fork.rs:481-524`). `ripht run` resolves it best-effort from
+  `EngineProcess::fork_boot` (`floor/process.rs:85-115`); on Windows a verbatim `\\?\` path is set in its
+  plain form, which PHP can open. The child requires it and calls
+  `\Ripht\Runtime\ForkChild::main()` (`floor/fork.rs:391-431`). `ripht run` resolves it best-effort from
   the script: the nearest Composer manifest from the script's directory upward, then that project's
-  `vendor/autoload.php` (`crates/ripht-cli/src/run.rs:105-120`). No manifest, an unreadable or unparseable
+  `vendor/autoload.php` (`crates/ripht-cli/src/run.rs:127-147`). No manifest, an unreadable or unparseable
   one, a missing autoload file, or a non-script action (`-r`, stdin) means no boot — the run continues, and
   `ripht_process_run` refuses `fork_boot_unavailable`.
 - **PHP owns the protocol around that handle** (`Context::runProcess` via `Ripht\Native\Forking`): write
@@ -382,30 +400,38 @@ allowlisted. BOTH kinds carry `protocol` (version-readable without knowing ok-vs
 ## Spawned children (`ripht_process_kill`, `ripht_process_reap`, `ripht_process_hard_exit`)
 
 `ripht_process_run` records each child's pid in a process-lifetime table behind a mutex
-(`floor/children.rs`, recorded at `floor/fork.rs:147`). Kill and reap act on exactly a pid that table
-holds, so a child another part of the host spawned is never signaled or reaped. `Ripht\Native\Forking` is
+(`floor/children.rs`, recorded at `floor/fork.rs:159`, `:165`); on Windows the record also holds the
+child's process handle. Kill and reap act on exactly a pid that table holds, so a child another part of
+the host spawned is never signaled or reaped. `Ripht\Native\Forking` is
 the only caller (`kill`, `reap`, `hardExit`); a refusal raises `ReactorFault`.
 
 - `ripht_process_kill(int pid): {ok:true}` — or a refusal VALUE. Sends `SIGKILL` to exactly `pid`, never
-  a process group and never `SIGTERM` first, while the pid is live in the table (`floor/children.rs:134-157`).
+  a process group and never `SIGTERM` first, while the pid is live in the table (`floor/children.rs:146-169`).
   A pid this process already reaped answers `{ok:true}` and is NOT signaled, because the pid may now belong
   to another process. Any other pid, including `0` and negatives, is refused `unknown_process`.
 - `ripht_process_reap(int pid): {ok:true, exit:int} | {ok:true, signal:int} | {ok:true}` — or a refusal
   VALUE. Blocks until exactly `pid` ends (`waitid(P_PID, pid, WEXITED|WNOWAIT)`, without the table lock, so
   a kill from another thread ends the wait), then reaps it with `waitpid(pid, WNOHANG)` and marks it reaped
-  under the lock, so no kill can slip between the reap and the mark (`floor/children.rs:166-224`). Never
+  under the lock, so no kill can slip between the reap and the mark (`floor/children.rs:178-236`). Never
   `waitpid(-1)`. `EINTR` is retried. `exit` is the child's exit status, `signal` the signal that ended it;
   neither appears when the child was reaped before (a second reap, or a reaper outside the table, `ECHILD`).
   A pid the table does not hold is refused `unknown_process` without any wait.
 - `ripht_process_hard_exit(): never` — ends the calling process at once, with no PHP shutdown function,
   destructor, engine teardown, or exit handler: `SIGKILL` to itself on Unix, `TerminateProcess` on itself
-  with status 137 on Windows (`floor/children.rs:277-309`). `ForkChild::main()` calls it after the reply is
-  flushed.
+  with status 137 on Windows (`floor/children.rs:401-443`). On Windows the floor's handles are closed and
+  its std-stream relays drained first: a terminated Windows process resets every socket it still holds,
+  and the peer loses whatever it had not read, so a reply closed beforehand reaches it with a FIN, as a
+  Unix socket does under `SIGKILL`. `ForkChild::main()` calls it after the reply is flushed.
 - The table remembers the last 1024 reaped pids; a kill or reap naming an older one is refused
   `unknown_process`, and is equally not signaled.
-- **Windows:** `ripht_process_kill` and `ripht_process_reap` refuse `unsupported_platform` until the
-  Windows spawn records its children; that spawn keeps the process handle in the same table, so kill and
-  reap go by handle there.
+- **Windows: kill and reap go by the process handle, never by the pid** (`floor/children.rs:289-401`).
+  The kill is `TerminateProcess(handle, 1)`; a child already exiting refuses it with `ERROR_ACCESS_DENIED`,
+  and the kill then waits up to 5 s for it to end and answers `{ok:true}`. The reap waits on the handle
+  (`WaitForSingleObject`, without the table lock), reads `GetExitCodeProcess` only after the wait (before
+  it, 259 is `STILL_ACTIVE`), marks the pid reaped, and closes the handle: `{ok:true, exit:int}`, never
+  `signal`; a killed child reports `exit` 1. The open handle keeps Windows from reusing the pid until that
+  reap, so a kill can never reach another process. The same rules hold: unknown pids are refused, and a
+  kill after the reap sends nothing.
 
 ## duplex (`ripht_duplex_open`)
 
