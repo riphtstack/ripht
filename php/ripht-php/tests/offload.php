@@ -12,7 +12,7 @@ declare(strict_types=1);
  *   `HostFault('offload: job_panicked')`, an unknown name `HostFault`;
  * - a job runs off the carrier: a ticker keeps ticking while `sleep` runs;
  * - a deadline cancels a running call promptly and the next call still answers;
- * - eight `sleep 100` calls in parallel finish together, far under 800 ms.
+ * - eight `sleep 100` calls in parallel overlap: they finish in well under eight times one call.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/offload.php
@@ -147,6 +147,15 @@ $assert(
 );
 
 /* ---- eight calls run at once ------------------------------------------------------- */
+/**
+ * The bound is relative to one measured call, because the pool has one worker per available
+ * core and a timer may round a 100 ms sleep up: with two or more workers eight calls take at
+ * most about four calls' time, while run one after another they take eight.
+ */
+$started = hrtime(true);
+new Runtime()->run(static fn (): string => Offload::call('sleep', '100'));
+$singleMs = $milliseconds($started);
+$results['singleSleep100Ms'] = $singleMs;
 $started = hrtime(true);
 $eight = new Runtime()->run(
     static fn (Context $c): array => $c->parallel(array_fill(
@@ -161,7 +170,10 @@ $assert(
     array_all($eight, static fn (mixed $outcome): bool => $outcome instanceof Completed && $outcome->value === '100'),
     'all eight sleep calls completed with their input',
 );
-$assert($parallelMs < 400.0, "eight sleep 100 calls ran together, far under 800 ms (elapsed {$parallelMs} ms)");
+$assert(
+    $parallelMs < 6 * $singleMs,
+    "eight sleep 100 calls overlapped: {$parallelMs} ms is under six times one call ({$singleMs} ms)",
+);
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures, 'results' => $results], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);
