@@ -200,6 +200,9 @@ pub struct TerminalInput {
     control: Box<dyn Write>,
     #[cfg(unix)]
     modes: sys::unix::UnixInputModes,
+    /// Alt codes typed on a Windows console, which arrive only as releases.
+    #[cfg(windows)]
+    alt_codes: crate::alt_code::AltCodes,
     thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -249,6 +252,7 @@ impl TerminalInput {
                 raw,
                 config,
                 state: TerminalInputState::Active,
+                alt_codes: crate::alt_code::AltCodes::default(),
                 thread_bound: PhantomData,
             }
         };
@@ -271,6 +275,8 @@ impl TerminalInput {
 
     /// Waits up to `timeout` for one normalized terminal event.
     ///
+    /// On Windows, a character entered as an Alt code arrives as a press with no release.
+    ///
     /// # Errors
     ///
     /// Returns [`TerminalInputError::InvalidState`] unless the session is
@@ -290,7 +296,7 @@ impl TerminalInput {
 
             let event = normalize_event(crossterm::event::read()?)?;
             #[cfg(windows)]
-            let event = self.raw.correct_event(event)?;
+            let event = self.alt_codes.admit(self.raw.correct_event(event)?);
             let unrequested_focus =
                 matches!(event, TerminalEvent::FocusGained | TerminalEvent::FocusLost)
                     && !self.config.modes().contains(TerminalInputModes::FOCUS);
@@ -369,6 +375,8 @@ impl TerminalInput {
         }
 
         self.raw.reenter()?;
+        #[cfg(windows)]
+        self.alt_codes.reset();
 
         #[cfg(unix)]
         if let Err(error) = self.modes.activate(self.control.as_mut(), self.config) {

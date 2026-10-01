@@ -12,6 +12,8 @@
 //! termination paths that do not run destructors, including `SIGKILL`,
 //! `std::process::abort`, and `std::process::exit`, cannot restore terminal state.
 
+#[cfg(any(windows, test))]
+mod alt_code;
 mod alt_screen;
 mod event;
 mod facts;

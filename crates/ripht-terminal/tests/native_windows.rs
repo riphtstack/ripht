@@ -29,8 +29,9 @@ use windows_sys::Win32::System::Console::{
     COORD, ENABLE_ECHO_INPUT, ENABLE_EXTENDED_FLAGS, ENABLE_LINE_INPUT, ENABLE_MOUSE_INPUT,
     ENABLE_PROCESSED_INPUT, ENABLE_QUICK_EDIT_MODE, ENABLE_VIRTUAL_TERMINAL_INPUT,
     ENABLE_WINDOW_INPUT, FOCUS_EVENT, FOCUS_EVENT_RECORD, FROM_LEFT_1ST_BUTTON_PRESSED,
-    INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0, MOUSE_EVENT,
-    MOUSE_EVENT_RECORD, SHIFT_PRESSED, WINDOW_BUFFER_SIZE_EVENT, WINDOW_BUFFER_SIZE_RECORD,
+    INPUT_RECORD, INPUT_RECORD_0, KEY_EVENT, KEY_EVENT_RECORD, KEY_EVENT_RECORD_0,
+    LEFT_ALT_PRESSED, MOUSE_EVENT, MOUSE_EVENT_RECORD, NUMLOCK_ON, SHIFT_PRESSED,
+    WINDOW_BUFFER_SIZE_EVENT, WINDOW_BUFFER_SIZE_RECORD,
 };
 
 #[test]
@@ -75,6 +76,7 @@ fn classic_console_fixture() -> io::Result<()> {
     prove_terminal_facts(&handles)?;
     prove_unsupported_modes_do_not_mutate(&handles, baseline)?;
     prove_input_events_and_resize(&handles, baseline)?;
+    prove_alt_codes_reach_the_reader_as_presses(&handles)?;
     prove_unrequested_focus_is_filtered(&handles, baseline)?;
 
     set_current_input_mode(initial_mode)?;
@@ -427,6 +429,72 @@ fn read_resize_event(input: &mut TerminalInput) -> io::Result<ripht_terminal::Te
         if let TerminalEvent::Resize(size) = read_terminal_event(input)? {
             return Ok(size);
         }
+    }
+}
+
+/// Conhost's records for Alt+0233 (NumLock on): Alt down, the numpad digits pressed and released with
+/// Alt held, and Alt released carrying the character. Then `é` typed on a key of its own, down and up.
+/// The reader gets one press of `é` for the Alt code and the plain key's own press and release: no
+/// digit, and no second press.
+fn prove_alt_codes_reach_the_reader_as_presses(
+    handles: &support::windows::ConsoleHandles,
+) -> io::Result<()> {
+    const VK_MENU: u16 = 0x12;
+    const VK_NUMPAD0: u16 = 0x60;
+    const E_ACUTE: u16 = 0x00e9;
+    let held = LEFT_ALT_PRESSED | NUMLOCK_ON;
+
+    let mut records = vec![console_key(VK_MENU, 0, true, held)];
+    for digit in [0, 2, 3, 3] {
+        records.push(console_key(VK_NUMPAD0 + digit, 0, true, held));
+        records.push(console_key(VK_NUMPAD0 + digit, 0, false, held));
+    }
+    records.push(console_key(VK_MENU, E_ACUTE, false, NUMLOCK_ON));
+    records.push(console_key(0xde, E_ACUTE, true, NUMLOCK_ON));
+    records.push(console_key(0xde, E_ACUTE, false, NUMLOCK_ON));
+
+    let mut input = TerminalInput::open(TerminalInputConfig::default(), console_output_file()?)
+        .map_err(io::Error::other)?;
+    write_input(&handles.input, &records)?;
+
+    let mut keys = Vec::new();
+    for _ in 0..3 {
+        match read_terminal_event(&mut input)? {
+            TerminalEvent::Key(key) => keys.push((key.code(), key.kind())),
+            event => panic!("expected a key, got {event:?}"),
+        }
+    }
+    input.restore().map_err(io::Error::other)?;
+
+    assert_eq!(
+        keys,
+        [
+            (TerminalKeyCode::Character('é'), TerminalKeyEventKind::Press),
+            (TerminalKeyCode::Character('é'), TerminalKeyEventKind::Press),
+            (
+                TerminalKeyCode::Character('é'),
+                TerminalKeyEventKind::Release
+            ),
+        ],
+    );
+    Ok(())
+}
+
+fn console_key(virtual_key: u16, character: u16, down: bool, state: u32) -> INPUT_RECORD {
+    INPUT_RECORD {
+        EventType: KEY_EVENT as u16,
+        Event: INPUT_RECORD_0 {
+            KeyEvent: KEY_EVENT_RECORD {
+                bKeyDown: down.into(),
+                wRepeatCount: 1,
+                wVirtualKeyCode: virtual_key,
+                wVirtualScanCode: 0,
+                uChar: KEY_EVENT_RECORD_0 {
+                    UnicodeChar: character,
+                },
+                dwControlKeyState: state,
+            },
+        },
     }
 }
 
