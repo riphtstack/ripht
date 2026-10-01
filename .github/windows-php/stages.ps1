@@ -31,12 +31,13 @@ $TailBytes = 2048
 
 # The report stages the Windows floor runs.
 $ReportStages = @(
-    'caps_enums', 'carried_scope', 'channel', 'console_endpoint', 'contract', 'debug_redaction',
+    'caps_enums', 'carried_scope', 'channel', 'config_root_boot', 'config_secrets', 'console_endpoint',
+    'contract', 'debug_redaction',
     'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'fd_read_cap',
     'fiber_local', 'fiber_local_bench', 'fiber_local_cancel', 'fiber_local_churn', 'fingerprint',
     'fingerprint_fail_closed', 'generality', 'idle', 'memory', 'native_registration', 'net_local',
     'offload', 'parallel_guard', 'primitives', 'progress', 'scheduler', 'scope_reap', 'signals',
-    'supervision_context', 'teardown_fault', 'unwind'
+    'supervision_context', 'teardown_fault', 'testing', 'threw_trace', 'unwind'
 )
 
 # The report stages that run under the test host, each with the arguments after its script, as
@@ -78,16 +79,12 @@ $Deferred = @{
     'tests\boot_file'               = $process
     'tests\cancel_cleanup'          = $process
     'tests\carrier'                 = $process
-    'tests\config_root_boot'        = $process
-    'tests\config_secrets'          = $process
     'tests\crossing_fidelity'       = $process
     'tests\endpoint_registry'       = 'runs under the test host, and its fork-child case opens echo inside runProcess'
     'tests\io_robustness'           = $process
     'tests\runprocess'              = $process
     'tests\secret_out_of_band'      = $process
     'tests\supervision_edges'       = $process
-    'tests\testing'                 = $process
-    'tests\threw_trace'             = $process
     'tests\transport'               = $process
     'examples\remote_call'          = $process
     'examples\worker_pool'          = $process
