@@ -233,6 +233,13 @@ jobs:
         shell: pwsh
         run: cargo build --locked --release -p ripht-cli
 
+      # A build of its own, so the test host's features never unify into the shipped ripht.exe.
+      - name: Build the test host
+        id: test_host
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: cargo build --locked --release -p ripht-php-test-host
+
       - name: Smoke ripht.exe
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: pwsh
@@ -275,12 +282,13 @@ jobs:
           & .\target\release\ripht.exe run $phar --working-dir php\ripht-php install --no-interaction --no-progress --prefer-dist
           exit $LASTEXITCODE
 
-      - name: Run the PHP stages with ripht.exe
-        if: ${{ !cancelled() && steps.vendor.outcome == 'success' }}
+      - name: Run the PHP stages with ripht.exe and test-host.exe
+        if: ${{ !cancelled() && steps.vendor.outcome == 'success' && steps.test_host.outcome == 'success' }}
         shell: pwsh
         run: >-
           .\.github\windows-php\stages.ps1
           -Ripht (Resolve-Path target\release\ripht.exe)
+          -TestHost (Resolve-Path target\release\test-host.exe)
           -Root (Resolve-Path php\ripht-php)
 
       # The Windows terminal matrix runs even when a PHP step failed, so one

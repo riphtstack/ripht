@@ -1,23 +1,32 @@
 //! The host itself, on the platforms the runtime floor exists on.
+//!
+//! The fork boot, the `"signals"` endpoint, and signal observation are Unix
+//! only. On Windows a run is the floor, `echo`, and the offload jobs, and the
+//! signal flags refuse.
 
 use std::error::Error;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Duration;
 
 use ripht::Engine;
+#[cfg(unix)]
 use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
-use ripht::advanced::extension::{
-    EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension, SignalEndpoint,
-    exit_by_signal,
-};
+use ripht::advanced::extension::{EngineProcess, FingerprintSecret, RuntimeFloorExtension};
+#[cfg(unix)]
+use ripht::advanced::extension::{ForkBoot, SignalEndpoint, exit_by_signal};
 use ripht::command;
 use ripht::execution::ExecutionContext;
 use ripht::extension::ExtensionSet;
+#[cfg(unix)]
 use ripht::process::ObservedSignal;
 
+#[cfg(unix)]
 use crate::delayed_signals::DelayedSignalEndpoint;
 use crate::echo::EchoEndpoint;
 use crate::offload::OffloadJobs;
@@ -34,6 +43,11 @@ const SIGNALS: &str = "--signals";
 /// registers a `"signals"` endpoint whose every subscription sleeps `<ms>`
 /// milliseconds before the floor's handler registers it.
 const SIGNALS_SUBSCRIBE_DELAY: &str = "--signals-subscribe-delay=";
+
+/// The refusal of either signal flag on Windows.
+#[cfg(windows)]
+const NO_SIGNALS: &str = "--signals and --signals-subscribe-delay need SIGINT and SIGTERM, \
+                          which windows does not deliver";
 
 const USAGE: &str = "usage: test-host <script.php> [KEY=VALUE ...] [--no-fp-secret] [--signals] [--signals-subscribe-delay=<ms>]";
 
@@ -62,6 +76,7 @@ pub(crate) fn main() -> ExitCode {
 
     let code = match run(&process) {
         Ok(Ended::Code(code)) => code,
+        #[cfg(unix)]
         Ok(Ended::Signal(signal)) => {
             drop(process);
             exit_by_signal(signal);
@@ -81,6 +96,7 @@ pub(crate) fn main() -> ExitCode {
 /// The floor, `echo`, the test offload jobs, and the `"signals"` endpoint the
 /// flags after the script ask for: the delayed one when a subscribe delay is
 /// given, else the floor's own with `--signals`.
+#[cfg(unix)]
 fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
     let mut signals = false;
     let mut delay = None;
@@ -105,8 +121,19 @@ fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
     })
 }
 
+/// The floor, `echo`, and the test offload jobs. Windows registers no
+/// `"signals"` endpoint; [`run`] refuses the signal flags.
+#[cfg(windows)]
+fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
+    Ok(ExtensionSet::default()
+        .extension(RuntimeFloorExtension)
+        .extension(EchoEndpoint)
+        .extension(OffloadJobs))
+}
+
 /// The delay a `--signals-subscribe-delay=<ms>` argument names, or `None` for any
 /// other argument.
+#[cfg(unix)]
 fn subscribe_delay(argument: &str) -> Option<Result<Duration, Box<dyn Error>>> {
     let millis = argument.strip_prefix(SIGNALS_SUBSCRIBE_DELAY)?;
 
@@ -121,6 +148,7 @@ fn subscribe_delay(argument: &str) -> Option<Result<Duration, Box<dyn Error>>> {
 /// How a run ended: with the script's exit code, or by an observed signal.
 enum Ended {
     Code(ExitCode),
+    #[cfg(unix)]
     Signal(ObservedSignal),
 }
 
@@ -171,6 +199,12 @@ impl Arguments {
 fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
     let arguments = Arguments::parse(std::env::args().skip(1))?;
 
+    #[cfg(windows)]
+    if arguments.signals {
+        return Err(NO_SIGNALS.into());
+    }
+
+    #[cfg(unix)]
     if let Some(boot) = script_fork_boot(&std::path::absolute(&arguments.script)?) {
         process.fork_boot(boot)?;
     }
@@ -187,6 +221,7 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
             .sapi_name("cli")
             .ini_entry("max_execution_time", "0"),
     )?;
+    #[cfg(unix)]
     let signals = if arguments.signals {
         Some(process.observe_signals()?)
     } else {
@@ -201,6 +236,7 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
     let result = Engine::execute(context);
 
     // Once a signal arrived, the exit is the signal's, whatever PHP returned.
+    #[cfg(unix)]
     if let Some(signal) = signals.and_then(|watch| watch.settle()) {
         return Ok(Ended::Signal(signal));
     }
@@ -227,6 +263,7 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
 /// `fork_boot_unavailable`.
 ///
 /// A copy of `ripht run`'s resolution (`crates/ripht-cli/src/run.rs`).
+#[cfg(unix)]
 fn script_fork_boot(script: &Path) -> Option<ForkBoot> {
     let directory = script.parent()?;
     let location = locate_composer_from(directory, ComposerManifestMatch::File).ok()??;

@@ -1,10 +1,12 @@
 <#
-Runs the ripht-php stages the Windows floor supports under a release ripht.exe, judged the
-way tests/run.php judges them:
+Runs the ripht-php stages the Windows floor supports under a release ripht.exe and a release
+test-host.exe, judged the way tests/run.php judges them:
 
     report stages   ripht.exe run tests\<stage>.php exits 0 and its last JSON report has ok === true;
                     console_endpoint runs with RIPHT_CONSOLE_SESSION_CONFIG naming the console
                     crate's session config fixture
+    test-host       the report stages run.php runs under the test host run as
+                    test-host.exe tests\<stage>.php [args], judged the same way
     examples        ripht.exe run examples\<name>.php exits 0 and stdout holds the example's marker
     std_streaming   the stdin sentinel is written and stdin closed, stderr stays unread for 150 ms,
                     the stdout sentinels precede the report, and the 256 KiB i % 251 stderr
@@ -17,6 +19,7 @@ script, or a listed one that does not exist, fails the run before any stage star
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $Ripht,
+    [Parameter(Mandatory)] [string] $TestHost,
     [Parameter(Mandatory)] [string] $Root
 )
 
@@ -29,12 +32,26 @@ $TailBytes = 2048
 # The report stages the Windows floor runs.
 $ReportStages = @(
     'caps_enums', 'carried_scope', 'channel', 'console_endpoint', 'contract', 'debug_redaction',
-    'fd_read_cap',
+    'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'fd_read_cap',
     'fiber_local', 'fiber_local_bench', 'fiber_local_cancel', 'fiber_local_churn', 'fingerprint',
-    'generality', 'idle', 'memory', 'native_registration', 'net_local', 'parallel_guard',
-    'primitives', 'progress', 'scheduler', 'scope_reap', 'supervision_context', 'teardown_fault',
-    'unwind'
+    'fingerprint_fail_closed', 'generality', 'idle', 'memory', 'native_registration', 'net_local',
+    'offload', 'parallel_guard', 'primitives', 'progress', 'scheduler', 'scope_reap', 'signals',
+    'supervision_context', 'teardown_fault', 'unwind'
 )
+
+# The report stages that run under the test host, each with the arguments after its script, as
+# tests/run.php assigns them: the duplex stages open its echo endpoint, offload calls its offload
+# jobs, signals needs a host with no signals endpoint, and fingerprint_fail_closed needs a host
+# started without a fingerprint secret.
+$TestHostStages = @{
+    'duplex'                  = @()
+    'duplex_finish'           = @()
+    'duplex_virtual_time'     = @()
+    'duplex_flush'            = @()
+    'fingerprint_fail_closed' = @('--no-fp-secret')
+    'offload'                 = @()
+    'signals'                 = @()
+}
 
 # Environment a report stage needs beyond the runner's own. The console_endpoint stage sends the
 # console crate's session config fixture verbatim.
@@ -55,16 +72,8 @@ $Examples = [ordered]@{
 }
 
 # Scripts the Windows floor does not run yet, with the reason each waits.
-$testHost = 'needs the test host and its echo or offload endpoints'
 $process = 'crosses a process through runProcess, pcntl or posix'
 $Deferred = @{
-    'tests\duplex'                  = $testHost
-    'tests\duplex_finish'           = $testHost
-    'tests\duplex_flush'            = $testHost
-    'tests\duplex_virtual_time'     = $testHost
-    'tests\fingerprint_fail_closed' = 'needs the test host started without a fingerprint secret'
-    'tests\offload'                 = $testHost
-    'tests\signals'                 = $testHost
     'tests\signals_host'            = 'opens the signals endpoint, which Windows does not register'
     'tests\boot_file'               = $process
     'tests\cancel_cleanup'          = $process
@@ -72,7 +81,7 @@ $Deferred = @{
     'tests\config_root_boot'        = $process
     'tests\config_secrets'          = $process
     'tests\crossing_fidelity'       = $process
-    'tests\endpoint_registry'       = $process
+    'tests\endpoint_registry'       = 'runs under the test host, and its fork-child case opens echo inside runProcess'
     'tests\io_robustness'           = $process
     'tests\runprocess'              = $process
     'tests\secret_out_of_band'      = $process
@@ -96,6 +105,9 @@ foreach ($name in $Examples.Keys) { [void] $classified.Add("examples\$name") }
 foreach ($name in $Deferred.Keys) {
     if (-not $classified.Add($name)) { throw "$name is listed as both must-pass and deferred" }
 }
+foreach ($name in $TestHostStages.Keys) {
+    if ($ReportStages -notcontains $name) { throw "test-host stage $name is not a report stage" }
+}
 
 $present = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 foreach ($dir in 'tests', 'examples') {
@@ -116,12 +128,22 @@ if ($unclassified.Count -gt 0 -or $missing.Count -gt 0) {
 
 # --- one stage process -------------------------------------------------------------------
 
-# The std-streaming stage (-Std) gets the stdin sentinel and a 150 ms stderr hold, so its
-# 256 KiB stderr write parks; every other stage sees stdin EOF at once.
-function Invoke-Stage([string] $Script, [switch] $Std, [hashtable] $Environment = @{}) {
-    $start = [Diagnostics.ProcessStartInfo]::new($Ripht)
-    $start.ArgumentList.Add('run')
-    $start.ArgumentList.Add($Script)
+# A stage runs as `ripht.exe run <script>`, or with -OnTestHost as `test-host.exe <script>
+# [arguments]`. The std-streaming stage (-Std) gets the stdin sentinel and a 150 ms stderr hold,
+# so its 256 KiB stderr write parks; every other stage sees stdin EOF at once.
+function Invoke-Stage(
+    [string] $Script, [switch] $Std, [hashtable] $Environment = @{},
+    [switch] $OnTestHost, [string[]] $Arguments = @()
+) {
+    if ($OnTestHost) {
+        $start = [Diagnostics.ProcessStartInfo]::new($TestHost)
+        $start.ArgumentList.Add($Script)
+        foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+    } else {
+        $start = [Diagnostics.ProcessStartInfo]::new($Ripht)
+        $start.ArgumentList.Add('run')
+        $start.ArgumentList.Add($Script)
+    }
     $start.WorkingDirectory = $Root
     foreach ($name in $Environment.Keys) { $start.Environment[$name] = $Environment[$name] }
     $start.UseShellExecute = $false
@@ -242,8 +264,10 @@ $skipped = 0
 
 foreach ($stage in $plan) {
     $isStd = $stage.Kind -eq 'std'
+    $onTestHost = $stage.Kind -eq 'report' -and $TestHostStages.Contains($stage.Name)
+    $arguments = if ($onTestHost) { [string[]] $TestHostStages[$stage.Name] } else { @() }
     $environment = if ($StageEnvironment.Contains($stage.Name)) { $StageEnvironment[$stage.Name] } else { @{} }
-    $result = Invoke-Stage $stage.Script -Std:$isStd -Environment $environment
+    $result = Invoke-Stage $stage.Script -Std:$isStd -Environment $environment -OnTestHost:$onTestHost -Arguments $arguments
     $text = [Text.Encoding]::UTF8.GetString($result.Stdout)
     $failure = Get-ExitFailure $result
     if ($null -eq $failure) {
@@ -254,7 +278,8 @@ foreach ($stage in $plan) {
         }
     }
 
-    $line = '{0,-4}  {1}  {2,6} s' -f $(if ($null -eq $failure) { 'PASS' } else { 'FAIL' }), $stage.Script.PadRight($width), $result.Seconds
+    $hostName = if ($onTestHost) { 'test-host' } else { 'ripht' }
+    $line = '{0,-4}  {1}  {2,-9}  {3,6} s' -f $(if ($null -eq $failure) { 'PASS' } else { 'FAIL' }), $stage.Script.PadRight($width), $hostName, $result.Seconds
     if ($null -eq $failure) {
         Write-Host $line
         foreach ($case in Get-Skipped $text) {

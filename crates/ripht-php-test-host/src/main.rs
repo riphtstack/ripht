@@ -17,6 +17,10 @@
 //!    or by the signal once one was observed
 //! ```
 //!
+//! On Windows there is no fork boot and no signal observation: `--signals` and
+//! `--signals-subscribe-delay` refuse, and a script runs with the floor, `echo`,
+//! and the offload jobs alone.
+//!
 //! Test policy only: this binary stands in for `ripht run` wherever a test script
 //! needs an endpoint or a startup choice the real host never offers.
 
@@ -24,21 +28,21 @@ use std::process::ExitCode;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod delayed_signals;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod echo;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod host;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod offload;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn main() -> ExitCode {
     host::main()
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn main() -> ExitCode {
-    eprintln!("test-host requires linux or macos");
+    eprintln!("test-host requires linux, macos, or windows");
 
     ExitCode::from(1)
 }

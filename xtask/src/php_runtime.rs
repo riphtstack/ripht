@@ -4,6 +4,8 @@
 //! builds from the workspace and copies into each package: the shipped `ripht` (default features,
 //! so the `console` endpoint is on), the test-only `test-host`, and `ripht-console-render`. The
 //! console session fixture is copied fresh on every run so a package never tests a stale shape.
+//! Each installed binary carries the platform's executable suffix, so Windows gets
+//! `tests/bin/test-host.exe` where Unix gets `tests/bin/test-host`.
 //!
 //! Each binary is built by its own `cargo build -p <package>` so features never unify across the
 //! three packages: the `ripht` placed in `php/` is exactly the `ripht` a user installs. The
@@ -20,7 +22,7 @@
 //! installed binary would carry whatever PHP that prefix holds under a name that claims another.
 
 use std::{
-    env,
+    env::{self, consts::EXE_SUFFIX},
     ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
@@ -179,12 +181,21 @@ fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install;
     };
 
     [
-        install(&executables.ripht, runtime.join("bin/ripht")),
-        install(&executables.ripht, console.join("bin/ripht")),
-        install(&executables.test_host, runtime.join("tests/bin/test-host")),
+        install(
+            &executables.ripht,
+            runtime.join(executable_path("bin/ripht")),
+        ),
+        install(
+            &executables.ripht,
+            console.join(executable_path("bin/ripht")),
+        ),
+        install(
+            &executables.test_host,
+            runtime.join(executable_path("tests/bin/test-host")),
+        ),
         install(
             &executables.console_render,
-            console.join("bin/ripht-console-render"),
+            console.join(executable_path("bin/ripht-console-render")),
         ),
         install(
             &session_config,
@@ -197,9 +208,14 @@ fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install;
     ]
 }
 
+/// A package-relative binary path with the platform's executable suffix.
+fn executable_path(path: &str) -> String {
+    format!("{path}{EXE_SUFFIX}")
+}
+
 /// The single copy of a versioned run: `ripht` beside the default one, suffixed with the version.
 fn versioned_install_plan(workspace: &Path, ripht: &Path, version: &str) -> [Install; 1] {
-    let name = format!("ripht{}", version.replace('.', ""));
+    let name = format!("ripht{}{EXE_SUFFIX}", version.replace('.', ""));
     [Install {
         source: ripht.to_path_buf(),
         destination: workspace.join("php/ripht-php/bin").join(name),
@@ -425,6 +441,33 @@ mod tests {
     }
 
     #[test]
+    fn install_plan_names_every_binary_with_the_platform_suffix() {
+        let workspace = Path::new("/workspace");
+        let executables = RuntimeExecutables {
+            ripht: PathBuf::from("ripht"),
+            test_host: PathBuf::from("test-host"),
+            console_render: PathBuf::from("ripht-console-render"),
+        };
+
+        let destinations = install_plan(workspace, &executables)
+            .into_iter()
+            .take(4)
+            .map(|install| install.destination)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            destinations,
+            [
+                format!("php/ripht-php/bin/ripht{EXE_SUFFIX}"),
+                format!("php/ripht-php-console/bin/ripht{EXE_SUFFIX}"),
+                format!("php/ripht-php/tests/bin/test-host{EXE_SUFFIX}"),
+                format!("php/ripht-php-console/bin/ripht-console-render{EXE_SUFFIX}"),
+            ]
+            .map(|path| workspace.join(path))
+        );
+    }
+
+    #[test]
     fn a_missing_source_refuses_and_names_the_copy() {
         let root = tempfile::tempdir().unwrap();
         let install = Install {
@@ -470,7 +513,7 @@ mod tests {
         assert_eq!(install.source, built);
         assert_eq!(
             install.destination,
-            workspace.join("php/ripht-php/bin/ripht86")
+            workspace.join(format!("php/ripht-php/bin/ripht86{EXE_SUFFIX}"))
         );
     }
 

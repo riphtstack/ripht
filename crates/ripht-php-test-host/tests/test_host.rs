@@ -6,7 +6,7 @@
 //!
 //! Run serially: `cargo test -p ripht-php-test-host -- --test-threads=1`.
 
-#![cfg(any(target_os = "linux", target_os = "macos"))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
