@@ -17,8 +17,6 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
-
     // Any http::Request works — from axum, hyper, or built by hand.
     let request = http::Request::builder()
         .method("POST")

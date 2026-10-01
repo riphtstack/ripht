@@ -642,7 +642,7 @@ pub enum TraceError {
     /// [`SapiConfig::function_tracing`]: crate::SapiConfig::function_tracing
     #[error(
         "function tracing was not registered at engine startup; \
-         set SapiConfig::function_tracing before the first start()"
+         set SapiConfig::function_tracing before the first start or execution"
     )]
     NotRegistered,
 

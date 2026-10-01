@@ -7,7 +7,6 @@ use std::path::PathBuf;
 use ripht_php_sapi::{RiphtSapi, WebRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
     let shutdown = php_script_path("shutdown_behavior.php");
     let exception = php_script_path("exception_handling.php");
     let hello = php_script_path("hello.php");

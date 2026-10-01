@@ -84,7 +84,7 @@ pub fn validate_ini_directive(
 
 /// SAPI identity and PHP startup configuration.
 ///
-/// Apply before the first [`super::RiphtSapi::start()`] call via
+/// Apply before the first start or execution call via
 /// [`super::RiphtSapi::configure()`]. Everything here is read once at
 /// engine startup; INI entries are parsed at the end of module startup
 /// and override any discovered `php.ini`. Omitting configuration keeps
@@ -124,7 +124,7 @@ pub fn validate_ini_directive(
 ///         .ini_entry("memory_limit", "256M")
 ///         .ignore_php_ini(true),
 /// )
-/// .expect("configure before first start()");
+/// .expect("configure before first start or execution");
 /// ```
 ///
 /// Native function registration lives behind the explicit

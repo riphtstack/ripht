@@ -132,10 +132,10 @@ pub use ripht_host::{RuntimeBundle, RuntimeBundleError};
 
 /// Execute one PHP request and collect its buffered result.
 ///
-/// Configure the engine through [`Engine::configure`] and start it with
-/// [`Engine::start`] before this call; execution also starts the engine on
-/// demand. For streaming output, lifecycle hooks, and response sinks, use the
-/// [`Engine`] namespace methods directly.
+/// Configure the engine through [`Engine::configure`] before this call when
+/// custom startup settings are needed. Execution starts the engine on demand.
+/// For streaming output, lifecycle hooks, and response sinks, use the [`Engine`]
+/// namespace methods directly.
 ///
 /// # Errors
 ///

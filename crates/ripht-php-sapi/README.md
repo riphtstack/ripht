@@ -171,7 +171,6 @@ Simulate an HTTP request. This populates `$_GET`, `$_SERVER`, etc.
 ```rust,no_run
 use ripht_php_sapi::prelude::*;
 
-RiphtSapi::start().expect("start the PHP engine");
 let script = std::path::Path::new("index.php");
 
 let req = WebRequest::get()
@@ -195,7 +194,6 @@ Use `WebRequest::new()` with any HTTP method. The `Method` enum implements `TryF
 ```rust,no_run
 use ripht_php_sapi::prelude::*;
 
-RiphtSapi::start().expect("start the PHP engine");
 let script = std::path::Path::new("api.php");
 
 let method_str = "pUt";
@@ -222,7 +220,6 @@ Run a script as if from the command line. This sets CLI-compatible `$argc`/`$arg
 ```rust,no_run
 use ripht_php_sapi::prelude::*;
 
-RiphtSapi::start().expect("start the PHP engine");
 let script = std::path::Path::new("script.php");
 
 let req = CliRequest::new()
@@ -259,7 +256,6 @@ impl ExecutionHooks for StreamHooks {
     }
 }
 
-RiphtSapi::start().expect("start the PHP engine");
 let ctx = WebRequest::get()
     .build("index.php")
     .expect("build failed");

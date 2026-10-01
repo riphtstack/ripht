@@ -1,7 +1,7 @@
 //! Engine configuration with `SapiConfig`: SAPI identity, startup INI, and
 //! how it differs from per-request overrides.
 //!
-//! `SapiConfig` applies once, before the first `RiphtSapi::start()` —
+//! `SapiConfig` applies once, before the first execution starts PHP —
 //! it owns startup-consumed settings (`output_buffering`,
 //! `variables_order`, ...) that per-request `.with_ini()` overrides cannot
 //! change. Per-request overrides suit runtime-read settings and are
@@ -19,15 +19,13 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Configure BEFORE the first start() — this is engine startup state.
+    // Configure before the first execution — this is engine startup state.
     RiphtSapi::configure(
         SapiConfig::new()
             .sapi_name("embed")
             .ini_entry("memory_limit", "192M")
             .ignore_php_ini(true),
     )?;
-
-    RiphtSapi::start()?;
 
     // A per-request override rides along with one request only.
     let request = WebRequest::get()

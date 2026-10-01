@@ -69,8 +69,6 @@ fn script(name: &str) -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
-
     // A generous deadline: this request completes well inside it, and the
     // report shows a clean run.
     let ctx = WebRequest::get().build(script("sink_events.php"))?;

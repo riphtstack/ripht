@@ -59,6 +59,7 @@ impl From<SapiExecutionError> for ExecutionError {
     fn from(error: SapiExecutionError) -> Self {
         match error {
             SapiExecutionError::WrongThread => Self::ConcurrentEntry,
+            SapiExecutionError::Initialization(error) => Self::Initialization(error),
             error => Self::Execution(error),
         }
     }
@@ -78,6 +79,9 @@ impl From<CommandExecutionError> for ExecutionError {
         match error {
             CommandExecutionError::Execution(SapiExecutionError::WrongThread) => {
                 Self::ConcurrentEntry
+            }
+            CommandExecutionError::Execution(SapiExecutionError::Initialization(error)) => {
+                Self::Initialization(error)
             }
             error => Self::Command(error),
         }

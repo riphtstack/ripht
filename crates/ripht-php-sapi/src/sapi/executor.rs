@@ -36,9 +36,9 @@ pub enum ExecutionError {
     #[error("Script not found: {0}")]
     ScriptNotFound(std::path::PathBuf),
 
-    /// No engine exists — call [`RiphtSapi`](super::RiphtSapi) first.
-    #[error("PHP engine not initialized")]
-    NotInitialized,
+    /// PHP engine configuration or initialization failed before the request began.
+    #[error("PHP engine initialization failed: {0}")]
+    Initialization(#[source] SapiError),
 
     /// PHP could not start the request (engine-level failure).
     #[error("Request startup failed")]
@@ -91,7 +91,7 @@ impl From<SapiError> for ExecutionError {
         match error {
             SapiError::ShutDown => Self::ShutDown,
             SapiError::WrongThread => Self::WrongThread,
-            _ => Self::NotInitialized,
+            error => Self::Initialization(error),
         }
     }
 }

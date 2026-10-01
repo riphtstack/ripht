@@ -24,7 +24,6 @@ fn percent_encode(s: &str) -> String {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts")
         .join("encoding_gaunlet.php");

@@ -355,7 +355,7 @@ pub enum SapiError {
 
     /// [`RiphtSapi::configure`] came after the engine already started.
     #[error(
-        "PHP engine already initialized — configure() must be called before start()"
+        "PHP engine already initialized — configure() must be called before start() or execution"
     )]
     AlreadyInitialized,
 
@@ -479,16 +479,16 @@ pub enum SapiError {
 /// [`set_trace_enabled`](Self::set_trace_enabled) require a prior
 /// [`start`](Self::start) and report [`SapiError::NotInitialized`] (or `None`
 /// for `get_ini`) otherwise. Configuring or tuning an engine that is not up yet
-/// is a sequencing bug, so it is refused rather than silently booting. The
-/// recommended startup idiom is `configure(…)? ; start()?`, which also surfaces
-/// an initialization failure with its full detail instead of flattening it into
-/// a later execution error.
+/// is a sequencing bug, so it is refused rather than silently booting. Use
+/// `configure(…)?; execute(…)?` for ordinary execution, or
+/// `configure(…)?; start()?` when a process must prove PHP is ready before it
+/// accepts work.
 pub struct RiphtSapi {
     _marker: std::marker::PhantomData<*mut ()>,
 }
 
 impl RiphtSapi {
-    /// Apply custom SAPI configuration before the first [`RiphtSapi::start()`] call.
+    /// Apply custom SAPI configuration before the first start or execution call.
     ///
     /// Must be called before PHP is initialized. Returns
     /// [`SapiError::AlreadyInitialized`] if PHP is already running or
@@ -526,9 +526,9 @@ impl RiphtSapi {
     /// independent components may each call it defensively at startup. Set any
     /// configuration through [`RiphtSapi::configure`] *before* the first
     /// `start`; execution APIs also ensure the engine is started, so an
-    /// explicit `start` is optional for the simple path but recommended at
-    /// boot so an initialization failure is observed with full fidelity rather
-    /// than flattened into a later execution error.
+    /// explicit `start` is optional for ordinary execution. Call it at a
+    /// process boot boundary when PHP must be ready before the process accepts
+    /// work.
     ///
     /// # Errors
     ///
@@ -796,7 +796,7 @@ impl RiphtSapi {
     /// Idempotent, and a no-op when the engine never initialized, failed to
     /// initialize, or is currently occupied by another execution. After
     /// shutdown, [`RiphtSapi::is_initialized`] returns `false`, execution
-    /// APIs fail with [`ExecutionError::NotInitialized`], and
+    /// APIs fail with [`ExecutionError::ShutDown`], and
     /// [`RiphtSapi::start`] fails with [`SapiError::ShutDown`] — the
     /// non-ZTS engine cannot restart in-process.
     pub fn shutdown() {
@@ -944,10 +944,11 @@ impl RiphtSapi {
     /// for bad script paths; [`ExecutionError::StartupFailed`] when the
     /// engine cannot start the request;
     /// [`ExecutionError::IniOverrideFailed`] when a per-request INI
-    /// override does not apply; [`ExecutionError::NotInitialized`] /
-    /// [`ExecutionError::ShutDown`] / [`ExecutionError::WrongThread`] for
-    /// engine-state problems. A PHP-level failure (fatal error, non-zero
-    /// `exit`) is **not** an `Err` — check the result's `exit_status`.
+    /// override does not apply; [`ExecutionError::Initialization`] when the
+    /// engine cannot initialize; [`ExecutionError::ShutDown`] /
+    /// [`ExecutionError::WrongThread`] for engine-state problems. A PHP-level
+    /// failure (fatal error, non-zero `exit`) is **not** an `Err` — check the
+    /// result's `exit_status`.
     pub fn execute(
         ctx: ExecutionContext,
     ) -> Result<ExecutionResult, ExecutionError> {

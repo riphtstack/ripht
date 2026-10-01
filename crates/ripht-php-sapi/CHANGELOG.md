@@ -65,6 +65,13 @@
   extension already registered is raised after module startup.
 
 ### Changed
+- **Breaking.** Lazy execution startup failures now return
+  `ExecutionError::Initialization(SapiError)` with their exact cause instead
+  of the misleading `ExecutionError::NotInitialized`. The obsolete execution
+  variant is removed; `SapiError::NotInitialized` remains for lifecycle
+  operations that require a live engine. Simple execution examples therefore
+  call `execute*` directly, while process-readiness and live-engine boundaries
+  still call `start()` explicitly.
 - Native PHP handlers now enter through the fallible, panic-contained
   `native::invoke` wrapper. Its callback-scoped `Call<'_>` owns engine
   authority through argument reads, manual trace/request-finish operations,
@@ -123,8 +130,9 @@
 - **`RiphtSapi::instance()`, `RiphtSapi::try_instance()`, and
   `RiphtSapi::try_instance_with_isolated_ini()`** — replaced by
   `RiphtSapi::start()` and `RiphtSapi::start_with_isolated_ini()`, which return
-  `Result<(), SapiError>` instead of a handle. Configure with
-  `RiphtSapi::configure(…)?` (unchanged), then `RiphtSapi::start()?`.
+  `Result<(), SapiError>` instead of a handle. Configure before the first
+  execution; call `RiphtSapi::start()?` explicitly only when startup itself is
+  the boundary being established.
 
 ### Fixed
 - **A native function whose name is already a PHP function (built-in or

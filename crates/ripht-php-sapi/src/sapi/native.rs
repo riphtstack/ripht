@@ -364,8 +364,7 @@ pub struct Function {
 /// if PHP is already running, or
 /// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
 /// either configuration entry point was already called. A colliding table is
-/// not rejected here: [`RiphtSapi::start`](crate::RiphtSapi::start)
-/// reports it.
+/// not rejected here: the first explicit start or execution reports it.
 pub fn configure(
     config: crate::SapiConfig,
     functions: &'static [Function],

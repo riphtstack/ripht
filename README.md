@@ -129,7 +129,6 @@ The Rust side stays small:
 ```rust
 use ripht::{Engine, execution::WebRequest, run};
 
-Engine::start()?;
 let script = "public/index.php";
 let request = WebRequest::get()
     .with_uri("/hello?name=Rust")
@@ -137,10 +136,10 @@ let request = WebRequest::get()
 let response = run(request)?;
 ```
 
-That call returns a typed `ExecutionResult` with the response status, headers,
-body, PHP exit status, and diagnostics. `run` reports overlapping execution as
-`ExecutionError::ConcurrentEntry`. `Engine::start` and `Engine::execute`
-retain their SAPI error types.
+That call starts PHP on demand and returns a typed `ExecutionResult` with the
+response status, headers, body, PHP exit status, and diagnostics. `run` reports
+overlapping execution as `ExecutionError::ConcurrentEntry` and startup failure
+as `ExecutionError::Initialization` with the original `SapiError`.
 
 ## Pick the capability surface
 
@@ -402,8 +401,9 @@ unless enabled through `ripht::advanced::serve::with_router` and
 panic aborts the process instead of returning a typed error.
 
 A native function whose name is already a PHP function (built-in or extension)
-fails engine startup with `SapiError::NativeFunctionCollision`, which
-`Engine::start()` returns and which, in a worker,
+fails engine startup with `SapiError::NativeFunctionCollision`. An explicit
+`Engine::start()` returns it directly; lazy execution retains it inside
+`ExecutionError::Initialization`; and, in a worker,
 `run_application_worker_with` returns as a worker startup error. Swoole function
 names collide the same way by source reading, not measured. A consumer needs no
 direct `axum` dependency: use

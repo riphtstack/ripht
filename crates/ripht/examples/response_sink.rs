@@ -64,7 +64,6 @@ impl ResponseSink for TransportSink {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Engine::start()?;
     let request = WebRequest::get().build(example_script("stream.php"))?;
     let state = Rc::new(RefCell::new(ResponseState::default()));
     let sink = TransportSink {

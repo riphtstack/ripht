@@ -59,8 +59,6 @@ impl ResponseSink for EarlySink {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
-
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/php_scripts/early_finish_demo.php");
 

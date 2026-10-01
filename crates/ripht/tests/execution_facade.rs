@@ -31,11 +31,25 @@ fn other_failures_preserve_typed_sources() {
     let execution = ExecutionError::from(SapiExecutionError::ScriptNotFound(PathBuf::from(
         "missing.php",
     )));
+    let lazy_initialization = ExecutionError::from(SapiExecutionError::Initialization(
+        SapiError::InvalidSapiName("em\0bed".into()),
+    ));
     let initialization = ExecutionError::from(SapiError::NotInitialized);
+    let command_initialization = ExecutionError::from(CommandExecutionError::Execution(
+        SapiExecutionError::Initialization(SapiError::InvalidPrettyName("bad\0name".into())),
+    ));
     let command = ExecutionError::from(CommandExecutionError::InvalidOperand);
 
     assert!(matches!(execution, ExecutionError::Execution(_)));
+    assert!(matches!(
+        lazy_initialization,
+        ExecutionError::Initialization(SapiError::InvalidSapiName(_))
+    ));
     assert!(matches!(initialization, ExecutionError::Initialization(_)));
+    assert!(matches!(
+        command_initialization,
+        ExecutionError::Initialization(SapiError::InvalidPrettyName(_))
+    ));
     assert!(matches!(command, ExecutionError::Command(_)));
     assert!(
         execution
@@ -59,11 +73,13 @@ fn other_failures_preserve_typed_sources() {
 
 #[test]
 fn run_collects_the_buffered_php_result() {
-    Engine::start().expect("initialize PHP engine");
+    assert!(!Engine::is_initialized());
+
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/php/request.php");
     let request = WebRequest::get().build(script).expect("build PHP request");
     let result = run(request).expect("execute PHP script");
 
+    assert!(Engine::is_initialized());
     assert_eq!(result.exit_status(), 0);
     assert_eq!(
         result.body_str().expect("UTF-8 body"),

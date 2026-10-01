@@ -17,8 +17,6 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    RiphtSapi::start()?;
-
     // A successful run. with_stdin() feeds PHP's request input stream —
     // the script reads it via php://input (the STDIN constant stays bound
     // to the host process's real stdin).

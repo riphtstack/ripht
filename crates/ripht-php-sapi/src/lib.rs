@@ -11,8 +11,6 @@
 //! ```no_run
 //! use ripht_php_sapi::{RiphtSapi, WebRequest};
 //!
-//! RiphtSapi::start().expect("start the PHP engine");
-//!
 //! let request = WebRequest::get()
 //!     .with_uri("/api/users?id=42")
 //!     .build("/var/www/index.php")
@@ -23,10 +21,9 @@
 //! ```
 //!
 //! Execution starts the engine on demand, so the simple path above needs no
-//! explicit boot. Lifecycle operations — [`SapiConfig`] via
-//! [`RiphtSapi::configure`], INI, and tracing — do not: configure before the
-//! first start, then `RiphtSapi::start()?`, then set INI or trace patterns.
-//! See [`RiphtSapi`] for the full contract.
+//! explicit boot. Configuration and live lifecycle operations do not start it:
+//! configure before the first execution, and call `RiphtSapi::start()?` before
+//! setting INI or trace patterns. See [`RiphtSapi`] for the full contract.
 //!
 //! Building the crate needs a static PHP prefix
 //! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".

@@ -5,10 +5,9 @@
 
 use std::path::PathBuf;
 
-use ripht::{Engine, execution::WebRequest, run};
+use ripht::{execution::WebRequest, run};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Engine::start()?;
     let request = WebRequest::get()
         .with_uri("/hello?name=Rust")
         .with_header("Accept", "application/json")

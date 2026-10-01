@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use ripht::{Engine, execution::CliRequest};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    Engine::start()?;
     let script = example_script("cli.php");
     let request = CliRequest::new()
         .with_arg("build")
