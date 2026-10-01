@@ -546,7 +546,9 @@ the mechanism against the test host's `echo` endpoint.
   `ReactorFault('duplex held the virtual clock for N s without input')`; the loop's frame settles
   `HostFault` and the channel tears down, and the caller reads the reason with `closedBy()`, set before
   the close hook fires. A handle that never called `holdTime` holds the clock as
-  before and never reaches the limit. `Scheduler::closeHandle` drops a handle's clock state, so close,
+  before and never reaches the limit. On a released channel `Duplex::finish` and `Duplex::flush` hold
+  the clock for as long as they wait on the endpoint, a reply being owed, and release it again when
+  they return. `Scheduler::closeHandle` drops a handle's clock state, so close,
   finish, cancellation, and a fault leave none behind. The real clock ignores all of it. No new native.
 
 ## signals (`ripht run`)

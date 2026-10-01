@@ -153,6 +153,12 @@ final class Duplex
     /** The throwable that ended the loop, or null; read through {@see closedBy}. */
     private ?\Throwable $closedBy = null;
 
+    /** The owner's clock setting through {@see holdTime}; null until it is called. */
+    private ?bool $clockChoice = null;
+
+    /** Calls parked on the endpoint ({@see finish}, {@see flush}); while any is, a released channel holds the clock. */
+    private int $peerWaits = 0;
+
     /** @var ?\Closure(): void the observable close hook (finally-restore) */
     private ?\Closure $closeHook = null;
 
@@ -221,14 +227,30 @@ final class Duplex
      * channel. `true` holds it explicitly: the loop waits for input, and when none arrives
      * within the Runtime's held-clock limit the loop resumes with `ReactorFault` and the
      * channel tears down. A channel that never calls this holds the clock with no limit.
-     * Teardown drops the setting. No effect under the real clock or after teardown.
+     * On a released channel {@see finish} and {@see flush} hold the clock while they wait on
+     * the endpoint, because a reply is owed then, and release it again when they return. Teardown drops the
+     * setting. No effect under the real clock or after teardown.
      */
     public function holdTime(bool $holds): void
+    {
+        $this->clockChoice = $holds;
+        $this->applyClock();
+    }
+
+    /** Count one more or one fewer call parked on the endpoint, and apply the clock setting. */
+    private function waitOnPeer(int $delta): void
+    {
+        $this->peerWaits += $delta;
+        $this->applyClock();
+    }
+
+    private function applyClock(): void
     {
         if ($this->torndown) {
             return;
         }
-        $this->scheduler->holdClock($this->handle, $holds);
+        $released = $this->clockChoice === false;
+        $this->scheduler->holdClock($this->handle, $released && $this->peerWaits > 0 ? true : $this->clockChoice);
     }
 
     /**
@@ -377,6 +399,7 @@ final class Duplex
         $this->startFinishBound($timeoutSeconds);
         $this->scheduler->armDuplexWritable($this->handle);
 
+        $this->waitOnPeer(1);
         try {
             $this->scheduler->parkBlocked(function (): void {
                 $this->finishWaiter = null;
@@ -392,6 +415,8 @@ final class Duplex
             $this->close();
 
             throw $wake;
+        } finally {
+            $this->waitOnPeer(-1);
         }
 
         if ($this->finishFault !== null) {
@@ -466,11 +491,13 @@ final class Duplex
         $this->startFlushBound($token, $timeoutSeconds);
         $this->scheduler->armDuplexWritable($this->handle);
 
+        $this->waitOnPeer(1);
         try {
             $fault = $this->scheduler->parkBlocked(function () use ($token): void {
                 unset($this->flushWaiters[$token]);
             });
         } finally {
+            $this->waitOnPeer(-1);
             ($this->flushTimers[$token] ?? null)?->cancel();
             unset($this->flushTimers[$token]);
         }

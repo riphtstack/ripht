@@ -22,6 +22,9 @@ declare(strict_types=1);
  *      scheduler and through a `Duplex`, whose `closedBy()` names that fault inside the
  *      close hook; a clean `finish()` or `close()` leaves `closedBy()` null.
  *   F) Real clock: `holdTime` records nothing and a sleep takes its real time.
+ *   G) Waiting on the peer holds the clock: on a released channel, `finish()` waits for the
+ *      endpoint's EOF and `flush()` for its drain, rather than timing out on a deadline the
+ *      clock jumped to; afterwards the channel is released again.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/duplex_virtual_time.php
@@ -229,6 +232,43 @@ foreach (['finish', 'close'] as $end) {
     });
     $assert($clean['inHook'] === null && $clean['after'] === null, "E: a clean {$end}() leaves closedBy() null (in hook: " . get_debug_type($clean['inHook']) . ', after: ' . get_debug_type($clean['after']) . ')');
 }
+
+/* ---- G) finish and flush hold the clock while they wait on the peer --------------- */
+$g = Runtime::deterministic()->run(static function (Context $c) use ($openEcho): array {
+    $finishFaults = 0;
+    for ($i = 0; $i < 50; $i++) {
+        [$duplex] = $openEcho($c);
+        $duplex->holdTime(false);
+        try {
+            $duplex->finish();
+        } catch (ReactorFault) {
+            $finishFaults++;
+        }
+    }
+
+    [$slow] = $openEcho($c, 'events=0 drain_us=2000 hold_on_eof=0');
+    $slow->holdTime(false);
+    $flushFault = null;
+    try {
+        for ($i = 0; $i < 64; $i++) {
+            $slow->emit(str_repeat('x', 16384));
+        }
+        $slow->flush();
+    } catch (ReactorFault $fault) {
+        $flushFault = $fault->getMessage();
+    }
+    $scheduler = Scheduler::current();
+    $virtual = $scheduler->now();
+    $real = hrtime(true);
+    Time::sleep(1.0);
+    $after = ['advancedNs' => $scheduler->now() - $virtual, 'realNs' => hrtime(true) - $real];
+    $slow->close();
+
+    return ['finishFaults' => $finishFaults, 'flushFault' => $flushFault] + $after;
+});
+$assert($g['finishFaults'] === 0, "G: finish() on a released channel waited for the endpoint ({$g['finishFaults']} of 50 timed out)");
+$assert($g['flushFault'] === null, 'G: flush() on a released channel waited for the drain (' . var_export($g['flushFault'], true) . ')');
+$assert($g['advancedNs'] === SECOND_NS && $g['realNs'] < SECOND_NS / 2, "G: after flush() the channel was released again (advanced {$g['advancedNs']} ns in {$g['realNs']} ns real)");
 
 /* ---- F) the real clock ignores holdTime ------------------------------------------- */
 $f = new Runtime()->run(static function (Context $c) use ($openEcho): array {

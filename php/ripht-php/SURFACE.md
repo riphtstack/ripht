@@ -604,6 +604,8 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   deterministic loop advances to its next timer. `true` holds it explicitly: the loop waits for input,
   and after `Runtime(heldClockLimit: …)` real seconds without any the loop resumes with
   `ReactorFault('duplex held the virtual clock for N s without input')` and the channel tears down.
+  On a released channel `finish()` and `flush()` hold the clock while they wait on the endpoint and
+  release it again when they return, so their bounds never expire on a deadline the clock jumped to.
   Teardown drops the setting. No effect under the real clock (CONTRACT.md § duplex, Virtual clock).
 - `closedBy(): ?\Throwable` (v1.23) — the throwable that ended the channel's loop and tore it down: the
   held-clock `ReactorFault` above, an inbound handler's throw, or a reactor refusal such as

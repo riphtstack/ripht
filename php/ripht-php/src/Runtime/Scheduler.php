@@ -525,12 +525,18 @@ final class Scheduler
      * deterministic clock. `true` holds it explicitly: the loop waits for input, and once it
      * has waited {@see $heldClockLimitNs} of real time with nothing served the parked fiber
      * resumes with `ReactorFault`. `false` releases it: with every parked handle released and
-     * nothing readable, the loop advances virtual time to the next timer. A no-op under the
-     * real clock. {@see closeHandle} drops the state.
+     * nothing readable, the loop advances virtual time to the next timer. `null` returns the
+     * handle to untracked, which holds the clock with no limit. A no-op under the real clock.
+     * {@see closeHandle} drops the state.
      */
-    public function holdClock(int $handle, bool $holds): void
+    public function holdClock(int $handle, ?bool $holds): void
     {
         if (!$this->deterministic) {
+            return;
+        }
+        if ($holds === null) {
+            unset($this->clockHolds[$handle]);
+
             return;
         }
         $this->clockHolds[$handle] = $holds;
