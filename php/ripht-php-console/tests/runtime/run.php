@@ -138,7 +138,53 @@ $cases = [
         'keysAfter' => 0.0,
         'checks' => static function (array $r, string $stdout) use ($check): void {
             $grew = $r['grew'] ?? null;
-            $check(is_int($grew) && $grew <= 64 * 1024, 'capture_sessions_keep_no_php_heap: 1000 closed sessions grow the heap by at most 64 KiB (' . json_encode($grew) . ' bytes)');
+            $check(is_int($grew) && $grew <= 4 * 1024, 'capture_sessions_keep_no_php_heap: 1000 closed sessions grow the heap by at most 4 KiB (' . json_encode($grew) . ' bytes)');
+            $check(($r['clock_states'] ?? null) === 0, 'capture_sessions_keep_no_php_heap: no closed session leaves a clock state (' . json_encode($r['clock_states'] ?? null) . ')');
+        },
+    ],
+    'capture_runs_on_virtual_time' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $name = 'capture_runs_on_virtual_time';
+            $check(is_numeric($r['slept'] ?? null) && abs((float) $r['slept'] - 1.0) < 1e-6, "{$name}: a sleep with nothing owed moves the virtual clock exactly 1 s (" . json_encode($r['slept'] ?? null) . ')');
+            $check(($r['key_seq'] ?? null) === ($r['pressed'] ?? false), "{$name}: the press comes back with its id");
+            $check(is_string($r['text'] ?? null) && str_contains($r['text'], 'after the key'), "{$name}: the frame shows the render made after the key");
+            $check(($r['timer_fired_before_the_frame'] ?? null) === false, "{$name}: no virtual timer overtakes a press and its frame");
+            $check(is_numeric($r['real_seconds'] ?? null) && (float) $r['real_seconds'] < 5.0, "{$name}: it runs on virtual time, not real time (" . json_encode($r['real_seconds'] ?? null) . ' s)');
+        },
+    ],
+    'capture_sessions_close_on_virtual_time' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $check(($r['failed'] ?? null) === 0, 'capture_sessions_close_on_virtual_time: 100 deterministic closes all succeed (' . json_encode($r['last'] ?? null) . ')');
+        },
+    ],
+    'capture_close_after_an_unread_press' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $check(($r['failed'] ?? null) === 0, 'capture_close_after_an_unread_press: 100 closes with a key event in flight all succeed (' . json_encode($r['last'] ?? null) . ')');
+        },
+    ],
+    'capture_stuck_hold_fails_by_name' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $name = 'capture_stuck_hold_fails_by_name';
+            $faults = $r['faults'] ?? [];
+            $check(is_array($faults) && count($faults) === 2, "{$name}: the next call and the close both throw (" . json_encode($faults) . ')');
+            $check(is_array($faults) && array_all($faults, static fn (mixed $f): bool => is_string($f) && str_contains($f, 'held the virtual clock')), "{$name}: each fault names the held clock");
+            $check(is_numeric($r['seconds'] ?? null) && (float) $r['seconds'] < 5.0, "{$name}: it fails at the limit, not by a timeout");
         },
     ],
     'off_tty_refusal' => [

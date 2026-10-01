@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.14 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.15 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -96,6 +96,10 @@ owner**. Changes after v1.0 are ratified by both sides.
 > **v1.14 (2026-10-01, owner-approved design; core and boundary reviewed):** a **capture** session
 > (§5.3): the same handler, decode, layout and render, drawing on no terminal and sending each frame back
 > to PHP as text when asked. It is how a screen is tested on the production path. Additive on wire v3.
+
+> **v1.15 (2026-10-01, the CONSUMER screen-test move):** a capture session runs on the deterministic clock
+> (§5.3): it holds the clock only while a control's reply is owed. A closed capture session leaves no PHP
+> heap behind (on ripht-php SURFACE v1.23's `Duplex::holdTime`, `closedBy()` and `forgetReap`).
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -485,6 +489,20 @@ PHP  -> flush    {"v":3,"flush":{"id":n}}                     <- {"v":3,"event":
   the press before it, so a frame can show the screen before it handled the key. The test takes the key
   (or resize) from `console()->events()` itself and hands it to the screen, letting it render, before it
   calls `frame()`. A frame taken inside `batch()` shows the state from before the batch.
+- **[v1.15] Virtual time.** Under `Runtime::deterministic()`, a capture session holds the clock only
+  while a reply is owed: from each `press`, `resize` or `flush` until its key event, resize event or frame
+  arrives, through the open and ready exchange, through the close, and never for a render. Without the
+  hold on close, 499 of 500 deterministic closes timed out on a deadline the clock had jumped to (the
+  runtime case `capture_sessions_close_on_virtual_time`). A reply still in flight at close no longer
+  counts (`capture_close_after_an_unread_press`). With nothing owed, `Time::sleep`,
+  `within` and periodic timers advance virtually past the open session, and a press and its frame are
+  never overtaken by a virtual timer (the runtime case `capture_runs_on_virtual_time`). A hold that waits
+  the runtime's `heldClockLimit` (10 s by default) for a reply ends the session: the next call throws
+  `ConsoleFault::broken()` naming why, and so does `close()` (`capture_stuck_hold_fails_by_name`). Live
+  sessions are unchanged: they never release the clock, and their faults read as before.
+- **[v1.15] No heap kept.** A closed capture session leaves nothing reachable: under the deterministic
+  runtime, 1,000 sessions after a warm-up grow the PHP heap by 0 bytes (the case allows 4 KiB) and leave no
+  clock state (the runtime case `capture_sessions_keep_no_php_heap`).
 - **Fails by name.** A test that never reads the events its presses come back as fills the 1024-deep
   events channel, and the next call throws `ConsoleFault::overflow()` (the runtime case
   `capture_unread_events_fail_by_name`). `press()` refuses a key that is not exactly one named key or one
@@ -705,3 +723,7 @@ showed only "… N more lines". The boundary seat found it and gates the fix.
 `Mode::Capture` is a new variant of the public `session::Mode`, so a consumer's exhaustive match on it needs
 the new arm. The owner approved the design in place of
 an in-process render native; core and the boundary seat reviewed it.
+
+**v1.15 — 2026-10-01.** Capture sessions on the deterministic clock, and no heap kept after close (§5.3),
+on core's `Duplex::holdTime`, `closedBy()` and `Context::forgetReap` (ripht-php SURFACE v1.23). Found by the
+boundary seat's CONSUMER screen-test move.

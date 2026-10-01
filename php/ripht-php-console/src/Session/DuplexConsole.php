@@ -10,6 +10,7 @@ use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Inbound;
 use Ripht\Console\Contract\TerminalEvent;
 use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Terminal\KeyEvent;
 use Ripht\Console\Terminal\ResizeEvent;
 use Ripht\Console\Theme\Brand;
 use Ripht\Contract\Channel;
@@ -77,6 +78,12 @@ final class DuplexConsole implements Console
      * @var Channel<CapturedFrame>|null
      */
     private ?Channel $frames = null;
+
+    /**
+     * How many capture controls (press, resize, flush) still await their reply. While any does, the
+     * session holds the deterministic clock, so no virtual timer fires between a control and its answer.
+     */
+    private int $owed = 0;
 
     /** The default region: what this console's own render, clear and events act on. */
     private readonly Region $main;
@@ -154,6 +161,10 @@ final class DuplexConsole implements Console
             $duplex->close();
 
             throw $console->refusal !== null ? ConsoleFault::refused($console->refusal) : ConsoleFault::closed();
+        }
+        if ($capturing) {
+            // Nothing is owed until the first control: the deterministic clock may move past this session.
+            $duplex->holdTime(false);
         }
 
         return $console;
@@ -404,8 +415,19 @@ final class DuplexConsole implements Console
      */
     public function close(): void
     {
+        if ($this->frames !== null) {
+            // The handler owes the close: the deterministic clock waits for it, not past it. A reply
+            // still in flight must not release the clock in the middle of the close.
+            $this->owed = 0;
+            $this->duplex->holdTime(true);
+        }
         try {
             $this->duplex->finish();
+            // A capture session whose channel broke (a stuck clock hold) says so, rather than closing quietly.
+            $cause = $this->frames === null ? null : $this->duplex->closedBy();
+            if ($cause !== null) {
+                throw ConsoleFault::broken($cause);
+            }
         } finally {
             $this->ended = true;
         }
@@ -434,11 +456,33 @@ final class DuplexConsole implements Console
         if ($inbound instanceof EventFrame && !$this->route($inbound->event)) {
             $this->overflowed = true;
             $this->duplex->close();
+
+            return;
         }
         if ($inbound instanceof CapturedFrame && !($this->frames?->offer($inbound) ?? false)) {
             $this->overflowed = true;
             $this->duplex->close();
+
+            return;
         }
+        $answered = $inbound instanceof EventFrame
+            && ($inbound->event instanceof KeyEvent || $inbound->event instanceof ResizeEvent)
+            && $inbound->event->seq !== null;
+        $answers = $answered || $inbound instanceof CapturedFrame;
+        if ($answers && $this->owed > 0) {
+            // Delivered first, then released: whoever waits on this answer is runnable before the clock moves.
+            $this->owed--;
+            if ($this->owed === 0) {
+                $this->duplex->holdTime(false);
+            }
+        }
+    }
+
+    /** @internal a capture control is about to be sent: hold the clock until its answer arrives */
+    public function owe(): void
+    {
+        $this->owed++;
+        $this->duplex->holdTime(true);
     }
 
     /** @internal sends one capture-mode control body, in order after every frame sent before it */
@@ -500,6 +544,10 @@ final class DuplexConsole implements Console
         }
         if ($this->refusal !== null) {
             throw ConsoleFault::refused($this->refusal);
+        }
+        $cause = $this->frames === null ? null : $this->duplex->closedBy();
+        if ($cause !== null) {
+            throw ConsoleFault::broken($cause);
         }
         if ($this->ended) {
             throw ConsoleFault::closed();

@@ -79,6 +79,12 @@ final class ConsoleFault extends \RuntimeException
         return new self('the console session is closed');
     }
 
+    /** The session's channel broke: `$cause` is what ended it (a held virtual clock, a reactor refusal). */
+    public static function broken(\Throwable $cause): self
+    {
+        return new self('the console session ended: ' . $cause->getMessage(), 0, $cause);
+    }
+
     /**
      * PHP stopped draining terminal events: the event channel was full, so the session was closed
      * rather than drop an event.

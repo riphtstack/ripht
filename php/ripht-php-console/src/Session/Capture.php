@@ -28,6 +28,10 @@ use Ripht\Contract\Context;
  * as soon as it has echoed the key. So the test takes the key (or resize) from `console()->events()`
  * itself and hands it to the screen, letting the screen render, before it calls {@see self::frame()}. A
  * frame taken inside the console's `batch()` shows the state from before the batch.
+ *
+ * Under the deterministic runtime the session holds the virtual clock only while a reply is owed: through
+ * the open and the close, and while a press, resize or frame awaits its answer. Otherwise a test's sleeps
+ * and timers advance virtually past an open session.
  */
 final class Capture
 {
@@ -73,7 +77,9 @@ final class Capture
     public function press(KeyEvent $key): int
     {
         $id = ++$this->sent;
-        $this->console->control(SessionWire::press($id, $key));
+        $body = SessionWire::press($id, $key);
+        $this->console->owe();
+        $this->console->control($body);
 
         return $id;
     }
@@ -82,7 +88,9 @@ final class Capture
     public function resize(int $columns, int $rows): int
     {
         $id = ++$this->sent;
-        $this->console->control(SessionWire::resize($id, $columns, $rows));
+        $body = SessionWire::resize($id, $columns, $rows);
+        $this->console->owe();
+        $this->console->control($body);
 
         return $id;
     }
@@ -94,6 +102,7 @@ final class Capture
     public function frame(): string
     {
         $id = ++$this->sent;
+        $this->console->owe();
         $this->console->control(SessionWire::flush($id));
         $frames = $this->console->frames();
         try {
