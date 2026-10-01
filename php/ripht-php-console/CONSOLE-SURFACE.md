@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.9 (2026-09-29, both sides)
+# CONSOLE-SURFACE — v1.10 (2026-09-30, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -78,6 +78,10 @@ owner**. Changes after v1.0 are ratified by both sides.
 > (§5.2): several region changes, one composed frame. **Wire v3** (§5.1, §10): styled **text spans**
 > with theme roles, and a **layout** element (panes in rows and columns, laid out in Rust by taffy). A
 > retained element tree with patches is scoped only (§10, "Retained tree"), not built.
+
+> **v1.10 (2026-09-30, the CONSUMER screen asks; boundary-approved plan, owner approved):** a **`fit`** pane
+> size, as large as the pane's content, and a **`Line`** element, text from the left edge with no glyph
+> (§10). Both are additive on wire v3, so `v` stays 3.
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -250,7 +254,8 @@ below shows v2. Each side refuses the other's version: a v1 config is `config_in
 ~~every body carries `"v":2`~~ — superseded 2026-09-29 (v1.9): every body carries `"v":3`, with the same
 rule one version on. A v2 config is `config_invalid` ("config.v must be 3"). The PHP package and the binary
 hosting the `console` endpoint must be updated together. The bodies below are shown at v2; only `v`
-changed, and v3 adds the §10 spans and `layout` shapes.
+changed, and v3 adds the §10 spans and `layout` shapes. [v1.10] It also takes the `line` element and the
+`{"fit": true}` pane size, additively: a v3 body without them decodes as before.
 
 | Direction | Body | When |
 |---|---|---|
@@ -480,7 +485,10 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
 `element.rs`:
 
 - `Element` variants: `Heading{level}` · `Facts` · `Table{columns,rows}` · `Status{tone,emphasis,subject,
-  detail}` · `Listing` · `Child` · `Rule{status}` · `Message{tone,text,hint}`.
+  detail}` · `Listing` · `Child` · `Line` [v1.10] · `Rule{status}` · `Message{tone,text,hint}`.
+- **[v1.10] `line{text}`.** Text from the left edge, with no glyph and no indent, folding flush left at the
+  terminal's width: a hint bar over a list, a status line under it. `text` is a `Text`, plain or spans.
+  PHP: `Line::of(string|Text)`.
 - Supporting: `Tone` · `Level{Title,Section}` · `StatusEmphasis` · `Align{Start,End}` · `Column` ·
   `Text{text,muted}` · `RuleStatus`.
 - **[v1.9] Styled text spans.** A `Text` is `{text, muted}` or, when styled, `{spans: [{text, role}]}`.
@@ -491,8 +499,8 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   parses once at build time: `[[` is a literal `[`, roles don't nest, and an unknown role, an unclosed
   role or a stray `[/]` throws `ConsoleFault`. A string with no `[` is plain text and is never parsed.
   **Scope:** spans ride on `Text`, so they cover facts values, table cells, listing items and child
-  lines. `Message`, `Heading`, `Status` and the widget labels stay plain strings.
-- **[v1.9] `layout{direction: row|column, gap, children: [{size: {grow: n} | {fixed: n}, element}]}`.**
+  lines, and line text [v1.10]. `Message`, `Heading`, `Status` and the widget labels stay plain strings.
+- **[v1.9] `layout{direction: row|column, gap, children: [{size: {grow: n} | {fixed: n} | {fit: true} [v1.10], element}]}`.**
   - Panes side by side or stacked. A `grow` pane takes a share of the room left after the `fixed` panes;
     a `fixed` pane is exactly n columns in a row, or n lines in a column. A column with a `grow` pane
     fills the available height.
@@ -502,6 +510,13 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   - A resize lays the panes out again in the handler, with no round trip to PHP. Layouts nest; deeper
     than 16 is refused as a value.
   - PHP: `Layout::row/column(list<Pane>, gap)`, `Pane::grow(n, $element)`, `Pane::fixed(n, $element)`.
+  - **[v1.10] `{fit: true}`:** a pane as large as its content: its natural width in a row, the lines it
+    draws at the column's width in a column. When the layout is short of room, `grow` panes give up their
+    room first; a fit pane shrinks only once they are at zero, and `fixed` panes never shrink. A column is
+    still height-filling only when it has a `grow` pane. Limits in a row, where a fit pane is measured
+    without a width: a `Child` line is at most 95 columns wide (88 of text after its indent), and a nested
+    layout measures as the 100 columns it is drawn at when there is no width. PHP: `Pane::fit($element)`. `Size` carries a `SizeKind` (`Grow`, `Fixed`, `Fit`)
+    where it carried `bool $grows`.
 - **[v1.9] Which exception a builder throws.** An argument a caller wrote wrong throws
   `\InvalidArgumentException`: it's a bug in the call, such as a `Size`/`Pane` share or extent outside
   0–65535. Content that fails to parse throws `ConsoleFault`, because it can come from data at run time
@@ -516,7 +531,9 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   `Tree{nodes,cursor}` (with `TreeNode{label,depth,expandable,expanded}`). **These carry STATE ONLY.** The
   pure Rust renderer (`crates/ripht-console` `widget.rs`) owns every glyph, cursor placement, animation
   frame set + ascii fallback, bar fill, checkbox, tree marker, highlight, width and color — no render or
-  glyph decision ever lives in PHP. `ElementKind` is now 17 cases (8 report + 9 widget). Landed +
+  glyph decision ever lives in PHP. ~~`ElementKind` is now 17 cases (8 report + 9 widget).~~ — superseded
+  2026-09-30 (v1.10): `ElementKind` has 19 cases, the 9 report elements (`Line` included), the 9 widgets
+  and `Layout`. Landed +
   golden-tested Rust-side; PHP mirror in `Render/`.
 - ~~**Animation is reactor-driven, render stays pure:** a `Spinner`/`Progress` fiber (under the component
   scope — the sanctioned cadence exception) bumps the `frame`/`ratio` *number* on a frame clock and
@@ -593,3 +610,7 @@ before it was built; the phase commits went to its gate one by one.
 **v1.9 — 2026-09-29.** `batch()` (§5.2), styled text spans and the `layout` element on wire v3 (§5.1, §10),
 and the retained-tree scoping note. These answer the CONSUMER foundations asks. The boundary review approved
 the plan, and the owner gave the go; each part went to the boundary gate as it landed.
+
+**v1.10 — 2026-09-30.** The `fit` pane size and the `line` element on wire v3 (§5.1, §10), with `Size`
+carrying a `SizeKind`. These answer the CONSUMER screen asks. The boundary review approved the plan, and the
+owner approved it; it goes to the boundary gate before it lands.

@@ -88,8 +88,9 @@ region and hands focus back to the one before it.
 
 ## A live view
 
-Panes side by side come from `Layout`, and styled text from `Text::markup()`. `batch()` sends each tick's
-changes as one frame:
+Panes side by side come from `Layout`, and styled text from `Text::markup()`. `Pane::fit()` sizes a pane to
+its content, and `Line::of()` is text from the left edge, for a hint bar or a footer. `batch()` sends each
+tick's changes as one frame:
 
 ```php
 static function (Context $ctx, Console $console): void {
