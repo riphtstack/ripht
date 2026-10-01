@@ -19,5 +19,7 @@ final class ResizeEvent implements TerminalEvent
     public function __construct(
         public readonly int $columns,
         public readonly int $rows,
+        /** In a capture session, the id of the resize this answers; null from a terminal. */
+        public readonly ?int $seq = null,
     ) {}
 }

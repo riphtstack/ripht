@@ -27,5 +27,7 @@ final class KeyEvent implements TerminalEvent
         public readonly bool $alt = false,
         public readonly bool $shift = false,
         public readonly bool $meta = false,
+        /** In a capture session, the id of the press this key answers; null from a terminal. */
+        public readonly ?int $seq = null,
     ) {}
 }

@@ -32,6 +32,7 @@ final class SessionProtocol
         return match (true) {
             $decoded instanceof Ready => new ReadyFrame(),
             $decoded instanceof Refusal => new RefusedFrame($decoded),
+            $decoded instanceof CapturedFrame => $decoded,
             default => new EventFrame($decoded),
         };
     }

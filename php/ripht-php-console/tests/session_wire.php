@@ -22,6 +22,7 @@ use Ripht\Console\Render\Message;
 use Ripht\Console\Render\Spinner;
 use Ripht\Console\Render\Tone;
 use Ripht\Console\Render\Wire;
+use Ripht\Console\Session\CapturedFrame;
 use Ripht\Console\Session\Ready;
 use Ripht\Console\Session\Refusal;
 use Ripht\Console\Session\RefusalCode;
@@ -207,6 +208,51 @@ try {
         'a render over MAX_FRAME throws ConsoleFault::frameTooLarge with its size',
     );
 }
+
+// Capture mode: the config, the three controls, and the frame and seq-carrying events coming back.
+$capture = json_decode(SessionWire::capture(80, 24, Brand::default()), true, 512, JSON_THROW_ON_ERROR);
+$check($capture['mode'] === 'capture' && $capture['columns'] === 80 && $capture['rows'] === 24, 'a capture config carries its mode and size');
+$check($capture['env'] === array_fill_keys(SessionWire::ENV_NAMES, null), 'a capture config sends no environment');
+$check($capture['brand'] === $processEnv['brand'], 'a capture config carries the brand as a terminal config does');
+foreach ([[0, 24], [80, 0], [1001, 24], [80, 1001]] as [$columns, $rows]) {
+    try {
+        SessionWire::capture($columns, $rows, Brand::default());
+        $check(false, "a {$columns}x{$rows} capture throws");
+    } catch (\InvalidArgumentException) {
+    }
+}
+$check(
+    json_decode(SessionWire::press(3, new KeyEvent(KeyCode::PageDown, null, ctrl: true)), true) === ['v' => 3, 'press' => ['id' => 3, 'code' => 'pagedown', 'char' => null, 'ctrl' => true, 'alt' => false, 'shift' => false, 'meta' => false]],
+    'a press body names its key as a key event does',
+);
+$check(
+    json_decode(SessionWire::press(4, new KeyEvent(null, 'é')), true)['press']['char'] === 'é',
+    'a press body carries a character',
+);
+foreach ([[null, null], [KeyCode::Down, 'x'], [null, 'ab'], [null, '']] as [$code, $char]) {
+    try {
+        SessionWire::press(9, new KeyEvent($code, $char));
+        $check(false, 'a press that is not exactly one key throws: ' . json_encode([$code?->name, $char]));
+    } catch (\InvalidArgumentException) {
+    }
+}
+$check(json_decode(SessionWire::resize(5, 60, 12), true) === ['v' => 3, 'resize' => ['id' => 5, 'columns' => 60, 'rows' => 12]], 'a resize body');
+$check(json_decode(SessionWire::flush(6), true) === ['v' => 3, 'flush' => ['id' => 6]], 'a flush body');
+
+$frame = SessionWire::decode('{"v":3,"event":{"kind":"frame","seq":6,"text":"hello\n"}}');
+$check($frame instanceof CapturedFrame && $frame->seq === 6 && $frame->text === "hello\n", 'a frame event decodes to its seq and text');
+$answered = SessionWire::decode('{"v":3,"event":{"kind":"key","code":"down","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false,"seq":3}}');
+$check($answered instanceof KeyEvent && $answered->code === KeyCode::Down && $answered->seq === 3, 'a key event carries the seq of the press it answers');
+$resized = SessionWire::decode('{"v":3,"event":{"kind":"resize","columns":60,"rows":12,"seq":5}}');
+$check($resized instanceof ResizeEvent && $resized->seq === 5, 'a resize event carries the seq of the resize it answers');
+$typed = SessionWire::decode('{"v":3,"event":{"kind":"key","code":null,"char":"a","ctrl":false,"alt":false,"shift":false,"meta":false}}');
+$check($typed instanceof KeyEvent && $typed->seq === null, 'a key from a terminal carries no seq');
+$controlRefusal = SessionWire::decode('{"v":3,"refused":"control_invalid","detail":"press.id must be a non-negative integer"}');
+$check($controlRefusal instanceof Refusal && $controlRefusal->code === RefusalCode::ControlInvalid, 'a control_invalid refusal decodes');
+$refuses('{"v":3,"event":{"kind":"frame","seq":1}}', 'a frame event without text');
+$refuses('{"v":3,"event":{"kind":"frame","seq":-1,"text":"sentinel"}}', 'a frame event with a negative seq');
+$refuses('{"v":3,"event":{"kind":"frame","seq":1,"text":7}}', 'a frame event whose text is not a string');
+$refuses('{"v":3,"event":{"kind":"key","code":"down","char":null,"ctrl":false,"alt":false,"shift":false,"meta":false,"seq":"sentinel"}}', 'a key event with a non-integer seq');
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

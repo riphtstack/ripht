@@ -97,6 +97,40 @@ $restored = static function (string $name, string $output, string $marker, int $
 };
 
 $cases = [
+    'capture_session_runs_the_real_path_off_a_terminal' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $name = 'capture_session_runs_the_real_path_off_a_terminal';
+            $lines = static fn (mixed $text): array => is_string($text) ? explode("\n", rtrim($text, "\n")) : [];
+            $tall = $lines($r['tall'] ?? null);
+            $short = $lines($r['short'] ?? null);
+            $check(count($tall) === 29 && str_starts_with($tall[0], 'HINT') && str_starts_with($tall[28], 'FOOT'), "{$name}: at 80 x 30 the fit lines frame a 27-line listing");
+            $check(count($short) === 11 && str_starts_with($short[0], 'HINT') && str_starts_with($short[10], 'FOOT'), "{$name}: after the resize to 12 rows the frame is 11 lines");
+            $check(array_all($short, static fn (string $line): bool => mb_strwidth($line) <= 60), "{$name}: after the resize every line fits 60 columns");
+            $key = $r['key'] ?? null;
+            $check(is_array($key) && $key['code'] === 'Down' && $key['seq'] === $key['pressed'], "{$name}: the press comes back as Down with its id");
+            $resize = $r['resize'] ?? null;
+            $check(is_array($resize) && $resize['columns'] === 60 && $resize['rows'] === 12 && $resize['seq'] === $resize['sent'], "{$name}: the resize comes back with its id");
+            $check(is_string($r['report'] ?? null) && $r['report'] === ($r['binary'] ?? null), "{$name}: the captured report is byte-identical to the render binary's");
+            $check(!str_contains((string) json_encode($r), '\\u001b'), "{$name}: no frame carries an escape sequence");
+        },
+    ],
+    'capture_unread_events_fail_by_name' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $name = 'capture_unread_events_fail_by_name';
+            $check(($r['faulted'] ?? null) === true, "{$name}: an unread events channel ends the session with a ConsoleFault");
+            $message = $r['message'] ?? '';
+            $check(is_string($message) && (str_contains($message, 'event channel filled') || str_contains($message, 'peer_stalled')), "{$name}: the fault names the overflow ({$message})");
+            $check(is_float($r['seconds'] ?? null) && $r['seconds'] < 10.0, "{$name}: it fails promptly, not by a timeout");
+        },
+    ],
     'off_tty_refusal' => [
         'pty' => false,
         'alt' => false,

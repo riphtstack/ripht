@@ -24,4 +24,7 @@ enum RefusalCode: string
 
     /** PHP stopped reading event frames. */
     case PeerStalled = 'peer_stalled';
+
+    /** A press, resize or flush outside a capture session, or one that does not decode. */
+    case ControlInvalid = 'control_invalid';
 }

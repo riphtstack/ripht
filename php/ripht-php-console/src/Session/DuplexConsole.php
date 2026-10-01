@@ -23,7 +23,7 @@ use Ripht\Native\ReactorFault;
  * owns the terminal for the session's lifetime.
  *
  * ```text
- * open     -> Duplex::open(ctx, "console", coalesceLatest)
+ * open     -> Duplex::open(ctx, "console", coalesceLatest)      a capture session: lossless (§5.3)
  *          -> emit config, park on the ready channel       ReadyFrame | refusal | EOF
  * render   -> emit one render body                         the coalescing slot keeps only the latest
  * events   -> the channel the handler's events land in     1024 deep; a full channel closes the session
@@ -71,6 +71,13 @@ final class DuplexConsole implements Console
     /** Whether a region changed inside the open batch, so its end owes one composed frame. */
     private bool $dirty = false;
 
+    /**
+     * The frames a capture session drew, in flush order; null on a terminal session.
+     *
+     * @var Channel<CapturedFrame>|null
+     */
+    private ?Channel $frames = null;
+
     /** The default region: what this console's own render, clear and events act on. */
     private readonly Region $main;
 
@@ -98,11 +105,34 @@ final class DuplexConsole implements Console
      */
     public static function open(Context $ctx, SessionMode $mode, ?Brand $brand = null): self
     {
-        $duplex = Duplex::open($ctx, 'console', Policy::coalesceLatest());
+        $brand ??= Brand::default();
+
+        return self::start($ctx, Policy::coalesceLatest(), $brand, SessionWire::config($mode, $brand), false);
+    }
+
+    /**
+     * @internal opens a capture session for {@see Capture}: lossless, so no control frame is coalesced
+     * away and every frame reaches the handler in the order it was sent
+     */
+    public static function capture(Context $ctx, int $columns, int $rows, ?Brand $brand = null): self
+    {
+        $brand ??= Brand::default();
+
+        return self::start($ctx, Policy::lossless(), $brand, SessionWire::capture($columns, $rows, $brand), true);
+    }
+
+    private static function start(Context $ctx, Policy $policy, Brand $brand, string $config, bool $capturing): self
+    {
+        $duplex = Duplex::open($ctx, 'console', $policy);
         $ready = $ctx->channel(1);
         /** @var Channel<TerminalEvent> $events */
         $events = $ctx->channel(self::EVENT_CAPACITY);
-        $console = new self($duplex, $events, $brand ?? Brand::default(), $ctx);
+        $console = new self($duplex, $events, $brand, $ctx);
+        if ($capturing) {
+            /** @var Channel<CapturedFrame> $frames */
+            $frames = $ctx->channel(self::EVENT_CAPACITY);
+            $console->frames = $frames;
+        }
         $protocol = new SessionProtocol();
 
         $duplex->onEvent(static function (string $frame) use ($console, $protocol, $ready): void {
@@ -111,12 +141,13 @@ final class DuplexConsole implements Console
         $duplex->onClose(static function () use ($console, $ready): void {
             $console->ended = true;
             $ready->close();
+            $console->frames?->close();
             foreach ($console->regions as $region) {
                 $region->end();
             }
         });
 
-        $duplex->emit(SessionWire::config($mode, $console->brand));
+        $duplex->emit($config);
         try {
             $ready->receive();
         } catch (ChannelClosed) {
@@ -339,7 +370,23 @@ final class DuplexConsole implements Console
     {
         $this->emits++;
         $this->emittedBytes += strlen($body);
-        $this->duplex->emit($body);
+        $this->send($body);
+    }
+
+    /**
+     * Hands one body to the duplex. The session can end between a caller's guard and this send (the
+     * handler refused, or the events channel filled while an emit was parked); the duplex then refuses
+     * the emit, and the caller gets the session's own fault instead.
+     */
+    private function send(string $body): void
+    {
+        try {
+            $this->duplex->emit($body);
+        } catch (\LogicException) {
+            $this->guard();
+
+            throw ConsoleFault::closed();
+        }
     }
 
     public function brand(): Brand
@@ -388,6 +435,27 @@ final class DuplexConsole implements Console
             $this->overflowed = true;
             $this->duplex->close();
         }
+        if ($inbound instanceof CapturedFrame && !($this->frames?->offer($inbound) ?? false)) {
+            $this->overflowed = true;
+            $this->duplex->close();
+        }
+    }
+
+    /** @internal sends one capture-mode control body, in order after every frame sent before it */
+    public function control(string $body): void
+    {
+        $this->guard();
+        $this->send($body);
+    }
+
+    /**
+     * @internal the frames a capture session drew, for {@see Capture}
+     *
+     * @return Channel<CapturedFrame>
+     */
+    public function frames(): Channel
+    {
+        return $this->frames ?? throw new \LogicException('frames are only drawn by a capture session');
     }
 
     /** Whether the session can still send: not ended, refused, or overflowed. */

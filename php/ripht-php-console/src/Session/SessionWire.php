@@ -69,6 +69,9 @@ final class SessionWire
      */
     private const int MAX_ENV_VALUE = 256;
 
+    /** The most columns or rows a capture session takes; the handler refuses more. */
+    public const int MAX_CAPTURE_SIZE = 1000;
+
     /**
      * The body of the config frame, the first frame PHP sends on a session. The environment is read
      * here, on PHP's own thread, because the handler never reads the process environment itself.
@@ -81,7 +84,78 @@ final class SessionWire
         return json_encode([
             'v' => self::VERSION,
             'mode' => $mode->value,
-            'brand' => [
+            'brand' => self::brand($brand),
+            'env' => self::env($env),
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * The config body of a capture session: one that draws on no terminal and sends each flushed frame
+     * back as text, `$columns` by `$rows`. No environment is sent, because a capture session renders
+     * from fixed facts. A size outside 1 to {@see self::MAX_CAPTURE_SIZE} is a bug in the call.
+     */
+    public static function capture(int $columns, int $rows, Brand $brand): string
+    {
+        return json_encode([
+            'v' => self::VERSION,
+            'mode' => 'capture',
+            'columns' => self::captureSize($columns, 'columns'),
+            'rows' => self::captureSize($rows, 'rows'),
+            'brand' => self::brand($brand),
+            'env' => array_fill_keys(self::ENV_NAMES, null),
+        ], JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * A capture session's control body: `$key` passed through the session, answered by its key event.
+     * A key that is not exactly one named key or one character is a bug in the call.
+     */
+    public static function press(int $id, KeyEvent $key): string
+    {
+        if (($key->code === null) === ($key->char === null) || ($key->char !== null && mb_strlen($key->char) !== 1)) {
+            throw new \InvalidArgumentException('a press is exactly one named key or one character');
+        }
+
+        return json_encode(['v' => self::VERSION, 'press' => [
+            'id' => $id,
+            'code' => $key->code === null ? null : strtolower($key->code->name),
+            'char' => $key->char,
+            'ctrl' => $key->ctrl,
+            'alt' => $key->alt,
+            'shift' => $key->shift,
+            'meta' => $key->meta,
+        ]], JSON_THROW_ON_ERROR);
+    }
+
+    /** A capture session's control body: a new size, answered by a resize event. */
+    public static function resize(int $id, int $columns, int $rows): string
+    {
+        return json_encode(['v' => self::VERSION, 'resize' => [
+            'id' => $id,
+            'columns' => self::captureSize($columns, 'columns'),
+            'rows' => self::captureSize($rows, 'rows'),
+        ]], JSON_THROW_ON_ERROR);
+    }
+
+    /** A capture session's control body: draw now, answered by one frame event carrying `$id`. */
+    public static function flush(int $id): string
+    {
+        return json_encode(['v' => self::VERSION, 'flush' => ['id' => $id]], JSON_THROW_ON_ERROR);
+    }
+
+    private static function captureSize(int $count, string $what): int
+    {
+        if ($count < 1 || $count > self::MAX_CAPTURE_SIZE) {
+            throw new \InvalidArgumentException("capture {$what} must be from 1 to " . self::MAX_CAPTURE_SIZE . ", got {$count}");
+        }
+
+        return $count;
+    }
+
+    /** @return array<string, mixed> */
+    private static function brand(Brand $brand): array
+    {
+        return [
                 'accent' => [
                     'dark' => self::ramp($brand->accent->dark),
                     'light' => self::ramp($brand->accent->light),
@@ -97,9 +171,7 @@ final class SessionWire
                     'prompt' => self::glyph($brand->marks->prompt),
                     'cursor' => self::glyph($brand->marks->cursor),
                 ],
-            ],
-            'env' => self::env($env),
-        ], JSON_THROW_ON_ERROR);
+        ];
     }
 
     /**
@@ -120,7 +192,7 @@ final class SessionWire
     }
 
     /** Decodes one body the handler sent: its ready frame, one terminal event, or its refusal. */
-    public static function decode(string $body): Ready|Refusal|TerminalEvent
+    public static function decode(string $body): Ready|Refusal|TerminalEvent|CapturedFrame
     {
         try {
             $value = json_decode($body, false, 512, JSON_THROW_ON_ERROR);
@@ -241,7 +313,7 @@ final class SessionWire
      * An event in the shape of the {@see \Ripht\Console\Terminal} event classes. The handler requests
      * no mouse, focus, or paste reporting, so only keys and resizes arrive.
      */
-    private static function event(mixed $value): TerminalEvent
+    private static function event(mixed $value): TerminalEvent|CapturedFrame
     {
         $fields = self::object($value, 'event');
 
@@ -250,8 +322,13 @@ final class SessionWire
             'resize' => new ResizeEvent(
                 columns: self::cells($fields, 'columns'),
                 rows: self::cells($fields, 'rows'),
+                seq: self::seq($fields),
             ),
-            default => throw ConsoleFault::badFrame('event.kind must be "key" or "resize"'),
+            'frame' => new CapturedFrame(
+                seq: self::id($fields),
+                text: self::text($fields),
+            ),
+            default => throw ConsoleFault::badFrame('event.kind must be "key", "resize" or "frame"'),
         };
         self::finish($fields, 'event');
 
@@ -279,7 +356,45 @@ final class SessionWire
             alt: self::flag($fields, 'alt'),
             shift: self::flag($fields, 'shift'),
             meta: self::flag($fields, 'meta'),
+            seq: self::seq($fields),
         );
+    }
+
+    /**
+     * The id of the capture-mode control a key or resize event answers, present only in a capture
+     * session.
+     *
+     * @param array<array-key, mixed> $fields
+     */
+    private static function seq(array &$fields): ?int
+    {
+        return array_key_exists('seq', $fields) ? self::id($fields) : null;
+    }
+
+    /**
+     * The id of the capture-mode control an event answers.
+     *
+     * @param array<array-key, mixed> $fields
+     */
+    private static function id(array &$fields): int
+    {
+        $seq = self::take($fields, 'seq');
+        if (!is_int($seq) || $seq < 0) {
+            throw ConsoleFault::badFrame('event.seq must be a non-negative integer');
+        }
+
+        return $seq;
+    }
+
+    /** @param array<array-key, mixed> $fields */
+    private static function text(array &$fields): string
+    {
+        $text = self::take($fields, 'text');
+        if (!is_string($text)) {
+            throw ConsoleFault::badFrame('event.text must be a string');
+        }
+
+        return $text;
     }
 
     /** The {@see KeyCode} case whose lowercased name is `$token` — the handler's `named_key` mapping. */
