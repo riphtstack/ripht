@@ -1,7 +1,8 @@
 //! The console render endpoint: one terminal session served over one duplex socket.
 //!
 //! PHP opens a duplex to this endpoint and speaks `[u32-BE len][body]` frames, each body one JSON
-//! value. The first frame PHP sends is the session config — `{"v":3,"mode":"inline"|"alt","brand":…}` —
+//! value. The first frame PHP sends is the session config — `{"v":3,"mode":"inline"|"alt","brand":…}`,
+//! or `"capture"` with a size for a session that draws on no terminal (see [`capture`]) —
 //! and every frame after it is a `{v, elements}` render wire ([`wire::decode`]). This end answers with
 //! one ready frame once the terminal is set up, then one event frame per terminal input event, and a
 //! refusal frame if the session ends for a reason other than PHP closing it:
@@ -55,6 +56,7 @@ use crate::terminal::Viewport;
 use crate::theme::Brand;
 use crate::wire;
 
+mod capture;
 mod wait;
 
 /// The session frame version, shared with the render wire's `v`.
@@ -116,6 +118,13 @@ pub enum Mode {
     Inline,
     /// Draw on the alternate screen, restoring the original screen on close.
     Alt,
+    /// Draw on no terminal: each flushed frame goes to PHP as text, at this size (see [`capture`]).
+    Capture {
+        /// The width every frame is drawn at.
+        columns: u16,
+        /// The height every frame is drawn at, one line of which is kept free as on a terminal.
+        rows: u16,
+    },
 }
 
 /// The session config PHP sends as its first frame.
@@ -143,6 +152,8 @@ pub enum RefusalCode {
     StreamCorrupt,
     /// PHP stopped reading event frames.
     PeerStalled,
+    /// A press, resize or flush outside capture mode, or one that does not decode.
+    ControlInvalid,
 }
 
 impl RefusalCode {
@@ -154,6 +165,7 @@ impl RefusalCode {
             Self::TerminalFailed => "terminal_failed",
             Self::StreamCorrupt => "stream_corrupt",
             Self::PeerStalled => "peer_stalled",
+            Self::ControlInvalid => "control_invalid",
         }
     }
 }
@@ -314,17 +326,20 @@ fn serve<T: SessionTerminal>(
         Err(_) => return Ok(()),
     };
 
+    let brand = config.brand;
+    let ready = || encode_frame(&json!({"v": VERSION, "ready": true}));
+    if let Mode::Capture { columns, rows } = config.mode {
+        outbox.push(ready(), Kind::Other)?;
+        return capture::serve(queue, outbox, brand, columns, rows);
+    }
+
     // Resolved once, at open: the facts are a snapshot of the environment PHP read, never re-read.
     let facts = Facts::resolve(&config.env, true);
-    let brand = config.brand;
 
     terminal
         .open(config.mode)
         .map_err(|detail| Refusal::new(RefusalCode::TerminalUnavailable, detail))?;
-    outbox.push(
-        encode_frame(&json!({"v": VERSION, "ready": true})),
-        Kind::Other,
-    )?;
+    outbox.push(ready(), Kind::Other)?;
 
     let mut shown: Vec<Element> = Vec::new();
     // When the shown frame first held a spinner, and when it was last drawn. The clock keeps running
@@ -336,9 +351,19 @@ fn serve<T: SessionTerminal>(
         let mut latest = None;
         let mut closed = false;
 
-        loop {
+        // At most one channel's worth per pass: every frame is decoded, so a PHP rendering faster than
+        // decoding could otherwise keep this loop from ever drawing or reading input.
+        for _ in 0..INBOUND_CAPACITY {
             match queue.try_recv() {
-                Ok(Inbound::Frame(body)) => latest = Some(body),
+                Ok(Inbound::Frame(body)) => match sent(&body)? {
+                    Sent::Render(elements) => latest = Some(elements),
+                    Sent::Control(_) => {
+                        return Err(Refusal::new(
+                            RefusalCode::ControlInvalid,
+                            "press, resize and flush are capture-mode controls".to_string(),
+                        ));
+                    }
+                },
                 Ok(Inbound::Fault(detail)) => {
                     return Err(Refusal::new(RefusalCode::StreamCorrupt, detail));
                 }
@@ -350,8 +375,8 @@ fn serve<T: SessionTerminal>(
             }
         }
 
-        if let Some(body) = latest {
-            shown = elements_of(&body);
+        if let Some(elements) = latest {
+            shown = elements;
             clock = shown
                 .iter()
                 .any(|element| matches!(element, Element::Spinner { .. }))
@@ -397,11 +422,7 @@ fn draw<T: SessionTerminal>(
     facts: Facts,
     brand: Brand,
 ) -> Result<(), Refusal> {
-    // One line short of the screen: every drawn line ends in a newline, so a frame of exactly the
-    // screen's height scrolls its first line away, and the next repaint could not rewind to it.
-    let height = terminal.height().map(|rows| rows.saturating_sub(1).max(1));
-    let viewport = Viewport::from_facts(facts, brand, terminal.width()).with_height(height);
-    let rendered = human::render(elements, viewport);
+    let rendered = render_at(elements, facts, brand, terminal.width(), terminal.height());
 
     terminal
         .draw(&rendered)
@@ -423,20 +444,54 @@ fn animate(elements: &mut [Element], clock: Option<Instant>) {
     }
 }
 
-/// A render frame's elements, or one error message when it does not decode. A bad frame is shown, not
-/// fatal: the session keeps running for the next one.
-fn elements_of(body: &[u8]) -> Vec<Element> {
-    let decoded = serde_json::from_slice(body)
-        .map_err(|error| format!("frame is not JSON: {error}"))
-        .and_then(wire::decode);
+/// `elements` drawn `width` columns wide on a screen `rows` tall. One line short of the screen: every
+/// drawn line ends in a newline, so a frame of exactly the screen's height scrolls its first line away,
+/// and the next repaint could not rewind to it.
+fn render_at(
+    elements: &[Element],
+    facts: Facts,
+    brand: Brand,
+    width: Option<usize>,
+    rows: Option<usize>,
+) -> String {
+    let height = rows.map(|rows| rows.saturating_sub(1).max(1));
 
-    match decoded {
+    human::render(
+        elements,
+        Viewport::from_facts(facts, brand, width).with_height(height),
+    )
+}
+
+/// What a frame after the config is: a render, or one of capture mode's controls.
+enum Sent {
+    Render(Vec<Element>),
+    Control(capture::Control),
+}
+
+/// Reads one frame after the config. A render that does not decode becomes one error message, shown
+/// rather than fatal, so the session keeps running for the next one; a control that does not decode is
+/// refused.
+fn sent(body: &[u8]) -> Result<Sent, Refusal> {
+    let value = match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(mut fields)) => match capture::control(&mut fields) {
+            Some(control) => {
+                return control
+                    .map(Sent::Control)
+                    .map_err(|detail| Refusal::new(RefusalCode::ControlInvalid, detail));
+            }
+            None => Ok(Value::Object(fields)),
+        },
+        Ok(value) => Ok(value),
+        Err(error) => Err(format!("frame is not JSON: {error}")),
+    };
+
+    Ok(Sent::Render(match value.and_then(wire::decode) {
         Ok(elements) => elements,
         Err(reason) => vec![Element::message(
             Tone::Error,
             format!("render wire: {reason}"),
         )],
-    }
+    }))
 }
 
 /// What the reader thread hands the terminal thread.
@@ -698,7 +753,8 @@ fn fill<R: Read>(reader: &mut R, buffer: &mut [u8], idle: &impl Fn(&R)) -> io::R
 /// One frame: the body's length as a big-endian `u32`, then the body.
 fn encode_frame(body: &Value) -> Vec<u8> {
     let body = body.to_string();
-    // Every frame this end sends is a small, fixed-shape JSON value, far below `u32::MAX`.
+    // Every frame this end sends is a fixed-shape JSON value, and a capture frame's text is refused
+    // past `MAX_FRAME` before it is encoded, so every body is far below `u32::MAX`.
     let length = body.len() as u32;
 
     let mut frame = Vec::with_capacity(4 + body.len());
@@ -726,7 +782,13 @@ pub fn decode_config(value: Value) -> Result<Config, String> {
     let mode = match take(&mut fields, "mode")?.as_str() {
         Some("inline") => Mode::Inline,
         Some("alt") => Mode::Alt,
-        _ => return Err("config.mode must be \"inline\" or \"alt\"".to_string()),
+        Some("capture") => Mode::Capture {
+            columns: capture::size(fields.remove("columns"), "config.columns")?,
+            rows: capture::size(fields.remove("rows"), "config.rows")?,
+        },
+        _ => {
+            return Err("config.mode must be \"inline\", \"alt\" or \"capture\"".to_string());
+        }
     };
     let brand = decode_brand(take(&mut fields, "brand")?)?;
     let env = decode_env(take(&mut fields, "env")?)?;
@@ -1337,6 +1399,331 @@ mod tests {
 
     fn log_of(log: &Log) -> Vec<String> {
         log.lock().unwrap().clone()
+    }
+
+    fn capture_config(columns: u16, rows: u16, env_pairs: &[(&str, &str)]) -> Value {
+        json!({
+            "v": 3,
+            "mode": "capture",
+            "columns": columns,
+            "rows": rows,
+            "brand": brand(),
+            "env": env(env_pairs),
+        })
+    }
+
+    /// A capture session past its ready frame.
+    fn captured(columns: u16, rows: u16) -> (Php, Receiver<Outcome>, Log) {
+        let log = Log::default();
+        let (mut php, outcome) = start(Scripted::new(&log, Vec::new()));
+        php.send(&capture_config(
+            columns,
+            rows,
+            &[("TERM", "dumb"), ("LANG", "C")],
+        ));
+        assert_eq!(php.receive().expect("ready")["ready"], true);
+
+        (php, outcome, log)
+    }
+
+    fn flushed(php: &mut Php, id: u64) -> String {
+        php.send(&json!({"v": 3, "flush": {"id": id}}));
+        let frame = php.receive().expect("a frame event");
+        assert_eq!(frame["event"]["kind"], "frame", "{frame}");
+        assert_eq!(frame["event"]["seq"], id, "{frame}");
+
+        frame["event"]["text"]
+            .as_str()
+            .expect("frame text")
+            .to_string()
+    }
+
+    /// A hint line, a 50-item listing that grows, and a footer line, in one column.
+    fn screen() -> Value {
+        let items: Vec<Value> = (0..50)
+            .map(|index| json!({"text": format!("item-{index}"), "muted": false}))
+            .collect();
+        let line = |text: &str| json!({"kind": "line", "text": {"text": text, "muted": false}});
+
+        json!({"v": 3, "elements": [{
+            "kind": "layout",
+            "direction": "column",
+            "gap": 0,
+            "children": [
+                {"size": {"fit": true}, "element": line("HINT q quit")},
+                {"size": {"grow": 1}, "element": {"kind": "listing", "title": "open", "items": items, "hidden": 0}},
+                {"size": {"fit": true}, "element": line("FOOT 50 open")},
+            ],
+        }]})
+    }
+
+    #[test]
+    fn a_capture_session_takes_no_terminal_and_draws_only_on_flush() {
+        let (mut php, outcome, log) = captured(40, 10);
+        php.send(&render("one"));
+        php.send(&render("two"));
+
+        let text = flushed(&mut php, 7);
+
+        assert!(text.contains("two") && !text.contains("one"), "{text}");
+        php.close();
+        assert!(php.receive().is_none(), "no frame without a flush");
+        assert!(finished(&outcome).expect("no panic").is_ok());
+        assert!(log_of(&log).is_empty(), "{:?}", log_of(&log));
+    }
+
+    #[test]
+    fn a_press_comes_back_as_the_key_event_it_stands_for_with_its_seq() {
+        let (mut php, outcome, _) = captured(40, 10);
+        php.send(&json!({"v": 3, "press": {"id": 3, "code": "down", "char": null, "ctrl": false, "alt": false, "shift": false, "meta": false}}));
+        php.send(&json!({"v": 3, "press": {"id": 4, "char": "\u{e9}", "ctrl": true}}));
+
+        assert_eq!(
+            php.receive().expect("first key")["event"],
+            json!({"kind": "key", "code": "down", "char": null, "ctrl": false, "alt": false, "shift": false, "meta": false, "seq": 3}),
+        );
+        assert_eq!(
+            php.receive().expect("second key")["event"],
+            json!({"kind": "key", "code": null, "char": "\u{e9}", "ctrl": true, "alt": false, "shift": false, "meta": false, "seq": 4}),
+        );
+        php.close();
+        assert!(finished(&outcome).expect("no panic").is_ok());
+    }
+
+    #[test]
+    fn a_resize_re_lays_out_the_next_frame_at_the_new_size() {
+        let (mut php, outcome, _) = captured(80, 30);
+        php.send(&screen());
+
+        let tall = flushed(&mut php, 1);
+        php.send(&json!({"v": 3, "resize": {"id": 2, "columns": 60, "rows": 12}}));
+        let resized = php.receive().expect("a resize event");
+        let short = flushed(&mut php, 3);
+
+        // One line short of each screen: 29 lines, then 11, the fit lines one each at the edges.
+        for (text, lines) in [(&tall, 29), (&short, 11)] {
+            let drawn: Vec<&str> = text.lines().collect();
+            assert_eq!(drawn.len(), lines, "{text}");
+            assert!(drawn[0].starts_with("HINT q quit"), "{text}");
+            assert!(drawn[lines - 1].starts_with("FOOT 50 open"), "{text}");
+        }
+        assert_eq!(
+            resized["event"],
+            json!({"kind": "resize", "columns": 60, "rows": 12, "seq": 2})
+        );
+        assert!(
+            short.lines().all(|line| line.chars().count() <= 60),
+            "{short}"
+        );
+        php.close();
+        assert!(finished(&outcome).expect("no panic").is_ok());
+    }
+
+    #[test]
+    fn a_capture_session_draws_on_no_clock() {
+        let (mut php, outcome, _) = captured(40, 10);
+        php.send(&json!({"v": 3, "elements": [{"kind": "spinner", "message": "working"}]}));
+
+        let first = flushed(&mut php, 1);
+        thread::sleep(SPINNER_TICK * 3);
+        let later = flushed(&mut php, 2);
+
+        assert_eq!(first, later);
+        php.close();
+        assert!(finished(&outcome).expect("no panic").is_ok());
+    }
+
+    #[test]
+    fn a_capture_session_answers_a_mixed_stream_in_the_order_it_was_sent() {
+        let (mut php, outcome, _) = captured(80, 10);
+        php.send(&render("first render"));
+        php.send(&json!({"v": 3, "press": {"id": 1, "code": "up"}}));
+        php.send(&render("second render"));
+        php.send(&json!({"v": 3, "resize": {"id": 2, "columns": 20, "rows": 5}}));
+        php.send(&json!({"v": 3, "flush": {"id": 3}}));
+
+        let replies: Vec<Value> = (0..3).map(|_| php.receive().expect("a reply")).collect();
+
+        assert_eq!(
+            replies
+                .iter()
+                .map(|reply| (
+                    reply["event"]["kind"].clone(),
+                    reply["event"]["seq"].clone()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (json!("key"), json!(1)),
+                (json!("resize"), json!(2)),
+                (json!("frame"), json!(3)),
+            ],
+        );
+        let text = replies[2]["event"]["text"].as_str().expect("frame text");
+        assert!(text.contains("second") && !text.contains("first"), "{text}");
+        assert!(
+            text.lines().all(|line| line.chars().count() <= 20),
+            "{text}"
+        );
+        php.close();
+        assert!(finished(&outcome).expect("no panic").is_ok());
+    }
+
+    #[test]
+    fn a_control_in_a_burst_of_renders_on_a_live_session_is_refused() {
+        let (mut php, outcome) = start(Scripted::new(&Log::default(), Vec::new()));
+        php.send(&config("inline"));
+        php.receive().expect("ready");
+        php.send(&render("one"));
+        php.send(&json!({"v": 3, "press": {"id": 1, "code": "up"}}));
+        php.send(&render("two"));
+
+        let refusal = loop {
+            let frame = php.receive().expect("a frame");
+            if frame.get("refused").is_some() {
+                break frame;
+            }
+        };
+        assert_eq!(refusal["refused"], "control_invalid");
+        assert_eq!(
+            finished(&outcome).expect("no panic").unwrap_err().code,
+            RefusalCode::ControlInvalid,
+        );
+    }
+
+    #[test]
+    fn a_capture_frame_ignores_the_environment_and_draws_plain_ascii() {
+        let frame = |env_pairs: &[(&str, &str)]| {
+            let (mut php, outcome) = start(Scripted::new(&Log::default(), Vec::new()));
+            php.send(&capture_config(50, 20, env_pairs));
+            php.receive().expect("ready");
+            php.send(&screen());
+            let text = flushed(&mut php, 1);
+            php.close();
+            assert!(finished(&outcome).expect("no panic").is_ok());
+            text
+        };
+
+        let plain = frame(&[("TERM", "dumb"), ("LANG", "C")]);
+        let hostile = frame(&[
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("CLICOLOR_FORCE", "1"),
+            ("COLUMNS", "7"),
+            ("LANG", "en_US.UTF-8"),
+            ("RIPHT_THEME", "light"),
+        ]);
+
+        assert_eq!(plain, hostile);
+        assert!(plain.is_ascii(), "{plain}");
+        assert!(!plain.contains('\u{1b}'), "{plain}");
+    }
+
+    #[test]
+    fn controls_outside_capture_mode_are_refused_in_each_live_mode() {
+        for mode in ["inline", "alt"] {
+            for control in [
+                json!({"v": 3, "press": {"id": 1, "code": "up"}}),
+                json!({"v": 3, "resize": {"id": 1, "columns": 10, "rows": 10}}),
+                json!({"v": 3, "flush": {"id": 1}}),
+            ] {
+                let (mut php, outcome) = start(Scripted::new(&Log::default(), Vec::new()));
+                php.send(&config(mode));
+                php.receive().expect("ready");
+                php.send(&control);
+
+                let refusal = php.receive().expect("a refusal");
+                assert_eq!(refusal["refused"], "control_invalid", "{mode} {control}");
+                assert_eq!(
+                    finished(&outcome).expect("no panic").unwrap_err().code,
+                    RefusalCode::ControlInvalid,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_malformed_control_in_capture_mode_is_refused() {
+        for (control, detail) in [
+            (
+                json!({"v": 3, "press": {"id": 1, "code": "nope"}}),
+                "not a key",
+            ),
+            (
+                json!({"v": 3, "press": {"id": 1, "char": "ab"}}),
+                "exactly one character",
+            ),
+            (
+                json!({"v": 3, "press": {"id": 1, "code": "up", "char": "a"}}),
+                "exactly one of",
+            ),
+            (json!({"v": 3, "press": {"code": "up"}}), "press.id"),
+            (
+                json!({"v": 3, "press": {"id": 1, "code": "up", "ctrl": "yes"}}),
+                "press.ctrl",
+            ),
+            (json!({"v": 3, "flush": {"id": "x"}}), "flush.id"),
+            (
+                json!({"v": 3, "flush": {"id": 1}, "press": {"id": 2, "code": "up"}}),
+                "one control",
+            ),
+            (json!({"v": 2, "flush": {"id": 1}}), "\"v\": 3"),
+            (
+                json!({"v": 3, "flush": {"id": 1, "extra": true}}),
+                "unknown field",
+            ),
+            (
+                json!({"v": 3, "resize": {"id": 1, "columns": 0, "rows": 10}}),
+                "resize.columns",
+            ),
+            (
+                json!({"v": 3, "resize": {"id": 1, "columns": 10, "rows": 1001}}),
+                "resize.rows",
+            ),
+        ] {
+            let (mut php, outcome, _) = captured(40, 10);
+            php.send(&control);
+
+            let refusal = php.receive().expect("a refusal");
+            assert_eq!(refusal["refused"], "control_invalid", "{control}");
+            assert!(
+                refusal["detail"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(detail)),
+                "{control}: {refusal}"
+            );
+            assert!(finished(&outcome).expect("no panic").is_err());
+        }
+    }
+
+    #[test]
+    fn a_capture_size_is_one_to_the_cap_and_only_capture_takes_one() {
+        let sized = |columns: Value, rows: Value| {
+            decode_config(json!({
+                "v": 3, "mode": "capture", "columns": columns, "rows": rows,
+                "brand": brand(), "env": env(&[]),
+            }))
+        };
+
+        assert_eq!(
+            sized(json!(1), json!(1)).expect("the smallest").mode,
+            Mode::Capture {
+                columns: 1,
+                rows: 1
+            },
+        );
+        assert!(sized(json!(1000), json!(1000)).is_ok());
+        for (columns, rows) in [(0, 10), (10, 0), (1001, 10), (10, 1001)] {
+            let detail = sized(json!(columns), json!(rows)).unwrap_err();
+            assert!(
+                detail.contains("from 1 to 1000"),
+                "{columns}x{rows}: {detail}"
+            );
+        }
+        assert!(sized(json!(-1), json!(10)).is_err());
+        assert!(
+            decode_config(json!({"v": 3, "mode": "inline", "columns": 10, "rows": 10, "brand": brand(), "env": env(&[])}))
+                .is_err()
+        );
     }
 
     fn draws(log: &Log) -> Vec<String> {
