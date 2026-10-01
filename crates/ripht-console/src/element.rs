@@ -362,6 +362,11 @@ pub enum Element {
         /// The subordinate text.
         text: Text,
     },
+    /// Text from the left edge with no glyph and no indent, folding flush left: a hint bar, a footer.
+    Line {
+        /// The text.
+        text: Text,
+    },
     /// A short visual separator, optionally carrying the verdict for the block that follows it.
     Rule {
         /// The optional verdict.
@@ -520,6 +525,9 @@ pub enum Size {
     Grow(u16),
     /// Exactly this many columns (in a row) or lines (in a column).
     Fixed(u16),
+    /// As many columns (in a row) or lines (in a column) as its content takes, giving way when the
+    /// layout has less room than that.
+    Fit,
 }
 
 impl Element {
@@ -561,6 +569,11 @@ impl Element {
     /// A subordinate body line.
     pub fn child(text: impl Into<Text>) -> Self {
         Self::Child { text: text.into() }
+    }
+
+    /// Text from the left edge, with no glyph and no indent.
+    pub fn line(text: impl Into<Text>) -> Self {
+        Self::Line { text: text.into() }
     }
 
     /// A spinner at a given frame — the message and a monotonic frame counter.
@@ -730,6 +743,7 @@ impl Element {
                 hidden,
             },
             Self::Child { text: body } => Self::Child { text: text(body) },
+            Self::Line { text: body } => Self::Line { text: text(body) },
             Self::Rule { status } => Self::Rule {
                 status: status.map(|status| RuleStatus {
                     tone: status.tone,

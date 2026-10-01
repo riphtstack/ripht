@@ -75,6 +75,7 @@ final class Wire
                 'hidden' => $element->hidden,
             ],
             $element instanceof Child => ['kind' => $kind, 'text' => self::text($element->text)],
+            $element instanceof Line => ['kind' => $kind, 'text' => self::text($element->text)],
             $element instanceof Rule => [
                 'kind' => $kind,
                 'status' => $element->status === null ? null : [
@@ -106,7 +107,11 @@ final class Wire
                 'gap' => $element->gap,
                 'children' => array_map(
                     static fn (Pane $pane): array => [
-                        'size' => $pane->size->grows ? ['grow' => $pane->size->amount] : ['fixed' => $pane->size->amount],
+                        'size' => match ($pane->size->kind) {
+                            SizeKind::Grow => ['grow' => $pane->size->amount],
+                            SizeKind::Fixed => ['fixed' => $pane->size->amount],
+                            SizeKind::Fit => ['fit' => true],
+                        },
                         'element' => self::element($pane->element),
                     ],
                     $element->panes,

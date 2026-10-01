@@ -17,6 +17,8 @@ require __DIR__ . '/../vendor/autoload.php';
 use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\Child;
 use Ripht\Console\Render\Layout;
+use Ripht\Console\Render\Line;
+use Ripht\Console\Render\Listing;
 use Ripht\Console\Render\Pane;
 use Ripht\Console\Render\Role;
 use Ripht\Console\Render\Size;
@@ -99,6 +101,45 @@ $check(
     ],
     'a nested layout encodes to the shape the engine decodes',
 );
+$fitted = Layout::column([
+    Pane::fit(new Child(new Text('hint'))),
+    Pane::grow(1, new Child(new Text('body'))),
+]);
+$check(
+    Wire::encode([$fitted])['elements'][0]['children'] === [
+        ['size' => ['fit' => true], 'element' => ['kind' => 'child', 'text' => ['text' => 'hint', 'muted' => false]]],
+        ['size' => ['grow' => 1], 'element' => ['kind' => 'child', 'text' => ['text' => 'body', 'muted' => false]]],
+    ],
+    'a fit pane encodes as {"fit": true}',
+);
+// A screen: a styled hint line, the list taking the rest, and a status line under it.
+$screen = Layout::column([
+    Pane::fit(Line::of(Text::spans([new Span('q', Role::Accent), new Span(' quit', Role::Muted)]))),
+    Pane::grow(1, new Listing([new Text('alert one'), new Text('alert two')], title: 'open')),
+    Pane::fit(Line::of('3 open')),
+]);
+$check(
+    Wire::encode([$screen])['elements'][0] === [
+        'kind' => 'layout',
+        'direction' => 'column',
+        'gap' => 0,
+        'children' => [
+            ['size' => ['fit' => true], 'element' => ['kind' => 'line', 'text' => ['spans' => [
+                ['text' => 'q', 'role' => 'accent'],
+                ['text' => ' quit', 'role' => 'muted'],
+            ]]]],
+            ['size' => ['grow' => 1], 'element' => [
+                'kind' => 'listing',
+                'title' => 'open',
+                'items' => [['text' => 'alert one', 'muted' => false], ['text' => 'alert two', 'muted' => false]],
+                'hidden' => 0,
+            ]],
+            ['size' => ['fit' => true], 'element' => ['kind' => 'line', 'text' => ['text' => '3 open', 'muted' => false]]],
+        ],
+    ],
+    'a fit line, a growing listing and a fit line encode to the shape the engine decodes',
+);
+$check(Line::of('x')->kind->value === 'line', 'a line is the line kind');
 try {
     Size::fixed(Size::MAX + 1);
     $check(false, 'a size past the wire maximum throws');

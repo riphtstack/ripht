@@ -378,6 +378,35 @@ $cases = [
             $check(str_contains($last, 'item-10'), 'layout_holds_its_cells_through_a_resize: the list keeps its active item after the resize');
         },
     ],
+    'a_fit_line_heads_a_growing_list' => [
+        'pty' => true,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $output) use ($check): void {
+            $check(($r['drawn'] ?? null) === 1, 'a_fit_line_heads_a_growing_list: the session ran');
+            $visible = static fn (string $piece): array => array_values(array_filter(
+                explode("\n", (string) preg_replace('/\x1b\[[0-9;?]*[A-Za-z]/', '', str_replace("\r", '', $piece))),
+                static fn (string $l): bool => trim($l) !== '' && ! str_starts_with($l, 'RESULT:'),
+            ));
+            $pieces = explode("\x1b[J", $output);
+            $frames = array_values(array_filter($pieces, static fn (string $p): bool => str_contains($p, 'HINT-LINE')));
+            $first = $frames === [] ? [] : $visible($frames[0]);
+            // On 30 rows the inline region is 29 lines: the hint, the listing's title, 25 items and
+            // its "more" line, and the footer, so the fit lines take one line each.
+            $check($first !== [] && str_starts_with($first[0], 'HINT-LINE'), 'a_fit_line_heads_a_growing_list: the hint line is first, at the left edge');
+            $check($first !== [] && str_starts_with((string) end($first), 'FOOTER-LINE'), 'a_fit_line_heads_a_growing_list: the footer line is last, at the left edge');
+            $check(count($first) === 29 && in_array('  … 25 more lines', $first, true), 'a_fit_line_heads_a_growing_list: the listing takes the 27 lines between (' . count($first) . ' lines)');
+            // On 12 rows the region is 11 lines: one each for the hint and the footer leaves the
+            // listing 9, its title, 7 items and its "more" line, so 43 items are left out. The
+            // re-layout rewrites only the lines that changed.
+            $resized = $visible((string) end($pieces));
+            $check(
+                $resized !== [] && in_array('  … 43 more lines', $resized, true) && str_starts_with((string) end($resized), 'FOOTER-LINE'),
+                'a_fit_line_heads_a_growing_list: after the resize the fit lines keep one line each and the listing takes the rest (' . implode(' / ', $resized) . ')',
+            );
+        },
+    ],
     'sigterm_mid_prompt_restores' => [
         'pty' => true,
         'alt' => false,

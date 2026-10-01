@@ -328,6 +328,7 @@ fn write_element(out: &mut String, element: &Element, viewport: Viewport) {
             hidden,
         } => write_listing(out, title.as_deref(), items, *hidden, viewport),
         Element::Child { text } => write_child(out, text, viewport),
+        Element::Line { text } => write_line(out, text, viewport),
         Element::Rule { status } => write_rule(out, status.as_ref(), viewport),
         Element::Message { tone, text, hint } => {
             write_message(out, *tone, text, hint.as_deref(), viewport);
@@ -758,6 +759,14 @@ fn write_child(out: &mut String, text: &Text, viewport: Viewport) {
         } else {
             out.push_str(&" ".repeat(hanging));
         }
+        paint(out, text, start, end, viewport);
+        out.push('\n');
+    }
+}
+
+/// Folds at the terminal's width with no indent; without a width, the text is one line.
+fn write_line(out: &mut String, text: &Text, viewport: Viewport) {
+    for (start, end) in fold_spans(&text.text, viewport.width.unwrap_or(usize::MAX)) {
         paint(out, text, start, end, viewport);
         out.push('\n');
     }
@@ -1675,6 +1684,65 @@ mod tests {
         );
         assert!(
             rendered.contains(&format!("{strong} !{strong:#}")),
+            "{rendered:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_starts_at_the_left_edge_with_no_glyph() {
+        let rendered = laid_out(&[Element::line("q quit  a acknowledge")]);
+
+        assert!(
+            rendered.lines().any(|line| line == "q quit  a acknowledge"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains('`'), "{rendered}");
+    }
+
+    #[test]
+    fn a_line_without_a_width_is_one_line() {
+        let long = "x".repeat(120);
+        let rendered = laid_out(&[Element::line(long.as_str())]);
+
+        assert_eq!(
+            rendered
+                .lines()
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>(),
+            [long.as_str()],
+        );
+    }
+
+    #[test]
+    fn a_long_line_folds_with_no_hanging_indent() {
+        let rendered = laid_out_in(
+            &[Element::line("alpha beta gamma delta epsilon")],
+            narrow(12),
+        );
+        let lines: Vec<&str> = rendered.lines().filter(|line| !line.is_empty()).collect();
+
+        assert!(lines.len() >= 3, "{rendered}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.starts_with(' ') && line.width() <= 12),
+            "{rendered}"
+        );
+        assert_eq!(
+            lines.join(" ").split_whitespace().collect::<Vec<_>>(),
+            ["alpha", "beta", "gamma", "delta", "epsilon"],
+        );
+    }
+
+    #[test]
+    fn a_styled_line_paints_each_part_in_its_role() {
+        let viewport = colored(None);
+        let rendered = render(&[Element::line(desk())], viewport);
+        let accent = role_style(Role::Accent, viewport);
+        let muted = role_style(Role::Muted, viewport);
+
+        assert!(
+            rendered.starts_with(&format!("{accent}desk{accent:#}{muted} 3 open{muted:#}")),
             "{rendered:?}"
         );
     }

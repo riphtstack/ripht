@@ -88,6 +88,9 @@ fn element_at(value: Value, depth: usize) -> Result<Element, String> {
         "child" => Element::Child {
             text: text(take(&mut fields, "text")?)?,
         },
+        "line" => Element::Line {
+            text: text(take(&mut fields, "text")?)?,
+        },
         "rule" => Element::Rule {
             status: rule_status(fields.remove("status"))?,
         },
@@ -222,12 +225,17 @@ fn size(value: Value) -> Result<Size, String> {
     let Value::Object(mut fields) = value else {
         return Err("render layout size must be an object".to_string());
     };
-    let size = match (fields.remove("grow"), fields.remove("fixed")) {
-        (Some(share), None) => Size::Grow(extent(share, "grow")?),
-        (None, Some(extent_value)) => Size::Fixed(extent(extent_value, "fixed")?),
+    let size = match (
+        fields.remove("grow"),
+        fields.remove("fixed"),
+        fields.remove("fit"),
+    ) {
+        (Some(share), None, None) => Size::Grow(extent(share, "grow")?),
+        (None, Some(extent_value), None) => Size::Fixed(extent(extent_value, "fixed")?),
+        (None, None, Some(Value::Bool(true))) => Size::Fit,
         _ => {
             return Err(
-                "render layout size must be exactly one of {\"grow\": n} or {\"fixed\": n}"
+                "render layout size must be exactly one of {\"grow\": n}, {\"fixed\": n} or {\"fit\": true}"
                     .to_string(),
             );
         }
@@ -597,6 +605,40 @@ mod tests {
     }
 
     #[test]
+    fn decodes_plain_and_styled_lines_and_refuses_extra_fields() {
+        let decoded = decode_str(
+            r#"{"v":3,"elements":[{"kind":"line","text":{"text":"q quit","muted":false}},{"kind":"line","text":{"spans":[{"text":"q","role":"accent"},{"text":" quit","role":"muted"}]}}]}"#,
+        )
+        .unwrap();
+
+        for element in &decoded {
+            let Element::Line { text } = element else {
+                panic!("{decoded:?}");
+            };
+            assert_eq!(text.text, "q quit");
+        }
+
+        let extra = decode_str(
+            r#"{"v":3,"elements":[{"kind":"line","text":{"text":"x","muted":false},"glyph":"-"}]}"#,
+        )
+        .unwrap_err();
+        assert!(extra.contains("glyph"), "{extra}");
+    }
+
+    #[test]
+    fn decodes_a_fit_size() {
+        let decoded = decode_str(
+            r#"{"v":3,"elements":[{"kind":"layout","direction":"column","gap":0,"children":[{"size":{"fit":true},"element":{"kind":"child","text":{"text":"x","muted":false}}}]}]}"#,
+        )
+        .unwrap();
+
+        let Element::Layout { children, .. } = &decoded[0] else {
+            panic!("{decoded:?}");
+        };
+        assert_eq!(children[0].0, Size::Fit);
+    }
+
+    #[test]
     fn refuses_layouts_nested_past_the_cap_and_bad_sizes() {
         let mut nested = r#"{"kind":"child","text":{"text":"x","muted":false}}"#.to_string();
         for _ in 0..=MAX_LAYOUT_DEPTH {
@@ -612,6 +654,19 @@ mod tests {
         )
         .unwrap_err();
         assert!(both.contains("exactly one of"), "{both}");
+
+        for size in [
+            r#"{"fit":false}"#,
+            r#"{"fit":1}"#,
+            r#"{"fit":true,"grow":1}"#,
+            r#"{"fit":true,"fixed":1}"#,
+        ] {
+            let refused = decode_str(&format!(
+                r#"{{"v":3,"elements":[{{"kind":"layout","direction":"row","gap":0,"children":[{{"size":{size},"element":{{"kind":"child","text":{{"text":"x","muted":false}}}}}}]}}]}}"#
+            ))
+            .unwrap_err();
+            assert!(refused.contains("{\"fit\": true}"), "{size}: {refused}");
+        }
 
         let huge = decode_str(
             r#"{"v":3,"elements":[{"kind":"layout","direction":"row","gap":0,"children":[{"size":{"fixed":70000},"element":{"kind":"child","text":{"text":"x","muted":false}}}]}]}"#,

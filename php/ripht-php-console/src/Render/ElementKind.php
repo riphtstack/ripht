@@ -23,6 +23,7 @@ enum ElementKind: string
     case Status = 'status';
     case Listing = 'listing';
     case Child = 'child';
+    case Line = 'line';
     case Rule = 'rule';
     case Message = 'message';
     // Interactive widgets (engine-rendered from reified state).

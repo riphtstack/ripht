@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! render(direction, gap, children, viewport)
-//! -> taffy: one flex container, one leaf per child      grow -> flex share, fixed -> exact size
+//! -> taffy: one flex container, one leaf per child      grow -> flex share, fixed -> exact size,
+//!                                                       fit -> content size
 //!    leaf measure: draw the child at the offered width, count its lines
 //! -> each child drawn at its box                        lists window, text folds, the rest is cut
 //! -> a row joins the boxes line by line                 each line cut or padded to its box's width
@@ -202,12 +203,14 @@ fn solve(
 }
 
 /// A child's flex style along the layout's direction. A growing child starts from nothing and takes
-/// its share; a fixed child is its size exactly. Neither has an automatic minimum, so content that
-/// doesn't fit is cut inside its box rather than pushing the box wider.
+/// its share; a fixed child is its size exactly; a fitting child starts from its content's size,
+/// which taffy asks the measure for, and shrinks when the room is short. None has an automatic
+/// minimum, so content that doesn't fit is cut inside its box rather than pushing the box wider.
 fn leaf_style(direction: Direction, size: Size) -> Style {
     let (grow, shrink, basis) = match size {
-        Size::Grow(share) => (f32::from(share), 1.0, 0.0),
-        Size::Fixed(extent) => (0.0, 0.0, f32::from(extent)),
+        Size::Grow(share) => (f32::from(share), 1.0, length(0.0)),
+        Size::Fixed(extent) => (0.0, 0.0, length(f32::from(extent))),
+        Size::Fit => (0.0, 1.0, auto()),
     };
     let floor = match direction {
         Direction::Row => Extent {
@@ -223,7 +226,7 @@ fn leaf_style(direction: Direction, size: Size) -> Style {
     Style {
         flex_grow: grow,
         flex_shrink: shrink,
-        flex_basis: length(basis),
+        flex_basis: basis,
         min_size: floor,
         ..Style::default()
     }
@@ -449,6 +452,77 @@ mod tests {
             lines[0].contains("TOP") && lines[9].contains("FOOTER"),
             "{rendered}"
         );
+    }
+
+    #[test]
+    fn a_fit_child_in_a_column_takes_its_own_lines_and_a_growing_child_the_rest() {
+        let head = crate::element::facts(None, [("one", "1"), ("two", "2")]);
+        let own = lines(&head, 40, plain(40, Some(10)));
+        let rendered = drawn(
+            Direction::Column,
+            0,
+            vec![
+                (Size::Fit, head),
+                (Size::Grow(1), note("BODY")),
+                (Size::Fixed(1), note("FOOT")),
+            ],
+            plain(40, Some(10)),
+        );
+        let drawn_lines: Vec<&str> = rendered.lines().collect();
+
+        assert!(own >= 2, "{own}");
+        assert_eq!(drawn_lines.len(), 10, "{rendered}");
+        assert!(drawn_lines[own].contains("BODY"), "{rendered}");
+        assert!(drawn_lines[9].contains("FOOT"), "{rendered}");
+    }
+
+    #[test]
+    fn a_fit_child_in_a_row_takes_its_natural_width() {
+        let label = note("LABEL");
+        let own = natural_width(&label, plain(50, None));
+        let rendered = drawn(
+            Direction::Row,
+            1,
+            vec![(Size::Fit, label), (Size::Grow(1), note("REST"))],
+            plain(50, None),
+        );
+
+        // The second box starts after the label's own width and the gap; a message draws its text
+        // 5 columns into its box.
+        assert_eq!(
+            column_of(&rendered, "REST"),
+            Some(own + 1 + 5),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_fit_child_taller_than_the_room_gives_way() {
+        let tall = crate::element::listing(None, (0..20).map(|index| format!("item-{index}")));
+        let rendered = drawn(
+            Direction::Column,
+            0,
+            vec![(Size::Fit, tall), (Size::Fixed(1), note("FOOT"))],
+            plain(40, Some(5)),
+        );
+        let drawn_lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(drawn_lines.len(), 5, "{rendered}");
+        assert!(drawn_lines[4].contains("FOOT"), "{rendered}");
+    }
+
+    #[test]
+    fn a_growing_child_gives_up_its_room_before_a_fit_child_shrinks() {
+        let tall = crate::element::listing(None, (0..20).map(|index| format!("item-{index}")));
+        let rendered = drawn(
+            Direction::Column,
+            0,
+            vec![(Size::Fit, tall), (Size::Grow(1), note("BODY"))],
+            plain(40, Some(5)),
+        );
+
+        assert_eq!(rendered.lines().count(), 5, "{rendered}");
+        assert!(!rendered.contains("BODY"), "{rendered}");
     }
 
     #[test]

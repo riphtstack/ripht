@@ -25,4 +25,10 @@ final readonly class Pane
     {
         return new self(Size::fixed($cells), $element);
     }
+
+    /** A pane as large as its content: a hint line over a list, a label beside a value. */
+    public static function fit(Element $element): self
+    {
+        return new self(Size::fit(), $element);
+    }
 }
