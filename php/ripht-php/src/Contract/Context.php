@@ -63,6 +63,13 @@ interface Context
     public function onReap(callable $hook): void;
 
     /**
+     * Withdraw the most recently registered `onReap` hook identical (`===`) to `$hook`, so a
+     * resource closed before its scope ends is not kept reachable by that scope. Does nothing
+     * when no such hook is registered, or once the scope has started reaping.
+     */
+    public function forgetReap(callable $hook): void;
+
+    /**
      * The opaque value carried on this scope, resolved NEAREST-ANCESTOR-first: this
      * scope's own value when it set one, otherwise the closest ancestor that did, or
      * `null` when nothing on the chain carries anything. Core returns it untouched —

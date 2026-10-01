@@ -156,6 +156,9 @@ final class Duplex
     /** @var ?\Closure(): void the observable close hook (finally-restore) */
     private ?\Closure $closeHook = null;
 
+    /** @var ?\Closure(): void the owner's reap hook, withdrawn by {@see teardown} */
+    private ?\Closure $reapHook = null;
+
     private int $wakes = 0;
 
     private int $inboundWhilePending = 0;
@@ -186,9 +189,10 @@ final class Duplex
          * teardown never runs. The owner's reap closes the channel then; on every other
          * path teardown has already run and this is a no-op.
          */
-        $context->onReap(static function () use ($duplex): void {
+        $duplex->reapHook = static function () use ($duplex): void {
             $duplex->teardown();
-        });
+        };
+        $context->onReap($duplex->reapHook);
 
         return $duplex;
     }
@@ -831,7 +835,8 @@ final class Duplex
      * emitter, the {@see finish} caller, every fiber waiting out the drain, and every
      * {@see flush} caller (its output was never written) so a close never hangs a fiber, cancel the finish bound's timer, and fire the observable close
      * hook. Runs exactly once: from the loop's `finally`, or from the owner's reap when
-     * the loop never started.
+     * the loop never started. It withdraws the owner's reap hook, so a channel that ends
+     * before its scope is not kept reachable by that scope.
      */
     private function teardown(): void
     {
@@ -850,6 +855,10 @@ final class Duplex
         $this->drainWaiters = [];
         $this->releaseFlushWaiters(new ReactorFault('duplex_closed'));
         $this->finishTimer?->cancel();
+        if ($this->reapHook !== null) {
+            $this->owner->forgetReap($this->reapHook);
+            $this->reapHook = null;
+        }
         $this->scheduler->closeHandle($this->handle);
         if ($this->closeHook !== null) {
             ($this->closeHook)();

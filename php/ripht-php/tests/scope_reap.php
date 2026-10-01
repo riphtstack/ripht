@@ -6,7 +6,8 @@ declare(strict_types=1);
  * `onReap` on a DERIVED scope node (`child`/`withCarried`/`withDeadline`) fires
  * when that scope reaps: cascaded LIFO from its creating scope, `Completed` on a
  * clean drain and `Cancelled` when the scope was cancelled. A bare scope node's
- * `reapHooks` run exactly like a run-framed leaf's.
+ * `reapHooks` run exactly like a run-framed leaf's. `forgetReap` withdraws the most
+ * recently registered matching hook before the scope reaps, and does nothing once it does.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   bin/ripht run tests/scope_reap.php
@@ -72,6 +73,46 @@ new Runtime()->run(static function (Context $root) use (&$cancelledReap): void {
     $scope->cancel();
 });
 $assert($cancelledReap instanceof Completion && $cancelledReap->cancelled, 'a cancelled scope reaps with Cancelled');
+
+/**
+ * E) `forgetReap` withdraws the most recent registration of the same hook; an absent hook
+ *    is ignored; the hooks left fire LIFO.
+ */
+$withdrawn = [];
+new Runtime()->run(static function (Context $root) use (&$withdrawn): void {
+    $scope = $root->child();
+    $a = static function () use (&$withdrawn): void {
+        $withdrawn[] = 'a';
+    };
+    $b = static function () use (&$withdrawn): void {
+        $withdrawn[] = 'b';
+    };
+    $c = static function () use (&$withdrawn): void {
+        $withdrawn[] = 'c';
+    };
+    $scope->onReap($a);
+    $scope->onReap($b);
+    $scope->onReap($a);
+    $scope->onReap($c);
+    $scope->forgetReap($a);
+    $scope->forgetReap(static function (): void {});
+});
+$assert($withdrawn === ['c', 'b', 'a'], 'forgetReap withdrew the latest matching hook and kept LIFO order (got: ' . implode(',', $withdrawn) . ')');
+
+/** F) `forgetReap` from a hook while the scope reaps leaves the remaining hooks to run. */
+$reaping = [];
+new Runtime()->run(static function (Context $root) use (&$reaping): void {
+    $scope = $root->child();
+    $later = static function () use (&$reaping): void {
+        $reaping[] = 'later';
+    };
+    $scope->onReap($later);
+    $scope->onReap(static function () use ($scope, $later, &$reaping): void {
+        $reaping[] = 'first';
+        $scope->forgetReap($later);
+    });
+});
+$assert($reaping === ['first', 'later'], 'forgetReap during the reap withdrew nothing (got: ' . implode(',', $reaping) . ')');
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

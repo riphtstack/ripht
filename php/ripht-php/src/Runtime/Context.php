@@ -355,6 +355,24 @@ final class Context implements ContextContract
     }
 
     /**
+     * Withdraw the latest registration of `$hook`. The reap loop walks the hook list by
+     * index, so the list is left alone once reaping starts, and a removal keeps it packed.
+     */
+    public function forgetReap(callable $hook): void
+    {
+        if ($this->reaped) {
+            return;
+        }
+        for ($i = count($this->reapHooks) - 1; $i >= 0; $i--) {
+            if ($this->reapHooks[$i] === $hook) {
+                array_splice($this->reapHooks, $i, 1);
+
+                return;
+            }
+        }
+    }
+
+    /**
      * The opaque value carried on this scope, resolved NEAREST-ANCESTOR-first: this
      * scope's own value when it set one, otherwise the closest ancestor that did, or
      * `null` when nothing on the chain carries anything. Core returns the payload

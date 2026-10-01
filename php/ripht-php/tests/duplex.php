@@ -22,6 +22,9 @@ declare(strict_types=1);
  *   F) large-frame park-and-resume — ONE outbound frame larger than the socket buffer is
  *      delivered byte-exact by the non-blocking php_end (partial write + park + resume),
  *      while inbound events flow and a sibling ticker advances (no carrier stall).
+ *   G) heap-flat on a long-lived scope — a finished duplex withdraws its reap hook, so 1000
+ *      duplexes opened and finished on one scope after a 200-duplex warm-up grow the heap by
+ *      at most 64 KiB.
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/duplex.php
@@ -368,6 +371,25 @@ $assert(strlen($bigAck) === 4 + $bigLen, 'F: the large frame arrived INTACT (ack
 $assert(substr($bigAck, 4) === $bigBody, 'F: the large frame content is byte-exact end to end');
 $assert($noHolF >= 5, "F: park-and-resume — {$noHolF} inbound events delivered WHILE the > SO_SNDBUF frame was backed up (>= 5)");
 $assert($ticksWhileBackedUp >= 1, "F: a sibling fiber advanced WHILE the writer's frame was backed up ({$ticksWhileBackedUp} ticks >= 1; zero means a blocked carrier)");
+
+/* ---- G) finished duplexes do not accumulate on a long-lived scope ---------------- */
+$growthG = new Runtime()->run(static function (Context $c): int {
+    $cycle = static function (int $count) use ($c): void {
+        for ($i = 0; $i < $count; $i++) {
+            $d = Duplex::open($c, 'echo', Policy::lossless());
+            $d->emit('events=0 drain_us=0');
+            $d->finish();
+        }
+    };
+    $cycle(200);
+    gc_collect_cycles();
+    $before = memory_get_usage();
+    $cycle(1000);
+    gc_collect_cycles();
+
+    return memory_get_usage() - $before;
+});
+$assert($growthG <= 65_536, "G: 1000 finished duplexes on one scope grew the heap by {$growthG} bytes (<= 64 KiB)");
 
 foreach ($markers as $path) {
     if (file_exists($path)) {

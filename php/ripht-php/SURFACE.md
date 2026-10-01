@@ -119,6 +119,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     teardown ordering or completion, and with no sink wired the throw is swallowed. `onReap` on a DERIVED
     scope node (`child`/`withCarried`/`withDeadline`) fires when that node's creating scope reaps,
     cascaded LIFO: `Completed(null)` on a clean drain, `Cancelled` when the node was cancelled.
+  - `forgetReap(callable): void` (v1.23) — withdraws the most recently registered `onReap` hook
+    identical (`===`) to the argument, keeping the others in LIFO order; a no-op when it is absent or
+    once the scope has started reaping. A `Duplex` withdraws its own hook at teardown, so a channel that
+    ends before its scope is not kept reachable by that scope.
   - Scope carry (hierarchical, subtree-scoped, OPAQUE): `carried(): mixed` — the value carried on this
     scope, resolved from the nearest ancestor that set one (null if none) · `withCarried(mixed): Context`
     — derive a child scope carrying a replacement value (shadows this scope for its subtree only; this
