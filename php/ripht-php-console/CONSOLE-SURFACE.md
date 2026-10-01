@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.11 (2026-09-30, both sides)
+# CONSOLE-SURFACE — v1.12 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -86,6 +86,9 @@ owner**. Changes after v1.0 are ratified by both sides.
 > **v1.11 (2026-09-30, Windows):** the `console` endpoint is registered on Windows too (§5). The wire,
 > the session protocol and the PHP API are unchanged. On Windows the foreground rule (§5.1) does not
 > apply, because a Windows console has no foreground process group.
+
+> **v1.12 (2026-10-01, a fix to v1.10):** a fit pane keeps at least one line or column, so a one-line
+> header never shrinks away (§10 `layout`).
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -520,7 +523,10 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   - PHP: `Layout::row/column(list<Pane>, gap)`, `Pane::grow(n, $element)`, `Pane::fixed(n, $element)`.
   - **[v1.10] `{fit: true}`:** a pane as large as its content: its natural width in a row, the lines it
     draws at the column's width in a column. When the layout is short of room, `grow` panes give up their
-    room first; a fit pane shrinks only once they are at zero, and `fixed` panes never shrink. A column is
+    room first; a fit pane shrinks only once they are at zero, and `fixed` panes never shrink. [v1.12] A fit
+    pane never shrinks below one line (one column in a row), so a one-line header or footer never
+    disappears; when those floors alone pass the room, the frame's height cut ends it in a "… N more
+    lines" line rather than dropping panes from the middle. A column is
     still height-filling only when it has a `grow` pane. Limits in a row, where a fit pane is measured
     without a width: a `Child` line is at most 95 columns wide (88 of text after its indent), and a nested
     layout measures as the 100 columns it is drawn at when there is no width. PHP: `Pane::fit($element)`. `Size` carries a `SizeKind` (`Grow`, `Fixed`, `Fit`)
@@ -626,3 +632,7 @@ owner approved it; it goes to the boundary gate before it lands.
 **v1.11 — 2026-09-30.** The `console` endpoint on Windows (§5), with the session's socket waits in
 `WSAPoll`, and the foreground rule scoped to platforms that have a foreground process group (§5.1). No wire
 or PHP API change.
+
+**v1.12 — 2026-10-01.** A fit pane keeps at least one line or column (§10 `layout`): measured on CONSUMER
+screens, a one-line fit header shrank to nothing under overflow. The boundary seat found it and gates the
+fix.

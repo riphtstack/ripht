@@ -204,22 +204,26 @@ fn solve(
 
 /// A child's flex style along the layout's direction. A growing child starts from nothing and takes
 /// its share; a fixed child is its size exactly; a fitting child starts from its content's size,
-/// which taffy asks the measure for, and shrinks when the room is short. None has an automatic
-/// minimum, so content that doesn't fit is cut inside its box rather than pushing the box wider.
+/// which taffy asks the measure for, and shrinks when the room is short. A fitting child keeps at
+/// least one line (or column), so the larger children give up their room first and a one-line header
+/// never shrinks away; past that, the layout overflows and the frame's height cut marks it. No other
+/// child has a minimum, so content that doesn't fit is cut inside its box rather than pushing the box
+/// wider.
 fn leaf_style(direction: Direction, size: Size) -> Style {
     let (grow, shrink, basis) = match size {
         Size::Grow(share) => (f32::from(share), 1.0, length(0.0)),
         Size::Fixed(extent) => (0.0, 0.0, length(f32::from(extent))),
         Size::Fit => (0.0, 1.0, auto()),
     };
+    let least = if size == Size::Fit { 1.0 } else { 0.0 };
     let floor = match direction {
         Direction::Row => Extent {
-            width: length(0.0),
+            width: length(least),
             height: auto(),
         },
         Direction::Column => Extent {
             width: auto(),
-            height: length(0.0),
+            height: length(least),
         },
     };
 
@@ -509,6 +513,56 @@ mod tests {
 
         assert_eq!(drawn_lines.len(), 5, "{rendered}");
         assert!(drawn_lines[4].contains("FOOT"), "{rendered}");
+    }
+
+    #[test]
+    fn a_one_line_fit_child_never_shrinks_away() {
+        let list = crate::element::listing(None, (0..40).map(|index| format!("item-{index}")));
+        let rendered = drawn(
+            Direction::Column,
+            0,
+            vec![
+                (Size::Fit, Element::line("HEADER")),
+                (Size::Fit, list),
+                (Size::Fit, Element::line("FOOTER")),
+            ],
+            plain(40, Some(12)),
+        );
+        let drawn_lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(drawn_lines.len(), 12, "{rendered}");
+        assert!(drawn_lines[0].contains("HEADER"), "{rendered}");
+        assert!(drawn_lines[11].contains("FOOTER"), "{rendered}");
+    }
+
+    #[test]
+    fn fit_children_past_the_room_end_in_a_visible_cut_not_a_silent_gap() {
+        let mut children: Vec<(Size, Element)> = (0..10)
+            .map(|index| (Size::Fit, Element::line(format!("ROW-{index}"))))
+            .collect();
+        children.push((Size::Grow(1), note("BODY")));
+        let rendered = human::render(
+            &[Element::Layout {
+                direction: Direction::Column,
+                gap: 0,
+                children,
+            }],
+            plain(40, Some(8)),
+        );
+        let rows: Vec<usize> = rendered
+            .lines()
+            .filter_map(|line| line.strip_prefix("ROW-")?.parse().ok())
+            .collect();
+
+        assert_eq!(rendered.lines().count(), 8, "{rendered}");
+        assert_eq!(rows, (0..rows.len()).collect::<Vec<_>>(), "{rendered}");
+        assert!(
+            rendered
+                .lines()
+                .last()
+                .is_some_and(|line| line.contains("more")),
+            "{rendered}"
+        );
     }
 
     #[test]
