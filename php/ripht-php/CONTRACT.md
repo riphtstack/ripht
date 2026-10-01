@@ -573,7 +573,9 @@ the mechanism against the test host's `echo` endpoint.
   (`CancelCause::Interrupt|Terminate`; SURFACE § `Runtime::run`); open duplexes drain for at most 1.5 s
   (§ duplex) inside that. When the run ends, the process exits by the signal: the handler is reset to
   the default action and the signal re-raised after `EngineProcess` drops, so a shell sees 130 or 143
-  whatever PHP returned.
+  whatever PHP returned. The run ends quietly: an uncaught root interrupt exits 130, a terminate 143,
+  after teardown, with no fatal error or trace (SURFACE § `Runtime::run`, v1.24). The same holds for a
+  root cancelled by `Context::interrupt()` with no signal, under any host.
 - **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
   script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
   the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins

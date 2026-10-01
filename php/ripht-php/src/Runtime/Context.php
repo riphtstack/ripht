@@ -291,6 +291,11 @@ final class Context implements ContextContract
         $this->cancelWith(CancelCause::Explicit);
     }
 
+    public function interrupt(): void
+    {
+        $this->cancelWith(CancelCause::Interrupt);
+    }
+
     /** Cancel this context with a known cause (internal — `parallel` uses SiblingFault). */
     public function cancelWith(CancelCause $cause): void
     {

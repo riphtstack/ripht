@@ -35,7 +35,7 @@ $ReportStages = @(
     'contract', 'debug_redaction',
     'duplex', 'duplex_finish', 'duplex_virtual_time', 'duplex_flush', 'fd_read_cap',
     'fiber_local', 'fiber_local_bench', 'fiber_local_cancel', 'fiber_local_churn', 'fingerprint',
-    'fingerprint_fail_closed', 'generality', 'idle', 'memory', 'native_registration', 'net_local',
+    'fingerprint_fail_closed', 'generality', 'idle', 'interrupt_exit', 'memory', 'native_registration', 'net_local',
     'offload', 'parallel_guard', 'primitives', 'progress', 'scheduler', 'scope_reap', 'signals',
     'supervision_context', 'teardown_fault', 'testing', 'threw_trace', 'unwind'
 )

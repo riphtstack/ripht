@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.23
+# ripht-php SURFACE contract — v1.24
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -28,7 +28,12 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   awaited (a success: children are awaited, never cancelled). Any other throw from `$main` cancels the
   whole tree, awaits the children, reaps the root, and is then rethrown from `run()`. A cancellation
   that reaches `$main` is rethrown as `Ripht\Runtime\CancelSignal`, carrying its `CancelCause` (`->cause`)
-  and optional `->detail`. A child spawned but not yet started when the tree is cancelled settles
+  and optional `->detail`. **Quiet interrupt exit** (v1.24): an uncaught root interrupt exits 130, a
+  terminate 143, quietly, after teardown. A `CancelSignal` whose cause is `Interrupt` or `Terminate`
+  that leaves `run()` and is never caught writes nothing (no fatal error, no trace) and ends the
+  process with that status once the tree is reaped, so every `onReap` hook, duplex close, and `finally`
+  has run. `run()` still rethrows it, so a caller can catch it and read `->cause`; every other cause
+  ends as any uncaught throwable does. A child spawned but not yet started when the tree is cancelled settles
   `Cancelled` without running its body, so it registers no `onReap` (as in `parallel`). The await is
   cooperative: a child that never parks (a CPU loop) holds it; under `ripht run` a second signal or 2 s
   after the first forces the process to exit (CONTRACT.md § signals). A
@@ -113,6 +118,9 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     raw completions positional, cancelled backfilled, **never throws**; optional bounded concurrency.
   - `child(): Context` · `withDeadline(float): Context` (min-only) · `cancel()` · `cancelled(): bool` ·
     `remaining(): float`.
+  - `interrupt(): void` (v1.24) — cancels this context as a user interrupt: cause `Interrupt`, the
+    cause SIGINT delivers. Parked fibers release with `CancelSignal(Interrupt)`; one that leaves `run()`
+    uncaught exits 130 quietly (`Runtime::run`, above). A prompt reading Ctrl-C calls this, not `cancel()`.
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
     RECORDED to the Runtime's `onTeardownFault` sink. Recording is observability only — it never alters

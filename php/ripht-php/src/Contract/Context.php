@@ -53,6 +53,13 @@ interface Context
     /** Request cancellation (cooperative + forced); observed as a value at conclusion. */
     public function cancel(): void;
 
+    /**
+     * Cancel this context as a user interrupt: cause `Interrupt`, the cause SIGINT delivers.
+     * Fibers parked under it release with a `CancelSignal(Interrupt)`; one that leaves `run()`
+     * uncaught ends the process with status 130 and no output, as SIGINT does.
+     */
+    public function interrupt(): void;
+
     /** Is this context (or an ancestor) cancelled? */
     public function cancelled(): bool;
 

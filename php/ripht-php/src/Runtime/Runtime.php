@@ -20,6 +20,11 @@ use Ripht\Unwind;
  * construction for reproducible tests. On a host that registers the `signals`
  * endpoint, SIGINT and SIGTERM cancel the root with `Interrupt` and `Terminate`.
  *
+ * A `CancelSignal` whose cause is `Interrupt` or `Terminate` that leaves `run()` and is
+ * never caught ends the process quietly, with status 130 or 143, after the tree is reaped:
+ * no fatal error and no trace, whether `Context::interrupt()` or a signal cancelled the
+ * root. A caller of `run()` can still catch it; every other cause leaves `run()` as before.
+ *
  * `idle` installs the scheduler idle notification ({@see Idle}): its callback runs on the
  * loop once per idle period that lasts at least its threshold.
  *
@@ -133,10 +138,43 @@ final class Runtime implements RuntimeContract
         $root->reapAsRoot();
 
         if ($thrown !== null) {
+            if ($thrown instanceof CancelSignal) {
+                self::exitQuietlyIfUncaught($thrown);
+            }
             throw $thrown;
         }
 
         return $result;
+    }
+
+    /**
+     * Arrange for an interrupt or terminate that leaves `run()` uncaught to end the process
+     * with the shell's status for that signal, 130 or 143, and no output. The tree is reaped
+     * by now, so every `onReap` hook and close has run. The handler chains to the one it
+     * replaces: any other uncaught throwable reaches that handler, or with none, PHP's own
+     * fatal error report, unchanged. A caller that catches the signal never reaches it.
+     */
+    private static function exitQuietlyIfUncaught(CancelSignal $signal): void
+    {
+        $status = match ($signal->cause) {
+            CancelCause::Interrupt => 130,
+            CancelCause::Terminate => 143,
+            default => null,
+        };
+        if ($status === null) {
+            return;
+        }
+
+        $previous = set_exception_handler(null);
+        set_exception_handler(static function (\Throwable $uncaught) use ($signal, $status, $previous): void {
+            if ($uncaught === $signal) {
+                exit($status);
+            }
+            if ($previous === null) {
+                throw $uncaught;
+            }
+            $previous($uncaught);
+        });
     }
 
     /**

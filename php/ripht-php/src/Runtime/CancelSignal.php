@@ -12,7 +12,8 @@ use Ripht\Outcome\CancelCause;
  * `parkOnReadable`) re-throws it. It unwinds the work body through `finally`
  * blocks — so `onReap` teardown still runs — and `runFramed` turns it into a
  * `Cancelled` completion. One that reaches `$main` is rethrown from `Runtime::run`,
- * so a caller of `run()` can catch it and read its `cause`. Never a poll:
+ * so a caller of `run()` can catch it and read its `cause`; left uncaught, one whose
+ * cause is `Interrupt` or `Terminate` ends the process quietly with 130 or 143. Never a poll:
  * cancellation is a wake, not a flag the primitive spins on.
  */
 final class CancelSignal extends \Exception
