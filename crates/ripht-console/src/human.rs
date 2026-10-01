@@ -217,18 +217,25 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
         |element: &Element, viewport: Viewport| whole(std::slice::from_ref(element), viewport);
 
     // A long list is drawn only once its room is known: its natural height is its header plus one
-    // line per item, so a ten-thousand-item list costs a count here, not ten thousand lines.
+    // line per item, so a ten-thousand-item list costs a count here, not ten thousand lines. A layout's
+    // children are drawn once to count its lines, and those drawings are kept, by the layout's index,
+    // for drawing it into its share.
     let mut pieces: Vec<Option<String>> = elements
         .iter()
         .map(|element| (!windowed(element)).then(|| one(element, viewport)))
         .collect();
+    let mut kept: Vec<(usize, layout::Measured)> = Vec::new();
     let natural: Vec<usize> = elements
         .iter()
         .zip(&pieces)
-        .map(|(element, piece)| {
-            piece
-                .as_deref()
-                .map_or_else(|| listed_lines(element, viewport), lines)
+        .enumerate()
+        .map(|(index, (element, piece))| match piece.as_deref() {
+            Some(piece) => lines(piece),
+            None => {
+                let (count, measured) = listed_lines(element, viewport);
+                kept.extend(measured.map(|measured| (index, measured)));
+                count
+            }
         })
         .collect();
 
@@ -246,36 +253,79 @@ fn fit(elements: &[Element], viewport: Viewport, height: usize) -> String {
         for (taken, &index) in lists.iter().enumerate() {
             let share = (room / (lists.len() - taken)).min(natural[index]);
             room -= share;
-            pieces[index] = Some(one(&elements[index], viewport.with_height(Some(share))));
+            pieces[index] = Some(windowed_piece(
+                &elements[index],
+                viewport.with_height(Some(share)),
+                kept_for(&mut kept, index),
+            ));
         }
     }
 
     let framed: String = elements
         .iter()
         .zip(pieces)
-        .map(|(element, piece)| piece.unwrap_or_else(|| one(element, viewport)))
+        .enumerate()
+        .map(|(index, (element, piece))| {
+            piece.unwrap_or_else(|| windowed_piece(element, viewport, kept_for(&mut kept, index)))
+        })
         .collect();
 
     clip(framed, height, viewport)
 }
 
-/// The lines a windowed element takes when drawn whole: a choice list's header and items, a tree's
-/// nodes, or whatever a layout draws with no height limit.
-fn listed_lines(element: &Element, viewport: Viewport) -> usize {
+/// The drawings kept for the layout at `index`, if it is one.
+fn kept_for(kept: &mut [(usize, layout::Measured)], index: usize) -> Option<&mut layout::Measured> {
+    kept.iter_mut()
+        .find(|(at, _)| *at == index)
+        .map(|(_, measured)| measured)
+}
+
+/// A windowed element drawn to `viewport`, a layout from the drawings its count already made.
+fn windowed_piece(
+    element: &Element,
+    viewport: Viewport,
+    measured: Option<&mut layout::Measured>,
+) -> String {
+    match (element, measured) {
+        (
+            Element::Layout {
+                direction,
+                gap,
+                children,
+            },
+            Some(measured),
+        ) => {
+            let mut out = String::new();
+            layout::render_measured(&mut out, *direction, *gap, children, viewport, measured);
+            out
+        }
+        _ => whole(std::slice::from_ref(element), viewport),
+    }
+}
+
+/// The lines a windowed element takes when drawn whole (a choice list's header and items, a tree's
+/// nodes, or whatever a layout draws with no height limit), and the drawings a layout made counting.
+fn listed_lines(element: &Element, viewport: Viewport) -> (usize, Option<layout::Measured>) {
     match element {
         Element::ChoiceList { items, .. } | Element::MultiChoiceList { items, .. } => {
-            1 + items.len()
+            (1 + items.len(), None)
         }
-        Element::Tree { nodes, .. } => nodes.len(),
-        Element::Layout { .. } => whole(std::slice::from_ref(element), viewport)
-            .lines()
-            .count(),
-        _ => 0,
+        Element::Tree { nodes, .. } => (nodes.len(), None),
+        Element::Layout {
+            direction,
+            gap,
+            children,
+        } => {
+            let mut measured = layout::Measured::default();
+            let lines = layout::natural_lines(*direction, *gap, children, viewport, &mut measured);
+            (lines, Some(measured))
+        }
+        _ => (0, None),
     }
 }
 
 /// Whether an element draws a list the engine windows to a height.
-fn windowed(element: &Element) -> bool {
+pub(crate) fn windowed(element: &Element) -> bool {
     matches!(
         element,
         Element::ChoiceList { .. }
@@ -287,11 +337,19 @@ fn windowed(element: &Element) -> bool {
 
 /// Keeps the first `height` lines of `rendered`; past that, the last kept line counts the cut ones.
 fn clip(rendered: String, height: usize, viewport: Viewport) -> String {
-    let total = rendered.matches('\n').count();
-    if total <= height {
+    if rendered.matches('\n').count() <= height {
         return rendered;
     }
 
+    clipped(&rendered, height, viewport)
+}
+
+/// `rendered` cut to `height` lines as [`clip`] cuts it.
+pub(crate) fn clipped(rendered: &str, height: usize, viewport: Viewport) -> String {
+    let total = rendered.matches('\n').count();
+    if total <= height {
+        return rendered.to_owned();
+    }
     if height == 0 {
         return String::new();
     }

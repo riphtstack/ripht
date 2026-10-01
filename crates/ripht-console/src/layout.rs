@@ -12,9 +12,11 @@
 //! ```
 //!
 //! Every child is a leaf, a nested layout included: it is measured by drawing it, so taffy never
-//! needs the tree below it.
+//! needs the tree below it. Each drawing is kept ([`Measured`]) from counting the layout's lines
+//! through solving it, however often taffy asks, and the child's box shows it, cut when the box is
+//! shorter.
 
-use std::fmt::Write;
+use std::collections::HashMap;
 
 use taffy::prelude::{
     AvailableSpace, Display, FlexDirection, Size as Extent, Style, TaffyTree, auto, length, zero,
@@ -37,31 +39,56 @@ pub(crate) fn render(
     children: &[(Size, Element)],
     viewport: Viewport,
 ) {
+    render_measured(
+        out,
+        direction,
+        gap,
+        children,
+        viewport,
+        &mut Measured::default(),
+    );
+}
+
+/// [`render`], reusing the drawings already made of these children at this viewport's width.
+pub(crate) fn render_measured(
+    out: &mut String,
+    direction: Direction,
+    gap: usize,
+    children: &[(Size, Element)],
+    viewport: Viewport,
+    measured: &mut Measured,
+) {
     if children.is_empty() {
         return;
     }
 
     let width = viewport.width.unwrap_or(UNMEASURED_WIDTH);
-    let boxes = boxes(direction, gap, children, width, viewport);
-    let cells: Vec<Vec<String>> = children
+    let boxes = boxes(direction, gap, children, width, viewport, measured);
+    let cells: Vec<String> = children
         .iter()
         .zip(&boxes)
-        .map(|((_, child), &(w, h))| cell(child, w, h, viewport))
+        .enumerate()
+        .map(|(index, ((_, child), &(w, h)))| cell(measured, index, child, w, h, viewport))
         .collect();
 
     match direction {
         Direction::Row => {
-            let tallest = cells.iter().map(Vec::len).max().unwrap_or(0);
-            let last = cells.len() - 1;
+            let split: Vec<Vec<&str>> = cells
+                .iter()
+                .zip(&boxes)
+                .map(|(cell, &(_, h))| cell.lines().take(h).collect())
+                .collect();
+            let tallest = split.iter().map(Vec::len).max().unwrap_or(0);
+            let last = split.len() - 1;
             for line in 0..tallest {
-                let mut joined = String::new();
-                for (index, (cell, &(w, _))) in cells.iter().zip(&boxes).enumerate() {
-                    joined.push_str(&fitted(cell.get(line).map_or("", String::as_str), w));
+                let start = out.len();
+                for (index, (cell, &(w, _))) in split.iter().zip(&boxes).enumerate() {
+                    push_fitted(out, cell.get(line).copied().unwrap_or(""), w);
                     if index != last {
-                        joined.push_str(&" ".repeat(gap));
+                        out.extend(std::iter::repeat_n(' ', gap));
                     }
                 }
-                let _ = writeln!(out, "{}", joined.trim_end_matches(' '));
+                end_line(out, start);
             }
         }
         Direction::Column => {
@@ -69,11 +96,13 @@ pub(crate) fn render(
             // the children below it up.
             for (index, (cell, &(w, h))) in cells.iter().zip(&boxes).enumerate() {
                 if index != 0 {
-                    out.push_str(&"\n".repeat(gap));
+                    out.extend(std::iter::repeat_n('\n', gap));
                 }
-                for line in 0..h {
-                    let drawn = fitted(cell.get(line).map_or("", String::as_str), w);
-                    let _ = writeln!(out, "{}", drawn.trim_end_matches(' '));
+                let mut lines = cell.lines();
+                for _ in 0..h {
+                    let start = out.len();
+                    push_fitted(out, lines.next().unwrap_or(""), w);
+                    end_line(out, start);
                 }
             }
         }
@@ -85,22 +114,141 @@ pub(crate) fn render(
 /// A row's children share its width; a column's share its height when the viewport has one and a
 /// child grows, and otherwise take the lines their content needs. The solver runs on whole cells, and
 /// a failure (which taffy reports only for a node it was never given) falls back to an even split.
+/// Boxes already solved at this width and height are reused.
 fn boxes(
     direction: Direction,
     gap: usize,
     children: &[(Size, Element)],
     width: usize,
     viewport: Viewport,
+    measured: &mut Measured,
 ) -> Vec<(usize, usize)> {
-    let solved = solve(direction, gap, children, width, viewport);
+    if let Some(solved) = &measured.solved
+        && solved.width == width
+        && solved.height == viewport.height
+    {
+        return solved.boxes.clone();
+    }
 
-    solved.unwrap_or_else(|| {
+    let solved = solve(direction, gap, children, width, viewport, measured);
+    let boxes = solved.unwrap_or_else(|| {
         let share = width / children.len();
         children
             .iter()
-            .map(|(_, child)| (share, lines(child, share, viewport)))
-            .collect()
-    })
+            .enumerate()
+            .map(|(index, (_, child))| (share, measured.lines(index, child, share, viewport)))
+            .collect::<Vec<_>>()
+    });
+    measured.solved = Some(Solved {
+        width,
+        height: viewport.height,
+        boxes: boxes.clone(),
+    });
+
+    boxes
+}
+
+/// The lines a layout draws with no height limit, from its children's drawings without drawing the
+/// layout itself. With no height to share,
+/// a column's boxes take their content's lines (a fixed box its size, a fitting box at least one), so
+/// it is their sum and the gaps; a row is solved, and is its tallest cell.
+pub(crate) fn natural_lines(
+    direction: Direction,
+    gap: usize,
+    children: &[(Size, Element)],
+    viewport: Viewport,
+    measured: &mut Measured,
+) -> usize {
+    if children.is_empty() {
+        return 0;
+    }
+
+    let viewport = viewport.with_height(None);
+    let width = viewport.width.unwrap_or(UNMEASURED_WIDTH);
+
+    match direction {
+        Direction::Column => {
+            let lines: usize = children
+                .iter()
+                .enumerate()
+                .map(|(index, (size, child))| match size {
+                    Size::Fixed(extent) => usize::from(*extent),
+                    Size::Fit => measured.lines(index, child, width, viewport).max(1),
+                    Size::Grow(_) => measured.lines(index, child, width, viewport),
+                })
+                .sum();
+
+            lines + gap * (children.len() - 1)
+        }
+        Direction::Row => {
+            // A box at least as tall as its child draws all of the child's lines, so each cell is the
+            // shorter of the two.
+            let boxes = boxes(direction, gap, children, width, viewport, measured);
+            children
+                .iter()
+                .zip(&boxes)
+                .enumerate()
+                .map(|(index, ((_, child), &(w, h)))| match (w, h) {
+                    (0, _) | (_, 0) => 0,
+                    _ => measured.lines(index, child, w, viewport).min(h),
+                })
+                .max()
+                .unwrap_or(0)
+        }
+    }
+}
+
+/// What measuring a layout's children drew, with no height limit: each child's drawing at each width
+/// taffy asked about, and each child's natural width. Each is drawn once, however often taffy asks,
+/// and kept for drawing the child into its box. The boxes last solved are kept with the width and
+/// height they were solved at.
+#[derive(Default)]
+pub(crate) struct Measured {
+    drawn: HashMap<(usize, usize), String>,
+    natural: HashMap<usize, usize>,
+    solved: Option<Solved>,
+}
+
+/// Boxes solved at a layout's width and height.
+struct Solved {
+    width: usize,
+    height: Option<usize>,
+    boxes: Vec<(usize, usize)>,
+}
+
+impl Measured {
+    /// Child `index` drawn `columns` wide with no height limit.
+    fn drawn(&mut self, index: usize, child: &Element, columns: usize, viewport: Viewport) -> &str {
+        let columns = columns.max(1);
+        self.drawn.entry((index, columns)).or_insert_with(|| {
+            let inside = Viewport {
+                width: Some(columns),
+                ..viewport
+            }
+            .with_height(None);
+
+            human::render(std::slice::from_ref(child), inside)
+        })
+    }
+
+    /// How many lines child `index` takes drawn `columns` wide, with no height limit.
+    fn lines(
+        &mut self,
+        index: usize,
+        child: &Element,
+        columns: usize,
+        viewport: Viewport,
+    ) -> usize {
+        self.drawn(index, child, columns, viewport).lines().count()
+    }
+
+    /// The widest line child `index` draws when nothing limits its width.
+    fn natural(&mut self, index: usize, child: &Element, viewport: Viewport) -> usize {
+        *self
+            .natural
+            .entry(index)
+            .or_insert_with(|| natural_width(child, viewport))
+    }
 }
 
 fn solve(
@@ -109,8 +257,11 @@ fn solve(
     children: &[(Size, Element)],
     width: usize,
     viewport: Viewport,
+    measured: &mut Measured,
 ) -> Option<Vec<(usize, usize)>> {
-    let mut tree: TaffyTree<usize> = TaffyTree::new();
+    // Taffy's default tree reserves sixteen nodes, each a full style and layout cache: sized to the
+    // leaves and their root instead, a solve allocates a fraction of that.
+    let mut tree: TaffyTree<usize> = TaffyTree::with_capacity(children.len() + 1);
     let leaves = children
         .iter()
         .enumerate()
@@ -175,7 +326,7 @@ fn solve(
                 let offered = known.width.unwrap_or_else(|| match space.width {
                     AvailableSpace::Definite(columns) => columns,
                     AvailableSpace::MinContent => 0.0,
-                    AvailableSpace::MaxContent => natural_width(child, viewport) as f32,
+                    AvailableSpace::MaxContent => measured.natural(index, child, viewport) as f32,
                 });
                 let columns = offered.max(0.0) as usize;
 
@@ -183,7 +334,7 @@ fn solve(
                     width: offered,
                     height: known
                         .height
-                        .unwrap_or_else(|| lines(child, columns, viewport) as f32),
+                        .unwrap_or_else(|| measured.lines(index, child, columns, viewport) as f32),
                 }
             },
         )
@@ -236,36 +387,38 @@ fn leaf_style(direction: Direction, size: Size) -> Style {
     }
 }
 
-/// A child drawn inside a `columns` by `lines` box: the lines of its fitted render, at most `lines`.
-fn cell(child: &Element, columns: usize, lines: usize, viewport: Viewport) -> Vec<String> {
+/// A child drawn inside a `columns` by `lines` box: its fitted render, at most `lines` lines.
+///
+/// A drawing measured at this width is used instead of drawing again: when it fits, it is the fitted
+/// render, and when it is taller, the fitted render of a child the engine does not window is that
+/// drawing cut to the box. Either way it is the box's last use of the drawing, so it is taken.
+fn cell(
+    measured: &mut Measured,
+    index: usize,
+    child: &Element,
+    columns: usize,
+    lines: usize,
+    viewport: Viewport,
+) -> String {
     if columns == 0 || lines == 0 {
-        return Vec::new();
+        return String::new();
     }
-
     let inside = Viewport {
         width: Some(columns),
         ..viewport
     }
     .with_height(Some(lines));
-
-    human::render(std::slice::from_ref(child), inside)
-        .lines()
-        .take(lines)
-        .map(str::to_owned)
-        .collect()
-}
-
-/// How many lines `child` takes drawn `columns` wide, with no height limit.
-fn lines(child: &Element, columns: usize, viewport: Viewport) -> usize {
-    let inside = Viewport {
-        width: Some(columns.max(1)),
-        ..viewport
+    if let Some(drawn) = measured.drawn.remove(&(index, columns)) {
+        // Lines are counted as the frame's height cut counts them, by their newlines.
+        if drawn.matches('\n').count() <= lines {
+            return drawn;
+        }
+        if !human::windowed(child) {
+            return human::clipped(&drawn, lines, inside);
+        }
     }
-    .with_height(None);
 
     human::render(std::slice::from_ref(child), inside)
-        .lines()
-        .count()
 }
 
 /// The widest line `child` draws when nothing limits its width.
@@ -305,6 +458,20 @@ pub(crate) fn visible_width(line: &str) -> usize {
 /// the box beside it.
 pub(crate) fn fitted(line: &str, columns: usize) -> String {
     let mut out = String::with_capacity(line.len() + columns);
+    push_fitted(&mut out, line, columns);
+
+    out
+}
+
+/// Ends the line `out` holds from `start` on: its trailing spaces dropped, then a newline.
+fn end_line(out: &mut String, start: usize) {
+    let kept = out[start..].trim_end_matches(' ').len();
+    out.truncate(start + kept);
+    out.push('\n');
+}
+
+/// [`fitted`], written onto the end of `out`.
+fn push_fitted(out: &mut String, line: &str, columns: usize) {
     let mut used = 0;
     let mut styled = false;
     let mut rest = line;
@@ -326,9 +493,7 @@ pub(crate) fn fitted(line: &str, columns: usize) -> String {
         used += grapheme.width();
         rest = &rest[grapheme.len()..];
     }
-    out.push_str(&" ".repeat(columns.saturating_sub(used)));
-
-    out
+    out.extend(std::iter::repeat_n(' ', columns.saturating_sub(used)));
 }
 
 /// The escape sequence `text` starts with, if any: a CSI sequence through its final byte, or an
@@ -461,7 +626,7 @@ mod tests {
     #[test]
     fn a_fit_child_in_a_column_takes_its_own_lines_and_a_growing_child_the_rest() {
         let head = crate::element::facts(None, [("one", "1"), ("two", "2")]);
-        let own = lines(&head, 40, plain(40, Some(10)));
+        let own = Measured::default().lines(0, &head, 40, plain(40, Some(10)));
         let rendered = drawn(
             Direction::Column,
             0,
@@ -737,5 +902,53 @@ mod tests {
             // A 38-column box, the 2-column gap, then the 20-column box from column 40.
             "  -  queue backed up                      -  3 open\n\n  -  all systems nominal\n",
         );
+    }
+
+    #[test]
+    fn a_layout_counts_the_lines_it_draws_with_no_height_limit() {
+        let items =
+            |count: usize| crate::element::listing(None, (0..count).map(|i| format!("item-{i}")));
+        let open = plain(40, None);
+        let layouts = [
+            (
+                Direction::Column,
+                0,
+                vec![(Size::Grow(1), items(10)), (Size::Grow(2), items(10))],
+            ),
+            (
+                Direction::Column,
+                1,
+                vec![(Size::Grow(1), items(3)), (Size::Grow(3), items(10))],
+            ),
+            (
+                Direction::Column,
+                2,
+                vec![
+                    (Size::Fit, items(3)),
+                    (Size::Grow(1), items(10)),
+                    (Size::Fixed(2), items(10)),
+                ],
+            ),
+            (
+                Direction::Column,
+                0,
+                vec![
+                    (Size::Fit, Element::line("")),
+                    (Size::Grow(1), note("BODY")),
+                ],
+            ),
+            (
+                Direction::Row,
+                2,
+                vec![(Size::Grow(1), items(4)), (Size::Fit, items(7))],
+            ),
+        ];
+
+        for (direction, gap, children) in layouts {
+            let counted = natural_lines(direction, gap, &children, open, &mut Measured::default());
+            let rendered = drawn(direction, gap, children, open);
+
+            assert_eq!(counted, rendered.lines().count(), "{rendered}");
+        }
     }
 }

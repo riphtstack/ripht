@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.16 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.17 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -103,6 +103,9 @@ owner**. Changes after v1.0 are ratified by both sides.
 
 > **v1.16 (2026-10-01, owner decision on row 42):** Ctrl-C at a prompt interrupts its scope, and an
 > uncaught interrupt exits quietly with status 130 (§8).
+
+> **v1.17 (2026-10-01):** a layout costs about what its panes cost: each pane is drawn once to measure
+> it, and that drawing is what its box shows (§10 `layout`). Frames are unchanged.
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -607,6 +610,10 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
     box's width by display width, and a cut styled line ends in a reset.
   - A resize lays the panes out again in the handler, with no round trip to PHP. Layouts nest; deeper
     than 16 is refused as a value.
+  - [v1.17] Each pane is drawn once to measure it, and its box shows that drawing, cut to the box when
+    the box is shorter. A column of a fit line, a growing 50-item list and a fit line allocates under
+    twice what the same three elements do without the layout; a row, which draws a fit pane at the width
+    it wants and again at the width it gets, under four times.
   - PHP: `Layout::row/column(list<Pane>, gap)`, `Pane::grow(n, $element)`, `Pane::fixed(n, $element)`.
   - **[v1.10] `{fit: true}`:** a pane as large as its content: its natural width in a row, the lines it
     draws at the column's width in a column. When the layout is short of room, `grow` panes give up their
@@ -742,3 +749,8 @@ boundary seat's CONSUMER screen-test move.
 **v1.16 — 2026-10-01.** Ctrl-C at a prompt interrupts instead of cancelling (§8), on ripht-php SURFACE
 v1.24's `Context::interrupt()` and `Runtime::run`'s quiet exit 130. This is the owner's decision on row 42:
 Ctrl-C used to end the process with a PHP fatal error and a stack trace.
+
+**v1.17 — 2026-10-01.** Layout measuring (§10 `layout`): per frame at 80×23, the column above allocates
+14 KB, down from 81 KB (8.3 KB without the layout), and a row of two 12-item lists 12 KB, down from 66 KB
+(3.8 KB without it). Pinned by `crates/ripht-console/tests/layout_allocations.rs`. Found in the CONSUMER
+screen review.
