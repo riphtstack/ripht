@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.22
+# ripht-php SURFACE contract — v1.23
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -77,7 +77,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   under § Cross-process execution and § Config; `$registry` is the process-crossing allowlist for `runProcess`
   (core input, seeded to the root Context, inherited immutable);~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
 - `Runtime(bool $deterministic = false, ?\Closure $onScopeDerived = null, ?\Closure $onTeardownFault = null,
-  ?Apps $apps = null, ?Idle $idle = null)` — `$idle` installs the scheduler idle notification (below).
+  ?Apps $apps = null, ?Idle $idle = null, float $heldClockLimit = 10.0)` — `$idle` installs the scheduler
+  idle notification (below). `$heldClockLimit` (v1.23) is the real-seconds limit on an explicit duplex
+  clock hold (§ Std streams · Duplex, `holdTime`); a value that is not positive and finite throws
+  `Ripht\Runtime\ClockRefused`.
   `$apps` declares the boot files this Runtime can run (§ Apps and boot files): the
   root boots `main`, and `runProcess` crosses into any declared app by name; it is seeded to the root
   Context and inherited immutable. `$onScopeDerived` is the consumer's
@@ -591,6 +594,18 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   `Policy::lossless(int $outboundCapacity = 64, int $inboundCapacity = 256, bool $mac = false)` is a
   bounded FIFO that parks `emit` when full. Inbound is ALWAYS
   lossless-bounded. No head-of-line blocking between the two streams (CONTRACT.md § duplex).
+- `holdTime(bool $holds): void` (v1.23) — whether the channel's parked loop holds the deterministic
+  clock. A channel that never calls it holds the clock with no limit, as before. `false` releases it
+  while the endpoint owes PHP nothing: with nothing readable and every parked handle released, the
+  deterministic loop advances to its next timer. `true` holds it explicitly: the loop waits for input,
+  and after `Runtime(heldClockLimit: …)` real seconds without any the loop resumes with
+  `ReactorFault('duplex held the virtual clock for N s without input')` and the channel tears down.
+  Teardown drops the setting. No effect under the real clock (CONTRACT.md § duplex, Virtual clock).
+- `closedBy(): ?\Throwable` (v1.23) — the throwable that ended the channel's loop and tore it down: the
+  held-clock `ReactorFault` above, an inbound handler's throw, or a reactor refusal such as
+  `inbound_overflow`. Null while the channel is up and after a clean `close()`, `finish()`, endpoint
+  EOF, or cancellation. It is set before teardown, so the close hook can read it, and it is a value:
+  nothing rethrows it.
 - An inbound handler that THROWS tears the whole duplex down (both streams, the handle, the endpoint's
   EOF). Resilience to a bad frame is the consumer handler's job: recover inside it, let only
   unrecoverable state escape.
@@ -623,8 +638,9 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 
 Testing needs no framework: the seams production uses ARE the test surface.
 
-- **Deterministic runtime.** `Runtime::deterministic()` (or `new Runtime(deterministic: true, …)`) runs a
-  virtual clock advanced to the next timer, so ordering and timing reproduce; `Scheduler::isDeterministic()`
+- **Deterministic runtime.** `Runtime::deterministic(float $heldClockLimit = 10.0)` (or
+  `new Runtime(deterministic: true, …)`) runs a virtual clock advanced to the next timer, so ordering and
+  timing reproduce (a parked duplex holds it unless released, `Duplex::holdTime`); `Scheduler::isDeterministic()`
   reports the mode. It runs `runProcess` in-process (§ Cross-process execution) and closes `Net::connect`
   (§ Transparent primitives).
 - **Fakes through the carrier.** Build the `Env` with the fake in place and hand it to a scope with

@@ -61,6 +61,7 @@ $Deferred = @{
     'tests\duplex'                  = $testHost
     'tests\duplex_finish'           = $testHost
     'tests\duplex_flush'            = $testHost
+    'tests\duplex_virtual_time'     = $testHost
     'tests\fingerprint_fail_closed' = 'needs the test host started without a fingerprint secret'
     'tests\offload'                 = $testHost
     'tests\signals'                 = $testHost

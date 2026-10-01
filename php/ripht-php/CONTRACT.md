@@ -534,6 +534,20 @@ the mechanism against the test host's `echo` endpoint.
   first rule already makes a later `flush` throw. A cancel on the caller's scope propagates as its `CancelSignal`. A
   flush from the channel's own inbound handler throws `LogicException`: that handler runs on the only
   fiber that writes. No new native.
+- **Virtual clock.** Under `Runtime::deterministic()` a duplex loop parked on its handle holds the
+  virtual clock unless `Duplex::holdTime(false)` released it. With no fiber ready and a handle parked,
+  `Scheduler::waitForEvents` (1) polls with a zero timeout and serves whatever is ready, so ready input
+  and the fibers it wakes always run before the clock moves; (2) if nothing was ready, every parked
+  handle is released, and a timer, deadline, or idle point is ahead, sets virtual time to it and fires
+  what is due; (3) otherwise polls in real time, as when no handle is released. **Held-clock limit:**
+  while a handle that called `holdTime(true)` is parked and no I/O has been served for
+  `Runtime(heldClockLimit: …)` real seconds (default 10, measured on the monotonic clock, not the
+  virtual one), every fiber parked on such a handle resumes with
+  `ReactorFault('duplex held the virtual clock for N s without input')`; the loop's frame settles
+  `HostFault` and the channel tears down, and the caller reads the reason with `closedBy()`, set before
+  the close hook fires. A handle that never called `holdTime` holds the clock as
+  before and never reaches the limit. `Scheduler::closeHandle` drops a handle's clock state, so close,
+  finish, cancellation, and a fault leave none behind. The real clock ignores all of it. No new native.
 
 ## signals (`ripht run`)
 

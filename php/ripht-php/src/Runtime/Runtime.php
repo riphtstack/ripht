@@ -23,6 +23,10 @@ use Ripht\Unwind;
  * `idle` installs the scheduler idle notification ({@see Idle}): its callback runs on the
  * loop once per idle period that lasts at least its threshold.
  *
+ * `heldClockLimit` bounds, in real seconds, how long a duplex that holds the deterministic
+ * clock explicitly ({@see \Ripht\Duplex::holdTime}) may keep the loop waiting without input;
+ * the fibers parked on it then resume with a `ReactorFault`. The real clock ignores it.
+ *
  * `onScopeDerived`, `onTeardownFault`, and the declared `apps` belong to the Runtime,
  * not to any capability bag, and are threaded onto the root context and inherited down
  * the whole tree. `onScopeDerived` is the derivation hook fired whenever a scope carries
@@ -49,16 +53,31 @@ final class Runtime implements RuntimeContract
         private readonly ?\Closure $onTeardownFault = null,
         private readonly ?Apps $apps = null,
         private readonly ?Idle $idle = null,
-    ) {}
+        private readonly float $heldClockLimit = 10.0,
+    ) {
+        $ns = $heldClockLimit * 1_000_000_000;
+        if (!($ns >= 1.0 && $ns < (float) PHP_INT_MAX)) {
+            throw ClockRefused::heldLimit($heldClockLimit);
+        }
+    }
 
-    public static function deterministic(): self
+    /**
+     * The virtual-clock Runtime for reproducible tests.
+     *
+     * @throws ClockRefused when `$heldClockLimit` is not a positive, finite duration of at
+     *         least one nanosecond
+     */
+    public static function deterministic(float $heldClockLimit = 10.0): self
     {
-        return new self(true);
+        return new self(true, heldClockLimit: $heldClockLimit);
     }
 
     public function run(callable $main): mixed
     {
-        $scheduler = new Scheduler($this->deterministic);
+        $scheduler = new Scheduler(
+            $this->deterministic,
+            heldClockLimitNs: (int) ($this->heldClockLimit * 1_000_000_000),
+        );
         $root = new Context(
             $scheduler,
             null,

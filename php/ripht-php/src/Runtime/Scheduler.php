@@ -19,10 +19,11 @@ use Ripht\Outcome\CancelCause;
  *
  * `deterministic` mode replaces the real clock with a virtual one advanced to the
  * next timer when nothing else is ready, so tests get a reproducible order + a
- * settable clock. Deterministic virtual time and real fd parks
- * (`parkOnReadable`/`parkOnWritable`) are not meant to mix: virtual time only
- * jumps to the next timer, never to a live handle's readiness, so a run that parks
- * on a real fd must use the real clock.
+ * settable clock. Virtual time only jumps to the next timer, never to a live handle's
+ * readiness, so a parked fd holds the clock: while one is parked the loop waits for
+ * input in real time. A duplex whose owner knows the endpoint owes nothing releases
+ * the clock ({@see holdClock}); with every parked handle released and nothing
+ * readable, the loop jumps to the next timer.
  */
 final class Scheduler
 {
@@ -106,13 +107,35 @@ final class Scheduler
 
     private int $virtualNs = 0;
 
+    /**
+     * The clock state each handle set through {@see holdClock}: true for an explicit hold,
+     * false for a release. A parked handle with no entry holds the clock but never reaches
+     * the held-clock limit. Recorded in deterministic mode only, and dropped by
+     * {@see closeHandle}.
+     *
+     * @var array<int, bool>
+     */
+    private array $clockHolds = [];
+
+    /**
+     * When the loop started waiting, on the real monotonic clock, with an explicitly held
+     * handle parked and no I/O served since; null while no such wait is open.
+     */
+    private ?int $heldSinceNs = null;
+
     private readonly Reactor $reactor;
 
     private static ?self $current = null;
 
+    /**
+     * @param int $heldClockLimitNs how long, in real nanoseconds, an explicitly held handle
+     *        may keep the deterministic clock waiting without input before the fibers parked
+     *        on it resume with a `ReactorFault`
+     */
     public function __construct(
         private readonly bool $deterministic = false,
         ?Reactor $reactor = null,
+        private readonly int $heldClockLimitNs = 10_000_000_000,
     ) {
         $this->reactor = $reactor ?? new Reactor();
         $this->contexts = new \SplObjectStorage();
@@ -377,7 +400,7 @@ final class Scheduler
         $this->reactor->arm($handle, true, $armWritable);
         $this->fdParks[$handle] = ['fiber' => $fiber, 'wantReadable' => true, 'wantWritable' => $armWritable];
         $signal = \Fiber::suspend();
-        if ($signal instanceof CancelSignal) {
+        if ($signal instanceof CancelSignal || $signal instanceof ReactorFault) {
             throw $signal;
         }
 
@@ -490,11 +513,37 @@ final class Scheduler
         $this->reactor->connectResult($handle);
     }
 
-    /** Close a reactor handle (disarms first). */
+    /** Close a reactor handle (disarms first) and drop its clock state. */
     public function closeHandle(int $handle): void
     {
-        unset($this->fdParks[$handle]);
+        unset($this->fdParks[$handle], $this->clockHolds[$handle]);
         $this->reactor->close($handle);
+    }
+
+    /**
+     * Set whether a fiber parked on `$handle` through {@see parkDuplex} holds the
+     * deterministic clock. `true` holds it explicitly: the loop waits for input, and once it
+     * has waited {@see $heldClockLimitNs} of real time with nothing served the parked fiber
+     * resumes with `ReactorFault`. `false` releases it: with every parked handle released and
+     * nothing readable, the loop advances virtual time to the next timer. A no-op under the
+     * real clock. {@see closeHandle} drops the state.
+     */
+    public function holdClock(int $handle, bool $holds): void
+    {
+        if (!$this->deterministic) {
+            return;
+        }
+        $this->clockHolds[$handle] = $holds;
+    }
+
+    /**
+     * How many handles have a clock state recorded through {@see holdClock}.
+     *
+     * @internal
+     */
+    public function clockStates(): int
+    {
+        return count($this->clockHolds);
     }
 
     /** Half-close a socket handle's write side; its read side and any park on it stay live. */
@@ -642,7 +691,8 @@ final class Scheduler
      * reactor wait, and turns a timer-only wait into one, so a signal frame ends the
      * wait at once. An installed idle hook bounds the poll, sleep, and virtual jump by
      * its due point as well, and fires once that point is reached; it never turns the
-     * deadlock branch into a wait.
+     * deadlock branch into a wait. Under the deterministic clock a wait with an fd parked
+     * goes through {@see waitDeterministic}.
      */
     private function waitForEvents(): void
     {
@@ -655,34 +705,15 @@ final class Scheduler
         $idleDue = $this->idle === null ? null : $this->openIdlePeriod($this->idle['afterNs']);
         $bound = $idleDue !== null && ($wake === null || $idleDue < $wake) ? $idleDue : $wake;
 
+        if ($this->deterministic && $this->fdParks !== []) {
+            $this->waitDeterministic($bound, $idleDue);
+
+            return;
+        }
+
         if ($this->fdParks !== [] || $signalWait) {
             $timeoutNs = $bound === null ? null : max(0, $bound - $this->now());
-            foreach ($this->reactor->poll($timeoutNs) as $event) {
-                $handle = $event['handle'];
-                if ($this->signalWatch !== null && $handle === $this->signalWatch['handle']) {
-                    if ($event['readable']) {
-                        $this->serviceSignalWatch();
-                    }
-                    continue;
-                }
-                if (!isset($this->fdParks[$handle])) {
-                    continue;
-                }
-                $park = $this->fdParks[$handle];
-                $readable = $park['wantReadable'] && $event['readable'];
-                $writable = $park['wantWritable'] && $event['writable'];
-                if (!$readable && !$writable) {
-                    continue;
-                }
-                unset($this->fdParks[$handle]);
-                $this->reactor->disarm($handle);
-                /**
-                 * The readiness is the resume value: {@see parkDuplex} reads it to learn
-                 * which interests fired; the single-interest parks ignore it (they check
-                 * only for a `CancelSignal`).
-                 */
-                $this->ready[] = [$park['fiber'], ['readable' => $readable, 'writable' => $writable]];
-            }
+            $this->serveEvents($this->reactor->poll($timeoutNs));
             $this->fireDueTimers($this->now());
             $this->fireIdleWhenDue($idleDue);
 
@@ -732,6 +763,154 @@ final class Scheduler
             }
             $this->faultDeadlocked();
         }
+    }
+
+    /**
+     * The deterministic wait with an fd parked. The clock moves only here, and the loop
+     * reaches here only once no fiber is ready, so a runnable fiber always runs before
+     * virtual time advances.
+     *
+     * (1) A zero-timeout poll serves whatever is already readable or writable; ready I/O
+     * comes before any timer. (2) With nothing served, every parked handle released
+     * ({@see holdClock}), and a wake or idle point ahead, virtual time jumps to it and what
+     * is due fires. (3) Otherwise a parked handle holds the clock: the poll waits in real
+     * time for input, bounded by the distance to the next wake and, while a handle holds
+     * the clock explicitly, by what is left of {@see $heldClockLimitNs}. That limit runs on
+     * the real monotonic clock from the first wait with an explicit hold parked and resets
+     * whenever I/O is served; once it is reached, every fiber parked on an explicitly held
+     * handle resumes with `ReactorFault`.
+     */
+    private function waitDeterministic(?int $bound, ?int $idleDue): void
+    {
+        if ($this->serveEvents($this->reactor->poll(0)) > 0) {
+            $this->heldSinceNs = null;
+            $this->fireDueTimers($this->now());
+            $this->fireIdleWhenDue($idleDue);
+
+            return;
+        }
+
+        if ($bound !== null && $this->everyParkReleased()) {
+            $this->heldSinceNs = null;
+            $this->virtualNs = max($this->virtualNs, $bound);
+            $this->fireDueTimers($this->now());
+            $this->fireIdleWhenDue($idleDue);
+
+            return;
+        }
+
+        $timeoutNs = $bound === null ? null : max(0, $bound - $this->now());
+        $heldLeftNs = $this->heldLimitLeftNs();
+        if ($heldLeftNs !== null) {
+            $timeoutNs = $timeoutNs === null ? $heldLeftNs : min($timeoutNs, $heldLeftNs);
+        }
+        if ($this->serveEvents($this->reactor->poll($timeoutNs)) > 0) {
+            $this->heldSinceNs = null;
+        } else {
+            $this->faultStuckHolds();
+        }
+        $this->fireDueTimers($this->now());
+        $this->fireIdleWhenDue($idleDue);
+    }
+
+    /** Whether every handle with a fiber parked on it has released the clock. */
+    private function everyParkReleased(): bool
+    {
+        return array_all(
+            array_keys($this->fdParks),
+            fn (int $handle): bool => ($this->clockHolds[$handle] ?? null) === false,
+        );
+    }
+
+    /** Whether any handle with a fiber parked on it holds the clock explicitly. */
+    private function explicitHoldParked(): bool
+    {
+        return array_any(array_keys($this->fdParks), $this->holdsExplicitly(...));
+    }
+
+    /** Whether `$handle` holds the clock explicitly; an untracked handle never does. */
+    private function holdsExplicitly(int $handle): bool
+    {
+        return $this->clockHolds[$handle] ?? false;
+    }
+
+    /**
+     * The real nanoseconds left before an explicit hold reaches its limit, opening the
+     * limit's window now when none is open; null, with the window closed, while no
+     * explicitly held handle is parked.
+     */
+    private function heldLimitLeftNs(): ?int
+    {
+        if (!$this->explicitHoldParked()) {
+            $this->heldSinceNs = null;
+
+            return null;
+        }
+        $now = Clock::nowNs();
+        $this->heldSinceNs ??= $now;
+
+        return max(0, $this->heldSinceNs + $this->heldClockLimitNs - $now);
+    }
+
+    /**
+     * Once the open window reached {@see $heldClockLimitNs}, resume every fiber parked on
+     * an explicitly held handle with `ReactorFault` and close the window.
+     */
+    private function faultStuckHolds(): void
+    {
+        if ($this->heldSinceNs === null || Clock::nowNs() - $this->heldSinceNs < $this->heldClockLimitNs) {
+            return;
+        }
+        $this->heldSinceNs = null;
+        $limit = sprintf('%g', $this->heldClockLimitNs / 1_000_000_000);
+        foreach ($this->fdParks as $handle => $park) {
+            if (!$this->holdsExplicitly($handle)) {
+                continue;
+            }
+            unset($this->fdParks[$handle]);
+            $this->reactor->disarm($handle);
+            $this->ready[] = [$park['fiber'], new ReactorFault("duplex held the virtual clock for {$limit} s without input")];
+        }
+    }
+
+    /**
+     * Resume each parked fiber whose armed interest one of `$events` readied, and hand a
+     * readable signal-watch event to the watch. Returns how many parked fibers resumed.
+     *
+     * @param iterable<array{handle: int, readable: bool, writable: bool}> $events
+     */
+    private function serveEvents(iterable $events): int
+    {
+        $served = 0;
+        foreach ($events as $event) {
+            $handle = $event['handle'];
+            if ($this->signalWatch !== null && $handle === $this->signalWatch['handle']) {
+                if ($event['readable']) {
+                    $this->serviceSignalWatch();
+                }
+                continue;
+            }
+            if (!isset($this->fdParks[$handle])) {
+                continue;
+            }
+            $park = $this->fdParks[$handle];
+            $readable = $park['wantReadable'] && $event['readable'];
+            $writable = $park['wantWritable'] && $event['writable'];
+            if (!$readable && !$writable) {
+                continue;
+            }
+            unset($this->fdParks[$handle]);
+            $this->reactor->disarm($handle);
+            /**
+             * The readiness is the resume value: {@see parkDuplex} reads it to learn
+             * which interests fired; the single-interest parks ignore it (they check
+             * only for a `CancelSignal`).
+             */
+            $this->ready[] = [$park['fiber'], ['readable' => $readable, 'writable' => $writable]];
+            $served++;
+        }
+
+        return $served;
     }
 
     /**

@@ -150,6 +150,9 @@ final class Duplex
     /** @var list<string> inbound frames received before a handler was attached (bounded, never dropped) */
     private array $pendingIn = [];
 
+    /** The throwable that ended the loop, or null; read through {@see closedBy}. */
+    private ?\Throwable $closedBy = null;
+
     /** @var ?\Closure(): void the observable close hook (finally-restore) */
     private ?\Closure $closeHook = null;
 
@@ -205,6 +208,35 @@ final class Duplex
             $handler($frame);
         }
         $this->pendingIn = [];
+    }
+
+    /**
+     * Set whether this channel's parked loop holds the deterministic clock. `false` releases
+     * it while the endpoint owes PHP nothing: a deterministic loop with nothing ready and
+     * every parked handle released advances to its next timer instead of waiting on this
+     * channel. `true` holds it explicitly: the loop waits for input, and when none arrives
+     * within the Runtime's held-clock limit the loop resumes with `ReactorFault` and the
+     * channel tears down. A channel that never calls this holds the clock with no limit.
+     * Teardown drops the setting. No effect under the real clock or after teardown.
+     */
+    public function holdTime(bool $holds): void
+    {
+        if ($this->torndown) {
+            return;
+        }
+        $this->scheduler->holdClock($this->handle, $holds);
+    }
+
+    /**
+     * The throwable that ended the loop and tore the channel down, or null while the channel
+     * is up and after a clean close, finish, endpoint EOF, or cancellation. A stuck explicit
+     * clock hold ({@see holdTime}) ends it with `ReactorFault('duplex held the virtual clock
+     * for N s without input')`; an inbound handler's throw or a reactor refusal ends it with
+     * that throwable. Set before teardown, so the close hook reads it. A value, never rethrown.
+     */
+    public function closedBy(): ?\Throwable
+    {
+        return $this->closedBy;
     }
 
     /** Register the observable close hook (the finally-restore fired by {@see close}). */
@@ -504,7 +536,8 @@ final class Duplex
      * runs the drain in this same frame, and rethrows the cancellation that started it
      * once the channel is down. An explicit {@see close} skips the drain. The `finally`
      * guarantees teardown on every exit path — a clean close, a drained cancel, an
-     * endpoint EOF, or a frame fault.
+     * endpoint EOF, or a frame fault. A throwable other than a cancellation is recorded for
+     * {@see closedBy} before teardown runs.
      */
     private function run(Context $loopContext): void
     {
@@ -525,6 +558,12 @@ final class Duplex
 
                 throw $cause;
             }
+        } catch (\Throwable $fault) {
+            if (!$fault instanceof CancelSignal) {
+                $this->closedBy = $fault;
+            }
+
+            throw $fault;
         } finally {
             $this->teardown();
         }
