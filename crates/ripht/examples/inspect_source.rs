@@ -2,14 +2,23 @@
 //!
 //! `cargo run -p ripht --example inspect_source --no-default-features --features app,ast --locked --offline`
 
-use std::error::Error;
-use std::num::NonZeroUsize;
-use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{error::Error, num::NonZeroUsize, path::Path};
 
-use ripht::advanced::ast::{ProjectSourcePolicy, SourceFactPolicy};
-use ripht::ast::DeclarationQuery;
-use ripht::{App, SourceIntelligence};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use ripht::{
+    App, SourceIntelligence,
+    advanced::ast::{ProjectSourcePolicy, SourceFactPolicy},
+    ast::DeclarationQuery,
+};
 
+/// Project indexing runs on Linux and macOS.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn main() {
+    eprintln!("inspect_source: project indexing runs on Linux and macOS");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/project");
     let app = App::discover(&root)?;

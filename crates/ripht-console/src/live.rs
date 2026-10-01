@@ -358,6 +358,7 @@ mod tests {
         Report::new().noting(Element::status(Tone::Info, text))
     }
 
+    #[cfg(unix)]
     fn dashboard() -> Report {
         Report::new()
             .noting(Element::section("live server"))

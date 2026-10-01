@@ -1,3 +1,8 @@
+//! The help text snapshots describe the platforms that run every command; the
+//! commands other platforms mark unavailable are pinned in `src/main.rs`.
+
+#![cfg(any(target_os = "macos", target_os = "linux"))]
+
 use std::process::Command;
 
 fn assert_help(args: &[&str], expected: &str) {
