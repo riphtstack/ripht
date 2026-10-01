@@ -1,0 +1,634 @@
+//! The Unix arm of the fork: the spawn that hands a child exactly its standard
+//! streams and one socket, and the child's side of taking that socket over.
+
+use std::ffi::OsStr;
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::time::Instant;
+
+use super::{ChildBootError, FORK_CHILD_FD, PREAMBLE_TIMEOUT, Preamble, read_preamble};
+
+/// Where the macOS child finds its socket: the first descriptor after stderr.
+#[cfg(target_os = "macos")]
+const CHILD_DESCRIPTOR: RawFd = 3;
+
+/// The descriptor number the child finds its socket at: a fixed number on macOS,
+/// where the spawn places it there, and the parent's own number on Linux, where the
+/// child keeps it.
+#[cfg(target_os = "macos")]
+pub(super) fn child_descriptor(_child_end: &OwnedFd) -> RawFd {
+    CHILD_DESCRIPTOR
+}
+
+/// The descriptor number the child finds its socket at: a fixed number on macOS,
+/// where the spawn places it there, and the parent's own number on Linux, where the
+/// child keeps it.
+#[cfg(target_os = "linux")]
+pub(super) fn child_descriptor(child_end: &OwnedFd) -> RawFd {
+    child_end.as_raw_fd()
+}
+
+/// Spawns `program` with `args`, the parent's environment plus `env` and
+/// [`FORK_CHILD_FD`], and returns its pid.
+///
+/// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
+/// stdout and stderr, and `child_end` at [`child_descriptor`]. Every other
+/// descriptor stays behind, including one another thread opened without `CLOEXEC`
+/// while this spawn ran. `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT` closes
+/// everything its file actions did not name, and the socket is named by a `dup2` to
+/// [`CHILD_DESCRIPTOR`], which also clears its `CLOEXEC`. The child starts with an
+/// empty signal mask and `SIGPIPE` at its default action, as a `Command` child does.
+///
+/// # Errors
+///
+/// Returns the error a spawn call reported; nothing was started then.
+#[cfg(target_os = "macos")]
+pub(super) fn spawn(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &str)],
+    child_end: &OwnedFd,
+) -> io::Result<u32> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let program = CString::new(program.as_os_str().as_bytes())?;
+    let args = args
+        .iter()
+        .map(|arg| CString::new(arg.as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let descriptor = child_descriptor(child_end).to_string();
+    let environment = environment(env, &descriptor);
+
+    let argv: Vec<*mut libc::c_char> = std::iter::once(&program)
+        .chain(&args)
+        .map(|arg| arg.as_ptr().cast_mut())
+        .chain(std::iter::once(std::ptr::null_mut()))
+        .collect();
+    let envp: Vec<*mut libc::c_char> = environment
+        .iter()
+        .map(|entry| entry.as_ptr().cast_mut())
+        .chain(std::iter::once(std::ptr::null_mut()))
+        .collect();
+
+    let actions = FileActions::for_child(child_end.as_raw_fd())?;
+    let attributes = Attributes::closing_by_default()?;
+    let mut pid: libc::pid_t = 0;
+
+    // SAFETY: every pointer is valid for the call: `program`, `argv` and `envp`
+    // are NUL-terminated strings and NULL-terminated arrays kept alive by the
+    // locals above, and `actions` and `attributes` are initialized and outlive it.
+    let spawned = unsafe {
+        libc::posix_spawn(
+            &raw mut pid,
+            program.as_ptr(),
+            actions.as_ptr(),
+            attributes.as_ptr(),
+            argv.as_ptr(),
+            envp.as_ptr(),
+        )
+    };
+
+    if spawned != 0 {
+        return Err(io::Error::from_raw_os_error(spawned));
+    }
+
+    Ok(pid.unsigned_abs())
+}
+
+/// The parent's environment with `overrides` and `FORK_CHILD_FD=<descriptor>`
+/// set, each a `KEY=VALUE` string. An entry that holds a NUL byte cannot cross an
+/// `execve` and is left out.
+#[cfg(target_os = "macos")]
+fn environment(overrides: &[(&str, &str)], descriptor: &str) -> Vec<std::ffi::CString> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let overrides: Vec<(&str, &str)> = overrides
+        .iter()
+        .copied()
+        .chain(std::iter::once((FORK_CHILD_FD, descriptor)))
+        .collect();
+    let entry = |key: &[u8], value: &[u8]| {
+        let mut entry = Vec::with_capacity(key.len() + 1 + value.len());
+
+        entry.extend_from_slice(key);
+        entry.push(b'=');
+        entry.extend_from_slice(value);
+        entry
+    };
+    let inherited = std::env::vars_os().filter(|(key, _)| {
+        !overrides
+            .iter()
+            .any(|(name, _)| key.as_bytes() == name.as_bytes())
+    });
+
+    inherited
+        .map(|(key, value)| entry(key.as_bytes(), value.as_bytes()))
+        .chain(
+            overrides
+                .iter()
+                .map(|(key, value)| entry(key.as_bytes(), value.as_bytes())),
+        )
+        .filter_map(|entry| std::ffi::CString::new(entry).ok())
+        .collect()
+}
+
+// Not in `libc`: marks `fd` to stay open in a `POSIX_SPAWN_CLOEXEC_DEFAULT`
+// child, as it is in the parent. macOS 10.7 and later.
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn posix_spawn_file_actions_addinherit_np(
+        actions: *mut libc::posix_spawn_file_actions_t,
+        fd: libc::c_int,
+    ) -> libc::c_int;
+}
+
+/// A `posix_spawn_file_actions_t`, destroyed on drop.
+#[cfg(target_os = "macos")]
+struct FileActions(libc::posix_spawn_file_actions_t);
+
+#[cfg(target_os = "macos")]
+impl FileActions {
+    /// stdin from `/dev/null`, stdout and stderr kept when open, and `socket` at
+    /// [`CHILD_DESCRIPTOR`]. The `dup2` runs first, so the socket is in place
+    /// before stdin is opened even when it occupies a standard descriptor number.
+    fn for_child(socket: RawFd) -> io::Result<Self> {
+        let mut actions = Self(std::ptr::null_mut());
+
+        // SAFETY: `actions.0` is a valid out pointer; on success the value is
+        // destroyed by `Drop`, and on failure `Drop` destroys a null value, which
+        // macOS refuses with `EINVAL` and nothing else.
+        check(unsafe { libc::posix_spawn_file_actions_init(&raw mut actions.0) })?;
+
+        if socket == CHILD_DESCRIPTOR {
+            // SAFETY: `actions` is initialized; the call only records an action.
+            check(unsafe {
+                posix_spawn_file_actions_addinherit_np(&raw mut actions.0, CHILD_DESCRIPTOR)
+            })?;
+        } else {
+            // SAFETY: `actions` is initialized; the call only records an action.
+            check(unsafe {
+                libc::posix_spawn_file_actions_adddup2(&raw mut actions.0, socket, CHILD_DESCRIPTOR)
+            })?;
+        }
+
+        // SAFETY: `actions` is initialized and the path is a NUL-terminated
+        // literal; the call copies it.
+        check(unsafe {
+            libc::posix_spawn_file_actions_addopen(
+                &raw mut actions.0,
+                libc::STDIN_FILENO,
+                c"/dev/null".as_ptr(),
+                libc::O_RDONLY,
+                0,
+            )
+        })?;
+
+        for stream in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+            if stream == socket || !is_open(stream) {
+                continue;
+            }
+
+            // SAFETY: `actions` is initialized; the call only records an action.
+            check(unsafe { posix_spawn_file_actions_addinherit_np(&raw mut actions.0, stream) })?;
+        }
+
+        Ok(actions)
+    }
+
+    fn as_ptr(&self) -> *const libc::posix_spawn_file_actions_t {
+        &raw const self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for FileActions {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `posix_spawn_file_actions_init` or is
+        // null, which the call refuses without touching memory.
+        unsafe {
+            libc::posix_spawn_file_actions_destroy(&raw mut self.0);
+        }
+    }
+}
+
+/// A `posix_spawnattr_t`, destroyed on drop.
+#[cfg(target_os = "macos")]
+struct Attributes(libc::posix_spawnattr_t);
+
+#[cfg(target_os = "macos")]
+impl Attributes {
+    /// `POSIX_SPAWN_CLOEXEC_DEFAULT`, an empty signal mask, and `SIGPIPE` reset
+    /// to its default action.
+    fn closing_by_default() -> io::Result<Self> {
+        let mut attributes = Self(std::ptr::null_mut());
+
+        // SAFETY: `attributes.0` is a valid out pointer; `Drop` destroys it.
+        check(unsafe { libc::posix_spawnattr_init(&raw mut attributes.0) })?;
+
+        let flags = libc::POSIX_SPAWN_CLOEXEC_DEFAULT
+            | libc::POSIX_SPAWN_SETSIGMASK
+            | libc::POSIX_SPAWN_SETSIGDEF;
+
+        // SAFETY: an all-zero `sigset_t` is a valid value for `sigemptyset` to fill.
+        let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
+
+        // SAFETY: `signals` is a valid `sigset_t` for both calls, and `attributes`
+        // is initialized; each setter copies what it is given.
+        unsafe {
+            libc::sigemptyset(&raw mut signals);
+            check(libc::posix_spawnattr_setsigmask(
+                &raw mut attributes.0,
+                &raw const signals,
+            ))?;
+            libc::sigaddset(&raw mut signals, libc::SIGPIPE);
+            check(libc::posix_spawnattr_setsigdefault(
+                &raw mut attributes.0,
+                &raw const signals,
+            ))?;
+            check(libc::posix_spawnattr_setflags(
+                &raw mut attributes.0,
+                flags as libc::c_short,
+            ))?;
+        }
+
+        Ok(attributes)
+    }
+
+    fn as_ptr(&self) -> *const libc::posix_spawnattr_t {
+        &raw const self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `posix_spawnattr_init` or is null,
+        // which the call refuses without touching memory.
+        unsafe {
+            libc::posix_spawnattr_destroy(&raw mut self.0);
+        }
+    }
+}
+
+/// A `posix_spawn*` return value as a result: zero, or an errno.
+#[cfg(target_os = "macos")]
+fn check(returned: libc::c_int) -> io::Result<()> {
+    if returned == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(returned))
+    }
+}
+
+/// Whether `fd` is an open descriptor in this process.
+#[cfg(target_os = "macos")]
+fn is_open(fd: RawFd) -> bool {
+    // SAFETY: `F_GETFD` only reads the descriptor's flags.
+    unsafe { libc::fcntl(fd, libc::F_GETFD) >= 0 }
+}
+
+/// Spawns `program` with `args`, the parent's environment plus `env` and
+/// [`FORK_CHILD_FD`], and returns its pid.
+///
+/// The child holds exactly four descriptors: stdin on `/dev/null`, the parent's
+/// stdout and stderr, and `child_end` at its own number. Every other descriptor
+/// stays behind, including one another thread opened without `CLOEXEC` while this
+/// spawn ran: between the fork and the `execve`, the child marks every descriptor
+/// from 3 up `CLOEXEC` and then clears the flag on `child_end` alone.
+///
+/// # Errors
+///
+/// Returns the error the fork, the descriptor marking, or the `execve` reported;
+/// nothing was started then.
+#[cfg(target_os = "linux")]
+pub(super) fn spawn(
+    program: &Path,
+    args: &[&OsStr],
+    env: &[(&str, &str)],
+    child_end: &OwnedFd,
+) -> io::Result<u32> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let socket = child_end.as_raw_fd();
+    let mut command = Command::new(program);
+
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .envs(env.iter().copied())
+        .env(FORK_CHILD_FD, child_descriptor(child_end).to_string());
+
+    // SAFETY: the closure runs in the forked child before `execve`, and makes only
+    // async-signal-safe system calls: it allocates nothing and takes no lock.
+    unsafe {
+        command.pre_exec(move || keep_only(socket));
+    }
+
+    command.spawn().map(|child| child.id())
+}
+
+/// In a forked child: marks every descriptor from 3 up `CLOEXEC`, then clears the
+/// flag on `socket`, so the `execve` that follows keeps the standard streams and
+/// `socket` alone. Async-signal-safe.
+#[cfg(target_os = "linux")]
+fn keep_only(socket: RawFd) -> io::Result<()> {
+    let first: libc::c_uint = 3;
+
+    // SAFETY: `close_range` takes plain integers; with `CLOSE_RANGE_CLOEXEC` it only
+    // sets a flag on each open descriptor in the range.
+    let marked = unsafe {
+        libc::syscall(
+            libc::SYS_close_range,
+            first,
+            libc::c_uint::MAX,
+            libc::CLOSE_RANGE_CLOEXEC,
+        )
+    };
+
+    if marked < 0 {
+        mark_each_cloexec();
+    }
+
+    // SAFETY: `F_SETFD` with 0 only clears `socket`'s `CLOEXEC` flag.
+    if unsafe { libc::fcntl(socket, libc::F_SETFD, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    Ok(())
+}
+
+/// `close_range`'s `CLOEXEC` mode one descriptor at a time, for a kernel older
+/// than 5.11: every open descriptor from 3 below the open-files limit.
+#[cfg(target_os = "linux")]
+fn mark_each_cloexec() {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+
+    // SAFETY: `limit` is a valid out pointer for the call.
+    let ceiling = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
+        limit.rlim_cur.min(1 << 20)
+    } else {
+        1 << 20
+    };
+
+    for fd in 3..ceiling {
+        let Ok(fd) = RawFd::try_from(fd) else {
+            break;
+        };
+
+        // SAFETY: `F_GETFD` and `F_SETFD` only read and set a descriptor's flags;
+        // a closed descriptor fails the first call and is skipped.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+/// Takes ownership of the descriptor the parent named, after checking it is an open
+/// socket.
+pub(super) fn inherited_socket(named: Option<&OsStr>) -> Result<OwnedFd, ChildBootError> {
+    let raw = named
+        .and_then(|value| value.to_str())
+        .and_then(|value| value.parse::<RawFd>().ok())
+        .filter(|fd| *fd > 2)
+        .ok_or_else(|| {
+            ChildBootError::Descriptor(format!("{FORK_CHILD_FD} is not a descriptor"))
+        })?;
+
+    // SAFETY: an all-zero `stat` is a valid value for `fstat` to fill.
+    let mut status: libc::stat = unsafe { std::mem::zeroed() };
+
+    // SAFETY: `fstat` only reads `raw`'s metadata into `status`, a valid out pointer.
+    if unsafe { libc::fstat(raw, &raw mut status) } < 0 {
+        return Err(ChildBootError::Descriptor(
+            io::Error::last_os_error().to_string(),
+        ));
+    }
+
+    if status.st_mode & libc::S_IFMT != libc::S_IFSOCK {
+        return Err(ChildBootError::Descriptor("not a socket".to_string()));
+    }
+
+    // SAFETY: `raw` is an open socket (checked above) and is the one descriptor the
+    // parent passed this process; nothing else in this freshly exec'd process has
+    // claimed it, so this is its only owner.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+/// Reads the preamble off `fd` within [`PREAMBLE_TIMEOUT`].
+///
+/// The wait is a `poll` before each read rather than a socket receive timeout,
+/// because setting a socket option fails once the parent closed its end, and a
+/// child must still read what the parent wrote before closing.
+pub(super) fn consume_preamble(fd: OwnedFd) -> Result<(OwnedFd, Preamble), ChildBootError> {
+    let mut reader = DeadlineReader {
+        fd: &fd,
+        deadline: Instant::now() + PREAMBLE_TIMEOUT,
+    };
+    let preamble = read_preamble(&mut reader).map_err(ChildBootError::Preamble)?;
+
+    Ok((fd, preamble))
+}
+
+/// Reads from a descriptor, failing with `TimedOut` once `deadline` passes.
+struct DeadlineReader<'fd> {
+    fd: &'fd OwnedFd,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+
+            if remaining.is_zero() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+
+            let mut ready = libc::pollfd {
+                fd: self.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let millis =
+                libc::c_int::try_from(remaining.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
+
+            // SAFETY: `ready` is one valid pollfd for the call's duration.
+            let polled = unsafe { libc::poll(&raw mut ready, 1, millis) };
+
+            if polled < 0 {
+                let error = io::Error::last_os_error();
+
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+
+                return Err(error);
+            }
+
+            if polled == 0 {
+                continue;
+            }
+
+            // SAFETY: the descriptor is owned by the caller for this call, and
+            // `buffer` is valid for `buffer.len()` bytes.
+            let read = unsafe {
+                libc::read(
+                    self.fd.as_raw_fd(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                )
+            };
+
+            if read < 0 {
+                let error = io::Error::last_os_error();
+
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+
+                return Err(error);
+            }
+
+            return Ok(read as usize);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+
+    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
+
+    use super::*;
+
+    /// The descriptors above stderr that `pid` holds open.
+    #[cfg(target_os = "macos")]
+    fn open_descriptors(pid: u32) -> Vec<RawFd> {
+        let mut entries = vec![
+            libc::proc_fdinfo {
+                proc_fd: 0,
+                proc_fdtype: 0,
+            };
+            1024
+        ];
+        let capacity = libc::c_int::try_from(entries.len() * size_of::<libc::proc_fdinfo>())
+            .expect("small buffer");
+
+        // SAFETY: `entries` is a writable buffer of `capacity` bytes for the call.
+        let filled = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDLISTFDS,
+                0,
+                entries.as_mut_ptr().cast(),
+                capacity,
+            )
+        };
+
+        assert!(filled > 0, "proc_pidinfo: {}", io::Error::last_os_error());
+
+        entries
+            .iter()
+            .take(filled as usize / size_of::<libc::proc_fdinfo>())
+            .map(|entry| entry.proc_fd)
+            .filter(|fd| *fd > 2)
+            .collect()
+    }
+
+    /// The descriptors above stderr that `pid` holds open.
+    #[cfg(target_os = "linux")]
+    fn open_descriptors(pid: u32) -> Vec<RawFd> {
+        let mut descriptors: Vec<RawFd> = std::fs::read_dir(format!("/proc/{pid}/fd"))
+            .expect("the child's descriptor table")
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .filter(|fd| *fd > 2)
+            .collect();
+
+        descriptors.sort_unstable();
+        descriptors
+    }
+
+    /// Opens sockets without `CLOEXEC` on another thread until `stop` is set,
+    /// keeping the newest 32 open.
+    fn churn(stop: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let mut open = VecDeque::new();
+
+            while !stop.load(Ordering::Relaxed) {
+                // SAFETY: `socket` takes plain integers and returns a new descriptor.
+                let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+
+                if fd >= 0 {
+                    // SAFETY: `fd` was just opened here and is owned by nothing else.
+                    open.push_back(unsafe { OwnedFd::from_raw_fd(fd) });
+                }
+
+                if open.len() > 32 {
+                    open.pop_front();
+                }
+            }
+        })
+    }
+
+    /// A child sees its socket and nothing else above stderr, even while another
+    /// thread opens inheritable sockets during every spawn.
+    #[test]
+    fn a_child_inherits_only_its_socket() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let churning = churn(Arc::clone(&stop));
+        let mut strays = Vec::new();
+
+        for _ in 0..100 {
+            let (_parent_end, child_end) = socketpair(
+                AddressFamily::Unix,
+                SockType::Stream,
+                None,
+                SockFlag::empty(),
+            )
+            .expect("socketpair");
+            let expected = vec![child_descriptor(&child_end)];
+            let pid = spawn(
+                Path::new("/bin/sleep"),
+                &[OsStr::new("30")],
+                &[],
+                &child_end,
+            )
+            .expect("spawn");
+            let open = open_descriptors(pid);
+
+            // SAFETY: `pid` is this test's own child; it is killed and reaped once.
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                libc::waitpid(pid as libc::pid_t, std::ptr::null_mut(), 0);
+            }
+
+            if open != expected {
+                strays.push(open);
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        churning.join().expect("churn thread");
+
+        assert!(
+            strays.is_empty(),
+            "{} of 100 children held more than their socket, first: {:?}",
+            strays.len(),
+            strays.first(),
+        );
+    }
+}

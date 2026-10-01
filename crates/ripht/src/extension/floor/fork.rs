@@ -26,13 +26,11 @@
 use std::env;
 use std::fmt;
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
@@ -41,6 +39,11 @@ use super::mac::{self, FingerprintSecret};
 use super::process;
 use super::reactor;
 use crate::extension::RegisteredExtensions;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+use unix as platform;
 
 /// Set to `1` on a spawned fork child, so its `EngineProcess::enter` boots the
 /// child instead of returning. Stripped from the child's environment at once.
@@ -112,10 +115,11 @@ pub(crate) fn is_fork_child() -> bool {
 /// Refuses `fork_entry_unwired` until `EngineProcess::enter` ran and
 /// `fork_boot_unavailable` until a fork boot is set: an unwired process never
 /// forks. The child is this same executable, so it links the same static PHP and
-/// extensions; its stdin is `/dev/null` and its stdout and stderr are inherited.
-/// The pid is recorded in the children table before it is returned, so
-/// `ripht_process_kill` and `ripht_process_reap` accept it. Dropping the `Child`
-/// neither waits nor kills (std contract); PHP reaps the pid through that table.
+/// extensions. It holds exactly stdin on `/dev/null`, the inherited stdout and
+/// stderr, and its socket: no other descriptor reaches it, even one another thread
+/// opened without `CLOEXEC` during the spawn. The pid is recorded in the children
+/// table before it is returned, so `ripht_process_kill` and `ripht_process_reap`
+/// accept it; PHP reaps it through that table.
 pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     if !ENTRY_WIRED.load(Ordering::Acquire) {
         return Err("fork_entry_unwired".to_string());
@@ -131,11 +135,7 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     reactor::open()?;
     let (handle, child_end) = reactor::spawn_socketpair(&preamble)?;
 
-    let spawned = Command::new(exe)
-        .stdin(Stdio::null())
-        .env(FORK_CHILD_MARKER, "1")
-        .env(FORK_CHILD_FD, child_end.as_raw_fd().to_string())
-        .spawn();
+    let spawned = platform::spawn(&exe, &[], &[(FORK_CHILD_MARKER, "1")], &child_end);
 
     // The parent's copy of the child end closes here on both paths, leaving the
     // child as the only holder: a child that dies before replying reaches the
@@ -143,10 +143,10 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     drop(child_end);
 
     match spawned {
-        Ok(child) => {
-            children::record(child.id());
+        Ok(pid) => {
+            children::record(pid);
 
-            Ok((handle, i64::from(child.id())))
+            Ok((handle, i64::from(pid)))
         }
         Err(error) => {
             let _ = reactor::close(handle);
@@ -338,8 +338,8 @@ fn boot_child(
     named: Option<&std::ffi::OsStr>,
     registered: &'static RegisteredExtensions,
 ) -> Result<i32, ChildBootError> {
-    let fd = inherited_descriptor(named)?;
-    let (fd, preamble) = consume_preamble(fd)?;
+    let socket = platform::inherited_socket(named)?;
+    let (socket, preamble) = platform::consume_preamble(socket)?;
 
     // A child is an engine process of its own: it serves the same endpoints and
     // offload jobs, and may fork again with the same autoload file and key.
@@ -361,120 +361,9 @@ fn boot_child(
     process::ignore_sigpipe();
 
     reactor::open().map_err(ChildBootError::Reactor)?;
-    let handle = reactor::adopt(fd).map_err(ChildBootError::Reactor)?;
+    let handle = reactor::adopt(socket).map_err(ChildBootError::Reactor)?;
 
     Ok(run_boot_php(&preamble.autoload, handle))
-}
-
-/// Takes ownership of the descriptor the parent named, after checking it is an open
-/// socket.
-fn inherited_descriptor(named: Option<&std::ffi::OsStr>) -> Result<OwnedFd, ChildBootError> {
-    let raw = named
-        .and_then(|value| value.to_str())
-        .and_then(|value| value.parse::<RawFd>().ok())
-        .filter(|fd| *fd > 2)
-        .ok_or_else(|| {
-            ChildBootError::Descriptor(format!("{FORK_CHILD_FD} is not a descriptor"))
-        })?;
-
-    // SAFETY: an all-zero `stat` is a valid value for `fstat` to fill.
-    let mut status: libc::stat = unsafe { std::mem::zeroed() };
-
-    // SAFETY: `fstat` only reads `raw`'s metadata into `status`, a valid out pointer.
-    if unsafe { libc::fstat(raw, &raw mut status) } < 0 {
-        return Err(ChildBootError::Descriptor(
-            io::Error::last_os_error().to_string(),
-        ));
-    }
-
-    if status.st_mode & libc::S_IFMT != libc::S_IFSOCK {
-        return Err(ChildBootError::Descriptor("not a socket".to_string()));
-    }
-
-    // SAFETY: `raw` is an open socket (checked above) and is the end the parent
-    // left inheritable for this process alone; nothing else in this freshly exec'd
-    // process has claimed it, so this is its only owner.
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
-}
-
-/// Reads the preamble off `fd` within [`PREAMBLE_TIMEOUT`].
-///
-/// The wait is a `poll` before each read rather than a socket receive timeout,
-/// because setting a socket option fails once the parent closed its end, and a
-/// child must still read what the parent wrote before closing.
-fn consume_preamble(fd: OwnedFd) -> Result<(OwnedFd, Preamble), ChildBootError> {
-    let mut reader = DeadlineReader {
-        fd: &fd,
-        deadline: Instant::now() + PREAMBLE_TIMEOUT,
-    };
-    let preamble = read_preamble(&mut reader).map_err(ChildBootError::Preamble)?;
-
-    Ok((fd, preamble))
-}
-
-/// Reads from a descriptor, failing with `TimedOut` once `deadline` passes.
-struct DeadlineReader<'fd> {
-    fd: &'fd OwnedFd,
-    deadline: Instant,
-}
-
-impl Read for DeadlineReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        loop {
-            let remaining = self.deadline.saturating_duration_since(Instant::now());
-
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-
-            let mut ready = libc::pollfd {
-                fd: self.fd.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let millis =
-                libc::c_int::try_from(remaining.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
-
-            // SAFETY: `ready` is one valid pollfd for the call's duration.
-            let polled = unsafe { libc::poll(&raw mut ready, 1, millis) };
-
-            if polled < 0 {
-                let error = io::Error::last_os_error();
-
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-
-                return Err(error);
-            }
-
-            if polled == 0 {
-                continue;
-            }
-
-            // SAFETY: the descriptor is owned by the caller for this call, and
-            // `buffer` is valid for `buffer.len()` bytes.
-            let read = unsafe {
-                libc::read(
-                    self.fd.as_raw_fd(),
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                )
-            };
-
-            if read < 0 {
-                let error = io::Error::last_os_error();
-
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-
-                return Err(error);
-            }
-
-            return Ok(read as usize);
-        }
-    }
 }
 
 /// Runs the boot PHP and returns the process exit status. PHP output goes straight

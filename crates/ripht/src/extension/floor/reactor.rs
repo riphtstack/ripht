@@ -378,49 +378,38 @@ pub fn write(id: u64, bytes: &[u8]) -> Result<usize, String> {
     })
 }
 
-/// Mints the socketpair for a Rust-owned fork and writes `preamble` into it.
+/// Mints the pair for a Rust-owned fork ([`sys::pair`]) and writes `preamble` into
+/// it.
 ///
-/// The PARENT end is made `CLOEXEC` so it never leaks into the spawned child, has
-/// `preamble` written to it, and only then is registered in the reactor as an opaque
-/// handle for PHP. Anything PHP later writes therefore follows the preamble in the
-/// stream. The CHILD end is returned as an `OwnedFd` deliberately left inheritable
-/// (no `CLOEXEC`) so it survives the child's `execve`. The caller names its fd
-/// number to the child and drops its own copy right after the spawn, leaving the
-/// child as the only holder, so a child that dies before replying reaches the
-/// parent as EOF.
+/// Neither end is inheritable, so neither leaks into a process anything else in
+/// this host spawns; the fork's spawn hands the CHILD end to its child alone. The
+/// PARENT end has `preamble` written to it and only then is registered in the
+/// reactor as an opaque handle for PHP, so anything PHP later writes follows the
+/// preamble in the stream. The caller drops its copy of the child end right after
+/// the spawn, leaving the child as the only holder, so a child that dies before
+/// replying reaches the parent's read as EOF (Unix) or a reset (Windows), never a
+/// hang.
 ///
 /// Both ends are blocking. The preamble is bounded well below a socket's send
 /// buffer, so the write completes without a reader.
 ///
 /// # Errors
 ///
-/// Returns a reason when the socketpair, the `CLOEXEC` change, or the preamble
-/// write fails; nothing is registered then.
+/// Returns a reason when the pair or the preamble write fails; nothing is
+/// registered then.
 #[cfg(unix)]
-pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, OwnedFd), String> {
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
+pub fn spawn_socketpair(preamble: &[u8]) -> Result<(u64, Owned), String> {
+    let (parent_end, child_end) = sys::pair("spawn_socketpair", false)?;
+    let mut unwritten = preamble;
 
-    use nix::sys::socket::{AddressFamily, SockFlag, SockType, socketpair};
-
-    let (parent_end, child_end) = socketpair(
-        AddressFamily::Unix,
-        SockType::Stream,
-        None,
-        SockFlag::empty(),
-    )
-    .map_err(|error| format!("spawn_socketpair: {error}"))?;
-    set_cloexec(&parent_end)?;
-    suppress_sigpipe(&parent_end);
-    suppress_sigpipe(&child_end);
-
-    let mut parent_stream = UnixStream::from(parent_end);
-
-    parent_stream
-        .write_all(preamble)
-        .map_err(|error| format!("fork_preamble: {error}"))?;
-
-    let parent_end = OwnedFd::from(parent_stream);
+    while !unwritten.is_empty() {
+        match sys::send(&parent_end, unwritten, false) {
+            Ok(0) => return Err("fork_preamble: write returned zero".to_string()),
+            Ok(written) => unwritten = &unwritten[written..],
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(format!("fork_preamble: {error}")),
+        }
+    }
 
     let id = with_reactor(|reactor| {
         let id = reactor.next;
@@ -456,7 +445,7 @@ pub fn duplex_pair() -> Result<(u64, DuplexSocket), String> {
 /// Adopts the socketpair end a fork child inherited across its `execve` and returns
 /// its opaque handle, so the child's PHP reads the init frame and writes its reply
 /// through the same `ripht_fd_*` surface every other handle uses. The end is made
-/// `CLOEXEC` here, so a process this child spawns in turn never inherits it. Called
+/// `CLOEXEC` here, so no process this child spawns in turn inherits it. Called
 /// once, on the carrier thread, after the child consumed its preamble.
 ///
 /// # Errors
