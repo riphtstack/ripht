@@ -131,6 +131,16 @@ $cases = [
             $check(is_float($r['seconds'] ?? null) && $r['seconds'] < 10.0, "{$name}: it fails promptly, not by a timeout");
         },
     ],
+    'capture_sessions_keep_no_php_heap' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            $grew = $r['grew'] ?? null;
+            $check(is_int($grew) && $grew <= 64 * 1024, 'capture_sessions_keep_no_php_heap: 1000 closed sessions grow the heap by at most 64 KiB (' . json_encode($grew) . ' bytes)');
+        },
+    ],
     'off_tty_refusal' => [
         'pty' => false,
         'alt' => false,
