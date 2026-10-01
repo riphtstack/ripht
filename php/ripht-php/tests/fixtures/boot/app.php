@@ -8,6 +8,7 @@ use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\AppEnv;
 use Ripht\Fixtures\Boom;
 use Ripht\Fixtures\Doubler;
+use Ripht\Fixtures\MarksShutdown;
 use Ripht\Fixtures\Multiplier;
 use Ripht\Fixtures\NeedsDoubler;
 use Ripht\Fixtures\NeedsMultiplier;
@@ -34,6 +35,7 @@ $registry->declare(ReadsNote::class);
 $registry->declare(Note::class);
 $registry->declare(SlowPidWriter::class);
 $registry->declare(ReportsProbe::class);
+$registry->declare(MarksShutdown::class);
 
 return new App(
     registry: $registry,

@@ -478,6 +478,8 @@ pub enum NativeType {
     Array = ffi::IS_ARRAY,
     /// `object`.
     Object = ffi::IS_OBJECT,
+    /// `never`: a return type only, for a function that does not return.
+    Never = 17,
 }
 
 /// The engine's packed type descriptor inside an [`ArgInfo`] row. Built by

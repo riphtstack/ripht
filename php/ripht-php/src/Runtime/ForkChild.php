@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Runtime;
 
 use Ripht\Contract\Context as ContextContract;
+use Ripht\Native\Forking;
 use Ripht\Outcome\HostFault;
 use Ripht\Outcome\Refused;
 
@@ -27,8 +28,8 @@ final class ForkChild
 {
     /**
      * Boot the child: run the far unit, reply, and hard-exit. Returns an exit code
-     * only on the paths that cannot reply (no handle) — the normal path SIGKILLs
-     * after flushing, never reaching a `return`.
+     * only on the paths that cannot reply (no handle) — the normal path ends the
+     * process after flushing, never reaching a `return`.
      */
     public static function main(): int
     {
@@ -52,9 +53,7 @@ final class ForkChild
          * The reply is flushed to the socket; hard-exit BEFORE any PHP shutdown so the
          * fresh child never runs engine teardown.
          */
-        posix_kill(posix_getpid() ?: 0, SIGKILL);
-
-        return 0;
+        new Forking()->hardExit();
     }
 
     /**

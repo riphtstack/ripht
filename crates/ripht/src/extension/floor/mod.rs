@@ -1,4 +1,4 @@
-//! The PHP-runtime floor: the 25 `ripht_*` natives a PHP runtime library runs on.
+//! The PHP-runtime floor: the 28 `ripht_*` natives a PHP runtime library runs on.
 //!
 //! [`RuntimeFloorExtension`] registers them through the ordinary extension
 //! registry, as [`Capability::PhpNative`] functions, so a binary opts in by adding
@@ -6,7 +6,7 @@
 //! fingerprint covers it like any other native extension.
 //!
 //! ```text
-//! natives    the 25 registered functions and their arginfo
+//! natives    the 28 registered functions and their arginfo
 //! reactor    process-global fd reactor behind opaque integer handles
 //! protocol   the versioned values the natives answer with
 //! mac        operation fingerprint over an installed secret
@@ -15,6 +15,7 @@
 //! memory     process resident set size and its peak
 //! offload    runs a registered offload job on the floor's thread pool
 //! fork       ripht_process_run's spawn and the child's boot
+//! children   the spawned children's table: kill, reap, hard exit
 //! signals    SIGINT/SIGTERM handler, watcher, forced exit, "signals" endpoint
 //! process    EngineProcess: the entry that wires all of the above
 //! sys        the platform seam every socket and descriptor call goes through
@@ -26,10 +27,11 @@
 //! no panic unwinds into PHP.
 //!
 //! `fork` and `signals` exist on Unix only, where the process-event layer they
-//! build on exists. Elsewhere the same 25 natives register, and
-//! `ripht_process_run` and the six `ripht_reactor_*` natives refuse
-//! `unsupported_platform`.
+//! build on exists. Elsewhere the same 28 natives register, and
+//! `ripht_process_run`, `ripht_process_kill`, `ripht_process_reap`, and the six
+//! `ripht_reactor_*` natives refuse `unsupported_platform`.
 
+mod children;
 mod duplex;
 mod endpoint;
 #[cfg(unix)]
@@ -88,7 +90,7 @@ fn installed() -> Option<&'static RegisteredExtensions> {
 ///
 /// Add it to an [`ExtensionSet`](crate::extension::ExtensionSet) in the process
 /// that runs PHP. Nothing registers it implicitly. It declares
-/// [`Capability::PhpNative`] and is named `ripht-runtime-floor`, version `1.0.0`.
+/// [`Capability::PhpNative`] and is named `ripht-runtime-floor`, version `1.1.0`.
 ///
 /// ```text
 /// ripht_fd_*            opaque-handle fd reactor: open, socketpair, arm,
@@ -99,6 +101,10 @@ fn installed() -> Option<&'static RegisteredExtensions> {
 ///                       consume_work, close
 /// ripht_net_connect*    non-blocking outbound TCP connect
 /// ripht_process_run     Rust-owned fork of a PHP child
+/// ripht_process_kill    SIGKILL to a live spawned child
+/// ripht_process_reap    wait for a spawned child and reap it
+/// ripht_process_hard_exit
+///                       end this process without teardown
 /// ripht_duplex_open     a registered duplex endpoint as a handle
 /// ripht_fingerprint_*   mint and verify an operation fingerprint
 /// ripht_process_memory  process resident set size and its peak
@@ -111,7 +117,7 @@ impl EngineExtension for RuntimeFloorExtension {
     fn descriptor(&self) -> ExtensionDescriptor {
         ExtensionDescriptor::new(
             ExtensionName::new("ripht-runtime-floor").expect("the extension name is valid"),
-            ExtensionVersion::new(1, 0, 0),
+            ExtensionVersion::new(1, 1, 0),
         )
         .declares(Capability::PhpNative)
     }
@@ -134,6 +140,40 @@ pub(crate) fn process_run() -> Result<(u64, i64), String> {
 #[cfg(windows)]
 pub(crate) fn process_run() -> Result<(u64, i64), String> {
     Err(protocol::UNSUPPORTED_PLATFORM.to_string())
+}
+
+/// Sends `SIGKILL` to the live spawned child `pid` behind `ripht_process_kill`.
+/// A pid already reaped here is answered without a signal; any other pid is
+/// refused `unknown_process`.
+#[cfg(unix)]
+pub(crate) fn process_kill(pid: i64) -> Result<(), String> {
+    children::kill(pid).map(drop)
+}
+
+/// Refuses `ripht_process_kill` with `unsupported_platform` until the Windows
+/// spawn records its children.
+#[cfg(windows)]
+pub(crate) fn process_kill(_pid: i64) -> Result<(), String> {
+    Err(protocol::UNSUPPORTED_PLATFORM.to_string())
+}
+
+/// Waits for the spawned child `pid` and reaps it behind `ripht_process_reap`,
+/// returning its exit status or signal, or neither when it was reaped before.
+#[cfg(unix)]
+pub(crate) fn process_reap(pid: i64) -> Result<children::Exit, String> {
+    children::reap(pid)
+}
+
+/// Refuses `ripht_process_reap` with `unsupported_platform` until the Windows
+/// spawn records its children.
+#[cfg(windows)]
+pub(crate) fn process_reap(_pid: i64) -> Result<children::Exit, String> {
+    Err(protocol::UNSUPPORTED_PLATFORM.to_string())
+}
+
+/// Ends this process behind `ripht_process_hard_exit`, without engine teardown.
+pub(crate) fn process_hard_exit() -> ! {
+    children::hard_exit()
 }
 
 /// Opens the registered duplex endpoint `endpoint` behind `ripht_duplex_open`,

@@ -559,8 +559,10 @@ final class Context implements ContextContract
 
         $started = $scheduler->now();
 
+        $forking = new Forking();
+
         try {
-            $spawn = new Forking()->run();
+            $spawn = $forking->run();
         } catch (ReactorFault $fault) {
             return new HostFault('spawn_failed: ' . $fault->getMessage(), $workWire['id'], $started, $scheduler->now());
         }
@@ -579,14 +581,17 @@ final class Context implements ContextContract
              * child replied: kill it, reap it, and close the handle before the throw
              * unwinds — no leaked fd, no zombie, no child left running.
              */
-            posix_kill($pid, SIGKILL);
-            pcntl_waitpid($pid, $status);
-            $scheduler->closeHandle($handle);
+            try {
+                $forking->kill($pid);
+                $forking->reap($pid);
+            } finally {
+                $scheduler->closeHandle($handle);
+            }
 
             throw $error;
         }
         $scheduler->closeHandle($handle);
-        pcntl_waitpid($pid, $status);
+        $forking->reap($pid);
 
         if ($reply === null) {
             /** Socket EOF without a complete frame: the child died before replying. */

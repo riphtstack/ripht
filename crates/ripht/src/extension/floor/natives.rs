@@ -1,5 +1,5 @@
-//! The `ripht_*` native functions the runtime floor registers — 25 in all, across
-//! ten families:
+//! The `ripht_*` native functions the runtime floor registers — 28 in all, across
+//! eleven families:
 //!
 //! - **fd reactor** (`ripht_fd_*`): the floor's readiness reactor over opaque
 //!   integer handles ([`super::reactor`]).
@@ -24,6 +24,11 @@
 //!   sibling over an inherited socketpair, returning `{ok, handle, pid}` — PHP writes
 //!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
 //!   Until the engine entry wires the fork it refuses `fork_entry_unwired`.
+//! - **spawned children** (`ripht_process_kill`, `ripht_process_reap`,
+//!   `ripht_process_hard_exit`): `SIGKILL` to and a reap of exactly one child
+//!   `ripht_process_run` spawned, refusing `unknown_process` for any other pid, and
+//!   a self-kill that ends the process without engine teardown
+//!   ([`super::children`]).
 //! - **duplex** (`ripht_duplex_open`): opens a persistent bidirectional channel to a
 //!   NAMED Rust endpoint over one reactor handle, minting a socketpair and handing one
 //!   end to the endpoint's handler thread ([`super::duplex`]). The endpoint registry is
@@ -63,6 +68,7 @@ use ripht_php_sapi::native::{
     self, ArgInfo, Call, Function, Handler, NativeType, PhpValue, ReturnValue,
 };
 
+use super::children::Exit;
 use super::mac::{self, VerifyOutcome};
 use super::memory;
 use super::offload;
@@ -73,7 +79,7 @@ use super::sys::{self, Owned};
 /// The functions the floor registers, in CONTRACT.md order. All data is
 /// `'static`, as PHP retains the name and arginfo pointers for the life of the
 /// process.
-pub static FUNCTIONS: [Function; 25] = [
+pub static FUNCTIONS: [Function; 28] = [
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family below ---
     native(c"ripht_fd_open", zif_fd_open, &FD_NOARG),
@@ -129,6 +135,23 @@ pub static FUNCTIONS: [Function; 25] = [
     // --- Rust-owned forking: spawn a fresh sibling, hand PHP the parent-end
     //     handle + child pid; PHP owns the init frame, park, reply, and reap ---
     native(c"ripht_process_run", zif_process_run, &PROCESS_RUN_ARGINFO),
+    // --- spawned children: kill and reap exactly one pid ripht_process_run
+    //     spawned, and end this process without teardown ---
+    native(
+        c"ripht_process_kill",
+        zif_process_kill,
+        &PROCESS_PID_ARGINFO,
+    ),
+    native(
+        c"ripht_process_reap",
+        zif_process_reap,
+        &PROCESS_PID_ARGINFO,
+    ),
+    native(
+        c"ripht_process_hard_exit",
+        zif_process_hard_exit,
+        &PROCESS_HARD_EXIT_ARGINFO,
+    ),
     // --- duplex: open a persistent bidirectional channel to a NAMED Rust endpoint
     //     over one reactor handle; the endpoint registry is generic (name → handler,
     //     OPAQUE frame bytes) ---
@@ -237,6 +260,15 @@ static NET_CONNECT_RESULT_ARGINFO: [ArgInfo; 2] = [
 // --- Rust-owned forking arginfo (no args: PHP builds the init frame and writes
 //     it over the returned handle) ---
 static PROCESS_RUN_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Array, 0)];
+
+// --- spawned-children arginfo (one required child pid; hard exit takes none and
+//     never returns) ---
+static PROCESS_PID_ARGINFO: [ArgInfo; 2] = [
+    ArgInfo::return_type(NativeType::Array, 1),
+    ArgInfo::required(c"pid".as_ptr(), NativeType::Int),
+];
+
+static PROCESS_HARD_EXIT_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::Never, 0)];
 
 // --- duplex-open arginfo (one required endpoint name) ---
 static DUPLEX_OPEN_ARGINFO: [ArgInfo; 2] = [
@@ -935,6 +967,83 @@ unsafe extern "C" fn zif_process_run(execute_data: *mut c_void, return_value: *m
     };
 }
 
+/// `ripht_process_kill(int $pid): array` → `{ok: true}` or a refusal.
+///
+/// Sends `SIGKILL` to exactly `$pid` when it is a child `ripht_process_run`
+/// spawned and this process has not reaped. A pid reaped here is answered
+/// `{ok: true}` without a signal, since the pid may now belong to another
+/// process. Any other pid is refused `unknown_process`, and
+/// `unsupported_platform` where there is no fork child.
+unsafe extern "C" fn zif_process_kill(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let pid = call.arg_value(1)?.int()?;
+
+                Ok(match super::process_kill(pid) {
+                    Ok(()) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_process_reap(int $pid): array` → `{ok: true, exit: int}`,
+/// `{ok: true, signal: int}`, `{ok: true}`, or a refusal.
+///
+/// Blocks until exactly `$pid`, a child `ripht_process_run` spawned, has ended,
+/// then reaps it and reports its exit status or the signal that ended it. A child
+/// reaped before (here, or by a reaper outside the floor) is `{ok: true}`. Any
+/// other pid is refused `unknown_process` without a wait, and
+/// `unsupported_platform` where there is no fork child.
+unsafe extern "C" fn zif_process_reap(execute_data: *mut c_void, return_value: *mut ReturnValue) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |call| {
+                let pid = call.arg_value(1)?.int()?;
+
+                Ok(match super::process_reap(pid) {
+                    Ok(Exit::Exited(status)) => {
+                        protocol::ok_value([("exit", PhpValue::from(i64::from(status)))])
+                    }
+                    Ok(Exit::Signaled(signal)) => {
+                        protocol::ok_value([("signal", PhpValue::from(i64::from(signal)))])
+                    }
+                    Ok(Exit::Unobserved) => protocol::ok_value([]),
+                    Err(reason) => protocol::refused_value(&reason),
+                })
+            },
+        )
+    };
+}
+
+/// `ripht_process_hard_exit(): never` ends this process at once: `SIGKILL` to
+/// itself on Unix, `TerminateProcess` on itself on Windows. No engine teardown,
+/// shutdown function, destructor, or exit handler runs.
+unsafe extern "C" fn zif_process_hard_exit(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+) {
+    // SAFETY: PHP supplies both pointers for this active native invocation.
+    let _ = unsafe {
+        native::invoke(
+            execute_data,
+            return_value,
+            protocol::refused_value("internal_error"),
+            |_call| super::process_hard_exit(),
+        )
+    };
+}
+
 /// `ripht_duplex_open(string $endpoint): array` → `{ok: true, handle: int}` or a
 /// refusal VALUE (`unknown_endpoint`, or a socketpair reason).
 ///
@@ -1243,7 +1352,7 @@ mod tests {
     }
 
     /// CONTRACT.md's native set, transcribed in the order it lists them.
-    const CONTRACT_ORDER: [&str; 25] = [
+    const CONTRACT_ORDER: [&str; 28] = [
         "ripht_fd_open",
         "ripht_fd_socketpair",
         "ripht_fd_arm",
@@ -1264,6 +1373,9 @@ mod tests {
         "ripht_net_connect",
         "ripht_net_connect_result",
         "ripht_process_run",
+        "ripht_process_kill",
+        "ripht_process_reap",
+        "ripht_process_hard_exit",
         "ripht_duplex_open",
         "ripht_fingerprint_mint",
         "ripht_fingerprint_verify",

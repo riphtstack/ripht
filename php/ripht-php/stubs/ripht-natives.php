@@ -68,6 +68,27 @@ function ripht_net_connect_result(int $handle): array {}
 function ripht_process_run(): array {}
 
 /**
+ * SIGKILL exactly `$pid`, a child `ripht_process_run` spawned and this process has not
+ * reaped. A pid reaped here answers `{ok: true}` and is not signaled; any other pid is
+ * refused `unknown_process`.
+ *
+ * @return array{ok: true}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_process_kill(int $pid): array {}
+
+/**
+ * Wait for exactly `$pid`, a child `ripht_process_run` spawned, and reap it: `exit` when
+ * it exited, `signal` when a signal ended it, neither when it was reaped before. Any other
+ * pid is refused `unknown_process` without a wait.
+ *
+ * @return array{ok: true, exit?: int, signal?: int}|array{protocol: int, kind: string, reason: string}
+ */
+function ripht_process_reap(int $pid): array {}
+
+/** End this process at once: SIGKILL to itself, with no PHP shutdown or engine teardown. */
+function ripht_process_hard_exit(): never {}
+
+/**
  * Duplex: open a persistent bidirectional channel to a NAMED Rust endpoint, minting
  * a socketpair and handing one end to the endpoint's handler thread; returns the opaque
  * reactor handle for the PHP end (`ripht_fd_arm`/`poll`/`read`/`write`/`close` all apply).

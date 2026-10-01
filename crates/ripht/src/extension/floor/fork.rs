@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 
 use ripht_php_sapi::{CliRequest, RiphtSapi, SapiConfig};
 
+use super::children;
 use super::mac::{self, FingerprintSecret};
 use super::process;
 use super::reactor;
@@ -112,7 +113,9 @@ pub(crate) fn is_fork_child() -> bool {
 /// `fork_boot_unavailable` until a fork boot is set: an unwired process never
 /// forks. The child is this same executable, so it links the same static PHP and
 /// extensions; its stdin is `/dev/null` and its stdout and stderr are inherited.
-/// Dropping the `Child` neither waits nor kills (std contract); PHP reaps the pid.
+/// The pid is recorded in the children table before it is returned, so
+/// `ripht_process_kill` and `ripht_process_reap` accept it. Dropping the `Child`
+/// neither waits nor kills (std contract); PHP reaps the pid through that table.
 pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     if !ENTRY_WIRED.load(Ordering::Acquire) {
         return Err("fork_entry_unwired".to_string());
@@ -140,7 +143,11 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     drop(child_end);
 
     match spawned {
-        Ok(child) => Ok((handle, i64::from(child.id()))),
+        Ok(child) => {
+            children::record(child.id());
+
+            Ok((handle, i64::from(child.id())))
+        }
         Err(error) => {
             let _ = reactor::close(handle);
 

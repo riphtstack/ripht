@@ -49,6 +49,9 @@ $contract = [
     'ripht_reactor_consume_work' => [2, ['waiter' => false, 'token' => false]],
     'ripht_reactor_close' => [1, ['handle' => false]],
     'ripht_process_run' => [0, []],
+    'ripht_process_kill' => [1, ['pid' => false]],
+    'ripht_process_reap' => [1, ['pid' => false]],
+    'ripht_process_hard_exit' => [0, []],
     'ripht_duplex_open' => [1, ['endpoint' => false]],
     'ripht_fingerprint_mint' => [1, ['canonical_body' => false]],
     'ripht_fingerprint_verify' => [2, ['canonical_body' => false, 'fp' => false]],
@@ -56,7 +59,7 @@ $contract = [
     'ripht_offload_call' => [2, ['job' => false, 'input' => false]],
 ];
 
-$assert(count($contract) === 25, 'the contract table lists all 25 natives');
+$assert(count($contract) === 28, 'the contract table lists all 28 natives');
 
 foreach ($contract as $name => [$required, $params]) {
     if (!function_exists($name)) {

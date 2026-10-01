@@ -83,6 +83,7 @@ $Deferred = @{
     'tests\endpoint_registry'       = 'runs under the test host, and its fork-child case opens echo inside runProcess'
     'tests\io_robustness'           = $process
     'tests\runprocess'              = $process
+    'tests\process_natives'         = $process
     'tests\secret_out_of_band'      = $process
     'tests\supervision_edges'       = $process
     'tests\transport'               = $process
