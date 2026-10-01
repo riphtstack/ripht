@@ -13,7 +13,9 @@
 //! static ALLOCATOR: CountingAllocator<System> = CountingAllocator::new(System);
 //!
 //! fn main() {
+//!     let args: Vec<String> = std::env::args().collect();
 //!     let rust_heap = counters().expect("the wrapper is installed");
+//!     assert!(rust_heap.live_allocations >= args.len());
 //!     assert!(rust_heap.total_allocated >= rust_heap.live_bytes as u64);
 //! }
 //! ```
@@ -42,10 +44,12 @@
 //! never below zero, and `total_allocated` never below `live_bytes`.
 //!
 //! The counters are readable once the wrapper has served its first allocation, which
-//! [`counters`] detects as a nonzero `total_allocated`. The Rust runtime allocates
-//! while it starts the main thread, before `main` runs, so a binary that installs the
-//! wrapper reads `Some` from the first statement of `main`
-//! (`tests/alloc_counters_installed.rs`). A process without the wrapper reads `None`.
+//! [`counters`] detects as a nonzero `total_allocated`. On Linux and macOS the Rust
+//! runtime allocates while it starts the main thread, before `main` runs, so a binary
+//! that installs the wrapper reads `Some` from the first statement of `main`. Windows
+//! starts the main thread without allocating, so there the first reading is `Some`
+//! once anything has allocated (`tests/alloc_counters_installed.rs`). A process
+//! without the wrapper reads `None`.
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::cell::Cell;

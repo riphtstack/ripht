@@ -700,8 +700,9 @@ Proven by the `memory` stage, the `floor/memory.rs` and `crates/ripht/src/alloc.
   A read sums the shards without a lock. The loads are separate, so a reading taken while other threads
   allocate may pair one update with the state before another; the sums are clamped so the live figures are
   never below zero and `rust_allocated_total` is never below `rust_used`. The counters become readable
-  at the wrapper's first allocation, which the Rust runtime makes before `main`, so a host that installs
-  the wrapper never answers without them. PHP's Zend heap and C libraries' direct `malloc` calls stay
+  at the wrapper's first allocation, which the Rust runtime makes before `main` on Linux and macOS and
+  the host makes before the engine starts on Windows, so a host that installs the wrapper never answers
+  without them. PHP's Zend heap and C libraries' direct `malloc` calls stay
   outside the counters; `rss` covers them.
 - The resident size covers the Zend heap, the Rust host, loaded libraries, and thread stacks. The heap
   alone is PHP's own `memory_get_usage()` family, which `Ripht\Memory::snapshot()` reads beside this

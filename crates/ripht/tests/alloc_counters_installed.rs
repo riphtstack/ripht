@@ -1,6 +1,8 @@
 //! A binary that installs `CountingAllocator` reads `Some` counters from the first
-//! statement of `main`: the Rust runtime allocates before `main` runs, and that first
-//! counted allocation is what makes the counters readable.
+//! statement of `main` on Linux and macOS: the Rust runtime allocates before `main`
+//! runs, and that first counted allocation is what makes the counters readable.
+//! Windows starts the main thread without allocating, so there `main` allocates once
+//! and holds it before the first reading.
 //!
 //! This target runs without the libtest harness so its `main` is the program's `main`;
 //! a harness test body runs only after the harness has allocated, which would prove nothing.
@@ -68,6 +70,8 @@ unsafe impl GlobalAlloc for Reentry {
 }
 
 fn main() {
+    #[cfg(windows)]
+    let _first = black_box(Box::new(0_u8));
     let at_entry = counters();
 
     let at_entry = at_entry.expect("counters are readable from the first statement of main");
