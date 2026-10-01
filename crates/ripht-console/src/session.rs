@@ -34,7 +34,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -55,6 +54,8 @@ use crate::human;
 use crate::terminal::Viewport;
 use crate::theme::Brand;
 use crate::wire;
+
+mod wait;
 
 /// The session frame version, shared with the render wire's `v`.
 pub const VERSION: u64 = wire::VERSION;
@@ -80,14 +81,17 @@ const INBOUND_CAPACITY: usize = 8;
 /// session.
 const OUTBOUND_CAPACITY: usize = 1024;
 
-/// The socket send timeout: how often a writer blocked on a peer that is not reading wakes to check
-/// whether the session is closing.
+/// How long the writer waits on a peer that is not reading before it checks whether the session is
+/// closing. On Unix it is the socket send timeout; on Windows it bounds a `WSAPoll` for writability
+/// (see [`wait`]).
 const WRITE_TICK: Duration = Duration::from_millis(100);
 
-/// The socket receive timeout: how often the reader, blocked on a quiet socket, reads it again. On macOS
-/// a thread blocked in `recv` on a Unix stream socket can miss the wakeup for the peer's half-close when
-/// it lands just after the peer's last bytes, and then sleeps with EOF already readable. A fresh read
-/// returns that EOF at once, so this bounds how late the reader sees PHP's `finish`.
+/// How long the reader waits on a quiet socket before it reads it again. On Unix it is the socket
+/// receive timeout: on macOS a thread blocked in `recv` on a Unix stream socket can miss the wakeup for
+/// the peer's half-close when it lands just after the peer's last bytes, and then sleeps with EOF
+/// already readable. A fresh read returns that EOF at once, so this bounds how late the reader sees
+/// PHP's `finish`. On Windows it bounds a `WSAPoll` for readability, which reports a half-close on its
+/// own; there the tick only bounds how long the reader goes between reads.
 const READ_TICK: Duration = Duration::from_millis(50);
 
 /// How long the whole closing drain — whatever is still queued, then the refusal — may take once the
@@ -218,9 +222,15 @@ pub trait SessionTerminal {
     fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, String>;
 }
 
-/// The socket a session is served over: the blocking std stream a duplex endpoint's socket converts
-/// into.
-pub type SessionSocket = UnixStream;
+/// The socket a session is served over: the std stream a duplex endpoint's socket converts into, a Unix
+/// stream socket on Unix.
+#[cfg(unix)]
+pub type SessionSocket = std::os::unix::net::UnixStream;
+
+/// The socket a session is served over: the std stream a duplex endpoint's socket converts into, one
+/// end of the loopback TCP pair on Windows.
+#[cfg(windows)]
+pub type SessionSocket = std::net::TcpStream;
 
 /// The duplex endpoint handler: serves one console session on the real terminal over `socket`.
 ///
@@ -241,11 +251,9 @@ pub fn console_session(socket: SessionSocket) {
 /// stream, or a PHP that stopped reading.
 pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result<(), Refusal> {
     let broken = |error: io::Error| Refusal::new(RefusalCode::StreamCorrupt, error.to_string());
-    socket.set_nonblocking(false).map_err(broken)?;
-    socket.set_write_timeout(Some(WRITE_TICK)).map_err(broken)?;
-    socket.set_read_timeout(Some(READ_TICK)).map_err(broken)?;
-    let reader = socket.try_clone().map_err(broken)?;
-    let writer = socket.try_clone().map_err(broken)?;
+    wait::prepare(&socket).map_err(broken)?;
+    let reader = thread_socket(&socket).map_err(broken)?;
+    let writer = thread_socket(&socket).map_err(broken)?;
 
     let (frames, queue) = mpsc::sync_channel(INBOUND_CAPACITY);
     let outbox = Arc::new(Outbox::default());
@@ -280,6 +288,15 @@ pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result
     hangup.finish();
 
     outcome
+}
+
+/// A clone of the session's socket for its reader or writer thread, set up to wait the same way as the
+/// original. On Windows a clone is a separate socket handle with its own blocking mode.
+fn thread_socket(socket: &SessionSocket) -> io::Result<SessionSocket> {
+    let clone = socket.try_clone()?;
+    wait::prepare(&clone)?;
+
+    Ok(clone)
 }
 
 /// The session body: config, ready, then draw and forward until PHP closes.
@@ -530,13 +547,13 @@ impl Outbox {
 /// Ends the session's socket and threads when dropped: starts the closing drain, waits for the writer,
 /// shuts the socket down, waits for the reader.
 ///
-/// Shutting down both directions is what wakes a reader blocked in `read` and what PHP observes as the
-/// close; dropping this end's descriptors alone would not, because the threads hold clones. While
+/// Shutting down both directions is what wakes a reader waiting on the socket and what PHP observes as
+/// the close; dropping this end's handles alone would not, because the threads hold clones. While
 /// unwinding the joins are skipped — the writer still exits within one [`WRITE_TICK`], because its
-/// next write fails on the shut-down socket. That failure is an `EPIPE` error, not a fatal `SIGPIPE`,
-/// because a Rust host ignores `SIGPIPE` from startup.
+/// next write fails on the shut-down socket. On Unix that failure is an `EPIPE` error, not a fatal
+/// `SIGPIPE`, because a Rust host ignores `SIGPIPE` from startup.
 struct Hangup {
-    socket: UnixStream,
+    socket: SessionSocket,
     outbox: Arc<Outbox>,
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
@@ -566,21 +583,22 @@ impl Drop for Hangup {
 }
 
 /// The writer thread: queued frames onto the socket until the closing drain ends.
-fn write_frames(mut socket: UnixStream, outbox: &Outbox) {
+fn write_frames(mut socket: SessionSocket, outbox: &Outbox) {
     while let Some(frame) = outbox.next() {
-        if write_resuming(&mut socket, &frame, || outbox.expired()).is_err() {
+        if write_resuming(&mut socket, &frame, || outbox.expired(), wait::idle_write).is_err() {
             return;
         }
     }
 }
 
-/// Writes all of `frame`. A write the send timeout interrupts resumes from the byte it reached — never
-/// from the start, which would corrupt the length-delimited stream — until `give_up` says the drain is
-/// over.
+/// Writes all of `frame`. A write that takes nothing — a send timeout on Unix, `WouldBlock` on Windows —
+/// waits with `idle` and resumes from the byte it reached, never from the start, which would corrupt
+/// the length-delimited stream, until `give_up` says the drain is over.
 fn write_resuming<W: Write>(
     writer: &mut W,
     frame: &[u8],
     give_up: impl Fn() -> bool,
+    idle: impl Fn(&W),
 ) -> io::Result<()> {
     let mut offset = 0;
 
@@ -599,6 +617,7 @@ fn write_resuming<W: Write>(
                 if give_up() {
                     return Err(error);
                 }
+                idle(&*writer);
             }
             Err(error) => return Err(error),
         }
@@ -609,9 +628,9 @@ fn write_resuming<W: Write>(
 
 /// The reader thread: frames off the socket into the queue until EOF, a fault, or the terminal thread
 /// stops listening.
-fn read_frames(mut socket: UnixStream, frames: &SyncSender<Inbound>) {
+fn read_frames(mut socket: SessionSocket, frames: &SyncSender<Inbound>) {
     loop {
-        let inbound = match read_frame(&mut socket) {
+        let inbound = match read_frame(&mut socket, &wait::idle_read) {
             Ok(Some(body)) => Inbound::Frame(body),
             Ok(None) => return,
             Err(error) => Inbound::Fault(error.to_string()),
@@ -624,10 +643,11 @@ fn read_frames(mut socket: UnixStream, frames: &SyncSender<Inbound>) {
     }
 }
 
-/// Reads one frame body, or `None` at a clean EOF between frames.
-fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+/// Reads one frame body, or `None` at a clean EOF between frames. `idle` waits on a quiet reader (see
+/// [`fill`]).
+fn read_frame<R: Read>(reader: &mut R, idle: &impl Fn(&R)) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0_u8; 4];
-    if !fill(reader, &mut header)? {
+    if !fill(reader, &mut header, idle)? {
         return Ok(None);
     }
 
@@ -640,7 +660,7 @@ fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     }
 
     let mut body = vec![0_u8; length];
-    if !fill(reader, &mut body)? && length > 0 {
+    if !fill(reader, &mut body, idle)? && length > 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
 
@@ -648,9 +668,9 @@ fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
 }
 
 /// Fills `buffer`, returning `false` when EOF arrives before the first byte. EOF part-way through is an
-/// error: the stream ended inside a frame. A read the receive timeout interrupts is read again from the
-/// byte it reached.
-fn fill<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<bool> {
+/// error: the stream ended inside a frame. A read that finds nothing — a receive timeout on Unix,
+/// `WouldBlock` on Windows — waits with `idle` and is read again from the byte it reached.
+fn fill<R: Read>(reader: &mut R, buffer: &mut [u8], idle: &impl Fn(&R)) -> io::Result<bool> {
     let mut filled = 0;
 
     while filled < buffer.len() {
@@ -664,7 +684,10 @@ fn fill<R: Read>(reader: &mut R, buffer: &mut [u8]) -> io::Result<bool> {
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                idle(&*reader);
+            }
             Err(error) => return Err(error),
         }
     }
@@ -960,11 +983,14 @@ impl Tty {
 }
 
 /// Refuses a process that isn't in its terminal's foreground: a background job (`ripht run x.php &`)
-/// must not take raw mode away from the shell that owns the terminal. An unmeasurable status refuses
-/// too.
+/// must not take raw mode away from the shell that owns the terminal. A status that failed to measure
+/// refuses too. A Windows console has no foreground process group, so there the platform's
+/// `Unsupported` answer is accepted.
 fn require_foreground(status: Option<ForegroundStatus>) -> Result<(), String> {
     match status {
         Some(ForegroundStatus::Foreground { .. }) => Ok(()),
+        #[cfg(not(unix))]
+        Some(ForegroundStatus::Unsupported) => Ok(()),
         Some(ForegroundStatus::Background { .. }) => {
             Err("the process is not in its terminal's foreground".to_string())
         }
@@ -1149,14 +1175,33 @@ mod tests {
         }
     }
 
-    /// The PHP end of the socketpair.
-    struct Php(UnixStream);
+    /// A connected pair: the PHP end, then the endpoint end. On Windows, two ends of a loopback TCP
+    /// connection, the shape a duplex endpoint is handed there.
+    fn test_pair() -> (SessionSocket, SessionSocket) {
+        #[cfg(unix)]
+        {
+            SessionSocket::pair().expect("socketpair")
+        }
+        #[cfg(windows)]
+        {
+            let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                .expect("loopback listener");
+            let php = SessionSocket::connect(listener.local_addr().expect("listener address"))
+                .expect("connect");
+            let (endpoint, _) = listener.accept().expect("accept");
+
+            (php, endpoint)
+        }
+    }
+
+    /// The PHP end of the pair.
+    struct Php(SessionSocket);
 
     /// A socket read that gives up at `until`. `read_frame` reads again after a receive timeout, so the
     /// socket's own short timeout keeps it retrying; this turns the retries into a failure once the
     /// test's bound has passed, so a stuck session fails the test instead of hanging it.
     struct Deadline<'a> {
-        socket: &'a mut UnixStream,
+        socket: &'a mut SessionSocket,
         until: Instant,
     }
 
@@ -1190,13 +1235,17 @@ mod tests {
         }
 
         fn receive(&mut self) -> Option<Value> {
+            self.receive_body()
+                .expect("PHP end reads within the timeout")
+                .map(|body| serde_json::from_slice(&body).expect("endpoint frames are JSON"))
+        }
+
+        fn receive_body(&mut self) -> io::Result<Option<Vec<u8>>> {
             let mut reader = Deadline {
                 socket: &mut self.0,
                 until: Instant::now() + Duration::from_secs(5),
             };
-            read_frame(&mut reader)
-                .expect("PHP end reads within the timeout")
-                .map(|body| serde_json::from_slice(&body).expect("endpoint frames are JSON"))
+            read_frame(&mut reader, &|_| {})
         }
 
         fn close(&self) {
@@ -1209,7 +1258,7 @@ mod tests {
     /// Runs a session on its own thread. The outcome arrives on a channel so a test can bound how long
     /// it waits: a hang is a failure, not a stuck suite.
     fn start(terminal: Scripted) -> (Php, Receiver<Outcome>) {
-        let (php, endpoint) = UnixStream::pair().expect("socketpair");
+        let (php, endpoint) = test_pair();
         php.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let (done, outcome) = mpsc::channel();
@@ -1760,6 +1809,11 @@ mod tests {
             }))
             .is_err()
         );
+        assert_eq!(
+            require_foreground(Some(ForegroundStatus::Unsupported)).is_ok(),
+            cfg!(not(unix)),
+            "only a platform without process groups may skip the foreground check"
+        );
         assert!(require_foreground(Some(ForegroundStatus::Unavailable)).is_err());
         assert!(require_foreground(None).is_err());
     }
@@ -1780,7 +1834,7 @@ mod tests {
 
         let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":3}";
         assert_eq!(
-            read_frame(&mut &fixture[..]).unwrap(),
+            read_frame(&mut &fixture[..], &|_| {}).unwrap(),
             Some(br#"{"ready":true,"v":3}"#.to_vec())
         );
     }
@@ -1885,11 +1939,64 @@ mod tests {
             calls: 0,
         };
 
-        write_resuming(&mut writer, &frame, || false).unwrap();
+        write_resuming(&mut writer, &frame, || false, |_| {}).unwrap();
 
         assert_eq!(
             writer.written, frame,
             "byte-exact, with no restarted prefix"
+        );
+    }
+
+    #[test]
+    fn a_write_stalled_past_the_socket_buffer_delivers_every_frame_once() {
+        // Each body alone is larger than any socket send buffer, so the writer meets a full socket
+        // inside a frame while PHP is not reading. Every body is distinct at every offset, so a byte
+        // sent twice shows up as a corrupt length or a mismatched body.
+        const BODY: usize = 2 * 1024 * 1024;
+        let bodies: Vec<Vec<u8>> = (0..4_u8)
+            .map(|frame| (0..BODY).map(|at| (at % 251) as u8 ^ frame).collect())
+            .collect();
+
+        let (php, endpoint) = test_pair();
+        php.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        wait::prepare(&endpoint).expect("the endpoint is prepared");
+        let writer = thread_socket(&endpoint).expect("the writer's socket");
+        let outbox = Arc::new(Outbox::default());
+        for body in &bodies {
+            let mut frame = (body.len() as u32).to_be_bytes().to_vec();
+            frame.extend_from_slice(body);
+            outbox.push(frame, Kind::Other).unwrap();
+        }
+        let writing = thread::spawn({
+            let outbox = Arc::clone(&outbox);
+            move || write_frames(writer, &outbox)
+        });
+
+        // PHP reads nothing for several write ticks, then drains.
+        thread::sleep(WRITE_TICK * 6);
+        let mut php = Php(php);
+        for (index, expected) in bodies.iter().enumerate() {
+            let received = php
+                .receive_body()
+                .unwrap_or_else(|error| panic!("frame {index} decodes: {error}"))
+                .unwrap_or_else(|| panic!("frame {index} arrives before EOF"));
+            assert!(
+                received == *expected,
+                "frame {index} arrives byte-exact ({} bytes, expected {})",
+                received.len(),
+                expected.len()
+            );
+        }
+
+        outbox.close(None);
+        writing.join().expect("the writer exits");
+        endpoint.shutdown(Shutdown::Both).unwrap();
+        assert!(
+            php.receive_body()
+                .expect("the stream ends cleanly")
+                .is_none(),
+            "no byte follows the last frame"
         );
     }
 
@@ -1930,14 +2037,16 @@ mod tests {
             calls: 0,
         };
 
-        let read = read_frame(&mut reader).unwrap().expect("one whole frame");
+        let read = read_frame(&mut reader, &|_| {})
+            .unwrap()
+            .expect("one whole frame");
         assert_eq!(
             read,
             body.to_string().into_bytes(),
             "byte-exact, with no restarted prefix"
         );
         assert!(
-            read_frame(&mut reader).unwrap().is_none(),
+            read_frame(&mut reader, &|_| {}).unwrap().is_none(),
             "a clean EOF between frames"
         );
     }

@@ -446,10 +446,18 @@ the mechanism against the test host's `echo` endpoint.
   end with unread data resets the connection: PHP's next read fails with a reset instead of reading EOF.
   An endpoint that reads until PHP's half-close before it drops closes cleanly. The same holds in the
   other direction for a PHP close with bytes the endpoint never read.
-- **PENDING — Windows read ticks.** The read-tick text for Windows (how a handler bounds its reads, and
-  whether a read timeout on the loopback pair keeps the socket usable afterwards) is filled in from the
-  Windows timeout measurements. Until then the macOS rule under **Endpoint handlers bound their reads**
-  is the only stated mechanism, and the `console` endpoint stays Unix-only.
+- **Windows: a handler ticks in `WSAPoll`, never on a socket timeout.** A Windows endpoint never sets
+  `SO_RCVTIMEO` or `SO_SNDTIMEO` (`set_read_timeout`, `set_write_timeout`): a send the timeout interrupts
+  reports `WSAETIMEDOUT` after its whole buffer has reached the peer, so a writer that resumes from its own
+  offset sends those bytes twice (measured: +262,144 B in 9 of 9 runs). A handler that needs a tick makes
+  its socket non-blocking and waits one tick in `WSAPoll` (`POLLRDNORM|POLLRDBAND` before a read,
+  `POLLWRNORM` before a write), or uses `into_tokio`. Any nonzero `revents`, `POLLHUP` or `POLLERR` alone
+  included, means the next read returns data, `Ok(0)`, or the reset (10054). A blocked read sees PHP's
+  half-close or close as `Ok(0)` (0 misses in 1,920 measured), so the macOS rule under **Endpoint handlers
+  bound their reads** does not apply: on Windows a tick serves cancellation, not EOF. The system timer
+  rounds a tick up, so a 10, 50 or 100 ms wait lasts about 16, 63 or 111 ms. The `console` endpoint
+  follows this rule (`crates/ripht-console/src/session/wait.rs`) and is registered on Linux, macOS and
+  Windows.
 - **The single-owner loop (PHP, {@see \Ripht\Duplex}).** Exactly ONE spawned fiber owns the handle;
   two fibers cannot share it because the reactor's `arm` is last-arm-wins (non-additive) and a park is
   one waiter per handle. The loop parks ONCE per turn on a COMBINED interest

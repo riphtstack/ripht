@@ -6,22 +6,29 @@
 //! sequence whenever the terminal is slow to drain, which corrupts the screen or, for a restoring
 //! sequence, strands the terminal. Everything written here resumes from the byte it reached and waits
 //! for the descriptor to become writable, within a fixed bound, instead.
+//!
+//! A Windows console handle has no non-blocking mode, so there a write is one plain `write_all` on
+//! standard output, flushed.
 
 use std::io::{self, Stdout, Write};
+#[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use crossterm::cursor::{Hide, MoveToPreviousLine, Show};
 use crossterm::terminal::{Clear, ClearType};
+#[cfg(unix)]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 /// How long one write may wait on a terminal that is not draining before it fails.
+#[cfg(unix)]
 pub const DRAIN_BOUND: Duration = Duration::from_secs(1);
 
 /// Standard output, written unbuffered and resiliently.
 ///
-/// Bytes go straight to fd 1 through [`write_fully`]; nothing is held in `std`'s line buffer, where a
-/// `WouldBlock` would lose track of how much had been written.
+/// On Unix bytes go straight to fd 1 through [`write_fully`]; nothing is held in `std`'s line buffer,
+/// where a `WouldBlock` would lose track of how much had been written.
 pub struct TerminalOutput {
     stdout: Stdout,
 }
@@ -40,8 +47,21 @@ impl TerminalOutput {
     /// # Errors
     ///
     /// Returns the write error, or `TimedOut` when the terminal did not drain within the bound.
+    #[cfg(unix)]
     pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         write_fully(&mut RawFd1(&self.stdout), bytes, DRAIN_BOUND)
+    }
+
+    /// Writes every byte of `bytes` to standard output and flushes it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the write or flush error.
+    #[cfg(windows)]
+    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let mut stdout = self.stdout.lock();
+        stdout.write_all(bytes)?;
+        stdout.flush()
     }
 
     /// Hides the cursor.
@@ -103,8 +123,10 @@ impl TerminalOutput {
 }
 
 /// fd 1 as an unbuffered writer: `write` is one `write(2)` on the descriptor `std::io::Stdout` wraps.
+#[cfg(unix)]
 struct RawFd1<'a>(&'a Stdout);
 
+#[cfg(unix)]
 impl Write for RawFd1<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         rustix::io::write(self.0.as_fd(), bytes).map_err(io::Error::from)
@@ -115,6 +137,7 @@ impl Write for RawFd1<'_> {
     }
 }
 
+#[cfg(unix)]
 impl AsFd for RawFd1<'_> {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.0.as_fd()
@@ -124,6 +147,7 @@ impl AsFd for RawFd1<'_> {
 /// Writes all of `bytes`, resuming from the byte a short or refused write reached. `WouldBlock` waits
 /// for the descriptor to become writable; once `bound` has passed without the bytes going out, the
 /// write fails with `TimedOut`.
+#[cfg(unix)]
 pub(crate) fn write_fully<W: Write + AsFd>(
     writer: &mut W,
     bytes: &[u8],
@@ -154,6 +178,7 @@ pub(crate) fn write_fully<W: Write + AsFd>(
     Ok(())
 }
 
+#[cfg(unix)]
 fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
     let timeout =
         Timespec::try_from(timeout).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
@@ -166,7 +191,7 @@ fn wait_writable(fd: BorrowedFd<'_>, timeout: Duration) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::Read;
     use std::os::unix::net::UnixStream;

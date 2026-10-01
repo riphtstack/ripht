@@ -2,7 +2,9 @@
 Runs the ripht-php stages the Windows floor supports under a release ripht.exe, judged the
 way tests/run.php judges them:
 
-    report stages   ripht.exe run tests\<stage>.php exits 0 and its last JSON report has ok === true
+    report stages   ripht.exe run tests\<stage>.php exits 0 and its last JSON report has ok === true;
+                    console_endpoint runs with RIPHT_CONSOLE_SESSION_CONFIG naming the console
+                    crate's session config fixture
     examples        ripht.exe run examples\<name>.php exits 0 and stdout holds the example's marker
     std_streaming   the stdin sentinel is written and stdin closed, stderr stays unread for 150 ms,
                     the stdout sentinels precede the report, and the 256 KiB i % 251 stderr
@@ -26,12 +28,20 @@ $TailBytes = 2048
 
 # The report stages the Windows floor runs.
 $ReportStages = @(
-    'caps_enums', 'carried_scope', 'channel', 'contract', 'debug_redaction', 'fd_read_cap',
+    'caps_enums', 'carried_scope', 'channel', 'console_endpoint', 'contract', 'debug_redaction',
+    'fd_read_cap',
     'fiber_local', 'fiber_local_bench', 'fiber_local_cancel', 'fiber_local_churn', 'fingerprint',
     'generality', 'idle', 'memory', 'native_registration', 'net_local', 'parallel_guard',
     'primitives', 'progress', 'scheduler', 'scope_reap', 'supervision_context', 'teardown_fault',
     'unwind'
 )
+
+# Environment a report stage needs beyond the runner's own. The console_endpoint stage sends the
+# console crate's session config fixture verbatim.
+$SessionConfig = (Resolve-Path (Join-Path $PSScriptRoot '..\..\crates\ripht-console\tests\fixtures\session-config.json')).Path
+$StageEnvironment = @{
+    'console_endpoint' = @{ 'RIPHT_CONSOLE_SESSION_CONFIG' = $SessionConfig }
+}
 
 # The examples the Windows floor runs, each with the marker its stdout must hold.
 $Examples = [ordered]@{
@@ -48,7 +58,6 @@ $Examples = [ordered]@{
 $testHost = 'needs the test host and its echo or offload endpoints'
 $process = 'crosses a process through runProcess, pcntl or posix'
 $Deferred = @{
-    'tests\console_endpoint'        = 'opens the console duplex endpoint, which Windows does not register'
     'tests\duplex'                  = $testHost
     'tests\duplex_finish'           = $testHost
     'tests\duplex_flush'            = $testHost
@@ -108,11 +117,12 @@ if ($unclassified.Count -gt 0 -or $missing.Count -gt 0) {
 
 # The std-streaming stage (-Std) gets the stdin sentinel and a 150 ms stderr hold, so its
 # 256 KiB stderr write parks; every other stage sees stdin EOF at once.
-function Invoke-Stage([string] $Script, [switch] $Std) {
+function Invoke-Stage([string] $Script, [switch] $Std, [hashtable] $Environment = @{}) {
     $start = [Diagnostics.ProcessStartInfo]::new($Ripht)
     $start.ArgumentList.Add('run')
     $start.ArgumentList.Add($Script)
     $start.WorkingDirectory = $Root
+    foreach ($name in $Environment.Keys) { $start.Environment[$name] = $Environment[$name] }
     $start.UseShellExecute = $false
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
@@ -231,7 +241,8 @@ $skipped = 0
 
 foreach ($stage in $plan) {
     $isStd = $stage.Kind -eq 'std'
-    $result = Invoke-Stage $stage.Script -Std:$isStd
+    $environment = if ($StageEnvironment.Contains($stage.Name)) { $StageEnvironment[$stage.Name] } else { @{} }
+    $result = Invoke-Stage $stage.Script -Std:$isStd -Environment $environment
     $text = [Text.Encoding]::UTF8.GetString($result.Stdout)
     $failure = Get-ExitFailure $result
     if ($null -eq $failure) {

@@ -17,7 +17,7 @@ use serde::Serialize;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod composer;
-#[cfg(all(feature = "console", any(target_os = "macos", target_os = "linux")))]
+#[cfg(feature = "console")]
 mod console;
 mod engine;
 #[cfg(any(target_os = "macos", target_os = "linux"))]

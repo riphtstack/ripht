@@ -28,7 +28,10 @@
 //! socket can miss the wakeup for a half-close that lands just after the peer's last
 //! bytes, although the end of stream is already readable (measured). Bound the read
 //! with a receive timeout and re-read on `WouldBlock`/`TimedOut`, keeping a partly
-//! read frame.
+//! read frame. On Windows a blocked `recv` sees the half-close, and a socket timeout
+//! is never set: a send it interrupts has already delivered its buffer. A handler
+//! there that needs a tick goes non-blocking and waits in `WSAPoll`, or uses
+//! `into_tokio`.
 
 use std::io;
 use std::panic::{self, AssertUnwindSafe};

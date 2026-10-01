@@ -10,14 +10,14 @@ use ripht::advanced::extension::RuntimeFloorExtension;
 use ripht::advanced::extension::SignalEndpoint;
 use ripht::extension::{ExtensionError, ExtensionSet, RegisteredExtensions};
 
-/// Builds the engine extensions: the PHP-runtime floor and, on macOS and Linux,
-/// its `"signals"` endpoint, plus the `"console"` endpoint when the `console`
-/// feature is on. Elsewhere the set is the floor alone.
+/// Builds the engine extensions: the PHP-runtime floor, its `"signals"`
+/// endpoint on macOS and Linux, and the `"console"` endpoint when the `console`
+/// feature is on.
 pub(crate) fn engine_extensions() -> Result<RegisteredExtensions, ExtensionError> {
     let set = ExtensionSet::default().extension(RuntimeFloorExtension);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     let set = set.extension(SignalEndpoint);
-    #[cfg(all(feature = "console", any(target_os = "macos", target_os = "linux")))]
+    #[cfg(feature = "console")]
     let set = set.extension(crate::console::ConsoleEndpoint);
 
     set.build()

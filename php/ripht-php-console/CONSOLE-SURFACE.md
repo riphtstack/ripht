@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.10 (2026-09-30, both sides)
+# CONSOLE-SURFACE — v1.11 (2026-09-30, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -82,6 +82,10 @@ owner**. Changes after v1.0 are ratified by both sides.
 > **v1.10 (2026-09-30, the CONSUMER screen asks; boundary-approved plan, owner approved):** a **`fit`** pane
 > size, as large as the pane's content, and a **`Line`** element, text from the left edge with no glyph
 > (§10). Both are additive on wire v3, so `v` stays 3.
+
+> **v1.11 (2026-09-30, Windows):** the `console` endpoint is registered on Windows too (§5). The wire,
+> the session protocol and the PHP API are unchanged. On Windows the foreground rule (§5.1) does not
+> apply, because a Windows console has no foreground process group.
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -283,7 +287,8 @@ changed, and v3 adds the §10 spans and `layout` shapes. [v1.10] It also takes t
   foreground process group of fd 0 and fd 1 (`tcgetpgrp` on those same descriptors). So a background job
   (`ripht run x.php &`) can't take raw mode from the shell. A fork child is refused one step earlier:
   the host gives it stdin=`/dev/null`. A process moved to the background mid-session (Ctrl-Z, then
-  `bg`) is Phase 5 signals scope.
+  `bg`) is Phase 5 signals scope. [v1.11] On Windows a console has no foreground process group, so only
+  the terminal check applies.
 - **[v1.6] Environment.** `env` carries exactly `TERM`, `COLORTERM`, `COLORFGBG`, `NO_COLOR`, `CLICOLOR`,
   `CLICOLOR_FORCE`, `COLUMNS`, `LC_ALL`, `LC_CTYPE`, `LANG` and `RIPHT_THEME`. Each is `null` (unset) or a
   string of at most 256 bytes; a missing or extra name is `config_invalid`. `SessionWire::config` reads them
@@ -415,6 +420,9 @@ finally
   requires this of every endpoint handler.
 - **Output order under `ripht run`:** output written before a session opens reaches the terminal before
   the session's first draw — `ripht run` writes each PHP output chunk straight to fd 1.
+- **[v1.11] Platforms:** `ripht run` registers the `console` endpoint on Linux, macOS and Windows. On
+  Windows the handler's socket is the non-blocking loopback TCP pair and it waits in `WSAPoll`, never on a
+  socket timeout (ripht-php `CONTRACT.md` § duplex).
 - ~~**CURRENT LIMITATIONS, measured on a real pty** (terminal still raw after `session()` returns; a render
   just before `close()` dropped; pre-session output landing inside the session)~~ — superseded 2026-09-28:
   all three fixed (`Duplex::finish()`; per-chunk stdout under `ripht run`), each pinned by a runtime test
@@ -614,3 +622,7 @@ the plan, and the owner gave the go; each part went to the boundary gate as it l
 **v1.10 — 2026-09-30.** The `fit` pane size and the `line` element on wire v3 (§5.1, §10), with `Size`
 carrying a `SizeKind`. These answer the CONSUMER screen asks. The boundary review approved the plan, and the
 owner approved it; it goes to the boundary gate before it lands.
+
+**v1.11 — 2026-09-30.** The `console` endpoint on Windows (§5), with the session's socket waits in
+`WSAPoll`, and the foreground rule scoped to platforms that have a foreground process group (§5.1). No wire
+or PHP API change.

@@ -25,5 +25,9 @@ taffy = { version = "=0.14.0", default-features = false, features = ["std", "taf
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
 
+# The session's socket waits on Windows (`src/session/wait.rs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+
 [lints.rust]
 missing_docs = "warn"

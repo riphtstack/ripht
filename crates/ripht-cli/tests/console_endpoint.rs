@@ -3,10 +3,10 @@
 //!
 //! Each test builds a Composer-free application in a temporary directory: the fixture script as
 //! `main.php`, the raw-floor helpers, and the shared session config the console crate keeps valid. The
-//! scripts drive the duplex through the `ripht_*` natives only. The endpoint exists on Linux and macOS
-//! only, where the floor does.
+//! scripts drive the duplex through the `ripht_*` natives only. The fork test is Unix-only: its
+//! parent reaps the child with `pcntl_waitpid`.
 
-#![cfg(all(feature = "console", any(target_os = "linux", target_os = "macos")))]
+#![cfg(feature = "console")]
 
 use std::fs;
 use std::io::Read;
@@ -22,6 +22,7 @@ const DEADLINE: Duration = Duration::from_secs(30);
 
 const DUPLEX: &str = include_str!("fixtures/console/duplex.php");
 const OFF_TTY: &str = include_str!("fixtures/console/off_tty.php");
+#[cfg(unix)]
 const FORK_PARENT: &str = include_str!("fixtures/console/fork_parent.php");
 const FORK_CHILD_AUTOLOAD: &str = include_str!("fixtures/console/fork_child_autoload.php");
 const SESSION_CONFIG: &str = include_str!("../../ripht-console/tests/fixtures/session-config.json");
@@ -132,6 +133,7 @@ fn ripht_run_off_tty_refuses_terminal_unavailable() {
 // A fork child boots with the same endpoint set and is refused off a terminal. Headless, the
 // parent's stdout is a pipe too, so this can't isolate the child's stdin=/dev/null rule;
 // `console_pty.rs` asserts that on a real terminal.
+#[cfg(unix)]
 #[test]
 fn a_fork_child_reaches_the_console_endpoint_and_is_refused_off_tty() {
     let app = application(FORK_PARENT, true);
