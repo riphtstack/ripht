@@ -284,7 +284,7 @@ fn natural_width(child: &Element, viewport: Viewport) -> usize {
 }
 
 /// The columns a drawn line occupies, its escape sequences taking none.
-fn visible_width(line: &str) -> usize {
+pub(crate) fn visible_width(line: &str) -> usize {
     let mut columns = 0;
     let mut rest = line;
     while !rest.is_empty() {
@@ -303,7 +303,7 @@ fn visible_width(line: &str) -> usize {
 /// `line` cut or padded to exactly `columns` display columns. Escape sequences pass through and take
 /// no columns; a cut line that carried any styling ends with a reset, so its style never leaks into
 /// the box beside it.
-fn fitted(line: &str, columns: usize) -> String {
+pub(crate) fn fitted(line: &str, columns: usize) -> String {
     let mut out = String::with_capacity(line.len() + columns);
     let mut used = 0;
     let mut styled = false;
@@ -577,6 +577,44 @@ mod tests {
 
         assert_eq!(rendered.lines().count(), 5, "{rendered}");
         assert!(!rendered.contains("BODY"), "{rendered}");
+    }
+
+    #[test]
+    fn a_one_line_box_shows_the_start_of_what_does_not_fit_and_marks_the_cut() {
+        let rendered = drawn(
+            Direction::Column,
+            0,
+            vec![(
+                Size::Fixed(1),
+                Element::line("q quit  a acknowledge  d digest  r refresh  s search"),
+            )],
+            plain(30, None),
+        );
+        let drawn_lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(drawn_lines.len(), 1, "{rendered}");
+        assert!(
+            drawn_lines[0].starts_with("q quit  a acknowledge"),
+            "{rendered}"
+        );
+        assert!(drawn_lines[0].trim_end().ends_with("..."), "{rendered}");
+        assert!(drawn_lines[0].width() <= 30, "{rendered}");
+    }
+
+    #[test]
+    fn a_two_line_box_shows_its_first_line_and_counts_the_rest() {
+        let list = crate::element::listing(None, (0..5).map(|index| format!("item-{index}")));
+        let rendered = drawn(
+            Direction::Column,
+            0,
+            vec![(Size::Fixed(2), list)],
+            plain(30, None),
+        );
+        let drawn_lines: Vec<&str> = rendered.lines().collect();
+
+        assert_eq!(drawn_lines.len(), 2, "{rendered}");
+        assert!(drawn_lines[0].contains("item-0"), "{rendered}");
+        assert!(drawn_lines[1].contains("4 more lines"), "{rendered}");
     }
 
     #[test]

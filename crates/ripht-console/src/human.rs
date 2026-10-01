@@ -16,6 +16,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::element::{Align, Column, Element, Level, Role, RuleStatus, StatusEmphasis, Text, Tone};
+use crate::layout;
 use crate::terminal::Viewport;
 use crate::theme::{Glyphs, Theme};
 
@@ -291,13 +292,31 @@ fn clip(rendered: String, height: usize, viewport: Viewport) -> String {
         return rendered;
     }
 
-    let keep = height.saturating_sub(1);
+    if height == 0 {
+        return String::new();
+    }
+
+    let keep = height - 1;
     let mut out: String = rendered.split_inclusive('\n').take(keep).collect();
     let muted = viewport.style(viewport.theme.muted());
     let ellipsis = match viewport.theme.glyphs {
         Glyphs::Unicode => "\u{2026}",
         Glyphs::Ascii => "...",
     };
+    if keep == 0 {
+        // One line: a count alone would hide everything, so the first line stays, cut to leave room
+        // for the ellipsis that marks what follows.
+        let first = rendered.lines().next().unwrap_or_default();
+        let room = viewport
+            .width
+            .map(|width| width.saturating_sub(ellipsis.width()));
+        let shown = match room {
+            Some(room) if layout::visible_width(first) > room => layout::fitted(first, room),
+            _ => first.to_string(),
+        };
+
+        return format!("{shown}{muted}{ellipsis}{muted:#}\n");
+    }
     let _ = writeln!(
         out,
         "{GUTTER}{muted}{ellipsis} {} more lines{muted:#}",
@@ -1664,6 +1683,29 @@ mod tests {
             (" 3 open", Role::Muted),
             (" !", Role::Strong),
         ])
+    }
+
+    #[test]
+    fn a_one_line_cut_of_a_styled_line_ends_its_style_before_the_ellipsis() {
+        let viewport = colored(Some(12)).with_height(Some(1));
+        let long = Text::styled([
+            ("desk", Role::Accent),
+            (" 3 open alerts and a long tail", Role::Muted),
+        ]);
+
+        let rendered = render(&[Element::line(long)], viewport);
+
+        assert_eq!(rendered.matches('\n').count(), 1, "{rendered:?}");
+        assert!(
+            crate::layout::visible_width(rendered.trim_end()) <= 12,
+            "{rendered:?}"
+        );
+        assert!(strip(rendered.clone()).starts_with("desk"), "{rendered:?}");
+        assert!(
+            strip(rendered.clone()).trim_end().ends_with("..."),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("\u{1b}[0m"), "{rendered:?}");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.12 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.13 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -89,6 +89,9 @@ owner**. Changes after v1.0 are ratified by both sides.
 
 > **v1.12 (2026-10-01, a fix to v1.10):** a fit pane keeps at least one line or column, so a one-line
 > header never shrinks away (§10 `layout`).
+
+> **v1.13 (2026-10-01, a fix to v1.8):** room for one line shows the first line cut with `…`, never a bare
+> `… N more lines` (§5.1 "Every frame fits the terminal").
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -317,7 +320,9 @@ changed, and v3 adds the §10 spans and `layout` shapes. [v1.10] It also takes t
   `ChoiceList`, `MultiChoiceList` and `Tree` are windowed around their active item. Each window is
   stateless (the same list and room always give the same window), with muted `↑ N more` / `↓ N more`
   counts. Several lists share the room, the smallest first. Whatever still doesn't fit is cut at the
-  bottom, with a muted `… N more lines`. A resize re-fits the shown frame in the handler, with no round
+  bottom, with a muted `… N more lines`. [v1.13] Room for one line only shows the first line instead, cut
+  to the width and ending in a muted `…`, so a one-line box (a `Pane::fixed(1)` hint, a status line)
+  never shows a bare count. A resize re-fits the shown frame in the handler, with no round
   trip to PHP. The pipe renderer and report output are never fitted.
 - **PHP must keep draining events.** The handler never blocks its tty thread on PHP. Past 1024 unread
   frames it ends the session `peer_stalled`.
@@ -636,3 +641,7 @@ or PHP API change.
 **v1.12 — 2026-10-01.** A fit pane keeps at least one line or column (§10 `layout`): measured on CONSUMER
 screens, a one-line fit header shrank to nothing under overflow. The boundary seat found it and gates the
 fix.
+
+**v1.13 — 2026-10-01.** A frame or box with room for one line shows its first line cut with `…`, not a
+bare count (§5.1): measured on CONSUMER screens, a one-line hint or failure line wider than the terminal
+showed only "… N more lines". The boundary seat found it and gates the fix.
