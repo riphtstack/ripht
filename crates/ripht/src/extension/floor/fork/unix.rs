@@ -608,7 +608,15 @@ mod tests {
                 &child_end,
             )
             .expect("spawn");
-            let open = open_descriptors(pid);
+            // The dynamic loader holds its own descriptors (ld.so.cache, libc.so.6) for a
+            // moment after the execve the spawn waited for; inherited ones never go away.
+            let deadline = Instant::now() + std::time::Duration::from_millis(250);
+            let mut open = open_descriptors(pid);
+
+            while open != expected && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                open = open_descriptors(pid);
+            }
 
             // SAFETY: `pid` is this test's own child; it is killed and reaped once.
             unsafe {
