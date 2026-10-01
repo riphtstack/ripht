@@ -77,7 +77,7 @@ final class Select implements Prompt
                 continue;
             }
             if ($state->aborted) {
-                $ctx->cancel();
+                $ctx->interrupt();
             }
         }
     }

@@ -50,7 +50,7 @@ final class Confirm implements Prompt
                 return $state->value;
             }
             if ($state->aborted) {
-                $ctx->cancel();
+                $ctx->interrupt();
             }
         }
     }

@@ -187,6 +187,30 @@ $cases = [
             $check(is_numeric($r['seconds'] ?? null) && (float) $r['seconds'] < 5.0, "{$name}: it fails at the limit, not by a timeout");
         },
     ],
+    'ctrl_c_at_a_prompt_exits_130_quietly' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'result' => false,
+        'checks' => static function (array $r, string $stdout, array $ran) use ($check): void {
+            $name = 'ctrl_c_at_a_prompt_exits_130_quietly';
+            $check(($ran['exitCode'] ?? null) === 130, "{$name}: the process exits 130 (" . json_encode($ran['exitCode'] ?? null) . ')');
+            $check(trim($stdout) === '' && trim((string) ($ran['stderr'] ?? '')) === '', "{$name}: nothing is printed (" . json_encode(substr($stdout . ($ran['stderr'] ?? ''), 0, 200)) . ')');
+        },
+    ],
+    'ctrl_c_interrupts_every_prompt' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r, string $stdout) use ($check): void {
+            foreach (['confirm', 'input', 'multiselect', 'number', 'path', 'select', 'tree'] as $prompt) {
+                $child = $r[$prompt] ?? null;
+                $check(is_array($child) && $child['status'] === 130 && $child['output'] === '', "ctrl_c_interrupts_every_prompt: {$prompt} exits 130 quietly (" . json_encode($child) . ')');
+            }
+        },
+    ],
     'off_tty_refusal' => [
         'pty' => false,
         'alt' => false,

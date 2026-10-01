@@ -79,7 +79,7 @@ final class Tree implements Prompt
                 return $rows[$state->cursor]['value'];
             }
             if ($state->aborted) {
-                $ctx->cancel();
+                $ctx->interrupt();
             }
         }
     }

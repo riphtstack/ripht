@@ -72,7 +72,7 @@ final class MultiSelect implements Prompt
                 return $chosen;
             }
             if ($state->aborted) {
-                $ctx->cancel();
+                $ctx->interrupt();
             }
         }
     }

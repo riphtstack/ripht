@@ -48,10 +48,10 @@ final class Input implements Prompt
     }
 
     /**
-     * Each turn parks kernel-woken on the next event; a parent cancel or Ctrl-C-as-cancel unwinds the
-     * park as a CancelSignal. Ctrl-C in raw mode is a byte, not a signal (§8), so an aborted state is
-     * translated into the one cancellation model: the cancel releases the next park as a CancelSignal,
-     * observed as Cancelled.
+     * Each turn parks kernel-woken on the next event; a parent cancel or a Ctrl-C unwinds the park as a
+     * CancelSignal. Ctrl-C in raw mode is a key event, not a signal (§8), so an aborted state interrupts
+     * the scope, as SIGINT would: the next park releases as a CancelSignal with cause `Interrupt`, and
+     * one that leaves `Runtime::run` uncaught ends the process quietly with status 130.
      */
     public function run(Context $ctx): string
     {
@@ -66,7 +66,7 @@ final class Input implements Prompt
                 return $state->value;
             }
             if ($state->aborted) {
-                $ctx->cancel();
+                $ctx->interrupt();
             }
         }
     }

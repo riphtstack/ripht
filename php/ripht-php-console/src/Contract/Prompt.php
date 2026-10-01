@@ -12,8 +12,8 @@ use Ripht\Contract\Context;
  * NOT a `Ripht\Contract\Runnable` (§1) — a prompt holds a live event channel that can't cross a
  * `runProcess` fork. A single prompt is CALLED directly (`Input::fromEnv(...)->run($ctx)` returns its
  * value, fiber-parking so other work runs); concurrency is `Context::parallel([...])`, whose
- * `Completion`s carry the returned values. Cancellation (a parent cancel or Ctrl-C-as-event) unwinds
- * `run` as a `CancelSignal`, observed as `Cancelled`.
+ * `Completion`s carry the returned values. Cancellation unwinds `run` as a `CancelSignal`, observed
+ * as `Cancelled`: a parent cancel with its own cause, and a Ctrl-C with cause `Interrupt`.
  *
  * @template T
  */

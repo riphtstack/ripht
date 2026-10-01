@@ -60,7 +60,7 @@ final class Number implements Prompt
                 return self::clamp((float) $state->value, $this->min, $this->max);
             }
             if ($state->aborted) {
-                $ctx->cancel();
+                $ctx->interrupt();
             }
         }
     }

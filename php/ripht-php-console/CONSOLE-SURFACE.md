@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.15 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.16 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -100,6 +100,9 @@ owner**. Changes after v1.0 are ratified by both sides.
 > **v1.15 (2026-10-01, the CONSUMER screen-test move):** a capture session runs on the deterministic clock
 > (§5.3): it holds the clock only while a control's reply is owed. A closed capture session leaves no PHP
 > heap behind (on ripht-php SURFACE v1.23's `Duplex::holdTime`, `closedBy()` and `forgetReap`).
+
+> **v1.16 (2026-10-01, owner decision on row 42):** Ctrl-C at a prompt interrupts its scope, and an
+> uncaught interrupt exits quietly with status 130 (§8).
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -538,8 +541,16 @@ Context→authority-only split lands on its own timeline without blocking consol
 
 ## §8 — Cancellation and cleanup (cannot be skipped)
 
-- **Ctrl-C** in raw mode is read as a key event and TRANSLATED to Context cancellation — a parent-scope
-  cancel and a Ctrl-C both surface as `Cancelled`. **One cancellation model.**
+- ~~**Ctrl-C** in raw mode is read as a key event and TRANSLATED to Context cancellation — a parent-scope
+  cancel and a Ctrl-C both surface as `Cancelled`. **One cancellation model.**~~ — superseded 2026-10-01
+  (v1.16): **Ctrl-C** in raw mode is read as a key event and TRANSLATED to an **interrupt** of the prompt's
+  scope (`Context::interrupt()`, ripht-php SURFACE v1.24), the cause SIGINT delivers. Both still surface as
+  `Cancelled`, the one cancellation model, but the cause now tells them apart: a parent cancel keeps its
+  own cause, and a Ctrl-C is `Interrupt`. An interrupt nothing catches ends `Runtime::run` quietly with
+  status 130, with no fatal error and no stack trace. An app that catches it carries on, for example
+  treating Ctrl-C as "back". Every prompt that reads Ctrl-C does this: `Confirm`, `Input`, `MultiSelect`,
+  `Number`, `Path`, `Select`, `Tree` (the runtime cases `ctrl_c_at_a_prompt_exits_130_quietly` and
+  `ctrl_c_interrupts_every_prompt`).
 - ~~**Raw-mode + alt-screen restoration cannot be skipped:** the lib restores the cooked terminal (and
   leaves the alternate buffer) on ANY exit (return, cancel, fault) via `finally`/`onReap`. A prompt that
   leaves the terminal raw after a cancel is a defect.~~ — superseded 2026-09-28 (v1.5): **raw-mode + alt-screen
@@ -727,3 +738,7 @@ an in-process render native; core and the boundary seat reviewed it.
 **v1.15 — 2026-10-01.** Capture sessions on the deterministic clock, and no heap kept after close (§5.3),
 on core's `Duplex::holdTime`, `closedBy()` and `Context::forgetReap` (ripht-php SURFACE v1.23). Found by the
 boundary seat's CONSUMER screen-test move.
+
+**v1.16 — 2026-10-01.** Ctrl-C at a prompt interrupts instead of cancelling (§8), on ripht-php SURFACE
+v1.24's `Context::interrupt()` and `Runtime::run`'s quiet exit 130. This is the owner's decision on row 42:
+Ctrl-C used to end the process with a PHP fatal error and a stack trace.
