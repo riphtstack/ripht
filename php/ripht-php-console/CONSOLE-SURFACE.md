@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.17 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.18 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -106,6 +106,9 @@ owner**. Changes after v1.0 are ratified by both sides.
 
 > **v1.17 (2026-10-01):** a layout costs about what its panes cost: each pane is drawn once to measure
 > it, and that drawing is what its box shows (§10 `layout`). Frames are unchanged.
+
+> **v1.18 (2026-10-01):** text with less than 8 columns of room is cut to one line ending in `…` instead
+> of folding a few letters per line (§5.1 "Every frame fits the terminal").
 
 Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
@@ -336,7 +339,10 @@ changed, and v3 adds the §10 spans and `layout` shapes. [v1.10] It also takes t
   counts. Several lists share the room, the smallest first. Whatever still doesn't fit is cut at the
   bottom, with a muted `… N more lines`. [v1.13] Room for one line only shows the first line instead, cut
   to the width and ending in a muted `…`, so a one-line box (a `Pane::fixed(1)` hint, a status line)
-  never shows a bare count. A resize re-fits the shown frame in the handler, with no round
+  never shows a bare count. [v1.18] Text with less than 8 columns of room after its marker and indent
+  (a line, a listing item, a child, a facts value, a status, a message, a rule's status) is cut to one
+  line ending in a muted `…` instead of folding a few letters per line; with 8 or more it folds as before.
+  A resize re-fits the shown frame in the handler, with no round
   trip to PHP. The pipe renderer and report output are never fitted.
 - **PHP must keep draining events.** The handler never blocks its tty thread on PHP. Past 1024 unread
   frames it ends the session `peer_stalled`.
@@ -606,7 +612,7 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
     a `fixed` pane is exactly n columns in a row, or n lines in a column. A column with a `grow` pane
     fills the available height.
   - The engine lays the panes out with taffy's flexbox solver and draws each element inside its box, so a
-    list in a short pane windows and text in a narrow one folds. A row's lines are cut or padded to each
+    list in a short pane windows and text in a narrow one folds, or is cut under 8 columns (§5.1). A row's lines are cut or padded to each
     box's width by display width, and a cut styled line ends in a reset.
   - A resize lays the panes out again in the handler, with no round trip to PHP. Layouts nest; deeper
     than 16 is refused as a value.
@@ -754,3 +760,7 @@ Ctrl-C used to end the process with a PHP fatal error and a stack trace.
 14 KB, down from 81 KB (8.3 KB without the layout), and a row of two 12-item lists 12 KB, down from 66 KB
 (3.8 KB without it). Pinned by `crates/ripht-console/tests/layout_allocations.rs`. Found in the CONSUMER
 screen review.
+
+**v1.18 — 2026-10-01.** Narrow text (§5.1): under 8 columns of room, a body is cut to one line ending in
+`…` (`...` in ASCII), so at 5 columns a listing item reads as one line instead of one letter per line.
+Found in the CONSUMER screen review.

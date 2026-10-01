@@ -25,26 +25,14 @@ const GUTTER: &str = "  ";
 const RULE_WIDTH: usize = 5;
 const STATUS_PREFIX_WIDTH: usize = 3;
 const UNMEASURED_CHILD_ROOM: usize = 88;
-
-/// A labelled value, broken to fit and indented under its own label.
-///
-/// Without this, a long value runs past the edge and the terminal breaks it
-/// wherever the edge falls, with no indent marking the continuation. Breaking
-/// here keeps the second line under the first, preferring a space so words
-/// stay whole; a value with no spaces (a path, a fully-qualified name) is
-/// broken wherever it runs out of room.
-fn fold(value: &str, room: usize) -> Vec<&str> {
-    let mut lines = Vec::new();
-
-    walk_fold(value, room, |start, end| lines.push(&value[start..end]));
-
-    lines
-}
+/// The fewest columns a body folds into. With less room, folding stacks a word a few letters per
+/// line down the screen, so the body is cut to one line ending in the theme's ellipsis instead.
+const MIN_FOLD_ROOM: usize = 8;
 
 /// Shortens `value` to `width` display columns, ending in `ellipsis` when it had
 /// to cut.
 ///
-/// Held here beside `fold` so every width decision stays in one module.
+/// Held here beside the folding so every width decision stays in one module.
 #[allow(dead_code)] // No caller in this crate.
 pub(crate) fn truncate(value: &str, width: usize, ellipsis: &str) -> String {
     if value.width() <= width {
@@ -88,6 +76,53 @@ fn fold_spans(value: &str, room: usize) -> Vec<(usize, usize)> {
     lines
 }
 
+/// How a body is laid into `room` columns: the byte ranges of its lines, and whether the one line is
+/// cut short, so its writer ends it in the ellipsis.
+///
+/// A body with fewer than [`MIN_FOLD_ROOM`] columns that does not fit is cut to one line, the
+/// ellipsis included, from its first non-space; when even the ellipsis does not fit, it keeps what
+/// does, which with no room at all is nothing. A body of only spaces draws no line, as folding it does.
+fn body_spans(value: &str, room: usize, ellipsis: &str) -> (Vec<(usize, usize)>, bool) {
+    if room >= MIN_FOLD_ROOM || value.width() <= room {
+        return (fold_spans(value, room), false);
+    }
+
+    let start = value.len() - value.trim_start_matches(' ').len();
+    if start == value.len() {
+        return (Vec::new(), false);
+    }
+
+    let cut = ellipsis.width() < room;
+    let keep = if cut { room - ellipsis.width() } else { room };
+    let mut end = start;
+    let mut used = 0;
+    for (offset, grapheme) in value[start..].grapheme_indices(true) {
+        used += grapheme.width();
+        if used > keep {
+            break;
+        }
+        end = start + offset + grapheme.len();
+    }
+
+    (
+        vec![(start, start + value[start..end].trim_end().len())],
+        cut,
+    )
+}
+
+/// The theme's ellipsis, muted, ending a cut body line.
+fn push_ellipsis(out: &mut String, viewport: Viewport) {
+    let muted = viewport.style(viewport.theme.muted());
+    let _ = write!(out, "{muted}{}{muted:#}", viewport.theme.ellipsis());
+}
+
+/// Breaks `value` into lines of at most `room` columns, emitting each line's byte range.
+///
+/// Without this, a long value runs past the edge and the terminal breaks it
+/// wherever the edge falls, with no indent marking the continuation. Breaking
+/// here lets each writer indent the continuation, preferring a space so words
+/// stay whole; a value with no spaces (a path, a fully-qualified name) is
+/// broken wherever it runs out of room.
 fn walk_fold<F>(value: &str, room: usize, mut emit: F)
 where
     F: FnMut(usize, usize),
@@ -165,7 +200,7 @@ fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewp
         .width
         .map_or(usize::MAX, |width| width.saturating_sub(indent));
     let gap = " ".repeat(widest.saturating_sub(label.width()));
-    let lines = fold_spans(&value.text, room);
+    let (lines, cut) = body_spans(&value.text, room, theme.ellipsis());
     let hanging = if lines.len() > 1 {
         " ".repeat(indent)
     } else {
@@ -179,6 +214,9 @@ fn write_field(out: &mut String, label: &str, widest: usize, value: &Text, viewp
             out.push_str(&hanging);
         }
         paint(out, value, start, end, viewport);
+        if cut {
+            push_ellipsis(out, viewport);
+        }
         out.push('\n');
     }
 }
@@ -552,7 +590,8 @@ fn write_rule(out: &mut String, status: Option<&RuleStatus>, viewport: Viewport)
         .width
         .map_or(usize::MAX, |width| width.saturating_sub(prefix_width));
 
-    for (line, (start, end)) in fold_spans(&value, room).into_iter().enumerate() {
+    let (lines, cut) = body_spans(&value, room, theme.ellipsis());
+    for (line, (start, end)) in lines.into_iter().enumerate() {
         if line == 0 {
             out.push_str("  ");
         } else {
@@ -570,6 +609,9 @@ fn write_rule(out: &mut String, status: Option<&RuleStatus>, viewport: Viewport)
         }
         if detail_split < end {
             let _ = write!(out, "{muted}{}{muted:#}", &value[detail_split..end]);
+        }
+        if cut {
+            push_ellipsis(out, viewport);
         }
         out.push('\n');
     }
@@ -743,10 +785,12 @@ fn write_status(
     let subject_end = subject.len();
     let detail_start = detail.map(|_| subject.len() + 2);
 
-    for (line, (start, end)) in fold_spans(&value, body_room(viewport, STATUS_PREFIX_WIDTH))
-        .into_iter()
-        .enumerate()
-    {
+    let (lines, cut) = body_spans(
+        &value,
+        body_room(viewport, STATUS_PREFIX_WIDTH),
+        theme.ellipsis(),
+    );
+    for (line, (start, end)) in lines.into_iter().enumerate() {
         if line == 0 {
             let _ = write!(out, "{GUTTER}{style}{glyph}{style:#}  ");
         } else {
@@ -768,6 +812,9 @@ fn write_status(
         }
         if detail_split < end {
             let _ = write!(out, "{muted}{}{muted:#}", &value[detail_split..end]);
+        }
+        if cut {
+            push_ellipsis(out, viewport);
         }
 
         out.push('\n');
@@ -799,16 +846,18 @@ fn write_listing(
     let indent = GUTTER.width() + glyph.width() + 1;
 
     for item in items {
-        for (line, (start, end)) in fold_spans(&item.text, body_room(viewport, glyph.width() + 1))
-            .into_iter()
-            .enumerate()
-        {
+        let room = body_room(viewport, glyph.width() + 1);
+        let (lines, cut) = body_spans(&item.text, room, theme.ellipsis());
+        for (line, (start, end)) in lines.into_iter().enumerate() {
             if line == 0 {
                 let _ = write!(out, "{GUTTER}{rule}{glyph}{rule:#} ");
             } else {
                 out.push_str(&" ".repeat(indent));
             }
             paint(out, item, start, end, viewport);
+            if cut {
+                push_ellipsis(out, viewport);
+            }
             out.push('\n');
         }
     }
@@ -826,7 +875,8 @@ fn write_child(out: &mut String, text: &Text, viewport: Viewport) {
         .width
         .map_or(UNMEASURED_CHILD_ROOM, |width| width.saturating_sub(hanging));
 
-    for (line, (start, end)) in fold_spans(&text.text, room).into_iter().enumerate() {
+    let (lines, cut) = body_spans(&text.text, room, theme.ellipsis());
+    for (line, (start, end)) in lines.into_iter().enumerate() {
         if line == 0 {
             let _ = write!(
                 out,
@@ -837,14 +887,23 @@ fn write_child(out: &mut String, text: &Text, viewport: Viewport) {
             out.push_str(&" ".repeat(hanging));
         }
         paint(out, text, start, end, viewport);
+        if cut {
+            push_ellipsis(out, viewport);
+        }
         out.push('\n');
     }
 }
 
-/// Folds at the terminal's width with no indent; without a width, the text is one line.
+/// Folds at the terminal's width with no indent, or is cut under [`MIN_FOLD_ROOM`]; without a width,
+/// the text is one line.
 fn write_line(out: &mut String, text: &Text, viewport: Viewport) {
-    for (start, end) in fold_spans(&text.text, viewport.width.unwrap_or(usize::MAX)) {
+    let room = viewport.width.unwrap_or(usize::MAX);
+    let (lines, cut) = body_spans(&text.text, room, viewport.theme.ellipsis());
+    for (start, end) in lines {
         paint(out, text, start, end, viewport);
+        if cut {
+            push_ellipsis(out, viewport);
+        }
         out.push('\n');
     }
 }
@@ -854,12 +913,26 @@ fn write_message(out: &mut String, tone: Tone, text: &str, hint: Option<&str>, v
     let style = tone_style(tone, viewport);
     let glyph = tone_glyph(tone, viewport.theme);
 
-    for (line, folded) in fold(text, body_room(viewport, 4)).into_iter().enumerate() {
+    let (lines, cut) = body_spans(text, body_room(viewport, 4), theme.ellipsis());
+    for (line, (start, end)) in lines.into_iter().enumerate() {
         if line == 0 {
-            let _ = writeln!(out, "{GUTTER}{style}{glyph}{style:#}  {folded}");
+            let _ = write!(
+                out,
+                "{GUTTER}{style}{glyph}{style:#}  {}",
+                &text[start..end]
+            );
         } else {
-            let _ = writeln!(out, "{}{folded}", " ".repeat(GUTTER.width() + 4));
+            let _ = write!(
+                out,
+                "{}{}",
+                " ".repeat(GUTTER.width() + 4),
+                &text[start..end]
+            );
         }
+        if cut {
+            push_ellipsis(out, viewport);
+        }
+        out.push('\n');
     }
 
     // The hint is left whole even when it runs past the edge, since it is a
@@ -984,6 +1057,14 @@ mod tests {
     use super::*;
     use crate::element::{self, Column};
     use crate::theme::{Brand, Depth, Glyphs, Ground};
+
+    fn fold(value: &str, room: usize) -> Vec<&str> {
+        let mut lines = Vec::new();
+
+        walk_fold(value, room, |start, end| lines.push(&value[start..end]));
+
+        lines
+    }
 
     fn plain() -> Viewport {
         Viewport {
@@ -1932,5 +2013,119 @@ mod tests {
         let rendered = render(&[Element::child(broken)], colored(None));
 
         assert!(strip(rendered).contains("héllo"));
+    }
+
+    /// The non-blank lines of `element` drawn `width` columns wide, with no color.
+    fn drawn_lines(element: Element, width: usize) -> Vec<String> {
+        render(&[element], narrow(width))
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// Each element below leaves its body six columns of room: fewer than the eight a fold needs, so
+    /// the body is cut to one line ending in the ellipsis instead of stacking a few letters per line.
+    #[test]
+    fn a_body_with_fewer_than_eight_columns_is_cut_to_one_line() {
+        let long = "acknowledged by the operator";
+        let cases = [
+            ("line", Element::line(long), 6),
+            ("listing item", element::listing(None, [long]), 10),
+            ("child", Element::child(long), 13),
+            ("facts value", element::facts(None, [("k", long)]), 11),
+            ("status", Element::status(Tone::Warn, long), 11),
+            ("rule status", Element::status_rule(Tone::Warn, long), 17),
+            ("message", Element::message(Tone::Info, long), 12),
+        ];
+
+        for (name, element, width) in cases {
+            let lines = drawn_lines(element, width);
+
+            assert_eq!(lines.len(), 1, "{name}: {lines:?}");
+            assert!(lines[0].ends_with("ack..."), "{name}: {lines:?}");
+            assert!(lines[0].width() <= width, "{name}: {lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_narrow_listing_draws_one_line_per_item() {
+        let items = ["first item to do", "second item to do", "third item to do"];
+        let lines = drawn_lines(element::listing(None, items), 10);
+
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        for (line, item) in lines.iter().zip(items) {
+            assert!(line.ends_with(&format!("{}...", &item[..3])), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_body_with_seven_columns_is_cut() {
+        let lines = drawn_lines(Element::line("acknowledged by the operator"), 7);
+
+        assert_eq!(lines, ["ackn..."]);
+    }
+
+    #[test]
+    fn a_body_with_eight_columns_still_folds() {
+        let lines = drawn_lines(Element::line("acknowledged by the operator"), 8);
+
+        assert!(lines.len() > 1, "{lines:?}");
+        assert!(lines.iter().all(|line| !line.ends_with("...")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_cut_too_narrow_for_its_ellipsis_keeps_what_fits() {
+        let lines = drawn_lines(Element::line("acknowledged"), 2);
+
+        assert_eq!(lines, ["ac"]);
+    }
+
+    #[test]
+    fn a_cut_starts_after_leading_spaces_and_skips_a_blank_body() {
+        assert_eq!(drawn_lines(Element::line("      leading"), 6), ["lea..."]);
+        assert_eq!(render(&[Element::line("            ")], narrow(6)), "");
+    }
+
+    #[test]
+    fn a_body_with_no_room_keeps_only_its_marker() {
+        let lines = drawn_lines(element::listing(None, ["acknowledged"]), 4);
+
+        assert_eq!(lines, ["  | "]);
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_wide_character_and_uses_the_unicode_ellipsis() {
+        let viewport = Viewport {
+            theme: Theme::new(
+                Depth::Basic,
+                Glyphs::Unicode,
+                Ground::Dark,
+                Brand::default(),
+            ),
+            ..narrow(5)
+        };
+
+        assert_eq!(
+            render(&[Element::line("abc漢字漢字")], viewport),
+            "abc\u{2026}\n"
+        );
+    }
+
+    #[test]
+    fn a_cut_styled_body_keeps_its_parts_styled_and_mutes_the_ellipsis() {
+        let viewport = Viewport {
+            color: true,
+            ..narrow(6)
+        };
+        let text = Text::styled([("ack", Role::Accent), ("nowledged", Role::Plain)]);
+        let rendered = render(&[Element::line(text)], viewport);
+        let muted = viewport.style(viewport.theme.muted());
+
+        assert_eq!(strip(rendered.clone()), "ack...\n");
+        assert!(
+            rendered.contains(&format!("{muted}...{muted:#}")),
+            "{rendered:?}"
+        );
     }
 }
