@@ -37,8 +37,8 @@ pub enum ExecutionError {
     ScriptNotFound(std::path::PathBuf),
 
     /// PHP engine configuration or initialization failed before the request began.
-    #[error("PHP engine initialization failed: {0}")]
-    Initialization(#[source] SapiError),
+    #[error(transparent)]
+    Initialization(SapiError),
 
     /// PHP could not start the request (engine-level failure).
     #[error("Request startup failed")]
@@ -108,7 +108,11 @@ pub struct Executor {
 
 impl Executor {
     pub(super) fn new() -> Result<Self, SapiError> {
-        super::RiphtSapi::ensure_started()?;
+        match super::RiphtSapi::currently_ready() {
+            Ok(()) => {}
+            Err(SapiError::NotInitialized) => super::RiphtSapi::start()?,
+            Err(error) => return Err(error),
+        }
 
         Ok(Self {
             _marker: std::marker::PhantomData,
@@ -282,9 +286,7 @@ impl Executor {
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
-            return Err(ExecutionError::ScriptNotFound(
-                ctx.script_path.clone(),
-            ));
+            return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
         let script_cstr = ctx.path_as_cstring()?;
@@ -360,9 +362,7 @@ impl Executor {
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
-            return Err(ExecutionError::ScriptNotFound(
-                ctx.script_path.clone(),
-            ));
+            return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
         let script_cstr = ctx.path_as_cstring()?;
@@ -439,9 +439,7 @@ impl Executor {
             .map_err(ExecutionError::from)?;
 
         if !ctx.script_path.exists() {
-            return Err(ExecutionError::ScriptNotFound(
-                ctx.script_path.clone(),
-            ));
+            return Err(ExecutionError::ScriptNotFound(ctx.script_path));
         }
 
         let script_cstr = ctx.path_as_cstring()?;

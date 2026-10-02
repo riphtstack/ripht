@@ -46,6 +46,12 @@ pub struct ExecutionContext {
 
 impl ExecutionContext {
     /// Starts a context for `path` with empty inputs.
+    ///
+    /// This constructor does not access the filesystem. Direct execution
+    /// starts the engine on demand before it checks whether `path` exists;
+    /// [`WebRequest::build`](crate::WebRequest::build) and
+    /// [`CliRequest::build`](crate::CliRequest::build) reject a missing script
+    /// while building the context instead.
     pub fn script(path: impl Into<PathBuf>) -> Self {
         Self {
             input: Vec::new(),

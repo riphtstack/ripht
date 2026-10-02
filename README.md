@@ -127,7 +127,7 @@ cargo run -p ripht --example execute_php --locked --offline
 The Rust side stays small:
 
 ```rust
-use ripht::{Engine, execution::WebRequest, run};
+use ripht::{execution::WebRequest, run};
 
 let script = "public/index.php";
 let request = WebRequest::get()
@@ -492,9 +492,9 @@ The embedded build is non-ZTS. PHP request state is process-global.
 
 | Contract | Practical effect |
 |---|---|
-| Configure before the first engine handle | Call `Engine::configure` during single-threaded startup |
+| Configure before engine initialization | Call `Engine::configure` before `start()`, `executor()`, or execution |
 | One PHP execution at a time | Engine calls cannot overlap in one process |
-| Handles are `!Send` | Keep each handle on the thread that owns it |
+| Reusable executors are `!Send` | Keep each `Executor` on its creating thread; namespace calls may move between threads while the engine is idle |
 | PHP failures are response facts | Inspect `exit_status` and diagnostics after a successful Rust call |
 | Buffered bodies have no size limit | Use streaming or a sink for large responses |
 | Streaming returns no buffered body | The callback or sink owns delivered bytes |

@@ -345,7 +345,7 @@ unsafe fn foreign_native_function(
 #[derive(Debug, Clone, Error)]
 #[non_exhaustive]
 pub enum SapiError {
-    /// No engine exists yet — call [`RiphtSapi::start`] first.
+    /// A live-engine operation ran before the engine started.
     #[error("PHP engine not initialized")]
     NotInitialized,
 
@@ -353,9 +353,12 @@ pub enum SapiError {
     #[error("PHP initialization failed: {0}")]
     InitializationFailed(String),
 
-    /// [`RiphtSapi::configure`] came after the engine already started.
+    /// [`RiphtSapi::configure`] came after the first initialization attempt.
+    ///
+    /// Initialization is process-global and one-shot, so configuration closes
+    /// whether that attempt succeeds or fails.
     #[error(
-        "PHP engine already initialized — configure() must be called before start() or execution"
+        "PHP initialization was already attempted — configure() must be called before start(), executor(), or execution"
     )]
     AlreadyInitialized,
 
@@ -457,13 +460,13 @@ pub enum SapiError {
     WrongThread,
 }
 
-/// Namespace for the embedded PHP engine. Start once, execute repeatedly.
+/// Namespace for the embedded PHP engine.
 ///
 /// The engine is a process-global singleton, so this is a namespace of
-/// associated functions rather than a value you hold: bring it up with
-/// [`start`](Self::start) (or [`start_with_isolated_ini`](Self::start_with_isolated_ini)),
-/// then call [`execute`](Self::execute) and friends directly. The process-wide
-/// engine admits one caller at a time (see the crate docs'
+/// associated functions rather than a value you hold. Call
+/// [`execute`](Self::execute) and friends directly for ordinary work; they
+/// start the engine on demand. The process-wide engine admits one caller at a
+/// time (see the crate docs'
 /// [thread model](crate#one-engine-one-caller-at-a-time)).
 ///
 /// Pick an execute method with the crate docs'
@@ -478,8 +481,9 @@ pub enum SapiError {
 /// [`clear_trace_patterns`](Self::clear_trace_patterns), and
 /// [`set_trace_enabled`](Self::set_trace_enabled) require a prior
 /// [`start`](Self::start) and report [`SapiError::NotInitialized`] (or `None`
-/// for `get_ini`) otherwise. Configuring or tuning an engine that is not up yet
-/// is a sequencing bug, so it is refused rather than silently booting. Use
+/// for `get_ini`) otherwise. Live INI or trace tuning on a cold engine is a
+/// sequencing bug, so it is refused rather than silently booting. Configuration
+/// is different: apply it before the first `start`, `executor`, or execution. Use
 /// `configure(…)?; execute(…)?` for ordinary execution, or
 /// `configure(…)?; start()?` when a process must prove PHP is ready before it
 /// accepts work.
@@ -488,17 +492,18 @@ pub struct RiphtSapi {
 }
 
 impl RiphtSapi {
-    /// Apply custom SAPI configuration before the first start or execution call.
+    /// Apply custom SAPI configuration before the first initialization attempt.
     ///
-    /// Must be called before PHP is initialized. Returns
-    /// [`SapiError::AlreadyInitialized`] if PHP is already running or
-    /// [`SapiError::AlreadyConfigured`] if `configure` was already called.
+    /// Must be called before PHP initialization is first attempted. Returns
+    /// [`SapiError::AlreadyInitialized`] after an initialization attempt,
+    /// whether it succeeded or failed, or [`SapiError::AlreadyConfigured`] if
+    /// `configure` was already called.
     ///
-    /// Call this from a single thread during startup. `configure` and
-    /// `start` are not internally synchronized against each other: a
-    /// `configure` racing a concurrent `start` may be silently ignored
-    /// (the engine reads defaults before the config lands). This matches the
-    /// non-ZTS, single-threaded-init contract of the crate.
+    /// Call this from a single thread during startup. `configure` is not
+    /// internally synchronized against `start`, `executor`, or the execution
+    /// methods: configuration racing any initialization path may be silently
+    /// ignored (the engine reads defaults before the config lands). This
+    /// matches the non-ZTS, single-threaded-init contract of the crate.
     pub fn configure(config: SapiConfig) -> Result<(), SapiError> {
         if PHP_INIT_RESULT
             .get()
@@ -525,10 +530,10 @@ impl RiphtSapi {
     /// observes the already-initialized engine and returns `Ok(())` — so
     /// independent components may each call it defensively at startup. Set any
     /// configuration through [`RiphtSapi::configure`] *before* the first
-    /// `start`; execution APIs also ensure the engine is started, so an
-    /// explicit `start` is optional for ordinary execution. Call it at a
-    /// process boot boundary when PHP must be ready before the process accepts
-    /// work.
+    /// `start`, `executor`, or execution call. Execution APIs also start the
+    /// engine, so an explicit `start` is optional for ordinary execution. Call
+    /// it at a process boot boundary when PHP must be ready before the process
+    /// accepts work.
     ///
     /// # Errors
     ///
@@ -544,8 +549,9 @@ impl RiphtSapi {
     ///
     /// A configured [`SapiConfig::ini_path`] still applies. The process
     /// environment is restored exactly after the first initialization attempt,
-    /// including a returned error or a Rust unwind. Later calls use the
-    /// already-initialized engine without changing the environment.
+    /// including a returned error or a Rust unwind. Later calls do not mask the
+    /// environment again: they reuse a healthy engine or return the cached
+    /// startup error.
     ///
     /// # Safety
     ///
@@ -556,21 +562,6 @@ impl RiphtSapi {
     /// installed bailout target; this method does not alter that PHP contract.
     pub unsafe fn start_with_isolated_ini() -> Result<(), SapiError> {
         Self::init(true)
-    }
-
-    /// Ensures the engine is started, initializing it if it is not up yet.
-    ///
-    /// The warm path — an already-initialized, live engine — costs two atomic
-    /// loads through [`currently_ready`](Self::currently_ready) and never
-    /// touches the occupancy lock, so an execution that calls this before
-    /// claiming the engine does not nest engine entries. Only the cold path
-    /// runs [`start`](Self::start).
-    fn ensure_started() -> Result<(), SapiError> {
-        if Self::currently_ready().is_ok() {
-            return Ok(());
-        }
-
-        Self::start()
     }
 
     fn init(isolate_ini: bool) -> Result<(), SapiError> {

@@ -155,12 +155,9 @@ shim.
 
 ## Quick start
 
-Add the crate to your `Cargo.toml`:
-
-```toml
-[dependencies]
-ripht-php-sapi = "0.2.0-beta.1"
-```
+This README documents the unreleased workspace `0.3.0-beta.1` API. The latest
+crates.io release is `0.1.0-rc.9`, which predates this API. A public dependency
+line belongs here once this version has a published source.
 
 For convenience, the crate provides a `prelude` module — import it with `use ripht_php_sapi::prelude::*;` to get commonly used types.
 
@@ -184,6 +181,12 @@ let res = RiphtSapi::execute(req).expect("execution failed");
 assert_eq!(res.status_code(), 200);
 println!("{}", res.body_string());
 ```
+
+Execution starts the process-global engine on demand. Apply `SapiConfig` before
+the first explicit start, executor acquisition, or execution. Call
+`RiphtSapi::start()` explicitly only to prove PHP is ready before accepting
+work, to select isolated INI startup, or before using live INI and trace
+controls.
 
 The query string comes from the request URI; `$_GET['id']` is `"123"` here.
 

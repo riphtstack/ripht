@@ -362,7 +362,7 @@ impl FunctionTrace {
 ///
 /// # Safety
 ///
-/// `table` must point to `count` initialised entries.
+/// `table` must point to `count` initialized entries.
 unsafe fn arena_len(table: *const ffi::ripht_trace_name, count: i32) -> usize {
     if count <= 0 {
         return 0;

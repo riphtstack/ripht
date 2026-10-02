@@ -114,7 +114,7 @@
   explicitly. Callers add one argument per call site; see
   `examples/native_bridge.rs`.
 - The C shim moved out of a `build.rs` string literal into tracked sources
-  under `csrc/`. No behaviour change — the extraction was verified
+  under `csrc/`. No behavior change — the extraction was verified
   byte-identical with an unchanged exported-symbol set. A raw string delimited
   by `r#"` ends at the byte sequence `"#`, which C code containing it would
   have closed silently.
@@ -131,8 +131,8 @@
   `RiphtSapi::try_instance_with_isolated_ini()`** — replaced by
   `RiphtSapi::start()` and `RiphtSapi::start_with_isolated_ini()`, which return
   `Result<(), SapiError>` instead of a handle. Configure before the first
-  execution; call `RiphtSapi::start()?` explicitly only when startup itself is
-  the boundary being established.
+  explicit start or execution; call `RiphtSapi::start()?` explicitly only when
+  startup itself is the boundary being established.
 
 ### Fixed
 - **A native function whose name is already a PHP function (built-in or

@@ -3,9 +3,9 @@
 //! [`SapiConfig`] is a builder for the values PHP reads once at module
 //! startup: the SAPI name (`php_sapi_name()`), pretty name, `SERVER_SOFTWARE`,
 //! module-level INI entries, and `php.ini` discovery behavior. Apply it via
-//! [`super::RiphtSapi::configure`] before the first
-//! [`super::RiphtSapi::start`] call. The defaults below are live at
-//! module startup.
+//! [`super::RiphtSapi::configure`] before the first explicit
+//! [`super::RiphtSapi::start`], executor acquisition, or execution. The
+//! defaults below are live at module startup.
 
 use std::collections::HashSet;
 use std::ffi::{CStr, CString};
@@ -299,9 +299,10 @@ impl SapiConfig {
 
     /// Registers the per-function tracer when the engine starts.
     ///
-    /// Must be set before the first [`RiphtSapi::start`] call, because the
-    /// registration window is a module MINIT inside `php_module_startup`. A
-    /// process that starts without it cannot gain it later.
+    /// Must be set before the first explicit [`RiphtSapi::start`], executor
+    /// acquisition, or execution, because each consumes the module MINIT
+    /// registration window inside `php_module_startup`. A process that starts
+    /// without it cannot gain it later.
     ///
     /// [`RiphtSapi::start`]: crate::RiphtSapi::start
     #[must_use]

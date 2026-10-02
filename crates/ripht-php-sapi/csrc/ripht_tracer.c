@@ -73,11 +73,11 @@ static uint64_t rt_now_ns(void) {
 }
 #else
 static uint64_t rt_now_ns(void) {
-    /* Zero-initialised because the fields are read unconditionally below. The
+    /* Zero-initialized because the fields are read unconditionally below. The
      * call cannot fail here — the only documented errors are an invalid clock
      * id and an unwritable buffer, and both are fixed at compile time — but a
-     * failure that left `ts` indeterminate would be undefined behaviour rather
-     * than a wrong duration, so the initialiser is not optional. */
+     * failure that left `ts` indeterminate would be undefined behavior rather
+     * than a wrong duration, so the initializer is not optional. */
     struct timespec ts = {0};
 
     (void) clock_gettime(CLOCK_MONOTONIC_RAW, &ts);

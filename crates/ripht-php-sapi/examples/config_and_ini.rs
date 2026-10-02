@@ -1,11 +1,11 @@
 //! Engine configuration with `SapiConfig`: SAPI identity, startup INI, and
 //! how it differs from per-request overrides.
 //!
-//! `SapiConfig` applies once, before the first execution starts PHP —
-//! it owns startup-consumed settings (`output_buffering`,
-//! `variables_order`, ...) that per-request `.with_ini()` overrides cannot
-//! change. Per-request overrides suit runtime-read settings and are
-//! restored after each request.
+//! `SapiConfig` applies once, before the first explicit start, executor
+//! acquisition, or execution — it owns startup-consumed settings
+//! (`output_buffering`, `variables_order`, ...) that per-request `.with_ini()`
+//! overrides cannot change. Per-request overrides suit runtime-read settings
+//! and are restored after each request.
 //!
 //! Run: `cargo run --example config_and_ini`
 
@@ -19,7 +19,8 @@ fn script() -> PathBuf {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // Configure before the first execution — this is engine startup state.
+    // Configure before the first explicit start, executor acquisition, or
+    // execution — this is engine startup state.
     RiphtSapi::configure(
         SapiConfig::new()
             .sapi_name("embed")

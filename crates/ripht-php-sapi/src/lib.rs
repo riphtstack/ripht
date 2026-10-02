@@ -22,8 +22,10 @@
 //!
 //! Execution starts the engine on demand, so the simple path above needs no
 //! explicit boot. Configuration and live lifecycle operations do not start it:
-//! configure before the first execution, and call `RiphtSapi::start()?` before
-//! setting INI or trace patterns. See [`RiphtSapi`] for the full contract.
+//! configure before the first explicit start, executor acquisition, or
+//! execution, and call
+//! `RiphtSapi::start()?` before setting INI or trace patterns. See [`RiphtSapi`]
+//! for the full contract.
 //!
 //! Building the crate needs a static PHP prefix
 //! (`RIPHT_PHP_SAPI_PREFIX`) — see the README's "Getting a PHP prefix".
@@ -80,7 +82,8 @@
 //! the registration window is a module MINIT inside `php_module_startup`, so a
 //! process that starts without the capability cannot gain it later, and
 //! declining to register is the only genuinely free option. Configure it before
-//! the first [`RiphtSapi::start`] call:
+//! the first explicit start, executor acquisition, or execution, because each
+//! consumes that startup window:
 //!
 //! ```no_run
 //! use ripht_php_sapi::{RiphtSapi, SapiConfig};

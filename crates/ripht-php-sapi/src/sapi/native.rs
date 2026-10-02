@@ -361,7 +361,7 @@ pub struct Function {
 /// # Errors
 ///
 /// Returns [`SapiError::AlreadyInitialized`](crate::SapiError::AlreadyInitialized)
-/// if PHP is already running, or
+/// after the first initialization attempt, whether it succeeded or failed, or
 /// [`SapiError::AlreadyConfigured`](crate::SapiError::AlreadyConfigured) if
 /// either configuration entry point was already called. A colliding table is
 /// not rejected here: the first explicit start or execution reports it.
@@ -435,7 +435,7 @@ impl Function {
     ///
     /// Lets a host assert that its own name table and the entries it built from
     /// that table still agree — the kind of index slip that otherwise registers
-    /// a handler under a neighbour's name and compiles cleanly.
+    /// a handler under a neighbor's name and compiles cleanly.
     pub const fn registered_name(&self) -> *const c_char {
         self.entry.fname
     }

@@ -35,9 +35,6 @@ fn other_failures_preserve_typed_sources() {
         SapiError::InvalidSapiName("em\0bed".into()),
     ));
     let initialization = ExecutionError::from(SapiError::NotInitialized);
-    let command_initialization = ExecutionError::from(CommandExecutionError::Execution(
-        SapiExecutionError::Initialization(SapiError::InvalidPrettyName("bad\0name".into())),
-    ));
     let command = ExecutionError::from(CommandExecutionError::InvalidOperand);
 
     assert!(matches!(execution, ExecutionError::Execution(_)));
@@ -46,11 +43,13 @@ fn other_failures_preserve_typed_sources() {
         ExecutionError::Initialization(SapiError::InvalidSapiName(_))
     ));
     assert!(matches!(initialization, ExecutionError::Initialization(_)));
-    assert!(matches!(
-        command_initialization,
-        ExecutionError::Initialization(SapiError::InvalidPrettyName(_))
-    ));
     assert!(matches!(command, ExecutionError::Command(_)));
+    assert!(
+        lazy_initialization
+            .source()
+            .and_then(|source| source.downcast_ref::<SapiError>())
+            .is_some()
+    );
     assert!(
         execution
             .source()
