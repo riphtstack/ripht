@@ -757,16 +757,71 @@ pub fn signal_subscriber(socket: DuplexSocket) {
         subscribers.push(Subscriber { id, stream: writer });
     }
 
-    // A thread blocked in `recv` on an AF_UNIX stream socket can miss the wakeup for the
-    // peer's end of stream on macOS (measured: 8 lost in 60,000 half-closes; none in
-    // 400,000 with `poll` and a non-blocking `recv`), so the thread waits in `poll`.
-    let fd = stream.as_raw_fd();
-
-    read_until_end(&mut NonBlockingRead(&stream), || {
-        wait_readable(fd, None).map(drop)
-    });
+    read_subscriber(&stream);
 
     subscribers().retain(|subscriber| subscriber.id != id);
+}
+
+/// What the subscriber thread waits in between reads: `poll(2)` on `fd` with no timeout.
+///
+/// A thread blocked in `recv` on an AF_UNIX stream socket can miss the wakeup for the
+/// peer's end of stream on macOS (measured: 61 lost in 400,000 half-closes; none in
+/// 400,000 with `poll` and a non-blocking `recv`), so the thread waits here. A receive
+/// timeout would also work, but it wakes the thread every interval for as long as the
+/// subscription lives.
+fn subscriber_wait(fd: RawFd) -> io::Result<()> {
+    #[cfg(test)]
+    waits::record(fd);
+
+    wait_readable(fd, None).map(drop)
+}
+
+/// How often each descriptor entered [`subscriber_wait`], so a test can see that the
+/// production read loop waits through it, and how many times.
+#[cfg(test)]
+mod waits {
+    use std::collections::HashMap;
+    use std::os::fd::RawFd;
+    use std::sync::{Mutex, PoisonError};
+
+    static ENTERED: Mutex<Option<HashMap<RawFd, u64>>> = Mutex::new(None);
+
+    pub(super) fn record(fd: RawFd) {
+        *ENTERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .entry(fd)
+            .or_default() += 1;
+    }
+
+    pub(super) fn entered(fd: RawFd) -> u64 {
+        ENTERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|entered| entered.get(&fd).copied())
+            .unwrap_or(0)
+    }
+
+    pub(super) fn forget(fd: RawFd) {
+        if let Some(entered) = ENTERED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+        {
+            entered.remove(&fd);
+        }
+    }
+}
+
+/// Reads and discards what the peer sends until its end of stream, whether it closed the
+/// socket or only half-closed its write side: [`subscriber_wait`], then a read that never
+/// blocks.
+fn read_subscriber(stream: &UnixStream) {
+    let fd = stream.as_raw_fd();
+
+    read_until_end(&mut NonBlockingRead(stream), || subscriber_wait(fd));
 }
 
 /// Reads a socket with `MSG_DONTWAIT` on every call, leaving the descriptor's own
@@ -820,7 +875,6 @@ fn read_until_end(reader: &mut impl Read, mut wait: impl FnMut() -> io::Result<(
 #[cfg(test)]
 mod tests {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -828,7 +882,7 @@ mod tests {
 
     use super::{
         Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
-        read_until_end, release, signal_frame, wait_readable,
+        read_subscriber, read_until_end, release, signal_frame, subscriber_wait,
     };
     use crate::extension::floor::{duplex, reactor, test_globals};
 
@@ -1066,57 +1120,152 @@ mod tests {
         assert!(reader.0.is_empty(), "every scripted read was consumed");
     }
 
-    #[test]
-    fn the_subscriber_read_returns_promptly_when_the_peer_closes() {
-        let (local, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        let reader = thread::spawn(move || {
-            let fd = local.as_raw_fd();
-
-            read_until_end(&mut NonBlockingRead(&local), || {
-                wait_readable(fd, None).map(drop)
-            });
-
-            Instant::now()
-        });
-
-        thread::sleep(Duration::from_millis(150));
-        let closed = Instant::now();
-        drop(peer);
-        let returned = reader.join().expect("reader thread");
-
-        assert!(
-            returned.duration_since(closed) <= Duration::from_millis(100),
-            "returned {:?} after the close",
-            returned.duration_since(closed)
-        );
+    fn pair() -> (
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    ) {
+        std::os::unix::net::UnixStream::pair().expect("socketpair")
     }
 
-    /// Each pass through the wait is a wakeup of the thread. A subscriber that
-    /// receives nothing waits once, however long it lives; a receive timeout would
-    /// pass through it every interval.
-    #[test]
-    fn an_idle_subscriber_waits_once() {
-        let (local, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        let passes = std::sync::Arc::new(AtomicU64::new(0));
-        let counted = std::sync::Arc::clone(&passes);
-        let reader = thread::spawn(move || {
-            let fd = local.as_raw_fd();
-
-            read_until_end(&mut NonBlockingRead(&local), || {
-                counted.fetch_add(1, Ordering::Relaxed);
-
-                wait_readable(fd, None).map(drop)
-            });
+    /// Runs `body` on a thread and returns whether it finished within `within`.
+    fn finishes_within(
+        within: Duration,
+        body: impl FnOnce() + Send + 'static,
+    ) -> (bool, thread::JoinHandle<()>) {
+        let (done, finished) = std::sync::mpsc::channel();
+        let handle = thread::spawn(move || {
+            body();
+            let _ = done.send(());
         });
 
-        thread::sleep(Duration::from_millis(400));
-        let idle = passes.load(Ordering::Relaxed);
+        (finished.recv_timeout(within).is_ok(), handle)
+    }
+
+    #[test]
+    fn the_subscriber_wait_has_no_timeout() {
+        let (local, peer) = pair();
+        let fd = local.as_raw_fd();
+        let (returned, handle) = finishes_within(Duration::from_millis(400), move || {
+            subscriber_wait(fd).expect("wait");
+            drop(local);
+        });
+
+        assert!(!returned, "an idle subscriber wait returned on its own");
         drop(peer);
-        reader.join().expect("reader thread");
+        handle.join().expect("waiter");
+    }
+
+    #[test]
+    fn the_subscriber_wait_returns_for_data_and_for_end_of_stream() {
+        use std::io::Write;
+
+        let (local, mut peer) = pair();
+        peer.write_all(b"x").expect("write");
+        subscriber_wait(local.as_raw_fd()).expect("data");
+        drop(peer);
+        subscriber_wait(local.as_raw_fd()).expect("end of stream");
+    }
+
+    #[test]
+    fn an_interrupted_wait_is_retried_and_the_subscriber_goes_on() {
+        let mut reader = Scripted(vec![Ok(2), Ok(1)]);
+        let mut waits = vec![
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(()),
+            Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            Ok(()),
+            Ok(()),
+        ];
+
+        read_until_end(&mut reader, || waits.remove(0));
+
+        assert!(reader.0.is_empty(), "every scripted read was consumed");
+        assert!(waits.is_empty(), "every scripted wait was consumed");
+    }
+
+    #[test]
+    fn a_wait_that_fails_for_good_ends_the_subscriber() {
+        let mut reader = Scripted(vec![Ok(1)]);
+
+        read_until_end(&mut reader, || {
+            Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+        });
+
+        assert_eq!(reader.0.len(), 1, "no read followed the failed wait");
+    }
+
+    #[test]
+    fn a_non_blocking_read_of_an_idle_socket_would_block() {
+        use std::io::Read;
+
+        let (local, _peer) = pair();
+        let (returned, handle) = finishes_within(Duration::from_millis(500), move || {
+            let error = NonBlockingRead(&local)
+                .read(&mut [0_u8; 8])
+                .expect_err("nothing to read");
+
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        });
+
+        assert!(returned, "the read of an idle socket blocked");
+        handle.join().expect("reader");
+    }
+
+    #[test]
+    fn the_subscriber_read_keeps_waiting_through_data_and_idle_until_the_peer_ends() {
+        use std::io::Write;
+
+        let (local, mut peer) = pair();
+        let fd = local.as_raw_fd();
+        super::waits::forget(fd);
+        let (returned, handle) = finishes_within(Duration::from_millis(500), move || {
+            read_subscriber(&local);
+        });
+        assert!(!returned, "an idle subscriber read returned on its own");
+        let idle = super::waits::entered(fd);
+        peer.write_all(b"ignored").expect("write");
+        thread::sleep(Duration::from_millis(100));
+        drop(peer);
+        handle.join().expect("reader");
 
         assert_eq!(
             idle, 1,
-            "the idle subscriber passed through its wait {idle} times"
+            "the production read loop passed through the shared wait {idle} times while idle"
         );
+    }
+
+    /// The peer ends the stream three ways: a close, a half-close after a write, and a
+    /// half-close with nothing written. Each must end the subscriber at once, however often
+    /// the kernel loses a wakeup for a blocked `recv`.
+    #[test]
+    fn every_way_a_peer_ends_the_stream_ends_the_subscriber() {
+        use std::io::Write;
+        use std::net::Shutdown;
+
+        for round in 0..3_000 {
+            for way in 0..3 {
+                let (local, mut peer) = pair();
+                let reader = thread::spawn(move || read_subscriber(&local));
+
+                match way {
+                    0 => drop(peer),
+                    1 => {
+                        peer.write_all(b"frame").expect("write");
+                        peer.shutdown(Shutdown::Write).expect("half-close");
+                    }
+                    _ => peer.shutdown(Shutdown::Write).expect("half-close"),
+                }
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !reader.is_finished() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "round {round}, way {way}: the subscriber missed the end of stream"
+                    );
+                    thread::sleep(Duration::from_micros(200));
+                }
+                reader.join().expect("reader");
+            }
+        }
     }
 }
