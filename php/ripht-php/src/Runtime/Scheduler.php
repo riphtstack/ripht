@@ -605,6 +605,18 @@ final class Scheduler
         return $this->waits;
     }
 
+    /**
+     * How the loop has polled the reactor: with no timeout, with one, and the longest timeout.
+     *
+     * @internal
+     *
+     * @return array{unbounded: int, bounded: int, longestBoundNs: int}
+     */
+    public function pollCounts(): array
+    {
+        return $this->reactor->pollCounts();
+    }
+
     /** Half-close a socket handle's write side; its read side and any park on it stay live. */
     public function fdShutdownWrite(int $handle): void
     {

@@ -23,6 +23,13 @@ final class Reactor
 {
     private bool $open = false;
 
+    /** Polls issued with no timeout (blocking until an event), and with one; see {@see pollCounts}. */
+    private int $unboundedPolls = 0;
+
+    private int $boundedPolls = 0;
+
+    private int $longestBoundNs = 0;
+
     private function ensureOpen(): void
     {
         if ($this->open) {
@@ -108,12 +115,29 @@ final class Reactor
     public function poll(?int $timeoutNs): array
     {
         $this->ensureOpen();
+        if ($timeoutNs === null) {
+            $this->unboundedPolls++;
+        } else {
+            $this->boundedPolls++;
+            $this->longestBoundNs = max($this->longestBoundNs, $timeoutNs);
+        }
         $result = ripht_fd_poll($timeoutNs);
         if (($result['ok'] ?? false) !== true) {
             throw new ReactorFault('fd_poll: ' . ($result['reason'] ?? 'unknown'));
         }
 
         return $result['events'];
+    }
+
+    /**
+     * How the loop has polled so far: with no timeout, with one, and the longest timeout in
+     * nanoseconds. Lets a test see that a hold blocks without a bound.
+     *
+     * @return array{unbounded: int, bounded: int, longestBoundNs: int}
+     */
+    public function pollCounts(): array
+    {
+        return ['unbounded' => $this->unboundedPolls, 'bounded' => $this->boundedPolls, 'longestBoundNs' => $this->longestBoundNs];
     }
 
     public function read(int $handle, int $max): string
