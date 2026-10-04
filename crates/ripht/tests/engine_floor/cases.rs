@@ -38,6 +38,9 @@ use serde_json::Value;
 /// Selects the case a subprocess runs.
 const CASE_ENV: &str = "RIPHT_TEST_FLOOR_CASE";
 
+/// The preamble layout version this build speaks (`floor/fork.rs` `VERSION`).
+const PREAMBLE_VERSION: u8 = 2;
+
 /// Names the file the duplex handler writes when its peer closes.
 const MARKER_ENV: &str = "RIPHT_TEST_FLOOR_MARKER";
 
@@ -100,6 +103,51 @@ const CASES: &[Case] = &[
     ),
     #[cfg(unix)]
     ("start_ignores_sigpipe", start_ignores_sigpipe),
+    ("child_inherits_the_host_ini", child_inherits_the_host_ini),
+    (
+        "child_of_a_host_with_no_ini_gets_the_defaults",
+        child_of_a_host_with_no_ini_gets_the_defaults,
+    ),
+    (
+        "child_keeps_a_host_time_limit",
+        child_keeps_a_host_time_limit,
+    ),
+    (
+        "child_refuses_ini_php_cannot_hold",
+        child_refuses_ini_php_cannot_hold,
+    ),
+    (
+        "oversized_ini_refuses_at_start",
+        oversized_ini_refuses_at_start,
+    ),
+    (
+        "oversized_ini_refuses_a_later_fork_boot",
+        oversized_ini_refuses_a_later_fork_boot,
+    ),
+    (
+        "grandchild_inherits_the_same_ini",
+        grandchild_inherits_the_same_ini,
+    ),
+    (
+        "child_runs_a_prepend_that_php_ini_set",
+        child_runs_a_prepend_that_php_ini_set,
+    ),
+    (
+        "child_loads_the_working_directory_php_ini_when_the_host_does",
+        child_loads_the_working_directory_php_ini_when_the_host_does,
+    ),
+    (
+        "prepend_keeps_its_own_global_p",
+        prepend_keeps_its_own_global_p,
+    ),
+    (
+        "child_does_not_inherit_ini_set",
+        child_does_not_inherit_ini_set,
+    ),
+    (
+        "child_with_a_missing_prepend_exits_fatal",
+        child_with_a_missing_prepend_exits_fatal,
+    ),
 ];
 
 /// The one case that must run without `EngineProcess::enter`.
@@ -289,7 +337,14 @@ fn run_json(code: &str) -> Result<Value, Box<dyn Error>> {
 /// The parent side of one fork: run, send one init frame, read one reply, reap.
 /// `needle` is sent in the init frame for the child's environment scan.
 fn fork_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
+    fork_round_trip_with(needle, false, "")
+}
+
+/// [`fork_round_trip`] with the child asked to fork one grandchild when `nested`,
+/// and `pre` run as PHP in the parent first.
+fn fork_round_trip_with(needle: &str, nested: bool, pre: &str) -> Result<Value, Box<dyn Error>> {
     let code = r#"
+        PRE_CODE
         function floor_read_exact(int $h, int $n): ?string {
             $buffer = '';
             while (strlen($buffer) < $n) {
@@ -308,20 +363,36 @@ fn fork_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
         }
         $body = 'engine-floor-wire-body';
         $mint = ripht_fingerprint_mint($body);
-        $init = json_encode(['body' => $body, 'fp' => $mint['fp'] ?? '', 'needle' => hex2bin('NEEDLE_HEX')]);
+        $init = json_encode(['body' => $body, 'fp' => $mint['fp'] ?? '', 'needle' => hex2bin('NEEDLE_HEX'), 'nested' => NESTED_BOOL]);
         $frame = pack('N', strlen($init)) . $init;
+        $wrote = true;
         while ($frame !== '') {
             $written = ripht_fd_write($run['handle'], $frame);
             if (($written['ok'] ?? false) !== true) {
-                echo json_encode(['run' => ['ok' => true], 'write' => $written]);
-                return;
+                // A child that already exited (a failing prepend) refuses the write.
+                $wrote = false;
+                break;
             }
             $frame = substr($frame, $written['written']);
         }
-        $prefix = floor_read_exact($run['handle'], 4);
+        $prefix = $wrote ? floor_read_exact($run['handle'], 4) : null;
         $reply = $prefix === null ? null : floor_read_exact($run['handle'], unpack('N', $prefix)[1]);
         $reaped = ripht_process_reap($run['pid']);
+        ob_start();
+        phpinfo(INFO_GENERAL);
+        $info = (string) ob_get_clean();
+        $parent_ini = [
+            'sapi' => PHP_SAPI,
+            'php_binary' => PHP_BINARY,
+            'server_software' => $_SERVER['SERVER_SOFTWARE'] ?? null,
+            'server_api' => preg_match('/Server API\\s*(?:=>|<\\/td><td class="v">)\\s*([^<\\n]*)/', $info, $m) === 1 ? trim($m[1]) : null,
+        ];
+        foreach (['auto_prepend_file', 'memory_limit', 'display_errors', 'html_errors', 'max_execution_time'] as $name) {
+            $parent_ini[$name] = ini_get($name);
+        }
+        $parent_ini['max_execution_time_startup'] = ini_get_all(null, true)['max_execution_time']['global_value'];
         echo json_encode([
+            'parent_ini' => $parent_ini,
             'run' => ['ok' => true],
             'init' => base64_encode($init),
             'parent_mint' => $mint,
@@ -330,7 +401,9 @@ fn fork_round_trip(needle: &str) -> Result<Value, Box<dyn Error>> {
             'root_secret_env_absent' => getenv('RIPHT_FP_SECRET') === false,
         ]);
     "#
-    .replace("NEEDLE_HEX", &hex(needle.as_bytes()));
+    .replace("NEEDLE_HEX", &hex(needle.as_bytes()))
+    .replace("NESTED_BOOL", if nested { "true" } else { "false" })
+    .replace("PRE_CODE", pre);
 
     run_json(&code)
 }
@@ -341,9 +414,18 @@ fn hex(bytes: &[u8]) -> String {
 
 /// Starts a forking engine: fork boot, `secret`, and a `cli` engine.
 fn start_forking(process: &EngineProcess, secret: FingerprintSecret) -> CaseResult {
+    start_forking_with(process, secret, cli_config())
+}
+
+/// Starts a forking engine whose host configuration is `config`.
+fn start_forking_with(
+    process: &EngineProcess,
+    secret: FingerprintSecret,
+    config: SapiConfig,
+) -> CaseResult {
     process.fork_boot(ForkBoot::autoload(fixture_autoload()))?;
     process.fingerprint_secret(secret)?;
-    process.start(cli_config())?;
+    process.start(config)?;
 
     Ok(())
 }
@@ -424,7 +506,7 @@ fn preamble_rejects_bad_version_before_engine_start(_process: EngineProcess) -> 
     let mut body = Vec::new();
 
     body.extend_from_slice(b"RPF");
-    body.push(2);
+    body.push(PREAMBLE_VERSION + 1);
     body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
     body.extend_from_slice(autoload);
     body.extend_from_slice(&0_u32.to_be_bytes());
@@ -703,4 +785,362 @@ fn sigpipe_disposition() -> Result<libc::sighandler_t, Box<dyn Error>> {
     }
 
     Ok(current.sa_sigaction)
+}
+
+/// An `auto_prepend_file` that is a name, not a file: a `data:` URI whose body is
+/// `<?php const RIPHT_TEST_PREPENDED = 'virtual';`, percent-encoded so the INI parse
+/// sees no special character. It stands in for a host's compile-hook name; opening
+/// it as a path would fail.
+const VIRTUAL_PREPEND: &str =
+    "data://text/plain,%3C%3Fphp%20const%20RIPHT_TEST_PREPENDED%20%3D%20%27virtual%27%3B";
+
+/// A `data:` prepend that records whether a global `$p` existed before it ran, then
+/// defines its own `$p`: `<?php $seen = isset($p) ? 'leak' : 'clean'; $p = 'mine';`.
+const GLOBAL_P_PREPEND: &str = "data://text/plain,%3C%3Fphp%20%24seen%20%3D%20isset%28%24p%29%20%3F%20%27leak%27%20%3A%20%27clean%27%3B%20%24p%20%3D%20%27mine%27%3B";
+
+/// What the child's `ini_get` returned for each name the fixture reads.
+fn child_ini(reply: &Value) -> &Value {
+    &reply["ini"]
+}
+
+/// A host configuration that sets every inherited kind of thing: entries, a virtual
+/// prepend, and the identity strings.
+fn host_config() -> SapiConfig {
+    // PHP defines PHP_BINARY only for a path it can resolve and execute, so the host's
+    // is this test binary, canonicalized the way PHP does.
+    let executable = fs::canonicalize(env::current_exe().expect("current_exe"))
+        .expect("canonical executable")
+        .to_string_lossy()
+        .into_owned();
+
+    cli_config()
+        .ini_entry("allow_url_include", "1")
+        .ini_entry("auto_prepend_file", VIRTUAL_PREPEND)
+        .ini_entry("memory_limit", "192M")
+        .ini_entry("display_errors", "stderr")
+        .executable_location(executable)
+        .pretty_name("Floor Host")
+        .server_software("floor-host/1")
+}
+
+/// The child sees the host's INI, not the engine defaults: the same
+/// `auto_prepend_file` (a virtual name the child must not open as a file, and which
+/// it runs once, before its autoload file), `memory_limit` and `display_errors` as
+/// the parent, and the same `PHP_BINARY`, Server API name and `SERVER_SOFTWARE`. It
+/// stays the `cli` SAPI.
+fn child_inherits_the_host_ini(process: EngineProcess) -> CaseResult {
+    start_forking_with(&process, FingerprintSecret::ephemeral()?, host_config())?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+    let child = child_ini(reply);
+
+    for (name, expected) in [
+        ("auto_prepend_file", VIRTUAL_PREPEND),
+        ("memory_limit", "192M"),
+        ("display_errors", "stderr"),
+        ("sapi", "cli"),
+        ("server_api", "Floor Host"),
+    ] {
+        ensure(child[name] == expected, || {
+            format!(
+                "child {name} is {}, expected {expected}: {reply}",
+                child[name]
+            )
+        })?;
+    }
+
+    ensure(
+        child["php_binary"] != "" && child["php_binary"] == round_trip["parent_ini"]["php_binary"],
+        || format!("PHP_BINARY differs or is empty in the child: {round_trip}"),
+    )?;
+    ensure(reply["prepended"] == "virtual", || {
+        format!("the child did not run the host's auto_prepend_file: {reply}")
+    })?;
+    ensure(reply["autoload_saw_prepend"] == true, || {
+        format!("the autoload file loaded before the prepend ran: {reply}")
+    })?;
+    ensure(child == &round_trip["parent_ini"], || {
+        format!(
+            "child ini {child} differs from parent {}",
+            round_trip["parent_ini"]
+        )
+    })
+}
+
+/// A child that forks again passes the same INI on: its own record comes from its
+/// preamble, so a grandchild is not left with the defaults.
+fn grandchild_inherits_the_same_ini(process: EngineProcess) -> CaseResult {
+    start_forking_with(&process, FingerprintSecret::ephemeral()?, host_config())?;
+
+    let round_trip = fork_round_trip_with("", true, "")?;
+    let reply = child_reply(&round_trip)?;
+    let grandchild = &reply["grandchild"];
+
+    ensure(grandchild["exit"] == 0, || {
+        format!("the grandchild did not finish cleanly: {reply}")
+    })?;
+
+    let grand = &grandchild["reply"];
+
+    ensure(child_ini(grand) == &round_trip["parent_ini"], || {
+        format!(
+            "grandchild ini {} differs from the host's {}",
+            child_ini(grand),
+            round_trip["parent_ini"]
+        )
+    })?;
+    ensure(grand["prepended"] == "virtual", || {
+        format!("the grandchild did not run the prepend: {grand}")
+    })
+}
+
+/// An `auto_prepend_file` that comes from a `php.ini` the child loads (through the
+/// inherited `ini_path`) is run too, because the child asks the engine for the
+/// value rather than re-reading the host's entries.
+fn child_runs_a_prepend_that_php_ini_set(process: EngineProcess) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+
+    fs::write(
+        directory.path().join("php.ini"),
+        format!("allow_url_include=1\nauto_prepend_file=\"{VIRTUAL_PREPEND}\"\n"),
+    )?;
+
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        cli_config()
+            .ignore_php_ini(false)
+            .ini_path(directory.path().to_string_lossy().into_owned()),
+    )?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+
+    ensure(
+        child_ini(reply)["auto_prepend_file"] == VIRTUAL_PREPEND,
+        || format!("the child did not load the host's php.ini: {reply}"),
+    )?;
+    ensure(reply["prepended"] == "virtual", || {
+        format!("a prepend from php.ini did not run in the child: {reply}")
+    })
+}
+
+/// A host that lets PHP read a `php.ini` from the working directory has its child do
+/// the same.
+fn child_loads_the_working_directory_php_ini_when_the_host_does(
+    process: EngineProcess,
+) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+
+    fs::write(directory.path().join("php.ini"), "memory_limit=77M\n")?;
+    env::set_current_dir(directory.path())?;
+
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        cli_config().ignore_php_ini(false).ignore_cwd_ini(false),
+    )?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+
+    ensure(round_trip["parent_ini"]["memory_limit"] == "77M", || {
+        format!("the host did not load the working-directory php.ini: {round_trip}")
+    })?;
+    ensure(child_ini(reply)["memory_limit"] == "77M", || {
+        format!("the child did not load the working-directory php.ini: {reply}")
+    })
+}
+
+/// The boot snippet leaves no variable in the global scope: a prepend sees no `$p`
+/// before it runs and keeps the `$p` it defines.
+fn prepend_keeps_its_own_global_p(process: EngineProcess) -> CaseResult {
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        cli_config()
+            .ini_entry("allow_url_include", "1")
+            .ini_entry("auto_prepend_file", GLOBAL_P_PREPEND),
+    )?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+
+    ensure(reply["prepend_saw_p"] == "clean", || {
+        format!("the boot snippet leaked a global into the prepend: {reply}")
+    })?;
+    ensure(reply["prepend_global_p"] == "mine", || {
+        format!("the prepend's own global $p did not survive the boot: {reply}")
+    })
+}
+
+/// A value a script changed with `ini_set` is request state: the child starts with
+/// the host's startup value.
+fn child_does_not_inherit_ini_set(process: EngineProcess) -> CaseResult {
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        cli_config().ini_entry("memory_limit", "192M"),
+    )?;
+
+    let round_trip = fork_round_trip_with("", false, "ini_set('memory_limit', '77M');")?;
+    let reply = child_reply(&round_trip)?;
+
+    ensure(round_trip["parent_ini"]["memory_limit"] == "77M", || {
+        format!("the parent's ini_set did not apply: {round_trip}")
+    })?;
+    ensure(child_ini(reply)["memory_limit"] == "192M", || {
+        format!("the child inherited a run-time ini_set: {reply}")
+    })
+}
+
+/// A prepend PHP cannot open is fatal in the child, as it is for a primary script:
+/// the child exits 255 before `ForkChild::main`, so no reply frame is sent.
+fn child_with_a_missing_prepend_exits_fatal(process: EngineProcess) -> CaseResult {
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        cli_config().ini_entry("auto_prepend_file", "/nonexistent/ripht-prepend.php"),
+    )?;
+
+    let round_trip = fork_round_trip("")?;
+
+    ensure(round_trip["child_exit"] == 255, || {
+        format!("expected the child to exit 255: {round_trip}")
+    })?;
+    ensure(round_trip["reply"].is_null(), || {
+        format!("a child that failed its prepend sent a reply: {round_trip}")
+    })
+}
+
+/// A host that set no INI of its own: the child gets the Ripht defaults, and no time
+/// limit.
+fn child_of_a_host_with_no_ini_gets_the_defaults(process: EngineProcess) -> CaseResult {
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        SapiConfig::new().sapi_name("cli"),
+    )?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+    let child = child_ini(reply);
+
+    for (name, expected) in [
+        ("display_errors", "1"),
+        ("html_errors", "0"),
+        ("max_execution_time_startup", "0"),
+        ("auto_prepend_file", ""),
+    ] {
+        ensure(child[name] == expected, || {
+            format!(
+                "child {name} is {}, expected {expected}: {reply}",
+                child[name]
+            )
+        })?;
+    }
+
+    ensure(reply["prepended"].is_null(), || {
+        format!("a child with no host prepend ran one: {reply}")
+    })
+}
+
+/// An explicit host `max_execution_time` stands in the child.
+fn child_keeps_a_host_time_limit(process: EngineProcess) -> CaseResult {
+    start_forking_with(
+        &process,
+        FingerprintSecret::ephemeral()?,
+        SapiConfig::new()
+            .sapi_name("cli")
+            .ini_entry("max_execution_time", "7"),
+    )?;
+
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+
+    ensure(
+        child_ini(reply)["max_execution_time_startup"] == "7",
+        || format!("the host's time limit did not reach the child: {reply}"),
+    )
+}
+
+/// A preamble whose INI PHP cannot hold (an embedded NUL, a newline, a bad key) ends
+/// the child with 98 before it runs PHP, naming the engine.
+fn child_refuses_ini_php_cannot_hold(_process: EngineProcess) -> CaseResult {
+    let autoload = fixture_autoload();
+    let autoload = autoload.as_os_str().as_encoded_bytes();
+
+    for (label, key, value) in [
+        ("nul in a value", "k", "a\0b"),
+        ("newline in a value", "k", "a\nb"),
+        ("nul in a key", "bad\0key", "1"),
+        ("bad key", "bad=key", "1"),
+    ] {
+        let mut body = Vec::new();
+
+        body.extend_from_slice(b"RPF");
+        body.push(PREAMBLE_VERSION);
+        body.extend_from_slice(&u32::try_from(autoload.len())?.to_be_bytes());
+        body.extend_from_slice(autoload);
+        body.extend_from_slice(&0_u32.to_be_bytes());
+        // Flags, then four empty strings (ini_path, executable_location, pretty_name,
+        // server_software), then one entry.
+        body.push(0);
+
+        for _ in 0..4 {
+            body.extend_from_slice(&0_u32.to_be_bytes());
+        }
+
+        body.extend_from_slice(&1_u32.to_be_bytes());
+
+        for field in [key, value] {
+            body.extend_from_slice(&u32::try_from(field.len())?.to_be_bytes());
+            body.extend_from_slice(field.as_bytes());
+        }
+
+        let mut frame = u32::try_from(body.len())?.to_be_bytes().to_vec();
+
+        frame.extend_from_slice(&body);
+
+        let (status, stdout, stderr) = spawn_crafted_child(&frame)?;
+        let stderr = String::from_utf8_lossy(&stderr);
+
+        ensure(status == Some(98), || {
+            format!("{label}: expected exit 98, got {status:?}; stderr {stderr}")
+        })?;
+        ensure(stdout.is_empty(), || format!("{label}: wrote to stdout"))?;
+        ensure(stderr.contains("engine"), || {
+            format!("{label}: stderr does not name the engine: {stderr}")
+        })?;
+    }
+
+    Ok(())
+}
+
+/// INI too large for the preamble is an error at `start`, not a refusal at the first
+/// crossing, when a fork boot is set.
+fn oversized_ini_refuses_at_start(process: EngineProcess) -> CaseResult {
+    process.fork_boot(ForkBoot::autoload(fixture_autoload()))?;
+
+    let error = process
+        .start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))
+        .expect_err("an oversized INI must not start a forking engine");
+
+    ensure(error.to_string().contains("fork_ini_bound"), || {
+        format!("expected fork_ini_bound, got {error}")
+    })
+}
+
+/// The same check when the fork boot is set after the engine has started.
+fn oversized_ini_refuses_a_later_fork_boot(process: EngineProcess) -> CaseResult {
+    process.start(cli_config().ini_entry("auto_prepend_file", "x".repeat(4096)))?;
+
+    let error = process
+        .fork_boot(ForkBoot::autoload(fixture_autoload()))
+        .expect_err("an oversized INI must refuse the fork boot");
+
+    ensure(error.to_string().contains("fork_ini_bound"), || {
+        format!("expected fork_ini_bound, got {error}")
+    })
 }

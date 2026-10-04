@@ -107,6 +107,10 @@ impl EngineProcess {
             )));
         }
 
+        if !fork::recorded_ini_fits() {
+            return Err(EngineProcessError::ForkIniBound);
+        }
+
         if !fork::set_boot(&autoload) {
             return Err(EngineProcessError::ForkBootAlreadySet);
         }
@@ -130,12 +134,28 @@ impl EngineProcess {
     ///
     /// The caller chooses the SAPI name: `cli` for a command, `embed` for a worker.
     ///
+    /// A fork child starts with this config's INI entries, `ignore_php_ini`,
+    /// `ignore_cwd_ini` and `ini_path`, so it sees the same `auto_prepend_file`,
+    /// `memory_limit` and the rest as this process. It is always the `cli` SAPI and
+    /// has `max_execution_time` 0 at startup unless it is among the entries (a CLI
+    /// request still runs with 0). It also inherits `executable_location`,
+    /// `pretty_name` and `server_software`, and nothing a script changes later with
+    /// `ini_set`. When a fork boot is set and the entries and identity strings encode
+    /// to more than 2 KiB, this returns [`EngineProcessError::ForkIniBound`].
+    ///
     /// # Errors
     ///
     /// Returns [`EngineProcessError::Engine`] when the engine is already configured
     /// or does not start.
     pub fn start(&self, config: SapiConfig) -> Result<(), EngineProcessError> {
+        let inherited = config.clone();
+
+        if fork::boot_is_set() && !fork::InheritedIni::of(&inherited).fits() {
+            return Err(EngineProcessError::ForkIniBound);
+        }
+
         configure_engine(config, self.registered).map_err(EngineProcessError::Engine)?;
+        fork::set_ini(&inherited);
         RiphtSapi::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
         ignore_sigpipe();
@@ -231,6 +251,11 @@ pub enum EngineProcessError {
     AlreadyEntered,
     /// A fork boot is already set.
     ForkBootAlreadySet,
+    /// The host's INI and identity strings encode to more than 2 KiB, which a fork
+    /// child's preamble cannot carry. Raised by [`EngineProcess::start`] when a fork
+    /// boot is set and by [`EngineProcess::fork_boot`] when the engine config is
+    /// already recorded, so the failure is at startup and not at the first crossing.
+    ForkIniBound,
     /// The autoload path cannot be made absolute or is too long.
     AutoloadPath(String),
     /// The fingerprint secret could not be installed.
@@ -248,6 +273,9 @@ impl fmt::Display for EngineProcessError {
         match self {
             Self::AlreadyEntered => formatter.write_str("the engine process was already entered"),
             Self::ForkBootAlreadySet => formatter.write_str("a fork boot is already set"),
+            Self::ForkIniBound => formatter.write_str(
+                "fork_ini_bound: the INI entries and identity strings exceed 2048 bytes",
+            ),
             Self::AutoloadPath(reason) => write!(formatter, "fork boot autoload path: {reason}"),
             Self::Secret(error) => write!(formatter, "fingerprint secret: {error}"),
             Self::Engine(error) => write!(formatter, "engine: {error}"),

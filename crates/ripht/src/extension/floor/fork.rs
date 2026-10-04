@@ -10,6 +10,7 @@
 //!         -> strip both markers from environ
 //!         -> check the socket, read exactly the preamble (bounded wait)
 //!         -> install endpoints + secret, start the engine, adopt the socket
+//!         -> require ini_get('auto_prepend_file') when it is non-empty
 //!         -> require_once <autoload>; exit(\Ripht\Runtime\ForkChild::main())
 //! ```
 //!
@@ -22,14 +23,16 @@
 //! `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (`fork/unix.rs`, `fork/windows.rs`).
 //!
 //! The preamble carries what the child's Rust needs before any PHP runs: the
-//! autoload file the host chose and the fingerprint key. Neither ever enters the
-//! environment or argv, so neither shows in `ps`, `/proc/<pid>/environ`, or
-//! `getenv()`. It is one frame, `[u32-BE body_len]` then a body of `b"RPF"`, a
-//! version byte, `[u32-BE len][autoload]`, and `[u32-BE len][secret]` (an empty
-//! secret when none is installed). The child reads exactly that frame and not a
-//! byte more, so the PHP init frame that follows it on the same stream is left for
-//! PHP. A missing, truncated, over-long, or unrecognized preamble ends the child
-//! with [`BOOT_REFUSED`] before the engine starts and without writing to stdout.
+//! autoload file the host chose, the fingerprint key, and the INI the host started
+//! its own engine with. None of it ever enters the environment or argv, so none of
+//! it shows in `ps`, `/proc/<pid>/environ`, or `getenv()`. It is one frame,
+//! `[u32-BE body_len]` then a body of `b"RPF"`, a version byte,
+//! `[u32-BE len][autoload]`, `[u32-BE len][secret]` (an empty secret when none is
+//! installed), and the INI section (see [`InheritedIni`]). The child reads exactly
+//! that frame and not a byte more, so the PHP init frame that follows it on the same
+//! stream is left for PHP. A missing, truncated, over-long, or unrecognized preamble
+//! ends the child with [`BOOT_REFUSED`] before the engine starts and without writing
+//! to stdout.
 
 use std::env;
 use std::fmt;
@@ -71,7 +74,7 @@ pub(crate) const FORK_CHILD_HANDLE: &str = "RIPHT_FORK_CHILD_HANDLE";
 const MAGIC: &[u8; 3] = b"RPF";
 
 /// The preamble layout this build writes and accepts.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// The longest autoload path a preamble carries, in bytes.
 pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
@@ -79,11 +82,33 @@ pub(crate) const MAX_AUTOLOAD_LENGTH: usize = 4096;
 /// The longest key a preamble carries, in bytes.
 const MAX_SECRET_LENGTH: usize = mac::MAX_TRANSFER_LENGTH;
 
+/// The longest INI section a preamble carries, in bytes.
+///
+/// The preamble is written to the socketpair before the child exists, so it must fit
+/// the socket's send buffer (8 KiB on macOS). With the autoload path and key at their
+/// bounds the whole frame stays under 6.3 KiB. A host whose INI encodes larger
+/// refuses `fork_ini_bound` at spawn instead of having a child boot with a
+/// truncated set.
+pub(crate) const MAX_INI_LENGTH: usize = 2048;
+
 /// Magic, version, and the two length prefixes.
-const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 + 4;
+const FIXED_BODY_LENGTH: usize = MAGIC.len() + 1 + 4 + 4 + MIN_INI_LENGTH;
+
+/// The smallest INI section: flags, four empty strings, and a zero count.
+const MIN_INI_LENGTH: usize = 1 + 4 * 4 + 4;
 
 /// The longest preamble body a child accepts.
-const MAX_BODY_LENGTH: usize = FIXED_BODY_LENGTH + MAX_AUTOLOAD_LENGTH + MAX_SECRET_LENGTH;
+const MAX_BODY_LENGTH: usize =
+    FIXED_BODY_LENGTH - MIN_INI_LENGTH + MAX_AUTOLOAD_LENGTH + MAX_SECRET_LENGTH + MAX_INI_LENGTH;
+
+/// Flag bit: the host ignores the system `php.ini`.
+const FLAG_IGNORE_PHP_INI: u8 = 1;
+
+/// Flag bit: the host ignores a `php.ini` in the working directory.
+const FLAG_IGNORE_CWD_INI: u8 = 2;
+
+/// Every flag bit this build defines.
+const KNOWN_FLAGS: u8 = FLAG_IGNORE_PHP_INI | FLAG_IGNORE_CWD_INI;
 
 /// How long a child waits for its whole preamble.
 const PREAMBLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -101,6 +126,25 @@ static ENTRY_WIRED: AtomicBool = AtomicBool::new(false);
 
 /// The autoload file every child of this process requires, set once.
 static FORK_BOOT: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// The INI every child of this process starts with, set once: the host's own
+/// `SapiConfig` in a root process, the preamble's copy in a fork child.
+static FORK_INI: OnceLock<InheritedIni> = OnceLock::new();
+
+/// Whether a fork boot is set.
+pub(crate) fn boot_is_set() -> bool {
+    FORK_BOOT.get().is_some()
+}
+
+/// Whether the INI recorded so far, if any, fits the preamble.
+pub(crate) fn recorded_ini_fits() -> bool {
+    FORK_INI.get().is_none_or(InheritedIni::fits)
+}
+
+/// Records the INI children inherit from `config`. The first call wins.
+pub(crate) fn set_ini(config: &SapiConfig) {
+    let _ = FORK_INI.set(InheritedIni::of(config));
+}
 
 /// Marks this process's engine entry as wired.
 pub(crate) fn wire_entry() {
@@ -141,7 +185,10 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     };
 
     let exe = env::current_exe().map_err(|error| format!("current_exe: {error}"))?;
-    let preamble = encode_preamble(autoload, mac::transfer_key().as_deref())?;
+    let Some(ini) = FORK_INI.get() else {
+        return Err("fork_ini_unavailable".to_string());
+    };
+    let preamble = encode_preamble(autoload, mac::transfer_key().as_deref(), ini)?;
 
     reactor::open()?;
     let (handle, child_end) = reactor::spawn_socketpair(&preamble)?;
@@ -174,20 +221,204 @@ pub(crate) fn spawn_child() -> Result<(u64, i64), String> {
     }
 }
 
+/// The parts of the host's `SapiConfig` a fork child starts with.
+///
+/// A child is a new process, so nothing of the parent's engine reaches it unless it
+/// is sent. Inherited: every entry of `SapiConfig::ini_entries` (the defaults and
+/// the host's, in order); the three settings that choose which `php.ini` files load
+/// (`ignore_php_ini`, `ignore_cwd_ini`, `ini_path`); and the three identity strings
+/// `executable_location` (`PHP_BINARY`), `pretty_name` (`phpinfo()`'s Server API) and
+/// `server_software` (`SERVER_SOFTWARE`). Not inherited: values a script changed at
+/// run time with `ini_set`, which belong to that request; the tracing and
+/// `fastcgi_finish_request` settings; and the SAPI name, since a child is always
+/// `cli`.
+///
+/// Wire layout, inside the preamble body: `[u8 flags]`, then four
+/// `[u32-BE len][bytes]` strings (`ini_path`, `executable_location`, `pretty_name`,
+/// `server_software`; the first two are empty when unset), then `[u32-BE count]`
+/// and `count` pairs of `[u32-BE len][key][u32-BE len][value]`. The whole section
+/// is at most [`MAX_INI_LENGTH`] bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InheritedIni {
+    entries: Vec<(String, String)>,
+    ignore_php_ini: bool,
+    ignore_cwd_ini: bool,
+    ini_path: Option<String>,
+    executable_location: Option<String>,
+    pretty_name: String,
+    server_software: String,
+}
+
+impl InheritedIni {
+    pub(crate) fn of(config: &SapiConfig) -> Self {
+        Self {
+            entries: config.ini_entries.clone(),
+            ignore_php_ini: config.ignore_php_ini,
+            ignore_cwd_ini: config.ignore_cwd_ini,
+            ini_path: config.ini_path.clone(),
+            executable_location: config.executable_location.clone(),
+            pretty_name: config.pretty_name.clone(),
+            server_software: config.server_software.clone(),
+        }
+    }
+
+    /// Whether the encoded section fits [`MAX_INI_LENGTH`].
+    pub(crate) fn fits(&self) -> bool {
+        self.encoded_length() <= MAX_INI_LENGTH
+    }
+
+    /// The engine configuration a child starts with.
+    ///
+    /// A child runs with a startup `max_execution_time` of `0` unless the host set
+    /// one itself, in which case the host's value is the startup value. A CLI
+    /// request still overrides it to `0` for its own run.
+    fn child_config(self) -> SapiConfig {
+        let sets_time_limit = self
+            .entries
+            .iter()
+            .any(|(key, _)| key == "max_execution_time");
+        let mut config = SapiConfig::new()
+            .sapi_name("cli")
+            .pretty_name(self.pretty_name)
+            .server_software(self.server_software)
+            .ini_entries(self.entries)
+            .ignore_php_ini(self.ignore_php_ini)
+            .ignore_cwd_ini(self.ignore_cwd_ini);
+
+        if let Some(path) = self.ini_path {
+            config = config.ini_path(path);
+        }
+
+        if let Some(location) = self.executable_location {
+            config = config.executable_location(location);
+        }
+
+        if sets_time_limit {
+            config
+        } else {
+            config.ini_entry("max_execution_time", "0")
+        }
+    }
+
+    fn encoded_length(&self) -> usize {
+        MIN_INI_LENGTH
+            + self.ini_path.as_deref().map_or(0, str::len)
+            + self.executable_location.as_deref().map_or(0, str::len)
+            + self.pretty_name.len()
+            + self.server_software.len()
+            + self
+                .entries
+                .iter()
+                .map(|(key, value)| 8 + key.len() + value.len())
+                .sum::<usize>()
+    }
+
+    fn encode(&self, frame: &mut Vec<u8>) -> Result<(), String> {
+        if !self.fits() {
+            return Err("fork_ini_bound".to_string());
+        }
+
+        let mut flags = 0;
+
+        if self.ignore_php_ini {
+            flags |= FLAG_IGNORE_PHP_INI;
+        }
+
+        if self.ignore_cwd_ini {
+            flags |= FLAG_IGNORE_CWD_INI;
+        }
+
+        frame.push(flags);
+
+        for field in [
+            self.ini_path.as_deref().unwrap_or_default(),
+            self.executable_location.as_deref().unwrap_or_default(),
+            &self.pretty_name,
+            &self.server_software,
+        ] {
+            frame.extend_from_slice(&length_prefix(field.len()));
+            frame.extend_from_slice(field.as_bytes());
+        }
+
+        frame.extend_from_slice(&length_prefix(self.entries.len()));
+
+        for (key, value) in &self.entries {
+            frame.extend_from_slice(&length_prefix(key.len()));
+            frame.extend_from_slice(key.as_bytes());
+            frame.extend_from_slice(&length_prefix(value.len()));
+            frame.extend_from_slice(value.as_bytes());
+        }
+
+        Ok(())
+    }
+
+    fn parse(input: &[u8]) -> Result<(Self, &[u8]), PreambleError> {
+        let (&flags, rest) = input.split_first().ok_or(PreambleError::Layout)?;
+
+        if flags & !KNOWN_FLAGS != 0 {
+            return Err(PreambleError::Layout);
+        }
+
+        let (path, rest) = take_field(rest, MAX_INI_LENGTH)?;
+        let (location, rest) = take_field(rest, MAX_INI_LENGTH)?;
+        let (pretty_name, rest) = take_field(rest, MAX_INI_LENGTH)?;
+        let (server_software, rest) = take_field(rest, MAX_INI_LENGTH)?;
+        let (count, mut rest) = rest.split_first_chunk::<4>().ok_or(PreambleError::Layout)?;
+        let count = u32::from_be_bytes(*count) as usize;
+
+        // Every pair costs at least its two length prefixes.
+        if count > rest.len() / 8 {
+            return Err(PreambleError::Layout);
+        }
+
+        let mut entries = Vec::with_capacity(count);
+
+        for _ in 0..count {
+            let (key, after_key) = take_field(rest, MAX_INI_LENGTH)?;
+            let (value, after_value) = take_field(after_key, MAX_INI_LENGTH)?;
+
+            entries.push((text(key)?, text(value)?));
+            rest = after_value;
+        }
+
+        let ini = Self {
+            entries,
+            ignore_php_ini: flags & FLAG_IGNORE_PHP_INI != 0,
+            ignore_cwd_ini: flags & FLAG_IGNORE_CWD_INI != 0,
+            ini_path: (!path.is_empty()).then(|| text(path)).transpose()?,
+            executable_location: (!location.is_empty()).then(|| text(location)).transpose()?,
+            pretty_name: text(pretty_name)?,
+            server_software: text(server_software)?,
+        };
+
+        Ok((ini, rest))
+    }
+}
+
+fn text(bytes: &[u8]) -> Result<String, PreambleError> {
+    String::from_utf8(bytes.to_vec()).map_err(|_| PreambleError::Layout)
+}
+
 /// Builds the preamble frame.
 ///
 /// # Errors
 ///
-/// Returns `fork_preamble_bound` when either field exceeds its bound, which the
-/// setters already prevent.
-fn encode_preamble(autoload: &[u8], secret: Option<&[u8]>) -> Result<Vec<u8>, String> {
+/// Returns `fork_preamble_bound` when the autoload path or key exceeds its bound,
+/// which the setters already prevent, and `fork_ini_bound` when the INI section
+/// exceeds [`MAX_INI_LENGTH`].
+fn encode_preamble(
+    autoload: &[u8],
+    secret: Option<&[u8]>,
+    ini: &InheritedIni,
+) -> Result<Vec<u8>, String> {
     let secret = secret.unwrap_or_default();
 
     if autoload.len() > MAX_AUTOLOAD_LENGTH || secret.len() > MAX_SECRET_LENGTH {
         return Err("fork_preamble_bound".to_string());
     }
 
-    let body_length = FIXED_BODY_LENGTH + autoload.len() + secret.len();
+    let body_length =
+        FIXED_BODY_LENGTH - MIN_INI_LENGTH + autoload.len() + secret.len() + ini.encoded_length();
     let mut frame = Vec::with_capacity(4 + body_length);
 
     frame.extend_from_slice(&length_prefix(body_length));
@@ -197,6 +428,7 @@ fn encode_preamble(autoload: &[u8], secret: Option<&[u8]>) -> Result<Vec<u8>, St
     frame.extend_from_slice(autoload);
     frame.extend_from_slice(&length_prefix(secret.len()));
     frame.extend_from_slice(secret);
+    ini.encode(&mut frame)?;
 
     Ok(frame)
 }
@@ -211,6 +443,7 @@ fn length_prefix(length: usize) -> [u8; 4] {
 struct Preamble {
     autoload: Vec<u8>,
     secret: Option<Vec<u8>>,
+    ini: InheritedIni,
 }
 
 /// Why a child refused its preamble.
@@ -276,6 +509,7 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
 
     let (autoload, rest) = take_field(rest, MAX_AUTOLOAD_LENGTH)?;
     let (secret, rest) = take_field(rest, MAX_SECRET_LENGTH)?;
+    let (ini, rest) = InheritedIni::parse(rest)?;
 
     if autoload.is_empty() || !rest.is_empty() {
         return Err(PreambleError::Layout);
@@ -284,6 +518,7 @@ fn parse_body(body: &[u8]) -> Result<Preamble, PreambleError> {
     Ok(Preamble {
         autoload: autoload.to_vec(),
         secret: (!secret.is_empty()).then(|| secret.to_vec()),
+        ini,
     })
 }
 
@@ -369,9 +604,11 @@ fn boot_child(
         let _ = mac::install(FingerprintSecret::from_transferred(secret));
     }
 
-    let config = SapiConfig::new()
-        .sapi_name("cli")
-        .ini_entry("max_execution_time", "0");
+    // The same INI the host started with, so a child sees what its parent sees:
+    // `auto_prepend_file` names a virtual file the host's compile hook (installed
+    // at MINIT by the host's `main`, which a child re-runs) resolves.
+    let _ = FORK_INI.set(preamble.ini.clone());
+    let config = preamble.ini.clone().child_config();
 
     process::configure_engine(config, registered)
         .map_err(|error| ChildBootError::Engine(error.to_string()))?;
@@ -410,14 +647,38 @@ fn run_boot_php(autoload: &[u8], handle: u64) -> i32 {
     }
 }
 
-/// `require_once '<autoload>'; exit(\Ripht\Runtime\ForkChild::main());` with the path
-/// as a single-quoted PHP literal.
+/// `if ((string) ini_get('auto_prepend_file') !== '') { require (string)
+/// ini_get('auto_prepend_file'); } require_once '<autoload>';
+/// exit(\Ripht\Runtime\ForkChild::main());` with the autoload path as a
+/// single-quoted PHP literal.
+///
+/// PHP runs `auto_prepend_file` only around a primary script, never around inline
+/// code, and a child boots inline. The child therefore asks the engine for the value
+/// it resolved, whether it came from a host entry or a `php.ini` the child loaded,
+/// and requires it first, so it sees what the host's scripts see. The snippet binds
+/// no variable, so the prepend runs in a global scope with nothing of the child's in
+/// it. A virtual name (one a compile hook resolves) is required as a name, never
+/// opened as a file by Rust. A prepend that cannot be opened or that throws is fatal,
+/// as for a primary script: the child exits (255 for a fatal error) before
+/// `ForkChild::main`, so the parent's channel reads end-of-file.
+/// `auto_append_file` is not replayed.
 fn boot_code(autoload: &[u8]) -> Vec<u8> {
-    let mut code = Vec::with_capacity(autoload.len() + 64);
+    let mut code = Vec::with_capacity(autoload.len() + 192);
 
-    code.extend_from_slice(b"require_once '");
+    code.extend_from_slice(
+        b"if ((string) ini_get('auto_prepend_file') !== '') { require (string) ini_get('auto_prepend_file'); } ",
+    );
+    code.extend_from_slice(b"require_once ");
+    push_php_literal(&mut code, autoload);
+    code.extend_from_slice(b"; exit(\\Ripht\\Runtime\\ForkChild::main());");
 
-    for &byte in autoload {
+    code
+}
+
+fn push_php_literal(code: &mut Vec<u8>, text: &[u8]) {
+    code.push(b'\'');
+
+    for &byte in text {
         if byte == b'\\' || byte == b'\'' {
             code.push(b'\\');
         }
@@ -425,21 +686,23 @@ fn boot_code(autoload: &[u8]) -> Vec<u8> {
         code.push(byte);
     }
 
-    code.extend_from_slice(b"'; exit(\\Ripht\\Runtime\\ForkChild::main());");
-
-    code
+    code.push(b'\'');
 }
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Cursor, Read};
+    use std::io::{Cursor, Read, Write};
 
     use super::*;
 
     const AUTOLOAD: &[u8] = b"/app/vendor/autoload.php";
 
+    fn defaults() -> InheritedIni {
+        InheritedIni::of(&SapiConfig::new())
+    }
+
     fn body_with(version: u8) -> Vec<u8> {
-        let mut frame = encode_preamble(AUTOLOAD, None).expect("bounded");
+        let mut frame = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
 
         frame[7] = version;
         frame
@@ -447,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_preamble_round_trips() {
-        let frame = encode_preamble(AUTOLOAD, Some(b"key-bytes")).expect("bounded");
+        let frame = encode_preamble(AUTOLOAD, Some(b"key-bytes"), &defaults()).expect("bounded");
         let preamble = read_preamble(&mut Cursor::new(frame)).expect("valid");
 
         assert_eq!(
@@ -455,13 +718,14 @@ mod tests {
             Preamble {
                 autoload: AUTOLOAD.to_vec(),
                 secret: Some(b"key-bytes".to_vec()),
+                ini: defaults(),
             }
         );
     }
 
     #[test]
     fn no_secret_crosses_as_an_empty_field() {
-        let frame = encode_preamble(AUTOLOAD, None).expect("bounded");
+        let frame = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
 
         assert_eq!(
             read_preamble(&mut Cursor::new(frame))
@@ -474,7 +738,7 @@ mod tests {
     /// The init frame PHP writes after the preamble must still be in the stream.
     #[test]
     fn reading_the_preamble_leaves_the_next_frame_unread() {
-        let mut stream = encode_preamble(AUTOLOAD, None).expect("bounded");
+        let mut stream = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
 
         stream.extend_from_slice(b"\0\0\0\x04init");
 
@@ -489,14 +753,14 @@ mod tests {
     #[test]
     fn a_wrong_version_is_refused() {
         assert!(matches!(
-            read_preamble(&mut Cursor::new(body_with(2))),
-            Err(PreambleError::Version(2))
+            read_preamble(&mut Cursor::new(body_with(VERSION + 1))),
+            Err(PreambleError::Version(version)) if version == VERSION + 1
         ));
     }
 
     #[test]
     fn a_wrong_magic_is_refused() {
-        let mut frame = encode_preamble(AUTOLOAD, None).expect("bounded");
+        let mut frame = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
 
         frame[4] = b'X';
 
@@ -520,7 +784,7 @@ mod tests {
 
     #[test]
     fn a_truncated_or_padded_body_is_refused() {
-        let mut truncated = encode_preamble(AUTOLOAD, None).expect("bounded");
+        let mut truncated = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
 
         truncated.pop();
 
@@ -529,7 +793,7 @@ mod tests {
             Err(PreambleError::Read(_))
         ));
 
-        let mut padded = encode_preamble(AUTOLOAD, None).expect("bounded");
+        let mut padded = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
         let length = u32::from_be_bytes(padded[..4].try_into().expect("prefix")) + 1;
 
         padded[..4].copy_from_slice(&length.to_be_bytes());
@@ -551,15 +815,193 @@ mod tests {
 
     #[test]
     fn an_over_bound_field_is_not_encoded() {
-        assert!(encode_preamble(&[b'a'; MAX_AUTOLOAD_LENGTH + 1], None).is_err());
-        assert!(encode_preamble(AUTOLOAD, Some(&[0; MAX_SECRET_LENGTH + 1])).is_err());
+        assert!(encode_preamble(&[b'a'; MAX_AUTOLOAD_LENGTH + 1], None, &defaults()).is_err());
+        assert!(encode_preamble(AUTOLOAD, Some(&[0; MAX_SECRET_LENGTH + 1]), &defaults()).is_err());
     }
 
     #[test]
     fn the_boot_code_quotes_the_path_as_a_php_literal() {
-        assert_eq!(
-            boot_code(br"/a'b\c/autoload.php"),
+        let code = boot_code(br"/a'b\c/autoload.php");
+
+        assert!(code.ends_with(
             br"require_once '/a\'b\\c/autoload.php'; exit(\Ripht\Runtime\ForkChild::main());"
+        ));
+    }
+
+    #[test]
+    fn the_boot_code_requires_the_resolved_prepend_before_the_autoload() {
+        let code = String::from_utf8(boot_code(b"/app/autoload.php")).expect("utf-8");
+        let prepend = code.find("require (string)").expect("prepend required");
+        let autoload = code
+            .find("require_once '/app/autoload.php'")
+            .expect("autoload");
+
+        assert!(code.starts_with("if ((string) ini_get('auto_prepend_file') !== '')"));
+        assert!(prepend < autoload);
+        assert!(
+            !code.contains('$'),
+            "the boot snippet must bind no variable"
         );
+    }
+
+    #[test]
+    fn a_version_one_frame_is_refused() {
+        assert!(matches!(
+            read_preamble(&mut Cursor::new(body_with(1))),
+            Err(PreambleError::Version(1))
+        ));
+    }
+
+    #[test]
+    fn the_host_identity_crosses_and_reaches_the_child_config() {
+        let ini = InheritedIni::of(
+            &SapiConfig::new()
+                .executable_location("/opt/host/bin/host")
+                .pretty_name("Host CLI")
+                .server_software("host/1"),
+        );
+        let frame = encode_preamble(AUTOLOAD, None, &ini).expect("bounded");
+        let received = read_preamble(&mut Cursor::new(frame)).expect("valid").ini;
+
+        assert_eq!(received, ini);
+
+        let config = received.child_config();
+
+        assert_eq!(
+            config.executable_location.as_deref(),
+            Some("/opt/host/bin/host")
+        );
+        assert_eq!(config.pretty_name, "Host CLI");
+        assert_eq!(config.server_software, "host/1");
+    }
+
+    #[test]
+    fn an_unset_executable_location_stays_unset() {
+        assert_eq!(defaults().child_config().executable_location, None);
+    }
+
+    fn host_ini() -> InheritedIni {
+        InheritedIni::of(
+            &SapiConfig::new()
+                .ini_entry("auto_prepend_file", "consumer://vocabulary.php")
+                .ini_entry("memory_limit", "-1")
+                .ignore_php_ini(true)
+                .ini_path("/etc/host"),
+        )
+    }
+
+    #[test]
+    fn host_ini_round_trips_through_the_preamble() {
+        let ini = host_ini();
+        let frame = encode_preamble(AUTOLOAD, None, &ini).expect("bounded");
+
+        assert_eq!(
+            read_preamble(&mut Cursor::new(frame)).expect("valid").ini,
+            ini
+        );
+    }
+
+    #[test]
+    fn a_child_config_keeps_every_host_entry_and_adds_no_time_limit() {
+        let config = host_ini().child_config();
+
+        assert_eq!(config.sapi_name, "cli");
+        assert!(config.ignore_php_ini);
+        assert_eq!(config.ini_path.as_deref(), Some("/etc/host"));
+        assert!(
+            config
+                .ini_entries
+                .contains(&("memory_limit".into(), "-1".into()))
+        );
+        assert!(
+            config
+                .ini_entries
+                .contains(&("auto_prepend_file".into(), "consumer://vocabulary.php".into()))
+        );
+        assert_eq!(
+            config.ini_entries.last(),
+            Some(&("max_execution_time".into(), "0".into()))
+        );
+    }
+
+    #[test]
+    fn a_host_time_limit_is_not_overridden() {
+        let config = InheritedIni::of(&SapiConfig::new().ini_entry("max_execution_time", "7"))
+            .child_config();
+        let limits: Vec<_> = config
+            .ini_entries
+            .iter()
+            .filter(|(key, _)| key == "max_execution_time")
+            .collect();
+
+        assert_eq!(
+            limits,
+            [&("max_execution_time".to_string(), "7".to_string())]
+        );
+    }
+
+    #[test]
+    fn ini_past_the_bound_is_not_encoded() {
+        let ini = InheritedIni::of(&SapiConfig::new().ini_entry("k", "v".repeat(MAX_INI_LENGTH)));
+
+        assert_eq!(
+            encode_preamble(AUTOLOAD, None, &ini).expect_err("over bound"),
+            "fork_ini_bound"
+        );
+    }
+
+    #[test]
+    fn a_count_that_overruns_the_body_is_refused() {
+        let mut frame = encode_preamble(
+            AUTOLOAD,
+            None,
+            &InheritedIni::of(&SapiConfig::new().ini_entries(Vec::new())),
+        )
+        .expect("bounded");
+        let count_at = frame.len() - 4;
+
+        frame[count_at..].copy_from_slice(&u32::MAX.to_be_bytes());
+
+        assert!(matches!(
+            read_preamble(&mut Cursor::new(frame)),
+            Err(PreambleError::Layout)
+        ));
+    }
+
+    #[test]
+    fn an_unknown_flag_bit_is_refused() {
+        let mut frame = encode_preamble(AUTOLOAD, None, &defaults()).expect("bounded");
+        let flags_at = 4 + FIXED_BODY_LENGTH - MIN_INI_LENGTH + AUTOLOAD.len();
+
+        frame[flags_at] = 0x80;
+
+        assert!(matches!(
+            read_preamble(&mut Cursor::new(frame)),
+            Err(PreambleError::Layout)
+        ));
+    }
+
+    /// A preamble at every bound is written before any child reads, so it must fit a
+    /// socket's send buffer on its own (8 KiB on macOS).
+    #[cfg(unix)]
+    #[test]
+    fn a_preamble_at_every_bound_fits_an_unread_socket() {
+        use std::os::unix::net::UnixStream;
+
+        let base = InheritedIni::of(&SapiConfig::new().ini_entries(Vec::new())).encoded_length();
+        let entry = "x".repeat(MAX_INI_LENGTH - base - 8 - 1);
+        let ini = InheritedIni::of(&SapiConfig::new().ini_entries(vec![("k".into(), entry)]));
+        let frame = encode_preamble(
+            &[b'a'; MAX_AUTOLOAD_LENGTH],
+            Some(&[1; MAX_SECRET_LENGTH]),
+            &ini,
+        )
+        .expect("every field at its bound");
+        let (mut writer, _reader) = UnixStream::pair().expect("pair");
+
+        writer.set_nonblocking(true).expect("nonblocking");
+        writer
+            .write_all(&frame)
+            .expect("the whole frame is buffered without a reader");
     }
 }
