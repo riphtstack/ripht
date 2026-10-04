@@ -63,7 +63,8 @@ $specialStages = [
     'duplex_flush' => Stage::report('tests/duplex_flush.php', Host::TestHost),
     'duplex_virtual_time' => Stage::report('tests/duplex_virtual_time.php', Host::TestHost),
     'endpoint_registry' => Stage::report('tests/endpoint_registry.php', Host::TestHost),
-    'hold' => Stage::report('tests/hold.php', Host::TestHost),
+    'hold' => Stage::report('tests/hold.php', Host::TestHost, timeoutSeconds: 20),
+    'hold_children' => Stage::report('tests/hold_children.php', timeoutSeconds: 30),
     'offload' => Stage::report('tests/offload.php', Host::TestHost),
     'signals' => Stage::report('tests/signals.php', Host::TestHost),
     'std_streaming' => Stage::stdStreaming('tests/std_streaming.php'),
@@ -110,7 +111,7 @@ $width = max(array_map(static fn(Stage $stage): int => strlen($stage->name()), $
 $failed = [];
 $skipped = 0;
 foreach ($stages as $stage) {
-    $capture = Capture::of($stage, $root, STAGE_TIMEOUT_SECONDS);
+    $capture = Capture::of($stage, $root, $stage->timeoutSeconds ?? STAGE_TIMEOUT_SECONDS);
     $failure = $stage->check->judge($stage, $capture);
     $host = $stage->host === Host::TestHost ? 'test-host' : 'ripht';
     $line = sprintf('%-4s  %-' . $width . 's  %-9s  %6s s', $failure === null ? 'PASS' : 'FAIL', $stage->name(), $host, $capture->seconds());

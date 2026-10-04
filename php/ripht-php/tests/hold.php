@@ -32,6 +32,9 @@ declare(strict_types=1);
  *  21) deterministic_scheduler_ignores_the_watch — a watch on the virtual clock is no wake source for a hold
  *  22) release_order_follows_the_wake_order    — timers release before holds when one cancel reaches both
  *  23) watch_end_of_stream_faults_the_hold     — the host ending the watch leaves a hold nothing can end
+ *  24) an_unbounded_hold_blocks_without_a_timeout — the reactor is polled with no timeout while a hold waits
+ *  25) hold_ends_at_the_deadline_of_the_fibers_context — a hold on the root, held by a fiber under a deadline
+ *  26) half_close_ends_the_watch_like_a_close — write+shutdown and shutdown alone fault the hold as a close does
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/hold.php
@@ -40,6 +43,7 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context as ContextContract;
+use Ripht\Offload;
 use Ripht\Outcome\Cancelled;
 use Ripht\Outcome\CancelCause;
 use Ripht\Outcome\HostFault;
@@ -564,7 +568,7 @@ try {
     });
     $assert($cause === CancelCause::Terminate, "{$case}: released by the frame");
     /** The sibling's one timer and the frame: a 25 ms heartbeat would be about 24 turns, a 100 ms one about 6. */
-    $assert($waits !== null && $waits <= 3, "{$case}: 0.6 s of hold took {$waits} loop waits (at most 3)");
+    $assert($waits !== null && $waits >= 1 && $waits <= 3, "{$case}: 0.6 s of hold took " . var_export($waits, true) . ' loop waits (1 to 3)');
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }
@@ -590,7 +594,7 @@ try {
         $fired++;
     })));
     $assert($fired === 1, "{$case}: the idle hook fired once for the one idle period (fired {$fired})");
-    $assert($waits !== null && $waits <= 4, "{$case}: the hold added no polls (waits {$waits})");
+    $assert($waits !== null && $waits >= 1 && $waits <= 4, "{$case}: the hold added no polls (waits " . var_export($waits, true) . ')');
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }
@@ -668,6 +672,106 @@ try {
         "{$case}: a watch that ended leaves the hold unwakeable (got " . get_debug_type($settled[0] ?? null) . ')',
     );
     $assert($elapsedMs < 1_000.0, "{$case}: no hang (elapsed {$elapsedMs} ms)");
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'an_unbounded_hold_blocks_without_a_timeout';
+try {
+    $t0 = hrtime(true);
+    $delta = null;
+    $seen = null;
+    $causeOf(static function (ContextContract $c) use ($watch, $held, &$delta, &$seen): void {
+        assert($c instanceof Context);
+        $watch($c);
+        $target = $c->child();
+        $before = Scheduler::current()->pollCounts();
+        /** A job on a Rust thread ends the wait; the unit that waits on it parks on a handle, so no timer is due. */
+        $c->spawn(static function () use ($target): void {
+            Offload::call('sleep', '300');
+            $target->cancel();
+        });
+        $seen = $held($target);
+        $after = Scheduler::current()->pollCounts();
+        $delta = [
+            'unbounded' => $after['unbounded'] - $before['unbounded'],
+            'bounded' => $after['bounded'] - $before['bounded'],
+            'longestBoundNs' => $after['longestBoundNs'],
+        ];
+    });
+    $elapsedMs = (hrtime(true) - $t0) / 1_000_000;
+    $assert($seen === CancelCause::Explicit, "{$case}: released by the unit's cancel (got " . ($seen?->name ?? 'none') . ')');
+    $assert($elapsedMs >= 250.0 && $elapsedMs < 5_000.0, "{$case}: the hold waited for the Rust thread (elapsed {$elapsedMs} ms)");
+    $assert($delta !== null && $delta['unbounded'] >= 1, "{$case}: the reactor was polled with no timeout (" . json_encode($delta) . ')');
+    $assert($delta !== null && $delta['bounded'] === 0, "{$case}: no poll carried a timeout while the hold waited (" . json_encode($delta) . ')');
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'hold_ends_at_the_deadline_of_the_fibers_context';
+try {
+    $t0 = hrtime(true);
+    $seen = null;
+    $causeOf(static function (ContextContract $c) use ($watch, &$seen): void {
+        assert($c instanceof Context);
+        $watch($c);
+        $bounded = $c->withDeadline(0.15);
+        /** A watchdog, so a hold that missed the deadline fails the case at 2 s instead of hanging the stage. */
+        $c->spawn(static function () use ($c): void {
+            Time::sleep(2.0);
+            $c->cancel();
+        });
+        /** The hold is on the root, which has no deadline; the fiber that holds runs under one. */
+        $bounded->spawn(static function () use ($c, &$seen): void {
+            try {
+                $c->awaitCancel();
+            } catch (CancelSignal $signal) {
+                $seen = $signal->cause;
+            }
+        });
+        $bounded->join();
+        $c->cancel();
+    });
+    $elapsedMs = (hrtime(true) - $t0) / 1_000_000;
+    $assert($seen === CancelCause::Deadline, "{$case}: released with Deadline (got " . ($seen?->name ?? 'none') . ')');
+    $assert($elapsedMs >= 140.0 && $elapsedMs < 2_000.0, "{$case}: at the deadline, under a live watch (elapsed {$elapsedMs} ms)");
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'half_close_ends_the_watch_like_a_close';
+try {
+    $outcomes = [];
+    foreach (['close' => 0, 'write_then_half_close' => 1, 'half_close' => 2] as $way => $kind) {
+        $reasons = [];
+        for ($i = 0; $i < 100; $i++) {
+            $settled = new Runtime()->run(static function (ContextContract $c) use ($watch, $kind): array {
+                assert($c instanceof Context);
+                $write = $watch($c);
+                $c->spawn(static function () use ($write, $kind): void {
+                    $scheduler = Scheduler::current();
+                    if ($kind === 1) {
+                        $scheduler->fdWrite($write, 'not a frame');
+                    }
+                    if ($kind === 0) {
+                        $scheduler->closeHandle($write);
+                    } else {
+                        $scheduler->fdShutdownWrite($write);
+                    }
+                });
+
+                return $c->parallel([static function (ContextContract $x): never {
+                    $x->awaitCancel();
+                }]);
+            });
+            $unit = $settled[0] ?? null;
+            $reasons[$unit instanceof HostFault ? $unit->reason : get_debug_type($unit)] = true;
+        }
+        $outcomes[$way] = array_keys($reasons);
+    }
+    foreach ($outcomes as $way => $reasons) {
+        $assert($reasons === ['hold_unwakeable'], "{$case} ({$way}): the hold faults as unwakeable, 100 of 100 (got " . json_encode($reasons) . ')');
+    }
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }

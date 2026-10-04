@@ -25,10 +25,13 @@ class Stage
         private(set) array $args,
         private(set) array $env,
         private(set) string $marker,
+        private(set) ?int $timeoutSeconds = null,
     ) {}
 
     /**
      * A stage script that prints a JSON report and exits 0 only when every case held.
+     * `timeoutSeconds` replaces the runner's default for a stage whose broken form hangs, so it
+     * fails fast.
      *
      * @param list<string> $args
      * @param array<string, string> $env
@@ -38,6 +41,7 @@ class Stage
         Host $host = Host::Ripht,
         array $args = [],
         array $env = [],
+        ?int $timeoutSeconds = null,
     ): self {
         return new self(
             script: $script,
@@ -46,6 +50,7 @@ class Stage
             args: $args,
             env: $env,
             marker: '',
+            timeoutSeconds: $timeoutSeconds,
         );
     }
 
