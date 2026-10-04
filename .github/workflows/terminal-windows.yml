@@ -19,13 +19,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install Rust 1.95
+      - name: Install Rust 1.96
         shell: pwsh
-        run: rustup toolchain install 1.95.0 --profile minimal --component clippy,rustfmt
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy,rustfmt
 
-      - name: Select Rust 1.95
+      - name: Select Rust 1.96
         shell: pwsh
-        run: rustup default 1.95.0
+        run: rustup default 1.96.0
 
       - name: Install and start sccache
         uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11

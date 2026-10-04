@@ -40,7 +40,7 @@ jobs:
         with:
           repository: ${{ github.repository_owner }}/ripht-php-worker
           path: ripht-php-worker
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: dtolnay/rust-toolchain@1.96.0
       - name: Check formatting
         working-directory: ripht-host
         run: cargo fmt --all --check
