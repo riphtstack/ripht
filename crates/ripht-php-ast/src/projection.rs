@@ -1,5 +1,5 @@
 use mago_span::{HasSpan, Span};
-use mago_syntax::ast::{
+use mago_syntax::cst::{
     ClassLikeConstantSelector, ClassLikeMemberSelector, DirectVariable, Expression, Function,
     FunctionCall, Method, MethodCall, Namespace, NullSafeMethodCall, Program, StaticMethodCall,
 };
@@ -54,7 +54,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_class(
         &self,
-        class: &'ast mago_syntax::ast::Class<'arena>,
+        class: &'ast mago_syntax::cst::Class<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         let name = local_name(&class.name);
@@ -68,7 +68,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_out_class(
         &self,
-        _class: &'ast mago_syntax::ast::Class<'arena>,
+        _class: &'ast mago_syntax::cst::Class<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         context.context_stack.pop();
@@ -76,7 +76,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_interface(
         &self,
-        interface: &'ast mago_syntax::ast::Interface<'arena>,
+        interface: &'ast mago_syntax::cst::Interface<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         let name = local_name(&interface.name);
@@ -90,7 +90,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_out_interface(
         &self,
-        _interface: &'ast mago_syntax::ast::Interface<'arena>,
+        _interface: &'ast mago_syntax::cst::Interface<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         context.context_stack.pop();
@@ -98,7 +98,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_trait(
         &self,
-        r#trait: &'ast mago_syntax::ast::Trait<'arena>,
+        r#trait: &'ast mago_syntax::cst::Trait<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         let name = local_name(&r#trait.name);
@@ -112,7 +112,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_out_trait(
         &self,
-        _trait: &'ast mago_syntax::ast::Trait<'arena>,
+        _trait: &'ast mago_syntax::cst::Trait<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         context.context_stack.pop();
@@ -120,7 +120,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_enum(
         &self,
-        r#enum: &'ast mago_syntax::ast::Enum<'arena>,
+        r#enum: &'ast mago_syntax::cst::Enum<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         let name = local_name(&r#enum.name);
@@ -134,7 +134,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_out_enum(
         &self,
-        _enum: &'ast mago_syntax::ast::Enum<'arena>,
+        _enum: &'ast mago_syntax::cst::Enum<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         context.context_stack.pop();
@@ -249,7 +249,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_constant_access(
         &self,
-        access: &'ast mago_syntax::ast::ConstantAccess<'arena>,
+        access: &'ast mago_syntax::cst::ConstantAccess<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         let name = identifier_name(&access.name);
@@ -259,7 +259,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_property_access(
         &self,
-        access: &'ast mago_syntax::ast::PropertyAccess<'arena>,
+        access: &'ast mago_syntax::cst::PropertyAccess<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         if let Some(name) = member_selector_name(&access.property) {
@@ -272,7 +272,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_null_safe_property_access(
         &self,
-        access: &'ast mago_syntax::ast::NullSafePropertyAccess<'arena>,
+        access: &'ast mago_syntax::cst::NullSafePropertyAccess<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         if let Some(name) = member_selector_name(&access.property) {
@@ -285,7 +285,7 @@ impl<'ast, 'arena, 'source> Walker<'ast, 'arena, ProjectionContext<'source>> for
 
     fn walk_in_class_constant_access(
         &self,
-        access: &'ast mago_syntax::ast::ClassConstantAccess<'arena>,
+        access: &'ast mago_syntax::cst::ClassConstantAccess<'arena>,
         context: &mut ProjectionContext<'source>,
     ) {
         if let Some(name) = class_constant_selector_name(&access.constant) {

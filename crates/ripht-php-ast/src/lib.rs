@@ -9,10 +9,10 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
-use bumpalo::Bump;
+use mago_allocator::LocalArena;
 use mago_database::file::File;
 use mago_span::{HasSpan, Span};
-use mago_syntax::ast::{
+use mago_syntax::cst::{
     ClassLikeMember, Constant, Enum, Function, Identifier, LocalIdentifier, Method, Modifier,
     Namespace, Program, Property, PropertyItem, Statement, Trait, UseItem, UseItems,
 };
@@ -60,7 +60,7 @@ pub use request::{
 const INLINE_PREFIX: &str = "<?php\n";
 const DEFAULT_INLINE_NAME: &str = "ripht://source.php";
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-const MAGO_VERSION: &str = "1.29.0";
+const MAGO_VERSION: &str = "1.43.0";
 
 struct AnalysisSource {
     file: File,
@@ -184,7 +184,7 @@ fn parse_file_payload_record(
     source: &AnalysisSource,
     fact_policy: &SourceFactPolicy,
 ) -> ParsePayload {
-    let arena = Bump::new();
+    let arena = LocalArena::new();
 
     let file = &source.file;
 
@@ -811,7 +811,7 @@ fn collect_use_item(
 
 fn collect_attribute_names(
     context: &TypeContext,
-    attribute_lists: &[mago_syntax::ast::AttributeList<'_>],
+    attribute_lists: &[mago_syntax::cst::AttributeList<'_>],
 ) -> Vec<String> {
     let mut attributes = attribute_lists
         .iter()

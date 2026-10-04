@@ -1,10 +1,10 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use bumpalo::Bump;
+use mago_allocator::LocalArena;
 use mago_database::file::File;
 use mago_span::HasSpan;
-use mago_syntax::ast::Statement;
+use mago_syntax::cst::Statement;
 use mago_syntax::parser::parse_file;
 
 const INLINE_PREFIX: &str = "<?php\n";
@@ -15,7 +15,7 @@ const INLINE_NAME: &[u8] = b"ripht://inline.php";
 /// The returned range addresses the caller's original UTF-8 string. A missing
 /// semicolon is accepted without changing the range.
 pub fn final_expression_range(source: &str) -> Option<Range<usize>> {
-    let arena = Bump::new();
+    let arena = LocalArena::new();
 
     if let Some(range) = candidate_range(&arena, source) {
         return Some(range);
@@ -24,7 +24,7 @@ pub fn final_expression_range(source: &str) -> Option<Range<usize>> {
     candidate_range(&arena, &format!("{source};")).filter(|range| range.end <= source.len())
 }
 
-fn candidate_range(arena: &Bump, source: &str) -> Option<Range<usize>> {
+fn candidate_range(arena: &LocalArena, source: &str) -> Option<Range<usize>> {
     let input = format!("{INLINE_PREFIX}{source}");
     let file = File::ephemeral(Cow::Borrowed(INLINE_NAME), Cow::Owned(input.into_bytes()));
     let program = parse_file(arena, &file);

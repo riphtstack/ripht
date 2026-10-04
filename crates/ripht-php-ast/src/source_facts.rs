@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mago_span::{HasSpan, Span};
-use mago_syntax::ast::{
+use mago_syntax::cst::{
     Access, Argument, Attribute, AttributeList, Call, ClassLikeMember, ClassLikeMemberSelector,
     Expression, FunctionLikeParameter, Hint, Implements, Method, MethodBody, Modifier,
     ModifierSequenceExt, Namespace, PartialApplication, Program, Property, PropertyHookBody,
     PropertyHookConcreteBody, PropertyItem, Statement, Variable,
 };
-use mago_syntax_core::ast::Sequence;
+use mago_syntax_core::cst::Sequence;
 
 use super::records::{SignatureParameterRecord, SourceFactRecord};
 use super::{
