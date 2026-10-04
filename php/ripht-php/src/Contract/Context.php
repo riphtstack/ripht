@@ -73,6 +73,24 @@ interface Context
      */
     public function checkpoint(): void;
 
+    /**
+     * Hold the calling fiber until this context is cancelled, and end by throwing the
+     * `CancelSignal` that cancel carries. An explicit park for a daemon with nothing to
+     * await (a background worker with no work, a server between requests): the only things
+     * that end it are a cancel of this context or an ancestor, a deadline on either, and a
+     * signal frame from the live signal watch (which cancels the root). It never ends on a
+     * timer and never wakes to check: with nothing else due, the loop blocks in the reactor
+     * with no bound. A context already cancelled throws at once without parking.
+     *
+     * Where nothing can end the hold (no live signal watch on the real clock, no other
+     * fiber that could cancel, no deadline), the fiber settles `HostFault('hold_unwakeable')`
+     * rather than waiting forever; the deadlock rule for a plain channel wait is unchanged.
+     * Throws `LogicException` outside a scheduled fiber.
+     *
+     * @throws \Ripht\Runtime\CancelSignal
+     */
+    public function awaitCancel(): never;
+
     /** Seconds until the tightest deadline, or INF. */
     public function remaining(): float;
 

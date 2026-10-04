@@ -59,6 +59,18 @@ final class Scheduler
      */
     private \SplObjectStorage $blocked;
 
+    /**
+     * Fibers parked by {@see parkHold}, each with the context whose cancel releases it. A
+     * hold is the one park a signal watch counts as a wake source for ({@see
+     * waitForEvents}), because it states that only a cancel or a signal ends it.
+     *
+     * @var list<array{fiber: \Fiber<mixed, mixed, mixed, mixed>, context: Context}>
+     */
+    private array $holds = [];
+
+    /** How many times the loop waited with nothing ready; see {@see waits}. */
+    private int $waits = 0;
+
     /** @var list<\Throwable> defects the scheduler caught to protect the loop */
     private array $faults = [];
 
@@ -450,6 +462,35 @@ final class Scheduler
     }
 
     /**
+     * Park the running fiber until `$context`, or the context the fiber runs under, is
+     * cancelled, and end it by throwing the cancel's `CancelSignal`. Nothing else resumes
+     * it: no timer, no channel peer, no fd. That is what makes the park explicit, and what
+     * lets the loop block on the reactor with no bound while a signal watch is live: the
+     * watch counts as a wake source for this park only, so a plain channel wait beside it
+     * is still a deadlock when nothing can wake it ({@see waitForEvents}).
+     *
+     * With no wake source at all (no live watch on the real clock, no timer, no deadline)
+     * the loop resumes the fiber with `SchedulerFault('hold_unwakeable')` instead of
+     * waiting for a cancel nothing can deliver.
+     *
+     * @throws CancelSignal when the context is cancelled, at once when it already is
+     * @throws SchedulerFault when nothing can ever end the hold
+     */
+    public function parkHold(Context $context): never
+    {
+        $fiber = \Fiber::getCurrent()
+            ?? throw new \LogicException('parkHold must run inside a scheduled fiber');
+        $context->checkpoint();
+        $this->holds[] = ['fiber' => $fiber, 'context' => $context];
+        $signal = \Fiber::suspend();
+        if ($signal instanceof CancelSignal || $signal instanceof SchedulerFault) {
+            throw $signal;
+        }
+
+        throw new \LogicException('a hold ends only by a cancel or a fault');
+    }
+
+    /**
      * Resume a blocked fiber normally with a payload (the parker — a channel peer —
      * calls this). Its cancel cleanup is dropped without running.
      *
@@ -550,6 +591,18 @@ final class Scheduler
     public function clockStates(): int
     {
         return count($this->clockHolds);
+    }
+
+    /**
+     * How many times the loop waited because nothing was ready: one per turn that went to
+     * the reactor, slept, or jumped the virtual clock. A hold adds the turn it blocks in
+     * and one per event that ends it, never one per interval.
+     *
+     * @internal
+     */
+    public function waits(): int
+    {
+        return $this->waits;
     }
 
     /** Half-close a socket handle's write side; its read side and any park on it stay live. */
@@ -695,7 +748,9 @@ final class Scheduler
      * deadline on an fd-parked fiber still fires. Deadlines that elapse during the
      * wait are caught by step (1) on the next turn. A live signal watch joins every
      * reactor wait, and turns a timer-only wait into one, so a signal frame ends the
-     * wait at once. An installed idle hook bounds the poll, sleep, and virtual jump by
+     * wait at once, and while a fiber is parked by {@see parkHold} it makes the wait
+     * unbounded when nothing else is due: the reactor blocks until a frame arrives or the
+     * soonest timer or deadline is due, never on a timer of its own. An installed idle hook bounds the poll, sleep, and virtual jump by
      * its due point as well, and fires once that point is reached; it never turns the
      * deadlock branch into a wait. Under the deterministic clock a wait with an fd parked
      * goes through {@see waitDeterministic}.
@@ -706,8 +761,9 @@ final class Scheduler
             return;
         }
 
+        $this->waits++;
         $wake = $this->nextWakeNs();
-        $signalWait = $this->signalWatch !== null && !$this->deterministic && $wake !== null;
+        $signalWait = $this->signalWatch !== null && !$this->deterministic && ($wake !== null || $this->holds !== []);
         $idleDue = $this->idle === null ? null : $this->openIdlePeriod($this->idle['afterNs']);
         $bound = $idleDue !== null && ($wake === null || $idleDue < $wake) ? $idleDue : $wake;
 
@@ -762,12 +818,13 @@ final class Scheduler
          * hang only a signal ends. A frame already waiting on it is read first, so a
          * signal delivered before the deadlock releases the fibers with its cause.
          */
-        if ($this->blocked->count() > 0) {
+        if ($this->blocked->count() > 0 || $this->holds !== []) {
             $this->pollSignalWatchNow();
             if ($this->wakeCancelled()) {
                 return;
             }
             $this->faultDeadlocked();
+            $this->faultHolds();
         }
     }
 
@@ -1028,6 +1085,16 @@ final class Scheduler
         };
     }
 
+    /** Resume every held fiber with `SchedulerFault('hold_unwakeable')`: nothing can cancel it. */
+    private function faultHolds(): void
+    {
+        $holds = $this->holds;
+        $this->holds = [];
+        foreach ($holds as $hold) {
+            $this->ready[] = [$hold['fiber'], new SchedulerFault('hold_unwakeable')];
+        }
+    }
+
     /** Resume every blocked fiber with a `SchedulerFault('deadlock')` (unbreakable cycle). */
     private function faultDeadlocked(): void
     {
@@ -1087,7 +1154,38 @@ final class Scheduler
             }
         }
 
+        /**
+         * A hold ends when the context it holds on is cancelled, or when the context its
+         * fiber runs under is (a deadline or cancel on the unit that holds).
+         */
+        $held = [];
+        foreach ($this->holds as $hold) {
+            $cancelled = $hold['context']->cancelled()
+                ? $hold['context']
+                : $this->cancelledContextOf($hold['fiber']);
+            if ($cancelled === null) {
+                $held[] = $hold;
+
+                continue;
+            }
+            $this->ready[] = [$hold['fiber'], $this->cancelSignalFor($cancelled)];
+            $woke = true;
+        }
+        $this->holds = $held;
+
         return $woke;
+    }
+
+    /**
+     * The context `$fiber` runs under when it is cancelled, else null.
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
+    private function cancelledContextOf(\Fiber $fiber): ?Context
+    {
+        $context = $this->contextOf($fiber);
+
+        return $context !== null && $context->cancelled() ? $context : null;
     }
 
     private function cancelSignalFor(Context $context): CancelSignal
@@ -1117,14 +1215,18 @@ final class Scheduler
         foreach (iterator_to_array($this->blocked) as $fiber) {
             $consider($this->contextOf($fiber)?->deadlineAt());
         }
+        foreach ($this->holds as $hold) {
+            $consider($hold['context']->deadlineAt());
+            $consider($this->contextOf($hold['fiber'])?->deadlineAt());
+        }
 
         return $wake;
     }
 
-    /** How many fibers are parked across all three registries (loop-liveness predicate). */
+    /** How many fibers are parked across all four registries (loop-liveness predicate). */
     private function parkedCount(): int
     {
-        return count($this->timers) + count($this->fdParks) + $this->blocked->count();
+        return count($this->timers) + count($this->fdParks) + $this->blocked->count() + count($this->holds);
     }
 
     /** @return list<\Throwable> defects caught (a consumer's Frame classifies; scheduler safety only) */

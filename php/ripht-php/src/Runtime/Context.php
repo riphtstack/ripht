@@ -746,6 +746,11 @@ final class Context implements ContextContract
         return $results;
     }
 
+    public function awaitCancel(): never
+    {
+        $this->scheduler->parkHold($this);
+    }
+
     /** Await this context's spawned children (structured close). */
     public function join(): void
     {
