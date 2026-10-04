@@ -1135,3 +1135,26 @@ impl DeclarationContext {
         }
     }
 }
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::MAGO_VERSION;
+
+    /// `MAGO_VERSION` keys the on-disk index fingerprint, so it has to move with
+    /// the workspace pin or a stale index stays valid under a new parser.
+    #[test]
+    fn mago_version_matches_workspace_pin() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let Ok(workspace) = std::fs::read_to_string(manifest) else {
+            // A packaged crate has no workspace manifest beside it.
+            return;
+        };
+        let pin = workspace
+            .lines()
+            .find_map(|line| line.strip_prefix("mago-syntax = \"="))
+            .and_then(|rest| rest.strip_suffix('"'))
+            .expect("workspace Cargo.toml pins mago-syntax exactly");
+
+        assert_eq!(MAGO_VERSION, pin);
+    }
+}
