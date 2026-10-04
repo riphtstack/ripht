@@ -15,6 +15,10 @@ declare(strict_types=1);
  *   4) a_child_hold_under_its_own_deadline_is_released — `withDeadline` inside the child ends the
  *      hold with `Cancelled(Deadline)` after about that long
  *
+ * The `hold_unwakeable` expectations here describe today's child, which registers no wake source. They
+ * are not permanent: the SURFACE ruling on `Context::awaitCancel` (2026-10-04) says the planned
+ * child-death row (F-P41) registers one, and that row updates these cases deliberately.
+ *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   bin/ripht run tests/hold_children.php
  */

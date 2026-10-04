@@ -150,7 +150,17 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     `SIGUSR1` handler that called `cancel()` never ran under a hold). A script that installs one releases the hold
     through a signal frame, a sibling fiber's `cancel()`, or a deadline. A crossing child (`runProcess`) has no signal
     watch, so a hold there with no deadline settles `HostFault('hold_unwakeable')` at once, a parent's deadline does
-    not change that, and a deadline taken inside the child (`withDeadline`) ends it with `Cancelled(Deadline)`. Throws `LogicException` outside a
+    not change that, and a deadline taken inside the child (`withDeadline`) ends it with `Cancelled(Deadline)`.
+    **Ruling (2026-10-04): `hold_unwakeable` in a crossing child depends on what is registered, it is not permanent.**
+    Wakeability is "a registered source can end the park": a live signal watch, a timer or deadline, a fiber parked on
+    a handle that cancels. Today a child registers none, so its hold faults. The planned child-death row (F-P41: the
+    child learns of its parent's death through a kernel event, never by polling `getppid`) will register such a
+    source in the child; a hold there then parks until the parent dies or its own context or deadline cancels it,
+    which is bounded by the parent's lifetime and needs no scheduler special case. F-P41 must register the source
+    explicitly (preferably through the existing watch, so the death cancels the root with a cause), must not poll,
+    and must update the `hold_unwakeable` cases in `tests/hold_children.php` deliberately. It must not make
+    `parkHold` aware of crossing children. A daemon hold still belongs in the process that observes signals.
+    Throws `LogicException` outside a
     scheduled fiber.
     The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
