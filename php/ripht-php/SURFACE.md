@@ -133,9 +133,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - `awaitCancel(): never` (v1.29) — the explicit daemon hold: park the calling fiber until this context is
     cancelled, then throw the `CancelSignal` that cancel carries (`Explicit`, `ParentCancel`, `Deadline`,
     `Interrupt`, `Terminate`, `SiblingFault`; it extends `\Error`, so `catch (\Exception)` never swallows
-    it, and inside a framed work it settles `Cancelled`). Its wake sources are exactly three: a cancel of this
-    context or of an ancestor, a deadline on either, and a signal frame from the live signal watch (which
-    cancels the root). It never ends on a timer and never wakes to check: with nothing else due the loop
+    it, and inside a framed work it settles `Cancelled`). Its wake sources are exactly four: a cancel of this
+    context or of an ancestor, a deadline on either, a cancel or deadline of the context the holding fiber runs
+    under (a hold on the root by a fiber under `withDeadline` ends at that deadline), and a signal frame from the
+    live signal watch (which cancels the root). It never ends on a timer and never wakes to check: with nothing else due the loop
     blocks in the reactor with no bound (`ripht_fd_poll(null)`), so an idle hold costs zero wakeups. The
     live watch counts as a wake source for a hold only: a plain channel wait beside it is still a
     deadlock when nothing can wake it, and while a hold is parked deadlock detection for such waits is
@@ -148,7 +149,12 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     wake order after timers, fd parks and channel waits. A `pcntl_signal` handler does not run while a hold is
     blocked: PHP runs handlers between opcodes and the loop sits in a native wait with no bound (measured: a
     `SIGUSR1` handler that called `cancel()` never ran under a hold). A script that installs one releases the hold
-    through a signal frame, a sibling fiber's `cancel()`, or a deadline. A crossing child (`runProcess`) has no signal
+    through a signal frame, a sibling fiber's `cancel()`, or a deadline. A non-zero `max_execution_time` ends a hold
+    under `ripht run` (exit 124, no stop hooks; CONTRACT § signals), so a host that runs a daemon hold leaves it 0.
+    End of stream on the signal watch (the host closed it, or only half-closed its write side: both read as end of
+    stream) ends the watch, and a hold in the process that observes signals then settles `HostFault('hold_unwakeable')`;
+    that is unchanged by this row. Windows registers no `signals` endpoint, so a hold there with no deadline settles
+    `hold_unwakeable` at once. A crossing child (`runProcess`) has no signal
     watch, so a hold there with no deadline settles `HostFault('hold_unwakeable')` at once, a parent's deadline does
     not change that, and a deadline taken inside the child (`withDeadline`) ends it with `Cancelled(Deadline)`.
     **Ruling (2026-10-04): `hold_unwakeable` in a crossing child depends on what is registered, it is not permanent.**
@@ -159,7 +165,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     which is bounded by the parent's lifetime and needs no scheduler special case. F-P41 must register the source
     explicitly (preferably through the existing watch, so the death cancels the root with a cause), must not poll,
     and must update the `hold_unwakeable` cases in `tests/hold_children.php` deliberately. It must not make
-    `parkHold` aware of crossing children. A daemon hold still belongs in the process that observes signals.
+    `parkHold` aware of crossing children. One more requirement for F-P41: today a child hold under a 20 s deadline
+    outlives a `kill -9`'d parent by the full remaining time (measured in the review), because end of stream on the
+    watch faults the hold; the child's parent-death watch needs end of stream to mean cancel, which changes the watch
+    semantics for that watch only. A daemon hold still belongs in the process that observes signals.
     Throws `LogicException` outside a
     scheduled fiber.
     The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
