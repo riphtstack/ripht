@@ -664,6 +664,20 @@ pub const RIPHT_EXECUTION_TIME_UNLIMITED: c_int = 0;
 /// the timeout has expired or its state cannot be read.
 pub const RIPHT_EXECUTION_TIME_LIMITED: c_int = 1;
 
+/// `ripht_throw_*` statuses, mirroring the `RIPHT_THROW_*` defines in
+/// `csrc/ripht_throw.c`. Any other value, `RIPHT_THROW_NOT_RAISED` (0) among
+/// them, means nothing was thrown. The requested exception was thrown.
+pub const RIPHT_THROW_RAISED: c_int = 1;
+/// The named class is not an instantiable `Throwable`; `Error` was thrown.
+pub const RIPHT_THROW_NOT_THROWABLE: c_int = 2;
+/// The named class's constructor cannot take `(string, int)`; `Error` was
+/// thrown.
+pub const RIPHT_THROW_CONSTRUCTOR_INCOMPATIBLE: c_int = 3;
+/// The named class's constructor threw; its exception was thrown instead.
+pub const RIPHT_THROW_CONSTRUCTOR_THREW: c_int = 4;
+/// The named class's constructor is not public; `Error` was thrown.
+pub const RIPHT_THROW_CONSTRUCTOR_NOT_PUBLIC: c_int = 5;
+
 /// `ripht_sapi_layout` selectors, mirroring the `RIPHT_LAYOUT_*` defines in
 /// `csrc/ripht_sapi_shim.c`.
 #[allow(dead_code)]
@@ -728,6 +742,58 @@ unsafe extern "C" {
     /// Must run inside an engine entry.
     pub fn ripht_sapi_execution_time_remaining(microseconds: *mut u64)
     -> c_int;
+
+    /// Throws `TypeError` for argument `arg_num` of the active native:
+    /// `…(): Argument #n ($name) must be of type <expected>, <given> given`.
+    ///
+    /// `arg` must point at that argument's zval in the active frame. Every
+    /// `ripht_throw_*` function must run inside a native callback's engine
+    /// entry, with the native's own frame current, and returns one of the
+    /// `RIPHT_THROW_*` statuses below. A pending exception becomes the new
+    /// one's `previous`; a pending exit makes it throw nothing.
+    pub fn ripht_throw_argument_type_error(
+        arg_num: u32,
+        expected: *const c_char,
+        expected_len: usize,
+        arg: *const zval,
+        code: i64,
+    ) -> c_int;
+
+    /// Throws `ValueError`: `…(): Argument #n ($name) <message>`.
+    pub fn ripht_throw_argument_value_error(
+        arg_num: u32,
+        message: *const c_char,
+        len: usize,
+        code: i64,
+    ) -> c_int;
+
+    /// Throws `ArgumentCountError` for exactly `expected` arguments.
+    pub fn ripht_throw_argument_count_error(expected: u32, code: i64) -> c_int;
+
+    /// Throws for argument `arg_num`, read but not passed: a count error when
+    /// fewer than the required arguments were passed, otherwise
+    /// `…(): Argument #n ($name) not passed`.
+    pub fn ripht_throw_missing_argument(arg_num: u32, code: i64) -> c_int;
+
+    /// Throws `TypeError`, `ValueError`, or `Error` (`kind` 0, 1, 2) with
+    /// `message`.
+    pub fn ripht_throw_message(
+        kind: c_int,
+        message: *const c_char,
+        len: usize,
+        code: i64,
+    ) -> c_int;
+
+    /// Throws an instance of the class named by `class_name`, looked up
+    /// without autoloading and constructed with `(message, code)`, or `Error`
+    /// when that is impossible.
+    pub fn ripht_throw_named(
+        class_name: *const c_char,
+        class_len: usize,
+        message: *const c_char,
+        len: usize,
+        code: i64,
+    ) -> c_int;
 
     /// Asks MINIT to register the function tracer.
     ///

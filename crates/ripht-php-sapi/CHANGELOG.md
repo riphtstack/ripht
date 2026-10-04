@@ -3,6 +3,26 @@
 ## [Unreleased]
 
 ### Added
+- `native::invoke_throwing` runs a native whose errors are thrown into PHP
+  instead of written back as a fallback value. Its handler returns
+  `PhpResult<PhpValue>`; `PhpException` builds PHP's own refusals:
+  `argument_type` (`TypeError`: `…(): Argument #n ($name) must be of type
+  int, string given`, PHP's own wording), `argument_value` (`ValueError`
+  naming the argument), `argument_count` (`ArgumentCountError`),
+  `missing_argument` (`…(): Argument #n ($name) not passed` for a missing
+  optional argument), `type_error`, `value_error`, `error`, and `of_class` for
+  any declared `Throwable` class, constructed as `new $class($message, $code)`.
+  `with_code` sets the code on every variant. A class that cannot be
+  constructed that way (not an instantiable `Throwable`, or a constructor that
+  is not public or cannot take `(string, int)`) throws `Error` instead, which
+  `PhpException::fell_back` reports. Building the object runs with fiber
+  switches blocked, a constructor that throws never has its destructor run (as
+  with `new`), and an `exit()` inside it stands. A pending exception becomes the new one's `previous`; while `exit()`
+  unwinds, nothing is thrown and `PhpException::raised` is `false`.
+  `NativeError` converts with `?`, keeping its PHP meaning, and
+  `Call::typed_arg(n, ZvalRef::int)` reports a wrong type with the argument's
+  position so it throws the standard argument `TypeError`. `native::invoke` is
+  unchanged.
 - `ExecutionOptions::with_request_state` attaches an `Arc<T>` (`T: Send +
   Sync`) to one request, keyed by type, and `Call::request_state::<T>()` lets a
   native borrow it as `Option<&T>`. The borrow is tied to the `Call`, so it

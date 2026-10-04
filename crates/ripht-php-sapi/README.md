@@ -296,7 +296,9 @@ entries rather than a replacement for the built-in table. See
 directly across the boundary as typed `PhpValue`s — scalars, strings with
 arbitrary bytes, lists, and maps — without JSON tunneling. Every handler enters
 through `native::invoke`; its `Call<'_>` is the only safe surface for arguments,
-manual tracing, request finish, and the PHP return value.
+manual tracing, request finish, and the PHP return value. A handler that should
+throw — PHP's argument `TypeError`, a `ValueError`, or any declared exception
+class — enters through `native::invoke_throwing` and returns a `PhpException`.
 
 ## Development notes
 
