@@ -15,8 +15,12 @@ use Ripht\Outcome\CancelCause;
  * so a caller of `run()` can catch it and read its `cause`; left uncaught, one whose
  * cause is `Interrupt` or `Terminate` ends the process quietly with 130 or 143. Never a poll:
  * cancellation is a wake, not a flag the primitive spins on.
+ *
+ * It extends `\Error`, not `\Exception`, so an application's `catch (\Exception)` never
+ * swallows a cancellation: only `catch (\Throwable)`, `catch (\Error)`, or a catch that
+ * names `CancelSignal` stops it.
  */
-final class CancelSignal extends \Exception
+final class CancelSignal extends \Error
 {
     public function __construct(
         public readonly CancelCause $cause,

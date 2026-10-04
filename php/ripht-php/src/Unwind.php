@@ -19,8 +19,11 @@ namespace Ripht;
  * awaited (structured close), because an `Unwind` is a success, not a cancel — a
  * bare `Unwind` is NOT a way to race siblings and cancel the losers; that is an
  * explicit first-wins combinator, never a plain early return.
+ *
+ * It extends `\Error`, not `\Exception`, so an application's `catch (\Exception)` between
+ * the throw and the frame never swallows the early return.
  */
-final class Unwind extends \Exception
+final class Unwind extends \Error
 {
     public function __construct(
         public readonly mixed $value = null,
