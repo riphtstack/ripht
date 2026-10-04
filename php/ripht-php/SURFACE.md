@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.24
+# ripht-php SURFACE contract — v1.27
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -470,6 +470,51 @@ the honest home for running a PHP unit off the carrier:
     what a spawned child would: a backed enum case as its value, a `JsonSerializable` as its serialized
     form, a non-wire-safe return as `HostFault('return_not_wire_safe')`. The reply's identity and timing
     are the parent's, as for a real child. `tests/crossing_fidelity.php` holds both paths to one result.
+- **A crossing child starts with the host's INI and identity** (v1.27). The child is a re-exec'd process, so
+  it used to start with Ripht's defaults whatever the host configured: a host's `auto_prepend_file`,
+  `memory_limit`, `display_errors` and `PHP_BINARY` did not reach it. The Rust preamble now carries, from the
+  `SapiConfig` the host passed to `EngineProcess::start`: every INI entry (the defaults and the host's, in
+  order), `ignore_php_ini`, `ignore_cwd_ini`, `ini_path` (so a `php.ini` the host loads, the child loads),
+  and the identity strings `executable_location` (`PHP_BINARY`), `pretty_name` (`phpinfo()`'s Server API)
+  and `server_software`. `ini_get` and `PHP_BINARY` in the child answer what they answer in the host,
+  with two exceptions that depend on the child's own file system view at boot. The child's `PHP_BINARY`
+  can differ from the host's, or be `""`, when the `executable_location` path resolves differently, or not
+  at all, when the child starts than it did when the host started (PHP defines the constant only for a path
+  it can resolve and execute, and stores the resolved path): a symlink retargeted gives the child the new
+  path, a symlink deleted or the file made non-executable gives `""`. Replacing the executable at the same
+  path keeps parity.
+  A relative `auto_prepend_file` is resolved by the child against its working directory, which is
+  the parent's working directory at spawn time, and by `include_path`; a parent that `chdir`s after start
+  makes it fail in the child (exit 255, see below). A host sets absolute paths for `executable_location`
+  and `auto_prepend_file` when it starts, or keeps its working directory fixed.
+  Not inherited: a value a script changed at run time with `ini_set` (request state, not host policy), the
+  SAPI name (a child is always `cli`), and the tracing and `fastcgi_finish_request` settings.
+  - **`max_execution_time`:** the child's startup value is the host's when the host set one, otherwise `0`.
+    A CLI request overrides `max_execution_time` to `0` for its own run (with `html_errors=0`,
+    `implicit_flush=1` and `output_buffering=0`) in host and child alike, so the effective limit is `0`
+    either way and the host's value is visible only as the global value (`ini_get_all()`). A host cannot
+    give a CLI request a time limit through its INI.
+  - **`auto_prepend_file`:** PHP runs it only around a primary script and a child boots inline code, so the
+    child asks the engine for `ini_get('auto_prepend_file')` and `require`s a non-empty value first, before
+    the autoload file. It therefore runs whether the value came from a host entry or from a `php.ini`, and a
+    virtual name is required as a name, so the host's compile hook resolves it (a host that sets a virtual
+    name installs that hook in `main` before `EngineProcess::enter`, which a child re-runs).
+    `auto_append_file` is not replayed. A prepend PHP cannot open, or that throws, is fatal in the child
+    as for a primary script: it exits 255 before `ForkChild::main`, sends no reply frame, and the parent's
+    channel reads end-of-file with the error on the child's stderr. A prepend that calls `exit(n)` ends the
+    child with `n` and no reply.
+  - **Bound:** the INI section (entries plus the four strings) is at most 2 KiB encoded. A larger one makes
+    `EngineProcess::start` (when a fork boot is set) or `EngineProcess::fork_boot` (when the engine config
+    is already recorded) fail with `fork_ini_bound`, so a host learns at startup. An entry PHP cannot hold
+    (an embedded NUL or newline, a bad key) ends the child with status 98 before it runs PHP.
+  - **Breaking only for a host that relied on children ignoring its INI** (for instance an
+    `auto_prepend_file` that must not run in a child, or a `memory_limit` that must not apply there): such a
+    host sets those entries per child through its boot file instead. The preamble layout is version 2. A
+    child is the parent's executable re-run by path, so parent and child normally speak the same layout;
+    when a long-running parent's binary was replaced on disk by a build with another layout, the new child
+    exits 98 before its engine starts with a typed preamble refusal on its stderr (for example
+    `preamble version N unsupported`, or `preamble body length N refused` for a frame of another
+    length), and the parent's channel reads end-of-file.
 - Reserved: a durable pre-forked worker pool over this.
 
 ## Apps and boot files

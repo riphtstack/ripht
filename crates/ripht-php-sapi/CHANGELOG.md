@@ -2,7 +2,24 @@
 
 ## [Unreleased]
 
+### Changed
+- **Breaking, only for a host that relied on fork children ignoring its INI.**
+  `ripht::EngineProcess::start` (crate `ripht`, which keeps no changelog of its
+  own) now records the `SapiConfig` it is given, and every process spawned by
+  `ripht_process_run` starts with that config's INI entries, `ignore_php_ini`,
+  `ignore_cwd_ini`, `ini_path`, `executable_location`, `pretty_name` and
+  `server_software` instead of Ripht's defaults. The child also requires the
+  value of `ini_get('auto_prepend_file')` before its boot code. A host that needs
+  a child to differ sets those values per child in its boot file. When those settings
+  encode to more than 2 KiB, `EngineProcess::start` fails with `ForkIniBound` if
+  a fork boot is already set, and `EngineProcess::fork_boot` fails with it if the
+  engine config is already recorded. Details: `php/ripht-php/SURFACE.md` v1.27.
+
 ### Added
+- `ripht_sapi_efree(void *)` is exported beside `ripht_sapi_emalloc`: a host that
+  allocates with `ripht_sapi_emalloc` releases with it, without probing for a
+  debug engine (whose `_efree` takes four more arguments). A null pointer is a
+  no-op.
 - `native::configure_startup(extern "C" fn())` runs a host hook once inside
   Ripht's module MINIT, after the configured classes are registered, so a host
   installs engine-level hooks such as a `zend_compile_file` wrapper from Rust

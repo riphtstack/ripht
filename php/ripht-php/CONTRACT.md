@@ -241,8 +241,13 @@ spawn is Rust-owned, in `ripht` (`floor/fork.rs`, with the platform halves in `f
   child with status 98, as a bad preamble does. On Unix the child `fstat`s the descriptor as a socket
   (`floor/fork/unix.rs:398-425`).
 - **The Rust preamble precedes PHP's init frame on the socketpair.** One frame `[u32-BE body_len]` whose body
-  is `b"RPF"`, version byte `1`, `[u32-BE len][autoload path]`, `[u32-BE len][secret]` (empty when no secret
-  is installed) (`floor/fork.rs:24-32`, `:183-202`). The child's Rust reads exactly that frame within 5 s and
+  is `b"RPF"`, version byte `2`, `[u32-BE len][autoload path]`, `[u32-BE len][secret]` (empty when no secret
+  is installed), then the INI section: `[u8 flags]` (bit 0 `ignore_php_ini`, bit 1 `ignore_cwd_ini`),
+  four `[u32-BE len][bytes]` strings (`ini_path`, `executable_location`, `pretty_name`, `server_software`),
+  `[u32-BE count]` and `count` pairs of `[u32-BE len][key][u32-BE len][value]`, at most 2 KiB in all
+  (`floor/fork.rs`, `InheritedIni`). The section is the host's `SapiConfig` INI entries, `php.ini` policy and
+  identity strings, recorded by `EngineProcess::start`; the frame is written
+  before the child exists, so its bound keeps it inside an 8 KiB socket buffer. The child's Rust reads exactly that frame within 5 s and
   not a byte more, so PHP's init frame that follows is left for PHP; a missing, truncated, over-long, or
   unknown preamble ends the child with status 98 before the engine starts. Neither field ever enters
   environ or argv.
@@ -330,9 +335,11 @@ spawn is Rust-owned, in `ripht` (`floor/fork.rs`, with the platform halves in `f
     other check or spawn.
 
 **Child-boot protocol, Rust part (`floor/fork.rs:312-368`):** strip the two env markers → read the preamble
-→ install the parent's endpoint table and the preamble's secret → start the engine (SAPI `cli`,
-`max_execution_time=0`) and ignore `SIGPIPE` → adopt the inherited socket as a reactor handle, passed to PHP
-as the request variable `RIPHT_FORK_CHILD_HANDLE` → `require_once <preamble autoload>;
+→ install the parent's endpoint table and the preamble's secret → start the engine (SAPI `cli`, the
+preamble's INI entries, `php.ini` policy and identity strings, startup `max_execution_time=0` unless the host set it) and ignore
+`SIGPIPE` → adopt the inherited socket as a reactor handle, passed to PHP
+as the request variable `RIPHT_FORK_CHILD_HANDLE` → `require ini_get('auto_prepend_file');` when non-empty →
+`require_once <preamble autoload>;
 exit(\Ripht\Runtime\ForkChild::main());` → the floor reset, then exit with PHP's status. The last step runs
 only when `ForkChild::main()` returns without replying; after a reply it hard-exits through
 `ripht_process_hard_exit` (`src/Runtime/ForkChild.php:56`).
