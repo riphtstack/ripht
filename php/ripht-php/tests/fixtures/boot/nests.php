@@ -7,6 +7,7 @@ use Ripht\Boot;
 use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\BootLog;
 use Ripht\Fixtures\CrossesInto;
+use Ripht\Fixtures\Holds;
 use Ripht\Fixtures\ReportsChild;
 use Ripht\Registry;
 
@@ -18,6 +19,7 @@ use Ripht\Registry;
 $registry = new Registry();
 $registry->declare(Adder::class);
 $registry->declare(CrossesInto::class);
+$registry->declare(Holds::class);
 $registry->declare(ReportsChild::class);
 
 return new App(
