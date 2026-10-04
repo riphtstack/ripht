@@ -28,7 +28,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   awaited (a success: children are awaited, never cancelled). Any other throw from `$main` cancels the
   whole tree, awaits the children, reaps the root, and is then rethrown from `run()`. A cancellation
   that reaches `$main` is rethrown as `Ripht\Runtime\CancelSignal`, carrying its `CancelCause` (`->cause`)
-  and optional `->detail`. **Quiet interrupt exit** (v1.24): an uncaught root interrupt exits 130, a
+  and optional `->detail`. `CancelSignal` and `Unwind` both extend `\Error`, never `\Exception` (v1.26,
+  following v1.25), so an
+  application's `catch (\Exception)` between the throw and the frame never swallows a cancellation or an
+  early return. **Quiet interrupt exit** (v1.24): an uncaught root interrupt exits 130, a
   terminate 143, quietly, after teardown. A `CancelSignal` whose cause is `Interrupt` or `Terminate`
   that leaves `run()` and is never caught writes nothing (no fatal error, no trace) and ends the
   process with that status once the tree is reaped, so every `onReap` hook, duplex close, and `finally`
@@ -121,6 +124,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - `interrupt(): void` (v1.24) — cancels this context as a user interrupt: cause `Interrupt`, the
     cause SIGINT delivers. Parked fibers release with `CancelSignal(Interrupt)`; one that leaves `run()`
     uncaught exits 130 quietly (`Runtime::run`, above). A prompt reading Ctrl-C calls this, not `cancel()`.
+  - `checkpoint(): void` (v1.26, following v1.25) — a cooperative cancellation point for work that never parks (a CPU loop):
+    returns at once on a live context; on a cancelled one throws the `CancelSignal` a park would
+    deliver, with the exact cause (`Deadline`, `Explicit`, `ParentCancel`, `Interrupt`, `Terminate`,
+    `SiblingFault`) and no detail. Inside a framed work it settles that work `Cancelled` with the cause.
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
     RECORDED to the Runtime's `onTeardownFault` sink. Recording is observability only — it never alters
@@ -294,7 +301,8 @@ an outcome:
 - **`Ripht\Unwind` — the sanctioned early return (settles `Completed`, never `Threw`):**
   `throw new Ripht\Unwind($value)` from anywhere in a work unwinds straight to the supervision frame and
   settles that work as `Completed($value)` — the same outcome as returning `$value`, but reachable from
-  deep in a call tree without threading a return through every frame. It is caught BEFORE the generic
+  deep in a call tree without threading a return through every frame. It extends `\Error` (v1.26), so
+  a `catch (\Exception)` on the way never stops it. It is caught BEFORE the generic
   `Throwable` (so it never reads as a fault), and the work's spawned children are still AWAITED (it is a
   success, not a cancel). The mechanism stays agnostic about what `$value` MEANS — the consumer classifies
   the resulting `Completed` (e.g. as a `Result::ok($value)`).
