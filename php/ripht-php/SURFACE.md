@@ -148,7 +148,9 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     wake order after timers, fd parks and channel waits. A `pcntl_signal` handler does not run while a hold is
     blocked: PHP runs handlers between opcodes and the loop sits in a native wait with no bound (measured: a
     `SIGUSR1` handler that called `cancel()` never ran under a hold). A script that installs one releases the hold
-    through a signal frame, a sibling fiber's `cancel()`, or a deadline. Throws `LogicException` outside a
+    through a signal frame, a sibling fiber's `cancel()`, or a deadline. A crossing child (`runProcess`) has no signal
+    watch, so a hold there with no deadline settles `HostFault('hold_unwakeable')` at once, a parent's deadline does
+    not change that, and a deadline taken inside the child (`withDeadline`) ends it with `Cancelled(Deadline)`. Throws `LogicException` outside a
     scheduled fiber.
     The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
