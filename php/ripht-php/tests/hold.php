@@ -31,6 +31,7 @@ declare(strict_types=1);
  *  20) idle_hook_fires_once_beside_a_hold       — an installed idle hook does not turn the hold into a poll
  *  21) deterministic_scheduler_ignores_the_watch — a watch on the virtual clock is no wake source for a hold
  *  22) release_order_follows_the_wake_order    — timers release before holds when one cancel reaches both
+ *  23) watch_end_of_stream_faults_the_hold     — the host ending the watch leaves a hold nothing can end
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/hold.php
@@ -642,6 +643,31 @@ try {
         Time::sleep(0.2);
     });
     $assert($order === ['timer', 'hold'], "{$case}: the timer park released before the hold (got " . json_encode($order) . ')');
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'watch_end_of_stream_faults_the_hold';
+try {
+    $t0 = hrtime(true);
+    $settled = new Runtime()->run(static function (ContextContract $c) use ($watch): array {
+        assert($c instanceof Context);
+        $write = $watch($c);
+        $c->spawn(static function () use ($write): void {
+            Time::sleep(0.03);
+            Scheduler::current()->closeHandle($write);
+        });
+
+        return $c->parallel([static function (ContextContract $x): never {
+            $x->awaitCancel();
+        }]);
+    });
+    $elapsedMs = (hrtime(true) - $t0) / 1_000_000;
+    $assert(
+        ($settled[0] ?? null) instanceof HostFault && $settled[0]->reason === 'hold_unwakeable',
+        "{$case}: a watch that ended leaves the hold unwakeable (got " . get_debug_type($settled[0] ?? null) . ')',
+    );
+    $assert($elapsedMs < 1_000.0, "{$case}: no hang (elapsed {$elapsedMs} ms)");
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }
