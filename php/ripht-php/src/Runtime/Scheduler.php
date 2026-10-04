@@ -748,11 +748,12 @@ final class Scheduler
      * deadline on an fd-parked fiber still fires. Deadlines that elapse during the
      * wait are caught by step (1) on the next turn. A live signal watch joins every
      * reactor wait, and turns a timer-only wait into one, so a signal frame ends the
-     * wait at once, and while a fiber is parked by {@see parkHold} it makes the wait
-     * unbounded when nothing else is due: the reactor blocks until a frame arrives or the
-     * soonest timer or deadline is due, never on a timer of its own. An installed idle hook bounds the poll, sleep, and virtual jump by
-     * its due point as well, and fires once that point is reached; it never turns the
-     * deadlock branch into a wait. Under the deterministic clock a wait with an fd parked
+     * wait at once. While a fiber is parked by {@see parkHold} the live watch also makes
+     * the wait unbounded when nothing else is due: the reactor blocks until a frame
+     * arrives or the soonest timer or deadline is due, never on a timer of its own. An
+     * installed idle hook bounds the poll, sleep, and virtual jump by its due point as
+     * well, and fires once that point is reached; it never turns the deadlock branch
+     * into a wait. Under the deterministic clock a wait with an fd parked
      * goes through {@see waitDeterministic}.
      */
     private function waitForEvents(): void
@@ -816,7 +817,9 @@ final class Scheduler
          * drains through the normal HostFault teardown instead of hanging. A signal
          * watch does not make it wakeable: waiting on it would turn the deadlock into a
          * hang only a signal ends. A frame already waiting on it is read first, so a
-         * signal delivered before the deadlock releases the fibers with its cause.
+         * signal delivered before the deadlock releases the fibers with its cause. A
+         * hold that reaches here has no wake source either (no live watch on the real
+         * clock): it faults as `hold_unwakeable`, the same way.
          */
         if ($this->blocked->count() > 0 || $this->holds !== []) {
             $this->pollSignalWatchNow();
