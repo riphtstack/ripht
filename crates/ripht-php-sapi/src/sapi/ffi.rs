@@ -719,6 +719,11 @@ unsafe extern "C" {
     /// How many times the module's MINIT has run. Zero before boot, one after.
     pub fn ripht_sapi_minit_calls() -> c_int;
 
+    /// The 1-based position, in the configured class table, of the class MINIT
+    /// refused because its name was already declared, or 0 when every class
+    /// registered.
+    pub fn ripht_native_class_refused() -> usize;
+
     /// The handler of the internal PHP function registered under `name`, or
     /// `None` when no internal function has that name.
     ///

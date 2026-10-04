@@ -19,8 +19,11 @@ use super::forget_panic_or_else;
 use super::native_functions;
 use thiserror::Error;
 
+mod class;
 mod exception;
 
+pub(super) use class::refused_class;
+pub use class::{Class, configure_classes};
 pub use exception::{PhpException, PhpResult};
 
 /// Raw C signature PHP calls for a native function.

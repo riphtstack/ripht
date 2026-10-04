@@ -298,7 +298,8 @@ arbitrary bytes, lists, and maps — without JSON tunneling. Every handler enter
 through `native::invoke`; its `Call<'_>` is the only safe surface for arguments,
 manual tracing, request finish, and the PHP return value. A handler that should
 throw — PHP's argument `TypeError`, a `ValueError`, or any declared exception
-class — enters through `native::invoke_throwing` and returns a `PhpException`.
+class — enters through `native::invoke_throwing` and returns a `PhpException`. `native::configure_classes` registers final internal classes whose static
+methods are native handlers, before the engine starts.
 
 ## Development notes
 

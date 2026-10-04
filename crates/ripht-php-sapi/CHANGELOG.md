@@ -3,6 +3,18 @@
 ## [Unreleased]
 
 ### Added
+- `native::configure_classes(&'static [Class])` registers internal classes
+  whose public static methods are native handlers, so PHP calls
+  `Host\Registry::slot(...)` on a class no PHP file declares. Ripht's module MINIT
+  registers them final and abstract, without dynamic properties or
+  serialization, so `new Host\Registry()` fails while static calls work. Build
+  methods with `Function::static_method_unchecked` and end each table with
+  `Function::end()`. A malformed table (an invalid or reserved class name, a
+  repeated class or method name, a missing terminator) fails with
+  `SapiError::InvalidNativeClass`; a name PHP or a statically built extension
+  already declares fails startup with `SapiError::NativeClassCollision` instead
+  of silently replacing that class. A call once startup has begun fails with
+  `SapiError::AlreadyInitialized`.
 - `native::invoke_throwing` runs a native whose errors are thrown into PHP
   instead of written back as a fallback value. Its handler returns
   `PhpResult<PhpValue>`; `PhpException` builds PHP's own refusals:

@@ -54,6 +54,11 @@ pub(crate) static RESOLVED_CONFIG: OnceLock<ResolvedConfig> = OnceLock::new();
 
 /// Latched by [`RiphtSapi::shutdown`]; the engine never restarts in-process.
 static ENGINE_SHUT_DOWN: AtomicBool = AtomicBool::new(false);
+/// Set when the first initialization begins, before `php_module_startup`.
+/// `PHP_INIT_RESULT` is written only once startup returns, so this is what
+/// closes the startup-only seams to a call made while modules start, such as
+/// one from a host startup hook.
+static ENGINE_STARTUP_BEGUN: AtomicBool = AtomicBool::new(false);
 
 struct StartupEnvironmentMask {
     phprc: Option<OsString>,
@@ -295,6 +300,15 @@ impl Drop for EngineHandoff {
     }
 }
 
+/// Whether the first engine initialization has been attempted, which closes
+/// every startup-only configuration seam.
+fn engine_init_attempted() -> bool {
+    ENGINE_STARTUP_BEGUN.load(Ordering::Acquire)
+        || PHP_INIT_RESULT
+            .get()
+            .is_some()
+}
+
 /// The first configured native function that PHP registered under another
 /// handler, or `None` when nothing in the table was displaced.
 ///
@@ -425,6 +439,30 @@ pub enum SapiError {
     )]
     NativeFunctionCollision {
         /// The colliding name, as the configured table spells it.
+        name: String,
+    },
+
+    /// A table handed to
+    /// [`native::configure_classes`](crate::native::configure_classes) is
+    /// malformed; `reason` says how.
+    #[error("native class {name:?} is invalid: {reason}")]
+    InvalidNativeClass {
+        /// The class name, as the table spells it.
+        name: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+
+    /// A configured native class shares its name with a class PHP or an
+    /// extension already declared.
+    ///
+    /// Registering it would silently replace the existing class, so module
+    /// startup refuses it instead and the engine is shut down again.
+    #[error(
+        "native class {name:?} shares a name with a class PHP already declares"
+    )]
+    NativeClassCollision {
+        /// The colliding name, as the table spells it.
         name: String,
     },
 
@@ -572,6 +610,8 @@ impl RiphtSapi {
         let _entry = enter_engine(EntryKind::Outer)?;
 
         let init_result = PHP_INIT_RESULT.get_or_init(|| {
+            ENGINE_STARTUP_BEGUN.store(true, Ordering::Release);
+
             #[cfg(feature = "tracing")]
             info!("Initializing RiphtSapi");
 
@@ -766,6 +806,15 @@ impl RiphtSapi {
                             .to_string_lossy()
                             .into_owned(),
                     })
+                } else if let Some(name) = native::refused_class() {
+                    // MINIT stops registering at the first class whose name
+                    // is taken rather than let `zend_register_internal_class_ex`
+                    // overwrite the existing class-table entry. Module startup
+                    // succeeded, so teardown runs MSHUTDOWN as above.
+                    ffi::php_module_shutdown();
+                    ffi::sapi_shutdown();
+
+                    Err(SapiError::NativeClassCollision { name })
                 } else {
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");
