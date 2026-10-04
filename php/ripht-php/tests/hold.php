@@ -29,6 +29,8 @@ declare(strict_types=1);
  *  18) the_return_type_is_never                 — reflection and the contract agree
  *  19) a_hold_is_not_a_heartbeat                — loop waits stay O(1), not O(time)
  *  20) idle_hook_fires_once_beside_a_hold       — an installed idle hook does not turn the hold into a poll
+ *  21) deterministic_scheduler_ignores_the_watch — a watch on the virtual clock is no wake source for a hold
+ *  22) release_order_follows_the_wake_order    — timers release before holds when one cancel reaches both
  *
  * Run (from php/ripht-php): `composer test` runs every stage; this one alone:
  *   tests/bin/test-host tests/hold.php
@@ -186,11 +188,17 @@ $case = 'already_cancelled_never_parks';
 try {
     $causes = [];
     $waits = null;
-    new Runtime()->run(static function (ContextContract $c) use ($held, &$causes, &$waits): void {
+    $siblingRan = null;
+    new Runtime()->run(static function (ContextContract $c) use ($held, &$causes, &$waits, &$siblingRan): void {
         $before = Scheduler::current()->waits();
+        $ran = false;
+        $c->spawn(static function () use (&$ran): void {
+            $ran = true;
+        });
         $own = $c->child();
         $own->cancel();
         $causes['own'] = $held($own);
+        $siblingRan = $ran;
 
         $parent = $c->child();
         $nested = $parent->child();
@@ -204,6 +212,7 @@ try {
     $assert($causes['ancestor'] === CancelCause::ParentCancel, "{$case}: an ancestor's cancel reads ParentCancel (got " . ($causes['ancestor']?->name ?? 'none') . ')');
     $assert($causes['deadline'] === CancelCause::Deadline, "{$case}: an elapsed deadline reads Deadline (got " . ($causes['deadline']?->name ?? 'none') . ')');
     $assert($waits === 0, "{$case}: no hold reached the loop (waits {$waits})");
+    $assert($siblingRan === false, "{$case}: the throw came before any other fiber ran (the caller never suspended)");
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }
@@ -581,6 +590,58 @@ try {
     })));
     $assert($fired === 1, "{$case}: the idle hook fired once for the one idle period (fired {$fired})");
     $assert($waits !== null && $waits <= 4, "{$case}: the hold added no polls (waits {$waits})");
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'deterministic_scheduler_ignores_the_watch';
+try {
+    $t0 = hrtime(true);
+    $settled = Runtime::deterministic()->run(static function (ContextContract $c) use ($watch): array {
+        assert($c instanceof Context);
+        $watch($c);
+
+        return $c->parallel([static function (ContextContract $x): never {
+            $x->awaitCancel();
+        }]);
+    });
+    $elapsedMs = (hrtime(true) - $t0) / 1_000_000;
+    $assert(
+        ($settled[0] ?? null) instanceof HostFault && $settled[0]->reason === 'hold_unwakeable',
+        "{$case}: a watch on the virtual clock is not a wake source (got " . get_debug_type($settled[0] ?? null) . ')',
+    );
+    $assert($elapsedMs < 1_000.0, "{$case}: the fault is immediate, the loop never blocked (elapsed {$elapsedMs} ms)");
+} catch (\Throwable $error) {
+    $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
+}
+
+$case = 'release_order_follows_the_wake_order';
+try {
+    $order = [];
+    $causeOf(static function (ContextContract $c) use ($watch, $frame, &$order): void {
+        assert($c instanceof Context);
+        $write = $watch($c);
+        $c->spawn(static function (ContextContract $unit) use (&$order): void {
+            try {
+                $unit->awaitCancel();
+            } catch (CancelSignal) {
+                $order[] = 'hold';
+            }
+        });
+        $c->spawn(static function () use (&$order): void {
+            try {
+                Time::sleep(30.0);
+            } catch (CancelSignal) {
+                $order[] = 'timer';
+            }
+        });
+        $c->spawn(static function () use ($write, $frame): void {
+            Time::sleep(0.03);
+            Scheduler::current()->fdWrite($write, $frame('terminate'));
+        });
+        Time::sleep(0.2);
+    });
+    $assert($order === ['timer', 'hold'], "{$case}: the timer park released before the hold (got " . json_encode($order) . ')');
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }
