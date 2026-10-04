@@ -665,8 +665,17 @@ the mechanism against the test host's `echo` endpoint.
 - **The daemon hold.** `Context::awaitCancel()` (SURFACE v1.29) is the one wait that ends only on a cancel
   or a signal frame. With the watch live it parks the loop in `ripht_fd_poll(null)`, which blocks until
   the reactor reports an event (`kqueue` or `epoll` through the `polling` crate, no timeout), so the signals
-  endpoint's `subscribed` and `signal` frames are its wake. It adds no native and no timer; the
-  `max_execution_time` clamp of a wait applies to it as to any unbounded `ripht_fd_poll` (CLI hosts set 0).
+  endpoint's `subscribed` and `signal` frames are its wake. It adds no native and no timer.
+  **Time limit.** `ripht_fd_poll` is not clamped to `max_execution_time`: only `ripht_reactor_wait`
+  clamps its timeout to the remaining budget (`zif_reactor_wait` calls `protocol::clamp_timeout`,
+  `zif_fd_poll` passes the timeout straight to the poller; `floor/natives.rs`). PHP's own timer keeps
+  counting while the loop is blocked, so under `ripht run` a script that sets a non-zero limit (for
+  example `set_time_limit(2)`) has its hold ended by PHP's fatal error about limit plus its 2 s hard
+  timeout later, exit status 124, with no stop hooks run (pinned by `a_time_limit_ends_a_hold_by_exit_124`
+  in `crates/ripht-cli/tests/run_signals.rs`; the interim timer loop dies the same way). `ripht run` and
+  the test host start with the limit 0. Under `consumer serve` a worker that set `set_time_limit(3)` was still
+  alive after 21 s in the independent review (F-P40-ripht-review-r1, F1; not re-run here), so that host is
+  not exposed today. A host that runs a daemon hold leaves `max_execution_time` at 0.
 - **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
   script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
   the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins

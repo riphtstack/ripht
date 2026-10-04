@@ -1153,3 +1153,39 @@ fn a_sigterm_at_any_moment_releases_the_hold() {
         );
     }
 }
+
+/// `ripht_fd_poll` is not clamped to `max_execution_time`, and PHP's timer keeps counting
+/// while the loop blocks, so a script that sets a limit has its hold ended by PHP's fatal
+/// error, exit 124, with no stop hook run. A host that runs a daemon hold leaves the limit 0.
+#[test]
+fn a_time_limit_ends_a_hold_by_exit_124() {
+    let application = runtime_application(
+        r#"
+        set_time_limit(2);
+        new Ripht\Runtime\Runtime()->run(static function (Ripht\Contract\Context $c): void {
+            $c->onReap(static function (): void {
+                fwrite(STDERR, "REAPED:root\n");
+            });
+            fwrite(STDERR, "READY\n");
+            $c->awaitCancel();
+        });
+        "#,
+    );
+    let (mut child, _stdout) = spawn_quiet_stdout(application.path());
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let stderr = await_ready(&mut child, stderr);
+    let started = Instant::now();
+    let status = wait_bounded(&mut child);
+    let elapsed = started.elapsed();
+    let stderr = text(&stderr.drain.join().expect("stderr reader"));
+
+    assert_eq!(status.code(), Some(124), "{status:?}; stderr {stderr}");
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(12),
+        "the hold ended after {elapsed:?}"
+    );
+    assert!(
+        !stderr.contains("REAPED:root"),
+        "a stop hook ran after the fatal error: {stderr}"
+    );
+}
