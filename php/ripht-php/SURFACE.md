@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.28
+# ripht-php SURFACE contract — v1.29
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -60,7 +60,9 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   close it). It never keeps `run()` alive and is never released by a cancel. While it is live a
   timer-only wait polls the reactor bounded by the soonest timer or deadline instead of sleeping, so
   a frame wakes it at once. A wait with only blocked fibers stays a deadlock (`HostFault('deadlock')`);
-  a frame already waiting is read first, so a signal delivered before the deadlock wins.
+  a frame already waiting is read first, so a signal delivered before the deadlock wins. A fiber parked
+  by `Context::awaitCancel` (v1.29) is the exception: with a hold parked and the watch live, the wait is
+  unbounded when no timer or deadline is due.
 - **Idle.** `Ripht\Runtime\Idle::after(float $seconds, \Closure(): void $callback)` (`$seconds` a
   positive, finite duration of at least 1 ns, else `Ripht\Runtime\IdleRefused`; fields `afterNs`,
   `callback`, `private(set)`), passed as `Runtime(idle: …)`, which installs it through
@@ -128,6 +130,23 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     returns at once on a live context; on a cancelled one throws the `CancelSignal` a park would
     deliver, with the exact cause (`Deadline`, `Explicit`, `ParentCancel`, `Interrupt`, `Terminate`,
     `SiblingFault`) and no detail. Inside a framed work it settles that work `Cancelled` with the cause.
+  - `awaitCancel(): never` (v1.29) — the explicit daemon hold: park the calling fiber until this context is
+    cancelled, then throw the `CancelSignal` that cancel carries (`Explicit`, `ParentCancel`, `Deadline`,
+    `Interrupt`, `Terminate`, `SiblingFault`; it extends `\Error`, so `catch (\Exception)` never swallows
+    it, and inside a framed work it settles `Cancelled`). Its wake sources are exactly three: a cancel of this
+    context or of an ancestor, a deadline on either, and a signal frame from the live signal watch (which
+    cancels the root). It never ends on a timer and never wakes to check: with nothing else due the loop
+    blocks in the reactor with no bound (`ripht_fd_poll(null)`), so an idle hold costs zero wakeups. The
+    live watch counts as a wake source for a hold only: a plain channel wait beside it is still a
+    deadlock when nothing can wake it, and while a hold is parked deadlock detection for such waits is
+    suspended, because the hold is a wait something external ends. A context already cancelled throws at
+    once without parking (as `checkpoint()` does). A hold nothing can end (the deterministic runtime or a
+    host without the `signals` endpoint, no other fiber that could cancel, no deadline anywhere) settles
+    `HostFault('hold_unwakeable')` immediately instead of hanging; a deadline or a sibling's cancel still
+    ends it there, on the virtual clock under the deterministic runtime. Holds leave every other fiber's
+    scheduling alone: they add no timer, no ready entry and no clock movement, and release in the loop's
+    wake order after timers, fd parks and channel waits. Throws `LogicException` outside a scheduled fiber.
+    The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
     RECORDED to the Runtime's `onTeardownFault` sink. Recording is observability only — it never alters

@@ -659,6 +659,11 @@ the mechanism against the test host's `echo` endpoint.
   whatever PHP returned. The run ends quietly: an uncaught root interrupt exits 130, a terminate 143,
   after teardown, with no fatal error or trace (SURFACE § `Runtime::run`, v1.24). The same holds for a
   root cancelled by `Context::interrupt()` with no signal, under any host.
+- **The daemon hold.** `Context::awaitCancel()` (SURFACE v1.29) is the one wait that ends only on a cancel
+  or a signal frame. With the watch live it parks the loop in `ripht_fd_poll(null)`, which blocks until
+  the reactor reports an event (`kqueue` or `epoll` through the `polling` crate, no timeout), so the signals
+  endpoint's `subscribed` and `signal` frames are its wake. It adds no native and no timer; the
+  `max_execution_time` clamp of a wait applies to it as to any unbounded `ripht_fd_poll` (CLI hosts set 0).
 - **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
   script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
   the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins
