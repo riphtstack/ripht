@@ -58,6 +58,19 @@ void *ripht_sapi_emalloc(size_t size) {
     return emalloc(size);
 }
 
+/* The release for a block from `ripht_sapi_emalloc`, or any other `emalloc`
+ * block of the same request. `_efree` takes four more arguments in a debug
+ * engine, so a host cannot declare it itself without probing the build; this
+ * entry resolves the right signature in the one place that includes the
+ * headers. A NULL pointer is a no-op, as for `efree`. */
+void ripht_sapi_efree(void *ptr) {
+    if (ptr == NULL) {
+        return;
+    }
+
+    efree(ptr);
+}
+
 zend_string *ripht_sapi_string_init_interned(
     const char *str,
     size_t size,
