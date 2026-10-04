@@ -315,6 +315,14 @@ final class Context implements ContextContract
         return $this->parent?->cancelled() ?? false;
     }
 
+    public function checkpoint(): void
+    {
+        $cause = $this->effectiveCancelCause();
+        if ($cause !== null) {
+            throw new CancelSignal($cause);
+        }
+    }
+
     /**
      * WHY this context is cancelled, resolved from the nearest cancelled/deadlined
      * point in the chain. A deadline (own or inherited) reads as `Deadline`; an

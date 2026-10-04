@@ -63,6 +63,16 @@ interface Context
     /** Is this context (or an ancestor) cancelled? */
     public function cancelled(): bool;
 
+    /**
+     * A cooperative cancellation point for work that never parks (a CPU loop, a long parse):
+     * when this context (or an ancestor) is cancelled, throw the same `CancelSignal` a park
+     * would deliver, carrying the exact cause (`Deadline`, `Explicit`, `ParentCancel`,
+     * `Interrupt`, `Terminate`, or `SiblingFault`). Otherwise return at once.
+     *
+     * @throws \Ripht\Runtime\CancelSignal
+     */
+    public function checkpoint(): void;
+
     /** Seconds until the tightest deadline, or INF. */
     public function remaining(): float;
 
