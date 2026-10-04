@@ -65,10 +65,6 @@ const HANDLER_JOIN: Duration = Duration::from_millis(500);
 /// How long the forced exit sleeps between reactor lock attempts.
 const RESET_RETRY: Duration = Duration::from_millis(2);
 
-/// How often a subscriber's blocked read wakes to re-read, so it still sees the
-/// end of stream when the kernel drops that wakeup.
-const SUBSCRIBER_READ_TICK: Duration = Duration::from_millis(50);
-
 /// The duplex endpoint name PHP opens to receive signal frames.
 const ENDPOINT: &str = "signals";
 
@@ -729,10 +725,11 @@ impl EngineExtension for SignalEndpoint {
 /// `subscribed` frame: a signal PHP sees after it is cooperative, and a signal
 /// before it met no subscriber and forced the exit.
 ///
-/// The read waits in a blocking socket with a 50 ms receive timeout
-/// ([`SUBSCRIBER_READ_TICK`]) and re-reads after each, so a missed end-of-stream
-/// wakeup delays it at most one tick; the watcher's writes are non-blocking per
-/// call.
+/// The read waits in `poll(2)` with no timeout and then reads without blocking, so
+/// an idle subscriber never wakes: a blocking `recv` can miss the end-of-stream
+/// wakeup on macOS, and a receive timeout that works around it wakes the thread
+/// twenty times a second for as long as the subscription lives. The watcher's
+/// writes are non-blocking per call.
 ///
 /// Public for a host that registers the `"signals"` endpoint under its own
 /// extension and runs this handler from its own.
@@ -760,26 +757,51 @@ pub fn signal_subscriber(socket: DuplexSocket) {
         subscribers.push(Subscriber { id, stream: writer });
     }
 
-    // A blocked `recv` on an AF_UNIX stream socket can miss the wakeup for the
-    // peer's end of stream on macOS, so the read wakes on a tick and re-reads.
-    if stream.set_read_timeout(Some(SUBSCRIBER_READ_TICK)).is_err() {
-        subscribers().retain(|subscriber| subscriber.id != id);
+    // A thread blocked in `recv` on an AF_UNIX stream socket can miss the wakeup for the
+    // peer's end of stream on macOS (measured: 8 lost in 60,000 half-closes; none in
+    // 400,000 with `poll` and a non-blocking `recv`), so the thread waits in `poll`.
+    let fd = stream.as_raw_fd();
 
-        return;
-    }
-
-    read_until_end(&mut &stream);
+    read_until_end(&mut NonBlockingRead(&stream), || {
+        wait_readable(fd, None).map(drop)
+    });
 
     subscribers().retain(|subscriber| subscriber.id != id);
 }
 
-/// Discards what `reader` yields until its end of stream or a read error. A read
-/// that times out, would block, or is interrupted is retried, so a read timeout
-/// bounds how long a missed end-of-stream wakeup can hold the reader.
-fn read_until_end(reader: &mut impl Read) {
+/// Reads a socket with `MSG_DONTWAIT` on every call, leaving the descriptor's own
+/// flags alone: the watcher writes the same open file description.
+struct NonBlockingRead<'a>(&'a UnixStream);
+
+impl Read for NonBlockingRead<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // SAFETY: the socket is open for the borrow; the buffer is valid for its length.
+        let read = unsafe {
+            libc::recv(
+                self.0.as_raw_fd(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+                libc::MSG_DONTWAIT,
+            )
+        };
+
+        usize::try_from(read).map_err(|_| io::Error::last_os_error())
+    }
+}
+
+/// Discards what `reader` yields until its end of stream or a read error, calling
+/// `wait` before every read. A wait or a read that is interrupted, would block, or
+/// times out is retried.
+fn read_until_end(reader: &mut impl Read, mut wait: impl FnMut() -> io::Result<()>) {
     let mut discard = [0_u8; 256];
 
     loop {
+        match wait() {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+
         match reader.read(&mut discard) {
             Ok(0) => return,
             Ok(_) => {}
@@ -798,14 +820,15 @@ fn read_until_end(reader: &mut impl Read) {
 #[cfg(test)]
 mod tests {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
     use ripht_host::process::events::ObservedSignal;
 
     use super::{
-        Action, Event, SUBSCRIBED_BODY, SUBSCRIBER_READ_TICK, State, frame, on_event, on_settle,
-        read_until_end, release, signal_frame,
+        Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
+        read_until_end, release, signal_frame, wait_readable,
     };
     use crate::extension::floor::{duplex, reactor, test_globals};
 
@@ -1038,32 +1061,62 @@ mod tests {
             Ok(5),
         ]);
 
-        read_until_end(&mut reader);
+        read_until_end(&mut reader, || Ok(()));
 
         assert!(reader.0.is_empty(), "every scripted read was consumed");
     }
 
     #[test]
-    fn the_subscriber_read_returns_within_a_tick_of_the_peer_closing() {
+    fn the_subscriber_read_returns_promptly_when_the_peer_closes() {
         let (local, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
-        local
-            .set_read_timeout(Some(SUBSCRIBER_READ_TICK))
-            .expect("read timeout");
         let reader = thread::spawn(move || {
-            read_until_end(&mut &local);
+            let fd = local.as_raw_fd();
+
+            read_until_end(&mut NonBlockingRead(&local), || {
+                wait_readable(fd, None).map(drop)
+            });
 
             Instant::now()
         });
 
-        thread::sleep(SUBSCRIBER_READ_TICK * 3);
+        thread::sleep(Duration::from_millis(150));
         let closed = Instant::now();
         drop(peer);
         let returned = reader.join().expect("reader thread");
 
         assert!(
-            returned.duration_since(closed) <= SUBSCRIBER_READ_TICK * 2,
+            returned.duration_since(closed) <= Duration::from_millis(100),
             "returned {:?} after the close",
             returned.duration_since(closed)
+        );
+    }
+
+    /// Each pass through the wait is a wakeup of the thread. A subscriber that
+    /// receives nothing waits once, however long it lives; a receive timeout would
+    /// pass through it every interval.
+    #[test]
+    fn an_idle_subscriber_waits_once() {
+        let (local, peer) = std::os::unix::net::UnixStream::pair().expect("socketpair");
+        let passes = std::sync::Arc::new(AtomicU64::new(0));
+        let counted = std::sync::Arc::clone(&passes);
+        let reader = thread::spawn(move || {
+            let fd = local.as_raw_fd();
+
+            read_until_end(&mut NonBlockingRead(&local), || {
+                counted.fetch_add(1, Ordering::Relaxed);
+
+                wait_readable(fd, None).map(drop)
+            });
+        });
+
+        thread::sleep(Duration::from_millis(400));
+        let idle = passes.load(Ordering::Relaxed);
+        drop(peer);
+        reader.join().expect("reader thread");
+
+        assert_eq!(
+            idle, 1,
+            "the idle subscriber passed through its wait {idle} times"
         );
     }
 }
