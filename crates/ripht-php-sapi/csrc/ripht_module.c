@@ -2,7 +2,8 @@
  *
  * This owns process-lifetime Zend registrations: the function observer, the
  * private resource destructor that restores invocation-owned stdio before
- * resource shutdown, and the internal classes the host configured.
+ * resource shutdown, the internal classes the host configured, and the host's
+ * startup hook.
  * `zend_observer_fcall_register()` may only be called from a module MINIT,
  * resource types belong to a module number, and internal classes are
  * registered only while modules start. In php-src
@@ -44,6 +45,10 @@ typedef struct {
 } ripht_class_def;
 
 const ripht_class_def *ripht_pending_classes(size_t *count);
+
+/* The host's startup hook (`native::configure_startup`), or NULL. */
+typedef void (*ripht_startup_hook_fn)(void);
+ripht_startup_hook_fn ripht_startup_hook(void);
 
 /* The 1-based position of the class refused for a taken name; 0 when none was.
  * Rust reads it after `php_module_startup` and fails startup with
@@ -103,6 +108,13 @@ static PHP_MINIT_FUNCTION(ripht) {
     /* A refused class is recorded, not returned as FAILURE: that would end the
      * process (see below), and a name collision is the host's error to report. */
     ripht_register_pending_classes();
+    /* The host's hook runs last, so it sees its own classes registered. It is
+     * skipped when a class was refused: startup is failing and the engine is
+     * about to shut down. */
+    ripht_startup_hook_fn hook = ripht_startup_hook();
+    if (hook != NULL && ripht_class_refused == 0) {
+        hook();
+    }
     /* Returning FAILURE here kills the process. `zend_startup_module_ex`
      * (Zend/zend_API.c) answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`,
      * and `zend_startup_modules` runs from `php_module_startup` under no
@@ -151,4 +163,12 @@ int ripht_sapi_minit_calls(void) {
 
 size_t ripht_native_class_refused(void) {
     return ripht_class_refused;
+}
+
+/* Whether `CG(class_table)` holds a class named `name` (`len` bytes, ASCII
+ * case-insensitive, no leading `\`). The compiler's table is live from module
+ * startup on, unlike `EG(class_table)`, which `init_executor` assigns only when
+ * the first request starts, so this is safe inside a host startup hook. */
+int ripht_class_declared(const char *name, size_t len) {
+    return zend_hash_str_find_ptr_lc(CG(class_table), name, len) != NULL;
 }

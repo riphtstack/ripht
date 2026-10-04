@@ -21,10 +21,12 @@ use thiserror::Error;
 
 mod class;
 mod exception;
+mod startup;
 
 pub(super) use class::refused_class;
 pub use class::{Class, configure_classes};
 pub use exception::{PhpException, PhpResult};
+pub use startup::{class_declared, configure_startup};
 
 /// Raw C signature PHP calls for a native function.
 ///

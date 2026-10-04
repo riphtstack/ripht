@@ -299,7 +299,12 @@ through `native::invoke`; its `Call<'_>` is the only safe surface for arguments,
 manual tracing, request finish, and the PHP return value. A handler that should
 throw — PHP's argument `TypeError`, a `ValueError`, or any declared exception
 class — enters through `native::invoke_throwing` and returns a `PhpException`. `native::configure_classes` registers final internal classes whose static
-methods are native handlers, before the engine starts.
+methods are native handlers, before the engine starts. `native::configure_startup`
+runs a host hook inside module startup, for installing engine hooks such as a
+`zend_compile_file` wrapper from Rust. Opcache wraps `zend_compile_file` after
+that hook, so a host wrapper sees cache misses only (a source transform still
+applies, since the transformed script is what gets cached), and overriding
+`zend_execute_ex` disables the JIT.
 
 ## Development notes
 

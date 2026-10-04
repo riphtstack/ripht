@@ -3,6 +3,14 @@
 ## [Unreleased]
 
 ### Added
+- `native::configure_startup(extern "C" fn())` runs a host hook once inside
+  Ripht's module MINIT, after the configured classes are registered, so a host
+  installs engine-level hooks such as a `zend_compile_file` wrapper from Rust
+  without a C shim or module of its own. It is skipped when startup is already
+  failing on a class collision. Opcache wraps `zend_compile_file` after the hook,
+  so a host wrapper sees cache misses only; overriding `zend_execute_ex`
+  disables the JIT. `native::class_declared` (unsafe) checks a class from inside
+  the hook; `Call::class_declared` is its safe form inside a native callback.
 - `native::configure_classes(&'static [Class])` registers internal classes
   whose public static methods are native handlers, so PHP calls
   `Host\Registry::slot(...)` on a class no PHP file declares. Ripht's module MINIT

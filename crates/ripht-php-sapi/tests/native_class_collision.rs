@@ -6,9 +6,11 @@
 //! `zend_register_internal_class_ex` stores with `zend_hash_update_ptr`, so
 //! without the refusal a host's `ArrayObject` would replace the core class in
 //! every request, silently. The name differs in case from the core class on
-//! purpose: PHP keys classes case-insensitively.
+//! purpose: PHP keys classes case-insensitively. The host's startup hook is
+//! skipped too, because the engine is about to shut down again.
 
 use std::os::raw::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ripht_php_sapi::native::{
     self, ArgInfo, Class, Function, NativeType, PhpValue, ReturnValue,
@@ -54,10 +56,18 @@ static CLASSES: [Class; 2] = [
     },
 ];
 
+static HOOK_RAN: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn startup_hook() {
+    HOOK_RAN.store(true, Ordering::Relaxed);
+}
+
 #[test]
 fn a_class_named_like_a_core_class_fails_startup() {
     native::configure_classes(&CLASSES)
         .expect("classes configured before start");
+    native::configure_startup(startup_hook)
+        .expect("hook configured before start");
 
     match RiphtSapi::start() {
         Err(SapiError::NativeClassCollision { name }) => {
@@ -66,4 +76,8 @@ fn a_class_named_like_a_core_class_fails_startup() {
         other => panic!("expected NativeClassCollision, got {other:?}"),
     }
     assert!(!RiphtSapi::is_initialized());
+    assert!(
+        !HOOK_RAN.load(Ordering::Relaxed),
+        "the startup hook is skipped once a class collided"
+    );
 }

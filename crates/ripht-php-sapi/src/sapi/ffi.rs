@@ -724,6 +724,11 @@ unsafe extern "C" {
     /// registered.
     pub fn ripht_native_class_refused() -> usize;
 
+    /// Whether the compiler's class table holds a class named `name` (`len`
+    /// bytes, ASCII case-insensitive, no leading `\`). Valid from module
+    /// startup on; must run inside a startup hook or an engine entry.
+    pub fn ripht_class_declared(name: *const c_char, len: usize) -> c_int;
+
     /// The handler of the internal PHP function registered under `name`, or
     /// `None` when no internal function has that name.
     ///
