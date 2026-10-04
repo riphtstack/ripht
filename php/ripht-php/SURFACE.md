@@ -145,7 +145,11 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     `HostFault('hold_unwakeable')` immediately instead of hanging; a deadline or a sibling's cancel still
     ends it there, on the virtual clock under the deterministic runtime. Holds leave every other fiber's
     scheduling alone: they add no timer, no ready entry and no clock movement, and release in the loop's
-    wake order after timers, fd parks and channel waits. Throws `LogicException` outside a scheduled fiber.
+    wake order after timers, fd parks and channel waits. A `pcntl_signal` handler does not run while a hold is
+    blocked: PHP runs handlers between opcodes and the loop sits in a native wait with no bound (measured: a
+    `SIGUSR1` handler that called `cancel()` never ran under a hold). A script that installs one releases the hold
+    through a signal frame, a sibling fiber's `cancel()`, or a deadline. Throws `LogicException` outside a
+    scheduled fiber.
     The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
