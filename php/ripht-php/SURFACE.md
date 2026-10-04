@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.27
+# ripht-php SURFACE contract — v1.28
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -541,7 +541,9 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
 - **`Ripht\Apps`** (`final readonly`) — an immutable name → `AppEntry` map, built with named arguments.
   A name follows the extension-name grammar (1–64 bytes of `[a-z0-9_-]`, first a lowercase letter), and
   an app named `main` is required; `Apps::single(AppEntry)` names its entry `main`. `get(string): ?AppEntry`,
-  `names(): list<string>`, `Apps::MAIN`.
+  `names(): list<string>`, `Apps::MAIN`. `Apps::isName(string): bool` checks the grammar, and
+  `Apps::bootedAs(string $name, AppEntry)` declares one entry under `$name` and as `main`, the apps a
+  crossing child declares (v1.28); it throws `BootRefused(app_name_invalid)` for a name that breaks the grammar.
 - **`Ripht\AppEntry`** (`final readonly`) — `path` (the boot file, `realpath`'d at construction),
   `array $config` (that app's config slice) and `list<string> $secretKeys` (that app's redaction manifest).
   A crossing carries this slice and nothing from any other app, so an `indexer` child cannot see `main`'s
@@ -569,7 +571,14 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
   capability tokens, sorted; two registries that allow the same things compare equal.
 - **No leak, and what enforces it.** Parent heap → child: structural (a crossing is a fresh process that
   receives only projected wires). One app's config or secrets → another: per-app slices (above). One app →
-  another inside one child: structural (each crossing is its own process, booting one app). Boot file →
+  another inside one child: structural (each crossing is its own process, booting one app). A child
+  declares the one app it was booted from, with that app's config slice, under the name its crossing
+  used and as `main`, so inside a child `main` means that app, not the root's `main`. A unit running there
+  may cross again, into a grandchild booting the same app, and reaches no other app: any other name is
+  `unknown_app`. The child boots the app once, inside the crossing, so its env runs once per crossing,
+  and a far-side boot failure stays a `Refused` value (an env that throws, `HostFault("child_boot_failed:
+  <message>")`) (v1.28). That holds for a spawned child; a deterministic in-process crossing runs on the
+  caller's scope and sees the caller's apps. Boot file →
   ambient state: `Testing\Apps::assertReproducible` (§ Testing), run per app in CI. A static-analysis rule
   that forbids static-property and global writes in boot files (for example a mago lint) complements it;
   it is recommended for consumers, and Ripht does not enforce it.

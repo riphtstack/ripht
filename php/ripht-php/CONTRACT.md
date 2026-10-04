@@ -103,7 +103,7 @@ work over stdin/stdout/stderr non-blocking and backpressured — the same treatm
   and at every serve request end. Under `ripht run`, SIGINT and SIGTERM restore the flags on both exit
   paths (§ signals). **Limitation:** a process ended by any other signal skips the reset, so the shared
   description (a terminal, a parent's pipe) stays non-blocking. That includes a fork child's normal exit,
-  a self-`SIGKILL` after the reply is flushed (`ripht_process_hard_exit`, `src/Runtime/ForkChild.php:56`): a fork child that adopts
+  a self-`SIGKILL` after the reply is flushed (`ripht_process_hard_exit`, the last call in `ForkChild::main`): a fork child that adopts
   its inherited stdout or stderr leaves that description, shared with its parent, non-blocking.
 
 **Binding note — application stdout ≠ transport stdout (the one place std streaming can silently corrupt
@@ -342,7 +342,7 @@ as the request variable `RIPHT_FORK_CHILD_HANDLE` → `require ini_get('auto_pre
 `require_once <preamble autoload>;
 exit(\Ripht\Runtime\ForkChild::main());` → the floor reset, then exit with PHP's status. The last step runs
 only when `ForkChild::main()` returns without replying; after a reply it hard-exits through
-`ripht_process_hard_exit` (`src/Runtime/ForkChild.php:56`).
+`ripht_process_hard_exit`, the last call in `ForkChild::main`.
 
 **Child-boot protocol (PHP, in child-mode — the library's bundled bootstrap):** ~~(steps 0–6 below)~~ — superseded 2026-09-29, see [§ Child boot by path](#child-boot-by-path)
 0. ~~read the handle Rust adopted from `RIPHT_FORK_CHILD_HANDLE`, READ the parent's version-led init frame
@@ -393,6 +393,22 @@ only when `ForkChild::main()` returns without replying; after a reply it hard-ex
    unlisted class → refusal frame).
 6. run the `Runnable` under a scope carrying the far env, project its `Completion` back over the socket
    as the reply frame, hard-exit before any PHP shutdown.
+
+Steps 0–6 run in `ForkChild::main` under two short runtimes: a bare one reads and decodes the init,
+and a second one hands it to `ForkCore::produce` (the protocol check, then steps 1–6). When the init's
+`app` is a string that follows the app-name grammar (`Apps::isName`), `boot_path` a non-empty string
+with no NUL byte, `config_snapshot` an array and `secret_keys` a list of strings, and they build a valid
+`AppEntry`, the second runtime declares that one app through `Apps::bootedAs`, under the name the
+crossing used and as `main`, without booting it (`Runtime::runDeclaring`), so a unit there can cross
+again and reaches no other app. Otherwise it runs bare. Either way every init frame gets a typed reply,
+except when the booted app itself exits the process: a boot file that calls `exit()` ends the child with
+its own status, and the parent sees `HostFault("child_no_reply")`. The typed replies: a frame cut short
+is `HostFault("init_frame_eof")`, one over `Frame::MAX_BODY` `HostFault("child_boot_failed:
+frame_too_large: <n>")`, one that holds no JSON object `init_frame_corrupt`, a skewed `protocol`
+`init_protocol_mismatch`, a `boot_path` that is no loadable boot file `boot_missing`, `boot_invalid` or
+`boot_failed`, and a field of the wrong type `HostFault("child_boot_failed: <message>")`. The app boots
+only in step 2, inside the child's reply handling: a boot failure is its refusal, an env that throws is
+`HostFault("child_boot_failed: <message>")`, and the env runs once per crossing.
 
 One process boots one app: each crossing is its own spawn and names exactly one `boot_path`. The
 deterministic in-process path runs steps 1–6 in the parent (through the same `ForkCore` and the same

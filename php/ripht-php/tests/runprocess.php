@@ -27,6 +27,7 @@ use Ripht\Outcome\Refused;
 use Ripht\Outcome\Threw;
 use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\Boom;
+use Ripht\Fixtures\CrossesAgain;
 use Ripht\Fixtures\LocalOnly;
 use Ripht\Fixtures\NeedsDoubler;
 use Ripht\Fixtures\NeedsMultiplier;
@@ -161,6 +162,20 @@ foreach ($probes as $mode => $seen) {
     $assert($farSides[$mode] === ['bound' => false, 'found' => null], "{$mode}: the far unit sees the probe key unbound");
 }
 $assert($farSides['deterministic'] === $farSides['real'], 'the in-process crossing matches the spawned one');
+
+/**
+ * 8) A child declares the app it was booted from, so a unit running there crosses again: the
+ *    grandchild runs in a third process, spawned or in-process alike.
+ */
+foreach (['deterministic' => new Runtime(deterministic: true, apps: $apps), 'real' => $runtime()] as $mode => $nesting) {
+    $nested = $nesting->run(static fn (Context $c): mixed => $c->runProcess(new CrossesAgain()));
+    $value = $nested instanceof Completed && is_array($nested->value) ? $nested->value : [];
+    $inner = is_array($value['inner'] ?? null) ? $value['inner'] : [];
+    $assert(($inner['sum'] ?? null) === 3, "{$mode}: a unit in a child crosses again and its grandchild answers (1+2): " . json_encode($value['inner'] ?? $nested::class));
+    if ($mode === 'real') {
+        $assert(!in_array($inner['pid'] ?? 0, [0, $parentPid, $value['pid'] ?? 0], true), 'real: the grandchild is a third process');
+    }
+}
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

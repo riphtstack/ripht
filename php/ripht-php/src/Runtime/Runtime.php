@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Runtime;
 
+use Ripht\AppEntry;
 use Ripht\Apps;
 use Ripht\BootRefused;
 use Ripht\Contract\Runtime as RuntimeContract;
@@ -79,6 +80,24 @@ final class Runtime implements RuntimeContract
 
     public function run(callable $main): mixed
     {
+        return $this->drive($main, $this->apps, $this->apps?->get(Apps::MAIN));
+    }
+
+    /**
+     * Run `$main` on a root that declares `$apps` for `runProcess` but boots none of them.
+     * A fork child declares the app it was booted from this way, because
+     * {@see ForkCore::produce} boots that app inside the child's reply handling.
+     *
+     * @internal
+     */
+    public function runDeclaring(Apps $apps, callable $main): mixed
+    {
+        return $this->drive($main, $apps, null);
+    }
+
+    /** `$apps` are declared on the root; `$boots` is the app `$main` runs under, if any. */
+    private function drive(callable $main, ?Apps $apps, ?AppEntry $boots): mixed
+    {
         $scheduler = new Scheduler(
             $this->deterministic,
             heldClockLimitNs: (int) ($this->heldClockLimit * 1_000_000_000),
@@ -89,9 +108,9 @@ final class Runtime implements RuntimeContract
             null,
             $this->onScopeDerived,
             $this->onTeardownFault,
-            $this->apps,
+            $apps,
         );
-        $scope = $this->bootScope($root);
+        $scope = $boots === null ? $root : $this->bootScope($root, $boots);
         $result = null;
         $thrown = null;
 
@@ -212,23 +231,18 @@ final class Runtime implements RuntimeContract
     }
 
     /**
-     * The scope `$main` runs under. With apps declared, the root boots `main` exactly as a
-     * crossing boots its app: build the `Boot` from `main`'s config slice through the one
-     * shared {@see FactsBuilder}, load the boot file through {@see BootFile} (once per
-     * process), call the app's env closure with no crossed overrides, and derive a carried
-     * child for the result — while the bare root stays the supervision arbiter. With no
-     * apps, `$main` runs bare on the root and `carried()` is `null`.
+     * The scope `$main` runs under when the root boots `main`, exactly as a crossing boots its
+     * app: build the `Boot` from `main`'s config slice through the one shared
+     * {@see FactsBuilder}, load the boot file through {@see BootFile} (once per process), call
+     * the app's env closure with no crossed overrides, and derive a carried child for the
+     * result — while the bare root stays the supervision arbiter. With no apps, `$main` runs
+     * bare on the root and `carried()` is `null`.
      *
      * A boot file that is missing, returns no `App`, throws, or loads itself is a boot
      * error, thrown as {@see BootRefused}, never a silent fallback to a bare root.
      */
-    private function bootScope(Context $root): Context
+    private function bootScope(Context $root, AppEntry $entry): Context
     {
-        $entry = $this->apps?->get(Apps::MAIN);
-        if ($entry === null) {
-            return $root;
-        }
-
         $boot = FactsBuilder::build($entry->config);
         $app = BootFile::load($entry->path, $boot);
         if ($app instanceof Refused) {

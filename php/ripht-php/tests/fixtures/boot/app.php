@@ -7,6 +7,7 @@ use Ripht\Boot;
 use Ripht\Fixtures\Adder;
 use Ripht\Fixtures\AppEnv;
 use Ripht\Fixtures\Boom;
+use Ripht\Fixtures\CrossesAgain;
 use Ripht\Fixtures\Doubler;
 use Ripht\Fixtures\MarksShutdown;
 use Ripht\Fixtures\Multiplier;
@@ -27,6 +28,7 @@ use Ripht\Registry;
  */
 $registry = new Registry();
 $registry->declare(Adder::class);
+$registry->declare(CrossesAgain::class);
 $registry->declare(Boom::class);
 $registry->declare(SlowAdder::class);
 $registry->declare(NeedsDoubler::class);

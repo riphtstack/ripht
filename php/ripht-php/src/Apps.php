@@ -28,7 +28,7 @@ final readonly class Apps
     ) {
         $named = [];
         foreach ($entries as $name => $entry) {
-            if (!is_string($name) || preg_match(self::NAME_PATTERN, $name) !== 1) {
+            if (!is_string($name) || !self::isName($name)) {
                 throw BootRefused::appNameInvalid("{$name}");
             }
             $named[$name] = $entry;
@@ -43,6 +43,27 @@ final readonly class Apps
     public static function single(AppEntry $entry): self
     {
         return new self(main: $entry);
+    }
+
+    /**
+     * The apps a crossing child declares for the one app it was booted from: `$entry` under
+     * `$name`, the name its crossing used, and as `main`.
+     *
+     * @throws BootRefused when `$name` breaks the grammar
+     */
+    public static function bootedAs(string $name, AppEntry $entry): self
+    {
+        if (!self::isName($name)) {
+            throw BootRefused::appNameInvalid($name);
+        }
+
+        return $name === self::MAIN ? self::single($entry) : new self(...[self::MAIN => $entry, $name => $entry]);
+    }
+
+    /** Whether `$name` follows the app-name grammar. */
+    public static function isName(string $name): bool
+    {
+        return preg_match(self::NAME_PATTERN, $name) === 1;
     }
 
     public function get(string $name): ?AppEntry
