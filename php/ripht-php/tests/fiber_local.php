@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /**
  * Fiber-local storage (`Ripht\Local`): an instance bound by `bound()` shadows and restores,
- * survives a park, and is invisible to a concurrent sibling; `unbound()` hides a binding for
+ * survives a park, and is invisible to a concurrent sibling; `unbound()` (both traits) hides a binding for
  * its extent and restores it; a `Shared` class stays bound in a spawned fiber, the same object
  * on both sides, while an `Unshared` class starts unbound there; an abstract base using the
  * trait gives all its subclasses one binding; a `parallel` refill inherits from the caller,
@@ -86,6 +86,22 @@ $scenario = static function (Runtime $runtime): array {
             return [...$inside, $id()];
         });
         $r['unbound_with_nothing_bound'] = [RequestId::unbound($id), $id()];
+
+        /** `Unshared::unbound()` hides its binding for the extent and restores it, after a throw too. */
+        $r['unshared_unbound'] = new Tracker()->bound(static function (): array {
+            $outer = Tracker::current();
+            $inside = Tracker::unbound(static fn (): array => [
+                Tracker::current() === null,
+                new Tracker()->bound(static fn (): bool => Tracker::current() instanceof Tracker),
+                Tracker::current() === null,
+            ]);
+            try {
+                Tracker::unbound(static fn (): never => throw new \RuntimeException('hidden throw'));
+            } catch (\RuntimeException) {
+            }
+
+            return [...$inside, Tracker::current() === $outer];
+        });
 
         /** A binding survives a park; the sibling running meanwhile never sees it. */
         $park = $c->parallel([
@@ -231,6 +247,7 @@ $expected = [
     'throw_outer_restored' => null,
     'unbound' => [null, 'rebound', null, 'hidden'],
     'unbound_with_nothing_bound' => [null, null],
+    'unshared_unbound' => [true, true, true, true],
     'park_survives' => 'a',
     'sibling_sees' => null,
     'parent_after_extent' => [null, null],

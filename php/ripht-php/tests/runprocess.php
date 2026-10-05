@@ -40,7 +40,6 @@ use Ripht\Fixtures\Unlisted;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
 
-
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
     if (!$cond) {

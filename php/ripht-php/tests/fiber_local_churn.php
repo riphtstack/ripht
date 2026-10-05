@@ -6,7 +6,8 @@ declare(strict_types=1);
  * Fiber-local storage leaves nothing behind: 100 batches of 1,000 spawned fibers, each
  * reading a `Shared` instance bound by the root fiber and binding an `Unshared` one of its
  * own, end with only the root fiber's record live and memory flat; 100 finished fibers kept
- * referenced hold none of the values they bound. Batches keep the number of simultaneously live fiber
+ * referenced hold none of the values they bound, nor a `Shared` value inherited at spawn once
+ * the spawning fiber lets it go. Batches keep the number of simultaneously live fiber
  * stacks bounded. Runs under the deterministic and the real runtime, and the two
  * result sets must be identical.
  *
@@ -76,6 +77,20 @@ $scenario = static function (Runtime $runtime): array {
         $r['kept_fibers'] = count(array_filter($kept, static fn (?\Fiber $f): bool => $f instanceof \Fiber && $f->isTerminated()));
         $r['kept_values_freed'] = count(array_filter($weak, static fn (\WeakReference $w): bool => $w->get() === null));
         $r['live_with_kept'] = $scheduler->liveBindings();
+
+        $inheritedWeak = null;
+        $keptChild = null;
+        $c->parallel([static function (Context $x) use (&$inheritedWeak, &$keptChild): void {
+            $value = new RequestId('inherited');
+            $inheritedWeak = \WeakReference::create($value);
+            $value->bound(static function () use ($x, &$keptChild): void {
+                $x->parallel([static function () use (&$keptChild): void {
+                    $keptChild = \Fiber::getCurrent();
+                }]);
+            });
+        }]);
+        gc_collect_cycles();
+        $r['inherited_value_freed'] = $keptChild instanceof \Fiber && $inheritedWeak?->get() === null;
     });
 
     return $r;
@@ -88,6 +103,7 @@ $expected = [
     'kept_fibers' => KEPT,
     'kept_values_freed' => 2 * KEPT,
     'live_with_kept' => 1,
+    'inherited_value_freed' => true,
 ];
 
 $modes = [

@@ -258,6 +258,8 @@ dispatch edge. A fiber-local holding config gives up all three for ambient reads
     the previous binding after, also on a throw.
   - All three throw `Local\Unbound` (`Unbound::noFiber()`) outside a fiber the scheduler runs; there is
     no fallback value.
+  - A subclass that uses the trait again starts its own key: with a base and such a subclass both
+    bound, the base's `current()` returns the base binding and the subclass's returns its own.
 
 | Trait | A fiber spawned during the extent |
 |---|---|
@@ -279,7 +281,7 @@ dispatch edge. A fiber-local holding config gives up all three for ambient reads
   from the sibling that launched it. A Duplex `onEvent` handler runs in the loop fiber, so it sees the
   record captured at `Duplex::open`; Duplex's shield rebinding changes cancellation, never bindings. An
   `onReap` hook and the `onTeardownFault` sink run in the reaping fiber and see its record.
-- **Outside a scheduled fiber nothing is bound.** Before `run`, in `bootScope`, in loop callbacks
+- **Outside a scheduled fiber every call refuses.** Before `run`, in `bootScope`, in loop callbacks
   (`onSignal`, `onCancel`), in `reapAsRoot`, in a user-created `\Fiber`, in a foreign event loop's fiber
   (`Interop\Revolt`), and in PHP's destructor fiber: `current()`, `bound()` and `unbound()` throw
   `Local\Unbound` (`Unbound::noFiber()`).
@@ -290,21 +292,28 @@ dispatch edge. A fiber-local holding config gives up all three for ambient reads
   record). A value the far side needs crosses as a named `$cross` override and is bound there with
   `bound()`. The deterministic runtime behaves identically to the real one.
 
-The API below is superseded 2026-10-05 (v1.31) by [`Local\Shared` · `Local\Unshared`](#shared-and-unshared):
+The API below is superseded 2026-10-05 (v1.31) by [`Local\Shared` · `Local\Unshared`](#shared-and-unshared). Breaking for consumers of
+that API:
 
-~~- `Local\Key<T>` — immutable. `new Key(Inheritance $inheritance)` (required, no default).
-  - `with(T $value, callable(): R $body): R` — bind for `$body`'s extent in the current fiber and return
+- `Key`, `Slot`, `Cell`, `Inheritance` and `Unbound::inFiber()` are gone, with no aliases.
+- A read outside a scheduled fiber now throws `Unbound` where `find()` returned null and `bound()`
+  returned false: code reading in `onSignal`/`onCancel`, a destructor or a foreign loop's fiber refuses.
+- `Snapshot` has no replacement: a `Shared` instance is the same object on both sides of a spawn.
+- A key is a class, so two independent values of one meaning need two classes.
+
+- ~~`Local\Key<T>` — immutable. `new Key(Inheritance $inheritance)` (required, no default).~~
+  - ~~`with(T $value, callable(): R $body): R` — bind for `$body`'s extent in the current fiber and return
     what it returns. The previous binding (or its absence) is restored when `$body` returns or throws,
-    including a `CancelSignal` from any cancel cause and an `Unwind`; nested `with()` calls shadow.
-  - `get(): T` — the bound value; throws `Local\Unbound` when nothing is bound.
-  - `find(): T|null` — one lookup; null when unbound or outside a scheduled fiber; never throws. The
+    including a `CancelSignal` from any cancel cause and an `Unwind`; nested `with()` calls shadow.~~
+  - ~~`get(): T` — the bound value; throws `Local\Unbound` when nothing is bound.~~
+  - ~~`find(): T|null` — one lookup; null when unbound or outside a scheduled fiber; never throws. The
     read for a hot path where the key is unbound most of the time. A key whose values may be null uses
-    `bound()` to tell the two apart.
-  - `bound(): bool`.~~
-~~- `Local\Slot<T>` — mutable, one value per fiber. `new Slot(\Closure(): T $initial, Inheritance
+    `bound()` to tell the two apart.~~
+  - ~~`bound(): bool`.~~
+- ~~`Local\Slot<T>` — mutable, one value per fiber. `new Slot(\Closure(): T $initial, Inheritance
   $inheritance)`; `$initial` runs lazily on a fiber's first `get()` (never shared, so a mutable initial
   object cannot leak between fibers). `get(): T` · `set(T $value): void`.~~
-~~- `Local\Inheritance` — `Inherit` · `Snapshot` · `Isolate`, deciding what a fiber spawned by the
+- ~~`Local\Inheritance` — `Inherit` · `Snapshot` · `Isolate`, deciding what a fiber spawned by the
   scheduler receives from the fiber that spawned it:~~
 
 | ~~Policy~~ | ~~`Key` (immutable)~~ | ~~`Slot` (mutable)~~ |
@@ -313,7 +322,7 @@ The API below is superseded 2026-10-05 (v1.31) by [`Local\Shared` · `Local\Unsh
 | ~~`Snapshot`~~ | ~~identical to `Inherit` (an immutable value cannot tell a copy from a share)~~ | ~~the child starts from the parent's value at spawn and is independent after; the copy is shallow (an object value is the same object)~~ |
 | ~~`Isolate`~~ | ~~the child starts unbound~~ | ~~the child starts from `$initial`~~ |
 
-~~- **Declaring a key.** PHP refuses `new` in a class constant, so a key is a namespaced constant
+- ~~**Declaring a key.** PHP refuses `new` in a class constant, so a key is a namespaced constant
   (`const REQUEST_ID = new Key(Inheritance::Inherit);`) or a property with a `new` default
   (`private(set) Key $requestId = new Key(Inheritance::Inherit)` with `@param Key<string>`). PHPStan
   does not read `@var` on a namespaced constant, so the property form is the one that carries `T` to
