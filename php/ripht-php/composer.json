@@ -19,10 +19,7 @@
     "autoload-dev": {
         "psr-4": {
             "Ripht\\Fixtures\\": "tests/fixtures/"
-        },
-        "files": [
-            "tests/fixtures/probe_key.php"
-        ]
+        }
     },
     "config": {
         "process-timeout": 0
@@ -53,6 +50,6 @@
         "example:remote_call": "SocketTransport against a local fixture + deadline client-abort.",
         "example:interop": "The opt-in Ripht\\Interop\\Revolt bridge running an Amp coroutine.",
         "example:config_resolution": "Consumer-side config resolver (defaults<files<per-env<envVars<secrets + ${VAR}) → typed Env + Redact masking.",
-        "example:fiber_local": "Fiber-local request id + log collector (Ripht\\Local Key and Slot) across concurrent requests."
+        "example:fiber_local": "Fiber-local request with its log, and a tracker spawned fibers do not see (Ripht\\Local Shared and Unshared)."
     }
 }

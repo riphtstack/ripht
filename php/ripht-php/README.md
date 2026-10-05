@@ -33,7 +33,7 @@ $results = new Runtime()->run(static fn (Context $c): array => $c->parallel([
 | `Io` · `Cpu` · `Time` · `Net` | transparent primitives — each parks the fiber internally, no await |
 | `Contract\Completion` | the raw 4-case signal: `Completed` \| `Cancelled` \| `Threw` \| `HostFault` |
 | scope carry | `carried`/`withCarried` — one opaque, consumer-typed value per scope, overridable by subtree |
-| `Local\Key` · `Local\Slot` | typed fiber-local values, inherited by spawned fibers per an explicit `Inheritance` policy |
+| `Local\Shared` · `Local\Unshared` | fiber-local values keyed by their class: a spawned fiber keeps a `Shared` binding and starts without an `Unshared` one |
 | `Wire` · `Registry` | project any `Projectable` to inert versioned data; rehydrate-or-`Refused` (gated) |
 | `Context::runProcess` | run a `Runnable` in a real sibling process; `Completion` projected back |
 | `SocketTransport` | a cancellable remote request over the reactor |

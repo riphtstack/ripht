@@ -33,13 +33,13 @@ use Ripht\Fixtures\NeedsDoubler;
 use Ripht\Fixtures\NeedsMultiplier;
 use Ripht\Fixtures\Note;
 use Ripht\Fixtures\ReadsNote;
+use Ripht\Fixtures\Probe;
 use Ripht\Fixtures\ReportsProbe;
 use Ripht\Fixtures\SlowAdder;
 use Ripht\Fixtures\Unlisted;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
 
-use const Ripht\Fixtures\PROBE;
 
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
@@ -140,13 +140,13 @@ $assert(
 );
 
 /**
- * 7) Fiber-local bindings never cross: the caller binds the probe key, and the far unit
+ * 7) Fiber-local bindings never cross: the caller binds the probe, and the far unit
  *    sees it unbound, whether it runs in a spawned sibling or in-process under the
  *    deterministic runtime.
  */
 $probe = static fn (Runtime $mode): array => $mode->run(
-    static fn (Context $c): array => PROBE->with('caller', static fn (): array => [
-        'caller' => PROBE->get(),
+    static fn (Context $c): array => new Probe('caller')->bound(static fn (): array => [
+        'caller' => Probe::current()?->label,
         'far' => $c->runProcess(new ReportsProbe()),
     ]),
 );
@@ -159,7 +159,7 @@ foreach ($probes as $mode => $seen) {
     $far = $seen['far'];
     $farSides[$mode] = $far instanceof Completed ? $far->value : $far::class;
     $assert($seen['caller'] === 'caller', "{$mode}: the caller sees its own binding");
-    $assert($farSides[$mode] === ['bound' => false, 'found' => null], "{$mode}: the far unit sees the probe key unbound");
+    $assert($farSides[$mode] === ['bound' => false, 'found' => null], "{$mode}: the far unit sees the probe unbound");
 }
 $assert($farSides['deterministic'] === $farSides['real'], 'the in-process crossing matches the spawned one');
 

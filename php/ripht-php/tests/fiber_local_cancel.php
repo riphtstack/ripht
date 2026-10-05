@@ -3,7 +3,7 @@
 declare(strict_types=1);
 
 /**
- * Fiber-local storage under cancellation: a `with()` extent parked when its context is
+ * Fiber-local storage under cancellation: a `bound()` extent parked when its context is
  * cancelled — by a deadline, an explicit cancel, an ancestor's cancel, or a faulting
  * sibling — restores the enclosing binding before the work settles `Cancelled`; an
  * `Unwind` restores and settles `Completed`; a throw from the root `$main` restores
@@ -19,8 +19,7 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
-use Ripht\Local\Inheritance;
-use Ripht\Local\Key;
+use Ripht\Fixtures\Local\RequestId;
 use Ripht\Outcome\Cancelled;
 use Ripht\Outcome\Completed;
 use Ripht\Runtime\Runtime;
@@ -40,7 +39,7 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
  * @return array<string, mixed>
  */
 $scenario = static function (\Closure $runtime): array {
-    $key = new Key(Inheritance::Inherit);
+    $id = static fn (): ?string => RequestId::current()?->value;
     $r = [];
     $outcome = static fn (Completion $c): string => match (true) {
         $c instanceof Completed => 'completed',
@@ -55,27 +54,27 @@ $scenario = static function (\Closure $runtime): array {
      *
      * @return \Closure(Context): mixed
      */
-    $victim = static function (string $label) use ($key, &$r): \Closure {
-        return static function (Context $x) use ($key, $label, &$r): mixed {
-            $x->onReap(static function () use ($key, $label, &$r): void {
-                $r["{$label}_after_outer"] = $key->bound();
+    $victim = static function (string $label) use ($id, &$r): \Closure {
+        return static function (Context $x) use ($id, $label, &$r): mixed {
+            $x->onReap(static function () use ($id, $label, &$r): void {
+                $r["{$label}_after_outer"] = $id();
             });
 
-            return $key->with('outer', static function () use ($key, $label, &$r): mixed {
+            return new RequestId('outer')->bound(static function () use ($id, $label, &$r): mixed {
                 try {
-                    return $key->with('inner', static function (): string {
+                    return new RequestId('inner')->bound(static function (): string {
                         Time::sleep(1.0);
 
                         return 'never';
                     });
                 } finally {
-                    $r["{$label}_restored"] = $key->find();
+                    $r["{$label}_restored"] = $id();
                 }
             });
         };
     };
 
-    $runtime()->run(static function (Context $c) use ($key, $victim, $outcome, &$r): void {
+    $runtime()->run(static function (Context $c) use ($id, $victim, $outcome, &$r): void {
         $deadline = $c->withDeadline(0.005)->parallel([$victim('deadline')]);
         $r['deadline'] = $outcome($deadline[0]);
 
@@ -115,12 +114,12 @@ $scenario = static function (\Closure $runtime): array {
         $r['sibling'] = $outcome($sibling[0]);
 
         $unwind = $c->parallel([
-            static function () use ($key, &$r): mixed {
-                return $key->with('outer', static function () use ($key, &$r): mixed {
+            static function () use ($id, &$r): mixed {
+                return new RequestId('outer')->bound(static function () use ($id, &$r): mixed {
                     try {
-                        return $key->with('inner', static fn (): never => throw new Unwind('early'));
+                        return new RequestId('inner')->bound(static fn (): never => throw new Unwind('early'));
                     } finally {
-                        $r['unwind_restored'] = $key->find();
+                        $r['unwind_restored'] = $id();
                     }
                 });
             },
@@ -128,16 +127,16 @@ $scenario = static function (\Closure $runtime): array {
         $r['unwind'] = $outcome($unwind[0]) . ':' . (is_string($unwind[0]->valueOr(null)) ? $unwind[0]->value() : '');
 
         /**
-         * A scheduled fiber destroyed while suspended inside `with()` still runs its
+         * A scheduled fiber destroyed while suspended inside `bound()` still runs its
          * `finally`; its record leaves the live count and its bound value is freed.
          */
         $scheduler = Scheduler::current();
         $before = $scheduler->liveBindings();
-        $value = new \stdClass();
+        $value = new RequestId('destroyed');
         $weak = \WeakReference::create($value);
-        $fiber = $scheduler->fiber(static function () use ($key, $value, &$r): void {
+        $fiber = $scheduler->fiber(static function () use ($value, &$r): void {
             try {
-                $key->with($value, static fn (): mixed => \Fiber::suspend());
+                $value->bound(static fn (): mixed => \Fiber::suspend());
             } finally {
                 $r['destroyed_ran_finally'] = true;
             }
@@ -152,11 +151,11 @@ $scenario = static function (\Closure $runtime): array {
     });
 
     try {
-        $runtime()->run(static function () use ($key, &$r): void {
+        $runtime()->run(static function () use ($id, &$r): void {
             try {
-                $key->with('root', static fn (): never => throw new \RuntimeException('main'));
+                new RequestId('root')->bound(static fn (): never => throw new \RuntimeException('main'));
             } finally {
-                $r['root_restored'] = $key->bound();
+                $r['root_restored'] = $id();
             }
         });
         $r['root_rethrown'] = false;
@@ -170,23 +169,23 @@ $scenario = static function (\Closure $runtime): array {
 $expected = [
     'deadline' => 'cancelled:Deadline',
     'deadline_restored' => 'outer',
-    'deadline_after_outer' => false,
+    'deadline_after_outer' => null,
     'explicit' => 'cancelled:Explicit',
     'explicit_restored' => 'outer',
-    'explicit_after_outer' => false,
+    'explicit_after_outer' => null,
     'parent' => 'cancelled:ParentCancel',
     'parent_restored' => 'outer',
-    'parent_after_outer' => false,
+    'parent_after_outer' => null,
     'sibling' => 'cancelled:SiblingFault',
     'sibling_restored' => 'outer',
-    'sibling_after_outer' => false,
+    'sibling_after_outer' => null,
     'unwind' => 'completed:early',
     'unwind_restored' => 'outer',
     'destroyed_live_while_suspended' => 1,
     'destroyed_ran_finally' => true,
     'destroyed_live_after' => 0,
     'destroyed_value_freed' => true,
-    'root_restored' => false,
+    'root_restored' => null,
     'root_rethrown' => 'main',
 ];
 

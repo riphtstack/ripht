@@ -7,12 +7,14 @@ namespace Ripht\Fixtures;
 use Ripht\Contract\Context;
 use Ripht\Contract\Runnable;
 
-/** Reports what the far side of a crossing sees for the `PROBE` fiber-local key. */
+/** Reports what the far side of a crossing sees for the `Probe` fiber-local value. */
 final readonly class ReportsProbe implements Runnable
 {
     /** @return array{bound: bool, found: mixed} */
     public function __invoke(Context $context): array
     {
-        return ['bound' => PROBE->bound(), 'found' => PROBE->find()];
+        $probe = Probe::current();
+
+        return ['bound' => $probe !== null, 'found' => $probe?->label];
     }
 }

@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Examples;
 
 /**
- * FIBER-LOCAL STATE — a request id and a log collector that code deep in a request
- * reads without either being passed down. Two requests run concurrently; each binds
- * its id with `Key::with()` and starts its own collector, and every fiber the request
- * spawns inherits both: the id by value, the collector as one shared cell. Neither
- * request ever sees the other's id or lines. No statics, no locator — only code
- * holding the `RequestLocals` object can read them.
+ * FIBER-LOCAL STATE — code deep in a request reads the request it runs for, and a computation
+ * learns which tracker its reads report to, without either being passed down.
+ *
+ * A `Request` is `Shared`: bound once per request, it is kept by every fiber the request
+ * spawns, and since it is one object those fibers append to one log. Two requests run
+ * concurrently and neither sees the other's id or lines. A `Tracker` is `Unshared`: a fiber
+ * spawned while it is bound starts with no tracker, so a read made there is never recorded
+ * against it. The class is the key, the record belongs to the run's scheduler, and nothing
+ * is static.
  *
  * Run (from php/ripht-php):
  *   bin/ripht run examples/fiber_local.php
@@ -20,90 +23,84 @@ namespace Ripht\Examples;
 require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context;
-use Ripht\Local\Inheritance;
-use Ripht\Local\Key;
-use Ripht\Local\Slot;
+use Ripht\Local\Shared;
+use Ripht\Local\Unshared;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
 
-/**
- * The keys a request's code shares. PHP refuses `new` in a class constant, so keys live
- * in properties (or namespaced constants); the property form carries the value type to
- * static analysis.
- */
-final class RequestLocals
+final class Request
 {
-    /** @var Slot<list<string>> */
-    private(set) Slot $log;
+    use Shared;
 
-    /** @param Key<string> $requestId */
+    /** @var list<string> */
+    private(set) array $log = [];
+
     public function __construct(
-        private(set) Key $requestId = new Key(Inheritance::Inherit),
-    ) {
-        $this->log = new Slot(self::emptyLog(...), Inheritance::Inherit);
-    }
-
-    /**
-     * Run one request: bind its id, start its collector in this fiber so the fibers it
-     * spawns share that collector rather than a caller's, and return what was logged.
-     *
-     * @param \Closure(): void $body
-     * @return list<string>
-     */
-    public function request(string $id, \Closure $body): array
-    {
-        return $this->requestId->with($id, function () use ($body): array {
-            $this->log->set([]);
-            $body();
-
-            return $this->log->get();
-        });
-    }
+        private(set) string $id,
+    ) {}
 
     /** Append a line tagged with the current request's id. */
-    public function note(string $event): void
+    public static function note(string $event): void
     {
-        $this->log->set([...$this->log->get(), "{$this->requestId->get()}: {$event}"]);
+        $request = self::current();
+        if ($request !== null) {
+            $request->log[] = "{$request->id}: {$event}";
+        }
     }
+}
 
-    /** @return list<string> */
-    private static function emptyLog(): array
+final class Tracker
+{
+    use Unshared;
+
+    /** @var list<string> */
+    private(set) array $reads = [];
+
+    /** Report a read to the tracker bound in this fiber, if one is. */
+    public static function read(string $name): string
     {
-        return [];
+        $tracker = self::current();
+        if ($tracker !== null) {
+            $tracker->reads[] = $name;
+        }
+
+        return $name;
     }
 }
 
 /**
- * @return array{requests: array{req-1: list<string>, req-2: list<string>}, mixed: bool}
+ * @return array{requests: array{req-1: list<string>, req-2: list<string>}, mixed: bool, tracked: list<string>}
  */
 function fiber_local_demo(): array
 {
-    $locals = new RequestLocals();
-
     /**
-     * A handler that fans out; the subtasks log without being handed the id or the log.
+     * A handler that fans out; the subtasks log without being handed the request.
      *
      * @return list<string>
      */
-    $handle = static function (Context $x, string $id) use ($locals): array {
-        return $locals->request($id, static function () use ($x, $locals): void {
-            $locals->note('start');
+    $handle = static function (Context $x, string $id): array {
+        $request = new Request($id);
+        $request->bound(static function () use ($x): void {
+            Request::note('start');
             $x->parallel([
-                static function () use ($locals): void {
+                static function (): void {
                     Time::sleep(0.002);
-                    $locals->note('loaded profile');
+                    Request::note('loaded profile');
                 },
-                static function () use ($locals): void {
+                static function (): void {
                     Time::sleep(0.001);
-                    $locals->note('loaded orders');
+                    Request::note('loaded orders');
                 },
             ]);
-            $locals->note('done');
+            Request::note('done');
         });
+
+        return $request->log;
     };
 
     $requests = ['req-1' => [], 'req-2' => []];
-    new Runtime()->run(static function (Context $c) use ($handle, &$requests): void {
+    $tracker = new Tracker();
+    new Runtime()->run(static function (Context $c) use ($handle, $tracker, &$requests): void {
         $c->parallel([
             static function (Context $x) use ($handle, &$requests): void {
                 $requests['req-1'] = $handle($x, 'req-1');
@@ -112,6 +109,10 @@ function fiber_local_demo(): array
                 $requests['req-2'] = $handle($x, 'req-2');
             },
         ]);
+        $tracker->bound(static function () use ($c): void {
+            Tracker::read('price');
+            $c->parallel([static fn (): string => Tracker::read('read in a spawned fiber')]);
+        });
     });
 
     $mixed = false;
@@ -121,7 +122,7 @@ function fiber_local_demo(): array
         }
     }
 
-    return ['requests' => $requests, 'mixed' => $mixed];
+    return ['requests' => $requests, 'mixed' => $mixed, 'tracked' => $tracker->reads];
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {

@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 /**
  * Fiber-local storage leaves nothing behind: 100 batches of 1,000 spawned fibers, each
- * reading an inherited key and writing an isolated slot, end with only the root
- * fiber's record live and memory flat; 100 finished fibers kept referenced hold none
- * of the values they bound. Batches keep the number of simultaneously live fiber
+ * reading a `Shared` instance bound by the root fiber and binding an `Unshared` one of its
+ * own, end with only the root fiber's record live and memory flat; 100 finished fibers kept
+ * referenced hold none of the values they bound. Batches keep the number of simultaneously live fiber
  * stacks bounded. Runs under the deterministic and the real runtime, and the two
  * result sets must be identical.
  *
@@ -17,9 +17,8 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context;
-use Ripht\Local\Inheritance;
-use Ripht\Local\Key;
-use Ripht\Local\Slot;
+use Ripht\Fixtures\Local\RequestId;
+use Ripht\Fixtures\Local\Tracker;
 use Ripht\Runtime\Runtime;
 use Ripht\Runtime\Scheduler;
 
@@ -37,17 +36,16 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
 
 /** @return array<string, mixed> */
 $scenario = static function (Runtime $runtime): array {
-    $key = new Key(Inheritance::Inherit);
-    $slot = new Slot(static fn (): ?object => null, Inheritance::Isolate);
     $r = [];
 
-    $runtime->run(static function (Context $c) use ($key, $slot, &$r): void {
+    $runtime->run(static function (Context $c) use (&$r): void {
         $scheduler = Scheduler::current();
         $baseline = 0;
         $settled = 0;
-        $key->with(new \stdClass(), static function () use ($c, $key, $slot, &$baseline, &$settled): void {
-            $work = static function () use ($key, $slot): void {
-                $slot->set($key->get());
+        new RequestId('root')->bound(static function () use ($c, &$baseline, &$settled): void {
+            $work = static function (): void {
+                $tracker = new Tracker();
+                $tracker->bound(static fn (): null => $tracker->add(RequestId::current()?->value ?? 'unbound'));
             };
             for ($batch = 0; $batch < BATCHES; $batch++) {
                 foreach ($c->parallel(array_fill(0, PER_BATCH, $work)) as $completion) {
@@ -66,10 +64,12 @@ $scenario = static function (Runtime $runtime): array {
 
         $kept = [];
         $weak = [];
-        $c->parallel(array_fill(0, KEPT, static function () use ($key, $slot, &$kept, &$weak): void {
-            $value = new \stdClass();
+        $c->parallel(array_fill(0, KEPT, static function () use (&$kept, &$weak): void {
+            $value = new RequestId('kept');
+            $tracker = new Tracker();
             $weak[] = \WeakReference::create($value);
-            $key->with($value, static fn (): mixed => $slot->set($value));
+            $weak[] = \WeakReference::create($tracker);
+            $value->bound(static fn (): mixed => $tracker->bound(static fn (): null => $tracker->add($value->value)));
             $kept[] = \Fiber::getCurrent();
         }));
         gc_collect_cycles();
@@ -86,7 +86,7 @@ $expected = [
     'memory_within_bound' => true,
     'live_after_churn' => 1,
     'kept_fibers' => KEPT,
-    'kept_values_freed' => KEPT,
+    'kept_values_freed' => 2 * KEPT,
     'live_with_kept' => 1,
 ];
 

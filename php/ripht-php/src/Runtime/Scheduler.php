@@ -95,8 +95,8 @@ final class Scheduler
     private ?array $signalWatch = null;
 
     /**
-     * Each scheduled fiber's fiber-local record ({@see \Ripht\Local\Key},
-     * {@see \Ripht\Local\Slot}). A fiber is registered by {@see fiber} and nowhere else;
+     * Each scheduled fiber's fiber-local record ({@see \Ripht\Local\Shared},
+     * {@see \Ripht\Local\Unshared}). A fiber is registered by {@see fiber} and nowhere else;
      * a fiber this map does not know — a user-created `\Fiber`, a foreign event loop's
      * fiber, PHP's destructor fiber — reads as having no bindings.
      *
