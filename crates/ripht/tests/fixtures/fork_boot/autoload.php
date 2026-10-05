@@ -47,6 +47,8 @@ final class ForkChild
             'prepend_saw_p' => $GLOBALS['seen'] ?? null,
             'autoload_saw_prepend' => $GLOBALS['ripht_autoload_saw_prepend'] ?? null,
             'grandchild' => ($wire['nested'] ?? false) ? self::runGrandchild() : null,
+            'pid' => getmypid(),
+            'owned' => function_exists('floor_test_owned') ? floor_test_owned() : null,
         ], JSON_THROW_ON_ERROR);
 
         return self::writeFrame($handle, $reply) ? 0 : 94;

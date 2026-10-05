@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use ripht::Engine;
 use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
+use ripht::advanced::execution::native::{ArgInfo, NativeType, PhpValue};
 use ripht::advanced::extension::{
     DuplexSocket, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
     native_functions,
@@ -96,6 +97,10 @@ const CASES: &[Case] = &[
     (
         "the_secret_crosses_out_of_band",
         the_secret_crosses_out_of_band,
+    ),
+    (
+        "a_child_binds_its_own_closure_native",
+        a_child_binds_its_own_closure_native,
     ),
     (
         "shutdown_closes_duplex_handles_before_exit",
@@ -183,10 +188,43 @@ impl EngineExtension for EofMarker {
     }
 }
 
+static OWNED_ARGINFO: [ArgInfo; 1] = [ArgInfo::return_type(NativeType::String, 0)];
+
+/// Declares `PhpNative` and registers `floor_test_owned()`, a closure native that
+/// returns a value naming the process that built it.
+struct OwnedNative;
+
+impl EngineExtension for OwnedNative {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(
+            ExtensionName::new("floor-test-owned").expect("the extension name is valid"),
+            ONE,
+        )
+        .declares(Capability::PhpNative)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        let built_by = format!("owned-{}", std::process::id());
+
+        // SAFETY: `OWNED_ARGINFO` is a static holding one
+        // `ArgInfo::return_type` row.
+        unsafe {
+            registry.php()?.function(
+                c"floor_test_owned",
+                &OWNED_ARGINFO,
+                0,
+                PhpValue::Null,
+                move |_| Ok(PhpValue::from(built_by.as_str())),
+            )
+        }
+    }
+}
+
 fn extensions() -> RegisteredExtensions {
     ExtensionSet::default()
         .extension(RuntimeFloorExtension)
         .extension(EofMarker)
+        .extension(OwnedNative)
         .build()
         .expect("the test extension set builds")
 }
@@ -719,6 +757,25 @@ fn the_secret_crosses_out_of_band(process: EngineProcess) -> CaseResult {
     ensure(
         reply["mint"]["fp"] == round_trip["parent_mint"]["fp"],
         || format!("child and parent mint differently: {round_trip}"),
+    )
+}
+
+/// A fork child builds its own extension set, so its closure native is bound to the
+/// closure the child built, not to the parent's.
+fn a_child_binds_its_own_closure_native(process: EngineProcess) -> CaseResult {
+    start_forking(&process, FingerprintSecret::ephemeral()?)?;
+
+    let parent = run_json("echo json_encode(floor_test_owned());")?;
+    let round_trip = fork_round_trip("")?;
+    let reply = child_reply(&round_trip)?;
+    let child_pid = &reply["pid"];
+
+    ensure(parent == format!("owned-{}", std::process::id()), || {
+        format!("the parent's closure answered {parent}")
+    })?;
+    ensure(
+        child_pid.is_u64() && reply["owned"] == format!("owned-{child_pid}"),
+        || format!("the child's closure answered {reply}"),
     )
 }
 

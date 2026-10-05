@@ -16,6 +16,7 @@ use thiserror::Error;
 use super::SapiError;
 use super::ffi::zend_function_entry;
 use super::native::Function as NativeFunction;
+use super::native::OwnedFunction;
 use super::native_functions;
 
 const DEFAULT_SAPI_NAME: &str = "embed";
@@ -203,6 +204,7 @@ pub struct SapiConfig {
     /// and engine startup fails with [`SapiError::NativeFunctionCollision`].
     pub fastcgi_finish_request_compatibility: bool,
     native_functions: Vec<zend_function_entry>,
+    owned_functions: Vec<OwnedFunction>,
 }
 
 impl Default for SapiConfig {
@@ -225,6 +227,7 @@ impl Default for SapiConfig {
             automatic_trace_node_limit: DEFAULT_AUTOMATIC_TRACE_NODE_LIMIT,
             fastcgi_finish_request_compatibility: true,
             native_functions: Vec::new(),
+            owned_functions: Vec::new(),
         }
     }
 }
@@ -373,6 +376,14 @@ impl SapiConfig {
         self
     }
 
+    pub(crate) fn with_owned_functions(
+        mut self,
+        owned: Vec<OwnedFunction>,
+    ) -> Self {
+        self.owned_functions = owned;
+        self
+    }
+
     /// Validate the configuration and leak its strings to `'static`.
     ///
     /// PHP holds the SAPI module's `name`, `pretty_name`, `ini_entries`,
@@ -458,6 +469,11 @@ impl SapiConfig {
             Vec::new()
         };
         native_entries.extend(self.native_functions);
+        native_entries.extend(
+            self.owned_functions
+                .iter()
+                .map(|owned| owned.function().entry()),
+        );
         reject_duplicate_native_names(&native_entries)?;
         native_entries.push(zend_function_entry::end());
 
@@ -483,6 +499,11 @@ impl SapiConfig {
             .map(|path| Box::leak(path.into_boxed_c_str()) as &'static CStr);
 
         let native_functions = Box::leak(native_entries.into_boxed_slice());
+        // PHP reads each closure's address from a reserved slot on every call.
+        let owned_functions = Box::leak(
+            self.owned_functions
+                .into_boxed_slice(),
+        );
 
         Ok(ResolvedConfig {
             sapi_name,
@@ -498,6 +519,7 @@ impl SapiConfig {
             automatic_trace_sessions: self.automatic_trace_sessions,
             automatic_trace_node_limit: self.automatic_trace_node_limit,
             native_functions,
+            owned_functions,
         })
     }
 }
@@ -518,9 +540,10 @@ fn reject_duplicate_native_names(
 
     for entry in entries {
         // SAFETY: every entry comes from `native_functions::entries`, whose
-        // names are nul-terminated literals, or from `NativeFunction::entry`,
-        // whose constructor requires a process-lifetime nul-terminated name.
-        // Both sources stop at the first null name, so `fname` is non-null.
+        // names are nul-terminated literals, from `NativeFunction::entry`,
+        // whose constructor requires a process-lifetime nul-terminated name,
+        // or from an `OwnedFunction`, built from a `&'static CStr`. The first
+        // two sources stop at the first null name, so `fname` is non-null.
         let name = unsafe { CStr::from_ptr(entry.fname) };
 
         if !seen.insert(
@@ -554,6 +577,7 @@ pub(crate) struct ResolvedConfig {
     pub automatic_trace_sessions: bool,
     pub automatic_trace_node_limit: NonZeroU32,
     pub native_functions: &'static [zend_function_entry],
+    pub owned_functions: &'static [OwnedFunction],
 }
 
 #[cfg(test)]

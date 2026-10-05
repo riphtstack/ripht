@@ -334,7 +334,8 @@ pub mod advanced {
     /// types extension routes and functions are written with (`MountPrefix`,
     /// `Router`, `routing`), the functions that give a consumer that owns its
     /// worker or its `ServerBuilder` what the registrations produced
-    /// (`native_functions`, `route_mounts`, `worker_fingerprint`), and the
+    /// (`native_functions`, `owned_native_functions`, `route_mounts`,
+    /// `worker_fingerprint`), and the
     /// opt-in `HostControlExtension`, which gives PHP typed host controls.
     #[cfg(feature = "extension")]
     pub mod extension {
@@ -408,7 +409,7 @@ pub mod advanced {
         pub use axum::{Router, routing};
 
         #[cfg(feature = "native-functions")]
-        pub use crate::extension::php::{PhpRegistry, native_functions};
+        pub use crate::extension::php::{PhpRegistry, native_functions, owned_native_functions};
     }
 
     /// Validated runtime bundles and worker-launch values.

@@ -741,6 +741,33 @@ unsafe extern "C" {
         len: usize,
     ) -> zif_handler;
 
+    /// Asks MINIT to take a reserved function slot for owned natives. Must be
+    /// called before `php_module_startup`.
+    pub fn ripht_native_slot_request(wanted: c_int);
+
+    /// The reserved function slot MINIT took, or -1 when none was requested
+    /// or `zend_get_resource_handle` had none left.
+    pub fn ripht_native_slot_index() -> c_int;
+
+    /// The `zif_handler` every owned native registers with. It reads the
+    /// function's reserved slot and calls `ripht_owned_dispatch`.
+    pub fn ripht_owned_trampoline(
+        execute_data: *mut c_void,
+        return_value: *mut zval,
+    );
+
+    /// Writes `closure` into the reserved slot of the owned native named
+    /// `name` (`len` bytes, ASCII case-insensitive). Returns 1 when written,
+    /// 0 when no function has that name, and -1 when no slot was taken or the
+    /// name belongs to a function with another handler. Valid once
+    /// `additional_functions` are registered: Ripht calls it from the
+    /// post-startup callback its MINIT chains.
+    pub fn ripht_bind_owned_function(
+        name: *const c_char,
+        len: usize,
+        closure: *const c_void,
+    ) -> c_int;
+
     /// What remains of the timeout timer PHP armed for `max_execution_time`.
     ///
     /// Writes microseconds through `microseconds` and returns

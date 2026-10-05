@@ -381,12 +381,13 @@ fn configure_worker_engine(
     extensions: &RegisteredExtensions,
 ) -> Result<(), ripht_php_sapi::SapiError> {
     let functions = extensions.native_functions();
+    let owned = extensions.owned_native_functions();
 
-    if functions.is_empty() {
+    if functions.is_empty() && owned.is_empty() {
         return ripht_php_sapi::RiphtSapi::configure(config);
     }
 
-    ripht_php_sapi::native::configure(config, functions)
+    ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())
 }
 
 #[cfg(not(feature = "native-functions"))]

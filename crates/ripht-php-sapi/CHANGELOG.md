@@ -16,6 +16,33 @@
   engine config is already recorded. Details: `php/ripht-php/SURFACE.md` v1.27.
 
 ### Added
+- `native::OwnedFunction` is a native function whose handler is an owned
+  closure (`Fn(&Call) -> NativeResult<PhpValue> + Send + Sync + 'static`, or
+  `PhpResult<PhpValue>` through `OwnedFunction::throwing`), so a handler holds
+  values the host hands it instead of reaching for a static. Both constructors
+  are `unsafe`: their `arg_info` carries the arginfo contract of
+  `Function::new_unchecked`, because PHP reads each parameter row's name as a C
+  string and a safe check cannot tell a return-type row from a parameter row.
+  `native::configure_owned(config, functions, owned)` registers them beside a
+  `&'static [Function]` table, under the same name rules and startup collision
+  check. Every owned function shares one C handler that reads its closure from
+  a reserved slot of PHP's internal function struct; the slot is taken in
+  Ripht's MINIT, after the `configure_startup` hook, and only when owned
+  functions are configured. The closures are bound from a
+  `zend_post_startup_cb` that MINIT chains, which opcache calls before it
+  preloads, so a first-class callable an `opcache.preload` script creates is
+  bound; a call from preload itself is refused like any native's, since the
+  engine reports ready only once startup returns. When
+  `zend_get_resource_handle` has no slot left, startup fails with
+  `SapiError::NativeSlotUnavailable`, and a binding that panics fails module
+  startup instead of leaving the slots unbound. A closure runs under
+  `invoke` or `invoke_throwing`, so a panic is contained as in any native and
+  leaves the closure registered; the SAPI keeps every closure for the life of
+  the process. A malformed name or arginfo fails with
+  `SapiError::InvalidNativeFunction`. Crate `ripht` exposes them as the `unsafe`
+  `PhpRegistry::function` and `PhpRegistry::function_throwing`, and
+  `ripht::advanced::extension::owned_native_functions` for a consumer that
+  configures the SAPI itself.
 - `PHP_VERSION_ID: u32`, the linked prefix's `PHP_VERSION_ID` (`80600` for PHP
   8.6.0), usable in a `const` assert so a dependent crate refuses the wrong PHP at
   compile time. Re-exported as `ripht::advanced::execution::PHP_VERSION_ID`. A

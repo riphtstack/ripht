@@ -4,10 +4,11 @@ mod support;
 
 use std::ffi::{CStr, c_void};
 
+use ripht::advanced::execution::native::PhpValue;
 use ripht::advanced::execution::native::{ArgInfo, Function, NativeType, ReturnValue};
 #[cfg(feature = "serve")]
 use ripht::advanced::extension::HostControlExtension;
-use ripht::advanced::extension::{native_functions, worker_fingerprint};
+use ripht::advanced::extension::{native_functions, owned_native_functions, worker_fingerprint};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionRegistry,
     ExtensionSet, ExtensionVersion, RegisteredExtensions,
@@ -366,6 +367,132 @@ fn every_native_error_displays_its_text() {
     for (error, code, text) in table {
         assert_eq!(error.code(), code, "{error:?}");
         assert_eq!(error.to_string(), text, "{error:?}");
+    }
+}
+
+/// Registers one closure native named `name` with arginfo `rows` and
+/// `num_args` parameters.
+struct Owned {
+    descriptor: ExtensionDescriptor,
+    name: &'static CStr,
+    rows: &'static [ArgInfo],
+    num_args: u32,
+}
+
+impl Owned {
+    fn new(descriptor: ExtensionDescriptor, name: &'static CStr) -> Self {
+        Self {
+            descriptor,
+            name,
+            rows: &ARGINFO,
+            num_args: 0,
+        }
+    }
+}
+
+impl EngineExtension for Owned {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        self.descriptor.clone()
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        let captured = self.name.to_bytes().to_vec();
+
+        // SAFETY: every table these tests pass is a static whose rows come
+        // from `ArgInfo::return_type`.
+        unsafe {
+            registry.php()?.function(
+                self.name,
+                self.rows,
+                self.num_args,
+                PhpValue::Null,
+                move |_| Ok(PhpValue::String(captured.clone())),
+            )
+        }
+    }
+}
+
+fn owned_names(registered: &RegisteredExtensions) -> Vec<String> {
+    owned_native_functions(registered)
+        .iter()
+        .map(|function| function.name().to_string_lossy().into_owned())
+        .collect()
+}
+
+#[test]
+fn closure_natives_are_kept_apart_from_static_tables() {
+    let registered = ExtensionSet::default()
+        .extension(Natives::new(declaring("base"), &BASE))
+        .extension(Owned::new(declaring("owned"), c"ext_owned"))
+        .build()
+        .expect("the natives register");
+
+    assert_eq!(function_names(&registered), ["ext_base"]);
+    assert_eq!(owned_names(&registered), ["ext_owned"]);
+}
+
+#[test]
+fn a_closure_native_conflicts_with_a_static_name_ignoring_case() {
+    let error = refusal_of(
+        ExtensionSet::default()
+            .extension(Natives::new(declaring("base"), &BASE))
+            .extension(Owned::new(declaring("owned"), c"EXT_BASE")),
+    );
+
+    assert!(matches!(
+        &error,
+        ExtensionError::RegistrationConflict { extension, owner, key, .. }
+            if *extension == name("owned") && *owner == name("base") && key == "EXT_BASE"
+    ));
+}
+
+#[test]
+fn a_closure_native_refuses_reserved_and_empty_names() {
+    for (function, reason) in [
+        (
+            c"FastCGI_Finish_Request",
+            "a function name is reserved by Ripht",
+        ),
+        (c"", "a function name is empty"),
+    ] {
+        let error = refusal_of(set_of([Owned::new(declaring("owned"), function)]));
+
+        assert!(
+            matches!(
+                &error,
+                ExtensionError::InvalidRegistration { reason: given, .. } if *given == reason
+            ),
+            "{error:?}"
+        );
+    }
+}
+
+#[test]
+fn a_closure_native_refuses_arginfo_shorter_than_its_arguments() {
+    static NO_ROWS: [ArgInfo; 0] = [];
+
+    for (rows, num_args, reason) in [
+        (&NO_ROWS[..], 0, "arg_info has no return-type row"),
+        (
+            &ARGINFO[..],
+            1,
+            "num_args exceeds the parameter rows arg_info holds",
+        ),
+    ] {
+        let extension = Owned {
+            rows,
+            num_args,
+            ..Owned::new(declaring("owned"), c"ext_owned")
+        };
+        let error = refusal_of(set_of([extension]));
+
+        assert!(
+            matches!(
+                &error,
+                ExtensionError::InvalidRegistration { reason: given, .. } if *given == reason
+            ),
+            "{error:?}"
+        );
     }
 }
 

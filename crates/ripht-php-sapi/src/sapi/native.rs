@@ -21,11 +21,14 @@ use thiserror::Error;
 
 mod class;
 mod exception;
+mod owned;
 mod startup;
 
 pub(super) use class::refused_class;
 pub use class::{Class, configure_classes};
 pub use exception::{PhpException, PhpResult};
+pub(super) use owned::require_slot as require_owned_slot;
+pub use owned::{OwnedFunction, configure_owned};
 pub use startup::{class_declared, configure_startup};
 
 /// Raw C signature PHP calls for a native function.
@@ -1325,6 +1328,27 @@ pub unsafe fn invoke<F>(
 where
     F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
 {
+    // SAFETY: forwarded from this function's caller.
+    unsafe {
+        invoke_with_fallback(execute_data, return_value, &fallback, respond)
+    }
+}
+
+/// [`invoke`] with the fallback borrowed, so an owned native keeps one value
+/// for every call instead of cloning it per call.
+///
+/// # Safety
+///
+/// As [`invoke`].
+unsafe fn invoke_with_fallback<F>(
+    execute_data: *mut c_void,
+    return_value: *mut ReturnValue,
+    fallback: &PhpValue,
+    respond: F,
+) -> NativeResult<()>
+where
+    F: for<'frame> FnOnce(&'frame Call<'frame>) -> NativeResult<PhpValue>,
+{
     forget_panic_or_else(
         catch_unwind(AssertUnwindSafe(|| {
             if return_value.is_null() {
@@ -1336,7 +1360,7 @@ where
 
             if execute_data.is_null() {
                 debug_assert!(super::current_thread_holds_engine());
-                write_fallback(return_value, &fallback);
+                write_fallback(return_value, fallback);
                 drop(entry);
                 return Err(NativeError::MissingCallFrame);
             }
@@ -1349,8 +1373,7 @@ where
                 catch_unwind(AssertUnwindSafe(|| respond(&call))),
                 || Err(NativeError::Panic),
             );
-            let outcome =
-                call.write_response(return_value, &fallback, response);
+            let outcome = call.write_response(return_value, fallback, response);
 
             drop(call);
 

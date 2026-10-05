@@ -303,12 +303,13 @@ pub(crate) fn configure_engine(
     registered: &RegisteredExtensions,
 ) -> Result<(), SapiError> {
     let functions = registered.native_functions();
+    let owned = registered.owned_native_functions();
 
-    if functions.is_empty() {
+    if functions.is_empty() && owned.is_empty() {
         return RiphtSapi::configure(config);
     }
 
-    ripht_php_sapi::native::configure(config, functions)
+    ripht_php_sapi::native::configure_owned(config, functions, owned.to_vec())
 }
 
 /// Ignores `SIGPIPE` process-wide, so a closed reader of a std-stream handle never

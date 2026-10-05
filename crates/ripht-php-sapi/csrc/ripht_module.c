@@ -2,8 +2,9 @@
  *
  * This owns process-lifetime Zend registrations: the function observer, the
  * private resource destructor that restores invocation-owned stdio before
- * resource shutdown, the internal classes the host configured, and the host's
- * startup hook.
+ * resource shutdown, the internal classes the host configured, the host's
+ * startup hook, and the reserved function slot owned natives read their
+ * closures from.
  * `zend_observer_fcall_register()` may only be called from a module MINIT,
  * resource types belong to a module number, and internal classes are
  * registered only while modules start. In php-src
@@ -29,6 +30,7 @@
  */
 
 #include <main/php.h>
+#include <Zend/zend_extensions.h>
 
 #include "ripht_tracer.h"
 
@@ -89,6 +91,108 @@ static void ripht_register_pending_classes(void) {
     }
 }
 
+/* Owned natives: functions whose handler is a Rust closure. Every one shares
+ * `ripht_owned_trampoline` as its `zif_handler` and finds its closure in the
+ * `reserved[]` slot of its own `zend_internal_function`.
+ *
+ * The slot index comes from `zend_get_resource_handle` (Zend/zend_extensions.c),
+ * which hands out ZEND_MAX_RESERVED_RESOURCES indices per process and -1 after
+ * that. It is taken in MINIT, and only when Rust asked for it before
+ * `php_module_startup`, so a host without owned natives leaves every slot to
+ * the Zend extensions that start after module MINITs (`main/main.c`
+ * `zend_startup_extensions`). */
+static int ripht_native_slot_wanted = 0;
+static int ripht_native_slot = -1;
+
+void ripht_native_slot_request(int wanted) {
+    ripht_native_slot_wanted = wanted;
+}
+
+/* The slot index, or -1 when none was requested or none was free. */
+int ripht_native_slot_index(void) {
+    return ripht_native_slot;
+}
+
+/* Rust's dispatcher (`src/sapi/native/owned.rs`); `closure` is NULL for a
+ * function whose slot was never written. */
+void ripht_owned_dispatch(const void *closure, zend_execute_data *execute_data, zval *return_value);
+
+/* The `zif_handler` of every owned native: a load of `EX(func)` and one of the
+ * slot, then Rust. The index is -1 only when no owned native is configured or
+ * startup refused them, so a registered owned native never takes either
+ * guard's false branch. */
+void ripht_owned_trampoline(zend_execute_data *execute_data, zval *return_value) {
+    const void *closure = NULL;
+
+    if (execute_data != NULL && ripht_native_slot >= 0) {
+        closure = execute_data->func->internal_function.reserved[ripht_native_slot];
+    }
+
+    ripht_owned_dispatch(closure, execute_data, return_value);
+}
+
+/* Writes `closure` into the slot of the function named `name` (`len` bytes,
+ * ASCII case-insensitive). Returns 1 when written, 0 when PHP has no such
+ * function (`disable_functions` removed it), and -1 when no slot was taken or
+ * the name belongs to a function that is not an owned native.
+ *
+ * Called from `ripht_post_startup` below. It cannot run in MINIT:
+ * `sapi_module.additional_functions` register after module MINITs
+ * (`main/main.c`, `zend_register_functions` after `zend_startup_modules`), and
+ * `zend_register_functions` zeroes `reserved[]` as it builds each function
+ * (Zend/zend_API.c). `CG(function_table)` holds pointers to the persistent
+ * `zend_internal_function`s themselves, and no later startup step copies
+ * them. */
+int ripht_bind_owned_function(const char *name, size_t len, void *closure) {
+    if (ripht_native_slot < 0) {
+        return -1;
+    }
+
+    zend_function *function = zend_hash_str_find_ptr_lc(CG(function_table), name, len);
+
+    if (function == NULL) {
+        return 0;
+    }
+
+    if (function->type != ZEND_INTERNAL_FUNCTION
+        || function->internal_function.handler != ripht_owned_trampoline) {
+        return -1;
+    }
+
+    function->internal_function.reserved[ripht_native_slot] = closure;
+
+    return 1;
+}
+
+/* Rust's binder (`src/sapi/native/owned.rs`): calls
+ * `ripht_bind_owned_function` for every configured owned native. */
+int ripht_bind_owned_natives(void);
+
+/* The `zend_post_startup_cb` this module replaced, called first. */
+static zend_result (*ripht_previous_post_startup)(void) = NULL;
+
+/* Binds the owned natives inside `php_module_startup`, from `zend_post_startup`
+ * (Zend/zend.c), which runs after `additional_functions` registered and
+ * `disable_functions` ran (`main/main.c`). Opcache preloads from the same
+ * callback chain: `accel_startup`, a Zend extension starting after module
+ * MINITs, saves this callback and installs `accel_post_startup`, which calls
+ * the saved one before `accel_finish_startup` preloads
+ * (ext/opcache/ZendAccelerator.c). The slots are written before any preload
+ * script runs, so a first-class callable created there copies a bound
+ * `reserved[]`. */
+static zend_result ripht_post_startup(void) {
+    if (ripht_previous_post_startup != NULL) {
+        zend_result (*previous)(void) = ripht_previous_post_startup;
+
+        ripht_previous_post_startup = NULL;
+        if (previous() != SUCCESS) {
+            return FAILURE;
+        }
+    }
+
+    return ripht_bind_owned_natives() ? SUCCESS : FAILURE;
+}
+
 /* Proof that MINIT ran. Rust asserts on this after `php_module_startup`
  * returns, which converts "the module was silently never registered" -- the
  * failure mode with no symptom -- into a loud one. */
@@ -108,12 +212,24 @@ static PHP_MINIT_FUNCTION(ripht) {
     /* A refused class is recorded, not returned as FAILURE: that would end the
      * process (see below), and a name collision is the host's error to report. */
     ripht_register_pending_classes();
-    /* The host's hook runs last, so it sees its own classes registered. It is
-     * skipped when a class was refused: startup is failing and the engine is
-     * about to shut down. */
+    /* The host's hook runs after the classes, so it sees its own classes
+     * registered. It is skipped when a class was refused: startup is failing
+     * and the engine is about to shut down. */
     ripht_startup_hook_fn hook = ripht_startup_hook();
     if (hook != NULL && ripht_class_refused == 0) {
         hook();
+    }
+    /* The index is process-wide and enters the system id, which freezes when
+     * module startup ends (`zend_finalize_system_id`), so it is taken here,
+     * after the hook, which may claim slots of its own. -1 is recorded, not
+     * returned as FAILURE: Rust refuses startup with
+     * `SapiError::NativeSlotUnavailable`. */
+    if (ripht_native_slot_wanted) {
+        ripht_native_slot = zend_get_resource_handle("ripht");
+    }
+    if (ripht_native_slot >= 0) {
+        ripht_previous_post_startup = zend_post_startup_cb;
+        zend_post_startup_cb = ripht_post_startup;
     }
     /* Returning FAILURE here kills the process. `zend_startup_module_ex`
      * (Zend/zend_API.c) answers it with `zend_error_noreturn(E_CORE_ERROR, ...)`,

@@ -442,6 +442,31 @@ pub enum SapiError {
         name: String,
     },
 
+    /// An [`OwnedFunction`](crate::native::OwnedFunction) was built with a
+    /// malformed name or arginfo; `reason` says how.
+    #[error("native function {name:?} is invalid: {reason}")]
+    InvalidNativeFunction {
+        /// The function name, lossily decoded.
+        name: String,
+        /// What is wrong with it.
+        reason: &'static str,
+    },
+
+    /// PHP had no reserved function slot left for owned native functions.
+    ///
+    /// Each [`OwnedFunction`](crate::native::OwnedFunction) finds its closure
+    /// through one `reserved[]` slot of PHP's internal function struct, and
+    /// `zend_get_resource_handle` hands out a fixed number of those
+    /// (`ZEND_MAX_RESERVED_RESOURCES`, 6) per process, shared with Zend
+    /// extensions and anything a startup hook claimed. Startup is refused
+    /// rather than leave the functions unbound, and the engine is shut down
+    /// again.
+    #[error(
+        "no reserved function slot is free for owned native functions: \
+         zend_get_resource_handle() returned -1"
+    )]
+    NativeSlotUnavailable,
+
     /// A table handed to
     /// [`native::configure_classes`](crate::native::configure_classes) is
     /// malformed; `reason` says how.
@@ -727,6 +752,14 @@ impl RiphtSapi {
                     resolved.function_tracing,
                 ));
 
+                // The reserved function slot is taken in MINIT too, and only
+                // when owned natives need it.
+                ffi::ripht_native_slot_request(c_int::from(
+                    !resolved
+                        .owned_functions
+                        .is_empty(),
+                ));
+
                 #[cfg(feature = "tracing")]
                 trace!("Initializing SAPI module");
 
@@ -815,6 +848,17 @@ impl RiphtSapi {
                     ffi::sapi_shutdown();
 
                     Err(SapiError::NativeClassCollision { name })
+                } else if let Err(error) =
+                    // SAFETY: module startup returned. The closures were bound
+                    // inside it, from the post-startup callback MINIT chained.
+                    native::require_owned_slot(resolved.owned_functions)
+                {
+                    // Module startup succeeded, so teardown runs MSHUTDOWN as
+                    // above.
+                    ffi::php_module_shutdown();
+                    ffi::sapi_shutdown();
+
+                    Err(error)
                 } else {
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");

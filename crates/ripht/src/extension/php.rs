@@ -1,8 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
+use std::ffi::CStr;
 use std::fmt;
 use std::sync::OnceLock;
 
-use ripht_php_sapi::native::{Function, builtin_function_names};
+use ripht_php_sapi::SapiError;
+use ripht_php_sapi::native::{
+    ArgInfo, Call, Function, NativeResult, OwnedFunction, PhpResult, PhpValue,
+    builtin_function_names,
+};
 
 use super::descriptor::{Capability, ExtensionName};
 use super::error::ExtensionError;
@@ -55,7 +60,7 @@ impl PhpRegistry<'_> {
         let mut seen = HashSet::with_capacity(functions.len());
 
         for function in functions {
-            let key = self.validate(function)?;
+            let key = self.validate(function.name())?;
 
             if !seen.insert(key.clone()) {
                 return Err(self.invalid("a function name repeats within one registration"));
@@ -74,9 +79,111 @@ impl PhpRegistry<'_> {
         Ok(())
     }
 
-    /// Returns the lowercase byte key of `function`, or the reason to refuse it.
-    fn validate(&self, function: &Function) -> Result<Vec<u8>, ExtensionError> {
-        let Some(name) = function.name() else {
+    /// Adds one native function whose handler is a closure.
+    ///
+    /// The handler may own values the host hands it: pass a closure that
+    /// captures them. PHP calls it for every call of `name`, on the thread that
+    /// runs PHP, inside a [`Call`] that ends with the call. An `Err` from the
+    /// handler, or a panic, makes the call return `fallback`.
+    ///
+    /// `arg_info` is the function's whole arginfo table: the return-type row
+    /// first, then one row per parameter. `num_args` is how many parameter rows
+    /// follow, as on [`Function::new_unchecked`].
+    ///
+    /// The registry keeps the closure, with what it captured, for as long as the
+    /// extension set is installed, and the engine keeps it for the life of the
+    /// process: PHP's function table is process-wide and never forgets a
+    /// function. A panic in the handler is contained as in any native and
+    /// leaves the closure registered, so its captured state must stay usable
+    /// after a call that panics partway. A fork child spawned by
+    /// `ripht_process_run` builds its own extension set, and with it its own
+    /// closure.
+    ///
+    /// Closure natives together take one of the six reserved function slots PHP
+    /// hands out per process (`zend_get_resource_handle`). When none is free at
+    /// startup, the engine refuses to start with
+    /// `SapiError::NativeSlotUnavailable`.
+    ///
+    /// # Safety
+    ///
+    /// `arg_info` must meet the arginfo contract of
+    /// [`Function::new_unchecked`], spelled out on
+    /// [`OwnedFunction::new`](ripht_php_sapi::native::OwnedFunction::new): row 0
+    /// a return-type row ([`ArgInfo::return_type`] or
+    /// [`ArgInfo::return_type_nullable`]), every later row a parameter row
+    /// ([`ArgInfo::required`] or [`ArgInfo::nullable`]) whose name points to a
+    /// process-lifetime nul-terminated string.
+    ///
+    /// # Errors
+    ///
+    /// As [`functions`](Self::functions), and
+    /// [`ExtensionError::InvalidRegistration`] when `arg_info` has no
+    /// return-type row or fewer parameter rows than `num_args`.
+    pub unsafe fn function(
+        &mut self,
+        name: &'static CStr,
+        arg_info: &'static [ArgInfo],
+        num_args: u32,
+        fallback: PhpValue,
+        handler: impl for<'f> Fn(&'f Call<'f>) -> NativeResult<PhpValue> + Send + Sync + 'static,
+    ) -> Result<(), ExtensionError> {
+        let key = self.validate(Some(name))?;
+        // SAFETY: the caller guarantees `arg_info` meets the arginfo contract.
+        let owned = unsafe { OwnedFunction::new(name, arg_info, num_args, fallback, handler) }
+            .map_err(|error| self.refused(error))?;
+
+        self.add_owned(key, owned);
+
+        Ok(())
+    }
+
+    /// Adds one native function whose handler is a closure that throws its
+    /// errors as PHP exceptions.
+    ///
+    /// [`function`](Self::function) with a handler returning [`PhpResult`]: an
+    /// `Err` is thrown as the exception it describes, and a panic throws `Error`.
+    ///
+    /// # Safety
+    ///
+    /// As [`function`](Self::function).
+    ///
+    /// # Errors
+    ///
+    /// As [`function`](Self::function).
+    pub unsafe fn function_throwing(
+        &mut self,
+        name: &'static CStr,
+        arg_info: &'static [ArgInfo],
+        num_args: u32,
+        handler: impl for<'f> Fn(&'f Call<'f>) -> PhpResult<PhpValue> + Send + Sync + 'static,
+    ) -> Result<(), ExtensionError> {
+        let key = self.validate(Some(name))?;
+        // SAFETY: the caller guarantees `arg_info` meets the arginfo contract.
+        let owned = unsafe { OwnedFunction::throwing(name, arg_info, num_args, handler) }
+            .map_err(|error| self.refused(error))?;
+
+        self.add_owned(key, owned);
+
+        Ok(())
+    }
+
+    fn add_owned(&mut self, key: Vec<u8>, owned: OwnedFunction) {
+        self.registrations
+            .owners
+            .insert(key, self.extension.clone());
+        self.registrations.owned.push(owned);
+    }
+
+    fn refused(&self, error: SapiError) -> ExtensionError {
+        match error {
+            SapiError::InvalidNativeFunction { reason, .. } => self.invalid(reason),
+            _ => self.invalid("the function cannot be built"),
+        }
+    }
+
+    /// Returns the lowercase byte key of `name`, or the reason to refuse it.
+    fn validate(&self, name: Option<&CStr>) -> Result<Vec<u8>, ExtensionError> {
+        let Some(name) = name else {
             return Err(self.invalid("a function has no name"));
         };
 
@@ -116,6 +223,7 @@ impl PhpRegistry<'_> {
 #[derive(Default)]
 pub(super) struct PhpRegistrations {
     functions: Vec<Function>,
+    owned: Vec<OwnedFunction>,
     owners: BTreeMap<Vec<u8>, ExtensionName>,
     process_lifetime: OnceLock<&'static [Function]>,
 }
@@ -155,6 +263,11 @@ impl RegisteredExtensions {
     pub(crate) fn native_functions(&self) -> &'static [Function] {
         self.php_registrations().process_lifetime()
     }
+
+    /// Returns every registered closure native in registration order.
+    pub(crate) fn owned_native_functions(&self) -> &[OwnedFunction] {
+        &self.php_registrations().owned
+    }
 }
 
 /// Returns every native function `registered` collected, in registration order.
@@ -163,6 +276,11 @@ impl RegisteredExtensions {
 /// owns; pass the slice to `ripht::advanced::execution::native::configure`
 /// before the engine starts. `run_application_worker_with` does that for the
 /// standard worker when the `serve` feature is on.
+///
+/// Functions registered with [`PhpRegistry::function`] or
+/// [`PhpRegistry::function_throwing`] are not in this slice:
+/// [`owned_native_functions`] returns them, for
+/// `ripht::advanced::execution::native::configure_owned`.
 ///
 /// The registry never contains `fastcgi_finish_request`, and refuses that name
 /// from an extension, whatever the SAPI's `fastcgi_finish_request_compatibility`
@@ -175,4 +293,15 @@ impl RegisteredExtensions {
 #[must_use]
 pub fn native_functions(registered: &RegisteredExtensions) -> &'static [Function] {
     registered.native_functions()
+}
+
+/// Returns every closure native `registered` collected, in registration order.
+///
+/// The counterpart of [`native_functions`] for functions registered with
+/// [`PhpRegistry::function`] and [`PhpRegistry::function_throwing`]. Pass both
+/// to `ripht::advanced::execution::native::configure_owned` before the engine
+/// starts. Each returned value shares its closure with the registry.
+#[must_use]
+pub fn owned_native_functions(registered: &RegisteredExtensions) -> Vec<OwnedFunction> {
+    registered.owned_native_functions().to_vec()
 }
