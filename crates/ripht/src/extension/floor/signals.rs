@@ -757,7 +757,13 @@ pub fn signal_subscriber(socket: DuplexSocket) {
         subscribers.push(Subscriber { id, stream: writer });
     }
 
-    read_subscriber(&stream);
+    serve_registered(id, &stream);
+}
+
+/// Reads the registered subscriber `id` until the peer ends the stream, then removes it
+/// from the list the watcher frames signals to, so a signal never writes to a closed peer.
+fn serve_registered(id: u64, stream: &UnixStream) {
+    read_subscriber(stream);
 
     subscribers().retain(|subscriber| subscriber.id != id);
 }
@@ -881,8 +887,9 @@ mod tests {
     use ripht_host::process::events::ObservedSignal;
 
     use super::{
-        Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
-        read_subscriber, read_until_end, release, signal_frame, subscriber_wait,
+        Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, Subscriber, frame, on_event,
+        on_settle, read_subscriber, read_until_end, release, serve_registered, signal_frame,
+        subscriber_wait, subscribers,
     };
     use crate::extension::floor::{duplex, reactor, test_globals};
 
@@ -1267,5 +1274,30 @@ mod tests {
                 reader.join().expect("reader");
             }
         }
+    }
+
+    /// A subscriber that ends must leave the list the watcher frames signals to.
+    #[test]
+    fn a_subscriber_that_ends_is_deregistered() {
+        let (local, peer) = pair();
+        let id = 9_000_001;
+        subscribers().push(Subscriber {
+            id,
+            stream: local.try_clone().expect("clone"),
+        });
+        let reader = thread::spawn(move || serve_registered(id, &local));
+
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            subscribers().iter().any(|subscriber| subscriber.id == id),
+            "a live subscriber is registered"
+        );
+        drop(peer);
+        reader.join().expect("reader");
+
+        assert!(
+            !subscribers().iter().any(|subscriber| subscriber.id == id),
+            "the ended subscriber is still registered"
+        );
     }
 }
