@@ -91,6 +91,9 @@ fn main() {
         format!("pub(crate) const MAX_TRACE_NODES: u32 = {MAX_TRACE_NODES};\n"),
     )
     .expect("write trace limits");
+    // Written before the docs.rs early return too: a docs build links no PHP, so
+    // its value is 0, and a consumer's version assert fails visibly there.
+    write_php_version_id(0);
 
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed={PHP_PREFIX_ENV}");
@@ -208,6 +211,18 @@ fn emit_php_version_cfg(prefix: &Path) {
     if version_id >= PHP_8_6_VERSION_ID {
         println!("cargo:rustc-cfg=php_8_6");
     }
+
+    write_php_version_id(version_id);
+}
+
+/// Writes the linked prefix's `PHP_VERSION_ID` as the crate's `PHP_VERSION_ID` constant.
+fn write_php_version_id(version_id: u32) {
+    std::fs::write(
+        PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"))
+            .join("php_version.rs"),
+        format!("pub(crate) const LINKED: u32 = {version_id};\n"),
+    )
+    .expect("write the PHP version");
 }
 
 fn find_php_prefix(

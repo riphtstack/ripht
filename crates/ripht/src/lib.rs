@@ -316,8 +316,8 @@ pub mod advanced {
         pub use ripht_php_sapi::{
             AdapterError, BufferedResponseSink, ExecutionControl, ExecutionHooks, ExecutionOptions,
             Executor, IniDirectiveError, MAX_TRACE_NODES, MAX_TRACE_PATTERNS, NoOpHooks,
-            OutputAction, PhpSapiAdapter, ResponseSink, SapiConfig, SapiError, SinkResult,
-            StreamingCallback, StreamingResponseSink, TraceError, TracePatterns,
+            OutputAction, PHP_VERSION_ID, PhpSapiAdapter, ResponseSink, SapiConfig, SapiError,
+            SinkResult, StreamingCallback, StreamingResponseSink, TraceError, TracePatterns,
             validate_ini_directive,
         };
 

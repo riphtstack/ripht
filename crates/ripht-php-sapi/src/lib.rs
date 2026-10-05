@@ -184,6 +184,10 @@ pub mod execution;
 
 mod sapi;
 
+mod php_version {
+    include!(concat!(env!("OUT_DIR"), "/php_version.rs"));
+}
+
 #[cfg(test)]
 mod php_carrier_tests;
 
@@ -205,6 +209,19 @@ pub use execution::{
     OutputAction, ResponseHeader, ResponseSink, SinkResult, StreamingCallback,
     SyslogLevel, TraceContext, TraceError, TraceNode, TracePatterns,
 };
+
+/// The `PHP_VERSION_ID` of the PHP this crate links (`main/php_version.h` of the
+/// selected prefix): `80600` for PHP 8.6.0. A dependent crate can refuse the
+/// wrong PHP at compile time:
+///
+/// ```
+/// const _: () = assert!(
+///     ripht_php_sapi::PHP_VERSION_ID == 0 || ripht_php_sapi::PHP_VERSION_ID >= 80500
+/// );
+/// ```
+///
+/// A docs.rs build links no PHP, and there the value is 0.
+pub const PHP_VERSION_ID: u32 = php_version::LINKED;
 
 /// The types most programs touch, importable in one line.
 ///

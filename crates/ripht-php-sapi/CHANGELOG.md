@@ -16,6 +16,10 @@
   engine config is already recorded. Details: `php/ripht-php/SURFACE.md` v1.27.
 
 ### Added
+- `PHP_VERSION_ID: u32`, the linked prefix's `PHP_VERSION_ID` (`80600` for PHP
+  8.6.0), usable in a `const` assert so a dependent crate refuses the wrong PHP at
+  compile time. Re-exported as `ripht::advanced::execution::PHP_VERSION_ID`. A
+  docs.rs build links no PHP, and there it is `0`.
 - `ripht_sapi_efree(void *)` is exported beside `ripht_sapi_emalloc`: a host that
   allocates with `ripht_sapi_emalloc` releases with it, without probing for a
   debug engine (whose `_efree` takes four more arguments). A null pointer is a
