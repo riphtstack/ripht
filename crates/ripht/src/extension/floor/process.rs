@@ -7,6 +7,7 @@
 //! -> fork_boot · fingerprint_secret     host policy, each set once
 //! -> start(config)                      natives + engine + SIGPIPE ignored
 //! -> observe_signals()                  optional: SIGINT/SIGTERM to PHP, then the exit
+//!    or observe_signals_within(bound)   the same with the host's own stop bound
 //! -> … run PHP …
 //! -> shutdown(grace)                    close every handle, join duplex handlers
 //! ```
@@ -163,15 +164,25 @@ impl EngineProcess {
         Ok(())
     }
 
-    /// Observes SIGINT and SIGTERM for the rest of the process's life.
+    /// How long PHP has to end its run after the first signal, unless the host
+    /// sets its own with [`observe_signals_within`](Self::observe_signals_within).
+    pub const DEFAULT_STOP_BOUND: Duration = Duration::from_secs(2);
+
+    /// The longest stop bound [`observe_signals_within`](Self::observe_signals_within)
+    /// accepts. Past an hour the forced exit no longer bounds a stop in any
+    /// useful sense, and the cap keeps the watcher's deadline arithmetic in range.
+    pub const MAX_STOP_BOUND: Duration = Duration::from_secs(60 * 60);
+
+    /// Observes SIGINT and SIGTERM for the rest of the process's life, with
+    /// [`DEFAULT_STOP_BOUND`](Self::DEFAULT_STOP_BOUND).
     ///
     /// Call it after [`start`](Self::start), from a process that runs PHP on its
     /// main thread, and [`settle`](SignalWatch::settle) the watch when the run
     /// ends. The first signal is framed to PHP through the `"signals"` endpoint
     /// ([`SignalEndpoint`](super::SignalEndpoint)); with no subscriber, on a
-    /// second signal, or when PHP has not ended its run within two seconds, the
-    /// process releases the floor and exits by the signal at once. A script's own
-    /// `pcntl_signal` handler replaces Ripht's for its signal.
+    /// second signal, or when PHP has not ended its run within the stop bound,
+    /// the process releases the floor and exits by the signal at once. A script's
+    /// own `pcntl_signal` handler replaces Ripht's for its signal.
     ///
     /// A serve worker never calls this: its signals stay at their default
     /// action.
@@ -183,7 +194,30 @@ impl EngineProcess {
     /// a handler cannot be set up.
     #[cfg(unix)]
     pub fn observe_signals(&self) -> Result<SignalWatch, EngineProcessError> {
-        signals::observe().map_err(|error| match error {
+        self.observe_signals_within(Self::DEFAULT_STOP_BOUND)
+    }
+
+    /// Observes SIGINT and SIGTERM as [`observe_signals`](Self::observe_signals)
+    /// does, giving PHP `stop_bound` to end its run after the first signal
+    /// before the exit is forced. A second SIGTERM or SIGINT still forces it at
+    /// once. `observe_signals()` is `observe_signals_within(DEFAULT_STOP_BOUND)`.
+    /// The bound travels to the watcher thread when it starts; nothing changes
+    /// it afterwards.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineProcessError::StopBound`] when `stop_bound` is zero or
+    /// longer than [`MAX_STOP_BOUND`](Self::MAX_STOP_BOUND), before anything is
+    /// installed, so a corrected call can follow; otherwise the errors of
+    /// [`observe_signals`](Self::observe_signals).
+    #[cfg(unix)]
+    pub fn observe_signals_within(
+        &self,
+        stop_bound: Duration,
+    ) -> Result<SignalWatch, EngineProcessError> {
+        let stop_bound = checked_stop_bound(stop_bound)?;
+
+        signals::observe(stop_bound).map_err(|error| match error {
             ObserveError::AlreadyObserved => EngineProcessError::SignalsObserved,
             ObserveError::Setup(error) => EngineProcessError::Signals(error),
         })
@@ -266,6 +300,8 @@ pub enum EngineProcessError {
     SignalsObserved,
     /// Signal observation could not be set up.
     Signals(std::io::Error),
+    /// The stop bound is zero or longer than [`EngineProcess::MAX_STOP_BOUND`].
+    StopBound(Duration),
 }
 
 impl fmt::Display for EngineProcessError {
@@ -281,6 +317,11 @@ impl fmt::Display for EngineProcessError {
             Self::Engine(error) => write!(formatter, "engine: {error}"),
             Self::SignalsObserved => formatter.write_str("signals are already observed"),
             Self::Signals(error) => write!(formatter, "signal observation: {error}"),
+            Self::StopBound(bound) => write!(
+                formatter,
+                "stop bound {bound:?}: must be more than zero and at most {:?}",
+                EngineProcess::MAX_STOP_BOUND
+            ),
         }
     }
 }
@@ -294,6 +335,17 @@ impl Error for EngineProcessError {
             _ => None,
         }
     }
+}
+
+/// `stop_bound` when it is more than zero and at most
+/// [`EngineProcess::MAX_STOP_BOUND`].
+#[cfg(unix)]
+fn checked_stop_bound(stop_bound: Duration) -> Result<Duration, EngineProcessError> {
+    if stop_bound.is_zero() || stop_bound > EngineProcess::MAX_STOP_BOUND {
+        return Err(EngineProcessError::StopBound(stop_bound));
+    }
+
+    Ok(stop_bound)
 }
 
 /// Configures the engine with the set's native functions, or plainly when it has
@@ -320,5 +372,49 @@ pub(crate) fn ignore_sigpipe() {
     // no Rust memory, and SIG_IGN installs no handler that could run Rust code.
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use super::{EngineProcess, EngineProcessError, checked_stop_bound};
+
+    #[test]
+    fn the_default_stop_bound_is_two_seconds() {
+        assert_eq!(EngineProcess::DEFAULT_STOP_BOUND, Duration::from_secs(2));
+        assert_eq!(
+            checked_stop_bound(EngineProcess::DEFAULT_STOP_BOUND).ok(),
+            Some(EngineProcess::DEFAULT_STOP_BOUND)
+        );
+    }
+
+    #[test]
+    fn a_positive_stop_bound_up_to_the_maximum_is_accepted() {
+        for bound in [
+            Duration::from_nanos(1),
+            Duration::from_millis(500),
+            EngineProcess::MAX_STOP_BOUND,
+        ] {
+            assert_eq!(checked_stop_bound(bound).ok(), Some(bound));
+        }
+    }
+
+    #[test]
+    fn a_zero_or_overlong_stop_bound_is_refused() {
+        for bound in [
+            Duration::ZERO,
+            EngineProcess::MAX_STOP_BOUND + Duration::from_nanos(1),
+            Duration::MAX,
+        ] {
+            let refused = checked_stop_bound(bound).expect_err("the bound is refused");
+
+            assert!(
+                matches!(refused, EngineProcessError::StopBound(refused) if refused == bound),
+                "{refused:?}"
+            );
+            assert!(refused.to_string().starts_with("stop bound "), "{refused}");
+        }
     }
 }

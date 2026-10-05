@@ -650,7 +650,12 @@ the mechanism against the test host's `echo` endpoint.
 
 - **Observation.** `ripht run` calls `EngineProcess::observe_signals()` after the engine starts
   (`crates/ripht-cli/src/run.rs`); nothing else does, so `ripht serve` and its workers keep the default
-  dispositions. One `sigaction` handler covers SIGINT and SIGTERM
+  dispositions. **The stop bound is the host's:** `observe_signals()` gives PHP 2 s
+  (`EngineProcess::DEFAULT_STOP_BOUND`) to end its run after the first signal, and a host that embeds
+  the floor sets its own with `EngineProcess::observe_signals_within(bound)`, refused with
+  `EngineProcessError::StopBound` when the bound is zero or over one hour
+  (`crates/ripht/src/extension/floor/process.rs`). `ripht run` keeps 2 s. Windows observes no signals,
+  so it has no stop bound. One `sigaction` handler covers SIGINT and SIGTERM
   (`crates/ripht/src/extension/floor/signals.rs`). It records the first signal and writes one byte per
   delivery to a close-on-exec self-pipe; a watcher thread does the rest. No signal mask changes and no
   signal is ignored, so a process the script starts with `exec`/`proc_open` gets the default actions; a
@@ -705,13 +710,14 @@ the mechanism against the test host's `echo` endpoint.
   boots. The test host sets the entry explicitly at start (`ripht-php-test-host/src/host.rs`). A host
   that runs a daemon hold through a request of its own sets `max_execution_time=0` explicitly, as the
   test host does, and no code in the process calls `set_time_limit`.
-- **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
-  script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
+- **Forced exit.** A second SIGTERM or SIGINT (at once, whatever the stop bound), the stop bound passing
+  without the run ending (2 s under `ripht run`), or a first signal with no subscriber (a script that
+  never enters `Runtime::run`) ends the process from the watcher thread without waiting on
   the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins
   duplex handlers for up to 500 ms, restores the standard descriptors' flags (again after the join, for
   an adoption made meanwhile), writes one line to stderr, and re-raises the signal. PHP shutdown
   functions, destructors, and output buffers do not run on this path, and fork children are not killed.
-  Worst case ≈ 2.6 s from the first signal.
+  Worst case ≈ the stop bound + 0.6 s from the first signal (≈ 2.6 s under `ripht run`).
 
 ## Operation fingerprint (`ripht_fingerprint_*`)
 

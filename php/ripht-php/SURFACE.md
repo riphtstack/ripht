@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.32
+# ripht-php SURFACE contract — v1.33
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -38,8 +38,8 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   has run. `run()` still rethrows it, so a caller can catch it and read `->cause`; every other cause
   ends as any uncaught throwable does. A child spawned but not yet started when the tree is cancelled settles
   `Cancelled` without running its body, so it registers no `onReap` (as in `parallel`). The await is
-  cooperative: a child that never parks (a CPU loop) holds it; under `ripht run` a second signal or 2 s
-  after the first forces the process to exit (CONTRACT.md § signals). A
+  cooperative: a child that never parks (a CPU loop) holds it; a second signal, or the host's stop
+  bound after the first (2 s under `ripht run`), forces the process to exit (CONTRACT.md § signals). A
   deterministic construction (virtual time + controllable ordering) exists for reproducible tests.
 - **Signals.** A non-deterministic `Runtime::run` opens the host's `signals` duplex endpoint when the
   host registers it (`Native\Duplex::tryOpen('signals')`; the test host and hosts without it return
@@ -209,12 +209,14 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     reap does not wait for it, and a fiber under an unrelated context that calls `shielded` on a captured
     context can see that context reaped, and its channels closed, while S still runs. Signals: a signal frame cancels the root, so
     a first or later frame never reaches a running shield, and the grace stays its only bound inside the
-    loop (`tests/shielded_signals.php` case a). The host bounds the process, not the shield: under
-    `ripht run` and the test host one SIGTERM lets a shield finish, but a second signal, or 2 s after the
-    first, forces the process to exit (CONTRACT.md § signals, Forced exit), which ends a running shield with
-    it (measured: two SIGTERMs 100 ms apart end a shield with a 5 s grace 117 ms after the first, with
-    `ripht: SIGTERM, exiting without PHP shutdown`). So under those hosts a shield that runs after a signal
-    finishes only inside that 2 s window. Adding `shielded` to `Ripht\Contract\Context` is **breaking for
+    loop (`tests/shielded_signals.php` case a). The host bounds the process, not the shield (v1.33): a second SIGTERM or
+    SIGINT ends the process at once; the first gives PHP the host's configured stop bound, within which a
+    shield's grace is the only limit (CONTRACT.md § signals, Forced exit). The forced exit ends a running
+    shield with the process (measured: two SIGTERMs 100 ms apart end a shield with a 5 s grace 117 ms after
+    the first, with `ripht: SIGTERM, exiting without PHP shutdown`). The bound is 2 s under `ripht run` and
+    the test host by default, so there a shield that runs after a signal finishes only inside that 2 s
+    window; a host sets its own with `EngineProcess::observe_signals_within` (the test host's
+    `--signals-stop-bound=<ms>`). Adding `shielded` to `Ripht\Contract\Context` is **breaking for
     any other implementer of that interface**, which must add the method.
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is

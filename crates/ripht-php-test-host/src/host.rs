@@ -43,12 +43,16 @@ const SIGNALS: &str = "--signals";
 /// milliseconds before the floor's handler registers it.
 const SIGNALS_SUBSCRIBE_DELAY: &str = "--signals-subscribe-delay=";
 
+/// The flag, `--signals-stop-bound=<ms>`, that implies `--signals` and observes
+/// them with a stop bound of `<ms>` milliseconds instead of the default.
+const SIGNALS_STOP_BOUND: &str = "--signals-stop-bound=";
+
 /// The refusal of either signal flag on Windows.
 #[cfg(windows)]
-const NO_SIGNALS: &str = "--signals and --signals-subscribe-delay need SIGINT and SIGTERM, \
-                          which windows does not deliver";
+const NO_SIGNALS: &str = "--signals, --signals-subscribe-delay and --signals-stop-bound need \
+                          SIGINT and SIGTERM, which windows does not deliver";
 
-const USAGE: &str = "usage: test-host <script.php> [KEY=VALUE ...] [--no-fp-secret] [--signals] [--signals-subscribe-delay=<ms>]";
+const USAGE: &str = "usage: test-host <script.php> [KEY=VALUE ...] [--no-fp-secret] [--signals] [--signals-subscribe-delay=<ms>] [--signals-stop-bound=<ms>]";
 
 /// Enters the engine process before anything else: a process spawned by
 /// `ripht_process_run` is this binary, and it boots as a fork child from inside
@@ -101,7 +105,7 @@ fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
     let mut delay = None;
 
     for argument in std::env::args().skip(2) {
-        if argument == SIGNALS {
+        if argument == SIGNALS || argument.starts_with(SIGNALS_STOP_BOUND) {
             signals = true;
         } else if let Some(parsed) = subscribe_delay(&argument) {
             delay = Some(parsed?);
@@ -136,12 +140,24 @@ fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
 fn subscribe_delay(argument: &str) -> Option<Result<Duration, Box<dyn Error>>> {
     let millis = argument.strip_prefix(SIGNALS_SUBSCRIBE_DELAY)?;
 
-    Some(
-        millis
-            .parse()
-            .map(Duration::from_millis)
-            .map_err(|error| format!("{SIGNALS_SUBSCRIBE_DELAY}{millis}: {error}").into()),
-    )
+    Some(milliseconds(SIGNALS_SUBSCRIBE_DELAY, millis))
+}
+
+/// The stop bound a `--signals-stop-bound=<ms>` argument names, or `None` for any
+/// other argument. Zero parses; the engine process refuses it.
+#[cfg(unix)]
+fn stop_bound(argument: &str) -> Option<Result<Duration, Box<dyn Error>>> {
+    let millis = argument.strip_prefix(SIGNALS_STOP_BOUND)?;
+
+    Some(milliseconds(SIGNALS_STOP_BOUND, millis))
+}
+
+#[cfg(unix)]
+fn milliseconds(flag: &str, millis: &str) -> Result<Duration, Box<dyn Error>> {
+    millis
+        .parse()
+        .map(Duration::from_millis)
+        .map_err(|error| format!("{flag}{millis}: {error}").into())
 }
 
 /// How a run ended: with the script's exit code, or by an observed signal.
@@ -157,13 +173,16 @@ struct Arguments {
     env: Vec<(String, String)>,
     fingerprint_secret: bool,
     signals: bool,
+    #[cfg(unix)]
+    stop_bound: Option<Duration>,
 }
 
 impl Arguments {
     /// Parses `<script> [KEY=VALUE…] [--no-fp-secret] [--signals]
-    /// [--signals-subscribe-delay=<ms>]`. The flags may sit anywhere after the
-    /// script; any other argument without `=` is ignored. The subscribe delay
-    /// implies `--signals`; its value is applied by [`extensions`].
+    /// [--signals-subscribe-delay=<ms>] [--signals-stop-bound=<ms>]`. The flags
+    /// may sit anywhere after the script; any other argument without `=` is
+    /// ignored. The subscribe delay and the stop bound imply `--signals`; the
+    /// delay is applied by [`extensions`].
     fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Self, Box<dyn Error>> {
         let script = arguments.next().ok_or(USAGE)?;
         let mut parsed = Self {
@@ -171,6 +190,8 @@ impl Arguments {
             env: Vec::new(),
             fingerprint_secret: true,
             signals: false,
+            #[cfg(unix)]
+            stop_bound: None,
         };
 
         for argument in arguments {
@@ -180,7 +201,18 @@ impl Arguments {
                 continue;
             }
 
-            if argument == SIGNALS || argument.starts_with(SIGNALS_SUBSCRIBE_DELAY) {
+            #[cfg(unix)]
+            if let Some(bound) = stop_bound(&argument) {
+                parsed.signals = true;
+                parsed.stop_bound = Some(bound?);
+
+                continue;
+            }
+
+            if argument == SIGNALS
+                || argument.starts_with(SIGNALS_SUBSCRIBE_DELAY)
+                || argument.starts_with(SIGNALS_STOP_BOUND)
+            {
                 parsed.signals = true;
 
                 continue;
@@ -220,10 +252,10 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
             .ini_entry("max_execution_time", "0"),
     )?;
     #[cfg(unix)]
-    let signals = if arguments.signals {
-        Some(process.observe_signals()?)
-    } else {
-        None
+    let signals = match (arguments.signals, arguments.stop_bound) {
+        (true, Some(bound)) => Some(process.observe_signals_within(bound)?),
+        (true, None) => Some(process.observe_signals()?),
+        (false, _) => None,
     };
 
     let mut context = ExecutionContext::script(arguments.script);

@@ -7,6 +7,8 @@
 //! Its `echo` endpoint can hold its end open after EOF, which keeps a cancelled
 //! duplex channel draining for the whole drain bound: a second signal ends the
 //! process without waiting on that drain.
+//! `--signals-stop-bound` sets how long a shield parked after the first signal
+//! may run before the exit is forced; the default is 2 s.
 //!
 //! Run serially: `cargo test -p ripht-php-test-host -- --test-threads=1`.
 
@@ -195,4 +197,215 @@ fn self_signal_runs(flag: &str) {
             "{flag} run {run}: onReap did not run; stderr {stderr}"
         );
     }
+}
+
+/// The line the shielded fixture prints once its shield runs.
+const PARKED_LINE: &str = "PARKED";
+
+/// The line the shielded fixture prints when its shield's work ends.
+const UNIT_DONE_LINE: &str = "UNIT_DONE";
+
+/// How a shielded run ended after its first SIGTERM.
+struct Stopped {
+    status: ExitStatus,
+    stderr: String,
+    /// From the first SIGTERM to the exit.
+    elapsed: Duration,
+}
+
+impl Stopped {
+    fn forced(&self) -> bool {
+        self.stderr.contains(FORCED_EXIT_LINE)
+    }
+
+    fn unit_done(&self) -> bool {
+        self.stderr.lines().any(|line| line == UNIT_DONE_LINE)
+    }
+}
+
+/// Runs `signals_shielded_stop.php` with a shield of `shield_ms` under `flag`, sends SIGTERM once
+/// the shield runs, and again after `second` when it is given.
+fn stop_shielded(flag: &str, shield_ms: u64, second: Option<Duration>) -> Stopped {
+    let sources = ripht_php_sources();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_test-host"))
+        .arg(fixture("signals_shielded_stop.php"))
+        .arg(format!(
+            "RIPHT_PHP_SOURCES={}",
+            sources
+                .to_str()
+                .expect("the ripht-php sources path is UTF-8")
+        ))
+        .arg(format!("SHIELD_MS={shield_ms}"))
+        .arg(flag)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn test-host");
+    let stderr = child.stderr.take().expect("stderr pipe");
+    let (parked, readied) = mpsc::channel();
+    let drain = thread::spawn(move || {
+        let mut reader = BufReader::new(stderr);
+        let mut line = String::new();
+        let mut text = String::new();
+
+        while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if line.trim_end() == PARKED_LINE {
+                let _ = parked.send(());
+            }
+
+            text.push_str(&line);
+            line.clear();
+        }
+
+        text
+    });
+
+    if readied.recv_timeout(READY_DEADLINE).is_err() {
+        let _ = child.kill();
+        let status = child.wait().expect("reap test-host");
+
+        panic!(
+            "{flag}: test-host did not park in its shield: {status:?}; stderr {}",
+            drain.join().expect("stderr reader")
+        );
+    }
+
+    send(&child, libc::SIGTERM);
+    let signalled = Instant::now();
+
+    if let Some(second) = second {
+        thread::sleep(second);
+        send(&child, libc::SIGTERM);
+    }
+
+    let status = wait_bounded(&mut child);
+    let elapsed = signalled.elapsed();
+    let stderr = drain.join().expect("stderr reader");
+
+    eprintln!("[stop bound] {flag}, shield {shield_ms} ms, second {second:?}: {elapsed:?}");
+
+    Stopped {
+        status,
+        stderr,
+        elapsed,
+    }
+}
+
+#[test]
+fn a_longer_stop_bound_lets_the_shield_finish() {
+    let stopped = stop_shielded("--signals-stop-bound=4000", 3_000, None);
+
+    assert_eq!(
+        stopped.status.signal(),
+        Some(libc::SIGTERM),
+        "{:?}; stderr {}",
+        stopped.status,
+        stopped.stderr
+    );
+    assert!(
+        !stopped.forced() && stopped.unit_done(),
+        "the shield did not finish inside a 4 s bound: {:?}; stderr {}",
+        stopped.elapsed,
+        stopped.stderr
+    );
+    assert!(
+        stopped.elapsed >= Duration::from_millis(2_000),
+        "the run ended within the 2 s default bound: {:?}",
+        stopped.elapsed
+    );
+}
+
+#[test]
+fn a_shorter_stop_bound_forces_the_exit_at_the_bound() {
+    let stopped = stop_shielded("--signals-stop-bound=500", 1_500, None);
+
+    assert_eq!(
+        stopped.status.signal(),
+        Some(libc::SIGTERM),
+        "{:?}; stderr {}",
+        stopped.status,
+        stopped.stderr
+    );
+    assert!(
+        stopped.forced() && !stopped.unit_done(),
+        "a 0.5 s bound did not force the exit: {:?}; stderr {}",
+        stopped.elapsed,
+        stopped.stderr
+    );
+    assert!(
+        stopped.elapsed >= Duration::from_millis(450)
+            && stopped.elapsed < Duration::from_millis(1_400),
+        "a 0.5 s bound forced the exit after {:?}",
+        stopped.elapsed
+    );
+}
+
+#[test]
+fn a_second_signal_forces_at_once_whatever_the_bound() {
+    let stopped = stop_shielded(
+        "--signals-stop-bound=4000",
+        3_000,
+        Some(Duration::from_millis(200)),
+    );
+
+    assert_eq!(
+        stopped.status.signal(),
+        Some(libc::SIGTERM),
+        "{:?}; stderr {}",
+        stopped.status,
+        stopped.stderr
+    );
+    assert!(
+        stopped.forced() && !stopped.unit_done(),
+        "the second signal did not force the exit: {:?}; stderr {}",
+        stopped.elapsed,
+        stopped.stderr
+    );
+    assert!(
+        stopped.elapsed < Duration::from_millis(1_200),
+        "the second signal, 200 ms after the first, forced the exit only after {:?}",
+        stopped.elapsed
+    );
+}
+
+#[test]
+fn the_default_stop_bound_is_two_seconds() {
+    let stopped = stop_shielded("--signals", 3_000, None);
+
+    assert!(
+        stopped.forced() && !stopped.unit_done(),
+        "the default bound let a 3 s shield finish: {:?}; stderr {}",
+        stopped.elapsed,
+        stopped.stderr
+    );
+    assert!(
+        stopped.elapsed >= Duration::from_millis(1_900)
+            && stopped.elapsed < Duration::from_millis(2_900),
+        "the default bound forced the exit after {:?}",
+        stopped.elapsed
+    );
+}
+
+#[test]
+fn a_zero_stop_bound_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_test-host"))
+        .arg(fixture("signals_shielded_stop.php"))
+        .arg("--signals-stop-bound=0")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run test-host");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{:?}; stderr {stderr}",
+        output.status
+    );
+    assert!(stderr.contains("stop bound"), "{stderr}");
+    assert!(
+        !stderr.contains(PARKED_LINE),
+        "a refused bound still ran the script: {stderr}"
+    );
 }

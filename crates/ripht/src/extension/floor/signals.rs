@@ -7,7 +7,7 @@
 //!
 //! ```text
 //! kill -> on_signal -> self-pipe -> watcher
-//!         watcher, first signal, a "signals" subscriber   frame it, start the bound
+//!         watcher, first signal, a "signals" subscriber   frame it, start the stop bound
 //!         watcher, first signal, no subscriber            forced exit
 //!         watcher, second signal or the bound expired     forced exit
 //! main  -> SignalWatch::settle                            the signal, if one arrived
@@ -52,9 +52,6 @@ use crate::extension::descriptor::{
 };
 use crate::extension::error::ExtensionError;
 use crate::extension::set::{EngineExtension, ExtensionRegistry};
-
-/// How long PHP has to end its run after the first signal was framed to it.
-const COOPERATIVE_BOUND: Duration = Duration::from_secs(2);
 
 /// How long the forced exit tries for the reactor lock before it moves on.
 const RESET_WAIT: Duration = Duration::from_millis(100);
@@ -397,11 +394,12 @@ pub(crate) enum ObserveError {
     Setup(io::Error),
 }
 
-/// Installs the handler for SIGINT and SIGTERM and starts the watcher.
+/// Installs the handler for SIGINT and SIGTERM and starts the watcher, which
+/// gives PHP `stop_bound` to end its run after the first signal is framed.
 ///
 /// The self-pipe and the watcher exist before either handler is installed, so
 /// no delivery is ever written to a pipe nobody reads.
-pub(crate) fn observe() -> Result<SignalWatch, ObserveError> {
+pub(crate) fn observe(stop_bound: Duration) -> Result<SignalWatch, ObserveError> {
     if OBSERVED.swap(true, Ordering::AcqRel) {
         return Err(ObserveError::AlreadyObserved);
     }
@@ -416,7 +414,7 @@ pub(crate) fn observe() -> Result<SignalWatch, ObserveError> {
 
     thread::Builder::new()
         .name("ripht-signals".to_string())
-        .spawn(move || watch(&read))
+        .spawn(move || watch(&read, stop_bound))
         .map_err(ObserveError::Setup)?;
     WATCHING.store(true, Ordering::Release);
 
@@ -427,9 +425,9 @@ pub(crate) fn observe() -> Result<SignalWatch, ObserveError> {
     Ok(SignalWatch { _private: () })
 }
 
-/// The watcher: reads signal bytes and bound expiry, and acts on each
-/// transition. A forced exit ends the process from here.
-fn watch(pipe: &OwnedFd) {
+/// The watcher: reads signal bytes and the expiry of `stop_bound`, and acts on
+/// each transition. A forced exit ends the process from here.
+fn watch(pipe: &OwnedFd, stop_bound: Duration) {
     let mut deadline: Option<Instant> = None;
     let mut bytes = [0_u8; 16];
 
@@ -465,7 +463,7 @@ fn watch(pipe: &OwnedFd) {
             if act(transition(|state| {
                 on_event(state, Event::Signal { subscribed })
             })) {
-                deadline = Some(Instant::now() + COOPERATIVE_BOUND);
+                deadline = Instant::now().checked_add(stop_bound);
             }
         }
     }
@@ -664,7 +662,7 @@ fn subscribers() -> MutexGuard<'static, Vec<Subscriber>> {
 ///
 /// While PHP runs, the first signal is framed to every `"signals"` subscriber;
 /// with none, or on a second signal, or when PHP has not ended its run within
-/// two seconds, the process exits by the signal at once. When the run ends,
+/// the host's stop bound, the process exits by the signal at once. When the run ends,
 /// [`settle`](Self::settle) says whether a signal arrived: if one did, the
 /// process's exit is the signal's whatever PHP returned, and `main` ends it with
 /// [`exit_by_signal`] after its engine process dropped.
