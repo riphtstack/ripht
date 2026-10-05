@@ -33,6 +33,9 @@ use Ripht\Unwind;
  * clock explicitly ({@see \Ripht\Duplex::holdTime}) may keep the loop waiting without input;
  * the fibers parked on it then resume with a `ReactorFault`. The real clock ignores it.
  *
+ * `wallFromNs` is the nanoseconds the deterministic wall clock had already run at start;
+ * `Scheduler::wallNs()` reads the virtual clock plus it, and refuses on a real runtime.
+ *
  * `onScopeDerived`, `onTeardownFault`, and the declared `apps` belong to the Runtime,
  * not to any capability bag, and are threaded onto the root context and inherited down
  * the whole tree. `onScopeDerived` is the derivation hook fired whenever a scope carries
@@ -60,7 +63,11 @@ final class Runtime implements RuntimeContract
         private readonly ?Apps $apps = null,
         private readonly ?Idle $idle = null,
         private readonly float $heldClockLimit = 10.0,
+        private readonly int $wallFromNs = 0,
     ) {
+        if ($wallFromNs < 0) {
+            throw ClockRefused::wallFrom($wallFromNs);
+        }
         $ns = $heldClockLimit * 1_000_000_000;
         if (!($ns >= 1.0 && $ns < (float) PHP_INT_MAX)) {
             throw ClockRefused::heldLimit($heldClockLimit);
@@ -70,12 +77,15 @@ final class Runtime implements RuntimeContract
     /**
      * The virtual-clock Runtime for reproducible tests.
      *
+     * `$wallFromNs` is how many nanoseconds the virtual wall clock had already run when the
+     * runtime starts: {@see Scheduler::wallNs()} reads the virtual clock plus it.
+     *
      * @throws ClockRefused when `$heldClockLimit` is not a positive, finite duration of at
-     *         least one nanosecond
+     *         least one nanosecond, or `$wallFromNs` is negative
      */
-    public static function deterministic(float $heldClockLimit = 10.0): self
+    public static function deterministic(float $heldClockLimit = 10.0, int $wallFromNs = 0): self
     {
-        return new self(true, heldClockLimit: $heldClockLimit);
+        return new self(true, heldClockLimit: $heldClockLimit, wallFromNs: $wallFromNs);
     }
 
     public function run(callable $main): mixed
@@ -101,6 +111,7 @@ final class Runtime implements RuntimeContract
         $scheduler = new Scheduler(
             $this->deterministic,
             heldClockLimitNs: (int) ($this->heldClockLimit * 1_000_000_000),
+            wallFromNs: $this->wallFromNs,
         );
         $root = new Context(
             $scheduler,

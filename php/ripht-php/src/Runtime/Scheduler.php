@@ -143,11 +143,14 @@ final class Scheduler
      * @param int $heldClockLimitNs how long, in real nanoseconds, an explicitly held handle
      *        may keep the deterministic clock waiting without input before the fibers parked
      *        on it resume with a `ReactorFault`
+     * @param int $wallFromNs the nanoseconds the virtual wall clock had already run when this
+     *        deterministic scheduler started; read through {@see wallNs}
      */
     public function __construct(
         private readonly bool $deterministic = false,
         ?Reactor $reactor = null,
         private readonly int $heldClockLimitNs = 10_000_000_000,
+        private readonly int $wallFromNs = 0,
     ) {
         $this->reactor = $reactor ?? new Reactor();
         $this->contexts = new \SplObjectStorage();
@@ -312,6 +315,24 @@ final class Scheduler
     public function now(): int
     {
         return $this->deterministic ? $this->virtualNs : Clock::nowNs();
+    }
+
+    /**
+     * Nanoseconds the virtual wall clock has run: `now()` plus the epoch the runtime started at.
+     *
+     * @throws ClockRefused on a real-time scheduler, whose wall clock is the system's, and when
+     *         the sum would exceed `PHP_INT_MAX` (it is refused, never promoted to a float)
+     */
+    public function wallNs(): int
+    {
+        if (!$this->deterministic) {
+            throw ClockRefused::realWall();
+        }
+        if ($this->virtualNs > PHP_INT_MAX - $this->wallFromNs) {
+            throw ClockRefused::wallOverflow($this->virtualNs, $this->wallFromNs);
+        }
+
+        return $this->virtualNs + $this->wallFromNs;
     }
 
     /**

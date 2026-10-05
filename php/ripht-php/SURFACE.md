@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.29
+# ripht-php SURFACE contract — v1.30
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -87,10 +87,11 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   under § Cross-process execution and § Config; `$registry` is the process-crossing allowlist for `runProcess`
   (core input, seeded to the root Context, inherited immutable);~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files)
 - `Runtime(bool $deterministic = false, ?\Closure $onScopeDerived = null, ?\Closure $onTeardownFault = null,
-  ?Apps $apps = null, ?Idle $idle = null, float $heldClockLimit = 10.0)` — `$idle` installs the scheduler
+  ?Apps $apps = null, ?Idle $idle = null, float $heldClockLimit = 10.0, int $wallFromNs = 0)` — `$idle` installs the scheduler
   idle notification (below). `$heldClockLimit` (v1.23) is the real-seconds limit on an explicit duplex
   clock hold (§ Std streams · Duplex, `holdTime`); a value that is not positive and finite throws
-  `Ripht\Runtime\ClockRefused`.
+  `Ripht\Runtime\ClockRefused`. `$wallFromNs` (v1.30) is the nanoseconds the deterministic wall clock
+  had already run at start (§ Testing); a negative value throws `ClockRefused`.
   `$apps` declares the boot files this Runtime can run (§ Apps and boot files): the
   root boots `main`, and `runProcess` crosses into any declared app by name; it is seeded to the root
   Context and inherited immutable. `$onScopeDerived` is the consumer's
@@ -766,11 +767,20 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 
 Testing needs no framework: the seams production uses ARE the test surface.
 
-- **Deterministic runtime.** `Runtime::deterministic(float $heldClockLimit = 10.0)` (or
+- **Deterministic runtime.** `Runtime::deterministic(float $heldClockLimit = 10.0, int $wallFromNs = 0)` (or
   `new Runtime(deterministic: true, …)`) runs a virtual clock advanced to the next timer, so ordering and
   timing reproduce (a parked duplex holds it unless released, `Duplex::holdTime`); `Scheduler::isDeterministic()`
   reports the mode. It runs `runProcess` in-process (§ Cross-process execution) and closes `Net::connect`
   (§ Transparent primitives).
+- **Virtual wall epoch** (v1.30). `Scheduler::wallNs(): int` is `now() + $wallFromNs`: the nanoseconds the
+  virtual wall clock has run, starting at the epoch the runtime was built with (`Runtime::deterministic(wallFromNs:
+  N)`, default 0) and moving only with virtual time. A consumer reads `Scheduler::current()->wallNs()`
+  where it would read the system's wall clock. It throws `ClockRefused` on a real-time scheduler, whose wall
+  clock is the system's, and when `now() + $wallFromNs` would exceed `PHP_INT_MAX` (refused, never promoted to
+  a float; `now() == PHP_INT_MAX - $wallFromNs` is still read). `Runtime::deterministic()` and the `Runtime`
+  constructor refuse a negative `$wallFromNs` with `ClockRefused`, as they refuse a bad `$heldClockLimit`.
+  A deterministic in-process crossing runs on the same scheduler, so the far unit
+  reads the same epoch and the same instant as its caller; nothing is carried.
 - **Fakes through the carrier.** Build the `Env` with the fake in place and hand it to a scope with
   `withCarried($fakeEnv)` (~~or a test `Comproot` over a test `configSnapshot`~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files) — or a
   test boot file whose env reads a test config slice); the unit resolves it at dispatch exactly as in
