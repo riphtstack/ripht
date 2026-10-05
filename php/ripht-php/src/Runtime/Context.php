@@ -13,6 +13,7 @@ use Ripht\Contract\Context as ContextContract;
 use Ripht\Contract\Projectable;
 use Ripht\Contract\Runnable;
 use Ripht\Contract\ScopeCarrier;
+use Ripht\Local\Unbound;
 use Ripht\Native\Forking;
 use Ripht\Native\ReactorFault;
 use Ripht\Outcome\Cancelled;
@@ -72,6 +73,27 @@ final class Context implements ContextContract
 
     /** Reaped once: guards the cascade against a double fire on any node. */
     private bool $reaped = false;
+
+    /**
+     * Set on the node {@see shielded} creates: the cancel and cause walks
+     * ({@see cancelled}, {@see effectiveCancelCause}) stop here, so no cancel above it
+     * reaches its subtree.
+     */
+    private bool $shield = false;
+
+    /**
+     * Whether this node's deadline is a shield's grace (its own, or one inherited
+     * unchanged from the shield above it), so that its expiry reads as `Grace`.
+     */
+    private bool $graceBound = false;
+
+    /**
+     * The channels this scope made that are still referenced elsewhere; {@see reap} closes
+     * them. Weak keys, so a dropped channel leaves no entry. Created on the first `channel()`.
+     *
+     * @var ?\WeakMap<\Ripht\Runtime\Channel<mixed>, true>
+     */
+    private ?\WeakMap $channels = null;
 
     /** The opaque value carried on THIS scope; the consumer owns its type. */
     private mixed $carried = null;
@@ -142,9 +164,11 @@ final class Context implements ContextContract
             'cancelled' => $this->cancelled,
             'cancelCause' => $this->cancelCause,
             'reaped' => $this->reaped,
+            'shield' => $this->shield,
             'scopeChildren' => count($this->scopeChildren),
             'liveChildren' => $this->liveChildren,
             'reapHooks' => count($this->reapHooks),
+            'channels' => $this->channels === null ? 0 : count($this->channels),
             'onScopeDerived' => $this->onScopeDerived !== null,
             'onTeardownFault' => $this->onTeardownFault !== null,
             'progress' => $this->progress !== null,
@@ -242,15 +266,93 @@ final class Context implements ContextContract
     {
         $at = $this->scheduler->now() + (int) (max(0.0, $seconds) * 1_000_000_000);
         $min = $this->deadlineAt === null ? $at : min($this->deadlineAt, $at);
-
-        return $this->adoptScope(new self(
+        $node = new self(
             $this->scheduler,
             $this,
             $min,
             $this->onScopeDerived,
             $this->onTeardownFault,
             $this->apps,
-        ));
+        );
+        $node->graceBound = $this->graceBound && $min === $this->deadlineAt;
+
+        return $this->adoptScope($node);
+    }
+
+    public function shielded(callable $work, float $grace): mixed
+    {
+        $ns = $grace * 1_000_000_000;
+        if (!($ns >= 1.0 && $ns < (float) PHP_INT_MAX)) {
+            throw ClockRefused::grace($grace);
+        }
+        $inherit = Scheduler::currentBindings() ?? throw Unbound::noFiberFor('Context::shielded');
+        $caller = \Fiber::getCurrent() ?? throw Unbound::noFiberFor('Context::shielded');
+
+        $now = $this->scheduler->now();
+        $at = $now > PHP_INT_MAX - (int) $ns ? PHP_INT_MAX : $now + (int) $ns;
+        $enclosing = $this->enclosingShieldDeadline();
+        $shield = new self(
+            $this->scheduler,
+            $this,
+            $enclosing === null ? $at : min($enclosing, $at),
+            $this->onScopeDerived,
+            $this->onTeardownFault,
+            $this->apps,
+        );
+        $shield->shield = true;
+        $shield->graceBound = true;
+
+        $fiber = $this->scheduler->fiber(function () use ($work, $shield, $caller): void {
+            $thrown = null;
+            $completion = $this->runFramed(static function (self $context) use ($work, &$thrown): mixed {
+                try {
+                    return $work($context);
+                } catch (\Throwable $error) {
+                    if (!$error instanceof Unwind) {
+                        $thrown = $error;
+                    }
+
+                    throw $error;
+                }
+            }, $shield);
+            $this->scheduler->enqueue($caller, $this->shieldOutcome($shield, $completion, $thrown));
+        }, $inherit);
+        $this->scheduler->enqueue($fiber);
+
+        $settled = \Fiber::suspend();
+        if ($settled instanceof Completed) {
+            return $settled->value;
+        }
+
+        throw $settled instanceof \Throwable ? $settled : new SchedulerFault('shield_unsettled');
+    }
+
+    /**
+     * What {@see shielded} hands its caller once the unit's frame settled: the `Completed`, or
+     * `CancelSignal(Grace)` when the grace ran out first (also while the frame awaited the unit's
+     * children), or the object the unit threw. A frame that settles without a throw from the
+     * unit and without completing never ran it: the shield's deadline had already passed.
+     */
+    private function shieldOutcome(self $shield, Completion $completion, ?\Throwable $thrown): Completed|\Throwable
+    {
+        $graceOver = $this->scheduler->now() >= ($shield->deadlineAt ?? PHP_INT_MAX);
+        if ($completion instanceof Completed) {
+            return $graceOver ? new CancelSignal(CancelCause::Grace) : $completion;
+        }
+
+        return $thrown ?? new CancelSignal(CancelCause::Grace);
+    }
+
+    /** The deadline of the nearest shield at or above this node, or null outside every shield. */
+    private function enclosingShieldDeadline(): ?int
+    {
+        for ($node = $this; $node !== null; $node = $node->parent) {
+            if ($node->shield) {
+                return $node->deadlineAt;
+            }
+        }
+
+        return null;
     }
 
     /**
@@ -276,7 +378,7 @@ final class Context implements ContextContract
      */
     private function newChild(): self
     {
-        return new self(
+        $child = new self(
             $this->scheduler,
             $this,
             $this->deadlineAt,
@@ -284,6 +386,9 @@ final class Context implements ContextContract
             $this->onTeardownFault,
             $this->apps,
         );
+        $child->graceBound = $this->graceBound;
+
+        return $child;
     }
 
     public function cancel(): void
@@ -311,6 +416,9 @@ final class Context implements ContextContract
         if ($this->deadlineAt !== null && $this->scheduler->now() >= $this->deadlineAt) {
             return true;
         }
+        if ($this->shield) {
+            return false;
+        }
 
         return $this->parent?->cancelled() ?? false;
     }
@@ -325,17 +433,21 @@ final class Context implements ContextContract
 
     /**
      * WHY this context is cancelled, resolved from the nearest cancelled/deadlined
-     * point in the chain. A deadline (own or inherited) reads as `Deadline`; an
-     * ancestor's explicit cancel reads as `ParentCancel` for a descendant; a
-     * `SiblingFault` teardown keeps its cause down the subtree.
+     * point in the chain. A deadline (own or inherited) reads as `Deadline`, or as
+     * `Grace` when it is a shield's grace; an ancestor's explicit cancel reads as
+     * `ParentCancel` for a descendant; a `SiblingFault` teardown keeps its cause down
+     * the subtree. The walk stops at a shield, as {@see cancelled} does.
      */
     public function effectiveCancelCause(): ?CancelCause
     {
         if ($this->deadlineAt !== null && $this->scheduler->now() >= $this->deadlineAt) {
-            return CancelCause::Deadline;
+            return $this->graceBound ? CancelCause::Grace : CancelCause::Deadline;
         }
         if ($this->cancelled) {
             return $this->cancelCause ?? CancelCause::Explicit;
+        }
+        if ($this->shield) {
+            return null;
         }
 
         $inherited = $this->parent?->effectiveCancelCause();
@@ -492,7 +604,11 @@ final class Context implements ContextContract
     /** @return Channel<mixed> */
     public function channel(int $capacity): Channel
     {
-        return new namespace\Channel($this->scheduler, max(0, $capacity));
+        $channel = new namespace\Channel($this->scheduler, max(0, $capacity));
+        $this->channels ??= new \WeakMap();
+        $this->channels[$channel] = true;
+
+        return $channel;
     }
 
     /** @param Channel<mixed> ...$channels */
@@ -780,6 +896,8 @@ final class Context implements ContextContract
      * A work whose context was already cancelled before it started never runs. On
      * every non-success exit the work's own subtree is cancelled then awaited, so a
      * throwing work leaves no live child. `onReap` runs on all four paths.
+     *
+     * @param-immediately-invoked-callable $work
      */
     private function runFramed(callable $work, self $child): Completion
     {
@@ -907,6 +1025,17 @@ final class Context implements ContextContract
             }
         }
         $this->reapHooks = [];
+
+        /**
+         * After the hooks, which may still flush through a channel. A close resumes each parked
+         * peer through the scheduler's ready queue, so it is safe outside a fiber too.
+         */
+        if ($this->channels !== null) {
+            foreach ($this->channels as $channel => $_) {
+                $channel->close();
+            }
+            $this->channels = null;
+        }
     }
 
     /**

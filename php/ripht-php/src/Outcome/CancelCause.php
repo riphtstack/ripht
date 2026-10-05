@@ -9,7 +9,8 @@ namespace Ripht\Outcome;
  * `SiblingFault` (fault-in-parallel cancelled live siblings) is the one a
  * consumer's supervision trace especially needs to surface. `Interrupt` and
  * `Terminate` cancel the root when the host observes SIGINT or SIGTERM; like
- * `SiblingFault` they keep their name down the whole subtree.
+ * `SiblingFault` they keep their name down the whole subtree. `Grace` is a
+ * shield's grace running out, the only cancel a shielded unit can see from outside it.
  */
 enum CancelCause
 {
@@ -25,4 +26,6 @@ enum CancelCause
     case Interrupt;
     /** The process received SIGTERM and the host delivered it to the scheduler. */
     case Terminate;
+    /** A shield's grace ran out (`Context::shielded`); a cancel above the shield never reads as this. */
+    case Grace;
 }

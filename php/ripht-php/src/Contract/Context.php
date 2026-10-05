@@ -67,7 +67,7 @@ interface Context
      * A cooperative cancellation point for work that never parks (a CPU loop, a long parse):
      * when this context (or an ancestor) is cancelled, throw the same `CancelSignal` a park
      * would deliver, carrying the exact cause (`Deadline`, `Explicit`, `ParentCancel`,
-     * `Interrupt`, `Terminate`, or `SiblingFault`). Otherwise return at once.
+     * `Interrupt`, `Terminate`, `SiblingFault`, or `Grace` under a shield). Otherwise return at once.
      *
      * @throws \Ripht\Runtime\CancelSignal
      */
@@ -90,6 +90,34 @@ interface Context
      * @throws \Ripht\Runtime\CancelSignal
      */
     public function awaitCancel(): never;
+
+    /**
+     * Run `$work` to completion even when this context is cancelled, bounded by `$grace`
+     * seconds alone: a teardown that must finish (a flush, a rollback, a goodbye frame)
+     * from a unit that is already cancelled, or from its `onReap` hook.
+     *
+     * `$work` runs as a framed child under a shield node that keeps its parent link, so
+     * `carried()`, the declared apps and the tree's hooks resolve as for any child, but no
+     * cancel or deadline above the shield reaches it or anything spawned under it. Its
+     * deadline is `$grace` from now, capped by an enclosing shield's. When the grace runs
+     * out the whole subtree is cancelled with `CancelCause::Grace` and this throws
+     * `CancelSignal(Grace)`, also when the work returned and the grace ran out while its
+     * children were awaited; otherwise it returns the work's value, or rethrows what the
+     * work threw, once every child the work spawned has finished. The calling fiber parks
+     * meanwhile, and nothing but the work's end releases it. Call it from a fiber running
+     * under this context or a descendant: this context's reap does not wait for the shield.
+     *
+     * @template R
+     *
+     * @param callable(Context): R $work
+     * @return R
+     *
+     * @throws \Ripht\Runtime\CancelSignal when the grace runs out
+     * @throws \Ripht\Runtime\ClockRefused when `$grace` is not a positive, finite duration of at least 1 ns
+     * @throws \Ripht\Local\Unbound outside a fiber the Ripht scheduler runs (before or after `run`,
+     *         in a user-created `\Fiber`, in the root's teardown)
+     */
+    public function shielded(callable $work, float $grace): mixed;
 
     /** Seconds until the tightest deadline, or INF. */
     public function remaining(): float;
@@ -166,10 +194,11 @@ interface Context
     public function observed(): bool;
 
     /**
-     * Create a bounded channel GOVERNED by this context — cancelling the context
-     * releases every fiber parked on send/receive (the cancellation-awareness has
-     * a defined owner: bind a connection's channel to the connection scope, an SSE
-     * stream's to the request scope).
+     * Create a bounded channel owned by this context. A channel belongs to the context
+     * that made it and is closed when that context ends; a fiber parked on it is released
+     * by that close or by its own context's cancel. The close runs after this context's
+     * `onReap` hooks. Make it on the scope that should own its lifetime (a connection's
+     * channel on the connection scope, an SSE stream's on the request scope).
      *
      * @return Channel<mixed>
      */

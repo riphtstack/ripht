@@ -30,7 +30,7 @@ trait Shared
      */
     public static function current(): ?self
     {
-        $bound = (Scheduler::currentBindings() ?? throw Unbound::noFiber())->shared[self::class] ?? null;
+        $bound = (Scheduler::currentBindings() ?? throw Unbound::noFiberFor('Local\\Shared::current'))->shared[self::class] ?? null;
 
         return $bound instanceof self ? $bound : null;
     }
@@ -47,7 +47,7 @@ trait Shared
      */
     public static function unbound(\Closure $body): mixed
     {
-        $bindings = Scheduler::currentBindings() ?? throw Unbound::noFiber();
+        $bindings = Scheduler::currentBindings() ?? throw Unbound::noFiberFor('Local\\Shared::unbound');
         $previous = $bindings->shared[self::class] ?? null;
         unset($bindings->shared[self::class]);
         try {
@@ -72,7 +72,7 @@ trait Shared
      */
     public function bound(\Closure $body): mixed
     {
-        $bindings = Scheduler::currentBindings() ?? throw Unbound::noFiber();
+        $bindings = Scheduler::currentBindings() ?? throw Unbound::noFiberFor('Local\\Shared::bound');
         $previous = $bindings->shared[self::class] ?? null;
         $bindings->shared[self::class] = $this;
         try {

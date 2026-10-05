@@ -10,10 +10,10 @@ declare(strict_types=1);
  * gate is always the whole suite.
  *
  * Every `tests/*.php` except this runner is a stage, discovered by glob and run in name
- * order. Stages run under the real host (`bin/ripht run`) except the nine that need the
+ * order. Stages run under the real host (`bin/ripht run`) except the ten that need the
  * test host: `duplex`, `duplex_finish`, `duplex_flush`, `duplex_virtual_time` and
- * `endpoint_registry` open its `echo` endpoint, `hold` injects signal frames through its own watch, `offload` calls its offload jobs, `signals` needs a host with no
- * `signals` endpoint, and `fingerprint_fail_closed` needs a host started without a
+ * `endpoint_registry` open its `echo` endpoint, `hold` injects signal frames through its own watch, `offload` calls its offload jobs, `signals` and
+ * `shielded_signals` need a host with no `signals` endpoint, and `fingerprint_fail_closed` needs a host started without a
  * fingerprint secret.
  * `console_endpoint` reads the console session fixture from
  * `RIPHT_CONSOLE_SESSION_CONFIG`. `std_streaming` drives the host's std streams directly
@@ -67,6 +67,7 @@ $specialStages = [
     'hold_children' => Stage::report('tests/hold_children.php', timeoutSeconds: 30),
     'offload' => Stage::report('tests/offload.php', Host::TestHost),
     'signals' => Stage::report('tests/signals.php', Host::TestHost),
+    'shielded_signals' => Stage::report('tests/shielded_signals.php', Host::TestHost),
     'std_streaming' => Stage::stdStreaming('tests/std_streaming.php'),
     'console_endpoint' => Stage::report('tests/console_endpoint.php', env: ['RIPHT_CONSOLE_SESSION_CONFIG' => $fixture]),
 ];

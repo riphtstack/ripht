@@ -5,13 +5,15 @@ declare(strict_types=1);
 namespace Ripht\Local;
 
 /**
- * A fiber-local read or binding outside a fiber the Ripht scheduler runs: before
- * `Runtime::run`, in a loop callback, or in a user-created `\Fiber`.
+ * An operation that needs a fiber the Ripht scheduler runs, called outside one: before
+ * `Runtime::run`, in a loop callback, in the root's teardown, or in a user-created `\Fiber`.
+ * Fiber-local storage and `Context::shielded` refuse this way.
  */
 final class Unbound extends \LogicException
 {
-    public static function noFiber(): self
+    /** @param string $operation what was called, named for the message (`Context::shielded`) */
+    public static function noFiberFor(string $operation): self
     {
-        return new self('fiber-local storage is only reachable inside a fiber the Ripht scheduler runs');
+        return new self("{$operation} runs only inside a fiber the Ripht scheduler runs");
     }
 }

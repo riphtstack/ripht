@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.31
+# ripht-php SURFACE contract — v1.32
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -130,10 +130,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
   - `checkpoint(): void` (v1.26, following v1.25) — a cooperative cancellation point for work that never parks (a CPU loop):
     returns at once on a live context; on a cancelled one throws the `CancelSignal` a park would
     deliver, with the exact cause (`Deadline`, `Explicit`, `ParentCancel`, `Interrupt`, `Terminate`,
-    `SiblingFault`) and no detail. Inside a framed work it settles that work `Cancelled` with the cause.
+    `SiblingFault`, and `Grace` (v1.32) under a shield) and no detail. Inside a framed work it settles that work `Cancelled` with the cause.
   - `awaitCancel(): never` (v1.29) — the explicit daemon hold: park the calling fiber until this context is
     cancelled, then throw the `CancelSignal` that cancel carries (`Explicit`, `ParentCancel`, `Deadline`,
-    `Interrupt`, `Terminate`, `SiblingFault`; it extends `\Error`, so `catch (\Exception)` never swallows
+    `Interrupt`, `Terminate`, `SiblingFault`, `Grace` (v1.32); it extends `\Error`, so `catch (\Exception)` never swallows
     it, and inside a framed work it settles `Cancelled`). Its wake sources are exactly four: a cancel of this
     context or of an ancestor, a deadline on either, a cancel or deadline of the context the holding fiber runs
     under (a hold on the root by a fiber under `withDeadline` ends at that deadline), and a signal frame from the
@@ -181,6 +181,41 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     Throws `LogicException` outside a
     scheduled fiber.
     The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
+  - `shielded(callable(Context): R $work, float $grace): R` (v1.32) — run `$work` to completion even when
+    this context is cancelled, bounded by `$grace` seconds alone: the teardown that must finish (a flush, a
+    rollback, a goodbye frame) from a unit that is already cancelled, or from its `onReap` hook. `$work` runs
+    as a framed child of a shield node S, handed S. S keeps its parent link, so `carried()`, the declared
+    apps, `onScopeDerived` and `onTeardownFault` resolve as for any child, but the cancel walk stops at S:
+    `cancelled()`, `checkpoint()` and the cause a park reads never look past it, so no cancel above S, of any
+    cause, reaches the unit. S's deadline is `$grace` from now and ignores every deadline above it, except
+    that a shield nested inside another is capped by the enclosing shield's deadline. It is an ordinary
+    context deadline: the loop wakes on it like any other, with no polling. Everything the unit spawns
+    (`spawn`, `parallel`, `child`, `withDeadline`) hangs under S, so it inherits the shield and its deadline
+    is the tightest along the chain. When the grace runs out, S's whole subtree is cancelled with
+    `CancelCause::Grace`, and once the unit's frame has settled, `shielded` throws `CancelSignal(Grace)`:
+    also when the unit returned and the grace ran out while the frame awaited its children, and when the
+    unit caught the cancel and returned, and when the unit returns after its grace without ever parking (a
+    CPU-bound unit on the real clock; the deterministic clock does not move during CPU work). Otherwise it returns the unit's value (an `Unwind` thrown by the
+    unit returns its value, as in any frame) or rethrows the object the unit threw. Either way it returns only after the frame awaited every child
+    the unit spawned. The calling fiber parks meanwhile, and nothing but the unit's end releases it: a cancel
+    of the caller's own context does not. A `withDeadline` inside S tighter than the grace reads as
+    `Deadline`; a looser one is capped to the grace and reads as `Grace`, as do S's own deadline and a nested
+    shield's capped one. `$grace` must be a positive, finite
+    duration of at least 1 ns, else `Ripht\Runtime\ClockRefused`. Outside a fiber the scheduler runs
+    (before or after `run`, in a user-created `\Fiber`, in the root's teardown after the loop drained) it
+    throws `Ripht\Local\Unbound` (`Unbound::noFiberFor('Context::shielded')`) and never re-enters the loop.
+    Call it from a fiber running under this context or one of its descendants (its unit, the unit's
+    children, or this context's own `onReap` hooks): S is not tracked by this context, so this context's
+    reap does not wait for it, and a fiber under an unrelated context that calls `shielded` on a captured
+    context can see that context reaped, and its channels closed, while S still runs. Signals: a signal frame cancels the root, so
+    a first or later frame never reaches a running shield, and the grace stays its only bound inside the
+    loop (`tests/shielded_signals.php` case a). The host bounds the process, not the shield: under
+    `ripht run` and the test host one SIGTERM lets a shield finish, but a second signal, or 2 s after the
+    first, forces the process to exit (CONTRACT.md § signals, Forced exit), which ends a running shield with
+    it (measured: two SIGTERMs 100 ms apart end a shield with a 5 s grace 117 ms after the first, with
+    `ripht: SIGTERM, exiting without PHP shutdown`). So under those hosts a shield that runs after a signal
+    finishes only inside that 2 s window. Adding `shielded` to `Ripht\Contract\Context` is **breaking for
+    any other implementer of that interface**, which must add the method.
   - `onReap(callable): void` — LIFO, un-skippable, receives the raw `Completion`. Every hook is
     always attempted and a throwing hook is NEVER rethrown (teardown must complete); its throwable is
     RECORDED to the Runtime's `onTeardownFault` sink. Recording is observability only — it never alters
@@ -256,7 +291,7 @@ dispatch edge. A fiber-local holding config gives up all three for ambient reads
     throws, including a `CancelSignal` from any cancel cause and an `Unwind`; nested calls shadow.
   - `static unbound(\Closure(): R $body): R` — run `$body` with nothing of this class bound, restoring
     the previous binding after, also on a throw.
-  - All three throw `Local\Unbound` (`Unbound::noFiber()`) outside a fiber the scheduler runs; there is
+  - All three throw `Local\Unbound` (`Unbound::noFiberFor()`, naming the call) outside a fiber the scheduler runs; there is
     no fallback value.
   - A subclass that uses the trait again starts its own key: with a base and such a subclass both
     bound, the base's `current()` returns the base binding and the subclass's returns its own.
@@ -284,7 +319,7 @@ dispatch edge. A fiber-local holding config gives up all three for ambient reads
 - **Outside a scheduled fiber every call refuses.** Before `run`, in `bootScope`, in loop callbacks
   (`onSignal`, `onCancel`), in `reapAsRoot`, in a user-created `\Fiber`, in a foreign event loop's fiber
   (`Interop\Revolt`), and in PHP's destructor fiber: `current()`, `bound()` and `unbound()` throw
-  `Local\Unbound` (`Unbound::noFiber()`).
+  `Local\Unbound` (`Unbound::noFiberFor()`, naming the call).
 - **Lifetime.** A fiber's record is released when its body ends — by return, throw, or destruction while
   suspended — so a finished fiber that stays referenced holds none of its values.
 - **Nothing crosses a process.** `runProcess` and `parallelProcess` hand the far unit no fiber-local
@@ -411,9 +446,12 @@ The four variants (match with `instanceof` for variant-specific extras):
 - `Completed(mixed $value)` — success (T). Even a consumer's `Err` returned by the work arrives as
   `Completed($errValue)` — ripht-php doesn't know `Err`; the consumer inspects the value.
 - `Cancelled(CancelCause $cause, ?string $detail)` — supervisor stopped it. `CancelCause` =
-  `Deadline | ParentCancel | SiblingFault | Explicit | Interrupt | Terminate` (the scheduler knows
+  `Deadline | ParentCancel | SiblingFault | Explicit | Interrupt | Terminate | Grace` (the scheduler knows
   why; `Interrupt`/`Terminate` are a SIGINT/SIGTERM delivered through the `signals` endpoint, and
-  cross a fork by name like the rest).
+  cross a fork by name like the rest). `Grace` (v1.32) is a shield's grace running out
+  (`Context::shielded`). **Breaking for exhaustive matches:** a consumer that matches `CancelCause`
+  exhaustively (a `match` with no `default`) must add the `Grace` case, or that match throws
+  `\UnhandledMatchError` the first time a grace runs out.
 - `Threw(string $class, string $message, array{crossed_process?, contract_violation?} $provenance, …,
   list<array{file, line, function}> $frames = [])` — the UNIT BODY threw; provenance is raw data for the
   consumer's classifier, and `$frames` are the captured `file:line` backtrace frames taken AT THE CATCH
@@ -681,9 +719,26 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
 and return true, else false when full or closed; never parks, never throws), `receive(): T` (parks on
 empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
 
-- **Created bound to a context:** `Context::channel(int $capacity): Channel` — the governing context's
+- ~~**Created bound to a context:** `Context::channel(int $capacity): Channel` — the governing context's
   cancel releases every fiber parked on it (a connection's channel bound to the connection scope, an SSE
-  stream's to the request scope). This is where cancellation-awareness gets its owner.
+  stream's to the request scope). This is where cancellation-awareness gets its owner.~~ — superseded
+  2026-10-05 (v1.32) by [the ownership row below](#channel-ownership).
+- <a id="channel-ownership"></a>**Owned by the context that made it** (v1.32): `Context::channel(int $capacity): Channel`.
+  A channel belongs to the context that made it and is closed when that context ends; a fiber parked on it
+  is released by that close or by its own context's cancel. "Ends" is the context's reap: a framed context
+  (`spawn`, `parallel`, `shielded`) when its frame settles, a bare scope (`child`, `withCarried`,
+  `withDeadline`, `withProgress`) when the scope that derived it reaps, the root in `reapAsRoot` after
+  the loop. The close runs after the context's `onReap` hooks, so a hook can still flush through the
+  channel. After it a parked receiver gets `ChannelClosed` once the buffer is drained, a parked or later
+  `send` throws `SendOnClosed`, and `offer` returns false; a peer released this way is never reported as
+  `HostFault('deadlock')`. Make a channel on the scope that should own its lifetime (a connection's on
+  the connection scope, an SSE stream's on the request scope). The context holds its channels weakly
+  (`\WeakMap`): a channel dropped before the reap leaves nothing behind, so a long-lived context (a
+  session, a server root) does not grow with the channels it made and dropped. Measured
+  (`bin/ripht`, PHP 8.5, best of 5, load average 15): creating a channel costs about 85 ns more with the
+  registration (117 ms vs 201 ms per 10^6), and closing 10k live channels at a reap takes 0.9 ms.
+  **Breaking** for a consumer that reads or writes a channel after the context that made it ended: make
+  it on a longer-lived scope.
 - **Fan-in:** `Context::select(Channel ...$channels): SelectResult` — await the first ready channel;
   `SelectResult{channel, value, closed}`. Cancellation-aware. (Agent turns over many streams, a server
   across connections, worker result channels.)
