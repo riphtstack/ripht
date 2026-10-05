@@ -150,7 +150,12 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     blocked: PHP runs handlers between opcodes and the loop sits in a native wait with no bound (measured: a
     `SIGUSR1` handler that called `cancel()` never ran under a hold). A script that installs one releases the hold
     through a signal frame, a sibling fiber's `cancel()`, or a deadline. A non-zero `max_execution_time` ends a hold
-    under `ripht run` (exit 124 at the limit plus the 2 s hard timeout, no stop hooks) and ends the worker under `consumer serve` (soft fatal error at the limit; the parent restarts it); CONTRACT § signals, so a host that runs a daemon hold leaves it 0.
+    whatever the host, and which fatal error ends it is a property of the loop's wait: a loop whose only wait is the
+    hold dies by PHP's hard stage (exit 124 at the limit plus the 2 s hard timeout, no stop hooks), a loop with any
+    bounded wait (a timer, a deadline, an idle point) gets the soft fatal error at the limit itself (exit 255); under
+    `consumer serve` the parent restarts the worker either way. CONTRACT § signals says where a hold's 0 comes from (a
+    `CliRequest`'s default override, a fork child's start entry, or the host's explicit entry); a host that runs a
+    daemon hold leaves it 0.
     End of stream on the signal watch (the host closed it, or only half-closed its write side: both read as end of
     stream) ends the watch, and a hold in the process that observes signals then settles `HostFault('hold_unwakeable')`;
     that is unchanged by this row. Windows registers no `signals` endpoint, so a hold there with no deadline settles

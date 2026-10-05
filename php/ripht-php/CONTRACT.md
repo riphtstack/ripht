@@ -669,24 +669,33 @@ the mechanism against the test host's `echo` endpoint.
   **Time limit.** `ripht_fd_poll` is not clamped to `max_execution_time`: only `ripht_reactor_wait`
   clamps its timeout to the remaining budget (`zif_reactor_wait` calls `protocol::clamp_timeout`,
   `zif_fd_poll` passes the timeout straight to the poller; `floor/natives.rs`). PHP's own timer keeps
-  counting while the loop is blocked, so under `ripht run` a script that sets a non-zero limit (for
-  example `set_time_limit(2)`) has its hold ended by PHP's fatal error about limit plus its 2 s hard
-  timeout later, exit status 124, with no stop hooks run (pinned by `a_time_limit_ends_a_hold_by_exit_124`
-  in `crates/ripht-cli/tests/run_signals.rs`; the interim timer loop dies the same way). `ripht run` and
-  the test host start with the limit 0. `consumer` is exposed to a non-zero limit too, with a different outcome:
-  the form above (exit 124, limit plus the 2 s hard timeout, message `Maximum execution time of 2+2 seconds`)
-  is `ripht run`. Under `consumer serve --workers N`, a ready entry that calls `set_time_limit(3)` ends the
-  background worker with the soft fatal error at the limit itself (message `Maximum execution time of 3 seconds
-  exceeded`, exit status 255, per the independent review; I measured the message and the restarts, not the
-  status), and the `consumer serve` parent restarts it after its 100/200/400 ms backoff: a restart cycle of about 4 s
-  (review), the ready entries running again each time (I measured 3 ready runs with 3 distinct pids in 12 s; the
-  review measured 6 pids and 6 ready runs in 24 s). `consumer script` with `set_time_limit(2); sleep(8)` ends at 2.09 s
-  with the same soft fatal error (measured). The timer is armed against wall-clock time on this platform (Apple
-  Silicon; `Call::execution_time_remaining` in `ripht-php-sapi`). Why the hold's unbounded poll does not defer the
-  fatal error under `consumer serve` as it does under `ripht run` is not explained here. A worker that "stays alive"
-  under `consumer serve` after a `set_time_limit` is the role being restarted, not one process surviving. Consumer's
-  `SapiConfig` sets no `max_execution_time`, so a script that never calls `set_time_limit` runs with 0. A host
-  that runs a daemon hold leaves `max_execution_time` at 0 and no code in the process calls `set_time_limit`.
+  counting while the loop is blocked, so a non-zero limit (for example `set_time_limit(2)`) ends a hold
+  whatever the host. Which fatal error ends it is a property of the loop's wait, not of the host. A loop
+  whose only wait is the hold blocks in an unbounded `ripht_fd_poll`, which the timer's signal does not
+  interrupt (the `polling` crate retries an interrupted `kevent` or `epoll_wait` with the same deadline),
+  so PHP never regains control at the limit and its hard stage ends the process `hard_timeout` (2 s)
+  later: `Maximum execution time of N+2 seconds exceeded (terminated)`, exit status 124, no stop hooks
+  run (pinned by `a_time_limit_ends_a_hold_by_exit_124` in `crates/ripht-cli/tests/run_signals.rs`;
+  measured under `ripht run` with `set_time_limit(2)`: `2+2 seconds exceeded (terminated)`, exit 124
+  at 4.1 s). A loop with any bounded wait (a timer, a deadline, an idle point) returns to PHP at that
+  wait's bound and gets the soft fatal error at the limit itself: `Maximum execution time of N seconds
+  exceeded`, exit status 255 (measured under the same binary: the same hold beside a sibling fiber
+  looping `Time::sleep(0.5)` ends at 2.0 s with `2 seconds exceeded`, exit 255). Under `consumer serve
+  --workers N` the parent restarts the worker either way, after its 100/200/400 ms backoff, and the
+  restarted worker runs its ready entries again: a worker that "stays alive" after a `set_time_limit`
+  is the role being restarted, not one process surviving. The timer is armed against wall-clock time on
+  this platform (Apple Silicon; `Call::execution_time_remaining` in `ripht-php-sapi`).
+  **Where a hold's 0 comes from.** A bare `SapiConfig` sets no `max_execution_time`, so PHP's built-in
+  default of 30 s applies, armed at request start: a host whose config sets no entry and whose request
+  carries no override gets the soft fatal error at 30 s, exit 255. A hold runs with 0 by one of three
+  mechanisms. A `CliRequest` carries `max_execution_time=0` among its default INI overrides
+  (`ripht-php-sapi/src/adapters/cli.rs`), and that is what `ripht run` and `consumer script` execute
+  (measured: `ini_get('max_execution_time') === '0'` under both). A re-executed fork child starts with
+  `max_execution_time=0` added by `InheritedIni::child_config` when the host set none
+  (`floor/fork.rs`), and its boot PHP runs as a `CliRequest` as well; that is how a `consumer serve` worker
+  boots. The test host sets the entry explicitly at start (`ripht-php-test-host/src/host.rs`). A host
+  that runs a daemon hold through a request of its own sets `max_execution_time=0` explicitly, as the
+  test host does, and no code in the process calls `set_time_limit`.
 - **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
   script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
   the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins
