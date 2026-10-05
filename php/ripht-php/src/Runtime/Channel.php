@@ -173,8 +173,9 @@ final class Channel implements ChannelContract
             return false;
         }
         /** With the buffer empty, a parked receiver takes `$last` now; otherwise it waits behind the buffer. */
-        if (!$this->buffer->isEmpty() || !$this->deliverToReceiver(new Delivered($last), $last)) {
-            $this->last = new Delivered($last);
+        $delivered = new Delivered($last);
+        if (!$this->buffer->isEmpty() || !$this->deliverToReceiver($delivered, $last)) {
+            $this->last = $delivered;
         }
         $this->close();
 

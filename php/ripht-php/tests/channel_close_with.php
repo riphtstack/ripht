@@ -15,7 +15,11 @@ declare(strict_types=1);
  *   8) capacity_zero_no_receiver — with nobody parked, a later `receive` gets `$last`, then `ChannelClosed`
  *   9) reap_hook_beats_ownership_close — `closeWith` in an `onReap` hook of the channel's maker wins
  *      over the close that ends the maker's channels, so the reader sees `$last`
- *   10) null_last — `null` is a final value like any other
+ *   10) parked_select_takes_last — a `select` parked across two channels takes `$last` from the one
+ *      closed with it, and the other channel stays open
+ *   11) cancelled_receiver_leaves_last — when the only parked receiver is cancelled, `$last` waits for
+ *      the next reader instead of being lost
+ *   12) null_last — `null` is a final value like any other
  *   Every case runs under the deterministic and the real runtime, and the two result sets must be
  *   identical.
  *
@@ -155,6 +159,40 @@ $scenario = static function (Runtime $runtime) use ($outcome, $drain, $settled):
         ]);
         $r['reap_hook_beats_ownership_close'] = $owned === null ? ['no channel'] : $drain($owned);
 
+        $left = $c->channel(0);
+        $right = $c->channel(0);
+        $selected = $c->parallel([
+            static function () use ($c, $left, $right): array {
+                $ready = $c->select($left, $right);
+
+                return [$ready->channel === $left, $ready->value, $ready->closed];
+            },
+            static function () use ($left): bool {
+                Time::sleep(0.01);
+
+                return $left->closeWith('cut');
+            },
+        ]);
+        $r['parked_select_takes_last'] = [...array_map($settled, $selected), $outcome(static fn (): mixed => $left->receive()), $right->isClosed()];
+
+        $abandoned = $c->channel(0);
+        /** @var Context|null $leaving */
+        $leaving = null;
+        $cancelled = $c->parallel([
+            static function (Context $x) use (&$leaving, $abandoned, $outcome): mixed {
+                $leaving = $x;
+
+                return $outcome(static fn (): mixed => $abandoned->receive());
+            },
+            static function () use (&$leaving, $abandoned): bool {
+                Time::sleep(0.01);
+                $leaving?->cancel();
+
+                return $abandoned->closeWith('cut');
+            },
+        ]);
+        $r['cancelled_receiver_leaves_last'] = [...array_map($settled, $cancelled), ...$drain($abandoned)];
+
         $nullable = $c->channel(1);
         $nullable->closeWith(null);
         $r['null_last'] = $drain($nullable);
@@ -173,6 +211,8 @@ $expected = [
     'parked_sender_refused' => ['SendOnClosed', true, false, 'held', 'cut', 'CLOSED'],
     'capacity_zero_no_receiver' => [true, 'cut', 'CLOSED'],
     'reap_hook_beats_ownership_close' => ['cut', 'CLOSED'],
+    'parked_select_takes_last' => [[true, 'cut', false], true, 'ChannelClosed', false],
+    'cancelled_receiver_leaves_last' => ['CancelSignal', true, 'cut', 'CLOSED'],
     'null_last' => [null, 'CLOSED'],
 ];
 
