@@ -55,6 +55,10 @@ use Ripht\Runtime\Runtime;
 use Ripht\Runtime\Scheduler;
 use Ripht\Time;
 
+/**
+ * Each case announces itself on stderr. A case that hangs ends the stage at its timeout, and the
+ * runner prints the tail of stderr, so the last `case <name>` line names the case that did not end.
+ */
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
     if (!$cond) {
@@ -103,6 +107,7 @@ $held = static function (ContextContract $context): ?CancelCause {
 };
 
 $case = 'release_by_a_signal_frame';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $cause = $causeOf(static function (ContextContract $c) use ($watch, $frame): void {
@@ -122,6 +127,7 @@ try {
 }
 
 $case = 'release_by_cancel_from_another_fiber';
+fwrite(STDERR, "case {$case}\n");
 try {
     $seen = null;
     $causeOf(static function (ContextContract $c) use ($held, &$seen): void {
@@ -138,6 +144,7 @@ try {
 }
 
 $case = 'frame_written_before_the_hold';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $cause = $causeOf(static function (ContextContract $c) use ($watch, $frame): void {
@@ -154,6 +161,7 @@ try {
 }
 
 $case = 'frame_written_between_park_and_block';
+fwrite(STDERR, "case {$case}\n");
 try {
     $cause = $causeOf(static function (ContextContract $c) use ($watch, $frame): void {
         assert($c instanceof Context);
@@ -170,6 +178,7 @@ try {
 }
 
 $case = 'cancel_between_park_and_block';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $seen = null;
@@ -190,6 +199,7 @@ try {
 }
 
 $case = 'already_cancelled_never_parks';
+fwrite(STDERR, "case {$case}\n");
 try {
     $causes = [];
     $waits = null;
@@ -223,6 +233,7 @@ try {
 }
 
 $case = 'a_second_hold_on_a_cancelled_context';
+fwrite(STDERR, "case {$case}\n");
 try {
     $second = null;
     $causeOf(static function (ContextContract $c) use (&$second): void {
@@ -248,6 +259,7 @@ try {
 }
 
 $case = 'no_wake_source_faults_instead_of_hanging';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $settled = new Runtime()->run(static function (ContextContract $c): array {
@@ -276,6 +288,7 @@ try {
 }
 
 $case = 'deadline_releases_a_hold';
+fwrite(STDERR, "case {$case}\n");
 try {
     foreach (['with_watch' => true, 'without_watch' => false] as $name => $watching) {
         $t0 = hrtime(true);
@@ -296,6 +309,7 @@ try {
 }
 
 $case = 'deterministic_deadline_and_cancel';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $seen = [];
@@ -323,6 +337,7 @@ try {
 }
 
 $case = 'many_holds_in_one_tree';
+fwrite(STDERR, "case {$case}\n");
 try {
     $causes = [];
     $cause = $causeOf(static function (ContextContract $c) use ($watch, $frame, &$causes): void {
@@ -355,6 +370,7 @@ try {
 }
 
 $case = 'hold_in_a_child_of_a_cancelled_parent';
+fwrite(STDERR, "case {$case}\n");
 try {
     $seen = null;
     $causeOf(static function (ContextContract $c) use ($held, &$seen): void {
@@ -372,6 +388,7 @@ try {
 }
 
 $case = 'hold_inside_parallel_and_spawn';
+fwrite(STDERR, "case {$case}\n");
 try {
     $reaped = 0;
     $settled = null;
@@ -409,6 +426,7 @@ try {
 }
 
 $case = 'hold_leaves_other_fibers_alone';
+fwrite(STDERR, "case {$case}\n");
 try {
     $holdEnded = null;
     $program = static function (bool $withHold) use (&$holdEnded): array {
@@ -457,6 +475,7 @@ try {
 }
 
 $case = 'hold_beside_a_blocked_receive';
+fwrite(STDERR, "case {$case}\n");
 try {
     $settled = null;
     $holdCause = null;
@@ -490,6 +509,7 @@ try {
 }
 
 $case = 'a_plain_receive_is_still_a_deadlock';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $deadlock = new Runtime()->run(static function (ContextContract $c) use ($watch): array {
@@ -511,6 +531,7 @@ try {
 }
 
 $case = 'control_signals_are_errors';
+fwrite(STDERR, "case {$case}\n");
 try {
     $swallowed = false;
     $settled = null;
@@ -540,6 +561,7 @@ try {
 }
 
 $case = 'the_return_type_is_never';
+fwrite(STDERR, "case {$case}\n");
 try {
     foreach ([Context::class, ContextContract::class] as $class) {
         $type = new \ReflectionMethod($class, 'awaitCancel')->getReturnType();
@@ -550,6 +572,7 @@ try {
 }
 
 $case = 'a_hold_is_not_a_heartbeat';
+fwrite(STDERR, "case {$case}\n");
 try {
     $waits = null;
     $cause = $causeOf(static function (ContextContract $c) use ($watch, $frame, &$waits): void {
@@ -574,6 +597,7 @@ try {
 }
 
 $case = 'idle_hook_fires_once_beside_a_hold';
+fwrite(STDERR, "case {$case}\n");
 try {
     $fired = 0;
     $waits = null;
@@ -600,6 +624,7 @@ try {
 }
 
 $case = 'deterministic_scheduler_ignores_the_watch';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $settled = Runtime::deterministic()->run(static function (ContextContract $c) use ($watch): array {
@@ -621,6 +646,7 @@ try {
 }
 
 $case = 'release_order_follows_the_wake_order';
+fwrite(STDERR, "case {$case}\n");
 try {
     $order = [];
     $causeOf(static function (ContextContract $c) use ($watch, $frame, &$order): void {
@@ -652,6 +678,7 @@ try {
 }
 
 $case = 'watch_end_of_stream_faults_the_hold';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $settled = new Runtime()->run(static function (ContextContract $c) use ($watch): array {
@@ -677,6 +704,7 @@ try {
 }
 
 $case = 'an_unbounded_hold_blocks_without_a_timeout';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $phases = null;
@@ -715,6 +743,7 @@ try {
 }
 
 $case = 'hold_ends_at_the_deadline_of_the_fibers_context';
+fwrite(STDERR, "case {$case}\n");
 try {
     $t0 = hrtime(true);
     $seen = null;
@@ -746,6 +775,7 @@ try {
 }
 
 $case = 'half_close_ends_the_watch_like_a_close';
+fwrite(STDERR, "case {$case}\n");
 try {
     $outcomes = [];
     foreach (['close' => 0, 'write_then_half_close' => 1, 'half_close' => 2] as $way => $kind) {
