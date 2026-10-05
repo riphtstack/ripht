@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.33
+# ripht-php SURFACE contract — v1.34
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -719,7 +719,7 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
 
 `Channel<T>`: `send(T)` (parks on full — backpressure), `offer(T): bool` (NON-blocking try-send: enqueue
 and return true, else false when full or closed; never parks, never throws), `receive(): T` (parks on
-empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
+empty; `ChannelClosed` when closed+drained), `close()`, `closeWith(T $last): bool` (v1.34, below), `isClosed()`.
 
 - ~~**Created bound to a context:** `Context::channel(int $capacity): Channel` — the governing context's
   cancel releases every fiber parked on it (a connection's channel bound to the connection scope, an SSE
@@ -741,6 +741,16 @@ empty; `ChannelClosed` when closed+drained), `close()`, `isClosed()`.
   registration (117 ms vs 201 ms per 10^6), and closing 10k live channels at a reap takes 0.9 ms.
   **Breaking** for a consumer that reads or writes a channel after the context that made it ended: make
   it on a longer-lived scope.
+- <a id="channel-close-with"></a>**Close with a final value** (v1.34): `closeWith(T $last): bool` closes the
+  channel and leaves `$last` for the readers: they drain the buffer, then receive `$last` exactly once, then get
+  `ChannelClosed`. `$last` does not count against the capacity, so it is delivered where `offer` would drop a
+  value into a full or capacity-0 channel. A receiver parked on the empty channel takes `$last` at once, and
+  any other parked receiver gets `ChannelClosed`; `select` yields `$last` as a ready value, then the closed
+  state. Parked senders get `SendOnClosed` and `offer` returns false, as after `close()`. The first close wins:
+  `closeWith` returns false and changes nothing when the channel is already closed, by `close()`, an earlier
+  `closeWith`, or its owner's reap. Because that reap closes the context's channels after its `onReap`
+  hooks, a hook's `closeWith` is the close the readers see (`tests/channel_close_with.php`). Adding the
+  method to `Ripht\Contract\Channel` is breaking for any other implementer of that interface.
 - **Fan-in:** `Context::select(Channel ...$channels): SelectResult` — await the first ready channel;
   `SelectResult{channel, value, closed}`. Cancellation-aware. (Agent turns over many streams, a server
   across connections, worker result channels.)

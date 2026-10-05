@@ -48,5 +48,17 @@ interface Channel
     /** Close the send side; receivers drain the buffer, then get `ChannelClosed`. */
     public function close(): void;
 
+    /**
+     * Close the send side and leave one final value: receivers drain the buffer, then
+     * receive `$last` exactly once, then get `ChannelClosed`. A receiver parked on an
+     * empty channel takes `$last` at once, and any other parked receiver gets
+     * `ChannelClosed`. `$last` does not count against the capacity, so it is never
+     * dropped the way `offer` drops a value into a full buffer. Returns false, and
+     * changes nothing, when the channel is already closed: the first close wins.
+     *
+     * @param T $last
+     */
+    public function closeWith(mixed $last): bool;
+
     public function isClosed(): bool;
 }

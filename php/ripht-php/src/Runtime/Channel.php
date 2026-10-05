@@ -32,6 +32,9 @@ final class Channel implements ChannelContract
 
     private bool $closed = false;
 
+    /** The value `closeWith` left for receivers after the buffer, until one takes it. */
+    private ?Delivered $last = null;
+
     /** @var list<array{fiber: \Fiber<mixed, mixed, mixed, mixed>, select: ?SelectState}> parked receivers, FIFO */
     private array $receivers = [];
 
@@ -111,6 +114,11 @@ final class Channel implements ChannelContract
         }
 
         if ($this->closed) {
+            $last = $this->takeLast();
+            if ($last !== null) {
+                return $last->value;
+            }
+
             throw new ChannelClosed('receive on a closed, drained channel');
         }
 
@@ -157,6 +165,20 @@ final class Channel implements ChannelContract
             }
         }
         $this->senders = [];
+    }
+
+    public function closeWith(mixed $last): bool
+    {
+        if ($this->closed) {
+            return false;
+        }
+        /** With the buffer empty, a parked receiver takes `$last` now; otherwise it waits behind the buffer. */
+        if (!$this->buffer->isEmpty() || !$this->deliverToReceiver(new Delivered($last), $last)) {
+            $this->last = new Delivered($last);
+        }
+        $this->close();
+
+        return true;
     }
 
     public function isClosed(): bool
@@ -213,10 +235,21 @@ final class Channel implements ChannelContract
             return new SelectResult($this, $rendezvous['value'], false);
         }
         if ($this->closed) {
-            return new SelectResult($this, null, true);
+            $last = $this->takeLast();
+
+            return $last === null ? new SelectResult($this, null, true) : new SelectResult($this, $last->value, false);
         }
 
         return null;
+    }
+
+    /** The value `closeWith` left, handed out once; null when there is none or it was taken. */
+    private function takeLast(): ?Delivered
+    {
+        $last = $this->last;
+        $this->last = null;
+
+        return $last;
     }
 
     /**
