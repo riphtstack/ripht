@@ -508,6 +508,12 @@ fn deliver(signal: ObservedSignal) -> bool {
 
 /// Sends `frame` on `stream` in one non-blocking call. Returns whether all of
 /// it was sent.
+///
+/// On macOS the call is non-blocking only on a socket in non-blocking mode:
+/// `send` there honors `O_NONBLOCK` and not `MSG_DONTWAIT` when the peer's
+/// buffer is full (measured on macOS 26; Linux documents `MSG_DONTWAIT` for
+/// `send`). Every subscriber socket is put in that mode by [`serve_registered`]
+/// before anything is sent on it.
 fn send_whole(stream: &UnixStream, frame: &[u8]) -> bool {
     #[cfg(target_os = "linux")]
     let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
@@ -728,8 +734,8 @@ impl EngineExtension for SignalEndpoint {
 /// The read waits in `poll(2)` with no timeout and then reads without blocking, so
 /// an idle subscriber never wakes: a blocking `recv` can miss the end-of-stream
 /// wakeup on macOS, and a receive timeout that works around it wakes the thread
-/// twenty times a second for as long as the subscription lives. The watcher's
-/// writes are non-blocking per call.
+/// twenty times a second for as long as the subscription lives. The socket is in
+/// non-blocking mode, so the watcher's writes never block on it either.
 ///
 /// Public for a host that registers the `"signals"` endpoint under its own
 /// extension and runs this handler from its own.
@@ -745,22 +751,29 @@ pub fn signal_subscriber(socket: DuplexSocket) {
     let Ok(writer) = stream.try_clone() else {
         return;
     };
-    serve_registered(
-        NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed),
-        &stream,
-        writer,
-    );
+    serve_registered(&stream, writer);
 }
 
-/// Registers the subscriber `id` with the list the watcher frames signals to, acknowledges
-/// it, reads until the peer ends the stream, and removes it again, so a signal never
-/// writes to a closed peer. Registration and removal live here together: a caller that
-/// skipped this function would leave a subscriber nobody frames a signal to.
+/// Registers `writer` with the list the watcher frames signals to under an id no other
+/// subscriber holds, acknowledges it, reads `stream` until the peer ends it, and removes
+/// the registration again, so a signal never writes to a closed peer. The id, the
+/// registration and the removal live here together: a caller that skipped this function
+/// would leave a subscriber nobody frames a signal to, and one that chose the id could
+/// hand two subscribers the same one, so that ending either removed both.
 ///
 /// The `subscribed` frame is written under the list's lock, as [`deliver`] takes it, so a
 /// signal frame never precedes it. A frame that cannot be written ends the subscription
-/// before it registers.
-fn serve_registered(id: u64, stream: &UnixStream, writer: UnixStream) {
+/// before it registers. The socket is put in non-blocking mode first (`writer` and
+/// `stream` share one open file description), so that no write on it can block the
+/// thread holding the list's lock: see [`send_whole`]. The reads are unaffected, since
+/// they wait in `poll(2)` and read with `MSG_DONTWAIT`.
+fn serve_registered(stream: &UnixStream, writer: UnixStream) {
+    if writer.set_nonblocking(true).is_err() {
+        return;
+    }
+
+    let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+
     {
         let mut subscribers = subscribers();
 
@@ -889,6 +902,7 @@ fn read_until_end(reader: &mut impl Read, mut wait: impl FnMut() -> io::Result<(
 #[cfg(test)]
 mod tests {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+    use std::os::unix::net::UnixStream;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -1284,32 +1298,173 @@ mod tests {
         }
     }
 
+    /// The id the list the watcher frames signals to holds for the subscriber whose write
+    /// side is `fd`. A descriptor is unique while it is open, so this identifies a serving
+    /// subscriber; an ended one is looked up by the id it had, which is never reused.
+    fn registered_id(fd: RawFd) -> Option<u64> {
+        subscribers()
+            .iter()
+            .find(|subscriber| subscriber.stream.as_raw_fd() == fd)
+            .map(|subscriber| subscriber.id)
+    }
+
+    fn still_registered(id: u64) -> bool {
+        subscribers().iter().any(|subscriber| subscriber.id == id)
+    }
+
+    /// Reads the `subscribed` frame from `peer`. The read is bounded so that a subscriber
+    /// which never acknowledges fails the test instead of hanging the test binary; nothing
+    /// in production waits here.
+    fn read_acknowledgement(peer: &mut UnixStream) {
+        use std::io::Read;
+
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("bound the acknowledgement read");
+        let mut acknowledged = [0_u8; 64];
+        let read = peer
+            .read(&mut acknowledged)
+            .expect("the subscribed frame arrived within 5 s");
+
+        assert_eq!(
+            &acknowledged[..read],
+            &frame(SUBSCRIBED_BODY)[..],
+            "the subscription was acknowledged"
+        );
+    }
+
+    /// Fills `socket`'s send buffer, so that the next non-blocking send on it fails.
+    fn fill_send_buffer(socket: &UnixStream) {
+        use std::io::Write;
+
+        socket.set_nonblocking(true).expect("non-blocking");
+        for chunk in [4_096, 256, 1] {
+            let bytes = vec![0_u8; chunk];
+            while (&*socket).write(&bytes).is_ok() {}
+        }
+        socket.set_nonblocking(false).expect("blocking");
+    }
+
     /// A subscriber is registered while it serves, acknowledged first, and removed when it ends.
     #[test]
     fn a_subscriber_is_registered_while_it_serves_and_removed_when_it_ends() {
+        let (local, mut peer) = pair();
+        let writer = local.try_clone().expect("clone");
+        let fd = writer.as_raw_fd();
+        let server = thread::spawn(move || serve_registered(&local, writer));
+
+        read_acknowledgement(&mut peer);
+        let id = registered_id(fd).expect("a live subscriber is registered");
+        drop(peer);
+        server.join().expect("server");
+
+        assert!(
+            !still_registered(id),
+            "the ended subscriber is still registered"
+        );
+    }
+
+    /// A `subscribed` frame that cannot be written ends the subscription before it registers.
+    /// The acknowledgement goes to a socket whose send buffer is full, so the write fails
+    /// while the socket's peer stays open: a subscriber registered despite that keeps its
+    /// write side open, and the peer never reads end of stream. The read socket's peer stays
+    /// open too, so such a subscriber would still be serving. The socket is handed over in
+    /// blocking mode, as `DuplexSocket::into_std` hands it to production: on macOS a write
+    /// with `MSG_DONTWAIT` blocks on such a socket unless the subscriber switched its mode.
+    #[test]
+    fn a_subscriber_whose_acknowledgement_fails_is_never_registered() {
         use std::io::Read;
 
         let (local, peer) = pair();
-        let writer = local.try_clone().expect("clone");
-        let mut peer_reader = peer.try_clone().expect("clone");
-        let id = 9_000_001;
-        let reader = thread::spawn(move || serve_registered(id, &local, writer));
-
-        let mut acknowledged = [0_u8; 64];
-        let read = peer_reader
-            .read(&mut acknowledged)
-            .expect("the subscribed frame");
-        assert!(read > 0, "the subscription was acknowledged");
-        assert!(
-            subscribers().iter().any(|subscriber| subscriber.id == id),
-            "a live subscriber is registered"
-        );
-        drop(peer_reader);
+        let (writer, mut acknowledgements) = pair();
+        fill_send_buffer(&writer);
+        acknowledgements
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bound the drain");
+        let (returned, server) = finishes_within(Duration::from_secs(5), move || {
+            serve_registered(&local, writer);
+        });
+        let mut drained = [0_u8; 4_096];
+        let end = loop {
+            match acknowledgements.read(&mut drained) {
+                Ok(0) => break Ok(()),
+                Ok(_) => {}
+                Err(error) => break Err(error),
+            }
+        };
         drop(peer);
-        reader.join().expect("reader");
+        drop(acknowledgements);
+        server.join().expect("server");
 
         assert!(
-            !subscribers().iter().any(|subscriber| subscriber.id == id),
+            returned,
+            "a subscriber whose acknowledgement failed went on serving"
+        );
+        assert!(
+            end.is_ok(),
+            "a subscriber whose acknowledgement failed stayed registered: {end:?}"
+        );
+    }
+
+    /// The `subscribed` frame is written under the list's lock, as `deliver` takes it, so a
+    /// signal frame never lands between the acknowledgement and the registration.
+    #[test]
+    fn the_acknowledgement_is_written_under_the_list_lock() {
+        use std::io::Read;
+
+        let (local, mut peer) = pair();
+        let writer = local.try_clone().expect("clone");
+        let fd = writer.as_raw_fd();
+        let held = subscribers();
+        let server = thread::spawn(move || serve_registered(&local, writer));
+
+        peer.set_read_timeout(Some(Duration::from_millis(300)))
+            .expect("bound the read");
+        let early = peer.read(&mut [0_u8; 64]);
+        assert!(
+            early.is_err(),
+            "the subscription was acknowledged while the list was locked: {early:?}"
+        );
+        drop(held);
+        read_acknowledgement(&mut peer);
+        let id = registered_id(fd).expect("a live subscriber is registered");
+        drop(peer);
+        server.join().expect("server");
+
+        assert!(
+            !still_registered(id),
+            "the ended subscriber is still registered"
+        );
+    }
+
+    /// Two subscribers served at once hold distinct ids, and ending one leaves the other.
+    #[test]
+    fn ending_one_subscriber_leaves_another_registered() {
+        let (local_a, mut peer_a) = pair();
+        let (local_b, mut peer_b) = pair();
+        let writer_a = local_a.try_clone().expect("clone");
+        let writer_b = local_b.try_clone().expect("clone");
+        let (fd_a, fd_b) = (writer_a.as_raw_fd(), writer_b.as_raw_fd());
+        let server_a = thread::spawn(move || serve_registered(&local_a, writer_a));
+        let server_b = thread::spawn(move || serve_registered(&local_b, writer_b));
+
+        read_acknowledgement(&mut peer_a);
+        read_acknowledgement(&mut peer_b);
+        let a = registered_id(fd_a).expect("the first subscriber is registered");
+        let b = registered_id(fd_b).expect("the second subscriber is registered");
+        assert_ne!(a, b, "two subscribers share one id");
+
+        drop(peer_a);
+        server_a.join().expect("first server");
+        assert!(
+            !still_registered(a),
+            "the ended subscriber is still registered"
+        );
+        assert!(still_registered(b), "ending one subscriber removed another");
+
+        drop(peer_b);
+        server_b.join().expect("second server");
+        assert!(
+            !still_registered(b),
             "the ended subscriber is still registered"
         );
     }
