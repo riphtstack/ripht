@@ -25,22 +25,15 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 
 use super::descriptor::{Capability, ExtensionName, name_problem};
 use super::error::ExtensionError;
 use super::floor::DuplexSocket;
 use super::set::ExtensionRegistry;
 
-/// Serves one opened duplex endpoint.
-///
-/// The handler owns its end of the socket exclusively and runs on its own OS
-/// thread inside the worker; it must not call into the PHP engine. It converts
-/// the socket with [`DuplexSocket::into_std`] or [`DuplexSocket::into_tokio`].
-/// Dropping the socket closes the endpoint, and PHP reads end-of-file.
-///
-/// A non-capturing closure coerces to this type, so a handler can adapt the
-/// socket before calling a function that takes the converted stream.
-pub type DuplexHandler = fn(DuplexSocket);
+/// A registered endpoint handler, shared by every endpoint opened with it.
+pub(crate) type DuplexHandler = Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static>;
 
 /// Registers named duplex endpoints the worker's PHP can open.
 ///
@@ -63,13 +56,30 @@ impl fmt::Debug for DuplexRegistry<'_> {
 impl DuplexRegistry<'_> {
     /// Serves `name` with `handler`.
     ///
+    /// The handler owns its end of the socket exclusively and runs on its own OS
+    /// thread inside the worker; it must not call into the PHP engine. It converts
+    /// the socket with [`DuplexSocket::into_std`] or [`DuplexSocket::into_tokio`].
+    /// Dropping the socket closes the endpoint, and PHP reads end-of-file.
+    ///
+    /// The handler may own values the host hands it: pass a closure that captures
+    /// them. Every endpoint opened under `name` calls that one closure, each on its
+    /// own thread, and the registry keeps it, with what it captured, for as long as
+    /// the extension set is installed: the life of the process, since the PHP engine
+    /// the endpoints serve is process-wide. A panic in the handler ends that
+    /// endpoint's thread and leaves the handler registered, so its captured state
+    /// must stay usable after a call that panics partway.
+    ///
     /// # Errors
     ///
     /// Returns [`ExtensionError::InvalidRegistration`] when `name` breaks the
     /// extension-name rule, with that rule's text as the reason, and
     /// [`ExtensionError::RegistrationConflict`] when any extension, this one
     /// included, already registered `name`.
-    pub fn endpoint(&mut self, name: &str, handler: DuplexHandler) -> Result<(), ExtensionError> {
+    pub fn endpoint(
+        &mut self,
+        name: &str,
+        handler: impl Fn(DuplexSocket) + Send + Sync + 'static,
+    ) -> Result<(), ExtensionError> {
         if let Some(reason) = name_problem(name) {
             return Err(ExtensionError::InvalidRegistration {
                 extension: self.extension.clone(),
@@ -87,9 +97,10 @@ impl DuplexRegistry<'_> {
             });
         }
 
-        self.registrations
-            .endpoints
-            .insert(name.to_string(), (self.extension.clone(), handler));
+        self.registrations.endpoints.insert(
+            name.to_string(),
+            (self.extension.clone(), Arc::new(handler)),
+        );
 
         Ok(())
     }
@@ -104,7 +115,9 @@ pub(super) struct DuplexRegistrations {
 impl DuplexRegistrations {
     /// Returns the handler registered for `name`, if any.
     pub(crate) fn endpoint(&self, name: &str) -> Option<DuplexHandler> {
-        self.endpoints.get(name).map(|(_, handler)| *handler)
+        self.endpoints
+            .get(name)
+            .map(|(_, handler)| Arc::clone(handler))
     }
 }
 

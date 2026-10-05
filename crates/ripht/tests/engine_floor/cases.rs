@@ -25,7 +25,7 @@ use ripht::Engine;
 use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
 use ripht::advanced::extension::{
-    DuplexHandler, DuplexSocket, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
+    DuplexSocket, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
     native_functions,
 };
 use ripht::execution::CliRequest;
@@ -166,8 +166,6 @@ fn mark_on_eof(endpoint: DuplexSocket) {
     }
 }
 
-const MARK_ON_EOF: DuplexHandler = mark_on_eof;
-
 /// Declares `Duplex` and serves [`EOF_ENDPOINT`].
 struct EofMarker;
 
@@ -181,7 +179,7 @@ impl EngineExtension for EofMarker {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(EOF_ENDPOINT, MARK_ON_EOF)
+        registry.duplex()?.endpoint(EOF_ENDPOINT, mark_on_eof)
     }
 }
 

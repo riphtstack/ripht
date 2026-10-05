@@ -491,10 +491,19 @@ the mechanism against the test host's `echo` endpoint.
   `unknown_endpoint`; the `ripht` binary's own endpoint set is its policy (`crates/ripht-cli/src/engine.rs:13-18`).
 - **The registry is extension-shaped and BOOT-FROZEN.** An engine extension that declares
   `Capability::Duplex` registers endpoints with `registry.duplex()?.endpoint(name, handler)`
-  (`crates/ripht/src/extension/duplex.rs:63-96`, `:111-132`); `duplex()` without the declaration is
+  (`crates/ripht/src/extension/duplex.rs:56-107`, `:124-145`); `duplex()` without the declaration is
   `UndeclaredCapability`, and the capability is `CapabilityNotCompiled` without `native-functions`
-  (`extension/set.rs:320`). A handler is a `fn(DuplexSocket)` that owns its socket end and never enters PHP
-  (`duplex.rs:34-43`); § The handler's socket. An endpoint name follows the extension-name grammar: 1–64 bytes of
+  (`extension/set.rs:320`). ~~A handler is a `fn(DuplexSocket)` that owns its socket end and never enters PHP
+  (`duplex.rs:34-43`); § The handler's socket.~~ — superseded 2026-10-05 by the next sentence. A handler is
+  any `Fn(DuplexSocket) + Send + Sync + 'static`, stored as `Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static>`;
+  it owns its socket end and never enters PHP (`duplex.rs:57-77`); § The handler's socket. A host hands a
+  handler what it needs by value: a closure that captures it. Every endpoint opened with that handler calls
+  the same closure on its own thread, and the thread lets go of the handler when the call returns (tests
+  `a_captured_value_reaches_each_endpoint_and_lives_with_its_registration`,
+  `endpoints_with_different_captured_values_each_see_their_own`). The registry keeps the handler, and what
+  it captured, for as long as the extension set is installed: the life of the process, because the PHP
+  engine the endpoints serve is process-wide. A panic in the handler ends its endpoint's thread and leaves the
+  handler registered (`floor/duplex.rs:107-115`). An endpoint name follows the extension-name grammar: 1–64 bytes of
   `[a-z0-9_-]`, first a lowercase letter; a bad name is `InvalidRegistration`. A name already registered,
   by any extension including the same one, is `RegistrationConflict` when the set builds — never
   last-wins, and the reported owner does not depend on the order extensions were added (`duplex.rs:11-18`).
@@ -511,8 +520,8 @@ the mechanism against the test host's `echo` endpoint.
   (`floor/process.rs:186-191`; 1 s on drop).
 - **The handler's socket** (`crates/ripht/src/extension/floor/endpoint.rs`; exported from
   `ripht::advanced::extension`). `DuplexSocket` is the endpoint's end, one type on every platform, so a
-  handler compiles unchanged on Unix and Windows. A non-capturing closure coerces to `fn(DuplexSocket)`, so
-  a handler adapts the socket inline: `|socket: DuplexSocket| serve(socket.into_std()…)`.
+  handler compiles unchanged on Unix and Windows. A handler adapts the socket inline, and may carry the host's
+  values with it: `move |socket: DuplexSocket| serve(socket.into_std()…, &renderer)`.
 
   | Call | Result |
   |---|---|

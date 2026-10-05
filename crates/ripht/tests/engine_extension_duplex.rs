@@ -2,7 +2,7 @@
 
 mod support;
 
-use ripht::advanced::extension::{DuplexHandler, DuplexSocket, worker_fingerprint};
+use ripht::advanced::extension::{DuplexSocket, worker_fingerprint};
 use ripht::extension::{
     Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
     ExtensionRegistry, ExtensionVersion,
@@ -12,8 +12,6 @@ use support::{inspect, name, refusal_of, set_of};
 const ONE: ExtensionVersion = ExtensionVersion::new(1, 0, 0);
 
 fn close(_endpoint: DuplexSocket) {}
-
-const CLOSE: DuplexHandler = close;
 
 /// Declares one capability and claims each listed endpoint in order.
 struct Claiming {
@@ -34,7 +32,7 @@ impl EngineExtension for Claiming {
         let mut duplex = registry.duplex()?;
 
         for endpoint in &self.endpoints {
-            duplex.endpoint(endpoint, CLOSE)?;
+            duplex.endpoint(endpoint, close)?;
         }
 
         Ok(())

@@ -106,9 +106,10 @@ pub(crate) fn track_handler(joiner: JoinHandle<()>) {
 /// EOF, and the panic never reaches the thread boundary or the process.
 fn spawn_handler(handler: DuplexHandler, socket: DuplexSocket) -> io::Result<JoinHandle<()>> {
     thread::Builder::new().spawn(move || {
-        // `AssertUnwindSafe` is sound here: the closure owns `socket` outright and
-        // shares no state with any other thread, so nothing observes a half-updated
-        // value.
+        // `AssertUnwindSafe`: the thread owns `socket` outright. What the handler
+        // captured is shared with every other endpoint it serves, so a handler must
+        // leave its captured state usable after a call that panics partway; a std
+        // `Mutex` it holds poisons.
         let _ = panic::catch_unwind(AssertUnwindSafe(move || handler(socket)));
     })
 }
@@ -149,11 +150,16 @@ pub(crate) fn join_handlers(grace: Duration) -> usize {
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
+    use std::sync::{Arc, Weak};
     use std::time::{Duration, Instant};
 
     use super::{handlers, join_handlers, open, open_handler, spawn_handler};
     use crate::extension::floor::endpoint::DuplexSocket;
     use crate::extension::floor::{reactor, test_globals};
+    use crate::extension::{
+        Capability, EngineExtension, ExtensionDescriptor, ExtensionError, ExtensionName,
+        ExtensionRegistry, ExtensionSet, ExtensionVersion, RegisteredExtensions,
+    };
 
     fn panics(_: DuplexSocket) {
         panic!("contributed handler panicked");
@@ -185,7 +191,7 @@ mod tests {
 
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(|_| {}));
-        let joined = spawn_handler(panics, endpoint_end)
+        let joined = spawn_handler(Arc::new(panics), endpoint_end)
             .expect("spawn the handler thread")
             .join();
         std::panic::set_hook(hook);
@@ -214,7 +220,7 @@ mod tests {
     #[test]
     fn an_opened_endpoint_echoes_what_the_php_end_writes() {
         let _globals = test_globals();
-        let handle = open_handler(echoes).expect("open the echo endpoint");
+        let handle = open_handler(Arc::new(echoes)).expect("open the echo endpoint");
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut received = Vec::new();
 
@@ -250,7 +256,7 @@ mod tests {
     fn join_handlers_never_blocks_past_its_grace() {
         let _globals = test_globals();
         let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
-        let joiner = spawn_handler(lingers, endpoint_end).expect("spawn");
+        let joiner = spawn_handler(Arc::new(lingers), endpoint_end).expect("spawn");
 
         handlers().push(joiner);
 
@@ -260,5 +266,107 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(300));
         assert_eq!(still_running, 1);
         assert_eq!(join_handlers(Duration::from_secs(5)), 0);
+    }
+
+    const READ_LIMIT: Duration = Duration::from_secs(5);
+
+    /// Serves `alpha` and `beta`, each writing the label it captured.
+    struct Labels {
+        alpha: Arc<String>,
+        beta: Arc<String>,
+    }
+
+    impl EngineExtension for Labels {
+        fn descriptor(&self) -> ExtensionDescriptor {
+            ExtensionDescriptor::new(
+                ExtensionName::new("labels").expect("the extension name is valid"),
+                ExtensionVersion::new(1, 0, 0),
+            )
+            .declares(Capability::Duplex)
+        }
+
+        fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+            let mut duplex = registry.duplex()?;
+
+            duplex.endpoint("alpha", says(Arc::clone(&self.alpha)))?;
+            duplex.endpoint("beta", says(Arc::clone(&self.beta)))
+        }
+    }
+
+    fn says(label: Arc<String>) -> impl Fn(DuplexSocket) + Send + Sync + 'static {
+        move |socket: DuplexSocket| {
+            if let Ok(mut stream) = socket.into_std() {
+                let _ = stream.write_all(label.as_bytes());
+            }
+        }
+    }
+
+    fn labels(alpha: &str, beta: &str) -> RegisteredExtensions {
+        ExtensionSet::default()
+            .extension(Labels {
+                alpha: Arc::new(alpha.to_string()),
+                beta: Arc::new(beta.to_string()),
+            })
+            .build()
+            .expect("the labels set builds")
+    }
+
+    /// Opens `endpoint` from the registered set as `open` does, on a socketpair,
+    /// and returns what its handler wrote.
+    fn heard(registered: &RegisteredExtensions, endpoint: &str) -> String {
+        let handler = registered
+            .duplex_registrations()
+            .endpoint(endpoint)
+            .expect("the endpoint is registered");
+        let (endpoint_end, peer) = DuplexSocket::pair().expect("pair");
+        let mut peer = peer.into_std().expect("peer into_std");
+        peer.set_read_timeout(Some(READ_LIMIT))
+            .expect("read timeout");
+        let joiner = spawn_handler(handler, endpoint_end).expect("spawn");
+        let mut text = String::new();
+
+        peer.read_to_string(&mut text).expect("peer read");
+        joiner.join().expect("the handler thread ends");
+
+        text
+    }
+
+    /// A value a registered handler captured reaches every endpoint opened with
+    /// it; each endpoint's thread lets go of the handler when it ends, and the
+    /// value lives exactly as long as the registered set that holds the handler.
+    #[test]
+    fn a_captured_value_reaches_each_endpoint_and_lives_with_its_registration() {
+        let registered = labels("renderer", "other");
+        let watched: Weak<dyn Fn(DuplexSocket) + Send + Sync> = Arc::downgrade(
+            &registered
+                .duplex_registrations()
+                .endpoint("alpha")
+                .expect("registered"),
+        );
+
+        assert_eq!(heard(&registered, "alpha"), "renderer");
+        assert_eq!(heard(&registered, "alpha"), "renderer");
+        assert_eq!(
+            watched.strong_count(),
+            1,
+            "an ended endpoint's thread still holds the handler"
+        );
+
+        drop(registered);
+
+        assert!(
+            watched.upgrade().is_none(),
+            "the handler outlived the registered set that held it"
+        );
+    }
+
+    /// Two endpoints registered with different captured values each see their own.
+    #[test]
+    fn endpoints_with_different_captured_values_each_see_their_own() {
+        let registered = labels("first", "second");
+
+        assert_eq!(heard(&registered, "alpha"), "first");
+        assert_eq!(heard(&registered, "beta"), "second");
+        assert_eq!(heard(&registered, "alpha"), "first");
     }
 }
