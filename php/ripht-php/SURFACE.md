@@ -150,7 +150,7 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     blocked: PHP runs handlers between opcodes and the loop sits in a native wait with no bound (measured: a
     `SIGUSR1` handler that called `cancel()` never ran under a hold). A script that installs one releases the hold
     through a signal frame, a sibling fiber's `cancel()`, or a deadline. A non-zero `max_execution_time` ends a hold
-    under `ripht run` (exit 124, no stop hooks; CONTRACT § signals), so a host that runs a daemon hold leaves it 0.
+    under `ripht run` and `consumer` (exit 124, no stop hooks; under `consumer serve` the parent then restarts the worker; CONTRACT § signals), so a host that runs a daemon hold leaves it 0.
     End of stream on the signal watch (the host closed it, or only half-closed its write side: both read as end of
     stream) ends the watch, and a hold in the process that observes signals then settles `HostFault('hold_unwakeable')`;
     that is unchanged by this row. Windows registers no `signals` endpoint, so a hold there with no deadline settles
@@ -168,7 +168,10 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     `parkHold` aware of crossing children. One more requirement for F-P41: today a child hold under a 20 s deadline
     outlives a `kill -9`'d parent by the full remaining time (measured in the review), because end of stream on the
     watch faults the hold; the child's parent-death watch needs end of stream to mean cancel, which changes the watch
-    semantics for that watch only. A daemon hold still belongs in the process that observes signals.
+    semantics for that watch only. Two facts make "register it through the existing watch" a semantics change and
+    not just a new handle: the scheduler keeps a single watch slot (`Scheduler::watchSignals` throws
+    `a signal watch is already live` for a second one), and `CancelCause` has no parent-death member (Deadline,
+    ParentCancel, SiblingFault, Explicit, Interrupt, Terminate). A daemon hold still belongs in the process that observes signals.
     Throws `LogicException` outside a
     scheduled fiber.
     The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).

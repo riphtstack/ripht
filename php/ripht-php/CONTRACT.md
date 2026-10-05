@@ -673,9 +673,14 @@ the mechanism against the test host's `echo` endpoint.
   example `set_time_limit(2)`) has its hold ended by PHP's fatal error about limit plus its 2 s hard
   timeout later, exit status 124, with no stop hooks run (pinned by `a_time_limit_ends_a_hold_by_exit_124`
   in `crates/ripht-cli/tests/run_signals.rs`; the interim timer loop dies the same way). `ripht run` and
-  the test host start with the limit 0. Under `consumer serve` a worker that set `set_time_limit(3)` was still
-  alive after 21 s in the independent review (F-P40-ripht-review-r1, F1; not re-run here), so that host is
-  not exposed today. A host that runs a daemon hold leaves `max_execution_time` at 0.
+  the test host start with the limit 0. `consumer` is exposed the same way (measured with `consumer script` and
+  `consumer serve --workers 2`, `set_time_limit(3)` in a ready entry): the timer is armed against wall-clock time on
+  this platform (Apple Silicon; see `Call::execution_time_remaining` in `ripht-php-sapi`), PHP's fatal error
+  ends the background worker at about the limit plus the hard timeout, and the `consumer serve` parent restarts it
+  (a new pid about every 5 s, the ready entries running again each time). A process that "stays alive" under
+  `consumer serve` after a `set_time_limit` is therefore the role being restarted, not one process surviving. Consumer's
+  `SapiConfig` sets no `max_execution_time`, so a script that never calls `set_time_limit` runs with 0. A host
+  that runs a daemon hold leaves `max_execution_time` at 0 and no code in the process calls `set_time_limit`.
 - **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
   script that never enters `Runtime::run`) ends the process from the watcher thread without waiting on
   the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins
