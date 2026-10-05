@@ -8,6 +8,7 @@ use Ripht\Apps;
 use Ripht\Channel\SelectResult;
 use Ripht\Outcome\Refused;
 use Ripht\Progress;
+use Ripht\Runtime\Diagnostics;
 
 /**
  * The supervision context AND the nursery — the surface a consumer builds on.
@@ -118,6 +119,14 @@ interface Context
      *         in a user-created `\Fiber`, in the root's teardown)
      */
     public function shielded(callable $work, float $grace): mixed;
+
+    /**
+     * A snapshot of this context's subtree (this context and every context derived from it):
+     * the fiber-local records its live fibers hold, walked at read time, and how many times a
+     * fiber bound in it resumed from a park. The root's `liveBindings` counts every live
+     * record in the run. For tests and diagnostics, not a metrics API.
+     */
+    public function diagnostics(): Diagnostics;
 
     /** Seconds until the tightest deadline, or INF. */
     public function remaining(): float;

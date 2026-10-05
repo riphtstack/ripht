@@ -121,6 +121,7 @@ final class Runtime implements RuntimeContract
             $this->onTeardownFault,
             $apps,
         );
+        $scheduler->adoptRoot($root);
         $scope = $boots === null ? $root : $this->bootScope($root, $boots);
         $result = null;
         $thrown = null;

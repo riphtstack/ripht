@@ -968,7 +968,7 @@ const HOLDING_ROOT_AND_CHILD: &str = r#"
         $scheduler = Ripht\Runtime\Scheduler::current();
         $c->onReap(static function () use ($scheduler): void {
             fwrite(STDERR, "REAPED:root\n");
-            fwrite(STDERR, "WAITS:" . $scheduler->waits() . "\n");
+            fwrite(STDERR, "WAITS:" . $scheduler->diagnostics()->waits . "\n");
         });
         $c->spawn(static function (Ripht\Contract\Context $child): void {
             $child->onReap(static function (): void {

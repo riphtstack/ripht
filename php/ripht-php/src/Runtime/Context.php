@@ -114,13 +114,19 @@ final class Context implements ContextContract
 
     private int $liveChildren = 0;
 
+    /**
+     * Resumes from a park by fibers whose binding to this context or a descendant has ended;
+     * a live binding's count is still on the binding ({@see Scheduler::pendingWakesUnder}).
+     */
+    private int $wakes = 0;
+
     /** @var ?\Fiber<mixed, mixed, mixed, mixed> */
     private ?\Fiber $closer = null;
 
     /**
      * The derivation hook, the teardown-fault sink, and the declared apps are all COPIED
      * into every child, never read through the parent — that is what makes them immutable
-     * down the chain, as {@see newChild} documents.
+     * down the chain, as {@see derive} documents.
      *
      * @param ?\Closure(int, FaultSnapshot, Completion): void $onTeardownFault the Runtime-level
      *        diagnostic sink for a teardown hook's swallowed fault — copied into every child like
@@ -266,14 +272,7 @@ final class Context implements ContextContract
     {
         $at = $this->scheduler->now() + (int) (max(0.0, $seconds) * 1_000_000_000);
         $min = $this->deadlineAt === null ? $at : min($this->deadlineAt, $at);
-        $node = new self(
-            $this->scheduler,
-            $this,
-            $min,
-            $this->onScopeDerived,
-            $this->onTeardownFault,
-            $this->apps,
-        );
+        $node = $this->derive($min);
         $node->graceBound = $this->graceBound && $min === $this->deadlineAt;
 
         return $this->adoptScope($node);
@@ -291,15 +290,7 @@ final class Context implements ContextContract
         $now = $this->scheduler->now();
         $at = $now > PHP_INT_MAX - (int) $ns ? PHP_INT_MAX : $now + (int) $ns;
         $enclosing = $this->enclosingShieldDeadline();
-        $shield = new self(
-            $this->scheduler,
-            $this,
-            $enclosing === null ? $at : min($enclosing, $at),
-            $this->onScopeDerived,
-            $this->onTeardownFault,
-            $this->apps,
-        );
-        $shield->shield = true;
+        $shield = $this->shieldUntil($enclosing === null ? $at : min($enclosing, $at));
         $shield->graceBound = true;
 
         $fiber = $this->scheduler->fiber(function () use ($work, $shield, $caller): void {
@@ -343,6 +334,22 @@ final class Context implements ContextContract
         return $thrown ?? new CancelSignal(CancelCause::Grace);
     }
 
+    /**
+     * A shield node under this context whose only deadline is `$deadlineAt`, exactly: no
+     * deadline above it caps it, and its expiry reads as `Deadline`. The cancel walk stops at
+     * it, as at the node {@see shielded} creates; it keeps its parent link for the subtree
+     * readings ({@see diagnostics}).
+     *
+     * @internal
+     */
+    public function shieldUntil(int $deadlineAt): self
+    {
+        $shield = $this->derive($deadlineAt);
+        $shield->shield = true;
+
+        return $shield;
+    }
+
     /** The deadline of the nearest shield at or above this node, or null outside every shield. */
     private function enclosingShieldDeadline(): ?int
     {
@@ -370,25 +377,33 @@ final class Context implements ContextContract
 
     /**
      * A concrete child on the same scheduler, inheriting this context's deadline
-     * (internal, self-typed). The declared apps and the derivation hook are COPIED into
-     * every child, never referenced through the parent: that is what makes them
-     * immutable down the chain — a child holds its own copy and has no way to add an app
-     * it did not inherit. The teardown-fault sink is copied the same way, so a deep
-     * child's throwing `onReap` reaches the tree's one shared sink.
+     * (internal, self-typed).
      */
     private function newChild(): self
     {
-        $child = new self(
+        $child = $this->derive($this->deadlineAt);
+        $child->graceBound = $this->graceBound;
+
+        return $child;
+    }
+
+    /**
+     * A node under this context with `$deadlineAt` as its deadline. The declared apps and the
+     * derivation hook are COPIED into every node, never referenced through the parent: that is
+     * what makes them immutable down the chain — a node holds its own copy and has no way to
+     * add an app it did not inherit. The teardown-fault sink is copied the same way, so a deep
+     * node's throwing `onReap` reaches the tree's one shared sink.
+     */
+    private function derive(?int $deadlineAt): self
+    {
+        return new self(
             $this->scheduler,
             $this,
-            $this->deadlineAt,
+            $deadlineAt,
             $this->onScopeDerived,
             $this->onTeardownFault,
             $this->apps,
         );
-        $child->graceBound = $this->graceBound;
-
-        return $child;
     }
 
     public function cancel(): void
@@ -860,6 +875,47 @@ final class Context implements ContextContract
          * @var list<Completion|Refused> $results
          */
         return $results;
+    }
+
+    public function diagnostics(): Diagnostics
+    {
+        return new Diagnostics(
+            $this->scheduler->liveBindingsUnder($this),
+            $this->wakes + $this->scheduler->pendingWakesUnder($this),
+        );
+    }
+
+    /**
+     * Whether `$node` is this context or one of its descendants. The run's root
+     * ({@see Scheduler::root}) encloses every node, an unbound fiber's null included.
+     *
+     * @internal
+     */
+    public function encloses(?self $node): bool
+    {
+        if ($this->scheduler->root() === $this) {
+            return true;
+        }
+        for (; $node !== null; $node = $node->parent) {
+            if ($node === $this) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Add the wakes of an ended binding to this context and every ancestor, so a subtree's
+     * settled count is one field.
+     *
+     * @internal
+     */
+    public function absorbWakes(int $count): void
+    {
+        for ($node = $this; $node !== null; $node = $node->parent) {
+            $node->wakes += $count;
+        }
     }
 
     public function awaitCancel(): never

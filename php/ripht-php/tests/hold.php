@@ -205,7 +205,7 @@ try {
     $waits = null;
     $siblingRan = null;
     new Runtime()->run(static function (ContextContract $c) use ($held, &$causes, &$waits, &$siblingRan): void {
-        $before = Scheduler::current()->waits();
+        $before = Scheduler::current()->diagnostics()->waits;
         $ran = false;
         $c->spawn(static function () use (&$ran): void {
             $ran = true;
@@ -221,7 +221,7 @@ try {
         $causes['ancestor'] = $held($nested);
 
         $causes['deadline'] = $held($c->withDeadline(0.0));
-        $waits = Scheduler::current()->waits() - $before;
+        $waits = Scheduler::current()->diagnostics()->waits - $before;
     });
     $assert($causes['own'] === CancelCause::Explicit, "{$case}: own cancel reads Explicit (got " . ($causes['own']?->name ?? 'none') . ')');
     $assert($causes['ancestor'] === CancelCause::ParentCancel, "{$case}: an ancestor's cancel reads ParentCancel (got " . ($causes['ancestor']?->name ?? 'none') . ')');
@@ -582,11 +582,11 @@ try {
             Time::sleep(0.6);
             Scheduler::current()->fdWrite($write, $frame('terminate'));
         });
-        $before = Scheduler::current()->waits();
+        $before = Scheduler::current()->diagnostics()->waits;
         try {
             $c->awaitCancel();
         } finally {
-            $waits = Scheduler::current()->waits() - $before;
+            $waits = Scheduler::current()->diagnostics()->waits - $before;
         }
     });
     $assert($cause === CancelCause::Terminate, "{$case}: released by the frame");
@@ -608,11 +608,11 @@ try {
             Time::sleep(0.5);
             Scheduler::current()->fdWrite($write, $frame('terminate'));
         });
-        $before = Scheduler::current()->waits();
+        $before = Scheduler::current()->diagnostics()->waits;
         try {
             $c->awaitCancel();
         } finally {
-            $waits = Scheduler::current()->waits() - $before;
+            $waits = Scheduler::current()->diagnostics()->waits - $before;
         }
     }, new Runtime(idle: Idle::after(0.05, static function () use (&$fired): void {
         $fired++;
@@ -713,21 +713,21 @@ try {
         assert($c instanceof Context);
         $watch($c);
         $target = $c->child();
-        $start = Scheduler::current()->pollCounts();
+        $start = Scheduler::current()->diagnostics();
         $mid = null;
         /** Phase 1: a 50 ms timer bounds the wait. Phase 2: a job on a Rust thread ends it, no timer is due, the poll has no bound. */
         $c->spawn(static function () use ($target, &$mid): void {
             Time::sleep(0.05);
-            $mid = Scheduler::current()->pollCounts();
+            $mid = Scheduler::current()->diagnostics();
             Offload::call('sleep', '300');
             $target->cancel();
         });
         $seen = $held($target);
-        $end = Scheduler::current()->pollCounts();
+        $end = Scheduler::current()->diagnostics();
         $phases = [
-            'timer' => ['unbounded' => $mid['unbounded'] - $start['unbounded'], 'bounded' => $mid['bounded'] - $start['bounded']],
-            'thread' => ['unbounded' => $end['unbounded'] - $mid['unbounded'], 'bounded' => $end['bounded'] - $mid['bounded']],
-            'longestBoundNs' => $end['longestBoundNs'],
+            'timer' => ['unbounded' => $mid->unboundedPolls - $start->unboundedPolls, 'bounded' => $mid->boundedPolls - $start->boundedPolls],
+            'thread' => ['unbounded' => $end->unboundedPolls - $mid->unboundedPolls, 'bounded' => $end->boundedPolls - $mid->boundedPolls],
+            'longestBoundNs' => $end->longestPollBoundNs,
         ];
     });
     $elapsedMs = (hrtime(true) - $t0) / 1_000_000;

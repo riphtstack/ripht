@@ -21,7 +21,6 @@ use Ripht\Contract\Context;
 use Ripht\Fixtures\Local\RequestId;
 use Ripht\Fixtures\Local\Tracker;
 use Ripht\Runtime\Runtime;
-use Ripht\Runtime\Scheduler;
 
 const BATCHES = 100;
 const PER_BATCH = 1_000;
@@ -40,7 +39,6 @@ $scenario = static function (Runtime $runtime): array {
     $r = [];
 
     $runtime->run(static function (Context $c) use (&$r): void {
-        $scheduler = Scheduler::current();
         $baseline = 0;
         $settled = 0;
         new RequestId('root')->bound(static function () use ($c, &$baseline, &$settled): void {
@@ -61,7 +59,7 @@ $scenario = static function (Runtime $runtime): array {
         gc_collect_cycles();
         $r['settled'] = $settled;
         $r['memory_within_bound'] = memory_get_usage() - $baseline < MEMORY_BOUND_BYTES;
-        $r['live_after_churn'] = $scheduler->liveBindings();
+        $r['live_after_churn'] = $c->diagnostics()->liveBindings;
 
         $kept = [];
         $weak = [];
@@ -76,7 +74,7 @@ $scenario = static function (Runtime $runtime): array {
         gc_collect_cycles();
         $r['kept_fibers'] = count(array_filter($kept, static fn (?\Fiber $f): bool => $f instanceof \Fiber && $f->isTerminated()));
         $r['kept_values_freed'] = count(array_filter($weak, static fn (\WeakReference $w): bool => $w->get() === null));
-        $r['live_with_kept'] = $scheduler->liveBindings();
+        $r['live_with_kept'] = $c->diagnostics()->liveBindings;
 
         $inheritedWeak = null;
         $keptChild = null;

@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.35
+# ripht-php SURFACE contract — v1.36
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -124,6 +124,29 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     raw completions positional, cancelled backfilled, **never throws**; optional bounded concurrency.
   - `child(): Context` · `withDeadline(float): Context` (min-only) · `cancel()` · `cancelled(): bool` ·
     `remaining(): float`.
+  - <a id="diagnostics"></a>`diagnostics(): Ripht\Runtime\Diagnostics` (v1.36) — a snapshot of this context's
+    subtree (this context and every context derived from it), for tests and diagnostics, not a metrics API.
+    `Diagnostics` is `final readonly` with two `int` fields:
+    - `liveBindings` — fiber-local records held by fibers whose body has not ended and whose bound context
+      lies in the subtree. Computed at read time by walking the scheduler's live records (no cost on spawn
+      or resume; a read costs one pass over the live fibers and their ancestor chains). The root counts
+      every live record in the run, an unbound fiber's included. "The root" is the Runtime's root
+      context, the one `$main` receives when no boot file is in use. With a boot file, `$main` receives
+      a `withCarried` child of that root: its reading covers its own subtree and leaves out unbound fibers
+      and anything bound outside it. The run-wide reading, under a boot file too, is
+      `Scheduler::current()->diagnostics()` (§ Testing).
+    - `wakes` — how many times a fiber bound in the subtree resumed from a park, whatever ended the park:
+      a timer, I/O readiness, a channel peer, a join, a shield's end, a cancel, a deadline, a hold's end.
+      A fiber's start is not a wake. A resume costs one increment on the fiber's binding; when the binding
+      ends (the fiber finishes or rebinds) its count moves onto the bound context and every ancestor, and a
+      read adds the counts of the subtree's live bindings to that. A resume of a fiber with no bound context
+      counts nowhere. Each bind allocates one small binding record. A fiber rebound to a shield counts there,
+      and the shield's parent link carries the count up. The `shielded` node's parent is the context it was
+      called on. A Duplex drain's shield hangs under the context the duplex loop fiber is bound to when the
+      drain starts, else under the Runtime's root context, and has no parent only on a scheduler with no
+      root context.
+    Adding `diagnostics()` to `Ripht\Contract\Context` is a breaking change for any other implementer of
+    that interface.
   - `interrupt(): void` (v1.24) — cancels this context as a user interrupt: cause `Interrupt`, the
     cause SIGINT delivers. Parked fibers release with `CancelSignal(Interrupt)`; one that leaves `run()`
     uncaught exits 130 quietly (`Runtime::run`, above). A prompt reading Ctrl-C calls this, not `cancel()`.
@@ -180,7 +203,7 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     ParentCancel, SiblingFault, Explicit, Interrupt, Terminate). A daemon hold still belongs in the process that observes signals.
     Throws `LogicException` outside a
     scheduled fiber.
-    The scheduler counts loop waits for diagnostics (`Scheduler::waits(): int`, `@internal`).
+    The scheduler counts loop waits for diagnostics (`Scheduler::diagnostics()->waits`, § Testing).
   - `shielded(callable(Context): R $work, float $grace): R` (v1.32) — run `$work` to completion even when
     this context is cancelled, bounded by `$grace` seconds alone: the teardown that must finish (a flush, a
     rollback, a goodbye frame) from a unit that is already cancelled, or from its `onReap` hook. `$work` runs
@@ -893,6 +916,17 @@ Testing needs no framework: the seams production uses ARE the test surface.
   constructor refuse a negative `$wallFromNs` with `ClockRefused`, as they refuse a bad `$heldClockLimit`.
   A deterministic in-process crossing runs on the same scheduler, so the far unit
   reads the same epoch and the same instant as its caller; nothing is carried.
+- **Diagnostic readings** (v1.36). `Context::diagnostics()` reads one subtree ([§ Execution](#diagnostics)).
+  `Scheduler::current()->diagnostics(): Ripht\Runtime\RunDiagnostics` reads the whole run, whatever
+  context `$main` received (a boot file included). `RunDiagnostics` is `final readonly` with six `int`
+  fields: `liveBindings` (every live fiber-local record in the run, bound or not) and `wakes` (every wake
+  counted under the Runtime's root context), which equal the root context's `diagnostics()`; then the
+  event-loop facts, which cannot be attributed to a unit (one wait or poll serves every parked fiber):
+  `waits` (turns the loop waited with nothing ready: a reactor poll, a sleep, or a virtual-clock jump; a
+  hold adds the turn it blocks in and one per event that ends it), `unboundedPolls` and `boundedPolls`
+  (reactor polls without and with a timeout, a zero timeout included), and `longestPollBoundNs`. Every
+  count runs from the scheduler's start; a test reads two snapshots and subtracts. For tests and
+  diagnostics, not a metrics API. These replace `Scheduler::liveBindings()`, `waits()` and `pollCounts()`, which are removed.
 - **Fakes through the carrier.** Build the `Env` with the fake in place and hand it to a scope with
   `withCarried($fakeEnv)` (~~or a test `Comproot` over a test `configSnapshot`~~ — superseded 2026-09-29, see [§ Apps and boot files](#apps-and-boot-files) — or a
   test boot file whose env reads a test config slice); the unit resolves it at dispatch exactly as in

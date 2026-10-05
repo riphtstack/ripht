@@ -131,7 +131,7 @@ $scenario = static function (\Closure $runtime): array {
          * `finally`; its record leaves the live count and its bound value is freed.
          */
         $scheduler = Scheduler::current();
-        $before = $scheduler->liveBindings();
+        $before = $c->diagnostics()->liveBindings;
         $value = new RequestId('destroyed');
         $weak = \WeakReference::create($value);
         $fiber = $scheduler->fiber(static function () use ($value, &$r): void {
@@ -143,10 +143,10 @@ $scenario = static function (\Closure $runtime): array {
         }, Scheduler::currentBindings());
         unset($value);
         $fiber->start();
-        $r['destroyed_live_while_suspended'] = $scheduler->liveBindings() - $before;
+        $r['destroyed_live_while_suspended'] = $c->diagnostics()->liveBindings - $before;
         unset($fiber);
         gc_collect_cycles();
-        $r['destroyed_live_after'] = $scheduler->liveBindings() - $before;
+        $r['destroyed_live_after'] = $c->diagnostics()->liveBindings - $before;
         $r['destroyed_value_freed'] = $weak->get() === null;
     });
 

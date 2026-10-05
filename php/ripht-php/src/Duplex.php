@@ -640,11 +640,11 @@ final class Duplex
             return;
         }
         $this->drainCause = $cause;
-        $this->shield = new RuntimeContext(
-            $this->scheduler,
-            null,
-            $this->scheduler->now() + (int) (self::CANCEL_DRAIN_SECONDS * 1_000_000_000),
-        );
+        $deadlineAt = $this->scheduler->now() + (int) (self::CANCEL_DRAIN_SECONDS * 1_000_000_000);
+        $parent = ($this->loopFiber !== null ? $this->scheduler->contextOf($this->loopFiber) : null)
+            ?? $this->scheduler->root();
+        $this->shield = $parent?->shieldUntil($deadlineAt)
+            ?? new RuntimeContext($this->scheduler, null, $deadlineAt);
         $this->finishing = true;
         $this->outputDropped = $this->hasPendingOut();
         $this->pendingSlot = null;

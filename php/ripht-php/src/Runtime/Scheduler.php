@@ -68,7 +68,7 @@ final class Scheduler
      */
     private array $holds = [];
 
-    /** How many times the loop waited with nothing ready; see {@see waits}. */
+    /** How many times the loop waited with nothing ready; see {@see diagnostics}. */
     private int $waits = 0;
 
     /** @var list<\Throwable> defects the scheduler caught to protect the loop */
@@ -76,10 +76,10 @@ final class Scheduler
 
     /**
      * Which context each live fiber runs under — the binding cancellation uses to
-     * decide whether a parked fiber must release. Set by `runFramed` (and the root)
-     * when a fiber starts, cleared when it finishes.
+     * decide whether a parked fiber must release — and the wakes it counted under it. Set
+     * by `runFramed` (and the root) when a fiber starts, cleared when it finishes.
      *
-     * @var \SplObjectStorage<\Fiber<mixed, mixed, mixed, mixed>, Context>
+     * @var \SplObjectStorage<\Fiber<mixed, mixed, mixed, mixed>, Binding>
      */
     private \SplObjectStorage $contexts;
 
@@ -141,6 +141,9 @@ final class Scheduler
     private int $selectRotor = 0;
 
     private static ?self $current = null;
+
+    /** The run's root context, set once by {@see adoptRoot}. */
+    private ?Context $root = null;
 
     /**
      * @param int $heldClockLimitNs how long, in real nanoseconds, an explicitly held handle
@@ -264,16 +267,16 @@ final class Scheduler
     }
 
     /**
-     * How many fiber-local records are held for fibers whose body has not ended — the
-     * running and suspended scheduled fibers.
+     * How many fiber-local records are held for fibers whose body has not ended and whose
+     * bound context `$scope` encloses. Walks the live records at read time.
      *
      * @internal
      */
-    public function liveBindings(): int
+    public function liveBindingsUnder(Context $scope): int
     {
         $live = 0;
-        foreach ($this->bindings as $bindings) {
-            if (!$bindings->released) {
+        foreach ($this->bindings as $fiber => $bindings) {
+            if (!$bindings->released && $scope->encloses($this->contextOf($fiber))) {
                 $live++;
             }
         }
@@ -282,7 +285,53 @@ final class Scheduler
     }
 
     /**
-     * Bind a fiber to the context it runs under (for cancellation targeting).
+     * How many times fibers bound under `$scope` resumed from a park since they were bound:
+     * the counts their contexts have not absorbed yet.
+     *
+     * @internal
+     */
+    public function pendingWakesUnder(Context $scope): int
+    {
+        return $this->pendingWakes($scope->encloses(...));
+    }
+
+    /** @param \Closure(Context): bool $counts */
+    private function pendingWakes(\Closure $counts): int
+    {
+        $wakes = 0;
+        foreach ($this->contexts as $fiber) {
+            $binding = $this->contexts[$fiber];
+            if ($binding->wakes > 0 && $counts($binding->context)) {
+                $wakes += $binding->wakes;
+            }
+        }
+
+        return $wakes;
+    }
+
+    /**
+     * Record the run's root context: the one whose readings count every fiber in the run.
+     *
+     * @internal
+     */
+    public function adoptRoot(Context $root): void
+    {
+        $this->root = $root;
+    }
+
+    /**
+     * The run's root context, or null before a {@see Runtime} adopted one.
+     *
+     * @internal
+     */
+    public function root(): ?Context
+    {
+        return $this->root;
+    }
+
+    /**
+     * Bind a fiber to the context it runs under (for cancellation targeting). A binding it
+     * replaces hands its wakes to the context it named.
      *
      * @internal
      *
@@ -290,11 +339,12 @@ final class Scheduler
      */
     public function bindContext(\Fiber $fiber, Context $context): void
     {
-        $this->contexts[$fiber] = $context;
+        $this->unbindContext($fiber);
+        $this->contexts[$fiber] = new Binding($context);
     }
 
     /**
-     * Drop a fiber's context binding once it finishes.
+     * Drop a fiber's context binding once it finishes, handing its wakes to that context.
      *
      * @internal
      *
@@ -302,7 +352,14 @@ final class Scheduler
      */
     public function unbindContext(\Fiber $fiber): void
     {
+        $binding = $this->contexts[$fiber] ?? null;
+        if ($binding === null) {
+            return;
+        }
         unset($this->contexts[$fiber]);
+        if ($binding->wakes > 0) {
+            $binding->context->absorbWakes($binding->wakes);
+        }
     }
 
     /**
@@ -316,7 +373,7 @@ final class Scheduler
      */
     public function contextOf(\Fiber $fiber): ?Context
     {
-        return $this->contexts->offsetExists($fiber) ? $this->contexts[$fiber] : null;
+        return $this->contexts->offsetExists($fiber) ? $this->contexts[$fiber]->context : null;
     }
 
     /** The scheduler driving the current fiber (set during run). */
@@ -629,27 +686,29 @@ final class Scheduler
     }
 
     /**
-     * How many times the loop waited because nothing was ready: one per turn that went to
-     * the reactor, slept, or jumped the virtual clock. A hold adds the turn it blocks in
-     * and one per event that ends it, never one per interval.
-     *
-     * @internal
+     * A snapshot of the whole run: every live fiber-local record, every wake under the root
+     * context, and how often the loop waited and how it polled. With no root context adopted,
+     * the wakes are those of the bindings still live.
      */
-    public function waits(): int
+    public function diagnostics(): RunDiagnostics
     {
-        return $this->waits;
-    }
+        $live = 0;
+        foreach ($this->bindings as $bindings) {
+            if (!$bindings->released) {
+                $live++;
+            }
+        }
+        $wakes = $this->root?->diagnostics()->wakes ?? $this->pendingWakes(static fn (): bool => true);
+        $polls = $this->reactor->pollCounts();
 
-    /**
-     * How the loop has polled the reactor: with no timeout, with one, and the longest timeout.
-     *
-     * @internal
-     *
-     * @return array{unbounded: int, bounded: int, longestBoundNs: int}
-     */
-    public function pollCounts(): array
-    {
-        return $this->reactor->pollCounts();
+        return new RunDiagnostics(
+            $live,
+            $wakes,
+            $this->waits,
+            $polls['unbounded'],
+            $polls['bounded'],
+            $polls['longestBoundNs'],
+        );
     }
 
     /** Half-close a socket handle's write side; its read side and any park on it stay live. */
@@ -1285,13 +1344,22 @@ final class Scheduler
         return $this->faults;
     }
 
-    /** @param \Fiber<mixed, mixed, mixed, mixed> $fiber */
+    /**
+     * Start or resume one fiber. A scheduled fiber suspends only by parking, so every resume
+     * here is a wake, counted on the fiber's binding; the start is not.
+     *
+     * @param \Fiber<mixed, mixed, mixed, mixed> $fiber
+     */
     private function step(\Fiber $fiber, mixed $value): void
     {
         try {
             if (!$fiber->isStarted()) {
                 $fiber->start();
             } elseif ($fiber->isSuspended()) {
+                $binding = $this->contexts[$fiber] ?? null;
+                if ($binding !== null) {
+                    $binding->wakes++;
+                }
                 $fiber->resume($value);
             }
         } catch (\Throwable $defect) {
