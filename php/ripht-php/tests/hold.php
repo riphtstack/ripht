@@ -32,7 +32,7 @@ declare(strict_types=1);
  *  21) deterministic_scheduler_ignores_the_watch — a watch on the virtual clock is no wake source for a hold
  *  22) release_order_follows_the_wake_order    — timers release before holds when one cancel reaches both
  *  23) watch_end_of_stream_faults_the_hold     — the host ending the watch leaves a hold nothing can end
- *  24) an_unbounded_hold_blocks_without_a_timeout — the reactor is polled with no timeout while a hold waits
+ *  24) an_unbounded_hold_blocks_without_a_timeout — a timer's wait is bounded, the hold's own wait has no timeout
  *  25) hold_ends_at_the_deadline_of_the_fibers_context — a hold on the root, held by a fiber under a deadline
  *  26) half_close_ends_the_watch_like_a_close — write+shutdown and shutdown alone fault the hold as a close does
  *
@@ -679,31 +679,37 @@ try {
 $case = 'an_unbounded_hold_blocks_without_a_timeout';
 try {
     $t0 = hrtime(true);
-    $delta = null;
+    $phases = null;
     $seen = null;
-    $causeOf(static function (ContextContract $c) use ($watch, $held, &$delta, &$seen): void {
+    $causeOf(static function (ContextContract $c) use ($watch, $held, &$phases, &$seen): void {
         assert($c instanceof Context);
         $watch($c);
         $target = $c->child();
-        $before = Scheduler::current()->pollCounts();
-        /** A job on a Rust thread ends the wait; the unit that waits on it parks on a handle, so no timer is due. */
-        $c->spawn(static function () use ($target): void {
+        $start = Scheduler::current()->pollCounts();
+        $mid = null;
+        /** Phase 1: a 50 ms timer bounds the wait. Phase 2: a job on a Rust thread ends it, no timer is due, the poll has no bound. */
+        $c->spawn(static function () use ($target, &$mid): void {
+            Time::sleep(0.05);
+            $mid = Scheduler::current()->pollCounts();
             Offload::call('sleep', '300');
             $target->cancel();
         });
         $seen = $held($target);
-        $after = Scheduler::current()->pollCounts();
-        $delta = [
-            'unbounded' => $after['unbounded'] - $before['unbounded'],
-            'bounded' => $after['bounded'] - $before['bounded'],
-            'longestBoundNs' => $after['longestBoundNs'],
+        $end = Scheduler::current()->pollCounts();
+        $phases = [
+            'timer' => ['unbounded' => $mid['unbounded'] - $start['unbounded'], 'bounded' => $mid['bounded'] - $start['bounded']],
+            'thread' => ['unbounded' => $end['unbounded'] - $mid['unbounded'], 'bounded' => $end['bounded'] - $mid['bounded']],
+            'longestBoundNs' => $end['longestBoundNs'],
         ];
     });
     $elapsedMs = (hrtime(true) - $t0) / 1_000_000;
     $assert($seen === CancelCause::Explicit, "{$case}: released by the unit's cancel (got " . ($seen?->name ?? 'none') . ')');
     $assert($elapsedMs >= 250.0 && $elapsedMs < 5_000.0, "{$case}: the hold waited for the Rust thread (elapsed {$elapsedMs} ms)");
-    $assert($delta !== null && $delta['unbounded'] >= 1, "{$case}: the reactor was polled with no timeout (" . json_encode($delta) . ')');
-    $assert($delta !== null && $delta['bounded'] === 0, "{$case}: no poll carried a timeout while the hold waited (" . json_encode($delta) . ')');
+    $assert($phases !== null && $phases['timer']['bounded'] >= 1, "{$case}: the timer's wait was a bounded poll (" . json_encode($phases) . ')');
+    $assert($phases !== null && $phases['timer']['unbounded'] === 0, "{$case}: no poll was unbounded while a timer was due (" . json_encode($phases) . ')');
+    $assert($phases !== null && $phases['thread']['unbounded'] >= 1, "{$case}: the hold's own wait was an unbounded poll (" . json_encode($phases) . ')');
+    $assert($phases !== null && $phases['thread']['bounded'] === 0, "{$case}: no poll carried a timeout once only the thread could end it (" . json_encode($phases) . ')');
+    $assert($phases !== null && $phases['longestBoundNs'] <= 100_000_000, "{$case}: no poll was bounded past the timer (" . json_encode($phases) . ')');
 } catch (\Throwable $error) {
     $failures[] = "{$case}: threw " . $error::class . ": {$error->getMessage()}";
 }
@@ -748,10 +754,12 @@ try {
             $settled = new Runtime()->run(static function (ContextContract $c) use ($watch, $kind): array {
                 assert($c instanceof Context);
                 $write = $watch($c);
+                /** No watchdog timer here: a timer would itself be a wake source and hide the unwakeable fault. */
                 $c->spawn(static function () use ($write, $kind): void {
                     $scheduler = Scheduler::current();
                     if ($kind === 1) {
-                        $scheduler->fdWrite($write, 'not a frame');
+                        /** Two bytes: a valid start of a length prefix, so the watch reads data, then the half-close. */
+                        $scheduler->fdWrite($write, "\0\0");
                     }
                     if ($kind === 0) {
                         $scheduler->closeHandle($write);
@@ -760,12 +768,14 @@ try {
                     }
                 });
 
-                return $c->parallel([static function (ContextContract $x): never {
+                $settled = $c->parallel([static function (ContextContract $x): never {
                     $x->awaitCancel();
                 }]);
+
+                return $settled;
             });
             $unit = $settled[0] ?? null;
-            $reasons[$unit instanceof HostFault ? $unit->reason : get_debug_type($unit)] = true;
+            $reasons[$unit instanceof HostFault ? $unit->reason : ($unit instanceof Cancelled ? 'Cancelled:' . $unit->cause->name : get_debug_type($unit))] = true;
         }
         $outcomes[$way] = array_keys($reasons);
     }
