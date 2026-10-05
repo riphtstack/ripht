@@ -21,3 +21,6 @@ target/
 # (the shipping library is ripht-php/). Their build outputs are already ignored above.
 /spikes/reactor-wait-bridge/
 /spikes/ripht-php-mvp/
+
+# The interim PHP-layer roadmap the Ripht sessions keep beside the code; planning notes, not source.
+/.roadmap/
