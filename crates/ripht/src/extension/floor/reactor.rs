@@ -27,7 +27,9 @@
 //! [`reset`] closes every handle and restores the standard descriptors' original
 //! open-file flags ([`sys::std_reset`]). Handle ids are never reused across a
 //! reset — the counter keeps climbing — so an id a request held before a reset is
-//! `unknown_handle` afterwards, never an alias of a newer handle.
+//! `unknown_handle` afterwards, never an alias of a newer handle. The reset also
+//! drops the record of each standard stream's handle, so the next request's
+//! [`adopt_std`] duplicates the stream afresh.
 
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
@@ -61,6 +63,10 @@ struct Reactor {
     /// [`adopt_std`]). [`read`] and [`write`] pass this to [`sys::recv`] and
     /// [`sys::send`], which choose the call a standard stream needs.
     non_socket: HashSet<u64>,
+    /// The request's handle for stdin, stdout, and stderr (indexed by `which`) while
+    /// it stays open. [`close`] and [`close_all`] drop the record, so the next
+    /// [`adopt_std`] duplicates the stream again.
+    std_handles: [Option<u64>; 3],
     next: u64,
 }
 
@@ -91,6 +97,7 @@ pub fn open() -> Result<(), String> {
             fds: HashMap::new(),
             armed: HashSet::new(),
             non_socket: HashSet::new(),
+            std_handles: [None; 3],
             next: 1,
         });
     }
@@ -169,6 +176,7 @@ fn close_all(slot: &mut Option<Reactor>) {
 
         reactor.fds.clear();
         reactor.non_socket.clear();
+        reactor.std_handles = [None; 3];
     }
 }
 
@@ -184,7 +192,7 @@ pub(crate) fn hold_lock_while(body: impl FnOnce()) {
 /// test can use a pipe in place of fd 0, 1, or 2.
 #[cfg(all(test, unix))]
 pub(crate) fn adopt_as_std(source: std::os::fd::RawFd) -> Result<u64, String> {
-    adopt_descriptor(source)
+    adopt_descriptor(source, None)
 }
 
 /// Mints a connected stream pair ([`sys::pair`]); returns opaque
@@ -464,14 +472,18 @@ pub fn adopt(socket: Owned) -> Result<u64, String> {
     })
 }
 
-/// Adopts a DUPLICATE of a standard descriptor — `0`=stdin, `1`=stdout, `2`=stderr
-/// — into the reactor as an opaque handle that behaves exactly like a socketpair
-/// end (`arm`/`poll`/`read`/`write`/`close` all apply). [`sys::adopt_std`] `dup`s
-/// `which` (the originals 0/1/2 are NEVER touched) and sets the duplicate
-/// non-blocking and `CLOEXEC`; the handle is recorded as a non-socket so [`write`]
-/// uses `write` (a pipe/tty returns `ENOTSOCK` from `send`). SIGPIPE on that path is guarded process-wide by
-/// the host, not per-fd. Opens the process-global poller first, so a std stream can
-/// be the first handle a process registers.
+/// Returns the request's handle for a standard descriptor — `0`=stdin, `1`=stdout,
+/// `2`=stderr — adopting a DUPLICATE of it first when none is open. The handle is
+/// recorded per stream, so a repeated ask returns it again until it is closed
+/// ([`close`]) or the request ends ([`reset`]); the next ask after either adopts a
+/// fresh duplicate. The adopted handle is an opaque reactor handle that behaves
+/// exactly like a socketpair end (`arm`/`poll`/`read`/`write`/`close` all apply).
+/// [`sys::adopt_std`] `dup`s `which` (the originals 0/1/2 are NEVER touched) and
+/// sets the duplicate non-blocking and `CLOEXEC`; the handle is recorded as a
+/// non-socket so [`write`] uses `write` (a pipe/tty returns `ENOTSOCK` from
+/// `send`). SIGPIPE on that path is guarded process-wide by the host, not per-fd.
+/// Opens the process-global poller first, so a std stream can be the first handle
+/// a process registers.
 ///
 /// NOTE: a `dup` shares the open-file description, so the `O_NONBLOCK` set here also
 /// applies to the original 0/1/2 — and, under a terminal, to the shell's own
@@ -489,25 +501,50 @@ pub fn adopt(socket: Owned) -> Result<u64, String> {
 /// pressure until the flags are restored. A caller relying on a blocking fd 0/1/2
 /// elsewhere must not do so while its stream is adopted.
 pub fn adopt_std(which: i32) -> Result<u64, String> {
-    if !(0..=2).contains(&which) {
-        return Err("bad_which".to_string());
+    adopt_std_from(which, which)
+}
+
+/// [`adopt_std`] recording the handle as standard stream `which` while
+/// duplicating `source`; production passes `which` itself, and a test a pipe.
+fn adopt_std_from(which: i32, source: i32) -> Result<u64, String> {
+    let slot = usize::try_from(which)
+        .ok()
+        .filter(|slot| *slot < 3)
+        .ok_or_else(|| "bad_which".to_string())?;
+
+    open()?;
+    if let Some(id) = with_reactor(|reactor| Ok(reactor.std_handles[slot]))? {
+        return Ok(id);
     }
 
-    adopt_descriptor(which)
+    adopt_descriptor(source, Some(slot))
 }
 
 /// Adopts a duplicate of `source` as a non-socket handle, recording `source`'s
-/// original open-file flags first. [`adopt_std`] is the only production caller;
-/// it validates `source` as a standard descriptor.
-fn adopt_descriptor(source: i32) -> Result<u64, String> {
+/// original open-file flags first, and records the handle as standard stream
+/// `slot` in the same critical section. When `slot` already names an open handle
+/// by then, the new duplicate is closed and that handle returned, so two callers
+/// racing past [`adopt_std_from`]'s lookup never orphan a duplicate. [`adopt_std`]
+/// is the only production caller; it validates `source` as a standard descriptor.
+fn adopt_descriptor(source: i32, slot: Option<usize>) -> Result<u64, String> {
     open()?;
     let fd = sys::adopt_std(source)?;
 
     with_reactor(|reactor| {
+        if let Some(existing) = slot
+            .and_then(|slot| reactor.std_handles[slot])
+            .filter(|existing| reactor.fds.contains_key(existing))
+        {
+            return Ok(existing);
+        }
+
         let id = reactor.next;
         reactor.next += 1;
         reactor.fds.insert(id, fd);
         reactor.non_socket.insert(id);
+        if let Some(slot) = slot {
+            reactor.std_handles[slot] = Some(id);
+        }
         Ok(id)
     })
 }
@@ -522,6 +559,11 @@ pub fn close(id: u64) -> Result<(), String> {
         }
         reactor.fds.remove(&id);
         reactor.non_socket.remove(&id);
+        for slot in &mut reactor.std_handles {
+            if *slot == Some(id) {
+                *slot = None;
+            }
+        }
         Ok(())
     })
 }
@@ -719,7 +761,7 @@ mod tests {
 
         assert_eq!(original & libc::O_NONBLOCK, 0, "a fresh pipe is blocking");
 
-        let id = adopt_descriptor(source.as_raw_fd()).expect("adopt");
+        let id = adopt_descriptor(source.as_raw_fd(), None).expect("adopt");
 
         assert_ne!(
             raw_open_file_flags(source.as_raw_fd()) & libc::O_NONBLOCK,
@@ -809,7 +851,7 @@ mod tests {
         let (read_end, write_end) = std::io::pipe().expect("pipe");
         let source = write_end.into_raw_fd();
         let original = raw_open_file_flags(source);
-        let adopted_id = adopt_descriptor(source).expect("adopt");
+        let adopted_id = adopt_descriptor(source, None).expect("adopt");
 
         reset();
 
@@ -855,6 +897,63 @@ mod tests {
         close(b).expect("close b");
     }
 
+    /// Repeated asks for one standard stream return the request's one handle; closing
+    /// it lets the next ask adopt a new working handle; a reset drops the record, so
+    /// the next ask never names the closed id. A pipe stands in for fd 1.
+    #[cfg(unix)]
+    #[test]
+    fn a_std_stream_is_adopted_once_until_closed_or_reset() {
+        let _globals = test_globals();
+
+        let (read_end, write_end) = std::io::pipe().expect("pipe");
+        let source = OwnedFd::from(write_end);
+        let stdout = || adopt_std_from(1, source.as_raw_fd()).expect("adopt");
+
+        let first = stdout();
+        assert_eq!(stdout(), first, "a repeated ask returns the same handle");
+
+        close(first).expect("close");
+        let reopened = stdout();
+        assert_ne!(reopened, first, "a closed handle is not handed out again");
+        assert_eq!(write(reopened, b"x").expect("the new handle writes"), 1);
+        assert_eq!(stdout(), reopened);
+
+        reset();
+        let after_reset = stdout();
+        assert!(after_reset > reopened, "a reset leaves no record behind");
+        assert_eq!(write(after_reset, b"y").expect("writes after reset"), 1);
+
+        let mut read_end = read_end;
+        let mut seen = [0_u8; 2];
+        std::io::Read::read_exact(&mut read_end, &mut seen).expect("read");
+        assert_eq!(&seen, b"xy");
+
+        reset();
+    }
+
+    /// Recording a second duplicate for a stream that already has an open handle
+    /// keeps the first: the second duplicate is closed, not left in the table.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_record_for_one_stream_keeps_the_first_handle() {
+        let _globals = test_globals();
+
+        open().expect("open reactor");
+        let (read_end, write_end) = std::io::pipe().expect("pipe");
+        let source = OwnedFd::from(write_end);
+        let handles = || with_reactor(|reactor| Ok(reactor.fds.len())).expect("reactor");
+
+        let first = adopt_descriptor(source.as_raw_fd(), Some(1)).expect("first record");
+        let held = handles();
+        let second = adopt_descriptor(source.as_raw_fd(), Some(1)).expect("second record");
+
+        assert_eq!(second, first, "the slot keeps its open handle");
+        assert_eq!(handles(), held, "the second duplicate is not orphaned");
+
+        reset();
+        drop(read_end);
+    }
+
     /// A std-stream handle is a pipe or tty; a pipe stands in for it here.
     #[cfg(unix)]
     #[test]
@@ -863,7 +962,7 @@ mod tests {
 
         let (read_end, write_end) = std::io::pipe().expect("pipe");
         let source = OwnedFd::from(write_end);
-        let id = adopt_descriptor(source.as_raw_fd()).expect("adopt");
+        let id = adopt_descriptor(source.as_raw_fd(), None).expect("adopt");
 
         assert_eq!(shutdown_write(id).err().as_deref(), Some("not_socket"));
 

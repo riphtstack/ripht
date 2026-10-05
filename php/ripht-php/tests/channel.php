@@ -148,6 +148,27 @@ $fan = new Runtime()->run(static function (Context $c): array {
 });
 $assert($fan === ['a1', 'a2', 'b1'], 'select fans in across channels until each closes (got: ' . implode(',', $fan) . ')');
 
+/**
+ * 4b) select rotates its scan start: with two channels that are always ready (both
+ *     closed and empty), repeated selects alternate which one wins.
+ */
+$winners = new Runtime()->run(static function (Context $c): array {
+    $a = $c->channel(1);
+    $b = $c->channel(1);
+    $a->close();
+    $b->close();
+    $winners = [];
+    for ($i = 0; $i < 4; $i++) {
+        $winners[] = $c->select($a, $b)->channel === $a ? 'a' : 'b';
+    }
+
+    return $winners;
+});
+$assert(
+    $winners === ['a', 'b', 'a', 'b'] || $winners === ['b', 'a', 'b', 'a'],
+    'select alternates between two always-ready channels (got: ' . implode(',', $winners) . ')',
+);
+
 /** 5) close drains the buffer, THEN receive throws ChannelClosed. */
 $drain = new Runtime()->run(static function (Context $c): array {
     $channel = $c->channel(3);

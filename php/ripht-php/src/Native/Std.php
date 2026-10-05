@@ -7,8 +7,8 @@ namespace Ripht\Native;
 /**
  * The ONE place the `ripht_std_stream` native is touched (the containment boundary,
  * SURFACE.md § Layering) — the standard-stream sibling of {@see Reactor} and
- * {@see Forking}. It registers a duplicate of a process standard descriptor
- * (0=stdin, 1=stdout, 2=stderr) in the reactor and hands back the opaque handle;
+ * {@see Forking}. It hands back the request's opaque handle over a process standard
+ * descriptor (0=stdin, 1=stdout, 2=stderr), which the floor registers in the reactor;
  * a native refusal (an invalid `which`, a dup/fcntl failure) raises
  * {@see ReactorFault}, never a value leaking past this boundary. Nothing else in
  * the library calls `ripht_std_stream` directly.
@@ -22,10 +22,10 @@ namespace Ripht\Native;
 final class Std
 {
     /**
-     * Register a reactor handle over standard `$which` (0=stdin, 1=stdout,
-     * 2=stderr) and return its opaque handle. Each call DUPs the std fd afresh in
-     * Rust, so the caller ({@see \Ripht\Std}) memoizes to dup once per stream per
-     * process rather than leaking a descriptor on every call.
+     * The request's opaque reactor handle over standard `$which` (0=stdin,
+     * 1=stdout, 2=stderr). The floor DUPs the std fd on the first call and keeps
+     * the handle, so repeated calls return the same handle until it is closed or
+     * the request ends.
      */
     public function stream(int $which): int
     {

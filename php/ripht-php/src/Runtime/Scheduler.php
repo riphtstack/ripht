@@ -137,6 +137,9 @@ final class Scheduler
 
     private readonly Reactor $reactor;
 
+    /** Rotates where each {@see Channel::select} starts its scan, for fairness across channels. */
+    private int $selectRotor = 0;
+
     private static ?self $current = null;
 
     /**
@@ -202,6 +205,17 @@ final class Scheduler
         }
 
         return $scheduler->bindings[$fiber] ?? null;
+    }
+
+    /**
+     * The index among `$count` channels where the next {@see Channel::select} starts its
+     * scan; each call moves the start one further.
+     *
+     * @internal
+     */
+    public function selectStart(int $count): int
+    {
+        return $this->selectRotor++ % $count;
     }
 
     /**

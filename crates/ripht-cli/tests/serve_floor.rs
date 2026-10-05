@@ -71,7 +71,7 @@ if (($_GET['case'] ?? '') === 'child') {
 $previous = isset($_GET['handle']) ? ripht_fd_write((int) $_GET['handle'], 'x') : null;
 
 header('Content-Type: application/json');
-echo json_encode(['stream' => ripht_std_stream(1), 'previous' => $previous]);
+echo json_encode(['stream' => ripht_std_stream(1), 'again' => ripht_std_stream(1), 'previous' => $previous]);
 "#;
 
 /// The stand-in for `composer check-platform-reqs --format=json`.
@@ -348,8 +348,9 @@ fn dechunk(mut body: &[u8]) -> Vec<u8> {
     }
 }
 
-/// A request's floor native answers through a `ripht` worker, the handle it
-/// opened is closed before the next request, and a request's
+/// A request's floor native answers through a `ripht` worker, a repeated std
+/// stream ask returns the request's one handle, the handle it opened is closed
+/// before the next request, which is handed a fresh one, and a request's
 /// `ripht_process_run` boots its child from the application's Composer autoload
 /// with the worker's fingerprint secret.
 #[test]
@@ -364,6 +365,10 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
         "ripht_std_stream refused: {first}"
     );
     assert!(first["previous"].is_null(), "first request: {first}");
+    assert_eq!(
+        first["again"], first["stream"],
+        "a repeated ask in one request returns its one handle: {first}"
+    );
 
     let handle = first["stream"]["handle"]
         .as_u64()
@@ -375,6 +380,10 @@ fn serve_runs_floor_natives_in_a_ripht_worker() {
         "handle {handle} survived into the next request: {second}"
     );
     assert_eq!(second["stream"]["ok"], true, "second request: {second}");
+    assert_ne!(
+        second["stream"]["handle"], first["stream"]["handle"],
+        "the next request is handed a fresh handle, never the closed id: {second}"
+    );
 
     let round_trip = server.get_json("/?case=fork");
 

@@ -12,11 +12,11 @@ use Ripht\Native\Std as NativeStd;
  * do over a socket pair — non-blocking, backpressured, and parking the fiber rather
  * than blocking the carrier thread.
  *
- * Each stream is DUPed once per process and its handle MEMOIZED: repeated calls to
- * {@see in}/{@see out}/{@see err} return the SAME handle, never a fresh dup (which
- * would leak one descriptor per call). Memoization is process-scoped static state; a
- * `runProcess` child is a fresh process with a fresh statics table, so it dups its
- * own std fds independently — no handle crosses the fork.
+ * The floor owns each stream's handle: it DUPs the stream once per request and keeps
+ * it, so repeated calls to {@see in}/{@see out}/{@see err} return the SAME handle until
+ * it is closed or the request ends; the next call after either gets a fresh dup. This
+ * class holds nothing. A `runProcess` child dups its own std fds — no handle crosses
+ * the fork.
  *
  * BINDING NOTE — the dup always targets the PROCESS fd 0/1/2, and each host makes
  * those the right descriptors. A serve worker puts framed responses on a private
@@ -30,11 +30,6 @@ final class Std
     private const int STDIN = 0;
     private const int STDOUT = 1;
     private const int STDERR = 2;
-
-    /** @var array<int, int> memoized `which` => opaque reactor handle (dup once per stream) */
-    private static array $handles = [];
-
-    private static ?NativeStd $native = null;
 
     /** The opaque reactor handle over stdin (fd 0). */
     public static function in(): int
@@ -56,6 +51,6 @@ final class Std
 
     private static function handle(int $which): int
     {
-        return self::$handles[$which] ??= (self::$native ??= new NativeStd())->stream($which);
+        return new NativeStd()->stream($which);
     }
 }

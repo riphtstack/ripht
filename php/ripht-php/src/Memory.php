@@ -15,8 +15,6 @@ use Ripht\Native\Memory as NativeMemory;
  */
 final class Memory
 {
-    private static ?NativeMemory $native = null;
-
     /**
      * Read the heap and resident figures now.
      *
@@ -25,7 +23,7 @@ final class Memory
      */
     public static function snapshot(): Snapshot
     {
-        $resident = (self::$native ??= new NativeMemory())->tryRead();
+        $resident = new NativeMemory()->tryRead();
 
         return new Snapshot(
             heapUsed: memory_get_usage(),

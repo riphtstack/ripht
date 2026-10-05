@@ -3,8 +3,9 @@
 //!
 //! - **fd reactor** (`ripht_fd_*`): the floor's readiness reactor over opaque
 //!   integer handles ([`super::reactor`]).
-//! - **std streaming** (`ripht_std_stream`): registers a DUP of a process standard
-//!   descriptor (stdin/stdout/stderr) as one of those opaque reactor handles, so
+//! - **std streaming** (`ripht_std_stream`): the request's DUP of a process standard
+//!   descriptor (stdin/stdout/stderr) as one of those opaque reactor handles, made on
+//!   the first ask and returned again until it is closed or the request ends, so
 //!   `Io` reads/writes stdin/stdout/stderr non-blocking and backpressured.
 //! - **offload** (`ripht_offload_thread`): hands CPU work to a Rust thread that
 //!   signals completion through a reactor-polled socketpair.
@@ -789,10 +790,11 @@ unsafe extern "C" fn zif_fd_shutdown_write(
 
 /// `ripht_std_stream(int $which): array` → `{ok, handle}`
 ///
-/// Registers a reactor handle over a standard descriptor — `0`=stdin, `1`=stdout,
+/// The request's reactor handle over a standard descriptor — `0`=stdin, `1`=stdout,
 /// `2`=stderr — so `Io` reads and writes it non-blocking and backpressured like any
-/// socketpair handle. Rust DUPs the std fd (never touching 0/1/2 themselves), sets the
-/// duplicate non-blocking + CLOEXEC, and registers it ([`reactor::adopt_std`]). An
+/// socketpair handle. The first ask DUPs the std fd (never touching 0/1/2 themselves),
+/// sets the duplicate non-blocking + CLOEXEC, and registers it; repeated asks return
+/// that handle until it is closed or the request ends ([`reactor::adopt_std`]). An
 /// invalid `which`, or a dup/fcntl failure, is a refusal value (`bad_which` / the
 /// syscall reason), never a throw across the boundary.
 unsafe extern "C" fn zif_std_stream(execute_data: *mut c_void, return_value: *mut ReturnValue) {

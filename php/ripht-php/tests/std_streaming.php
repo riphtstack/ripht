@@ -15,6 +15,9 @@ declare(strict_types=1);
  *   3) backpressure park — a 256 KiB `Io::writeAll(Std::err())` fills the pipe and PARKS
  *      on writable (the gate delays draining), while a concurrent ticker fiber keeps
  *      advancing; the full payload then arrives byte-exact on the child's REAL stderr.
+ *   4) the floor's one handle — repeated `Std::out()` returns the request's one handle;
+ *      once it is closed the id is unknown, and the next `Std::out()` is a new handle
+ *      that writes `STD-REOPEN-OK` to the REAL stdout (the gate finds it there).
  *
  * Run (from php/ripht-php): `composer test`. The stage runner feeds stdin and leaves
  * stderr unread long enough for the write to park (`Check::StdStreaming`); a bare
@@ -25,6 +28,8 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context;
 use Ripht\Io;
+use Ripht\Native\Reactor;
+use Ripht\Native\ReactorFault;
 use Ripht\Outcome\Completed;
 use Ripht\Runtime\Runtime;
 use Ripht\Std;
@@ -57,8 +62,8 @@ for ($i = 0; $i < 251; $i++) {
 $payload = substr(str_repeat($block, intdiv(PAYLOAD_LEN, 251) + 1), 0, PAYLOAD_LEN);
 $framed = ERR_BEGIN . $payload . ERR_END;
 
-/** Memoization: repeated Std::out() hands back the one handle, never a fresh dup. */
-$assert(Std::out() === Std::out(), 'Std::out() memoizes to one handle per process');
+/** The floor keeps the request's handle: repeated Std::out() hands back the one handle, never a fresh dup. */
+$assert(Std::out() === Std::out(), 'Std::out() returns the request\'s one handle');
 $assert(Std::in() !== Std::out(), 'each stream is a distinct handle');
 
 $ticks = 0;
@@ -129,6 +134,21 @@ $assert(
     $ticksAtWriteStart >= 0 && $ticksAtWriteDone > $ticksAtWriteStart,
     "the ticker advanced DURING the parked stderr write (start={$ticksAtWriteStart}, done={$ticksAtWriteDone})",
 );
+
+/** 4) Closing the handle drops the floor's record; the next ask is a new, working handle. */
+$reactor = new Reactor();
+$closed = Std::out();
+$reactor->close($closed);
+try {
+    $reactor->write($closed, '');
+    $assert(false, 'a closed std handle is unknown');
+} catch (ReactorFault $fault) {
+    $assert(str_contains($fault->getMessage(), 'unknown_handle'), "a closed std handle is unknown ({$fault->getMessage()})");
+}
+$reopened = Std::out();
+$assert($reopened !== $closed, 'Std::out() after a close is a new handle');
+$assert(Std::out() === $reopened, 'the new handle is the request\'s one handle');
+$reactor->write($reopened, "STD-REOPEN-OK\n");
 
 /** Gate-visible sentinels, echoed to the real stdout after the marker. */
 if ($stdinSeen === STDIN_INPUT) {

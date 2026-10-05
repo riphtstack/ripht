@@ -41,9 +41,6 @@ final class Channel implements ChannelContract
     /** @var list<array{fiber: \Fiber<mixed, mixed, mixed, mixed>, value: mixed}> parked senders, FIFO */
     private array $senders = [];
 
-    /** Rotates the select scan start for fairness across channels. */
-    private static int $rotor = 0;
-
     public function __construct(
         private readonly Scheduler $scheduler,
         private readonly int $capacity,
@@ -200,7 +197,7 @@ final class Channel implements ChannelContract
             throw new \LogicException('Context::select needs at least one channel');
         }
 
-        $start = self::$rotor++ % $count;
+        $start = $scheduler->selectStart($count);
         for ($i = 0; $i < $count; $i++) {
             $ready = $channels[($start + $i) % $count]->pollReady();
             if ($ready !== null) {

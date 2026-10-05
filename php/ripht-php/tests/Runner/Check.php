@@ -31,6 +31,7 @@ enum Check
         'STD-STDOUT-MARKER;',
         'STD-STDIN-OK',
         'STD-BACKPRESSURE-PARKED',
+        'STD-REOPEN-OK',
     ];
 
     /** Bytes written to the child's stdin before it is closed. */

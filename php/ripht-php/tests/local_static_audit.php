@@ -3,11 +3,13 @@
 declare(strict_types=1);
 
 /**
- * Fiber-local storage keeps no process-wide state of its own: every value lives in a
- * per-fiber record the running scheduler owns. This stage tokenizes every file under
- * `src/Local/` and `src/Runtime/Scheduler.php` and refuses, naming `file:line`:
+ * The library keeps no process-wide copy of state an owner already holds: fiber-local
+ * values live in a per-fiber record the running scheduler owns, and native-held state
+ * stays in the floor. This stage tokenizes every file under `src/` (recursively) and
+ * refuses, naming `file:line`:
  *
- * - a static property declaration, except `Scheduler::$current`;
+ * - a static property declaration, except `Scheduler::$current` and `BootFile`'s four,
+ *   which mirror PHP's process-wide class table;
  * - a function-static variable (`static $x` inside a function body);
  * - a namespace-level `const`;
  * - a `define(` call.
@@ -19,7 +21,10 @@ declare(strict_types=1);
  */
 
 $root = dirname(__DIR__);
-$allowedStaticProperties = ['src/Runtime/Scheduler.php' => ['Scheduler::$current']];
+$allowedStaticProperties = [
+    'src/Runtime/Scheduler.php' => ['Scheduler::$current'],
+    'src/Runtime/BootFile.php' => ['BootFile::$loaded', 'BootFile::$faults', 'BootFile::$evaluating', 'BootFile::$next'],
+];
 
 $failures = [];
 $assert = static function (bool $cond, string $label) use (&$failures): void {
@@ -28,9 +33,14 @@ $assert = static function (bool $cond, string $label) use (&$failures): void {
     }
 };
 
-$files = glob("{$root}/src/Local/*.php") ?: [];
-$files[] = "{$root}/src/Runtime/Scheduler.php";
-$assert(count($files) > 1, 'src/Local/ has files to audit');
+$files = [];
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("{$root}/src", FilesystemIterator::SKIP_DOTS)) as $file) {
+    if ($file instanceof SplFileInfo && $file->getExtension() === 'php') {
+        $files[] = $file->getPathname();
+    }
+}
+sort($files);
+$assert(in_array("{$root}/src/Runtime/Scheduler.php", $files, true), 'src/ is audited recursively');
 
 /**
  * Every finding in one file, as `[line, what]`.
@@ -129,10 +139,14 @@ foreach ($files as $path) {
     }
 }
 
-/** The allowed property is still found where it is declared, so the scan reaches it. */
-$scheduler = @file_get_contents("{$root}/src/Runtime/Scheduler.php");
-$found = is_string($scheduler) ? array_column($audit($scheduler), 1) : [];
-$assert(in_array('static property Scheduler::$current', $found, true), 'src/Runtime/Scheduler.php: the scan finds the allowed Scheduler::$current');
+/** Every allowed property is still found where it is declared, so the scan reaches it. */
+foreach ($allowedStaticProperties as $relative => $names) {
+    $code = @file_get_contents("{$root}/{$relative}");
+    $found = is_string($code) ? array_column($audit($code), 1) : [];
+    foreach ($names as $name) {
+        $assert(in_array("static property {$name}", $found, true), "{$relative}: the scan finds the allowed {$name}");
+    }
+}
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures, 'audited' => $audited], JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES), "\n";
 exit($failures === [] ? 0 : 1);

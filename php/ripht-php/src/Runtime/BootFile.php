@@ -26,6 +26,9 @@ use Ripht\Outcome\Refused;
  */
 final class BootFile
 {
+    // These four are static because they mirror PHP's process-wide class table: a second
+    // evaluation of a boot file would redeclare its classes, so the engine leaves no other owner.
+
     /** @var array<string, App|Refused> real path => the outcome of its one evaluation */
     private static array $loaded = [];
 

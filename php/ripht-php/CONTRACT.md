@@ -85,11 +85,14 @@ work over stdin/stdout/stderr non-blocking and backpressured — the same treatm
 `ripht_net_connect` handle gets, no new handle protocol.
 
 - `ripht_std_stream(int which): {ok, handle}` — `which` is `0`=stdin, `1`=stdout, `2`=stderr; a bad
-  `which` or a dup/fcntl failure is a refusal VALUE (`bad_which` / the syscall reason). RUST **DUPs**
-  the std fd (`dup(which)` — it NEVER modifies fd 0/1/2 themselves; the originals stay usable for
-  normal PHP output/echo), sets the DUP **non-blocking** (`O_NONBLOCK`) and `CLOEXEC` like every other
-  handle, and registers it as an ordinary reactor handle. `ripht_fd_arm`/`poll`/`read`/`write`/`close`
-  all apply to the returned handle exactly as to a socketpair end.
+  `which` or a dup/fcntl failure is a refusal VALUE (`bad_which` / the syscall reason). It returns the
+  request's handle for that stream: the first call **DUPs** the std fd (`dup(which)` — it NEVER modifies
+  fd 0/1/2 themselves; the originals stay usable for normal PHP output/echo), sets the DUP
+  **non-blocking** (`O_NONBLOCK`) and `CLOEXEC` like every other handle, registers it as an ordinary
+  reactor handle, and records it per stream in the reactor. Repeated calls return the same handle until
+  it is closed (`ripht_fd_close`) or the request ends (the floor's reset); the next call after either
+  dups afresh, never naming the closed id (`floor/reactor.rs` `adopt_std`). `ripht_fd_arm`/`poll`/`read`/
+  `write`/`close` all apply to the returned handle exactly as to a socketpair end.
 - **Three implementation facts a caller must know.** (1) The reactor writes a std handle with `write`,
   not `send`: a pipe/tty returns `ENOTSOCK` from `send`. SIGPIPE on that path is guarded by the host
   ignoring SIGPIPE process-wide (socket handles keep their per-send `MSG_NOSIGNAL` / `SO_NOSIGPIPE`).
@@ -111,7 +114,7 @@ the transport):** **`Std::out()` MUST bind to the worker's PRIVATE application-s
 framed-transport stdout** — the worker protocol puts framed RESPONSES on inherited stdout, so sharing that
 fd for application stdout would interleave app bytes into response frames (protocol breakage). The PHP
 surface ({@see \Ripht\Std}) is identical on every host — only what the process has on fd 0/1/2 differs.
-`ripht_std_stream` always duplicates the process's own fd 0/1/2 (`floor/reactor.rs:584-590`); each host
+`ripht_std_stream` always hands back a duplicate of the process's own fd 0/1/2 (`floor/reactor.rs` `adopt_std`); each host
 makes that the right descriptor:
 
 | Host | fd 0 → `Std::in()` | fd 1 → `Std::out()` | fd 2 → `Std::err()` |

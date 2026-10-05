@@ -1,4 +1,4 @@
-# ripht-php SURFACE contract — v1.34
+# ripht-php SURFACE contract — v1.35
 
 The PHP seam between **ripht-php (mechanism)** and its **consumers** (a plain PHP app or any framework).
 This file IS the boundary: consumers code to it, ripht-php implements it, and any change is agreed by both
@@ -686,7 +686,9 @@ $ctx->runProcess(new Reindex($ids), app: 'indexer');   // default app: 'main'
   outcome whatever it was. That holds for the root boot, every in-process crossing, a second Runtime, and
   the deterministic runtime (once per app per process there too); a spawned child evaluates its own copy
   once and boots exactly one app. The cache is unbounded by design, one entry per distinct boot file:
-  eviction would evaluate a file twice.
+  eviction would evaluate a file twice. It is process-wide static state because it mirrors PHP's
+  process-wide class table: a second evaluation would redeclare the file's classes, so the engine
+  leaves no other owner (v1.35).
 - **The file's scope.** A boot file runs in its own scope with one variable, `$boot` (the `Boot` of the
   load that evaluates it). It may require other files, and it may read `$boot` — a host library's boot
   file can read the app's own boot file path from `$boot->config`, require it, and return the `App` it
@@ -799,8 +801,12 @@ empty; `ChannelClosed` when closed+drained), `close()`, `closeWith(T $last): boo
 ## Std streams · Duplex
 
 - `Ripht\Std::in()/out()/err(): int` — the process standard streams as opaque reactor handles for `Io`
-  (non-blocking, backpressured, parking the fiber). Each is dup'd once per process and memoized. Which
-  descriptor each host puts on fd 0/1/2 is in CONTRACT.md § std streaming.
+  (non-blocking, backpressured, parking the fiber). Each is dup'd once per request by the floor, which
+  keeps it; the same handle is returned until it is closed or the request ends, and the next call after
+  either dups afresh (v1.35). PHP keeps no copy, so fetch the handle once per write loop; each call asks
+  the floor (measured on a release build: 20 ns per fetch from a PHP-side cache before v1.35, 315 ns per
+  fetch from the floor, against about 790 ns for one 13-byte `Io::write`). Which descriptor each host
+  puts on fd 0/1/2 is in CONTRACT.md § std streaming.
 - `Ripht\Duplex::open(Context $context, string $endpoint, Policy $policy): Duplex` — a persistent
   bidirectional PHP↔Rust channel to a NAMED endpoint, owned by one spawned loop fiber bound to
   `$context` (it cannot outlive its scope). `onEvent(\Closure $handler)` registers the inbound consumer

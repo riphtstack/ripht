@@ -34,8 +34,6 @@ final class Offload
 
     private const string STATUS_PANICKED = "\x02";
 
-    private static ?NativeOffload $native = null;
-
     /**
      * Run `$job` with `$input` and return its reply.
      *
@@ -45,7 +43,7 @@ final class Offload
     public static function call(string $job, string $input): string
     {
         $scheduler = Scheduler::current();
-        $handle = (self::$native ??= new NativeOffload())->call($job, $input);
+        $handle = new NativeOffload()->call($job, $input);
         $chunks = [];
         try {
             do {
