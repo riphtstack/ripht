@@ -745,8 +745,22 @@ pub fn signal_subscriber(socket: DuplexSocket) {
     let Ok(writer) = stream.try_clone() else {
         return;
     };
-    let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+    serve_registered(
+        NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed),
+        &stream,
+        writer,
+    );
+}
 
+/// Registers the subscriber `id` with the list the watcher frames signals to, acknowledges
+/// it, reads until the peer ends the stream, and removes it again, so a signal never
+/// writes to a closed peer. Registration and removal live here together: a caller that
+/// skipped this function would leave a subscriber nobody frames a signal to.
+///
+/// The `subscribed` frame is written under the list's lock, as [`deliver`] takes it, so a
+/// signal frame never precedes it. A frame that cannot be written ends the subscription
+/// before it registers.
+fn serve_registered(id: u64, stream: &UnixStream, writer: UnixStream) {
     {
         let mut subscribers = subscribers();
 
@@ -757,12 +771,6 @@ pub fn signal_subscriber(socket: DuplexSocket) {
         subscribers.push(Subscriber { id, stream: writer });
     }
 
-    serve_registered(id, &stream);
-}
-
-/// Reads the registered subscriber `id` until the peer ends the stream, then removes it
-/// from the list the watcher frames signals to, so a signal never writes to a closed peer.
-fn serve_registered(id: u64, stream: &UnixStream) {
     read_subscriber(stream);
 
     subscribers().retain(|subscriber| subscriber.id != id);
@@ -887,9 +895,9 @@ mod tests {
     use ripht_host::process::events::ObservedSignal;
 
     use super::{
-        Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, Subscriber, frame, on_event,
-        on_settle, read_subscriber, read_until_end, release, serve_registered, signal_frame,
-        subscriber_wait, subscribers,
+        Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
+        read_subscriber, read_until_end, release, serve_registered, signal_frame, subscriber_wait,
+        subscribers,
     };
     use crate::extension::floor::{duplex, reactor, test_globals};
 
@@ -1276,22 +1284,27 @@ mod tests {
         }
     }
 
-    /// A subscriber that ends must leave the list the watcher frames signals to.
+    /// A subscriber is registered while it serves, acknowledged first, and removed when it ends.
     #[test]
-    fn a_subscriber_that_ends_is_deregistered() {
-        let (local, peer) = pair();
-        let id = 9_000_001;
-        subscribers().push(Subscriber {
-            id,
-            stream: local.try_clone().expect("clone"),
-        });
-        let reader = thread::spawn(move || serve_registered(id, &local));
+    fn a_subscriber_is_registered_while_it_serves_and_removed_when_it_ends() {
+        use std::io::Read;
 
-        thread::sleep(Duration::from_millis(100));
+        let (local, peer) = pair();
+        let writer = local.try_clone().expect("clone");
+        let mut peer_reader = peer.try_clone().expect("clone");
+        let id = 9_000_001;
+        let reader = thread::spawn(move || serve_registered(id, &local, writer));
+
+        let mut acknowledged = [0_u8; 64];
+        let read = peer_reader
+            .read(&mut acknowledged)
+            .expect("the subscribed frame");
+        assert!(read > 0, "the subscription was acknowledged");
         assert!(
             subscribers().iter().any(|subscriber| subscriber.id == id),
             "a live subscriber is registered"
         );
+        drop(peer_reader);
         drop(peer);
         reader.join().expect("reader");
 
