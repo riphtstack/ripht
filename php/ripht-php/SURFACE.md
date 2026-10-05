@@ -301,19 +301,19 @@ that API:
 - `Snapshot` has no replacement: a `Shared` instance is the same object on both sides of a spawn.
 - A key is a class, so two independent values of one meaning need two classes.
 
-- ~~`Local\Key<T>` — immutable. `new Key(Inheritance $inheritance)` (required, no default).~~
-  - ~~`with(T $value, callable(): R $body): R` — bind for `$body`'s extent in the current fiber and return
+* ~~`Local\Key<T>` — immutable. `new Key(Inheritance $inheritance)` (required, no default).~~
+  * ~~`with(T $value, callable(): R $body): R` — bind for `$body`'s extent in the current fiber and return
     what it returns. The previous binding (or its absence) is restored when `$body` returns or throws,
     including a `CancelSignal` from any cancel cause and an `Unwind`; nested `with()` calls shadow.~~
-  - ~~`get(): T` — the bound value; throws `Local\Unbound` when nothing is bound.~~
-  - ~~`find(): T|null` — one lookup; null when unbound or outside a scheduled fiber; never throws. The
+  * ~~`get(): T` — the bound value; throws `Local\Unbound` when nothing is bound.~~
+  * ~~`find(): T|null` — one lookup; null when unbound or outside a scheduled fiber; never throws. The
     read for a hot path where the key is unbound most of the time. A key whose values may be null uses
     `bound()` to tell the two apart.~~
-  - ~~`bound(): bool`.~~
-- ~~`Local\Slot<T>` — mutable, one value per fiber. `new Slot(\Closure(): T $initial, Inheritance
+  * ~~`bound(): bool`.~~
+* ~~`Local\Slot<T>` — mutable, one value per fiber. `new Slot(\Closure(): T $initial, Inheritance
   $inheritance)`; `$initial` runs lazily on a fiber's first `get()` (never shared, so a mutable initial
   object cannot leak between fibers). `get(): T` · `set(T $value): void`.~~
-- ~~`Local\Inheritance` — `Inherit` · `Snapshot` · `Isolate`, deciding what a fiber spawned by the
+* ~~`Local\Inheritance` — `Inherit` · `Snapshot` · `Isolate`, deciding what a fiber spawned by the
   scheduler receives from the fiber that spawned it:~~
 
 | ~~Policy~~ | ~~`Key` (immutable)~~ | ~~`Slot` (mutable)~~ |
@@ -322,7 +322,7 @@ that API:
 | ~~`Snapshot`~~ | ~~identical to `Inherit` (an immutable value cannot tell a copy from a share)~~ | ~~the child starts from the parent's value at spawn and is independent after; the copy is shallow (an object value is the same object)~~ |
 | ~~`Isolate`~~ | ~~the child starts unbound~~ | ~~the child starts from `$initial`~~ |
 
-- ~~**Declaring a key.** PHP refuses `new` in a class constant, so a key is a namespaced constant
+* ~~**Declaring a key.** PHP refuses `new` in a class constant, so a key is a namespaced constant
   (`const REQUEST_ID = new Key(Inheritance::Inherit);`) or a property with a `new` default
   (`private(set) Key $requestId = new Key(Inheritance::Inherit)` with `@param Key<string>`). PHPStan
   does not read `@var` on a namespaced constant, so the property form is the one that carries `T` to

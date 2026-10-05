@@ -21,6 +21,7 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Completion;
 use Ripht\Contract\Context;
+use Ripht\Fixtures\Local\Delegate;
 use Ripht\Fixtures\Local\Principal;
 use Ripht\Fixtures\Local\RequestId;
 use Ripht\Fixtures\Local\Service;
@@ -174,6 +175,12 @@ $scenario = static function (Runtime $runtime): array {
         ]);
         $r['one_binding_per_base_after'] = $name(Principal::current());
 
+        /** A subclass that uses the trait again has its own key: both bindings stand side by side. */
+        $r['reused_trait_own_key'] = new User('ada')->bound(static fn (): array => new Delegate('ops')->bound(static fn (): array => [
+            $name(Principal::current()),
+            $name(Delegate::current()),
+        ]));
+
         /** A refill launched from a completing sibling inherits the caller's record. */
         $refill = new RequestId('caller-key')->bound(static fn (): array => $c->parallel([
             static fn (): ?string => new RequestId('first-sibling')->bound($id),
@@ -239,6 +246,7 @@ $scenario = static function (Runtime $runtime): array {
 $user = 'Ripht\Fixtures\Local\User:ada';
 $service = 'Ripht\Fixtures\Local\Service:billing';
 $expected = [
+    'reused_trait_own_key' => ['Ripht\\Fixtures\\Local\\User:ada', 'Ripht\\Fixtures\\Local\\Delegate:ops'],
     'nested' => ['outer', 'inner', 'outer'],
     'nested_after' => null,
     'returns_body_value' => 'body',
