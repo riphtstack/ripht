@@ -673,12 +673,18 @@ the mechanism against the test host's `echo` endpoint.
   example `set_time_limit(2)`) has its hold ended by PHP's fatal error about limit plus its 2 s hard
   timeout later, exit status 124, with no stop hooks run (pinned by `a_time_limit_ends_a_hold_by_exit_124`
   in `crates/ripht-cli/tests/run_signals.rs`; the interim timer loop dies the same way). `ripht run` and
-  the test host start with the limit 0. `consumer` is exposed the same way (measured with `consumer script` and
-  `consumer serve --workers 2`, `set_time_limit(3)` in a ready entry): the timer is armed against wall-clock time on
-  this platform (Apple Silicon; see `Call::execution_time_remaining` in `ripht-php-sapi`), PHP's fatal error
-  ends the background worker at about the limit plus the hard timeout, and the `consumer serve` parent restarts it
-  (a new pid about every 5 s, the ready entries running again each time). A process that "stays alive" under
-  `consumer serve` after a `set_time_limit` is therefore the role being restarted, not one process surviving. Consumer's
+  the test host start with the limit 0. `consumer` is exposed to a non-zero limit too, with a different outcome:
+  the form above (exit 124, limit plus the 2 s hard timeout, message `Maximum execution time of 2+2 seconds`)
+  is `ripht run`. Under `consumer serve --workers N`, a ready entry that calls `set_time_limit(3)` ends the
+  background worker with the soft fatal error at the limit itself (message `Maximum execution time of 3 seconds
+  exceeded`, exit status 255, per the independent review; I measured the message and the restarts, not the
+  status), and the `consumer serve` parent restarts it after its 100/200/400 ms backoff: a restart cycle of about 4 s
+  (review), the ready entries running again each time (I measured 3 ready runs with 3 distinct pids in 12 s; the
+  review measured 6 pids and 6 ready runs in 24 s). `consumer script` with `set_time_limit(2); sleep(8)` ends at 2.09 s
+  with the same soft fatal error (measured). The timer is armed against wall-clock time on this platform (Apple
+  Silicon; `Call::execution_time_remaining` in `ripht-php-sapi`). Why the hold's unbounded poll does not defer the
+  fatal error under `consumer serve` as it does under `ripht run` is not explained here. A worker that "stays alive"
+  under `consumer serve` after a `set_time_limit` is the role being restarted, not one process surviving. Consumer's
   `SapiConfig` sets no `max_execution_time`, so a script that never calls `set_time_limit` runs with 0. A host
   that runs a daemon hold leaves `max_execution_time` at 0 and no code in the process calls `set_time_limit`.
 - **Forced exit.** A second signal, 2 s without the run ending, or a first signal with no subscriber (a
