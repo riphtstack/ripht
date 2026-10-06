@@ -27,6 +27,7 @@ const ROOT_MODE: u32 = 0o700;
 const LOCK_MODE: u32 = 0o600;
 const CREATE_ATTEMPTS: usize = 16;
 
+/// Names stages unique within the process; it moves with the process-facts row.
 static STAGE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Creates `root` with mode `0700` when absent, requires it to be private to

@@ -33,6 +33,7 @@ use crate::{
     directory_sync,
 };
 
+/// Names prefix paths unique within the process; it moves with the process-facts row.
 static PREFIX_PATH_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const STATIC_PHP_CLI_PREFIX_IDENTITY_SCHEMA_VERSION: u32 = 1;
 const MAX_PREFIX_TREE_DEPTH: usize = 256;

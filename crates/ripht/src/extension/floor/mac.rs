@@ -56,6 +56,7 @@ const EPHEMERAL_LENGTH: usize = 32;
 pub(crate) const MAX_TRANSFER_LENGTH: usize = 64;
 
 /// The secret the process's natives mint and verify with, set once.
+/// It moves with the process-facts row.
 static INSTALLED: OnceLock<FingerprintSecret> = OnceLock::new();
 
 /// The key the operation-fingerprint natives MAC with.

@@ -6,7 +6,6 @@
 //! test can hold the acknowledgement back past the moment PHP opens the endpoint,
 //! whatever the thread timing, and prove what PHP does before it arrives.
 
-use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
@@ -19,24 +18,18 @@ use ripht::extension::{
 /// The name PHP opens, the same as the floor's endpoint.
 const ENDPOINT: &str = "signals";
 
-/// How long each subscription sleeps before registering. Process-global because a
-/// duplex handler is a plain `fn`; set once, before the engine process is entered.
-static DELAY: OnceLock<Duration> = OnceLock::new();
-
 /// Registers `"signals"` in place of `SignalEndpoint`, with every subscription
 /// delayed. It requires the runtime floor, which is what lets PHP open it.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DelayedSignalEndpoint;
+pub(crate) struct DelayedSignalEndpoint {
+    /// How long each subscription sleeps before registering.
+    delay: Duration,
+}
 
 impl DelayedSignalEndpoint {
-    /// The endpoint, with every subscription delayed by `delay`. Refuses a second
-    /// delay in the same process.
-    pub(crate) fn new(delay: Duration) -> Result<Self, String> {
-        DELAY
-            .set(delay)
-            .map_err(|_| "the signals subscribe delay is already set".to_string())?;
-
-        Ok(Self)
+    /// The endpoint, with every subscription delayed by `delay`.
+    pub(crate) fn new(delay: Duration) -> Self {
+        Self { delay }
     }
 }
 
@@ -54,12 +47,16 @@ impl EngineExtension for DelayedSignalEndpoint {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(ENDPOINT, delayed_subscriber)
+        let delay = self.delay;
+
+        registry
+            .duplex()?
+            .endpoint(ENDPOINT, move |socket| delayed_subscriber(socket, delay))
     }
 }
 
-fn delayed_subscriber(socket: DuplexSocket) {
-    thread::sleep(DELAY.get().copied().unwrap_or_default());
+fn delayed_subscriber(socket: DuplexSocket, delay: Duration) {
+    thread::sleep(delay);
 
     signal_subscriber(socket);
 }

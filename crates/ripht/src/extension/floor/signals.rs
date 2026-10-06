@@ -37,16 +37,19 @@ use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use libc::c_int;
 use ripht_host::process::events::ObservedSignal;
 
+use super::Floor;
+use super::duplex::DuplexEndpoints;
 use super::endpoint::DuplexSocket;
 use super::protocol::signal_name;
-use super::{duplex, reactor, sys};
+use super::reactor::Reactor;
+use super::sys;
 use crate::extension::descriptor::{
     Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion,
 };
@@ -65,28 +68,40 @@ const RESET_RETRY: Duration = Duration::from_millis(2);
 /// The duplex endpoint name PHP opens to receive signal frames.
 const ENDPOINT: &str = "signals";
 
+/// What the forced exit releases: the floor's reactor and duplex endpoints, when
+/// the process has a floor. The watcher thread owns them for the process's life.
+type Held = Option<(Arc<Reactor>, Arc<DuplexEndpoints>)>;
+
 /// The pid that installed the handler. A process with another pid is a
 /// `pcntl_fork` child, which the handler gives the default action.
+/// It mirrors the process that installed the signal handler.
 static OWNER_PID: AtomicI32 = AtomicI32::new(0);
 
 /// The first signal number the handler received, or 0.
+/// It mirrors the process's one signal disposition, which the handler reads.
 static FIRST: AtomicI32 = AtomicI32::new(0);
 
 /// The self-pipe's non-blocking write end, or -1 before [`observe`] made it.
+/// It mirrors the process's one signal disposition, which the handler reads.
 static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 
 /// The watcher's [`State`].
+/// It mirrors the process's one signal disposition.
 static STATE: AtomicU8 = AtomicU8::new(State::Idle as u8);
 
 /// Set once [`observe`] ran, so a second call is refused.
+/// It mirrors the process's one signal disposition.
 static OBSERVED: AtomicBool = AtomicBool::new(false);
 
 /// Whether a watcher thread is reading the self-pipe.
+/// It mirrors the process's one signal disposition.
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
 /// The write side of every open `"signals"` subscription.
+/// It moves with the process-facts row.
 static SUBSCRIBERS: Mutex<Vec<Subscriber>> = Mutex::new(Vec::new());
 
+/// Numbers subscriptions; it moves with the process-facts row.
 static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
 
 struct Subscriber {
@@ -398,8 +413,12 @@ pub(crate) enum ObserveError {
 /// gives PHP `stop_bound` to end its run after the first signal is framed.
 ///
 /// The self-pipe and the watcher exist before either handler is installed, so
-/// no delivery is ever written to a pipe nobody reads.
-pub(crate) fn observe(stop_bound: Duration) -> Result<SignalWatch, ObserveError> {
+/// no delivery is ever written to a pipe nobody reads. The watcher holds `floor`'s
+/// reactor and duplex endpoints, which its forced exit releases.
+pub(crate) fn observe(
+    stop_bound: Duration,
+    floor: Option<&Floor>,
+) -> Result<SignalWatch, ObserveError> {
     if OBSERVED.swap(true, Ordering::AcqRel) {
         return Err(ObserveError::AlreadyObserved);
     }
@@ -412,9 +431,11 @@ pub(crate) fn observe(stop_bound: Duration) -> Result<SignalWatch, ObserveError>
     // The write end is referenced by the handler for the life of the process.
     std::mem::forget(write);
 
+    let held: Held = floor.map(Floor::release_parts);
+
     thread::Builder::new()
         .name("ripht-signals".to_string())
-        .spawn(move || watch(&read, stop_bound))
+        .spawn(move || watch(&read, stop_bound, &held))
         .map_err(ObserveError::Setup)?;
     WATCHING.store(true, Ordering::Release);
 
@@ -427,7 +448,7 @@ pub(crate) fn observe(stop_bound: Duration) -> Result<SignalWatch, ObserveError>
 
 /// The watcher: reads signal bytes and the expiry of `stop_bound`, and acts on
 /// each transition. A forced exit ends the process from here.
-fn watch(pipe: &OwnedFd, stop_bound: Duration) {
+fn watch(pipe: &OwnedFd, stop_bound: Duration, held: &Held) {
     let mut deadline: Option<Instant> = None;
     let mut bytes = [0_u8; 16];
 
@@ -436,7 +457,10 @@ fn watch(pipe: &OwnedFd, stop_bound: Duration) {
             Ok(Wake::Readable) => {}
             Ok(Wake::Expired) => {
                 deadline = None;
-                act(transition(|state| on_event(state, Event::BoundExpired)));
+                act(
+                    transition(|state| on_event(state, Event::BoundExpired)),
+                    held,
+                );
 
                 continue;
             }
@@ -460,9 +484,10 @@ fn watch(pipe: &OwnedFd, stop_bound: Duration) {
         for _ in 0..read {
             let subscribed = !subscribers().is_empty();
 
-            if act(transition(|state| {
-                on_event(state, Event::Signal { subscribed })
-            })) {
+            if act(
+                transition(|state| on_event(state, Event::Signal { subscribed })),
+                held,
+            ) {
                 deadline = Instant::now().checked_add(stop_bound);
             }
         }
@@ -470,18 +495,21 @@ fn watch(pipe: &OwnedFd, stop_bound: Duration) {
 }
 
 /// Carries out `action`. Returns whether a frame reached a subscriber.
-fn act(action: Action) -> bool {
+fn act(action: Action, held: &Held) -> bool {
     let signal = first_signal().unwrap_or(ObservedSignal::Interrupt);
 
     match action {
         Action::Nothing => false,
-        Action::Force => forced_exit(signal),
+        Action::Force => forced_exit(signal, held),
         Action::Frame => {
             if deliver(signal) {
                 return true;
             }
 
-            act(transition(|state| on_event(state, Event::Undelivered)))
+            act(
+                transition(|state| on_event(state, Event::Undelivered)),
+                held,
+            )
         }
     }
 }
@@ -588,16 +616,19 @@ fn stop_watching() {
 /// step runs whatever the one before it managed. The reset restores the flags
 /// too; the restore after the join covers a descriptor PHP adopts while the
 /// handlers are joined, since PHP keeps running on its own thread.
-fn release(reset_wait: Duration, join: Duration) {
-    let _ = reactor::reset_within(reset_wait, RESET_RETRY);
-    let _ = duplex::join_handlers(join);
+fn release(held: &Held, reset_wait: Duration, join: Duration) {
+    if let Some((reactor, endpoints)) = held {
+        let _ = reactor.reset_within(reset_wait, RESET_RETRY);
+        let _ = endpoints.join_handlers(join);
+    }
+
     sys::std_reset();
 }
 
 /// The forced exit: [`release`], one line on stderr, then the signal's default
 /// action.
-fn forced_exit(signal: ObservedSignal) -> ! {
-    release(RESET_WAIT, HANDLER_JOIN);
+fn forced_exit(signal: ObservedSignal, held: &Held) -> ! {
+    release(held, RESET_WAIT, HANDLER_JOIN);
     write_notice(signal);
     exit_by_signal(signal)
 }
@@ -907,11 +938,23 @@ mod tests {
     use ripht_host::process::events::ObservedSignal;
 
     use super::{
-        Action, Event, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
+        Action, Event, Held, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
         read_subscriber, read_until_end, release, serve_registered, signal_frame, subscriber_wait,
         subscribers,
     };
-    use crate::extension::floor::{duplex, reactor, test_globals};
+    use crate::extension::floor::duplex::DuplexEndpoints;
+    use crate::extension::floor::reactor::Reactor;
+    use crate::extension::floor::test_globals;
+    use std::sync::Arc;
+
+    /// A floor's reactor and duplex endpoints, as the watcher holds them.
+    fn held() -> (Arc<Reactor>, Arc<DuplexEndpoints>, Held) {
+        let reactor = Arc::new(Reactor::new());
+        let endpoints = Arc::new(DuplexEndpoints::new());
+        let held = Some((Arc::clone(&reactor), Arc::clone(&endpoints)));
+
+        (reactor, endpoints, held)
+    }
 
     fn nonblocking(fd: RawFd) -> bool {
         // SAFETY: F_GETFL only reads the open-file flags of `fd`.
@@ -924,11 +967,13 @@ mod tests {
 
     /// A pipe's write end, standing in for fd 0, 1, or 2 so the test never
     /// changes the runner's own descriptors, adopted non-blocking.
-    fn adopted_pipe() -> (std::io::PipeReader, OwnedFd) {
+    fn adopted_pipe(reactor: &Reactor) -> (std::io::PipeReader, OwnedFd) {
         let (reader, writer) = std::io::pipe().expect("pipe");
         let source = OwnedFd::from(writer);
 
-        reactor::adopt_as_std(source.as_raw_fd()).expect("adopt the pipe");
+        reactor
+            .adopt_as_std(source.as_raw_fd())
+            .expect("adopt the pipe");
         assert!(nonblocking(source.as_raw_fd()), "adoption sets O_NONBLOCK");
 
         (reader, source)
@@ -1051,16 +1096,17 @@ mod tests {
     #[test]
     fn a_busy_reactor_lock_never_stalls_the_forced_exit() {
         let _globals = test_globals();
+        let (reactor, _endpoints, held) = held();
 
-        reactor::hold_lock_while(|| {
+        reactor.hold_lock_while(|| {
             assert!(
-                !reactor::reset_within(Duration::from_millis(10), Duration::from_millis(2)),
+                !reactor.reset_within(Duration::from_millis(10), Duration::from_millis(2)),
                 "the busy lock was reported as taken"
             );
 
             let started = Instant::now();
 
-            release(Duration::from_millis(20), Duration::from_millis(20));
+            release(&held, Duration::from_millis(20), Duration::from_millis(20));
 
             assert!(
                 started.elapsed() < Duration::from_millis(500),
@@ -1073,10 +1119,11 @@ mod tests {
     #[test]
     fn the_forced_release_leaves_the_flags_blocking_with_the_reactor_lock_busy() {
         let _globals = test_globals();
-        let (_reader, source) = adopted_pipe();
+        let (reactor, _endpoints, held) = held();
+        let (_reader, source) = adopted_pipe(&reactor);
 
-        reactor::hold_lock_while(|| {
-            release(Duration::from_millis(10), Duration::from_millis(10));
+        reactor.hold_lock_while(|| {
+            release(&held, Duration::from_millis(10), Duration::from_millis(10));
         });
 
         assert!(
@@ -1084,7 +1131,7 @@ mod tests {
             "the adopted descriptor is still non-blocking after a release that never took the reactor lock"
         );
 
-        reactor::reset();
+        reactor.reset();
     }
 
     /// PHP keeps running while the forced exit joins duplex handlers, so a
@@ -1094,27 +1141,29 @@ mod tests {
     #[test]
     fn an_adoption_during_the_handler_join_is_restored_too() {
         let _globals = test_globals();
-        let (_reader, source) = adopted_pipe();
+        let (reactor, endpoints, held) = held();
+        let (_reader, source) = adopted_pipe(&reactor);
         let fd = source.as_raw_fd();
+        let adopter = Arc::clone(&reactor);
 
-        duplex::track_handler(thread::spawn(move || {
+        endpoints.track_handler(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
 
             while nonblocking(fd) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
             }
 
-            reactor::adopt_as_std(fd).expect("adopt the pipe again");
-        }));
+            adopter.adopt_as_std(fd).expect("adopt the pipe again");
+        });
 
-        release(Duration::from_millis(100), Duration::from_secs(5));
+        release(&held, Duration::from_millis(100), Duration::from_secs(5));
 
         assert!(
             !nonblocking(fd),
             "an adoption that landed during the handler join outlived the release"
         );
 
-        reactor::reset();
+        reactor.reset();
     }
 
     /// Yields each scripted result once, then end of stream.

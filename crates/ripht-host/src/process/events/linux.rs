@@ -17,6 +17,7 @@ use super::{
 };
 use crate::process::ProcessIdentity;
 
+/// The waiter that owns signal delivery; mirrors the process's one signal disposition.
 static SIGNAL_AUTHORITY_OWNER: AtomicU32 = AtomicU32::new(0);
 
 const PROCESS_READY: EpollFlags = EpollFlags::EPOLLIN.union(EpollFlags::EPOLLHUP);

@@ -38,8 +38,8 @@ Refusal and event-batch values carry a `protocol` version field; success shapes 
 
 ## fd-readiness reactor (opaque int handles — never a raw fd to PHP)
 
-- `ripht_fd_open(): {ok}` — open the process-global poller (idempotent; one process-wide
-  `Mutex<Option<Reactor>>`, `floor/reactor.rs:10-16`, `:45`).
+- `ripht_fd_open(): {ok}` — open the floor's poller (idempotent; one `Reactor` per engine
+  process, owned by the runtime floor the entered set registered, `floor/reactor.rs`).
 - `ripht_fd_socketpair(): {ok, read, write}` — mint a socketpair; opaque int handles.
 - `ripht_fd_arm(int handle, bool readable, bool writable): {ok}` — level-triggered interest.
 - `ripht_fd_disarm(int handle): {ok}` — remove interest (keep the fd).

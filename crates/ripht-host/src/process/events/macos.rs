@@ -18,6 +18,7 @@ use super::{
     ProcessEventOptions, ProcessIdentity, WakeReceiver, WatchToken,
 };
 
+/// The waiter that owns signal delivery; mirrors the process's one signal disposition.
 static SIGNAL_AUTHORITY_OWNER: AtomicU32 = AtomicU32::new(0);
 const INTERRUPTED_READ_LIMIT: usize = 8;
 

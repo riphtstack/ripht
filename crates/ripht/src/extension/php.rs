@@ -230,6 +230,8 @@ pub(super) struct PhpRegistrations {
 
 impl PhpRegistrations {
     fn process_lifetime(&self) -> &'static [Function] {
+        // Leaked: `native::configure_owned` takes `&'static [Function]`
+        // (ripht-php-sapi `sapi/native/owned.rs:247`), since PHP keeps the entries.
         self.process_lifetime
             .get_or_init(|| Box::leak(self.functions.clone().into_boxed_slice()))
     }

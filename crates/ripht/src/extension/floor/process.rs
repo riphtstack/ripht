@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use ripht_php_sapi::{RiphtSapi, SapiConfig, SapiError};
 
-use super::duplex;
+use super::Floor;
 use super::fork;
 use super::mac::{self, FingerprintSecret, SecretError};
 #[cfg(unix)]
@@ -33,20 +33,23 @@ use crate::extension::RegisteredExtensions;
 /// not called.
 const DROP_GRACE: Duration = Duration::from_secs(1);
 
-/// Set by the first [`EngineProcess::enter`] that returns.
+/// Set by the first [`EngineProcess::enter`] that returns: it mirrors the engine,
+/// which runs once per process.
 static ENTERED: AtomicBool = AtomicBool::new(false);
 
 /// The process that runs PHP with the runtime floor.
 ///
 /// [`enter`](Self::enter) must be the first call in `main`, before any thread is
 /// spawned: a process spawned by `ripht_process_run` is this same binary, and it
-/// boots as a fork child from inside `enter`. Everything the floor keeps
-/// process-wide — the endpoint and job tables, the fork boot, the fingerprint secret — is
-/// set through this handle once, and [`shutdown`](Self::shutdown) (or `Drop`)
-/// closes what PHP left open.
+/// boots as a fork child from inside `enter`. The handle owns the runtime floor
+/// the set registered — its reactor, offload pool, and duplex endpoints — and the
+/// rest of what the floor keeps per process (the fork boot, the fingerprint secret)
+/// is set through it once; [`shutdown`](Self::shutdown) (or `Drop`) closes what PHP
+/// left open.
 #[derive(Debug)]
 pub struct EngineProcess {
-    registered: &'static RegisteredExtensions,
+    registered: RegisteredExtensions,
+    floor: Option<Floor>,
     finished: bool,
 }
 
@@ -54,10 +57,11 @@ impl EngineProcess {
     /// Enters the engine process with the extension set this binary links.
     ///
     /// In a process spawned by `ripht_process_run` this boots the fork child and
-    /// exits with its PHP's status; it never returns. Otherwise the set is frozen
-    /// for the life of the process, its duplex endpoints become openable and its
-    /// offload jobs callable, and
-    /// `ripht_process_run` stops refusing `fork_entry_unwired`.
+    /// exits with its PHP's status; it never returns. Otherwise the handle takes the
+    /// set's runtime floor, its duplex endpoints become openable and its offload jobs
+    /// callable, and `ripht_process_run` stops refusing `fork_entry_unwired`. A
+    /// second call is refused and its set dropped: the natives keep the first set's
+    /// floor.
     ///
     /// Call it first in `main`, before any thread exists: the fork child removes
     /// its fork markers from the process environment here.
@@ -65,22 +69,26 @@ impl EngineProcess {
     /// # Errors
     ///
     /// Returns [`EngineProcessError::AlreadyEntered`] on a second call.
-    pub fn enter(registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+    pub fn enter(mut registered: RegisteredExtensions) -> Result<Self, EngineProcessError> {
+        let floor = registered.take_floor();
+
         if fork::is_fork_child() {
-            fork::run_child(Box::leak(Box::new(registered)));
+            fork::run_child(registered, floor);
         }
 
         if ENTERED.swap(true, Ordering::AcqRel) {
             return Err(EngineProcessError::AlreadyEntered);
         }
 
-        let registered: &'static RegisteredExtensions = Box::leak(Box::new(registered));
+        if let Some(floor) = &floor {
+            floor.install(&registered);
+        }
 
-        super::install(registered).map_err(|_| EngineProcessError::AlreadyEntered)?;
         fork::wire_entry();
 
         Ok(Self {
             registered,
+            floor,
             finished: false,
         })
     }
@@ -155,7 +163,7 @@ impl EngineProcess {
             return Err(EngineProcessError::ForkIniBound);
         }
 
-        configure_engine(config, self.registered).map_err(EngineProcessError::Engine)?;
+        configure_engine(config, &self.registered).map_err(EngineProcessError::Engine)?;
         fork::set_ini(&inherited);
         RiphtSapi::start().map_err(EngineProcessError::Engine)?;
         #[cfg(unix)]
@@ -217,7 +225,7 @@ impl EngineProcess {
     ) -> Result<SignalWatch, EngineProcessError> {
         let stop_bound = checked_stop_bound(stop_bound)?;
 
-        signals::observe(stop_bound).map_err(|error| match error {
+        signals::observe(stop_bound, self.floor.as_ref()).map_err(|error| match error {
             ObserveError::AlreadyObserved => EngineProcessError::SignalsObserved,
             ObserveError::Setup(error) => EngineProcessError::Signals(error),
         })
@@ -226,7 +234,14 @@ impl EngineProcess {
     /// The extension set this process entered with.
     #[must_use]
     pub fn registered(&self) -> &RegisteredExtensions {
-        self.registered
+        &self.registered
+    }
+
+    /// The runtime floor this process took from its set, when the set registered
+    /// one.
+    #[cfg(feature = "serve")]
+    pub(crate) fn floor(&self) -> Option<&Floor> {
+        self.floor.as_ref()
     }
 
     /// Closes every floor handle PHP left open, restores the standard descriptors'
@@ -238,8 +253,9 @@ impl EngineProcess {
     fn finish(&mut self, grace: Duration) {
         self.finished = true;
 
-        super::reset();
-        duplex::join_handlers(grace);
+        if let Some(floor) = &self.floor {
+            floor.shutdown(grace);
+        }
     }
 }
 

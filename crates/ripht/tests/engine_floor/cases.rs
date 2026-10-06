@@ -26,8 +26,8 @@ use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::execution::native;
 use ripht::advanced::execution::native::{ArgInfo, NativeType, PhpValue};
 use ripht::advanced::extension::{
-    DuplexSocket, EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
-    native_functions,
+    DuplexSocket, EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot,
+    RuntimeFloorExtension, native_functions, owned_native_functions,
 };
 use ripht::execution::CliRequest;
 use ripht::extension::{
@@ -105,6 +105,10 @@ const CASES: &[Case] = &[
     (
         "shutdown_closes_duplex_handles_before_exit",
         shutdown_closes_duplex_handles_before_exit,
+    ),
+    (
+        "a_second_enter_is_refused_and_the_natives_keep_the_first_floor",
+        a_second_enter_is_refused_and_the_natives_keep_the_first_floor,
     ),
     #[cfg(unix)]
     ("start_ignores_sigpipe", start_ignores_sigpipe),
@@ -217,6 +221,26 @@ impl EngineExtension for OwnedNative {
                 move |_| Ok(PhpValue::from(built_by.as_str())),
             )
         }
+    }
+}
+
+/// The endpoint only the second, refused set registers.
+const SECOND_ENDPOINT: &str = "second-only";
+
+/// Declares `Duplex` and serves [`SECOND_ENDPOINT`].
+struct SecondEndpoint;
+
+impl EngineExtension for SecondEndpoint {
+    fn descriptor(&self) -> ExtensionDescriptor {
+        ExtensionDescriptor::new(
+            ExtensionName::new("floor-test-second").expect("the extension name is valid"),
+            ONE,
+        )
+        .declares(Capability::Duplex)
+    }
+
+    fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
+        registry.duplex()?.endpoint(SECOND_ENDPOINT, drop)
     }
 }
 
@@ -498,7 +522,11 @@ fn ensure(condition: bool, message: impl FnOnce() -> String) -> CaseResult {
 fn process_run_refuses_when_the_entry_is_not_wired() -> CaseResult {
     let set = extensions();
 
-    native::configure(cli_config(), native_functions(&set))?;
+    native::configure_owned(
+        cli_config(),
+        native_functions(&set),
+        owned_native_functions(&set),
+    )?;
     Engine::start()?;
 
     let value = run_json("echo json_encode(ripht_process_run());")?;
@@ -806,6 +834,54 @@ fn shutdown_closes_duplex_handles_before_exit(process: EngineProcess) -> CaseRes
 
     ensure(marker.exists(), || {
         "shutdown returned with the duplex handle still open".to_string()
+    })
+}
+
+/// A second `enter` with a set of its own floor is refused, and the natives keep
+/// the first floor: they open the first set's endpoint, refuse the second set's,
+/// and the first process's `shutdown` closes the handle they opened.
+fn a_second_enter_is_refused_and_the_natives_keep_the_first_floor(
+    process: EngineProcess,
+) -> CaseResult {
+    let directory = tempfile::tempdir()?;
+    let marker = directory.path().join("eof.marker");
+
+    // SAFETY: this case process is single-threaded here: no duplex handler has been
+    // spawned yet, and nothing else reads the environment concurrently.
+    unsafe {
+        env::set_var(MARKER_ENV, &marker);
+    }
+
+    let second = ExtensionSet::default()
+        .extension(RuntimeFloorExtension)
+        .extension(SecondEndpoint)
+        .build()?;
+
+    ensure(
+        matches!(
+            EngineProcess::enter(second),
+            Err(EngineProcessError::AlreadyEntered)
+        ),
+        || "a second enter was not refused".to_string(),
+    )?;
+
+    process.start(cli_config())?;
+
+    let opened = run_json(&format!(
+        "echo json_encode(['first' => ripht_duplex_open('{EOF_ENDPOINT}'), 'second' => ripht_duplex_open('{SECOND_ENDPOINT}')]);"
+    ))?;
+
+    ensure(opened["first"]["ok"] == true, || {
+        format!("the first set's endpoint was refused: {opened}")
+    })?;
+    ensure(opened["second"]["reason"] == "unknown_endpoint", || {
+        format!("the second set's endpoint answered: {opened}")
+    })?;
+
+    process.shutdown(SHUTDOWN_GRACE);
+
+    ensure(marker.exists(), || {
+        "the first floor's shutdown left the natives' handle open".to_string()
     })
 }
 

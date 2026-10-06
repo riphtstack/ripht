@@ -30,6 +30,7 @@ const MAX_PROVIDER_QUARANTINE_ENTRIES: usize = 4;
 const MAX_QUARANTINE_NAME_ATTEMPTS: usize = 1_024;
 const MICRO_ARCHIVE_MEMBER: &str = "micro.sfx";
 const OUTPUT_BUFFER_LINES: usize = 512;
+/// Names cache entries unique within the process; it moves with the process-facts row.
 static CACHE_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]

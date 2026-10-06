@@ -34,6 +34,7 @@ pub const PROTOCOL_VERSION: i64 = 1;
 /// is a display/ordering field, not a wall-clock timestamp.
 #[cfg(unix)]
 pub fn now_ns() -> i64 {
+    // The process's clock origin; it moves with the process-facts row.
     static BASE: OnceLock<Instant> = OnceLock::new();
     let base = BASE.get_or_init(Instant::now);
     i64::try_from(base.elapsed().as_nanos()).unwrap_or(i64::MAX)

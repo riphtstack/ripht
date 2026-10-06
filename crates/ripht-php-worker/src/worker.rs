@@ -179,11 +179,13 @@ pub struct PhpWorker<I, B> {
     buffer_limit: usize,
     extensions: String,
     relay: Option<RelaySource>,
-    after_request: Option<fn()>,
+    after_request: Option<AfterRequest>,
     payload: PhantomData<fn() -> I>,
 }
 
 type RelaySource = Arc<dyn Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync>;
+
+type AfterRequest = Box<dyn Fn() + Send + Sync>;
 
 impl<I, B, E> PhpWorker<I, B>
 where
@@ -235,8 +237,8 @@ where
     /// request, so state the hook clears can never reach request N+1. A hook
     /// that panics ends the worker with [`WorkerError::AfterRequest`].
     #[must_use]
-    pub fn after_request(mut self, hook: fn()) -> Self {
-        self.after_request = Some(hook);
+    pub fn after_request(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.after_request = Some(Box::new(hook));
         self
     }
 
@@ -364,7 +366,7 @@ where
                     let report = RiphtSapi::execute_with_sink_and_options(context, sink, options)
                         .map_err(WorkerError::Execution)?;
 
-                    run_after_request(self.after_request)?;
+                    run_after_request(self.after_request.as_deref())?;
 
                     let completed = input
                         .complete(request_id, request_identity)
@@ -384,7 +386,7 @@ where
                         });
                     }
 
-                    run_after_request(self.after_request)?;
+                    run_after_request(self.after_request.as_deref())?;
 
                     let completed = input
                         .complete(request_id, request_identity)
@@ -408,14 +410,15 @@ where
 ///
 /// The loop is plain Rust with no PHP or C frame above it, so a panic here
 /// could not cross FFI; it is caught to turn it into a typed worker failure
-/// rather than an unwind out of [`PhpWorker::serve`]. A `fn()` captures
-/// nothing, so it is `UnwindSafe` without an assertion.
-fn run_after_request(hook: Option<fn()>) -> Result<(), WorkerError> {
+/// rather than an unwind out of [`PhpWorker::serve`].
+fn run_after_request(hook: Option<&(dyn Fn() + Send + Sync)>) -> Result<(), WorkerError> {
     let Some(hook) = hook else {
         return Ok(());
     };
 
-    std::panic::catch_unwind(hook).map_err(|payload| {
+    // `AssertUnwindSafe`: a hook that panics ends the worker, so nothing observes
+    // what it captured afterwards.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)).map_err(|payload| {
         let message = payload
             .downcast_ref::<&str>()
             .map(|text| (*text).to_string())
@@ -724,9 +727,9 @@ mod tests {
     #[test]
     fn a_panicking_after_request_hook_is_a_worker_failure() {
         assert!(run_after_request(None).is_ok());
-        assert!(run_after_request(Some(after_request_hook)).is_ok());
+        assert!(run_after_request(Some(&after_request_hook)).is_ok());
         assert!(matches!(
-            run_after_request(Some(panicking_hook)),
+            run_after_request(Some(&panicking_hook)),
             Err(WorkerError::AfterRequest(message)) if message == "reset failed"
         ));
     }

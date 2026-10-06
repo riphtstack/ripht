@@ -317,7 +317,7 @@ pub fn run_application_worker_in(
 ) -> Result<(), ApplicationWorkerError> {
     let function_tracing = take_worker_markers();
 
-    ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
+    let worker = ripht_php_worker::PhpWorker::new(move |init: ApplicationWorkerInit| {
         let bundle = RuntimeBundle::load(init.runtime_root())?;
         let current = std::env::current_exe()?.canonicalize()?;
         let expected = bundle
@@ -351,10 +351,13 @@ pub fn run_application_worker_in(
 
         Ok(ripht_php_worker::WorkerEngine { runtime })
     })
-    .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()))
-    .after_request(crate::extension::floor::request_reset)
-    .serve()
-    .map_err(ApplicationWorkerError::worker)
+    .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
+    let worker = match process.floor() {
+        Some(floor) => worker.after_request(floor.request_reset()),
+        None => worker,
+    };
+
+    worker.serve().map_err(ApplicationWorkerError::worker)
 }
 
 /// Reads whether the host armed function tracing, then removes the worker and

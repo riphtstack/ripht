@@ -14,6 +14,7 @@ use super::super::reactor::lock;
 /// A `dup` shares the open-file description, so the `O_NONBLOCK` an adoption sets
 /// also lands on the terminal or pipe the process inherited; [`restore_std_flags`]
 /// puts every recorded original back so it never outlives the floor.
+/// It mirrors the process's one set of standard descriptors.
 static STD_FLAGS: Mutex<Vec<(RawFd, i32)>> = Mutex::new(Vec::new());
 
 /// Mints a connected stream pair, both ends `CLOEXEC` and guarded against

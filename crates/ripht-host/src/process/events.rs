@@ -27,6 +27,7 @@ use linux::PlatformBackend;
 #[cfg(target_os = "macos")]
 use macos::PlatformBackend;
 
+/// It moves with the host-counters row.
 static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One process-directed signal observed by a process-event waiter.

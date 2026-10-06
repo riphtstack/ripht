@@ -16,6 +16,7 @@ const LEASE_IDLE: u8 = 0;
 const LEASE_OWNED: u8 = 1;
 const LEASE_POISONED: u8 = 2;
 
+/// It mirrors the process's one controlling terminal.
 static ALT_SCREEN_LEASE: AtomicU8 = AtomicU8::new(LEASE_IDLE);
 
 /// Single-owner lease for the alternate screen, separate from the raw-mode lease so the two orthogonal

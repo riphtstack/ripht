@@ -62,12 +62,16 @@ const JOIN_BOUND: Duration = Duration::from_secs(2);
 /// Ctrl+Z, which ends console input when a read starts with it.
 const CONSOLE_EOF: u16 = 0x1a;
 
+/// The standard-stream relays; each mirrors one of the process's standard handles.
 static STDIN: Input = Input::new(Source::Std(STD_INPUT_HANDLE));
+/// It mirrors the process's one set of standard handles.
 static STDOUT: Output = Output::new(Source::Std(STD_OUTPUT_HANDLE));
+/// It mirrors the process's one set of standard handles.
 static STDERR: Output = Output::new(Source::Std(STD_ERROR_HANDLE));
 
 /// The PHP end of every adopted output stream, by raw socket, so a `send` on it
 /// is counted against its stream.
+/// It mirrors the process's one set of standard handles.
 static PHP_ENDS: Mutex<Vec<(RawSocket, &'static Output)>> = Mutex::new(Vec::new());
 
 /// Adopts stdin (`0`), stdout (`1`), or stderr (`2`): mints a pair, gives the

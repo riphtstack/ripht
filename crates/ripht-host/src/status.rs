@@ -9,6 +9,7 @@ use tokio::sync::watch;
 
 use crate::{ShutdownPhase, WorkerStatus};
 
+/// It moves with the host-counters row.
 static NEXT_HOST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

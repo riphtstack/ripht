@@ -25,9 +25,12 @@ use super::events::{
     WakeReceiver, WakeSender, WakeStatus, WatchToken, WorkToken, wake_channel,
 };
 
+/// It moves with the host-counters row.
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+/// It moves with the host-counters row.
 static SENDERS: Mutex<Option<SenderState>> = Mutex::new(None);
 
+// The calling thread's capability state; it moves with the host-counters row.
 thread_local! {
     static THREAD: Cell<Option<u64>> = const { Cell::new(None) };
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };

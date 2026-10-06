@@ -113,11 +113,12 @@ pub(super) struct DuplexRegistrations {
 }
 
 impl DuplexRegistrations {
-    /// Returns the handler registered for `name`, if any.
-    pub(crate) fn endpoint(&self, name: &str) -> Option<DuplexHandler> {
+    /// Returns every registered handler by name, sharing each handler.
+    pub(crate) fn table(&self) -> BTreeMap<String, DuplexHandler> {
         self.endpoints
-            .get(name)
-            .map(|(_, handler)| Arc::clone(handler))
+            .iter()
+            .map(|(name, (_, handler))| (name.clone(), Arc::clone(handler)))
+            .collect()
     }
 }
 

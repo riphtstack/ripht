@@ -84,9 +84,12 @@ struct RawClasses(Vec<RawClass>);
 // (`Class::name` and `Class::methods`), and nothing writes through them; the
 // vector itself is never mutated after it is stored.
 unsafe impl Send for RawClasses {}
-// SAFETY: as above.
+// SAFETY: as above: the pointers are `'static` and nothing writes through them.
 unsafe impl Sync for RawClasses {}
 
+/// The classes MINIT registers. It mirrors PHP's one module startup per process:
+/// [`configure_classes`] takes no handle to hold them, and MINIT's C entry
+/// `ripht_pending_classes(size_t *)` (`csrc/ripht_module.c`) takes no context.
 static PENDING_CLASSES: OnceLock<RawClasses> = OnceLock::new();
 
 /// Registers internal classes when the engine starts.

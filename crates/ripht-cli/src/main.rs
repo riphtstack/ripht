@@ -30,6 +30,7 @@ mod runtime_args;
 const DEFAULT_PROBE_PATH: &str = "/";
 
 /// Counts the Rust heap so `ripht_process_memory` can report it beside the resident size.
+/// A static because `#[global_allocator]` takes nothing else.
 #[global_allocator]
 static ALLOCATOR: ripht::alloc::CountingAllocator<std::alloc::System> =
     ripht::alloc::CountingAllocator::new(std::alloc::System);

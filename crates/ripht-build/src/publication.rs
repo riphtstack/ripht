@@ -62,6 +62,7 @@ const PUBLISHER_LOCK_ATTEMPTS: usize = 64;
 /// Backoff for [`LockWait::Bounded`], matching the lease module's own backoff.
 const PUBLISHER_LOCK_BACKOFF: Duration = Duration::from_millis(5);
 
+/// Names paths unique within the process; it moves with the process-facts row.
 static UNIQUE_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The policy for replacing a runtime generation that is already active.

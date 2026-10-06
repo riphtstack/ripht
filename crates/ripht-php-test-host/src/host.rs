@@ -118,7 +118,7 @@ fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
         .extension(OffloadJobs);
 
     Ok(match delay {
-        Some(delay) => set.extension(DelayedSignalEndpoint::new(delay)?),
+        Some(delay) => set.extension(DelayedSignalEndpoint::new(delay)),
         None if signals => set.extension(SignalEndpoint),
         None => set,
     })

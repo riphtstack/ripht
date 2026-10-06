@@ -904,6 +904,7 @@ fn decode_glyph(value: Value, name: &str) -> Result<(&'static str, &'static str)
 /// [`Brand`] holds `&'static str` glyphs; interning keeps the leak to one copy per distinct glyph,
 /// however many sessions open.
 fn intern(text: String) -> Option<&'static str> {
+    // The process-lifetime glyph copies: the leak is per process, so its index is too.
     static GLYPHS: Mutex<BTreeSet<&'static str>> = Mutex::new(BTreeSet::new());
 
     let mut glyphs = GLYPHS.lock().unwrap_or_else(PoisonError::into_inner);
