@@ -19,5 +19,6 @@ final class Rule implements Element
 
     public function __construct(
         public readonly ?RuleStatus $status = null,
-    ) {}
+    ) {
+    }
 }

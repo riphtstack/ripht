@@ -9,6 +9,22 @@
 //! The list of variants is meant to stay deliberate. When something does not fit, it is usually a
 //! table; `Child` exists only for subordinate body text under the element that names it.
 
+/// The largest gap a layout renders between adjacent children.
+pub const MAX_GAP: usize = 1_000;
+
+/// The deepest tree-node indentation the renderer accepts.
+pub const MAX_TREE_DEPTH: usize = 500;
+
+/// The most layout containers that may nest on one render path.
+pub const MAX_LAYOUT_DEPTH: usize = 16;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct LayoutDepthExceeded;
+
+pub(crate) fn layout_depth_error() -> String {
+    format!("render layouts nest deeper than {MAX_LAYOUT_DEPTH}")
+}
+
 /// How a heading sits on the page.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Level {
@@ -254,6 +270,23 @@ impl Text {
         Self::styled(parts)
     }
 
+    /// Whether flattening this text would leave it unchanged.
+    fn is_flattened(&self) -> bool {
+        if self.text.chars().any(is_control) {
+            return false;
+        }
+
+        let mut start = 0;
+        for span in &self.spans {
+            if self.text.get(start..span.end).is_none() {
+                return false;
+            }
+            start = span.end;
+        }
+
+        start == self.text.len() || self.spans.is_empty()
+    }
+
     /// The styled parts, in order, or `None` when the spans don't cut `text` into whole parts.
     pub(crate) fn parts(&self) -> Option<Vec<(&str, Role)>> {
         let mut start = 0;
@@ -384,10 +417,9 @@ pub enum Element {
     },
     /// An animated spinner: a message and a monotonic frame counter.
     ///
-    /// The first of the interactive-widget variants. The caller (a PHP prompt over the reactor)
-    /// supplies only reified state — a message and a `frame` number it bumps on a frame clock; the
-    /// engine owns the frame glyph set and renders `frames[frame % frames.len()]`, so the animation
-    /// glyphs and their ASCII fallback never leave Rust.
+    /// The first of the interactive-widget variants. A direct render supplies a frame snapshot; a
+    /// console session replaces it from the engine's clock. The engine owns the glyph set and renders
+    /// `frames[frame % frames.len()]` either way.
     Spinner {
         /// What the spinner is waiting on.
         message: String,
@@ -682,8 +714,8 @@ impl Element {
 
     /// The same element with every string it carries safe to print.
     ///
-    /// Called once, as an element enters a report or a note — the only two paths to a terminal — so a
-    /// caller that built one field by field is covered. Idempotent and cheap on already-clean text.
+    /// Called when an element enters a report or crosses the render-intent wire. The render boundary
+    /// applies it as a backstop for a direct Rust struct literal. Idempotent and cheap on clean text.
     pub(crate) fn flattened(self) -> Self {
         fn text(value: Text) -> Text {
             value.flattened()
@@ -854,6 +886,82 @@ impl Element {
                 cursor,
             },
         }
+    }
+
+    /// Whether render-boundary normalization would allocate a replacement, refusing a layout path
+    /// deeper than [`MAX_LAYOUT_DEPTH`] before recursive rendering begins.
+    pub(crate) fn needs_flattening(
+        &self,
+        layout_depth: usize,
+    ) -> Result<bool, LayoutDepthExceeded> {
+        let clean = |value: &str| !value.chars().any(is_control);
+        let clean_text = |value: &Text| value.is_flattened();
+
+        Ok(match self {
+            Self::Heading { text, .. } => !clean(text),
+            Self::Facts { title, rows } => {
+                !title.as_deref().is_none_or(clean)
+                    || rows
+                        .iter()
+                        .any(|(key, value)| !clean(key) || !clean_text(value))
+            }
+            Self::Table { columns, rows, .. } => {
+                columns.iter().any(|column| !clean(&column.label))
+                    || rows.iter().flatten().any(|value| !clean_text(value))
+            }
+            Self::Status {
+                subject, detail, ..
+            } => !clean(subject) || !detail.as_deref().is_none_or(clean),
+            Self::Listing { title, items, .. } => {
+                !title.as_deref().is_none_or(clean) || items.iter().any(|value| !clean_text(value))
+            }
+            Self::Child { text } | Self::Line { text } => !clean_text(text),
+            Self::Rule { status } => !status.as_ref().is_none_or(|status| {
+                clean(&status.subject) && status.detail.as_deref().is_none_or(clean)
+            }),
+            Self::Message { text, hint, .. } => !clean(text) || !hint.as_deref().is_none_or(clean),
+            Self::Spinner { message, .. } | Self::Progress { message, .. } => !clean(message),
+            Self::InputField { label, value, .. } | Self::NumberField { label, value, .. } => {
+                !clean(label) || !clean(value)
+            }
+            Self::Confirm { label, .. } => !clean(label),
+            Self::ChoiceList {
+                label,
+                items,
+                filter,
+                ..
+            } => {
+                !clean(label)
+                    || items.iter().any(|item| !clean(item))
+                    || !filter.as_deref().is_none_or(clean)
+            }
+            Self::MultiChoiceList { label, items, .. } => {
+                !clean(label) || items.iter().any(|item| !clean(item))
+            }
+            Self::PathField {
+                label,
+                value,
+                completions,
+                ..
+            } => {
+                !clean(label)
+                    || !clean(value)
+                    || completions.iter().any(|completion| !clean(completion))
+            }
+            Self::Layout { children, .. } => {
+                if layout_depth >= MAX_LAYOUT_DEPTH {
+                    return Err(LayoutDepthExceeded);
+                }
+
+                let mut needs_flattening = false;
+                for (_, child) in children {
+                    needs_flattening |= child.needs_flattening(layout_depth + 1)?;
+                }
+
+                needs_flattening
+            }
+            Self::Tree { nodes, .. } => nodes.iter().any(|node| !clean(&node.label)),
+        })
     }
 
     /// How this element reads, for the variants that carry an opinion about that.

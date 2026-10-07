@@ -8,10 +8,10 @@ use Ripht\Console\Contract\Console;
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Prompt;
 use Ripht\Console\Contract\TerminalEvent;
-use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\MultiChoiceList;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
+use Ripht\Console\Validation;
 use Ripht\Contract\Context;
 
 /**
@@ -33,69 +33,7 @@ final class MultiSelect implements Prompt
         private readonly string $label,
         array $choices,
     ) {
-        $this->choices = $choices;
-    }
-
-    /**
-     * @param  list<Choice<T2>> $choices
-     * @return self<T2>
-     *
-     * @template T2
-     */
-    public static function fromEnv(mixed $carried, string $label, array $choices): self
-    {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
-        }
-
-        return new self($carried, $label, $choices);
-    }
-
-    /** @return list<T> */
-    public function run(Context $ctx): array
-    {
-        $events = $this->console->events($ctx);
-        $state = new MultiSelectState();
-
-        while (true) {
-            $this->console->render($this->view($state));
-            $state = self::reduce($state, $events->receive(), $this->labels());
-
-            if ($state->submitted) {
-                $chosen = [];
-                foreach ($this->choices as $index => $choice) {
-                    if (in_array($index, $state->selected, true)) {
-                        $chosen[] = $choice->value;
-                    }
-                }
-
-                return $chosen;
-            }
-            if ($state->aborted) {
-                $ctx->interrupt();
-            }
-        }
-    }
-
-    private function view(MultiSelectState $state): Element
-    {
-        $matches = Filtering::matches($this->labels(), $state->filter);
-        $visible = [];
-        $selectedVisible = [];
-        foreach ($matches as $position => $original) {
-            $visible[] = $this->choices[$original]->label;
-            if (in_array($original, $state->selected, true)) {
-                $selectedVisible[] = $position;
-            }
-        }
-
-        return new MultiChoiceList($this->label, $visible, $state->active, $selectedVisible);
-    }
-
-    /** @return list<string> */
-    private function labels(): array
-    {
-        return array_map(static fn (Choice $choice): string => $choice->label, $this->choices);
+        $this->choices = Validation::instances('choices', $choices, Choice::class, false);
     }
 
     /**
@@ -127,6 +65,32 @@ final class MultiSelect implements Prompt
         };
     }
 
+    /** @return list<T> */
+    public function run(Context $ctx): array
+    {
+        $events = $this->console->events($ctx);
+        $state = new MultiSelectState();
+
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive(), $this->labels());
+
+            if ($state->submitted) {
+                $chosen = [];
+                foreach ($this->choices as $index => $choice) {
+                    if (in_array($index, $state->selected, true)) {
+                        $chosen[] = $choice->value;
+                    }
+                }
+
+                return $chosen;
+            }
+            if ($state->aborted) {
+                $ctx->interrupt();
+            }
+        }
+    }
+
     /**
      * @param list<int> $matches filtered original indices
      */
@@ -150,9 +114,30 @@ final class MultiSelect implements Prompt
 
     private static function dropLast(string $filter): string
     {
-        $chars = mb_str_split($filter);
+        $chars = mb_str_split($filter, 1, 'UTF-8');
         array_pop($chars);
 
         return implode('', $chars);
+    }
+
+    private function view(MultiSelectState $state): Element
+    {
+        $matches = Filtering::matches($this->labels(), $state->filter);
+        $visible = [];
+        $selectedVisible = [];
+        foreach ($matches as $position => $original) {
+            $visible[] = $this->choices[$original]->label;
+            if (in_array($original, $state->selected, true)) {
+                $selectedVisible[] = $position;
+            }
+        }
+
+        return new MultiChoiceList($this->label, $visible, $state->active, $selectedVisible);
+    }
+
+    /** @return list<string> */
+    private function labels(): array
+    {
+        return array_map(static fn (Choice $choice): string => $choice->label, $this->choices);
     }
 }

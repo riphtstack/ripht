@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Render;
 
+use Ripht\Console\Exception\InvalidArgument;
+
 /**
  * How much of a {@see Layout}'s direction one pane takes: a share of the room left after the fixed
  * and fitting panes, an exact number of columns (in a row) or lines (in a column), or as much as its
@@ -17,7 +19,8 @@ final readonly class Size
     private function __construct(
         public SizeKind $kind,
         public int $amount,
-    ) {}
+    ) {
+    }
 
     /** A share of the room left, in proportion to the other panes' shares. */
     public static function grow(int $share = 1): self
@@ -40,7 +43,7 @@ final readonly class Size
     private static function bounded(int $amount, string $what): int
     {
         if ($amount < 0 || $amount > self::MAX) {
-            throw new \InvalidArgumentException("a layout {$what} must be between 0 and " . self::MAX . ", got {$amount}");
+            throw InvalidArgument::value("layout {$what}", 'must be between 0 and ' . self::MAX . ", got {$amount}");
         }
 
         return $amount;

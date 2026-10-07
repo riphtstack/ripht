@@ -126,7 +126,8 @@ fn a_console_session_draws_in_process_and_restores_the_pty() {
     assert!(success, "ripht run failed on the pty: {text}");
 
     let enter = position(&output, ENTER_ALT).expect("the session entered the alternate screen");
-    let drawn = position(&output, b"PTY-PROOF").expect("the render was drawn on the terminal");
+    let drawn = position(&output, b"PTY-PROOF")
+        .unwrap_or_else(|| panic!("the render was drawn on the terminal: {text:?}"));
     let leave = position(&output, LEAVE_ALT).expect("the session left the alternate screen");
     assert!(
         enter < drawn && drawn < leave,

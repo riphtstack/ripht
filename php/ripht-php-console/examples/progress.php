@@ -4,10 +4,10 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * PROGRESS — a progress bar driven by a work callback. Under `ripht run`:
  *
- *   $result = Progress::fromEnv($console)->run($ctx, 'downloading dependencies',
+ *   $result = new Progress($console)->run($ctx, 'downloading dependencies',
  *       static function (Context $c, callable $report): int {
  *           foreach (steps() as $i => $step) { do_step($step); $report($i / $total); }
  *           return $total;
@@ -20,14 +20,14 @@ namespace Ripht\Console\Examples;
  * example from the Ripht repository root: `cargo run -p ripht-console --example gallery`.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/progress.php
- *   composer run example:progress
+ *   ripht run examples/progress.php
+ *   bin/ripht run examples/progress.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\Progress;
 
 /**
@@ -39,5 +39,5 @@ function progress_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(progress_demo());
+    example_session(progress_demo());
 }

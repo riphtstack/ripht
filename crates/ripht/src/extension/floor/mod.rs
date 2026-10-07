@@ -49,13 +49,21 @@ mod sys;
 
 pub use endpoint::{DuplexReadHalf, DuplexSocket, DuplexStdStream, DuplexStream, DuplexWriteHalf};
 pub use mac::{FingerprintSecret, SecretError};
-pub use process::{EngineProcess, EngineProcessError, ForkBoot};
+pub use process::{EngineProcess, EngineProcessError, ForkBoot, SignalShutdown, SignalStop};
 #[cfg(unix)]
-pub use signals::{SignalEndpoint, SignalWatch, exit_by_signal, signal_subscriber};
+pub use ripht_host::process::capabilities::{
+    CapabilityError, CapabilityScope, Event as CapabilityEvent,
+};
+#[cfg(unix)]
+pub(crate) use signals::SignalSubscribers;
+#[cfg(unix)]
+pub use signals::{
+    SignalEndpoint, SignalShutdownWatch, SignalWatch, exit_by_signal, signal_subscriber,
+};
 
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::descriptor::{Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion};
 use super::error::ExtensionError;
@@ -64,6 +72,30 @@ use duplex::DuplexEndpoints;
 use offload::OffloadPool;
 use reactor::Reactor;
 
+#[derive(Debug, Default)]
+pub(crate) struct ProcessFacts {
+    fork: fork::ForkState,
+    fingerprints: mac::FingerprintState,
+    clock: protocol::ProtocolClock,
+    #[cfg(unix)]
+    capabilities: ripht_host::process::capabilities::CapabilityRuntime,
+}
+
+/// An absolute deadline for a relative grace. An unrepresentable grace is
+/// reduced until it names the longest practical wait this clock can express.
+fn deadline_after(grace: Duration) -> Instant {
+    let now = Instant::now();
+    let mut bounded = grace;
+
+    loop {
+        if let Some(deadline) = now.checked_add(bounded) {
+            return deadline;
+        }
+
+        bounded /= 2;
+    }
+}
+
 /// The floor's parts. [`RuntimeFloorExtension`] creates them as it registers, its
 /// natives capture the parts they reach, and the registered set holds the floor
 /// until [`EngineProcess::enter`] takes it.
@@ -71,6 +103,7 @@ pub(crate) struct Floor {
     reactor: Arc<Reactor>,
     offload: Arc<OffloadPool>,
     duplex: Arc<DuplexEndpoints>,
+    facts: Arc<ProcessFacts>,
 }
 
 impl fmt::Debug for Floor {
@@ -85,6 +118,7 @@ impl Floor {
             reactor: Arc::new(Reactor::new()),
             offload: Arc::new(OffloadPool::new()),
             duplex: Arc::new(DuplexEndpoints::new()),
+            facts: Arc::new(ProcessFacts::default()),
         }
     }
 
@@ -98,6 +132,10 @@ impl Floor {
 
     fn duplex(&self) -> Arc<DuplexEndpoints> {
         Arc::clone(&self.duplex)
+    }
+
+    fn facts(&self) -> Arc<ProcessFacts> {
+        Arc::clone(&self.facts)
     }
 
     /// Fills the endpoint and job tables from the set `registered`, once; a later
@@ -119,8 +157,13 @@ impl Floor {
 
     /// [`reset`](Self::reset), then waits up to `grace` for duplex handlers.
     pub(crate) fn shutdown(&self, grace: Duration) {
+        self.shutdown_by(deadline_after(grace));
+    }
+
+    /// [`reset`](Self::reset), then waits until `deadline` for duplex handlers.
+    pub(crate) fn shutdown_by(&self, deadline: Instant) {
         self.reset();
-        self.duplex.join_handlers(grace);
+        self.duplex.join_handlers_until(deadline);
     }
 
     /// The serve worker's after-request hook: [`reset`](Self::reset), so no
@@ -221,13 +264,15 @@ pub(crate) fn test_globals() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::reactor::Reactor;
-    use super::{Floor, RuntimeFloorExtension, fork, test_globals};
+    use super::{Floor, ProcessFacts, RuntimeFloorExtension, fork, test_globals};
     use crate::extension::{EngineExtension, ExtensionSet};
 
     #[test]
     fn process_run_refuses_until_the_entry_is_wired() {
+        let facts = ProcessFacts::default();
+
         assert_eq!(
-            fork::spawn_child(&Reactor::new()),
+            fork::spawn_child(&facts.fork, &facts.fingerprints, &Reactor::new()),
             Err("fork_entry_unwired".to_string())
         );
     }

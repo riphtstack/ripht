@@ -725,6 +725,22 @@ impl<T> WorkerPool<T> {
         Ok(snapshot)
     }
 
+    pub(crate) fn request_shutdown_at(
+        &mut self,
+        request: ShutdownRequest,
+        origin: std::time::Instant,
+    ) -> Result<ControlSnapshot, ControlError> {
+        let snapshot = self.control.request_shutdown_at(request, origin)?;
+
+        for slot in &mut self.slots {
+            if slot.status.state == WorkerState::Idle {
+                slot.status.state = WorkerState::Draining;
+            }
+        }
+
+        Ok(snapshot)
+    }
+
     /// Marks an idle worker for recycling after its configured idle interval.
     ///
     /// Returns `Ok(false)` when no idle timeout is configured or the

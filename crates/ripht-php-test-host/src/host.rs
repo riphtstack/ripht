@@ -11,6 +11,10 @@ use std::process::ExitCode;
 #[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use crate::delayed_signals::DelayedSignalEndpoint;
+use crate::echo::EchoEndpoint;
+use crate::offload::OffloadJobs;
 use ripht::Engine;
 use ripht::advanced::app::{ComposerManifestMatch, locate_composer_from, parse_composer};
 use ripht::advanced::execution::SapiConfig;
@@ -18,17 +22,12 @@ use ripht::advanced::extension::{
     EngineProcess, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
 };
 #[cfg(unix)]
-use ripht::advanced::extension::{SignalEndpoint, exit_by_signal};
+use ripht::advanced::extension::{
+    SignalEndpoint, SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
+};
 use ripht::command;
 use ripht::execution::ExecutionContext;
 use ripht::extension::ExtensionSet;
-#[cfg(unix)]
-use ripht::process::ObservedSignal;
-
-#[cfg(unix)]
-use crate::delayed_signals::DelayedSignalEndpoint;
-use crate::echo::EchoEndpoint;
-use crate::offload::OffloadJobs;
 
 /// The flag that leaves the fingerprint secret uninstalled, so the fingerprint
 /// natives refuse `secret_unavailable`.
@@ -47,12 +46,17 @@ const SIGNALS_SUBSCRIBE_DELAY: &str = "--signals-subscribe-delay=";
 /// them with a stop bound of `<ms>` milliseconds instead of the default.
 const SIGNALS_STOP_BOUND: &str = "--signals-stop-bound=";
 
-/// The refusal of either signal flag on Windows.
-#[cfg(windows)]
-const NO_SIGNALS: &str = "--signals, --signals-subscribe-delay and --signals-stop-bound need \
-                          SIGINT and SIGTERM, which windows does not deliver";
+/// The flag, `--signals-cleanup-bound=<ms>`, that gives a host a separate
+/// cleanup budget after its signal-triggered run ends.
+const SIGNALS_CLEANUP_BOUND: &str = "--signals-cleanup-bound=";
 
-const USAGE: &str = "usage: test-host <script.php> [KEY=VALUE ...] [--no-fp-secret] [--signals] [--signals-subscribe-delay=<ms>] [--signals-stop-bound=<ms>]";
+/// The refusal of every signal flag on Windows.
+#[cfg(windows)]
+const NO_SIGNALS: &str = "--signals, --signals-subscribe-delay, --signals-stop-bound and \
+                          --signals-cleanup-bound need SIGINT and SIGTERM, which windows does \
+                          not deliver";
+
+const USAGE: &str = "usage: test-host <script.php> [KEY=VALUE ...] [--no-fp-secret] [--signals] [--signals-subscribe-delay=<ms>] [--signals-stop-bound=<ms>] [--signals-cleanup-bound=<ms>]";
 
 /// Enters the engine process before anything else: a process spawned by
 /// `ripht_process_run` is this binary, and it boots as a fork child from inside
@@ -80,9 +84,14 @@ pub(crate) fn main() -> ExitCode {
     let code = match run(&process) {
         Ok(Ended::Code(code)) => code,
         #[cfg(unix)]
-        Ok(Ended::Signal(signal)) => {
-            drop(process);
-            exit_by_signal(signal);
+        Ok(Ended::Signal(stop)) => {
+            process.shutdown_by(stop.deadline);
+            exit_by_signal(stop.signal);
+        }
+        #[cfg(unix)]
+        Ok(Ended::Shutdown(stop)) => {
+            process.shutdown_by(stop.cleanup_deadline);
+            exit_by_signal(stop.signal);
         }
         Err(error) => {
             eprintln!("[test-host] {error}");
@@ -105,7 +114,10 @@ fn extensions() -> Result<ExtensionSet, Box<dyn Error>> {
     let mut delay = None;
 
     for argument in std::env::args().skip(2) {
-        if argument == SIGNALS || argument.starts_with(SIGNALS_STOP_BOUND) {
+        if argument == SIGNALS
+            || argument.starts_with(SIGNALS_STOP_BOUND)
+            || argument.starts_with(SIGNALS_CLEANUP_BOUND)
+        {
             signals = true;
         } else if let Some(parsed) = subscribe_delay(&argument) {
             delay = Some(parsed?);
@@ -152,6 +164,15 @@ fn stop_bound(argument: &str) -> Option<Result<Duration, Box<dyn Error>>> {
     Some(milliseconds(SIGNALS_STOP_BOUND, millis))
 }
 
+/// The cleanup bound a `--signals-cleanup-bound=<ms>` argument names, or `None`
+/// for any other argument. Zero parses; the engine process refuses it.
+#[cfg(unix)]
+fn cleanup_bound(argument: &str) -> Option<Result<Duration, Box<dyn Error>>> {
+    let millis = argument.strip_prefix(SIGNALS_CLEANUP_BOUND)?;
+
+    Some(milliseconds(SIGNALS_CLEANUP_BOUND, millis))
+}
+
 #[cfg(unix)]
 fn milliseconds(flag: &str, millis: &str) -> Result<Duration, Box<dyn Error>> {
     millis
@@ -164,7 +185,15 @@ fn milliseconds(flag: &str, millis: &str) -> Result<Duration, Box<dyn Error>> {
 enum Ended {
     Code(ExitCode),
     #[cfg(unix)]
-    Signal(ObservedSignal),
+    Signal(SignalStop),
+    #[cfg(unix)]
+    Shutdown(SignalShutdown),
+}
+
+#[cfg(unix)]
+enum SignalObservation {
+    Stop(SignalWatch),
+    Shutdown(SignalShutdownWatch),
 }
 
 /// The command line: the script, its environment, and whether to install a secret.
@@ -175,14 +204,16 @@ struct Arguments {
     signals: bool,
     #[cfg(unix)]
     stop_bound: Option<Duration>,
+    #[cfg(unix)]
+    cleanup_bound: Option<Duration>,
 }
 
 impl Arguments {
     /// Parses `<script> [KEY=VALUE…] [--no-fp-secret] [--signals]
-    /// [--signals-subscribe-delay=<ms>] [--signals-stop-bound=<ms>]`. The flags
-    /// may sit anywhere after the script; any other argument without `=` is
-    /// ignored. The subscribe delay and the stop bound imply `--signals`; the
-    /// delay is applied by [`extensions`].
+    /// [--signals-subscribe-delay=<ms>] [--signals-stop-bound=<ms>]
+    /// [--signals-cleanup-bound=<ms>]`. The flags may sit anywhere after the
+    /// script; any other argument without `=` is ignored. The subscribe delay
+    /// and either bound imply `--signals`; the delay is applied by [`extensions`].
     fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Self, Box<dyn Error>> {
         let script = arguments.next().ok_or(USAGE)?;
         let mut parsed = Self {
@@ -192,6 +223,8 @@ impl Arguments {
             signals: false,
             #[cfg(unix)]
             stop_bound: None,
+            #[cfg(unix)]
+            cleanup_bound: None,
         };
 
         for argument in arguments {
@@ -209,9 +242,18 @@ impl Arguments {
                 continue;
             }
 
+            #[cfg(unix)]
+            if let Some(bound) = cleanup_bound(&argument) {
+                parsed.signals = true;
+                parsed.cleanup_bound = Some(bound?);
+
+                continue;
+            }
+
             if argument == SIGNALS
                 || argument.starts_with(SIGNALS_SUBSCRIBE_DELAY)
                 || argument.starts_with(SIGNALS_STOP_BOUND)
+                || argument.starts_with(SIGNALS_CLEANUP_BOUND)
             {
                 parsed.signals = true;
 
@@ -252,10 +294,22 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
             .ini_entry("max_execution_time", "0"),
     )?;
     #[cfg(unix)]
-    let signals = match (arguments.signals, arguments.stop_bound) {
-        (true, Some(bound)) => Some(process.observe_signals_within(bound)?),
-        (true, None) => Some(process.observe_signals()?),
-        (false, _) => None,
+    let signals = match (
+        arguments.signals,
+        arguments.stop_bound,
+        arguments.cleanup_bound,
+    ) {
+        (true, stop, Some(cleanup)) => Some(SignalObservation::Shutdown(
+            process.observe_signals_with_cleanup(
+                stop.unwrap_or(EngineProcess::DEFAULT_STOP_BOUND),
+                cleanup,
+            )?,
+        )),
+        (true, Some(bound), None) => Some(SignalObservation::Stop(
+            process.observe_signals_within(bound)?,
+        )),
+        (true, None, None) => Some(SignalObservation::Stop(process.observe_signals()?)),
+        (false, _, _) => None,
     };
 
     let mut context = ExecutionContext::script(arguments.script);
@@ -263,12 +317,25 @@ fn run(process: &EngineProcess) -> Result<Ended, Box<dyn Error>> {
         context = context.env(key, value);
     }
 
+    #[cfg(unix)]
+    let _capabilities = process.capability_scope()?;
     let result = Engine::execute(context);
 
     // Once a signal arrived, the exit is the signal's, whatever PHP returned.
     #[cfg(unix)]
-    if let Some(signal) = signals.and_then(|watch| watch.settle()) {
-        return Ok(Ended::Signal(signal));
+    if let Some(signals) = signals {
+        match signals {
+            SignalObservation::Stop(watch) => {
+                if let Some(signal) = watch.settle() {
+                    return Ok(Ended::Signal(signal));
+                }
+            }
+            SignalObservation::Shutdown(watch) => {
+                if let Some(signal) = watch.settle() {
+                    return Ok(Ended::Shutdown(signal));
+                }
+            }
+        }
     }
 
     let result = result?;

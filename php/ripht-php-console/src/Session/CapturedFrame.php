@@ -15,5 +15,6 @@ final readonly class CapturedFrame implements Inbound
     public function __construct(
         public int $seq,
         public string $text,
-    ) {}
+    ) {
+    }
 }

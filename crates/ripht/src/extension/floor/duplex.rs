@@ -40,7 +40,9 @@ use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+#[cfg(any(test, unix))]
+use std::time::Duration;
+use std::time::Instant;
 
 use super::endpoint::DuplexSocket;
 use super::protocol::UNKNOWN_ENDPOINT;
@@ -202,9 +204,14 @@ impl DuplexEndpoints {
     /// it: it parks until a handler signals its end or the deadline passes.
     /// Handlers still running when `grace` ends stay tracked, so a later call can
     /// join them. Returns how many are still running.
+    #[cfg(any(test, unix))]
     pub(crate) fn join_handlers(&self, grace: Duration) -> usize {
-        let deadline = Instant::now() + grace;
+        self.join_handlers_until(super::deadline_after(grace))
+    }
 
+    /// Joins every handler thread that finishes before `deadline`, and never
+    /// blocks past it. Returns how many are still running.
+    pub(crate) fn join_handlers_until(&self, deadline: Instant) -> usize {
         loop {
             let still_running = self.join_ended(&mut lock(&self.handlers));
 
@@ -392,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn join_handlers_never_blocks_past_its_grace() {
+    fn join_handlers_never_blocks_past_its_deadline() {
         let endpoints = DuplexEndpoints::new();
         let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
 
@@ -401,9 +408,27 @@ mod tests {
             .expect("spawn");
 
         let started = Instant::now();
-        let still_running = endpoints.join_handlers(Duration::from_millis(20));
+        let deadline = started + Duration::from_millis(20);
+        let still_running = endpoints.join_handlers_until(deadline);
 
         assert!(started.elapsed() < Duration::from_millis(300));
+        assert_eq!(still_running, 1);
+        assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
+    }
+
+    #[test]
+    fn a_past_handler_deadline_returns_without_another_grace() {
+        let endpoints = DuplexEndpoints::new();
+        let (endpoint_end, _peer) = DuplexSocket::pair().expect("pair");
+
+        endpoints
+            .spawn_tracked(move || lingers(endpoint_end))
+            .expect("spawn");
+
+        let started = Instant::now();
+        let still_running = endpoints.join_handlers_until(started);
+
+        assert!(started.elapsed() < Duration::from_millis(100));
         assert_eq!(still_running, 1);
         assert_eq!(endpoints.join_handlers(Duration::from_secs(5)), 0);
     }
@@ -422,7 +447,7 @@ mod tests {
             })
             .expect("spawn");
 
-        let still_running = endpoints.join_handlers(Duration::from_secs(2));
+        let still_running = endpoints.join_handlers_until(Instant::now() + Duration::from_secs(2));
         let returned = Instant::now();
         let ended = ended_rx.recv().expect("the handler ended");
 

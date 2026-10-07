@@ -9,7 +9,7 @@ namespace Ripht\Contract;
  * interface, so a grant is a value the type system checks — not a stringly-typed
  * class-name or ad-hoc token. `Registry::declare` and `HasCapabilities` both carry
  * `list<Capability>`, and a consumer names its own capabilities as an enum
- * (`enum TerminalCapability: string implements Capability`), so both the wire's
+ * (`enum RuntimeCapability: string implements Capability`), so both the wire's
  * declared caps and the far-side allowlist gate on typed values.
  *
  * Extends `\UnitEnum` (the base every PHP enum satisfies), which is what constrains

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Capture sessions under the deterministic runtime that close with a press's key event still on its
  * way back, as when a test's assertion throws right after a press. 100 of them: the late reply must not
  * release the clock in the middle of the close, so every close succeeds.

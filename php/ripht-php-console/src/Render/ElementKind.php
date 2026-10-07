@@ -16,7 +16,7 @@ namespace Ripht\Console\Render;
  */
 enum ElementKind: string
 {
-    // Report elements.
+    /** Report elements. */
     case Heading = 'heading';
     case Facts = 'facts';
     case Table = 'table';
@@ -26,7 +26,7 @@ enum ElementKind: string
     case Line = 'line';
     case Rule = 'rule';
     case Message = 'message';
-    // Interactive widgets (engine-rendered from reified state).
+    /** Interactive widgets rendered from reified state. */
     case Spinner = 'spinner';
     case Progress = 'progress';
     case InputField = 'input_field';

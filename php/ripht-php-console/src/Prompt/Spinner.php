@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Ripht\Console\Prompt;
 
 use Ripht\Console\Contract\Console;
-use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\Spinner as SpinnerElement;
 use Ripht\Contract\Context;
 
@@ -19,15 +18,8 @@ use Ripht\Contract\Context;
  */
 final class Spinner
 {
-    public function __construct(private readonly Console $console) {}
-
-    public static function fromEnv(mixed $carried): self
+    public function __construct(private readonly Console $console)
     {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
-        }
-
-        return new self($carried);
     }
 
     /**
@@ -42,13 +34,38 @@ final class Spinner
      */
     public function run(Context $ctx, string $message, callable $work): mixed
     {
-        $this->console->render(new SpinnerElement($message));
-        $this->console->flush();
-
         try {
-            return $work($ctx);
-        } finally {
+            $this->console->render(new SpinnerElement($message));
+            $this->console->flush();
+            $result = $work($ctx);
+        } catch (\Throwable $fault) {
+            try {
+                $this->cleanup();
+            } catch (\Throwable) {
+            }
+
+            throw $fault;
+        }
+        $this->cleanup();
+
+        return $result;
+    }
+
+    private function cleanup(): void
+    {
+        $fault = null;
+        try {
             $this->console->clear();
+        } catch (\Throwable $caught) {
+            $fault = $caught;
+        }
+        try {
+            $this->console->flush();
+        } catch (\Throwable $caught) {
+            $fault ??= $caught;
+        }
+        if ($fault !== null) {
+            throw $fault;
         }
     }
 }

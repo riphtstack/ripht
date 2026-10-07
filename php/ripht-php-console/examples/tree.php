@@ -4,24 +4,24 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * TREE — a navigable tree selector. Under `ripht run`:
  *
- *   $picked = Tree::fromEnv($console, $items)->run($ctx);
+ *   $picked = new Tree($console, $items)->run($ctx);
  *
  * The reducer flattens the tree honoring the expanded set and tracks the cursor; the engine owns the
  * indent, the expand/collapse and leaf markers, and the highlight. Here we draw one representative frame
  * of the visible nodes. Live navigation (a full-screen, alt-screen widget) needs the Ripht runtime.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/tree.php
- *   composer run example:tree
+ *   ripht run examples/tree.php
+ *   bin/ripht run examples/tree.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\Tree;
 use Ripht\Console\Render\TreeNode;
 
@@ -30,7 +30,6 @@ use Ripht\Console\Render\TreeNode;
  */
 function tree_demo(): array
 {
-    // The visible rows after expanding `src` — the cursor rests on `Contract`.
     return [
         new Tree(
             [
@@ -45,5 +44,5 @@ function tree_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(tree_demo());
+    example_session(tree_demo());
 }

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Output written before a session opens reaches the terminal before the session's first draw. A
  * partial line (no newline) would otherwise sit in the host's buffered stdout while the handler draws
  * straight to the terminal, and land after it.

@@ -2,13 +2,13 @@
 //!
 //! The PHP packages never build Rust. Their tests and examples run against executables this task
 //! builds from the workspace and copies into each package: the shipped `ripht` (default features,
-//! so the `console` endpoint is on), the test-only `test-host`, and `ripht-console-render`. The
-//! console session fixture is copied fresh on every run so a package never tests a stale shape.
+//! so the `console` endpoint is on) and the test-only `test-host`. The console session fixture is
+//! copied fresh on every run so a package never tests a stale shape.
 //! Each installed binary carries the platform's executable suffix, so Windows gets
 //! `tests/bin/test-host.exe` where Unix gets `tests/bin/test-host`.
 //!
 //! Each binary is built by its own `cargo build -p <package>` so features never unify across the
-//! three packages: the `ripht` placed in `php/` is exactly the `ripht` a user installs. The
+//! two packages: the `ripht` placed in `php/` is exactly the `ripht` a user installs. The
 //! caller's environment reaches Cargo untouched, including `CARGO_TARGET_DIR` and offline mode.
 //!
 //! `--php-version <VERSION>` builds a second `ripht` for an application that needs another PHP
@@ -104,16 +104,10 @@ const TEST_HOST: RuntimeBinary = RuntimeBinary {
     package: "ripht-php-test-host",
     target: "test-host",
 };
-const CONSOLE_RENDER: RuntimeBinary = RuntimeBinary {
-    package: "ripht-console",
-    target: "ripht-console-render",
-};
-
 /// Executables Cargo reported for one run of the task.
 struct RuntimeExecutables {
     ripht: PathBuf,
     test_host: PathBuf,
-    console_render: PathBuf,
 }
 
 /// One file this task writes under `php/`.
@@ -143,7 +137,6 @@ pub(crate) fn run(args: PhpRuntime) -> DynResult<()> {
             let executables = RuntimeExecutables {
                 ripht: build(&workspace, &RIPHT, args.release, None)?,
                 test_host: build(&workspace, &TEST_HOST, args.release, None)?,
-                console_render: build(&workspace, &CONSOLE_RENDER, args.release, None)?,
             };
             install_all(&workspace, &executables)?
         }
@@ -171,7 +164,7 @@ fn write_all(plan: impl IntoIterator<Item = Install>) -> DynResult<Vec<PathBuf>>
 }
 
 /// The complete set of copies, in the order they are written.
-fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install; 6] {
+fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install; 5] {
     let runtime = workspace.join("php/ripht-php");
     let console = workspace.join("php/ripht-php-console");
     let session_config = workspace.join(SESSION_CONFIG);
@@ -192,10 +185,6 @@ fn install_plan(workspace: &Path, executables: &RuntimeExecutables) -> [Install;
         install(
             &executables.test_host,
             runtime.join(executable_path("tests/bin/test-host")),
-        ),
-        install(
-            &executables.console_render,
-            console.join(executable_path("bin/ripht-console-render")),
         ),
         install(
             &session_config,
@@ -384,11 +373,9 @@ mod tests {
         let executables = RuntimeExecutables {
             ripht: built.join("ripht"),
             test_host: built.join("test-host"),
-            console_render: built.join("ripht-console-render"),
         };
         executable(&executables.ripht, b"ripht");
         executable(&executables.test_host, b"test-host");
-        executable(&executables.console_render, b"render");
         let fixture = workspace.join(SESSION_CONFIG);
         fs::create_dir_all(fixture.parent().unwrap()).unwrap();
         fs::write(&fixture, b"{\"fresh\":true}").unwrap();
@@ -406,15 +393,10 @@ mod tests {
         assert_eq!(fs::read(&running_inode).unwrap(), b"previous ripht");
 
         let fresh: &[u8] = b"{\"fresh\":true}";
-        let expected: [(&str, &[u8], bool); 6] = [
+        let expected: [(&str, &[u8], bool); 5] = [
             ("php/ripht-php/bin/ripht", b"ripht", true),
             ("php/ripht-php-console/bin/ripht", b"ripht", true),
             ("php/ripht-php/tests/bin/test-host", b"test-host", true),
-            (
-                "php/ripht-php-console/bin/ripht-console-render",
-                b"render",
-                true,
-            ),
             (
                 "php/ripht-php/tests/fixtures/session-config.json",
                 fresh,
@@ -446,12 +428,11 @@ mod tests {
         let executables = RuntimeExecutables {
             ripht: PathBuf::from("ripht"),
             test_host: PathBuf::from("test-host"),
-            console_render: PathBuf::from("ripht-console-render"),
         };
 
         let destinations = install_plan(workspace, &executables)
             .into_iter()
-            .take(4)
+            .take(3)
             .map(|install| install.destination)
             .collect::<Vec<_>>();
 
@@ -461,7 +442,6 @@ mod tests {
                 format!("php/ripht-php/bin/ripht{EXE_SUFFIX}"),
                 format!("php/ripht-php-console/bin/ripht{EXE_SUFFIX}"),
                 format!("php/ripht-php/tests/bin/test-host{EXE_SUFFIX}"),
-                format!("php/ripht-php-console/bin/ripht-console-render{EXE_SUFFIX}"),
             ]
             .map(|path| workspace.join(path))
         );

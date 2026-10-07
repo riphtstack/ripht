@@ -1455,6 +1455,16 @@ impl ChildWorker {
 
     /// Stops and reaps this exact child, escalating after the grace period.
     pub(crate) async fn stop(&mut self, grace: Duration) -> Result<ExitStatus, RuntimeError> {
+        let (_deadline, receiver) = watch::channel(tokio::time::Instant::now() + grace);
+
+        self.stop_until(receiver).await
+    }
+
+    /// Stops this exact child by one deadline that may only move earlier.
+    pub(crate) async fn stop_until(
+        &mut self,
+        mut deadline: watch::Receiver<tokio::time::Instant>,
+    ) -> Result<ExitStatus, RuntimeError> {
         if !self.live {
             self.close_input().await;
 
@@ -1470,8 +1480,8 @@ impl ChildWorker {
         // below this one moves it closer to the point where they cannot.
         self.read_descendants_before_teardown();
 
-        // A zero grace has nothing left to wait for, so the signal must come
-        // before every unbounded await. `close_input` parks on the writer task,
+        // An elapsed deadline has nothing left to wait for, so the signal must
+        // come before every unbounded await. `close_input` parks on the writer task,
         // which itself can be parked inside a frame write to a stdin the worker
         // has stopped reading; running it first would give an immediate stop an
         // unbounded prologue. Killing first is what makes the trailing
@@ -1483,7 +1493,7 @@ impl ChildWorker {
         // retries after a failed reap must not signal a process that is already
         // gone, because a second signal is refused and would mask the reap
         // failure the retry exists to clear.
-        if grace.is_zero() {
+        if *deadline.borrow() <= tokio::time::Instant::now() {
             if self.process_faults.try_wait(&mut self.child)?.is_none() {
                 self.process_faults.kill(&mut self.child).await?;
             }
@@ -1494,23 +1504,47 @@ impl ChildWorker {
             return Ok(status);
         }
 
-        self.close_input().await;
+        let input_closed = {
+            let close = self.input.close();
+            tokio::pin!(close);
+            tokio::select! {
+                () = &mut close => true,
+                () = stop_deadline(&mut deadline) => false,
+            }
+        };
+        if !input_closed {
+            return self.force_stop_after_deadline().await;
+        }
 
-        match tokio::time::timeout(grace, self.process_faults.wait(&mut self.child)).await {
-            Ok(status) => {
+        let waited = {
+            let wait = self.process_faults.wait(&mut self.child);
+            tokio::pin!(wait);
+            tokio::select! {
+                status = &mut wait => Some(status),
+                () = stop_deadline(&mut deadline) => None,
+            }
+        };
+        match waited {
+            Some(status) => {
                 let status = status?;
                 self.live = false;
+                self.join_input_owner().await;
 
                 Ok(status)
             }
-            Err(_) => {
-                self.process_faults.kill(&mut self.child).await?;
-                let status = self.process_faults.wait(&mut self.child).await?;
-                self.live = false;
-
-                Ok(status)
-            }
+            None => self.force_stop_after_deadline().await,
         }
+    }
+
+    async fn force_stop_after_deadline(&mut self) -> Result<ExitStatus, RuntimeError> {
+        if self.process_faults.try_wait(&mut self.child)?.is_none() {
+            self.process_faults.kill(&mut self.child).await?;
+        }
+        let status = self.process_faults.wait(&mut self.child).await?;
+        self.live = false;
+        self.close_input().await;
+
+        Ok(status)
     }
 
     async fn kill_and_reap(&mut self) -> Result<(), RuntimeError> {
@@ -1536,8 +1570,30 @@ impl ChildWorker {
     async fn close_input(&mut self) {
         self.input.close().await;
 
+        self.join_input_owner().await;
+    }
+
+    async fn join_input_owner(&mut self) {
         if let Some(owner) = self.input_owner.take() {
             let _ = owner.await;
+        }
+    }
+}
+
+async fn stop_deadline(deadline: &mut watch::Receiver<tokio::time::Instant>) {
+    loop {
+        let at = *deadline.borrow_and_update();
+        if at <= tokio::time::Instant::now() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(at) => return,
+            changed = deadline.changed() => {
+                if changed.is_err() {
+                    tokio::time::sleep_until(at).await;
+                    return;
+                }
+            }
         }
     }
 }
@@ -1695,8 +1751,6 @@ pub enum RuntimeError {
     NoQueuedRequest,
     /// Host request identifiers are exhausted.
     RequestIdExhausted,
-    /// Host snapshot runtime identities cannot advance without wrapping.
-    HostSnapshotIdentityExhausted,
     /// Trace-selection generations cannot advance without wrapping.
     TraceSelectionGenerationExhausted,
     /// One or more live workers did not confirm the desired trace selection.
@@ -1813,9 +1867,6 @@ impl std::fmt::Display for RuntimeError {
             Self::NoQueuedRequest => formatter.write_str("no queued request is available"),
             Self::RequestIdExhausted => {
                 formatter.write_str("host request identifiers are exhausted")
-            }
-            Self::HostSnapshotIdentityExhausted => {
-                formatter.write_str("host snapshot runtime identities are exhausted")
             }
             Self::TraceSelectionGenerationExhausted => {
                 formatter.write_str("trace-selection generations are exhausted")
@@ -2990,10 +3041,6 @@ mod tests {
 
     /// Long enough that only a genuinely stuck stop trips it.
     const STOP_ORDERING_TIMEOUT: Duration = Duration::from_secs(5);
-    /// Short enough to keep the negative control cheap. The graceful path can
-    /// never reach the kill while the writer is parked, so no wall-clock budget
-    /// makes this assertion flaky.
-    const STOP_ORDERING_NEGATIVE_TIMEOUT: Duration = Duration::from_millis(200);
 
     /// Builds a live child whose input writer task is parked, so `close_input`
     /// cannot complete until the returned sender releases it.
@@ -3052,28 +3099,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn graceful_stop_closes_input_before_it_waits() {
+    async fn graceful_stop_deadline_includes_a_parked_input_writer() {
         let faults = ProcessFaultControl::default();
         let (mut worker, release) = parked_input_worker(&faults).await;
         let kill_block = faults.block_next_kill();
         let grace = Duration::from_millis(50);
         let stop = tokio::spawn(async move { worker.stop(grace).await });
 
-        assert!(
-            tokio::time::timeout(
-                STOP_ORDERING_NEGATIVE_TIMEOUT,
-                kill_block.wait_until_blocked()
-            )
-            .await
-            .is_err(),
-            "a graceful stop must close input before it waits or escalates"
-        );
-
-        release.send(()).expect("release input writer");
         tokio::time::timeout(STOP_ORDERING_TIMEOUT, kill_block.wait_until_blocked())
             .await
-            .expect("graceful stop escalates once the grace expires");
+            .expect("the same graceful deadline interrupts input closure");
         kill_block.release();
+        release.send(()).expect("release input writer");
         tokio::time::timeout(STOP_ORDERING_TIMEOUT, stop)
             .await
             .expect("graceful stop completes")

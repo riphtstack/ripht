@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht;
 
 use Ripht\Contract\Context;
+use Ripht\Duplex\EmitOnClosed;
 use Ripht\Duplex\Outbound;
 use Ripht\Duplex\Policy;
 use Ripht\Native\Duplex as NativeDuplex;
@@ -87,6 +88,9 @@ final class Duplex
     private bool $closing = false;
 
     private bool $torndown = false;
+
+    /** Teardown and its observable close hook have both finished. */
+    private bool $teardownComplete = false;
 
     /** {@see finish} was called: emits refuse, and the loop half-closes once outbound drains. */
     private bool $finishing = false;
@@ -173,7 +177,7 @@ final class Duplex
         private readonly Scheduler $scheduler,
         private readonly int $handle,
         private readonly Policy $policy,
-        private readonly Context $owner,
+        private ?Context $owner,
     ) {}
 
     /**
@@ -265,6 +269,21 @@ final class Duplex
         return $this->closedBy;
     }
 
+    /**
+     * Transfer the throwable that ended the loop after teardown and release this
+     * channel's reference to it. A clean end transfers null.
+     */
+    public function takeClosedBy(): ?\Throwable
+    {
+        if (!$this->teardownComplete) {
+            throw new \LogicException('Duplex::takeClosedBy requires completed teardown');
+        }
+        $closedBy = $this->closedBy;
+        $this->closedBy = null;
+
+        return $closedBy;
+    }
+
     /** Register the observable close hook (the finally-restore fired by {@see close}). */
     public function onClose(\Closure $restore): void
     {
@@ -336,10 +355,10 @@ final class Duplex
     private function refuseEmitWhenEnded(): void
     {
         if ($this->isClosing() || $this->isDraining()) {
-            throw new \LogicException('Duplex::emit on a closed channel');
+            throw EmitOnClosed::closed();
         }
         if ($this->isFinishing()) {
-            throw new \LogicException('Duplex::emit after finish');
+            throw EmitOnClosed::finished();
         }
     }
 
@@ -366,7 +385,7 @@ final class Duplex
      * EOF tears the channel down (the close hook fires once). The caller PARKS until the
      * teardown; it never polls.
      *
-     * A later {@see emit} throws `LogicException`, and a lossless emitter parked on a full
+     * A later {@see emit} throws `EmitOnClosed`, and a lossless emitter parked on a full
      * FIFO wakes and throws the same way: its frame was never accepted. The wait is bounded
      * by `$timeoutSeconds`: when the endpoint has not closed by then the channel is closed
      * and `ReactorFault('duplex_finish_timeout')` is thrown. A cancel or deadline on the
@@ -376,9 +395,13 @@ final class Duplex
      * as its `ReactorFault`. On a channel whose drain is running it waits for the teardown
      * and returns; on one that is already closed, closing, or torn down it returns
      * immediately.
+     *
+     * @throws EmitOnClosed
      */
     public function finish(float $timeoutSeconds = 2.0): void
     {
+        $timeoutNs = Scheduler::timerNanoseconds($timeoutSeconds, 'Duplex::finish');
+        $deadlineAt = $this->scheduler->deadlineAfter($timeoutNs, 'Duplex::finish');
         if ($this->closing || $this->torndown) {
             return;
         }
@@ -396,7 +419,7 @@ final class Duplex
         $this->finishing = true;
         $this->finishWaiter = $fiber;
         $this->releaseOutboundWaiters();
-        $this->startFinishBound($timeoutSeconds);
+        $this->startFinishBound($deadlineAt);
         $this->scheduler->armDuplexWritable($this->handle);
 
         $this->waitOnPeer(1);
@@ -433,15 +456,14 @@ final class Duplex
      * start of a drain cancel its scope, so a finish that completes in time leaves no fiber
      * holding that scope open, and a drain is bounded by its own deadline alone.
      */
-    private function startFinishBound(float $timeoutSeconds): void
+    private function startFinishBound(int $deadlineAt): void
     {
-        $timeoutNs = (int) (max(0.0, $timeoutSeconds) * 1_000_000_000);
-        $this->owner->spawn(function (Context $timer) use ($timeoutNs): void {
+        $this->owner()->spawn(function (Context $timer) use ($deadlineAt): void {
             if ($this->torndown || $this->isDraining()) {
                 return;
             }
             $this->finishTimer = $timer;
-            $this->scheduler->parkOnTimer($timeoutNs);
+            $this->scheduler->parkUntil($deadlineAt);
             if ($this->isTornDown() || $this->isClosing() || $this->isDraining()) {
                 return;
             }
@@ -471,6 +493,8 @@ final class Duplex
      */
     public function flush(float $timeoutSeconds = 2.0): void
     {
+        $timeoutNs = Scheduler::timerNanoseconds($timeoutSeconds, 'Duplex::flush');
+        $deadlineAt = $this->scheduler->deadlineAfter($timeoutNs, 'Duplex::flush');
         if ($this->outputDropped) {
             throw new ReactorFault('duplex_closed');
         }
@@ -488,7 +512,7 @@ final class Duplex
 
         $token = ++$this->flushTokens;
         $this->flushWaiters[$token] = $fiber;
-        $this->startFlushBound($token, $timeoutSeconds);
+        $this->startFlushBound($token, $deadlineAt);
         $this->scheduler->armDuplexWritable($this->handle);
 
         $this->waitOnPeer(1);
@@ -513,15 +537,14 @@ final class Duplex
      * the timer's scope when it resumes, so a flush that completes in time leaves no fiber
      * holding that scope open.
      */
-    private function startFlushBound(int $token, float $timeoutSeconds): void
+    private function startFlushBound(int $token, int $deadlineAt): void
     {
-        $timeoutNs = (int) (max(0.0, $timeoutSeconds) * 1_000_000_000);
-        $this->owner->spawn(function (Context $timer) use ($token, $timeoutNs): void {
+        $this->owner()->spawn(function (Context $timer) use ($token, $deadlineAt): void {
             if (!isset($this->flushWaiters[$token])) {
                 return;
             }
             $this->flushTimers[$token] = $timer;
-            $this->scheduler->parkOnTimer($timeoutNs);
+            $this->scheduler->parkUntil($deadlineAt);
             $this->resumeFlushWaiter($token, new ReactorFault('duplex_flush_timeout'));
         });
     }
@@ -639,8 +662,11 @@ final class Duplex
         if ($this->drainCause !== null || $this->closing || $this->torndown) {
             return;
         }
+        $deadlineAt = $this->scheduler->deadlineAfter(
+            (int) (self::CANCEL_DRAIN_SECONDS * 1_000_000_000),
+            'a duplex cancellation drain',
+        );
         $this->drainCause = $cause;
-        $deadlineAt = $this->scheduler->now() + (int) (self::CANCEL_DRAIN_SECONDS * 1_000_000_000);
         $parent = ($this->loopFiber !== null ? $this->scheduler->contextOf($this->loopFiber) : null)
             ?? $this->scheduler->root();
         $this->shield = $parent?->shieldUntil($deadlineAt)
@@ -858,12 +884,12 @@ final class Duplex
     }
 
     /**
-     * Close the handle (the endpoint sees EOF and runs its cleanup), release any parked
-     * emitter, the {@see finish} caller, every fiber waiting out the drain, and every
-     * {@see flush} caller (its output was never written) so a close never hangs a fiber, cancel the finish bound's timer, and fire the observable close
-     * hook. Runs exactly once: from the loop's `finally`, or from the owner's reap when
-     * the loop never started. It withdraws the owner's reap hook, so a channel that ends
-     * before its scope is not kept reachable by that scope.
+     * Close the handle (the endpoint sees EOF and runs its cleanup), fire the observable
+     * close hook, release terminal references, then resume every parked emitter, finish,
+     * drain, and flush caller. A yielding close hook therefore finishes before a waiter
+     * observes completed teardown. Runs exactly once: from the loop's `finally`, or from
+     * the owner's reap when the loop never started. It withdraws the owner's reap hook, so
+     * a channel that ends before its scope is not kept reachable by that scope.
      */
     private function teardown(): void
     {
@@ -871,24 +897,47 @@ final class Duplex
             return;
         }
         $this->torndown = true;
-        $this->releaseOutboundWaiters();
-        if ($this->finishWaiter !== null) {
-            $this->scheduler->resumeBlocked($this->finishWaiter, null);
-            $this->finishWaiter = null;
-        }
-        foreach ($this->drainWaiters as $waiter) {
-            $this->scheduler->resumeBlocked($waiter, null);
-        }
-        $this->drainWaiters = [];
-        $this->releaseFlushWaiters(new ReactorFault('duplex_closed'));
         $this->finishTimer?->cancel();
+        foreach ($this->flushTimers as $timer) {
+            $timer->cancel();
+        }
         if ($this->reapHook !== null) {
-            $this->owner->forgetReap($this->reapHook);
+            $this->owner()->forgetReap($this->reapHook);
             $this->reapHook = null;
         }
         $this->scheduler->closeHandle($this->handle);
-        if ($this->closeHook !== null) {
-            ($this->closeHook)();
+        $closeHook = $this->closeHook;
+        $this->closeHook = null;
+        try {
+            $closeHook?->__invoke();
+        } finally {
+            $this->closeHook = null;
+            $this->handler = null;
+            $this->pendingIn = [];
+            $this->loopContext = null;
+            $this->loopFiber = null;
+            $this->shield = null;
+            $this->drainCause = null;
+            $this->finishTimer = null;
+            $this->flushTimers = [];
+            $this->owner = null;
+            $this->teardownComplete = true;
+            $this->releaseOutboundWaiters();
+            if ($this->finishWaiter !== null) {
+                $this->scheduler->resumeBlocked($this->finishWaiter, null);
+                $this->finishWaiter = null;
+            }
+            foreach ($this->drainWaiters as $waiter) {
+                $this->scheduler->resumeBlocked($waiter, null);
+            }
+            $this->drainWaiters = [];
+            $this->releaseFlushWaiters(new ReactorFault('duplex_closed'));
         }
+    }
+
+    /** The owning scope while this channel is live. */
+    private function owner(): Context
+    {
+        return $this->owner ?? throw new \LogicException('duplex owner released before teardown');
     }
 }

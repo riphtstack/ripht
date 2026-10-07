@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht;
 
+use Ripht\Runtime\ClockRefused;
 use Ripht\Runtime\Scheduler;
 
 /**
@@ -16,6 +17,14 @@ final class Time
 {
     public static function sleep(float $seconds): void
     {
-        Scheduler::current()->parkOnTimer((int) ($seconds * 1_000_000_000));
+        Scheduler::current()->parkOnTimer(Scheduler::timerNanoseconds($seconds, 'Time::sleep'));
+    }
+
+    public static function sleepNanoseconds(int $nanoseconds): void
+    {
+        if ($nanoseconds < 0) {
+            throw ClockRefused::nanoseconds('Time::sleepNanoseconds', $nanoseconds);
+        }
+        Scheduler::current()->parkOnTimer($nanoseconds);
     }
 }

@@ -6,6 +6,7 @@ namespace Ripht\Console\Session;
 
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\TerminalEvent;
+use Ripht\Console\Exception\InvalidArgument;
 use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\Wire;
 use Ripht\Console\Terminal\KeyCode;
@@ -22,11 +23,11 @@ use Ripht\Console\Theme\Swatch;
  * (`[u32-BE len][body]`) is the transport's job; every method here deals in one JSON body.
  *
  * ```text
- * PHP -> config    {"v":2,"mode":…,"brand":{…},"env":{…}}        config()
- * PHP <- ready     {"v":2,"ready":true}                          decode() -> Ready
- * PHP -> render …  {"v":2,"elements":[…]}                        render()
- * PHP <- event …   {"v":2,"event":{"kind":"key"|"resize",…}}     decode() -> TerminalEvent
- * PHP <- refusal   {"v":2,"refused":<code>,"detail":<text>}      decode() -> Refusal
+ * PHP -> config    {"v":3,"mode":…,"brand":{…},"env":{…}}        config()
+ * PHP <- ready     {"v":3,"ready":true}                          decode() -> Ready
+ * PHP -> render …  {"v":3,"elements":[…]}                        render()
+ * PHP <- event …   {"v":3,"event":{"kind":"key"|"resize",…}}     decode() -> TerminalEvent
+ * PHP <- refusal   {"v":3,"refused":<code>,"detail":<text>}      decode() -> Refusal
  * ```
  *
  * Decoding is destructive with the Rust decoder's discipline: every known field is taken out of its
@@ -63,14 +64,14 @@ final class SessionWire
         'RIPHT_THEME',
     ];
 
+    /** The most columns or rows a capture session takes; the handler refuses more. */
+    public const int MAX_CAPTURE_SIZE = 1000;
+
     /**
      * The longest environment value sent, in bytes. The handler refuses a longer one, and none of
      * {@see self::ENV_NAMES} has a meaningful value that long, so a longer value is sent as unset.
      */
     private const int MAX_ENV_VALUE = 256;
-
-    /** The most columns or rows a capture session takes; the handler refuses more. */
-    public const int MAX_CAPTURE_SIZE = 1000;
 
     /**
      * The body of the config frame, the first frame PHP sends on a session. The environment is read
@@ -81,12 +82,12 @@ final class SessionWire
      */
     public static function config(SessionMode $mode, Brand $brand, ?array $env = null): string
     {
-        return json_encode([
+        return self::encode([
             'v' => self::VERSION,
             'mode' => $mode->value,
             'brand' => self::brand($brand),
             'env' => self::env($env),
-        ], JSON_THROW_ON_ERROR);
+        ]);
     }
 
     /**
@@ -96,14 +97,14 @@ final class SessionWire
      */
     public static function capture(int $columns, int $rows, Brand $brand): string
     {
-        return json_encode([
+        return self::encode([
             'v' => self::VERSION,
             'mode' => 'capture',
             'columns' => self::captureSize($columns, 'columns'),
             'rows' => self::captureSize($rows, 'rows'),
             'brand' => self::brand($brand),
             'env' => array_fill_keys(self::ENV_NAMES, null),
-        ], JSON_THROW_ON_ERROR);
+        ]);
     }
 
     /**
@@ -112,66 +113,35 @@ final class SessionWire
      */
     public static function press(int $id, KeyEvent $key): string
     {
-        if (($key->code === null) === ($key->char === null) || ($key->char !== null && mb_strlen($key->char) !== 1)) {
-            throw new \InvalidArgumentException('a press is exactly one named key or one character');
+        if (($key->code === null) === ($key->char === null) || ($key->char !== null && mb_strlen($key->char, 'UTF-8') !== 1)) {
+            throw InvalidArgument::value('press', 'must be exactly one named key or one character');
         }
 
-        return json_encode(['v' => self::VERSION, 'press' => [
-            'id' => $id,
+        return self::encode(['v' => self::VERSION, 'press' => [
+            'id' => self::controlId($id),
             'code' => $key->code === null ? null : strtolower($key->code->name),
             'char' => $key->char,
             'ctrl' => $key->ctrl,
             'alt' => $key->alt,
             'shift' => $key->shift,
             'meta' => $key->meta,
-        ]], JSON_THROW_ON_ERROR);
+        ]]);
     }
 
     /** A capture session's control body: a new size, answered by a resize event. */
     public static function resize(int $id, int $columns, int $rows): string
     {
-        return json_encode(['v' => self::VERSION, 'resize' => [
-            'id' => $id,
+        return self::encode(['v' => self::VERSION, 'resize' => [
+            'id' => self::controlId($id),
             'columns' => self::captureSize($columns, 'columns'),
             'rows' => self::captureSize($rows, 'rows'),
-        ]], JSON_THROW_ON_ERROR);
+        ]]);
     }
 
     /** A capture session's control body: draw now, answered by one frame event carrying `$id`. */
     public static function flush(int $id): string
     {
-        return json_encode(['v' => self::VERSION, 'flush' => ['id' => $id]], JSON_THROW_ON_ERROR);
-    }
-
-    private static function captureSize(int $count, string $what): int
-    {
-        if ($count < 1 || $count > self::MAX_CAPTURE_SIZE) {
-            throw new \InvalidArgumentException("capture {$what} must be from 1 to " . self::MAX_CAPTURE_SIZE . ", got {$count}");
-        }
-
-        return $count;
-    }
-
-    /** @return array<string, mixed> */
-    private static function brand(Brand $brand): array
-    {
-        return [
-                'accent' => [
-                    'dark' => self::ramp($brand->accent->dark),
-                    'light' => self::ramp($brand->accent->light),
-                ],
-                'marks' => [
-                    'wedge' => self::glyph($brand->marks->wedge),
-                    'chevron' => self::glyph($brand->marks->chevron),
-                    'star' => self::glyph($brand->marks->star),
-                    'success' => self::glyph($brand->marks->success),
-                    'error' => self::glyph($brand->marks->error),
-                    'warn' => self::glyph($brand->marks->warn),
-                    'info' => self::glyph($brand->marks->info),
-                    'prompt' => self::glyph($brand->marks->prompt),
-                    'cursor' => self::glyph($brand->marks->cursor),
-                ],
-        ];
+        return self::encode(['v' => self::VERSION, 'flush' => ['id' => self::controlId($id)]]);
     }
 
     /**
@@ -182,7 +152,7 @@ final class SessionWire
      */
     public static function render(array $elements): string
     {
-        $body = json_encode(Wire::encode($elements), JSON_THROW_ON_ERROR);
+        $body = self::encode(Wire::encode($elements));
 
         if (strlen($body) > self::MAX_FRAME) {
             throw ConsoleFault::frameTooLarge(strlen($body));
@@ -196,8 +166,8 @@ final class SessionWire
     {
         try {
             $value = json_decode($body, false, 512, JSON_THROW_ON_ERROR);
-        } catch (\JsonException) {
-            throw ConsoleFault::badFrame('body is not valid JSON');
+        } catch (\JsonException $fault) {
+            throw ConsoleFault::badFrame('body is not valid JSON', $fault);
         }
 
         $fields = self::object($value, 'frame');
@@ -214,6 +184,46 @@ final class SessionWire
         self::finish($fields, 'frame');
 
         return $decoded;
+    }
+
+    private static function captureSize(int $count, string $what): int
+    {
+        if ($count < 1 || $count > self::MAX_CAPTURE_SIZE) {
+            throw InvalidArgument::value("capture {$what}", 'must be from 1 to ' . self::MAX_CAPTURE_SIZE . ", got {$count}");
+        }
+
+        return $count;
+    }
+
+    private static function controlId(int $id): int
+    {
+        if ($id < 0) {
+            throw InvalidArgument::value('control id', 'must be nonnegative');
+        }
+
+        return $id;
+    }
+
+    /** @return array<string, mixed> */
+    private static function brand(Brand $brand): array
+    {
+        return [
+            'accent' => [
+                'dark' => self::ramp($brand->accent->dark),
+                'light' => self::ramp($brand->accent->light),
+            ],
+            'marks' => [
+                'wedge' => self::glyph($brand->marks->wedge),
+                'chevron' => self::glyph($brand->marks->chevron),
+                'star' => self::glyph($brand->marks->star),
+                'success' => self::glyph($brand->marks->success),
+                'error' => self::glyph($brand->marks->error),
+                'warn' => self::glyph($brand->marks->warn),
+                'info' => self::glyph($brand->marks->info),
+                'prompt' => self::glyph($brand->marks->prompt),
+                'cursor' => self::glyph($brand->marks->cursor),
+            ],
+        ];
     }
 
     /**
@@ -236,15 +246,18 @@ final class SessionWire
 
         $missing = array_diff(self::ENV_NAMES, array_keys($env));
         if ($missing !== []) {
-            throw new \InvalidArgumentException('env is missing ' . implode(', ', $missing));
+            throw InvalidArgument::value('env', 'is missing ' . implode(', ', $missing));
         }
         if (count($env) !== count(self::ENV_NAMES)) {
-            throw new \InvalidArgumentException('env holds a name outside SessionWire::ENV_NAMES');
+            throw InvalidArgument::value('env', 'holds a name outside SessionWire::ENV_NAMES');
         }
 
         $sent = [];
         foreach (self::ENV_NAMES as $name) {
             $value = $env[$name];
+            if ($value !== null && !is_string($value)) {
+                throw InvalidArgument::value("env.{$name}", 'must be a string or null');
+            }
             $sent[$name] = $value !== null && self::sendable($value) ? $value : null;
         }
 
@@ -258,7 +271,16 @@ final class SessionWire
      */
     private static function sendable(string $value): bool
     {
-        return strlen($value) <= self::MAX_ENV_VALUE && preg_match('//u', $value) === 1;
+        return strlen($value) <= self::MAX_ENV_VALUE && mb_check_encoding($value, 'UTF-8');
+    }
+
+    private static function encode(mixed $value): string
+    {
+        try {
+            return json_encode($value, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $fault) {
+            throw InvalidArgument::value('console frame', 'must contain JSON-encodable values', $fault);
+        }
     }
 
     /** @return array{rule: array{rgb: int, indexed: int}, mark: array{rgb: int, indexed: int}, accent: array{rgb: int, indexed: int}} */
@@ -342,8 +364,8 @@ final class SessionWire
         $code = $token === null ? null : self::keyCode($token);
 
         $char = self::take($fields, 'char');
-        if ($char !== null && (!is_string($char) || $char === '')) {
-            throw ConsoleFault::badFrame('event.char must be null or a non-empty string');
+        if ($char !== null && (!is_string($char) || !mb_check_encoding($char, 'UTF-8') || mb_strlen($char, 'UTF-8') !== 1)) {
+            throw ConsoleFault::badFrame('event.char must be null or one UTF-8 character');
         }
         if (($code === null) === ($char === null)) {
             throw ConsoleFault::badFrame('event must carry exactly one of code and char');

@@ -25,10 +25,12 @@ runtime-bundle = ["runtime", "ripht/runtime-bundle"]
 build-contract = ["runtime", "ripht/build-contract"]
 native-functions = ["run", "extension", "dep:serde_json", "ripht/native-functions"]
 private-process-events = ["process", "ripht/private-process-events"]
+consumer-contract = ["app", "extension", "native-functions", "process", "dep:ripht-console"]
 full = ["app", "ast", "env", "extension", "serve", "runtime-bundle", "build", "build-contract", "native-functions", "terminal", "watch", "ripht/full"]
 
 [dependencies]
 ripht = { path = "../../crates/ripht", default-features = false }
+ripht-console = { path = "../../crates/ripht-console", optional = true }
 serde_json = { version = "1", optional = true }
 
 [lints.rust]

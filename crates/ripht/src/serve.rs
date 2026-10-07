@@ -352,6 +352,8 @@ pub fn run_application_worker_in(
         Ok(ripht_php_worker::WorkerEngine { runtime })
     })
     .extension_fingerprint(fingerprint::worker_fingerprint(process.registered()));
+    let capabilities = process.capability_runtime();
+    let worker = worker.request_scope(move || capabilities.enter());
     let worker = match process.floor() {
         Some(floor) => worker.after_request(floor.request_reset()),
         None => worker,

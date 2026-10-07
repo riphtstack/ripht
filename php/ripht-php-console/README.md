@@ -21,30 +21,26 @@ new Runtime()->run(static function (Context $c): void {
         $target = DuplexConsole::session(
             $c,
             SessionMode::Inline,
-            null,                           // Brand; null draws with Brand::default()
-            static fn (Context $ctx, Console $console): string => Select::fromEnv($console, 'Deploy to', [
+            null,
+            static fn (Context $ctx, Console $console): string => new Select($console, 'Deploy to', [
                 new Choice('Staging', 'staging'),
                 new Choice('Production', 'production'),
             ])->run($ctx),
         );
         echo "Deploying to {$target}\n";
     } catch (ConsoleFault $fault) {
-        fwrite(STDERR, $fault->getMessage() . "\n");   // e.g. no terminal: terminal_unavailable
+        fwrite(STDERR, $fault->getMessage() . "\n");
     }
 });
 ```
 
 Run it with the Ripht runtime: `ripht run deploy.php`.
 
-## Two ways to draw
+## How it draws
 
-| Path | When | How |
-|---|---|---|
-| **In-process** — `Session\DuplexConsole` | under `ripht run` (the Ripht runtime) | one duplex session to the runtime's `"console"` endpoint; the handler owns the terminal for the session and restores it when the session closes |
-| **Pipe** — `Native\Renderer::draw(list<Element>, bool $ascii = false)` | plain `php`, no runtime | encodes the elements and pipes them to the package's `bin/ripht-console-render` |
-
-Both paths use the same wire (`Render\Wire::encode`) and the same Rust decoder, so a tree draws the same
-either way. Live input (key events) needs the in-process path.
+`Session\DuplexConsole` opens the runtime's `"console"` endpoint under `ripht run`. The Rust runtime owns
+the terminal, renders every frame in-process, and restores the terminal when the session closes. This
+Composer package never locates, downloads, or ships a renderer executable.
 
 ## A session
 
@@ -58,7 +54,7 @@ either way. Live input (key events) needs the in-process path.
 - holds `echo`/`print` output while the session owns the terminal (up to 1 MiB) and writes it after close;
 - closes the session on return and on any exception.
 
-Prompts take the `Console` value: `Input::fromEnv($console, 'Name')->run($ctx)`. The catalog: `Input`,
+Prompts take the `Console` value in their constructor: `new Input($console, 'Name')->run($ctx)`. The catalog: `Input`,
 `Password`, `Confirm`, `Select`, `MultiSelect`, `Number`, `Path`, `Tree`, `Spinner`, `Progress`.
 
 The engine owns the frame, not PHP. A spinner is rendered once and keeps turning, even while PHP holds
@@ -75,8 +71,8 @@ static function (Context $ctx, Console $console) use ($choices, $fetch): array {
     $picking = $console->region();
 
     [$features] = $ctx->parallel([
-        static fn (Context $x): array => MultiSelect::fromEnv($picking, 'Features', $choices)->run($x),
-        static fn (Context $x): mixed => Spinner::fromEnv($spinning)->run($x, 'Loading defaults', $fetch),
+        static fn (Context $x): array => new MultiSelect($picking, 'Features', $choices)->run($x),
+        static fn (Context $x): mixed => new Spinner($spinning)->run($x, 'Loading defaults', $fetch),
     ]);
 
     return $features->value();
@@ -119,6 +115,22 @@ Current limitations, with measurements, are in [`CONSOLE-SURFACE.md`](CONSOLE-SU
 
 ## Setup
 
+For `0.3.0-beta.1`, put `ripht-php-0.3.0-beta.1.zip` and
+`ripht-php-console-0.3.0-beta.1.zip` in one release directory. After checking `SHA256SUMS`, Composer
+installs both exact versions without a source checkout:
+
+```bash
+php tools/verify-checksums.php /path/to/ripht-beta/SHA256SUMS
+composer config repositories.ripht artifact /path/to/ripht-beta
+composer require ripht/ripht-php-console:0.3.0-beta.1
+```
+
+The checksum verifier is repository-owned and uses PHP's portable `sha256` implementation; it does not
+depend on the platform-specific `shasum` or `sha256sum` commands.
+
+The source checkout keeps its path repository for development. The packaged console manifest removes
+that repository and requires `ripht/ripht-php:0.3.0-beta.1`.
+
 The package depends on `ripht/ripht-php` through a Composer path repository (`../ripht-php`). Its runtime
 artifacts are built from the Ripht repository root:
 
@@ -129,10 +141,9 @@ cargo xtask php-runtime
 | Artifact | Used by |
 |---|---|
 | `bin/ripht` | the runtime tests (`ripht run` with the `"console"` endpoint) |
-| `bin/ripht-console-render` | `Native\Renderer` (the pipe path) |
 | `tests/fixtures/session-config.json` | `tests/session_wire.php` (the shared config fixture) |
 
-All three are build outputs and are not committed. Code that needs one fails with a message naming the
+Both are build outputs and are not committed. Code that needs one fails with a message naming the
 command above.
 
 ## Commands
@@ -141,12 +152,21 @@ Run from this package's directory, after `composer install` and the artifact bui
 
 | Command | Checks |
 |---|---|
-| `composer run stan` | PHPStan level max @ PHP 8.4 |
+| `composer run analyze` | PHPStan level max @ PHP 8.4 |
+| `composer run cs` | PHPCS/Slevomat, PHP CS Fixer, Rector dry-run, and the architecture style tests |
+| `composer run cleanup` | Swiss Knife conflict, multi-class, and commented-code checks |
+| `composer run rector` | Rector 2.x dry-run targeting PHP 8.4 |
+| `composer test` | reducers, wire, protocol, and PHPUnit architecture tests |
 | `composer run test:reducers` | the prompt reducers, with synthetic events |
 | `composer run test:wire` | the session config, render, and inbound-frame bodies; the config matches the Rust fixture |
 | `composer run test:protocol` | inbound frame classification and the bounded output hold |
-| `composer run test:runtime` | sessions against the real runtime on a pseudo-terminal (`script(1)`) |
-| `composer run example:<name>` | draws one of `examples/*.php` through the pipe path |
+| `composer run test:runtime:unix` | POSIX-only sessions against candidate `bin/ripht` on a pseudo-terminal (`script(1)`) |
+| `bin/ripht run examples/<name>.php` | runs one example against the candidate binary during development |
+| `ripht run examples/<name>.php` | runs one example through an installed Ripht CLI |
+
+The portable aggregate does not invoke the POSIX runtime harness. Native Windows proof is a separate
+release gate against the same candidate commit; this package does not claim a Windows Composer harness.
+Interactive examples run directly because Composer redirects their terminal descriptors.
 
 ## Contracts
 

@@ -7,12 +7,12 @@ require __DIR__ . '/../../../vendor/autoload.php';
 use Ripht\Console\Contract\Console;
 use Ripht\Console\Session\DuplexConsole;
 use Ripht\Console\Session\SessionMode;
+use Ripht\Console\Terminal\ResizeEvent;
 use Ripht\Contract\Context;
 use Ripht\Runtime\Runtime;
-use Ripht\Console\Terminal\ResizeEvent;
 use Ripht\Time;
 
-/** A terminal resize during a session arrives as a `ResizeEvent` carrying the new size. */
+/* A terminal resize during a session arrives as a `ResizeEvent` carrying the new size. */
 new Runtime()->run(static function (Context $c): void {
     $size = DuplexConsole::session($c, SessionMode::Inline, null, static function (Context $ctx, Console $console): ?array {
         $events = $console->events($ctx);

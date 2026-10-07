@@ -36,6 +36,7 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context;
 use Ripht\Duplex;
+use Ripht\Duplex\EmitOnClosed;
 use Ripht\Duplex\Policy;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
@@ -190,7 +191,8 @@ $markers[] = $markerD;
 $receivedD = [];
 $noHolSeen = 0;
 $evDuringPending = 0;
-new Runtime()->run(static function (Context $c) use (&$receivedD, &$noHolSeen, &$evDuringPending, $markerD, $waitUntil, $onlyPrefixed): void {
+$closedEmit = null;
+new Runtime()->run(static function (Context $c) use (&$receivedD, &$noHolSeen, &$evDuringPending, &$closedEmit, $markerD, $waitUntil, $onlyPrefixed): void {
     /**
      * Large command bodies (16 KiB) so the outbound overflows the OS socket buffer and the
      * loop holds an unsent fragment (pending). The endpoint's `emit_first` phase emits ALL
@@ -214,13 +216,13 @@ new Runtime()->run(static function (Context $c) use (&$receivedD, &$noHolSeen, &
      * fiber must observe the no-HOL counter and close — which releases the parked blaster.
      */
     $c->parallel([
-        static function (Context $x) use ($d, $filler): string {
+        static function (Context $x) use ($d, $filler, &$closedEmit): string {
             try {
                 for ($i = 0; $i < 200; $i++) {
                     $d->emit("CMD:{$i}:{$filler}");
                 }
-            } catch (\LogicException) {
-                /** close() released the blaster mid-emit — expected. */
+            } catch (EmitOnClosed $refusal) {
+                $closedEmit = $refusal->getMessage();
             }
 
             return 'blasted';
@@ -244,6 +246,7 @@ new Runtime()->run(static function (Context $c) use (&$receivedD, &$noHolSeen, &
 $assert($noHolSeen >= 5, "D: NO-HOL — {$noHolSeen} inbound events delivered WHILE outbound was backed up (>= 5)");
 $assert($evDuringPending >= 5, "D: inbound events kept arriving during outbound backpressure (saw {$evDuringPending})");
 $assert(file_exists($markerD), 'D: the endpoint saw EOF and wrote its cleanup marker after close under backpressure');
+$assert($closedEmit === 'Duplex::emit on a closed channel', 'D: a blocked emitter receives typed EmitOnClosed');
 
 /* ---- E) no busy-wake: the loop parks over an idle window ------------------------- */
 $markerE = $markerPath();

@@ -749,12 +749,10 @@ unsafe extern "C" {
     /// or `zend_get_resource_handle` had none left.
     pub fn ripht_native_slot_index() -> c_int;
 
-    /// The `zif_handler` every owned native registers with. It reads the
-    /// function's reserved slot and calls `ripht_owned_dispatch`.
-    pub fn ripht_owned_trampoline(
-        execute_data: *mut c_void,
-        return_value: *mut zval,
-    );
+    /// The `zif_handler` every owned native registers with. The C selector is
+    /// required because Zend uses `__vectorcall` for the handler on MSVC,
+    /// which Rust cannot name directly.
+    pub fn ripht_owned_trampoline_handler() -> zif_handler;
 
     /// Writes `closure` into the reserved slot of the owned native named
     /// `name` (`len` bytes, ASCII case-insensitive). Returns 1 when written,

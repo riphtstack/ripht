@@ -9,6 +9,7 @@ use Ripht\Console\Contract\Console;
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Inbound;
 use Ripht\Console\Contract\TerminalEvent;
+use Ripht\Console\Exception\LogicFault;
 use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Terminal\KeyEvent;
 use Ripht\Console\Terminal\ResizeEvent;
@@ -128,48 +129,6 @@ final class DuplexConsole implements Console
         return self::start($ctx, Policy::lossless(), $brand, SessionWire::capture($columns, $rows, $brand), true);
     }
 
-    private static function start(Context $ctx, Policy $policy, Brand $brand, string $config, bool $capturing): self
-    {
-        $duplex = Duplex::open($ctx, 'console', $policy);
-        $ready = $ctx->channel(1);
-        /** @var Channel<TerminalEvent> $events */
-        $events = $ctx->channel(self::EVENT_CAPACITY);
-        $console = new self($duplex, $events, $brand, $ctx);
-        if ($capturing) {
-            /** @var Channel<CapturedFrame> $frames */
-            $frames = $ctx->channel(self::EVENT_CAPACITY);
-            $console->frames = $frames;
-        }
-        $protocol = new SessionProtocol();
-
-        $duplex->onEvent(static function (string $frame) use ($console, $protocol, $ready): void {
-            $console->accept($protocol->receive($frame), $ready);
-        });
-        $duplex->onClose(static function () use ($console, $ready): void {
-            $console->ended = true;
-            $ready->close();
-            $console->frames?->close();
-            foreach ($console->regions as $region) {
-                $region->end();
-            }
-        });
-
-        $duplex->emit($config);
-        try {
-            $ready->receive();
-        } catch (ChannelClosed) {
-            $duplex->close();
-
-            throw $console->refusal !== null ? ConsoleFault::refused($console->refusal) : ConsoleFault::closed();
-        }
-        if ($capturing) {
-            // Nothing is owed until the first control: the deterministic clock may move past this session.
-            $duplex->holdTime(false);
-        }
-
-        return $console;
-    }
-
     /**
      * Runs `$work` inside an open session and closes it on every exit path.
      *
@@ -184,44 +143,29 @@ final class DuplexConsole implements Console
      */
     public static function session(Context $ctx, SessionMode $mode, ?Brand $brand, callable $work): mixed
     {
-        flush();
-        $console = self::open($ctx, $mode, $brand);
-        $hold = new OutputHold();
-        $console->hold = $hold;
+        self::assertRemovableTopBuffer();
         $depth = ob_get_level();
-        ob_start($hold->hold(...), self::OUTPUT_CHUNK);
-
-        $completed = false;
+        $hold = new OutputHold();
+        $console = null;
         try {
+            flush();
+            $console = self::open($ctx, $mode, $brand);
+            $console->hold = $hold;
+            if (!ob_start($hold->hold(...), self::OUTPUT_CHUNK)) {
+                throw LogicFault::outputBuffer('could not be started');
+            }
             $result = $work($ctx, $console);
-            $completed = true;
-
-            return $result;
-        } finally {
-            self::release($depth);
-            self::end($console, $hold, $completed);
-        }
-    }
-
-    /**
-     * Closes the session, then writes the held output onto the restored terminal. A failure to close
-     * surfaces only when `$work` completed: when `$work` threw, its exception is the one the caller
-     * gets, and the close failure is dropped rather than replacing it.
-     */
-    private static function end(self $console, OutputHold $hold, bool $completed): void
-    {
-        try {
-            $console->close();
         } catch (\Throwable $fault) {
-            self::replay($hold);
-            if ($completed) {
-                throw $fault;
+            try {
+                self::cleanup($depth, $console, $hold);
+            } catch (\Throwable) {
             }
 
-            return;
+            throw $fault;
         }
+        self::cleanup($depth, $console, $hold);
 
-        self::replay($hold);
+        return $result;
     }
 
     /**
@@ -377,6 +321,219 @@ final class DuplexConsole implements Console
         return $this->duplex->wakeCount();
     }
 
+    public function brand(): Brand
+    {
+        return $this->brand;
+    }
+
+    /**
+     * Ends the session and returns once the terminal is restored; idempotent.
+     *
+     * `Duplex::finish()` sends the last pending render, half-closes, and parks until the handler closes
+     * its end — which it does only after leaving the alternate screen and restoring the terminal's modes.
+     * Output written after this returns lands on the restored terminal. When the handler doesn't close
+     * within the bound, the channel is closed and `ReactorFault('duplex_finish_timeout')` is thrown.
+     */
+    public function close(): void
+    {
+        if ($this->frames !== null) {
+            /* The handler owes the close; an in-flight reply must not release its clock hold. */
+            $this->owed = 0;
+            $this->duplex->holdTime(true);
+        }
+        try {
+            $this->duplex->finish();
+            /* A capture session reports a broken channel instead of closing quietly. */
+            $cause = $this->frames === null ? null : $this->duplex->closedBy();
+            if ($cause !== null) {
+                throw ConsoleFault::broken($cause);
+            }
+        } finally {
+            $this->ended = true;
+        }
+    }
+
+    /** @internal a capture control is about to be sent: hold the clock until its answer arrives */
+    public function owe(): void
+    {
+        $this->owed++;
+        $this->duplex->holdTime(true);
+    }
+
+    /** @internal sends one capture-mode control body, in order after every frame sent before it */
+    public function control(string $body): void
+    {
+        $this->guard();
+        $this->send($body);
+    }
+
+    /**
+     * @internal the frames a capture session drew, for {@see Capture}
+     *
+     * @return Channel<CapturedFrame>
+     */
+    public function frames(): Channel
+    {
+        return $this->frames ?? throw LogicFault::captureOnly();
+    }
+
+    /**
+     * @internal fails a console call once the session can no longer serve it. The two overflows
+     * come first because each of them also ends the session.
+     */
+    public function guard(): void
+    {
+        if ($this->overflowed) {
+            throw ConsoleFault::overflow();
+        }
+        if ($this->hold !== null && $this->hold->overflowed()) {
+            throw ConsoleFault::outputOverflow($this->hold->dropped());
+        }
+        if ($this->refusal !== null) {
+            throw ConsoleFault::refused($this->refusal);
+        }
+        $cause = $this->frames === null ? null : $this->duplex->closedBy();
+        if ($cause !== null) {
+            throw ConsoleFault::broken($cause);
+        }
+        if ($this->ended) {
+            throw ConsoleFault::closed();
+        }
+    }
+
+    private static function start(Context $ctx, Policy $policy, Brand $brand, string $config, bool $capturing): self
+    {
+        $duplex = Duplex::open($ctx, 'console', $policy);
+        $ready = $ctx->channel(1);
+        /** @var Channel<TerminalEvent> $events */
+        $events = $ctx->channel(self::EVENT_CAPACITY);
+        $console = new self($duplex, $events, $brand, $ctx);
+        if ($capturing) {
+            /** @var Channel<CapturedFrame> $frames */
+            $frames = $ctx->channel(self::EVENT_CAPACITY);
+            $console->frames = $frames;
+        }
+        $protocol = new SessionProtocol();
+
+        $duplex->onEvent(static function (string $frame) use ($console, $protocol, $ready): void {
+            $console->accept($protocol->receive($frame), $ready);
+        });
+        $duplex->onClose(static function () use ($console, $ready): void {
+            $console->ended = true;
+            $ready->close();
+            $console->frames?->close();
+            foreach ($console->regions as $region) {
+                $region->end();
+            }
+        });
+
+        try {
+            $duplex->emit($config);
+            $ready->receive();
+        } catch (ChannelClosed) {
+            self::restoreAfterSetupFailure($duplex);
+
+            throw $console->refusal !== null ? ConsoleFault::refused($console->refusal) : ConsoleFault::closed();
+        } catch (\Throwable $fault) {
+            self::restoreAfterSetupFailure($duplex);
+
+            throw $fault;
+        }
+        if ($capturing) {
+            /* Nothing is owed until the first control, so the deterministic clock may move. */
+            $duplex->holdTime(false);
+        }
+
+        return $console;
+    }
+
+    private static function restoreAfterSetupFailure(Duplex $duplex): void
+    {
+        try {
+            $duplex->finish();
+
+            return;
+        } catch (\Throwable) {
+        }
+        try {
+            $duplex->close();
+        } catch (\Throwable) {
+        }
+    }
+
+    /**
+     * Pops every output buffer above `$depth`: the session's own, plus any `$work` left open.
+     * `ob_end_flush()` runs the hold's handler over the tail still below the chunk size, so the last
+     * partial chunk is held too, and the handler returns `''`, so none of it reaches the terminal.
+     * An inner buffer's content flushes into the session's buffer and is held the same way.
+     */
+    private static function release(int $depth): void
+    {
+        while (ob_get_level() > $depth) {
+            $status = ob_get_status();
+            $flags = $status['flags'] ?? null;
+            if (!is_int($flags) || ($flags & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
+                throw LogicFault::outputBuffer('is not removable');
+            }
+            if (!ob_end_flush()) {
+                throw LogicFault::outputBuffer('could not be released');
+            }
+        }
+    }
+
+    private static function assertRemovableTopBuffer(): void
+    {
+        if (ob_get_level() === 0) {
+            return;
+        }
+        $status = ob_get_status();
+        $flags = $status['flags'] ?? null;
+        if (!is_int($flags) || ($flags & PHP_OUTPUT_HANDLER_REMOVABLE) === 0) {
+            throw LogicFault::outputBuffer('at the top of the stack is not removable');
+        }
+    }
+
+    private static function cleanup(int $depth, ?self $console, OutputHold $hold): void
+    {
+        self::cleanupSteps(
+            static function () use ($depth): void {
+                self::release($depth);
+            },
+            static function () use ($console): void {
+                $console?->close();
+            },
+            static function () use ($hold): void {
+                self::replay($hold);
+            },
+        );
+    }
+
+    private static function cleanupSteps(\Closure ...$steps): void
+    {
+        $fault = null;
+        foreach ($steps as $step) {
+            try {
+                $step();
+            } catch (\Throwable $caught) {
+                $fault ??= $caught;
+            }
+        }
+        if ($fault !== null) {
+            throw $fault;
+        }
+    }
+
+    /** Writes the held output to the terminal, now PHP's again, then reports any bytes dropped. */
+    private static function replay(OutputHold $hold): void
+    {
+        echo $hold->held();
+
+        $dropped = $hold->dropped();
+        if ($dropped > 0) {
+            echo "[ripht-console: {$dropped} bytes of output were dropped while a console session was open]\n";
+        }
+    }
+
     private function emit(string $body): void
     {
         $this->emits++;
@@ -397,39 +554,6 @@ final class DuplexConsole implements Console
             $this->guard();
 
             throw ConsoleFault::closed();
-        }
-    }
-
-    public function brand(): Brand
-    {
-        return $this->brand;
-    }
-
-    /**
-     * Ends the session and returns once the terminal is restored; idempotent.
-     *
-     * `Duplex::finish()` sends the last pending render, half-closes, and parks until the handler closes
-     * its end — which it does only after leaving the alternate screen and restoring the terminal's modes.
-     * Output written after this returns lands on the restored terminal. When the handler doesn't close
-     * within the bound, the channel is closed and `ReactorFault('duplex_finish_timeout')` is thrown.
-     */
-    public function close(): void
-    {
-        if ($this->frames !== null) {
-            // The handler owes the close: the deterministic clock waits for it, not past it. A reply
-            // still in flight must not release the clock in the middle of the close.
-            $this->owed = 0;
-            $this->duplex->holdTime(true);
-        }
-        try {
-            $this->duplex->finish();
-            // A capture session whose channel broke (a stuck clock hold) says so, rather than closing quietly.
-            $cause = $this->frames === null ? null : $this->duplex->closedBy();
-            if ($cause !== null) {
-                throw ConsoleFault::broken($cause);
-            }
-        } finally {
-            $this->ended = true;
         }
     }
 
@@ -470,36 +594,12 @@ final class DuplexConsole implements Console
             && $inbound->event->seq !== null;
         $answers = $answered || $inbound instanceof CapturedFrame;
         if ($answers && $this->owed > 0) {
-            // Delivered first, then released: whoever waits on this answer is runnable before the clock moves.
+            /* Deliver first so the waiter is runnable before the clock moves. */
             $this->owed--;
             if ($this->owed === 0) {
                 $this->duplex->holdTime(false);
             }
         }
-    }
-
-    /** @internal a capture control is about to be sent: hold the clock until its answer arrives */
-    public function owe(): void
-    {
-        $this->owed++;
-        $this->duplex->holdTime(true);
-    }
-
-    /** @internal sends one capture-mode control body, in order after every frame sent before it */
-    public function control(string $body): void
-    {
-        $this->guard();
-        $this->send($body);
-    }
-
-    /**
-     * @internal the frames a capture session drew, for {@see Capture}
-     *
-     * @return Channel<CapturedFrame>
-     */
-    public function frames(): Channel
-    {
-        return $this->frames ?? throw new \LogicException('frames are only drawn by a capture session');
     }
 
     /** Whether the session can still send: not ended, refused, or overflowed. */
@@ -528,53 +628,5 @@ final class DuplexConsole implements Console
         $target = $this->focused === [] ? $this->main : $this->focused[count($this->focused) - 1];
 
         return $target->offer($event);
-    }
-
-    /**
-     * @internal fails a console call once the session can no longer serve it. The two overflows
-     * come first because each of them also ends the session.
-     */
-    public function guard(): void
-    {
-        if ($this->overflowed) {
-            throw ConsoleFault::overflow();
-        }
-        if ($this->hold !== null && $this->hold->overflowed()) {
-            throw ConsoleFault::outputOverflow($this->hold->dropped());
-        }
-        if ($this->refusal !== null) {
-            throw ConsoleFault::refused($this->refusal);
-        }
-        $cause = $this->frames === null ? null : $this->duplex->closedBy();
-        if ($cause !== null) {
-            throw ConsoleFault::broken($cause);
-        }
-        if ($this->ended) {
-            throw ConsoleFault::closed();
-        }
-    }
-
-    /**
-     * Pops every output buffer above `$depth`: the session's own, plus any `$work` left open.
-     * `ob_end_flush()` runs the hold's handler over the tail still below the chunk size, so the last
-     * partial chunk is held too, and the handler returns `''`, so none of it reaches the terminal.
-     * An inner buffer's content flushes into the session's buffer and is held the same way.
-     */
-    private static function release(int $depth): void
-    {
-        while (ob_get_level() > $depth) {
-            ob_end_flush();
-        }
-    }
-
-    /** Writes the held output to the terminal, now PHP's again, then reports any bytes dropped. */
-    private static function replay(OutputHold $hold): void
-    {
-        echo $hold->held();
-
-        $dropped = $hold->dropped();
-        if ($dropped > 0) {
-            echo "[ripht-console: {$dropped} bytes of output were dropped while a console session was open]\n";
-        }
     }
 }

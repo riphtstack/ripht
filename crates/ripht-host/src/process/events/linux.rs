@@ -196,7 +196,8 @@ impl PlatformBackend {
             )
             .map_err(|error| kernel_error(ProcessEventOperation::RegisterProcess, error))?;
 
-        self.watched_descriptors.insert(raw_descriptor, token);
+        self.watched_descriptors
+            .insert(raw_descriptor, token.clone());
         self.watches.insert(
             token,
             WatchedProcess {
@@ -274,7 +275,7 @@ impl PlatformBackend {
                     self.observe_wake_event(event.events(), &mut batch)?;
                 } else if Some(descriptor) == signal_descriptor {
                     self.consume_signals(&mut batch)?;
-                } else if let Some(token) = self.watched_descriptors.get(&descriptor).copied() {
+                } else if let Some(token) = self.watched_descriptors.get(&descriptor).cloned() {
                     if event.events().intersects(PROCESS_READY) {
                         exited.push(token);
                     } else {
@@ -288,7 +289,7 @@ impl PlatformBackend {
             exited.sort_unstable();
             exited.dedup();
             for token in exited {
-                self.remove_exited_watch(token)?;
+                self.remove_exited_watch(&token)?;
                 batch.events.push(BackendEvent::ProcessExited(token));
             }
 
@@ -435,17 +436,17 @@ impl PlatformBackend {
         Ok(())
     }
 
-    fn remove_exited_watch(&mut self, token: WatchToken) -> Result<(), ProcessEventError> {
+    fn remove_exited_watch(&mut self, token: &WatchToken) -> Result<(), ProcessEventError> {
         let watched = self
             .watches
-            .get(&token)
+            .get(token)
             .expect("an epoll pidfd event must name a registered watch");
         self.wait_set
             .delete(watched.descriptor.as_fd())
             .map_err(|error| kernel_error(ProcessEventOperation::UnregisterProcess, error))?;
 
         let raw_descriptor = watched.descriptor.as_raw_fd();
-        self.watches.remove(&token);
+        self.watches.remove(token);
         self.watched_descriptors.remove(&raw_descriptor);
 
         Ok(())

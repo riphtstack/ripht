@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -62,8 +63,21 @@ const PUBLISHER_LOCK_ATTEMPTS: usize = 64;
 /// Backoff for [`LockWait::Bounded`], matching the lease module's own backoff.
 const PUBLISHER_LOCK_BACKOFF: Duration = Duration::from_millis(5);
 
-/// Names paths unique within the process; it moves with the process-facts row.
-static UNIQUE_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
+#[derive(Debug)]
+struct PublisherIdentity;
+
+#[derive(Debug)]
+struct PathSequence(AtomicU64);
+
+impl PathSequence {
+    fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn next(&self) -> u64 {
+        self.0.fetch_add(1, Ordering::Relaxed)
+    }
+}
 
 /// The policy for replacing a runtime generation that is already active.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -428,7 +442,8 @@ impl RuntimeGenerationStore {
             validator,
             _lock: lock,
             lock_identity,
-            owner: UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed),
+            owner: Arc::new(PublisherIdentity),
+            paths: PathSequence::new(),
             acquisition,
         };
 
@@ -452,7 +467,8 @@ pub struct RuntimeGenerationPublisher<V> {
     validator: V,
     _lock: File,
     lock_identity: FileSnapshot,
-    owner: u64,
+    owner: Arc<PublisherIdentity>,
+    paths: PathSequence,
     acquisition: Acquisition,
 }
 
@@ -531,8 +547,8 @@ impl<V> RuntimeGenerationPublisher<V> {
             open_child_directory(&self.directory, STAGING_DIRECTORY.as_ref(), &staging)?;
 
         for _ in 0..128 {
-            let sequence = UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let name = format!(".stage-{}-{}-{sequence}", std::process::id(), self.owner,);
+            let sequence = self.paths.next();
+            let name = format!(".stage-{}-{sequence}", std::process::id());
             let path = staging.join(&name);
 
             match staging_directory.create_dir(&name) {
@@ -547,7 +563,7 @@ impl<V> RuntimeGenerationPublisher<V> {
                         })?,
                         name: name.into(),
                         path,
-                        owner: self.owner,
+                        owner: Arc::clone(&self.owner),
                         owned: true,
                     });
                 }
@@ -1128,7 +1144,7 @@ where
         )?;
 
         for _ in 0..128 {
-            let sequence = UNIQUE_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let sequence = self.paths.next();
             let name = format!(".txn-{}-{sequence}", std::process::id());
             let path = transactions.join(&name);
 
@@ -1173,7 +1189,7 @@ where
     ) -> Result<(), RuntimePublicationStoreError> {
         let expected_parent = self.root.join(STAGING_DIRECTORY);
 
-        if stage.owner != self.owner
+        if !Arc::ptr_eq(&stage.owner, &self.owner)
             || stage.path.parent() != Some(expected_parent.as_path())
             || !stage
                 .path
@@ -1255,7 +1271,7 @@ pub struct RuntimeGenerationStage {
     parent: Dir,
     name: OsString,
     path: PathBuf,
-    owner: u64,
+    owner: Arc<PublisherIdentity>,
     owned: bool,
 }
 

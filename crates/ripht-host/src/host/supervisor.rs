@@ -175,6 +175,13 @@ struct StopIntent {
     exit: WorkerExit,
 }
 
+struct StopRecord {
+    intent: StopIntent,
+    deadline: watch::Sender<tokio::time::Instant>,
+}
+
+type Stopping = BTreeMap<IdentityKey, StopRecord>;
+
 #[derive(Clone, Debug)]
 struct StopFailure {
     operation: OperationId,
@@ -326,13 +333,14 @@ struct SupervisorRuntime<I, P> {
     operations: OperationAllocator,
     active_cancellations: BTreeMap<u32, watch::Sender<bool>>,
     idle_since: BTreeMap<u32, tokio::time::Instant>,
-    stopping: BTreeMap<IdentityKey, StopIntent>,
+    stopping: Stopping,
     pending_spawns: BTreeMap<u32, SpawnIntent>,
     stop_failures: FailureLedger,
     retained_exits: BTreeMap<u32, OwnedChild>,
     retained_failure_ops: BTreeMap<u32, OperationId>,
     retained_retry_at: Option<tokio::time::Instant>,
     shutdown_started: Option<tokio::time::Instant>,
+    shutdown_cleanup_deadline: Option<tokio::time::Instant>,
     shutdown_waiters: Vec<oneshot::Sender<Result<ShutdownOutcome, RuntimeError>>>,
     completed_shutdown: Option<ShutdownCompletion>,
     abandoned_request_ids: Vec<u64>,
@@ -479,7 +487,7 @@ where
             &self.facts,
             &self.pool,
             &self.background_failures,
-            self.snapshot_origin,
+            &self.snapshot_origin,
         );
         let ready_dropped = self.ready_tx.send(Ok(())).is_err();
 
@@ -520,6 +528,7 @@ where
             retained_failure_ops: BTreeMap::new(),
             retained_retry_at: None,
             shutdown_started: None,
+            shutdown_cleanup_deadline: None,
             shutdown_waiters: Vec::new(),
             completed_shutdown: None,
             abandoned_request_ids: Vec::new(),
@@ -551,7 +560,7 @@ where
                 &self.facts,
                 &self.pool,
                 &self.background_failures,
-                self.snapshot_origin,
+                &self.snapshot_origin,
             );
             if self.can_exit() {
                 break;
@@ -679,7 +688,7 @@ where
                         &self.facts,
                         &self.pool,
                         &self.background_failures,
-                        self.snapshot_origin,
+                        &self.snapshot_origin,
                     );
                 }
                 let _ = result.send(snapshot);
@@ -951,11 +960,12 @@ where
         &mut self,
         request: ShutdownRequest,
     ) -> Result<ControlSnapshot, RuntimeError> {
-        self.shutdown_started
+        let started = *self
+            .shutdown_started
             .get_or_insert_with(tokio::time::Instant::now);
         let snapshot = self
             .pool
-            .request_shutdown(request)
+            .request_shutdown_at(request, started.into_std())
             .map_err(RuntimeError::from)?;
         if snapshot.phase != ShutdownPhase::Running {
             self.idle_since.clear();
@@ -1229,18 +1239,26 @@ where
         {
             return;
         }
-        let grace = if self.pool.control_snapshot().phase == ShutdownPhase::Forced {
-            Duration::ZERO
+        let now = tokio::time::Instant::now();
+        let requested_deadline = if self.pool.control_snapshot().phase == ShutdownPhase::Forced {
+            now
         } else {
-            self.config.shutdown_grace()
+            self.shutdown_cleanup_deadline
+                .unwrap_or_else(|| now + self.config.shutdown_grace())
         };
+        let cleanup_deadline = self
+            .shutdown_cleanup_deadline
+            .map_or(requested_deadline, |current| {
+                current.min(requested_deadline)
+            });
+        self.shutdown_cleanup_deadline = Some(cleanup_deadline);
         stop_live_slots(
             &self.pool,
             &self.slots,
             &mut self.stopping,
             &mut self.stop_failures,
             &mut self.operations,
-            grace,
+            cleanup_deadline,
         )
         .await;
         if self.pool.control_snapshot().phase != ShutdownPhase::Running {
@@ -1292,7 +1310,7 @@ where
             &self.facts,
             &self.pool,
             &self.background_failures,
-            self.snapshot_origin,
+            &self.snapshot_origin,
         );
         publish_terminal_shutdown(
             snapshot,
@@ -1395,7 +1413,7 @@ where
                     &self.facts,
                     &self.pool,
                     &self.background_failures,
-                    self.snapshot_origin,
+                    &self.snapshot_origin,
                 );
                 return;
             }
@@ -1617,8 +1635,8 @@ where
         generation: Option<NonZeroU64>,
     ) {
         if let Some(identity) = identity {
-            if let Some(intent) = self.stopping.remove(&identity.into()) {
-                self.stop_failures.resolve(intent.operation);
+            if let Some(record) = self.stopping.remove(&identity.into()) {
+                self.stop_failures.resolve(record.intent.operation);
             }
             self.idle_since.remove(&slot_id);
             if let Ok(action) = try_record_exit(&mut self.pool, identity, WorkerExit::Crash) {
@@ -1698,7 +1716,7 @@ struct SlotEventContext<'a, P> {
     slots: &'a BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     active_cancellations: &'a mut BTreeMap<u32, watch::Sender<bool>>,
     idle_since: &'a mut BTreeMap<u32, tokio::time::Instant>,
-    stopping: &'a mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
@@ -1997,7 +2015,7 @@ fn handle_spawn_failed<P>(
 struct ExitedContext<'a, P> {
     pool: &'a mut WorkerPool<Work<P>>,
     idle_since: &'a mut BTreeMap<u32, tokio::time::Instant>,
-    stopping: &'a mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
@@ -2012,8 +2030,8 @@ fn handle_exited<P>(identity: WorkerIdentity, exit: WorkerExit, context: ExitedC
         stop_failures,
         operations,
     } = context;
-    if let Some(intent) = stopping.remove(&identity.into()) {
-        stop_failures.resolve(intent.operation);
+    if let Some(record) = stopping.remove(&identity.into()) {
+        stop_failures.resolve(record.intent.operation);
     }
     idle_since.remove(&identity.slot_id());
     if let Ok(action) = try_record_exit(pool, identity, exit) {
@@ -2025,13 +2043,13 @@ fn handle_stop_rejected(
     operation: OperationId,
     expected: WorkerIdentity,
     actual: Option<WorkerIdentity>,
-    stopping: &mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &mut Stopping,
     stop_failures: &mut FailureLedger,
 ) {
     let _ = actual;
     let matches = stopping
         .get(&expected.into())
-        .is_some_and(|intent| intent.operation == operation);
+        .is_some_and(|record| record.intent.operation == operation);
     if matches {
         stopping.remove(&expected.into());
         stop_failures.record(
@@ -2056,7 +2074,7 @@ struct RequestFinishedContext<'a, P> {
     slots: &'a BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     active_cancellations: &'a mut BTreeMap<u32, watch::Sender<bool>>,
     idle_since: &'a mut BTreeMap<u32, tokio::time::Instant>,
-    stopping: &'a mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
@@ -2185,7 +2203,7 @@ struct SpawnRejection {
 struct SpawnRejectionContext<'a, P> {
     pool: &'a mut WorkerPool<Work<P>>,
     slots: &'a BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    stopping: &'a mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
@@ -2284,7 +2302,7 @@ struct StoppedContext<'a, P> {
     pool: &'a mut WorkerPool<Work<P>>,
     slots: &'a BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     idle_since: &'a mut BTreeMap<u32, tokio::time::Instant>,
-    stopping: &'a mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &'a mut Stopping,
     pending_spawns: &'a mut BTreeMap<u32, SpawnIntent>,
     stop_failures: &'a mut FailureLedger,
     operations: &'a mut OperationAllocator,
@@ -2310,7 +2328,7 @@ async fn handle_stopped<P>(event: StoppedEvent, context: StoppedContext<'_, P>) 
     let matched_operation = operation.is_some_and(|operation| {
         stopping
             .get(&identity.into())
-            .is_some_and(|intent| intent.operation == operation)
+            .is_some_and(|record| record.intent.operation == operation)
     });
     if matched_operation {
         stopping.remove(&identity.into());
@@ -2425,7 +2443,7 @@ fn retained_pid<P>(
 fn flush_pending_spawns<P>(
     pool: &mut WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    stopping: &BTreeMap<IdentityKey, StopIntent>,
+    stopping: &Stopping,
     pending: &mut BTreeMap<u32, SpawnIntent>,
     trace_configuration: Option<&TraceConfiguration>,
 ) {
@@ -2522,7 +2540,7 @@ async fn recycle_expired_idle<P>(
     pool: &mut WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
     idle_since: &mut BTreeMap<u32, tokio::time::Instant>,
-    stopping: &mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &mut Stopping,
     stop_failures: &mut FailureLedger,
     operations: &mut OperationAllocator,
     idle_timeout: Option<Duration>,
@@ -2573,10 +2591,10 @@ async fn recycle_expired_idle<P>(
 async fn stop_live_slots<P>(
     pool: &WorkerPool<Work<P>>,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    stopping: &mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &mut Stopping,
     stop_failures: &mut FailureLedger,
     operations: &mut OperationAllocator,
-    grace: Duration,
+    deadline: tokio::time::Instant,
 ) {
     // A slot whose command sender has already been dropped is being retired by
     // that drop, so re-addressing it here would only record a phantom delivery
@@ -2600,10 +2618,10 @@ async fn stop_live_slots<P>(
         let intent = StopIntent {
             operation,
             expected: identity,
-            grace,
+            grace: deadline.saturating_duration_since(tokio::time::Instant::now()),
             exit: WorkerExit::Recycle,
         };
-        if let Err(error) = send_stop(intent, slots, stopping).await {
+        if let Err(error) = send_stop_at(intent, deadline, slots, stopping).await {
             error.record(intent, stop_failures);
         }
     }
@@ -2612,21 +2630,35 @@ async fn stop_live_slots<P>(
 async fn send_stop<P>(
     intent: StopIntent,
     slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
-    stopping: &mut BTreeMap<IdentityKey, StopIntent>,
+    stopping: &mut Stopping,
+) -> Result<(), StopSendError> {
+    let requested_deadline = tokio::time::Instant::now() + intent.grace;
+    send_stop_at(intent, requested_deadline, slots, stopping).await
+}
+
+async fn send_stop_at<P>(
+    intent: StopIntent,
+    requested_deadline: tokio::time::Instant,
+    slots: &BTreeMap<u32, mpsc::Sender<SlotCommand<P>>>,
+    stopping: &mut Stopping,
 ) -> Result<(), StopSendError> {
     let key = IdentityKey::from(intent.expected);
-    if stopping.contains_key(&key) {
+    if let Some(existing) = stopping.get(&key) {
+        if requested_deadline < *existing.deadline.borrow() {
+            existing.deadline.send_replace(requested_deadline);
+        }
         return Ok(());
     }
 
     let Some(slot) = slots.get(&intent.expected.slot_id()) else {
         return Err(StopSendError::Missing);
     };
+    let (deadline, receiver) = watch::channel(requested_deadline);
     if slot
         .send(SlotCommand::Stop {
             operation: intent.operation,
             expected: intent.expected,
-            grace: intent.grace,
+            deadline: receiver,
             exit: intent.exit,
         })
         .await
@@ -2635,7 +2667,7 @@ async fn send_stop<P>(
         return Err(StopSendError::Closed);
     }
 
-    stopping.insert(key, intent);
+    stopping.insert(key, StopRecord { intent, deadline });
 
     Ok(())
 }
@@ -2726,7 +2758,7 @@ fn publish_status_if_changed<P>(
     facts: &FactPublisher,
     pool: &WorkerPool<P>,
     background_failures: &BackgroundFailures,
-    origin: HostSnapshotOrigin,
+    origin: &HostSnapshotOrigin,
 ) {
     let previous = status.borrow().clone();
     if matches!(

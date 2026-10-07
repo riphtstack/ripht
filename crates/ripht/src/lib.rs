@@ -213,8 +213,8 @@ pub mod process {
     //! descriptor, pid, or pointer crosses this surface.
 
     pub use ripht_host::process::{
-        ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler, ProcessSignal,
-        ProcessSignalError, ProcessTopology, ProcessTopologyError,
+        ObservedSignal, ProcessIdentity, ProcessIdentityError, ProcessSample, ProcessSampler,
+        ProcessSignal, ProcessSignalError, ProcessTopology, ProcessTopologyError,
     };
 
     #[cfg(unix)]
@@ -222,9 +222,8 @@ pub mod process {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub use ripht_host::process::events::{
-        EventBatch, ObservedSignal, ProcessEvent, ProcessEventError, ProcessEventOptions,
-        ProcessEventWait, WakeReceiver, WakeSender, WakeStatus, WatchToken, WorkToken,
-        wake_channel,
+        EventBatch, ProcessEvent, ProcessEventError, ProcessEventOptions, ProcessEventWait,
+        WakeReceiver, WakeSender, WakeStatus, WatchToken, WorkToken, wake_channel,
     };
 }
 
@@ -375,8 +374,9 @@ pub mod advanced {
             any(target_os = "linux", target_os = "macos")
         ))]
         pub use crate::extension::floor::{
-            EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
-            SecretError, SignalEndpoint, SignalWatch, exit_by_signal,
+            CapabilityError, CapabilityEvent, CapabilityScope, EngineProcess, EngineProcessError,
+            FingerprintSecret, ForkBoot, RuntimeFloorExtension, SecretError, SignalEndpoint,
+            SignalShutdown, SignalShutdownWatch, SignalStop, SignalWatch, exit_by_signal,
         };
 
         #[doc(hidden)]
@@ -396,7 +396,7 @@ pub mod advanced {
         #[cfg(all(feature = "native-functions", windows))]
         pub use crate::extension::floor::{
             EngineProcess, EngineProcessError, FingerprintSecret, ForkBoot, RuntimeFloorExtension,
-            SecretError,
+            SecretError, SignalShutdown, SignalStop,
         };
 
         /// The validated route prefix a mount is served under, its error, and

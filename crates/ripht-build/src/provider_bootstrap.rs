@@ -5,7 +5,6 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
@@ -30,9 +29,6 @@ const MAX_PROVIDER_QUARANTINE_ENTRIES: usize = 4;
 const MAX_QUARANTINE_NAME_ATTEMPTS: usize = 1_024;
 const MICRO_ARCHIVE_MEMBER: &str = "micro.sfx";
 const OUTPUT_BUFFER_LINES: usize = 512;
-/// Names cache entries unique within the process; it moves with the process-facts row.
-static CACHE_ENTRY_GENERATION: AtomicU64 = AtomicU64::new(0);
-
 #[derive(Clone)]
 struct ValidatedTool {
     executable: Arc<StagedToolExecutable>,
@@ -724,9 +720,8 @@ fn quarantine_cache_entry(
     budget.check()?;
     revalidate_provider_cache(cache)?;
     let mut quarantine = None;
-    for _ in 0..MAX_QUARANTINE_NAME_ATTEMPTS {
+    for generation in 0..MAX_QUARANTINE_NAME_ATTEMPTS {
         budget.check()?;
-        let generation = CACHE_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
         let candidate = OsString::from(format!(
             "{}{}-{generation}",
             cache.quarantine_prefix,

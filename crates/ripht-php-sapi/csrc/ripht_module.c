@@ -121,7 +121,7 @@ void ripht_owned_dispatch(const void *closure, zend_execute_data *execute_data, 
  * slot, then Rust. The index is -1 only when no owned native is configured or
  * startup refused them, so a registered owned native never takes either
  * guard's false branch. */
-void ripht_owned_trampoline(zend_execute_data *execute_data, zval *return_value) {
+ZEND_NAMED_FUNCTION(ripht_owned_trampoline) {
     const void *closure = NULL;
 
     if (execute_data != NULL && ripht_native_slot >= 0) {
@@ -129,6 +129,13 @@ void ripht_owned_trampoline(zend_execute_data *execute_data, zval *return_value)
     }
 
     ripht_owned_dispatch(closure, execute_data, return_value);
+}
+
+/* Returns the trampoline through the header's `zif_handler` type. On MSVC,
+ * `ZEND_NAMED_FUNCTION` is `__vectorcall`, so Rust cannot name its decorated
+ * symbol or declare its calling convention directly. */
+zif_handler ripht_owned_trampoline_handler(void) {
+    return ripht_owned_trampoline;
 }
 
 /* Writes `closure` into the slot of the function named `name` (`len` bytes,

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/** The cost of sending a whole list per keystroke: body bytes and encode time at 100, 1k and 10k items. */
+/* The cost of sending a whole list per keystroke: body bytes and encode time at 100, 1k and 10k items. */
 
 require __DIR__ . '/../../../vendor/autoload.php';
 

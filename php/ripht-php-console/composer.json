@@ -6,29 +6,71 @@
     "minimum-stability": "dev",
     "prefer-stable": true,
     "require": {
+        "ext-mbstring": "*",
         "php": ">=8.4",
-        "ripht/ripht-php": "*"
+        "ripht/ripht-php": "0.3.0-beta.1"
     },
     "require-dev": {
-        "phpstan/phpstan": "^2.2"
+        "friendsofphp/php-cs-fixer": "^3.95",
+        "phpstan/phpstan": "^2.2",
+        "phpunit/phpunit": "^13.1",
+        "rector/rector": "^2.0",
+        "rector/swiss-knife": "^2.3",
+        "slevomat/coding-standard": "^8.0",
+        "squizlabs/php_codesniffer": "^3.13"
     },
     "repositories": [
         {
             "type": "path",
-            "url": "../ripht-php"
+            "url": "../ripht-php",
+            "options": {
+                "versions": {
+                    "ripht/ripht-php": "0.3.0-beta.1"
+                }
+            }
         }
     ],
     "autoload": {
         "psr-4": {
-            "Ripht\\Console\\": "src/",
-            "Ripht\\Console\\Examples\\": "examples/"
+            "Ripht\\Console\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Ripht\\Console\\Tests\\": "tests/"
         }
     },
     "config": {
+        "allow-plugins": {
+            "dealerdirect/phpcodesniffer-composer-installer": true
+        },
         "process-timeout": 0
     },
     "scripts": {
-        "stan": "phpstan analyse --no-progress",
+        "analyze": "phpstan analyse --no-progress",
+        "cs": [
+            "phpcs --standard=phpcs.xml src tests examples tools",
+            "php-cs-fixer check --config=php-cs-fixer.php --diff --sequential",
+            "@rector",
+            "@test:architecture"
+        ],
+        "cs:fix": [
+            "phpcbf --standard=phpcs.xml src tests examples tools",
+            "php-cs-fixer fix --config=php-cs-fixer.php --sequential"
+        ],
+        "cleanup": [
+            "swiss-knife check-conflicts src tests examples tools",
+            "swiss-knife find-multi-classes src tests examples tools",
+            "swiss-knife check-commented-code src tests examples tools --line-limit=3"
+        ],
+        "rector": "rector process --dry-run --config=rector.php",
+        "test": [
+            "@test:reducers",
+            "@test:wire",
+            "@test:protocol",
+            "@test:examples",
+            "phpunit --configuration phpunit.xml"
+        ],
         "test:reducers": [
             "@php tests/input_reducer.php",
             "@php tests/prompt_reducers.php"
@@ -37,44 +79,20 @@
             "@php tests/session_wire.php",
             "@php tests/text_markup.php"
         ],
-        "test:protocol": "@php tests/session_protocol.php",
-        "test:runtime": "@php tests/runtime/run.php",
-        "measure:render": "@php tests/runtime/measure.php",
-        "example:elements": "@php examples/elements.php",
-        "example:theming": "@php examples/theming.php",
-        "example:input": "@php examples/input.php",
-        "example:password": "@php examples/password.php",
-        "example:confirm": "@php examples/confirm.php",
-        "example:select": "@php examples/select.php",
-        "example:multiselect": "@php examples/multiselect.php",
-        "example:number": "@php examples/number.php",
-        "example:path": "@php examples/path.php",
-        "example:tree": "@php examples/tree.php",
-        "example:spinner": "@php examples/spinner.php",
-        "example:progress": "@php examples/progress.php",
-        "example:concurrent_prompts": "@php examples/concurrent_prompts.php",
-        "example:cancellation": "@php examples/cancellation.php",
-        "example:render_modes": "@php examples/render_modes.php"
+        "test:protocol": [
+            "@php tests/session_protocol.php",
+            "@php tests/non_removable_buffer.php"
+        ],
+        "test:examples": "@php tests/examples.php",
+        "test:architecture": "phpunit --configuration phpunit.xml",
+        "test:runtime:unix": "@php tests/runtime/run.php",
+        "measure:render": "@php tests/runtime/measure.php"
     },
     "scripts-descriptions": {
         "test:reducers": "Run the pure prompt reducer tests (no natives).",
         "test:wire": "Run the console session wire tests against the Rust handler fixture (no natives).",
-        "test:protocol": "Run the session frame classification and output-hold tests (no natives).",
-        "test:runtime": "Run the console against the real Ripht runtime, on a pty via script(1); build bin/ripht first with `cargo xtask php-runtime` from the Ripht repository root.",
-        "example:elements": "Draw an Element tree (headings, table, widgets) through the Rust engine.",
-        "example:theming": "Draw a custom Brand's values + the chrome the theme system renders.",
-        "example:input": "Draw a single-line text prompt frame; live keystrokes need the Ripht runtime.",
-        "example:password": "Draw a masked input frame; live keystrokes need the Ripht runtime.",
-        "example:confirm": "Draw a yes/no prompt frame; live keys need the Ripht runtime.",
-        "example:select": "Draw a single-choice list frame; live navigation needs the Ripht runtime.",
-        "example:multiselect": "Draw a multi-choice list frame; live toggling needs the Ripht runtime.",
-        "example:number": "Draw a bounded number stepper frame; live stepping needs the Ripht runtime.",
-        "example:path": "Draw a path prompt frame with completions; live completion needs the Ripht runtime.",
-        "example:tree": "Draw a navigable tree frame; live navigation needs the Ripht runtime.",
-        "example:spinner": "Draw a spinner frame; watch it animate live via the Rust gallery example.",
-        "example:progress": "Draw a progress bar frame; watch it fill live via the Rust gallery example.",
-        "example:concurrent_prompts": "Draw a MultiSelect + Spinner composed under one scope; live concurrency needs the Ripht runtime.",
-        "example:cancellation": "Draw a bounded prompt frame; the one-Cancelled-for-all model runs live under the Ripht runtime.",
-        "example:render_modes": "Draw the inline/alt-screen mode map + a representative inline card."
+        "test:protocol": "Run session frame, output-hold, and output-buffer preflight tests (no natives).",
+        "test:examples": "Load and encode every documented example builder (no natives).",
+        "test:runtime:unix": "Run the POSIX console harness against the candidate bin/ripht on a pty via script(1)."
     }
 }

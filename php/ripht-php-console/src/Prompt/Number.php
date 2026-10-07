@@ -8,7 +8,7 @@ use Ripht\Console\Contract\Console;
 use Ripht\Console\Contract\Element;
 use Ripht\Console\Contract\Prompt;
 use Ripht\Console\Contract\TerminalEvent;
-use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Exception\InvalidArgument;
 use Ripht\Console\Render\NumberField;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
@@ -16,58 +16,44 @@ use Ripht\Contract\Context;
 
 /**
  * A number prompt with optional bounds and a step. Typing edits the value; Up/Down step it (clamped to
- * the bounds); Enter returns the parsed, clamped `float`. The value lives as text so editing is exact;
- * only `run()` parses it at submit.
+ * the bounds); Enter returns a finite value within those bounds. The value lives as text so editing
+ * is exact; only `run()` parses it at submit.
  *
  * @implements Prompt<float>
  */
 final class Number implements Prompt
 {
+    private readonly float $default;
+
     public function __construct(
         private readonly Console $console,
         private readonly string $label,
         private readonly ?float $min = null,
         private readonly ?float $max = null,
         private readonly float $step = 1.0,
-        private readonly float $default = 0.0,
-    ) {}
-
-    public static function fromEnv(
-        mixed $carried,
-        string $label,
-        ?float $min = null,
-        ?float $max = null,
-        float $step = 1.0,
-        float $default = 0.0,
-    ): self {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
+        ?float $default = null,
+    ) {
+        if ($min !== null && !is_finite($min)) {
+            throw InvalidArgument::value('min', 'must be finite');
+        }
+        if ($max !== null && !is_finite($max)) {
+            throw InvalidArgument::value('max', 'must be finite');
+        }
+        if ($min !== null && $max !== null && $min > $max) {
+            throw InvalidArgument::value('min', 'must not exceed max');
+        }
+        if (!is_finite($step) || $step <= 0.0) {
+            throw InvalidArgument::value('step', 'must be finite and greater than zero');
+        }
+        $resolved = $default ?? self::clamp(0.0, $min, $max);
+        if (!is_finite($resolved)) {
+            throw InvalidArgument::value('default', 'must be finite');
+        }
+        if (($min !== null && $resolved < $min) || ($max !== null && $resolved > $max)) {
+            throw InvalidArgument::value('default', 'must be within min and max');
         }
 
-        return new self($carried, $label, $min, $max, $step, $default);
-    }
-
-    public function run(Context $ctx): float
-    {
-        $events = $this->console->events($ctx);
-        $state = new NumberState(self::format($this->default));
-
-        while (true) {
-            $this->console->render($this->view($state));
-            $state = self::reduce($state, $events->receive(), $this->min, $this->max, $this->step);
-
-            if ($state->submitted) {
-                return self::clamp((float) $state->value, $this->min, $this->max);
-            }
-            if ($state->aborted) {
-                $ctx->interrupt();
-            }
-        }
-    }
-
-    private function view(NumberState $state): Element
-    {
-        return new NumberField($this->label, $state->value, $this->min, $this->max, $this->step);
+        $this->default = $resolved;
     }
 
     /** The pure reducer. Bounds/step drive stepping + clamping; no I/O. */
@@ -86,18 +72,66 @@ final class Number implements Prompt
         }
 
         return match (true) {
-            $event->code === KeyCode::Enter => new NumberState($state->value, submitted: true),
-            $event->code === KeyCode::Up => new NumberState(self::format(self::clamp((float) $state->value + $step, $min, $max))),
-            $event->code === KeyCode::Down => new NumberState(self::format(self::clamp((float) $state->value - $step, $min, $max))),
+            $event->code === KeyCode::Enter && self::complete($state->value, $min, $max) => new NumberState($state->value, submitted: true),
+            $event->code === KeyCode::Up && self::complete($state->value, $min, $max) => self::step($state, $step, $min, $max),
+            $event->code === KeyCode::Down && self::complete($state->value, $min, $max) => self::step($state, -$step, $min, $max),
             $event->code === KeyCode::Backspace => new NumberState(self::dropLast($state->value)),
-            $event->code === null && $event->char !== null && self::isNumeric($event->char) => new NumberState($state->value . $event->char),
+            $event->code === null && $event->char !== null && self::prefix($state->value . $event->char)
+                => new NumberState($state->value . $event->char),
             default => $state,
         };
     }
 
-    private static function isNumeric(string $char): bool
+    public function run(Context $ctx): float
     {
-        return $char === '-' || $char === '.' || ($char >= '0' && $char <= '9');
+        $events = $this->console->events($ctx);
+        $state = new NumberState(self::format($this->default));
+
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive(), $this->min, $this->max, $this->step);
+
+            if ($state->submitted) {
+                return (float) $state->value;
+            }
+            if ($state->aborted) {
+                $ctx->interrupt();
+            }
+        }
+    }
+
+    private static function prefix(string $value): bool
+    {
+        return preg_match('/^[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d*)?|\.)?$/D', $value) === 1;
+    }
+
+    private static function complete(string $value, ?float $min, ?float $max): bool
+    {
+        if (preg_match('/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/D', $value) !== 1) {
+            return false;
+        }
+
+        $number = (float) $value;
+
+        return is_finite($number)
+            && ($min === null || $number >= $min)
+            && ($max === null || $number <= $max);
+    }
+
+    private static function step(
+        NumberState $state,
+        float $step,
+        ?float $min,
+        ?float $max,
+    ): NumberState {
+        $value = (float) $state->value + $step;
+        if (!is_finite($value)) {
+            $bound = $step > 0.0 ? $max : $min;
+
+            return $bound === null ? $state : new NumberState(self::format($bound));
+        }
+
+        return new NumberState(self::format(self::clamp($value, $min, $max)));
     }
 
     private static function clamp(float $value, ?float $min, ?float $max): float
@@ -114,12 +148,16 @@ final class Number implements Prompt
 
     private static function format(float $value): string
     {
-        // Drop a trailing ".0" so a whole number reads as "5", not "5.0".
         return (string) $value;
     }
 
     private static function dropLast(string $value): string
     {
-        return mb_substr($value, 0, -1);
+        return mb_substr($value, 0, -1, 'UTF-8');
+    }
+
+    private function view(NumberState $state): Element
+    {
+        return new NumberField($this->label, $state->value, $this->min, $this->max, $this->step);
     }
 }

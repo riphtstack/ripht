@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/** A spinner around one second of parked work: how many frames PHP sends and how often its loop wakes. */
+/* A spinner around one second of parked work: how many frames PHP sends and how often its loop wakes. */
 
 require __DIR__ . '/../../../vendor/autoload.php';
 
@@ -16,7 +16,7 @@ use Ripht\Time;
 
 new Runtime()->run(static function (Context $c): void {
     $stats = DuplexConsole::session($c, SessionMode::Inline, null, static function (Context $ctx, Console $console): array {
-        Spinner::fromEnv($console)->run($ctx, 'SPIN-IDLE', static function (Context $work): void {
+        new Spinner($console)->run($ctx, 'SPIN-IDLE', static function (Context $work): void {
             Time::sleep(1.0);
         });
 

@@ -1,3 +1,5 @@
+#![cfg(php_linked)]
+
 use std::path::PathBuf;
 
 use ripht_php_sapi::{CliRequest, PHP_VERSION_ID, RiphtSapi};

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Seven regions changed inside one batch send one frame; the same changes outside a batch send seven.
  * A nested batch sends once, at its outermost end, and a batch that throws still sends its changes.
  */
@@ -33,7 +33,6 @@ new Runtime()->run(static function (Context $c): void {
         $before = $console->emits();
         $console->batch(static fn () => $paint('BATCHED'));
         $batched = $console->emits() - $before;
-        // Both ends keep only the newest frame, so the batched one gets a moment on screen.
         Time::sleep(0.2);
 
         $before = $console->emits();
@@ -49,6 +48,7 @@ new Runtime()->run(static function (Context $c): void {
         try {
             $console->batch(static function () use ($paint): void {
                 $paint('THROWN');
+
                 throw new \RuntimeException('inside the batch');
             });
         } catch (\RuntimeException) {

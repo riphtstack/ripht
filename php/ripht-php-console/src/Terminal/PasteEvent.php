@@ -19,5 +19,6 @@ final class PasteEvent implements TerminalEvent
 
     public function __construct(
         public readonly string $text,
-    ) {}
+    ) {
+    }
 }

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/** A 200-item select drawn inline on a 24-row terminal, walked 150 items down, then chosen. */
+/* A 200-item select drawn inline on a 24-row terminal, walked 150 items down, then chosen. */
 
 require __DIR__ . '/../../../vendor/autoload.php';
 
@@ -18,6 +18,6 @@ shell_exec('stty rows 24 cols 80');
 
 new Runtime()->run(static function (Context $c): void {
     $choices = array_map(static fn (int $i): Choice => new Choice("item-{$i}", "item-{$i}"), range(1, 200));
-    $answer = DuplexConsole::session($c, SessionMode::Inline, null, static fn (Context $ctx, Console $console): string => Select::fromEnv($console, 'TALL-LIST', $choices)->run($ctx));
+    $answer = DuplexConsole::session($c, SessionMode::Inline, null, static fn (Context $ctx, Console $console): string => new Select($console, 'TALL-LIST', $choices)->run($ctx));
     echo 'RESULT:' . json_encode(['answer' => $answer]) . "\n";
 });

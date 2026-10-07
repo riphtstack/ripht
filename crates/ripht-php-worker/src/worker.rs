@@ -7,13 +7,14 @@
 //!
 //! # What a consumer supplies
 //!
-//! Four things, because four things genuinely cannot be decided here:
+//! Five things, because five things genuinely cannot be decided here:
 //!
 //! - the **init payload** type, which the host defines and the worker only
 //!   forwards
 //! - the **bootstrap**, which owns engine startup — see below
 //! - the **shutdown relay source**, which reads the consumer's own shutdown
 //!   state
+//! - the **request execution scope**, when the consumer owns per-execution state
 //! - the **response buffer limit**, which has to agree with whatever limit the
 //!   consumer's HTTP layer enforces
 //!
@@ -30,6 +31,8 @@
 //! identity — build fingerprint, PHP version, extension manifest — is a
 //! consumer fact.
 
+use std::any::Any;
+use std::error::Error as StdError;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
@@ -171,6 +174,12 @@ pub enum WorkerError {
     /// as a worker failure and starts a replacement.
     #[error("the after-request hook panicked: {0}")]
     AfterRequest(String),
+    /// Opening the consumer's execution scope failed before PHP entered.
+    #[error("opening the request execution scope")]
+    RequestScope(#[source] Box<dyn StdError + Send + Sync>),
+    /// The consumer's execution-scope factory panicked before PHP entered.
+    #[error("the request execution-scope factory panicked: {0}")]
+    RequestScopePanic(String),
 }
 
 /// Drives one worker process from handshake to clean end of stream.
@@ -179,11 +188,17 @@ pub struct PhpWorker<I, B> {
     buffer_limit: usize,
     extensions: String,
     relay: Option<RelaySource>,
+    request_scope: Option<RequestScopeFactory>,
     after_request: Option<AfterRequest>,
     payload: PhantomData<fn() -> I>,
 }
 
 type RelaySource = Arc<dyn Fn() -> io::Result<Option<ShutdownRelay>> + Send + Sync>;
+
+type RequestScope = Box<dyn Any>;
+
+type RequestScopeFactory =
+    Box<dyn Fn() -> Result<RequestScope, Box<dyn StdError + Send + Sync>> + Send + Sync>;
 
 type AfterRequest = Box<dyn Fn() + Send + Sync>;
 
@@ -200,6 +215,7 @@ where
             buffer_limit: DEFAULT_RESPONSE_BUFFER_LIMIT,
             extensions: String::new(),
             relay: None,
+            request_scope: None,
             after_request: None,
             payload: PhantomData,
         }
@@ -239,6 +255,26 @@ where
     #[must_use]
     pub fn after_request(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
         self.after_request = Some(Box::new(hook));
+        self
+    }
+
+    /// Opens one consumer-owned execution scope immediately before PHP enters.
+    ///
+    /// The returned guard stays alive through PHP request shutdown and the
+    /// after-request hook, then drops before the worker accepts another request.
+    /// A factory error or panic ends the worker before PHP executes.
+    #[must_use]
+    pub fn request_scope<F, S, ScopeError>(mut self, factory: F) -> Self
+    where
+        F: Fn() -> Result<S, ScopeError> + Send + Sync + 'static,
+        S: 'static,
+        ScopeError: StdError + Send + Sync + 'static,
+    {
+        self.request_scope = Some(Box::new(move || {
+            factory()
+                .map(|scope| Box::new(scope) as RequestScope)
+                .map_err(|error| Box::new(error) as Box<dyn StdError + Send + Sync>)
+        }));
         self
     }
 
@@ -356,6 +392,7 @@ where
 
             match execution_context(&payload) {
                 Ok(context) => {
+                    let _request_scope = open_request_scope(self.request_scope.as_deref())?;
                     let context = context
                         .var("RIPHT_REQUEST_ID", request_id.to_string())
                         .var("RIPHT_WORKER_ID", request_identity.slot_id().to_string())
@@ -427,6 +464,29 @@ fn run_after_request(hook: Option<&(dyn Fn() + Send + Sync)>) -> Result<(), Work
 
         WorkerError::AfterRequest(message)
     })
+}
+
+fn open_request_scope(
+    factory: Option<
+        &(dyn Fn() -> Result<RequestScope, Box<dyn StdError + Send + Sync>> + Send + Sync),
+    >,
+) -> Result<Option<RequestScope>, WorkerError> {
+    let Some(factory) = factory else {
+        return Ok(None);
+    };
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(factory)) {
+        Ok(result) => result.map(Some).map_err(WorkerError::RequestScope),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<&str>()
+                .map(|text| (*text).to_string())
+                .or_else(|| payload.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "a non-string panic payload".to_string());
+
+            Err(WorkerError::RequestScopePanic(message))
+        }
+    }
 }
 
 /// Applies a host-sent selection, treating an empty one as "stop tracing".
@@ -716,6 +776,52 @@ mod tests {
             HOOK_CALLS.load(std::sync::atomic::Ordering::SeqCst),
             before + 1
         );
+    }
+
+    #[test]
+    fn the_request_scope_lives_through_after_request_and_then_drops() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Guard(Arc<AtomicBool>);
+
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+
+        let live = Arc::new(AtomicBool::new(false));
+        let factory_live = Arc::clone(&live);
+        let worker = unstarted_worker().request_scope(move || -> Result<Guard, io::Error> {
+            factory_live.store(true, Ordering::SeqCst);
+            Ok(Guard(Arc::clone(&factory_live)))
+        });
+        let scope = open_request_scope(worker.request_scope.as_deref())
+            .expect("open request scope")
+            .expect("scope configured");
+
+        assert!(live.load(Ordering::SeqCst));
+        run_after_request(Some(&|| assert!(live.load(Ordering::SeqCst))))
+            .expect("after-request hook");
+        drop(scope);
+        assert!(!live.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn request_scope_failure_and_panic_are_worker_errors() {
+        let failed = unstarted_worker()
+            .request_scope(|| Err::<(), io::Error>(io::Error::other("scope refused")));
+        assert!(matches!(
+            open_request_scope(failed.request_scope.as_deref()),
+            Err(WorkerError::RequestScope(error)) if error.to_string() == "scope refused"
+        ));
+
+        let panicked = unstarted_worker()
+            .request_scope(|| -> Result<(), io::Error> { panic!("scope panicked") });
+        assert!(matches!(
+            open_request_scope(panicked.request_scope.as_deref()),
+            Err(WorkerError::RequestScopePanic(message)) if message == "scope panicked"
+        ));
     }
 
     fn panicking_hook() {

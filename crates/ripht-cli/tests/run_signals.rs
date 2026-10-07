@@ -193,6 +193,40 @@ fn open_file_flags(fd: &impl AsRawFd) -> io::Result<i32> {
     Ok(flags)
 }
 
+fn fill_pipe(fd: &impl AsRawFd) {
+    let flags = open_file_flags(fd).expect("read pipe flags");
+
+    // SAFETY: F_SETFL changes only the open-file flags for the pipe end `fd`
+    // keeps alive throughout this function.
+    assert_eq!(
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) },
+        0,
+        "make the pipe non-blocking"
+    );
+
+    let bytes = [b'x'; 4096];
+    loop {
+        // SAFETY: `fd` remains open, and `bytes` is valid for its full length.
+        let wrote = unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) };
+
+        if wrote >= 0 {
+            continue;
+        }
+
+        let error = io::Error::last_os_error();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "fill stderr pipe");
+        break;
+    }
+
+    // SAFETY: restore the same open-file flags read above before the writer is
+    // inherited by the child.
+    assert_eq!(
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags) },
+        0,
+        "restore the pipe flags"
+    );
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -275,6 +309,49 @@ fn a_busy_loop_under_sigterm_exits_within_the_bound() {
         text(&exited.stderr).starts_with(FORCED_EXIT_NOTICE),
         "a forced exit announces itself on stderr: {:?}",
         text(&exited.stderr)
+    );
+}
+
+#[test]
+fn a_full_unread_stderr_cannot_extend_the_forced_exit_deadline() {
+    let application = application(
+        r#"<?php
+            $signals = ripht_duplex_open('signals')['handle'];
+            ripht_fd_arm($signals, true, false);
+            ripht_fd_poll(10_000_000_000);
+            ripht_fd_read($signals, 4096);
+            fwrite(STDOUT, "READY\n");
+            while (true) {
+            }
+        "#,
+    );
+    let (stderr_reader, stderr_writer) = pipe().expect("stderr pipe");
+
+    fill_pipe(&stderr_writer);
+
+    let mut child = ripht_run(application.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr_writer))
+        .spawn()
+        .expect("ripht run starts");
+    let mut stdout = BufReader::new(child.stdout.take().expect("stdout pipe"));
+    let mut ready = String::new();
+
+    stdout.read_line(&mut ready).expect("read READY");
+    assert_eq!(ready, "READY\n");
+
+    send(&child, libc::SIGTERM);
+    let signalled = Instant::now();
+    let status = wait_bounded(&mut child);
+    let after_signal = signalled.elapsed();
+
+    drop(stderr_reader);
+
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    assert!(
+        after_signal < Duration::from_millis(1900) + FORCED_EXIT_BOUND,
+        "full stderr extended the forced exit to {after_signal:?}"
     );
 }
 

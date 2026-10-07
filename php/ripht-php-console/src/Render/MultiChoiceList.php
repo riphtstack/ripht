@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * A multi-choice list: like {@see ChoiceList} but each visible item carries a checkbox. The reducer
@@ -26,5 +28,12 @@ final class MultiChoiceList implements Element
         public readonly array $items,
         public readonly int $active,
         public readonly array $selected,
-    ) {}
+    ) {
+        Validation::utf8('label', $label);
+        Validation::strings('items', $items);
+        if ($active < 0 || ($items === [] ? $active !== 0 : $active >= count($items))) {
+            throw InvalidArgument::value('active', 'must index the visible items');
+        }
+        Validation::indices('selected', $selected, count($items));
+    }
 }

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Capture sessions on one long-lived scope under the deterministic runtime, as a test suite opens them:
  * 500 to warm up (the heap takes a one-time step in the first few hundred, measured from 160 KB to 875 KB,
  * then stays put), then 1000 more, each rendering a line, taking a frame and closing. The PHP heap after a

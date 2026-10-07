@@ -9,6 +9,8 @@ use super::duplex::DuplexRegistrations;
 use super::error::ExtensionError;
 #[cfg(feature = "native-functions")]
 use super::floor::Floor;
+#[cfg(all(unix, feature = "native-functions"))]
+use super::floor::SignalSubscribers;
 #[cfg(feature = "serve")]
 use super::host::HostRegistrations;
 #[cfg(feature = "native-functions")]
@@ -109,6 +111,8 @@ pub(super) struct Registrations {
     /// the engine entry.
     #[cfg(feature = "native-functions")]
     floor: Option<Floor>,
+    #[cfg(all(unix, feature = "native-functions"))]
+    signal_subscribers: Option<std::sync::Arc<SignalSubscribers>>,
 }
 
 #[cfg(feature = "serve")]
@@ -172,12 +176,25 @@ impl ExtensionRegistry<'_> {
     pub(super) fn hand_floor(&mut self, floor: Floor) {
         self.registrations.floor = Some(floor);
     }
+
+    #[cfg(unix)]
+    pub(super) fn hand_signal_subscribers(
+        &mut self,
+        subscribers: std::sync::Arc<SignalSubscribers>,
+    ) {
+        self.registrations.signal_subscribers = Some(subscribers);
+    }
 }
 
 #[cfg(feature = "native-functions")]
 impl RegisteredExtensions {
     pub(super) fn take_floor(&mut self) -> Option<Floor> {
         self.registrations.floor.take()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn take_signal_subscribers(&mut self) -> Option<std::sync::Arc<SignalSubscribers>> {
+        self.registrations.signal_subscribers.take()
     }
 }
 

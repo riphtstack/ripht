@@ -35,6 +35,7 @@ require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context;
 use Ripht\Duplex;
+use Ripht\Duplex\EmitOnClosed;
 use Ripht\Duplex\Policy;
 use Ripht\Native\ReactorFault;
 use Ripht\Outcome\Cancelled;
@@ -438,13 +439,16 @@ new Runtime()->run(static function (Context $c) use (&$logEmit, &$emitRefusal, $
         static function (Context $x) use ($d, &$emitRefusal): void {
             try {
                 $d->emit('CMD:late');
-            } catch (\LogicException $refusal) {
-                $emitRefusal = $refusal->getMessage();
+            } catch (EmitOnClosed $refusal) {
+                $emitRefusal = [$refusal::class, $refusal->getMessage()];
             }
         },
     ]);
 });
-$assert($emitRefusal === 'Duplex::emit after finish', 'emit: an emit while finishing threw LogicException (' . ($emitRefusal ?? 'no throw') . ')');
+$assert(
+    $emitRefusal === [EmitOnClosed::class, 'Duplex::emit after finish'],
+    'emit: an emit while finishing threw typed EmitOnClosed (' . json_encode($emitRefusal) . ')',
+);
 $assert(!in_array('ACK:CMD:late', $logEmit, true), 'emit: the refused frame never reached the endpoint');
 $assert($closeCount($logEmit) === 1, 'emit: the close hook fired exactly once (' . $closeCount($logEmit) . ')');
 

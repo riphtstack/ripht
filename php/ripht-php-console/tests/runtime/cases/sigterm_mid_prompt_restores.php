@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * An Input prompt parked on the alternate screen when SIGTERM arrives from outside: the runner signals this
  * process once SIGNAL-TARGET is drawn, and the wrapping shell reports how it ended and the terminal after.
  */
@@ -20,6 +20,6 @@ echo 'PID:' . getmypid() . "\n";
 
 new Runtime()->run(static function (Context $c): void {
     DuplexConsole::session($c, SessionMode::Alt, null, static fn (Context $ctx, Console $console): string
-        => Input::fromEnv($console, 'SIGNAL-TARGET')->run($ctx));
+        => new Input($console, 'SIGNAL-TARGET')->run($ctx));
     echo "RESULT:{\"unreachable\":true}\n";
 });

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A render body past the session frame cap is refused on the PHP side, before anything reaches the
  * handler, so the session survives it: the next ordinary render goes through.
  */

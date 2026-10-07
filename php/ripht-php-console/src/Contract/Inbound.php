@@ -13,4 +13,6 @@ namespace Ripht\Console\Contract;
  * {@see \Ripht\Console\Session\RefusedFrame}, {@see \Ripht\Console\Session\EventFrame}, and
  * {@see \Ripht\Console\Session\BadFrame}.
  */
-interface Inbound {}
+interface Inbound
+{
+}

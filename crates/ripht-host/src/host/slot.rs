@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 
 use super::supervisor::{OperationId, SpawnIntent};
 use super::{TraceConfiguration, Work};
@@ -45,7 +45,7 @@ pub(super) enum SlotCommand<P> {
     Stop {
         operation: OperationId,
         expected: WorkerIdentity,
-        grace: Duration,
+        deadline: watch::Receiver<tokio::time::Instant>,
         exit: WorkerExit,
     },
     #[cfg(test)]
@@ -307,13 +307,13 @@ where
             SlotCommand::Stop {
                 operation,
                 expected,
-                grace,
+                deadline,
                 exit,
             } => {
                 if let Some(retry_at) = self.stop_retry_at.take() {
                     tokio::time::sleep_until(retry_at).await;
                 }
-                self.stop(operation, expected, grace, exit, child).await
+                self.stop(operation, expected, deadline, exit, child).await
             }
             #[cfg(test)]
             SlotCommand::Panic => panic!("injected slot actor panic"),
@@ -542,7 +542,7 @@ where
         &mut self,
         operation: OperationId,
         expected: WorkerIdentity,
-        grace: Duration,
+        deadline: watch::Receiver<tokio::time::Instant>,
         exit: WorkerExit,
         child: &mut Option<OwnedChild>,
     ) -> SlotFlow {
@@ -566,7 +566,7 @@ where
                 .await;
         }
         let identity = current.identity();
-        let result = current.stop(grace).await.map(|_| ());
+        let result = current.stop_until(deadline).await.map(|_| ());
         let child_live = current.is_live();
         if !child_live {
             *child = None;

@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Examples;
 
-/**
+/*
  * CONCURRENT PROMPTS — THE HEADLINE. A MultiSelect and a background fetch (shown with a
  * Spinner) run CONCURRENTLY under one Context, on the reactor, zero-poll: the user navigates the list
  * while the fetch runs and the spinner animates. A Ctrl-C cancels the WHOLE scope — every fiber settles
@@ -16,8 +16,8 @@ namespace Ripht\Console\Examples;
  *   $list = $console->region();
  *   $spin = $console->region();
  *   [$features, $defaults] = $ctx->parallel([
- *       static fn (Context $x): array  => MultiSelect::fromEnv($list, 'Enable features', $choices)->run($x),
- *       static fn (Context $x): string => Spinner::fromEnv($spin)->run($x, 'loading defaults', $fetch),
+ *       static fn (Context $x): array  => new MultiSelect($list, 'Enable features', $choices)->run($x),
+ *       static fn (Context $x): string => new Spinner($spin)->run($x, 'loading defaults', $fetch),
  *   ]);
  *
  * Each component draws in its own region, and the session composes the regions into one frame; the
@@ -27,14 +27,14 @@ namespace Ripht\Console\Examples;
  * one-Cancelled-for-all need the Ripht runtime's console session.
  *
  * Run (from the package root):
- *   ~/.ripht/php/bin/php examples/concurrent_prompts.php
- *   composer run example:concurrent_prompts
+ *   ripht run examples/concurrent_prompts.php
+ *   bin/ripht run examples/concurrent_prompts.php
  */
 
-require __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/session.php';
 
 use Ripht\Console\Contract\Element;
-use Ripht\Console\Native\Renderer;
 use Ripht\Console\Render\Heading;
 use Ripht\Console\Render\Level;
 use Ripht\Console\Render\MultiChoiceList;
@@ -45,8 +45,6 @@ use Ripht\Console\Render\Spinner;
  */
 function concurrent_prompts_demo(): array
 {
-    // Two fibers under one scope, drawn as the frame they compose: the interactive list and the
-    // background fetch's spinner, side by side in the transcript.
     return [
         new Heading('Enable features', Level::Section),
         new MultiChoiceList('features', ['auth', 'cache', 'queue'], 1, [0]),
@@ -55,5 +53,5 @@ function concurrent_prompts_demo(): array
 }
 
 if ((get_included_files()[0] ?? '') === __FILE__) {
-    Renderer::draw(concurrent_prompts_demo());
+    example_session(concurrent_prompts_demo());
 }

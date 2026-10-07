@@ -11,5 +11,6 @@ final readonly class ConfirmState
         public bool $value,
         public bool $submitted = false,
         public bool $aborted = false,
-    ) {}
+    ) {
+    }
 }

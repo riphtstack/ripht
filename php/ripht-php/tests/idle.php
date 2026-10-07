@@ -229,5 +229,37 @@ try {
 }
 $assert($second, 'a second onIdle on one scheduler throws');
 
+/** An idle callback due exactly at the integer ceiling still fires. */
+$maximumScheduler = new Scheduler(true);
+$maximumFired = false;
+$maximumFiber = $maximumScheduler->fiber(static function () use ($maximumScheduler): void {
+    $maximumScheduler->parkOnTimer(PHP_INT_MAX);
+}, null);
+$maximumScheduler->onIdle(PHP_INT_MAX, static function () use (&$maximumFired): void {
+    $maximumFired = true;
+});
+$maximumScheduler->enqueue($maximumFiber);
+$maximumScheduler->run();
+$assert($maximumFired, 'an idle callback due at PHP_INT_MAX fires');
+
+/** An idle deadline that exceeds the ceiling refuses only after structured root teardown. */
+$overflowReaped = false;
+$overflowRefused = false;
+try {
+    new Runtime(deterministic: true, idle: Idle::after(0.000_000_006, static function (): void {}))->run(
+        static function (Context $context) use (&$overflowReaped): void {
+            $context->onReap(static function () use (&$overflowReaped): void {
+                $overflowReaped = true;
+            });
+            Time::sleepNanoseconds(PHP_INT_MAX - 5);
+            Time::sleepNanoseconds(5);
+        },
+    );
+} catch (\Ripht\Runtime\ClockRefused) {
+    $overflowRefused = true;
+}
+$assert($overflowRefused, 'an overflowing idle deadline is refused');
+$assert($overflowReaped, 'an overflowing idle deadline still reaps the root');
+
 echo json_encode(['ok' => $failures === [], 'failures' => $failures, 'results' => $results], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

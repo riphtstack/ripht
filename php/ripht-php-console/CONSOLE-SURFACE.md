@@ -1,4 +1,4 @@
-# CONSOLE-SURFACE — v1.18 (2026-10-01, both sides)
+# CONSOLE-SURFACE — v1.20 (2026-10-07, mechanism candidate)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
 CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
@@ -34,13 +34,14 @@ owner**. Changes after v1.0 are ratified by both sides.
 > skew, and covers the full `Tone`(6)/`StatusEmphasis`/verdict-`Rule` set. Landed Rust-side
 > (golden-tested) + PHP mirror + `Render\Wire` encoder; see §10.
 
-> **v1.4 (2026-09-28, implementation — NOT a contract change):** the render loop is now proven
+> ~~**v1.4 (2026-09-28, implementation — NOT a contract change):** the render loop is now proven
 > end-to-end. The Rust **wire decoder** landed (`crates/ripht-console/src/wire.rs`: all 17 kinds,
 > refuses unknown version/kind/field as a value, never a panic) and a compiled **`ripht-console-render`**
 > binary draws the decoded tree to the tty. PHP `Native\Renderer::draw()` pipes the encoded wire to it,
 > so every example now renders through the compiled engine. The **transport is a process pipe today**;
 > the Phase-3 in-process `ripht_console_render` native swaps in via the **same wire + same decoder**
-> (a PhpValue front-end over `wire.rs`), with no example change. The v1.3 wire contract is unchanged.
+> (a PhpValue front-end over `wire.rs`), with no example change. The v1.3 wire contract is unchanged.~~
+> — superseded 2026-10-06 by [v1.19](#v1-19): Composer has no renderer process path.
 
 > **v1.5 (2026-09-28, owner-ratified; core + boundary review signed):** the console is **one bidirectional
 > duplex endpoint**, `"console"`, served by `ripht_console::session::console_session` (`fn(SessionSocket)`, the
@@ -64,7 +65,8 @@ owner**. Changes after v1.0 are ratified by both sides.
 > **v1.7 (2026-09-28, core + boundary signed plan; owner-approved round):** the PHP side of an in-process
 > session: `Session\DuplexConsole` over `Ripht\Duplex` (§5.2). **The library never writes the scope's
 > carried value**, which belongs to the application. The Console travels only as an explicit argument.
-> Owner rulings: the pipe `Native\Renderer` stays alongside the in-process path; the `ripht` binary's
+> ~~The owner-approved v1.7 plan kept the pipe `Native\Renderer` beside the in-process path.~~ — superseded
+> 2026-10-06 by [v1.19](#v1-19): Composer has no renderer process path. The `ripht` binary's
 > `console` feature is ~~off by default until Phase 5~~ — superseded 2026-09-28: **on by default** (owner reconfirmed).
 
 > **v1.8 (2026-09-29, boundary rulings RE-1..RE-5 and the region API; owner-directed round):** the engine
@@ -110,9 +112,26 @@ owner**. Changes after v1.0 are ratified by both sides.
 > **v1.18 (2026-10-01):** text with less than 8 columns of room is cut to one line ending in `…` instead
 > of folding a few letters per line (§5.1 "Every frame fits the terminal").
 
-Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move: `src/{Contract,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
+<a id="v1-19"></a>
+
+> **v1.19 (2026-10-06):** Composer owns the PHP API only. The Rust `ripht-console` crate is the sole
+> cross-platform renderer; PHP uses it in-process through `ripht run` and never locates, downloads, or
+> ships a renderer executable. Prompt constructors are the only public construction API; `fromEnv`,
+> `TerminalCapability`, and `ConsoleFault::noConsole()` are removed. Masked input sends placeholders,
+> never its value. Public render/session values validate the Rust wire contract before encoding, nested
+> layouts stop at 16, and all outbound JSON uses one checked encoder. `Failure`, `InvalidArgument`, and
+> `LogicFault` define the PHP failure taxonomy; `Native\ConsoleFault` remains the native-boundary failure.
+> Session/component cleanup always runs, and the original setup/work failure wins over cleanup failures.
+
+Machine-checkable form: ~~`php/src/{Contract,Terminal,Theme,Render,Prompt,Native}/*`~~ — superseded 2026-09-28 by the package move, now completed by [v1.19](#v1-19): `src/{Contract,Exception,Terminal,Theme,Render,Prompt,Native,Session}/*` in `php/ripht-php-console/` — `Contract/` is
 interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **level max**
-@ `phpVersion 80400`, PHP floor **8.4**. The lib depends on `ripht-php` at ~~**SURFACE v1.6**~~ — superseded 2026-09-28: **SURFACE v1.7**.
+@ `phpVersion 80400`, PHP floor **8.4**. ~~The lib depends on `ripht-php` SURFACE v1.6, then
+v1.7.~~ — superseded 2026-10-06 by [v1.19](#v1-19): the current dependency is **SURFACE v1.37**.
+
+Public wire limits match Rust exactly: layout `gap` is 0–1000, tree depth is 0–500, nested layouts stop
+at 16, and a render body is at most 16 MiB. A Unicode brand glyph is valid UTF-8 containing exactly one
+printable, one-column grapheme of 1–32 bytes; its ASCII fallback is exactly one printable byte from
+`!` through `~`. A process interns at most 256 distinct brand glyphs.
 
 ## The one test that decides every line
 
@@ -124,12 +143,11 @@ interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **leve
 
 ## §1 — The prompt-component contract (the load-bearing seam)
 
-A prompt is an **in-process component** — a `fromEnv` factory plus a `run(Context): mixed` — invoked under
+A prompt is an **in-process component** — a public constructor plus `run(Context): mixed` — invoked under
 `Context::spawn`/`parallel`. It is **NOT a `Ripht\Contract\Runnable`**: `Runnable extends Projectable` is
 the fork-crossable marker, and a prompt holds a live `Channel<TerminalEvent>` that cannot be projected
 across a `runProcess` fork. The **spawn closure** is the `callable(Context)` that constructs and runs it —
-`fn($ch) => Select::fromEnv($ch->carried(), $label, $choices, $brand)->run($ch)` — which is also the §6
-dispatch point where the prompt declares its terminal capability. Its outcome reads as a `Completion`.
+`fn($ch) => new Select($console, $label, $choices)->run($ch)`. Its outcome reads as a `Completion`.
 Nothing new is invented.
 
 ```php
@@ -141,22 +159,13 @@ namespace Ripht\Console\Prompt;
  *
  * @template T
  */
-final class Select {
+final class Select implements Prompt {
     /** @param list<Choice<T>> $choices */
     public function __construct(
-        public readonly \Ripht\Console\Contract\Terminal $terminal,
-        public readonly string $label,
-        public readonly array  $choices,
-        public readonly \Ripht\Console\Contract\Brand $brand,
-    ) {}
-
-    /** The §6 capability read at dispatch: `Terminal` comes from the carried scope value. */
-    public static function fromEnv(
-        mixed $carried,
-        string $label,
+        private readonly \Ripht\Console\Contract\Console $console,
+        private readonly string $label,
         array $choices,
-        \Ripht\Console\Contract\Brand $brand,
-    ): self;
+    ) {}
 
     /** Parks on the terminal-event channel; returns the chosen value T. */
     public function run(\Ripht\Contract\Context $ctx): mixed;
@@ -166,9 +175,7 @@ final class Select {
 Dispatch — the spawn closure is the `callable(Context)`, never the component:
 
 ```php
-$choice = $ctx->spawn(
-    fn(\Ripht\Contract\Context $ch) => Select::fromEnv($ch->carried(), 'Pick one', $choices, $brand)->run($ch),
-);
+$choice = $ctx->spawn(fn(\Ripht\Contract\Context $ch) => new Select($console, 'Pick one', $choices)->run($ch));
 ```
 
 **`Choice<T>` carries a generic value:** `Select<T>` returns the selected **value `T`** (not the `Choice`
@@ -229,10 +236,13 @@ Ships IN the lib — the event loop + cursor movement + filtering + incremental 
 every consumer, so it is MECHANISM:
 
 `Input` · `Password` · `Confirm` · `Select` · `MultiSelect` · `Number` · `Path` · `Spinner` · `Progress` ·
-`Table` · `Tree`
+`Tree`
 
-Each is **policy-free**: structural config + injected `Brand`, returns `T`. **No** baked theming, **no**
-validation beyond structural, **no** app semantics, **no** i18n. Everything above that line is consumer (§7).
+Each is **policy-free**: its constructor receives a `Console` plus its structural configuration and its
+`run()` returns `T`. The prompt never receives a separate `Brand`: `DuplexConsole::session()` accepts the
+optional session brand, defaults it to `Brand::default()`, and the injected `Console` exposes it through
+`brand()`. Public constructors reject values outside the Rust wire contract; there is **no** baked
+theming, app semantics, or i18n. Everything above that line is consumer (§7).
 
 ## §4 — Render engine, Brand, and render-intents
 
@@ -241,12 +251,9 @@ computes interaction **state** (selected index, filter text, cursor) and emits a
 **intent**; Rust renders width-aware/unicode-correct. **PHP never builds ANSI.**
 
 The render-intent is **not a bespoke schema — it is the engine's `Element` content model** (§10). PHP
-builds an `Element` tree (the `Ripht\Console\Contract` mirror) + state, and emits it as a **versioned
-wire value** via `Native\Renderer`; Rust decodes wire→`Element`→`human::render`→bytes (the decoder is
-`crates/ripht-console/src/wire.rs`, promoted from Consumer's `render/native.rs`). Transport today is a pipe
-to the compiled `ripht-console-render` binary; ~~at Phase 3 it becomes the in-process `ripht_console_render`
-native over the same wire + decoder (§10, v1.4).~~ — superseded 2026-09-28 (v1.5): at Phase 3 it becomes the
-`"console"` duplex endpoint (§5.1), whose handler runs the same `wire.rs` decoder on the frame bytes.
+builds an `Element` tree + state and emits it as a **versioned wire value** through the `"console"`
+duplex endpoint (§5.1). Its Rust handler runs the `wire.rs` decoder on the frame bytes and renders
+in-process. The Composer package has no renderer binary or process transport.
 
 ```php
 namespace Ripht\Console\Theme;   // concrete value type — NOT Contract/ (v1.2)
@@ -279,23 +286,24 @@ PHP builds and parses bodies only through `Session\SessionWire`.
 below shows v2. Each side refuses the other's version: a v1 config is `config_invalid` ("config.v must be
 2"), and PHP counts a v1 frame as malformed.
 ~~every body carries `"v":2`~~ — superseded 2026-09-29 (v1.9): every body carries `"v":3`, with the same
-rule one version on. A v2 config is `config_invalid` ("config.v must be 3"). The PHP package and the binary
-hosting the `console` endpoint must be updated together. The bodies below are shown at v2; only `v`
-changed, and v3 adds the §10 spans and `layout` shapes. [v1.10] It also takes the `line` element and the
-`{"fit": true}` pane size, additively: a v3 body without them decodes as before.
+rule one version on. A v2 config is `config_invalid` ("config.v must be 3"). The PHP package and the Ripht
+runtime hosting the `console` endpoint must be updated together. The bodies below are shown at v3, which
+adds the §10 spans and `layout` shapes. [v1.10] It also takes the `line` element and the `{"fit": true}`
+pane size, additively: a v3 body without them decodes as before.
 
 | Direction | Body | When |
 |---|---|---|
-| PHP → handler | `{"v":2,"mode":"inline"\|"alt","brand":{…},"env":{…}}` (v1.6 adds `env`) | first frame, exactly once |
-| handler → PHP | `{"v":2,"ready":true}` | once the terminal is taken; PHP sends nothing more until it reads this |
-| PHP → handler | `{"v":2,"elements":[…]}` (the §10 wire) | any number; the handler draws the newest |
-| handler → PHP | `{"v":2,"event":{"kind":"key",…}}` · `{"kind":"resize",…}` | per terminal event |
-| handler → PHP | `{"v":2,"refused":<code>,"detail":<text>}` | once, last, if the session ends for any reason PHP didn't start |
+| PHP → handler | `{"v":3,"mode":"inline"\|"alt","brand":{…},"env":{…}}` (v1.6 adds `env`) | first frame, exactly once |
+| handler → PHP | `{"v":3,"ready":true}` | once the terminal is taken; PHP sends nothing more until it reads this |
+| PHP → handler | `{"v":3,"elements":[…]}` (the §10 wire) | any number; the handler draws the newest |
+| handler → PHP | `{"v":3,"event":{"kind":"key",…}}` · `{"kind":"resize",…}` | per terminal event |
+| handler → PHP | `{"v":3,"refused":<code>,"detail":<text>}` | once, last, if the session ends for any reason PHP didn't start |
 
 - **Brand** in the config mirrors `Theme\Brand` 1:1: `accent.{dark,light}.{rule,mark,accent}.{rgb,indexed}`,
   `marks.{wedge,chevron,star,success,error,warn,info,prompt,cursor}.{unicode,ascii}`. It is required; the
-  handler never falls back to a default. Glyphs are 1–32 bytes, and a process keeps at most 256 distinct
-  glyphs. `crates/ripht-console/tests/fixtures/session-config.json` is a valid config carrying
+  handler never falls back to a default. Unicode glyphs are exactly one printable, one-column grapheme of
+  1–32 UTF-8 bytes; ASCII fallbacks are exactly one printable byte from `!` through `~`. A process keeps at
+  most 256 distinct glyphs. `crates/ripht-console/tests/fixtures/session-config.json` is a valid config carrying
   `Brand::default()`, tested on both sides.
 - **Why ready:** the duplex may coalesce PHP's outbound frames latest-wins. A render sent before the config
   landed could replace it, so terminal control is bookended at open and never rides that lane.
@@ -343,7 +351,7 @@ changed, and v3 adds the §10 spans and `layout` shapes. [v1.10] It also takes t
   (a line, a listing item, a child, a facts value, a status, a message, a rule's status) is cut to one
   line ending in a muted `…` instead of folding a few letters per line; with 8 or more it folds as before.
   A resize re-fits the shown frame in the handler, with no round
-  trip to PHP. The pipe renderer and report output are never fitted.
+  trip to PHP. Capture sessions use their explicitly requested dimensions.
 - **PHP must keep draining events.** The handler never blocks its tty thread on PHP. Past 1024 unread
   frames it ends the session `peer_stalled`.
 - **Teardown order, every end:** leave the alternate screen → restore raw mode → send the refusal (if any)
@@ -392,11 +400,15 @@ finally
   handler would tear the session down. A malformed frame is counted and dropped. Events go into a
   1024-slot channel. If the channel is full, PHP isn't draining, so the session closes and the next call
   throws `ConsoleFault::overflow()`.
-- **Prompts** take the Console as a value: `Input::fromEnv($console, 'Name')->run($ctx)`. A consumer that
+- **Prompts** take the Console as a value: `new Input($console, 'Name')->run($ctx)`. A consumer that
   wants it reachable through nested calls threads it, or puts it in its OWN environment.
 - **Held output is bounded at 1 MiB** (`Session\OutputHold`). Past it, bytes are counted and dropped; the
   next console call throws `ConsoleFault::outputOverflow($dropped)`; after restore the held output is
   written, then one line naming the dropped count. Output is never interleaved with a draw.
+- **Output-buffer cleanup is ordered and loss-aware.** A nonremovable top buffer refuses the session
+  before the endpoint opens. Once open, the wrapper starts its own hold, releases every buffer the work
+  added, closes the console, then replays held output. Every cleanup step is attempted. A setup/work
+  failure remains the thrown failure; without one, the first cleanup failure surfaces.
 - ~~**One component draws per session at a time.** `render()` replaces the session's whole frame, and every
   prompt reads the one event channel. Two components drawing, or two prompts reading, in the same
   session overwrite each other's frame and split the keys. Run components one after another, or give each
@@ -442,15 +454,15 @@ finally
   ~~**[v1.8] KNOWN DEFECT (core, fix in progress):** in about 1 run in 20–30, `Duplex::finish()` writes the last
   render but never half-closes, so the close runs into its bound and throws `duplex_finish_timeout`. The
   handler is not involved: its reader sees EOF only when the bound expires.~~ — superseded 2026-09-29: PHP
-  did half-close. On macOS, a thread blocked in `recv` on a Unix stream socket can miss the wakeup for the
-  peer's half-close, and then sleeps with EOF already readable. The handler now re-reads its socket every
-  50 ms (`READ_TICK` in `session.rs`), so it sees PHP's `finish` within 50 ms. ripht-php CONTRACT § duplex
-  requires this of every endpoint handler.
+  did half-close. ~~On macOS the handler re-read its socket every 50 ms to observe EOF.~~ — superseded
+  2026-10-07 (v1.20): the socket is nonblocking and the reader sleeps on descriptor readiness plus an
+  explicit teardown wake. PHP's half-close makes the descriptor readable, and the next read observes EOF;
+  no periodic wake remains.
 - **Output order under `ripht run`:** output written before a session opens reaches the terminal before
   the session's first draw — `ripht run` writes each PHP output chunk straight to fd 1.
 - **[v1.11] Platforms:** `ripht run` registers the `console` endpoint on Linux, macOS and Windows. On
-  Windows the handler's socket is the non-blocking loopback TCP pair and it waits in `WSAPoll`, never on a
-  socket timeout (ripht-php `CONTRACT.md` § duplex). [v1.14] A Windows console write blocks while the
+  Windows the handler's socket is the non-blocking loopback TCP pair. The reader and writer wait on a
+  Winsock event plus an explicit teardown event, never on a socket timeout. [v1.14] A Windows console write blocks while the
   window is paused, for example during a QuickEdit text selection: since v1.11, `TerminalOutput` on
   Windows is one blocking `write_all` and flush (ripht-terminal `output.rs`), so the handler waits until
   the window is released, PHP's frames coalesce meanwhile, and the restore on exit waits the same way.
@@ -494,9 +506,8 @@ PHP  -> flush    {"v":3,"flush":{"id":n}}                     <- {"v":3,"event":
   a row leave the open-descriptor count where it started (`tests/capture_lifecycle.rs`). The handler joins
   its reader and writer threads before it returns, and a leaked thread would hold its socket clone, so a
   flat descriptor count also means no thread outlived its session.
-- **Faithful.** At 80 columns, a captured frame is byte-identical to the `ripht-console-render ascii`
-  output for the same elements when the content fits the height (the binary always renders 80 wide; the
-  runtime case `capture_session_runs_the_real_path_off_a_terminal`).
+- **Faithful.** The Rust parity test compares capture output with the standalone renderer for the same
+  elements. Composer tests exercise capture only; the Composer package never locates the standalone binary.
 - **Ordered after the press, not after the screen.** The handler answers a flush as soon as it has echoed
   the press before it, so a frame can show the screen before it handled the key. The test takes the key
   (or resize) from `console()->events()` itself and hands it to the screen, letting it render, before it
@@ -518,22 +529,28 @@ PHP  -> flush    {"v":3,"flush":{"id":n}}                     <- {"v":3,"event":
 - **Fails by name.** A test that never reads the events its presses come back as fills the 1024-deep
   events channel, and the next call throws `ConsoleFault::overflow()` (the runtime case
   `capture_unread_events_fail_by_name`). `press()` refuses a key that is not exactly one named key or one
-  character with `\InvalidArgumentException`, before it is sent.
+  character with `Exception\InvalidArgument`, before it is sent.
 - **PHP:** `Session\Capture::open(Context, int $columns, int $rows, ?Brand)` and
   `Capture::session(Context, $columns, $rows, ?Brand, callable(Context, Capture): T)`. On the handle:
   `console()` is the `DuplexConsole` the screen renders to and reads events from; `press(KeyEvent): int`,
   `resize(int, int): int` and `frame(): string` (flush, then wait for that frame). `KeyEvent` and
   `ResizeEvent` carry `?int $seq`: the id of the capture control they answer, `null` from a terminal.
 
-## §6 — Capability and Context dependency (churn-proof)
+## §6 — Console and Context dependency
 
-Build against Context's **AUTHORITY half only** (`spawn`, park-on-`Channel`, `withDeadline`, `cancel`).
+~~Build against Context's **AUTHORITY half only** (`spawn`, park-on-`Channel`, `withDeadline`, `cancel`).
 Acquire terminal access as **one enum-backed `Capability`** (`interface Capability extends \UnitEnum`,
 **verified on php@8.4 — this lib's floor**: compiles, `instanceof Capability` + `instanceof \UnitEnum`
 both hold, `->value` works), never via `Context->need()`. Target the end-state surface (Completion property form;
 enum caps). Build against `ripht-php` SURFACE **v1.6**.
 Reduction: console needs authority + one terminal capability, not Context's capability-half, so the
-Context→authority-only split lands on its own timeline without blocking console.
+Context→authority-only split lands on its own timeline without blocking console.~~ — superseded
+2026-10-06 by [v1.19](#v1-19).
+
+`DuplexConsole::session()` passes one `Console` to its work callable. Prompt and component constructors
+receive that value explicitly; no package capability enum or `fromEnv()` lookup exists. The caller's
+`Context` remains the source of channel parking, structured concurrency, deadlines, and cancellation,
+and the console package never reads or replaces its carried application value.
 
 ## §7 — What consumer owns (explicitly OUT of the lib)
 
@@ -542,7 +559,7 @@ Context→authority-only split lands on its own timeline without blocking consol
 | Prompt event loop, cursor, filter, incremental render | console lib |
 | Component catalog as policy-free Units | console lib |
 | Render engine, box-drawing, semantic colors | console lib (Rust) |
-| `Brand` TYPE, `Element` mirror TYPES, terminal `Capability` TYPE | console lib |
+| `Brand` TYPE, `Element` mirror TYPES, `Console` interface | console lib |
 | `Brand` VALUES (accent, glyphs), `Element` VALUES | consumer `Tui` |
 | Flow/wizard composition, prompt sequencing | consumer `Tui` |
 | Validation policy, i18n, label resolution | consumer `Tui`/`Console` |
@@ -574,16 +591,19 @@ Context→authority-only split lands on its own timeline without blocking consol
 Every output is an `Element` render-intent over the one output path; the difference is a **render mode**
 the lib owns:
 
-- **Inline redrawable region** (Consumer's promoted `render/live.rs` `Console`: redraw-a-card, pipe-safe
-  transcript fallback) — the default for single/multi-line prompts (Input/Select/MultiSelect/Spinner/
-  Progress).
+- **Inline redrawable region** (Consumer's promoted `render/live.rs` `Console`): redraw a card on the current
+  terminal. ~~Off-tty execution falls back to a pipe-safe transcript.~~ — superseded 2026-10-06 by
+  [v1.19](#v1-19): a live session refuses when stdin or stdout is not a terminal; capture mode is the off-terminal
+  rendering path.
 - **Alt-screen mode** (enter/leave the alternate buffer, RAII-restored exactly like raw-mode) — the
-  default for full-screen navigable Table/Tree/TUI.
+  full-screen path for navigable Table/Tree/TUI output.
 
-**Mode is a per-component mechanism default with an optional consumer override** where a component supports
-both (one enum param). [v1.5] The mode is fixed for a session at open (`Session\SessionMode` in the config
-frame); changing mode means a new session: layout is the lib's, display-context choice is the consumer's (a wizard step wants a
-`Table` inline; a data browser wants it full-screen).
+~~**Mode is a per-component mechanism default with an optional consumer override** where a component supports
+both (one enum param).~~ — superseded 2026-10-06 by [v1.19](#v1-19): the session owner passes
+`Session\SessionMode` to `DuplexConsole::session`; prompt constructors take the injected `Console` and do
+not select a mode. [v1.5] The mode is fixed for a session at open. Changing mode means a new session:
+layout is the lib's, while display-context choice is the consumer's (a wizard step wants a `Table`
+inline; a data browser wants it full-screen).
 
 ## §10 — The `Element` mirror + Tone set + render-intent wire (co-defined)
 
@@ -604,18 +624,20 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   ends are byte offsets into it, so folding, column widths and layout measure the same string, styled or
   not. PHP builds `Text::spans(list<Span>)`, or `Text::markup('[accent]desk[/] [muted]3 open[/]')`, which
   parses once at build time: `[[` is a literal `[`, roles don't nest, and an unknown role, an unclosed
-  role or a stray `[/]` throws `ConsoleFault`. A string with no `[` is plain text and is never parsed.
+  role or a stray `[/]` throws `Exception\InvalidArgument`. A string with no `[` is plain text and is
+  never parsed.
   **Scope:** spans ride on `Text`, so they cover facts values, table cells, listing items and child
   lines, and line text [v1.10]. `Message`, `Heading`, `Status` and the widget labels stay plain strings.
 - **[v1.9] `layout{direction: row|column, gap, children: [{size: {grow: n} | {fixed: n} | {fit: true} [v1.10], element}]}`.**
+  `gap` is an integer from 0 through 1000.
   - Panes side by side or stacked. A `grow` pane takes a share of the room left after the `fixed` panes;
     a `fixed` pane is exactly n columns in a row, or n lines in a column. A column with a `grow` pane
     fills the available height.
   - The engine lays the panes out with taffy's flexbox solver and draws each element inside its box, so a
     list in a short pane windows and text in a narrow one folds, or is cut under 8 columns (§5.1). A row's lines are cut or padded to each
     box's width by display width, and a cut styled line ends in a reset.
-  - A resize lays the panes out again in the handler, with no round trip to PHP. Layouts nest; deeper
-    than 16 is refused as a value.
+  - A resize lays the panes out again in the handler, with no round trip to PHP. Layouts nest to depth 16;
+    depth 17 is refused as a value.
   - [v1.17] Each pane is drawn once to measure it, and its box shows that drawing, cut to the box when
     the box is shorter. A column of a fit line, a growing 50-item list and a fit line allocates under
     twice what the same three elements do without the layout; a row, which draws a fit pane at the width
@@ -631,10 +653,13 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
     without a width: a `Child` line is at most 95 columns wide (88 of text after its indent), and a nested
     layout measures as the 100 columns it is drawn at when there is no width. PHP: `Pane::fit($element)`. `Size` carries a `SizeKind` (`Grow`, `Fixed`, `Fit`)
     where it carried `bool $grows`.
-- **[v1.9] Which exception a builder throws.** An argument a caller wrote wrong throws
+- ~~**[v1.9] Which exception a builder throws.** An argument a caller wrote wrong throws
   `\InvalidArgumentException`: it's a bug in the call, such as a `Size`/`Pane` share or extent outside
   0–65535. Content that fails to parse throws `ConsoleFault`, because it can come from data at run time
-  (`Text::markup()`), and `ConsoleFault` is the one type a console caller catches.
+  (`Text::markup()`), and `ConsoleFault` is the one type a console caller catches.~~ — superseded
+  2026-10-06 by [v1.19](#v1-19): public value and markup errors throw `Exception\InvalidArgument`, internal state
+  errors throw `Exception\LogicFault`, and `Native\ConsoleFault` is limited to native/session failures;
+  all implement `Exception\Failure`.
 - **`Tone` = the full semantic set: `Success · Error · Warn · Info · Muted · Prompt`** — so the engine owns
   every color and no consumer ever names a hex. This closes `Element`.
 - **[v1.3] Interactive-widget variants (engine-rendered from reified state):** `Spinner{message}` (~~`frame`~~ —
@@ -642,7 +667,7 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
   · `Progress{message,ratio}` · `InputField{label,value,cursor,mask}` · `Confirm{label,value}` ·
   `ChoiceList{label,items,active,filter}` · `MultiChoiceList{label,items,active,selected}` ·
   `NumberField{label,value,min,max,step}` · `PathField{label,value,cursor,completions}` ·
-  `Tree{nodes,cursor}` (with `TreeNode{label,depth,expandable,expanded}`). **These carry STATE ONLY.** The
+  `Tree{nodes,cursor}` (with `TreeNode{label,depth,expandable,expanded}`, depth 0–500). **These carry STATE ONLY.** The
   pure Rust renderer (`crates/ripht-console` `widget.rs`) owns every glyph, cursor placement, animation
   frame set + ascii fallback, bar fill, checkbox, tree marker, highlight, width and color — no render or
   glyph decision ever lives in PHP. ~~`ElementKind` is now 17 cases (8 report + 9 widget).~~ — superseded
@@ -670,8 +695,9 @@ The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanis
 they never subclass `Element` — inventing a render primitive is mechanism, which is the lib's. If a
 consumer ever needs a primitive the set lacks, that is a ratified addition here, not a consumer extension.
 
-- **[v1.3] Render-intent wire — versioned envelope, decoder-shaped.** `{v: 1, elements: [{kind, …}, …]}`
-  (~~`v: 1`~~ — superseded 2026-09-29: `v: 2` since v1.8, the spinner without `frame`)
+- **[v1.3] Render-intent wire — versioned envelope, decoder-shaped.** ~~`{v: 1, elements: [{kind, …}, …]}`~~
+  — superseded 2026-09-29 by v1.8's v2 spinner wire; ~~v2~~ — superseded 2026-09-29 by v1.9. The current
+  envelope is `{v: 3, elements: [{kind, …}, …]}`
   where each element is an assoc keyed by its backed-`ElementKind` `kind` token (lowercase; widget kinds
   snake_case, e.g. `input_field`, `multi_choice_list`) carrying its reified fields; enums travel as their
   `->value`; `Text` is `{text, muted}`. The PHP `Render\Wire::encode(list<Element>): array` is the single
@@ -679,8 +705,10 @@ consumer ever needs a primitive the set lacks, that is a ratified addition here,
   `render/native.rs` pattern) reads it **destructively, refusing unknown keys/kinds/enums as a VALUE** (a
   rendered red diagnostic, never a panic) and **refuses an unknown `v` as a value** too. This extends
   Consumer's (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
-  coverage its decoder lacked. **Landed [v1.4]:** `Render\Wire` encoder + the Rust `wire.rs` decoder +
-  the `ripht-console-render` binary, proven end-to-end over a pipe transport. ~~The Phase-3
+  coverage its decoder lacked. ~~**Landed [v1.4]:** `Render\Wire` encoder + the Rust `wire.rs` decoder +
+  the `ripht-console-render` binary, proven end-to-end over a pipe transport.~~ — superseded 2026-10-06
+  by [v1.19](#v1-19): Composer uses the in-process endpoint and the standalone renderer remains a Rust parity-test
+  artifact only. ~~The Phase-3
   `ConsoleExtension` reuses `wire.rs` as a PhpValue front-end (no second decoder).~~ — superseded 2026-09-28
   (v1.5): the console handler decodes the frame bytes with `wire.rs` itself; there is no PhpValue front-end
   and no second decoder.
@@ -764,3 +792,14 @@ screen review.
 **v1.18 — 2026-10-01.** Narrow text (§5.1): under 8 columns of room, a body is cut to one line ending in
 `…` (`...` in ASCII), so at 5 columns a listing item reads as one line instead of one letter per line.
 Found in the CONSUMER screen review.
+
+**v1.19 — 2026-10-06.** Composer exposes the PHP API only and renders through the in-process Rust console
+session. Prompt constructors receive `Console` directly; the package has no `Renderer`, `fromEnv()`, or
+`TerminalCapability`. Public values enforce the Rust wire limits, masked input sends placeholders, and
+session cleanup preserves the original setup or work failure while still attempting every release step.
+
+**v1.20 — 2026-10-07.** Mechanism candidate: terminal input exposes an explicit cross-thread waker and
+waits indefinitely unless the spinner supplies its 80 ms deadline. Session sockets are nonblocking and
+wait on readiness plus explicit teardown wakes; the writer uses only the one-second closing deadline.
+Normal exit, refusal, panic, peer half-close, and cancellation join both I/O threads after restoring the
+terminal. No wire or PHP API change.

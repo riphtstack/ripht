@@ -28,7 +28,8 @@ final class OutputHold
 
     public function __construct(
         private readonly int $capacity = self::CAPACITY,
-    ) {}
+    ) {
+    }
 
     /**
      * Keeps as much of `$chunk` as fits under the capacity and counts the rest as dropped. Always

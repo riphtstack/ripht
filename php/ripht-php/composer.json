@@ -2,6 +2,7 @@
     "name": "ripht/ripht-php",
     "description": "A general PHP-native runtime library: transparent scheduling of I/O and CPU over the Ripht reactor (no async/await), a versioned projection carrier, and capability-carrying execution contexts. Framework-agnostic.",
     "type": "library",
+    "license": "MIT",
     "require": {
         "php": ">=8.4"
     },

@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A session whose work throws still closes: the work draws once on the alternate screen, then throws,
  * and the throw reaches the caller outside `session()`. `stty -a`, read straight after `session()`
  * returns, shows the terminal already restored.

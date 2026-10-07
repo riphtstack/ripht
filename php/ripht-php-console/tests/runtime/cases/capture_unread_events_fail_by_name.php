@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A capture session whose test presses 1100 keys and never reads the events they come back as. The
  * 1024-deep events channel fills, and the session ends: the next call throws a ConsoleFault naming
  * why, instead of the test hanging on a frame that will not come.

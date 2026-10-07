@@ -9,12 +9,13 @@ use std::net::Shutdown;
 use std::num::{NonZeroU32, NonZeroU64};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::thread::{self, ThreadId};
 use std::time::Instant;
 
 use socket2::{Domain, Socket, Type};
 
+pub use super::ObservedSignal;
 use super::{ProcessIdentity, ProcessIdentityError};
 
 #[cfg(target_os = "linux")]
@@ -26,18 +27,6 @@ mod macos;
 use linux::PlatformBackend;
 #[cfg(target_os = "macos")]
 use macos::PlatformBackend;
-
-/// It moves with the host-counters row.
-static NEXT_WAITER_ID: AtomicU64 = AtomicU64::new(1);
-
-/// One process-directed signal observed by a process-event waiter.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum ObservedSignal {
-    /// An interrupt request (`SIGINT`).
-    Interrupt,
-    /// A graceful termination request (`SIGTERM`).
-    Terminate,
-}
 
 /// Post-fork signal sources claimed by a process-event waiter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -222,24 +211,78 @@ fn create_wake_channel(
     ))
 }
 
+/// Exact identity shared by one waiter and every token it issued.
+///
+/// Equality follows the allocation, not an address-derived integer. Tokens keep
+/// the allocation alive, so a later waiter cannot reuse an identity while any
+/// stale token still exists.
+#[derive(Clone)]
+struct WaiterOwner(Arc<WaiterOwnerState>);
+
+#[derive(Debug)]
+struct WaiterOwnerState {
+    process: ProcessIdentity,
+}
+
+impl WaiterOwner {
+    fn new(process: ProcessIdentity) -> Self {
+        Self(Arc::new(WaiterOwnerState { process }))
+    }
+
+    fn process(&self) -> ProcessIdentity {
+        self.0.process
+    }
+
+    fn order_key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
+impl fmt::Debug for WaiterOwner {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WaiterOwner")
+            .field("process", &self.process())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for WaiterOwner {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for WaiterOwner {}
+
+impl PartialOrd for WaiterOwner {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for WaiterOwner {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order_key().cmp(&other.order_key())
+    }
+}
+
 /// Opaque authority to consume one observed work-notification generation.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WorkToken {
-    owner: NonZeroU32,
-    waiter: NonZeroU64,
+    owner: WaiterOwner,
     generation: NonZeroU64,
 }
 
 /// Opaque identity for one exact-process registration.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct WatchToken {
-    owner: NonZeroU32,
-    waiter: NonZeroU64,
+    owner: WaiterOwner,
     generation: NonZeroU64,
 }
 
 /// One normalized fact from a kernel wait.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProcessEvent {
     /// Durable work is ready; the notification must be consumed before that work is drained.
     WorkReady(WorkToken),
@@ -463,8 +506,7 @@ impl From<ProcessIdentityError> for ProcessEventError {
 
 /// One synchronous, thread-bound owner of the selected platform wait set.
 pub struct ProcessEventWait {
-    id: NonZeroU64,
-    owner: ProcessIdentity,
+    owner: WaiterOwner,
     owner_thread: ThreadId,
     backend: ManuallyDrop<PlatformBackend>,
     watches: BTreeMap<WatchToken, ProcessIdentity>,
@@ -496,13 +538,11 @@ impl ProcessEventWait {
         wake: WakeReceiver,
         options: ProcessEventOptions,
     ) -> Result<Self, ProcessEventError> {
-        let id = next_waiter_id()?;
-        let owner = ProcessIdentity::current()?;
+        let owner = WaiterOwner::new(ProcessIdentity::current()?);
         let owner_thread = thread::current().id();
         let backend = PlatformBackend::after_fork(wake, options)?;
 
         Ok(Self {
-            id,
             owner,
             owner_thread,
             backend: ManuallyDrop::new(backend),
@@ -542,12 +582,11 @@ impl ProcessEventWait {
 
         let generation = take_generation(&mut self.next_watch_generation, TokenKind::Watch)?;
         let token = WatchToken {
-            owner: self.owner.pid(),
-            waiter: self.id,
+            owner: self.owner.clone(),
             generation,
         };
-        self.backend.watch(token, process)?;
-        self.watches.insert(token, process);
+        self.backend.watch(token.clone(), process)?;
+        self.watches.insert(token.clone(), process);
 
         Ok(token)
     }
@@ -559,8 +598,8 @@ impl ProcessEventWait {
     /// Returns a typed ownership, foreign/stale token, or platform failure.
     pub fn unwatch(&mut self, token: WatchToken) -> Result<(), ProcessEventError> {
         self.assert_owner()?;
-        let process = self.watched_process(token)?;
-        self.backend.unwatch(token, process)?;
+        let process = self.watched_process(&token)?;
+        self.backend.unwatch(token.clone(), process)?;
         self.watches.remove(&token);
 
         Ok(())
@@ -578,15 +617,14 @@ impl ProcessEventWait {
         deadline: Option<Instant>,
     ) -> Result<EventBatch, ProcessEventError> {
         self.assert_owner()?;
-        if let Some(token) = self.pending_work {
-            return Err(ProcessEventError::WorkNotificationPending(token));
+        if let Some(token) = &self.pending_work {
+            return Err(ProcessEventError::WorkNotificationPending(token.clone()));
         }
 
         loop {
             let batch = self.backend.wait_until(deadline)?;
             if let Some(batch) = normalize_batch(
-                self.owner.pid(),
-                self.id,
+                &self.owner,
                 &mut self.next_work_generation,
                 &mut self.pending_work,
                 &mut self.watches,
@@ -607,10 +645,10 @@ impl ProcessEventWait {
     /// Returns a typed ownership, foreign/stale token, or platform failure.
     pub fn consume_work_notification(&mut self, token: WorkToken) -> Result<(), ProcessEventError> {
         self.assert_owner()?;
-        if token.owner != self.owner.pid() || token.waiter != self.id {
+        if token.owner != self.owner {
             return Err(ProcessEventError::ForeignWorkToken);
         }
-        if self.pending_work != Some(token) {
+        if self.pending_work.as_ref() != Some(&token) {
             return Err(ProcessEventError::StaleWorkToken);
         }
 
@@ -623,9 +661,9 @@ impl ProcessEventWait {
     fn assert_owner(&self) -> Result<(), ProcessEventError> {
         let current = NonZeroU32::new(std::process::id())
             .expect("the operating system process id must be nonzero");
-        if current != self.owner.pid() {
+        if current != self.owner.process().pid() {
             return Err(ProcessEventError::WrongProcess {
-                owner: self.owner,
+                owner: self.owner.process(),
                 current,
             });
         }
@@ -636,13 +674,13 @@ impl ProcessEventWait {
         Ok(())
     }
 
-    fn watched_process(&self, token: WatchToken) -> Result<ProcessIdentity, ProcessEventError> {
-        if token.owner != self.owner.pid() || token.waiter != self.id {
+    fn watched_process(&self, token: &WatchToken) -> Result<ProcessIdentity, ProcessEventError> {
+        if token.owner != self.owner {
             return Err(ProcessEventError::ForeignWatchToken);
         }
 
         self.watches
-            .get(&token)
+            .get(token)
             .copied()
             .ok_or(ProcessEventError::StaleWatchToken)
     }
@@ -657,7 +695,7 @@ impl Drop for ProcessEventWait {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum BackendEvent {
     WorkReady,
     SignalObserved(ObservedSignal),
@@ -672,8 +710,7 @@ pub(super) struct BackendBatch {
 }
 
 fn normalize_batch(
-    owner: NonZeroU32,
-    waiter: NonZeroU64,
+    owner: &WaiterOwner,
     next_work_generation: &mut Option<NonZeroU64>,
     pending_work: &mut Option<WorkToken>,
     watches: &mut BTreeMap<WatchToken, ProcessIdentity>,
@@ -685,8 +722,7 @@ fn normalize_batch(
         .any(|event| matches!(event, BackendEvent::WorkReady))
         .then(|| {
             take_generation(next_work_generation, TokenKind::Work).map(|generation| WorkToken {
-                owner,
-                waiter,
+                owner: owner.clone(),
                 generation,
             })
         })
@@ -722,7 +758,7 @@ fn normalize_batch(
     );
 
     if let Some(token) = work_token {
-        *pending_work = Some(token);
+        *pending_work = Some(token.clone());
         events.push(ProcessEvent::WorkReady(token));
     }
     if interrupt {
@@ -744,16 +780,6 @@ fn normalize_batch(
     }
 
     Ok((!events.is_empty()).then_some(EventBatch { events }))
-}
-
-fn next_waiter_id() -> Result<NonZeroU64, ProcessEventError> {
-    let id = NEXT_WAITER_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-            current.checked_add(1)
-        })
-        .map_err(|_| ProcessEventError::TokenExhausted(TokenKind::Waiter))?;
-
-    NonZeroU64::new(id).ok_or(ProcessEventError::TokenExhausted(TokenKind::Waiter))
 }
 
 fn take_generation(
@@ -786,6 +812,32 @@ mod tests {
 
     assert_impl_all!(WakeSender: Send, Sync);
     assert_not_impl_any!(ProcessEventWait: Send, Sync);
+    assert_impl_all!(WatchToken: Clone, Send, Sync);
+    assert_impl_all!(WorkToken: Clone, Send, Sync);
+    assert_not_impl_any!(WatchToken: Copy);
+    assert_not_impl_any!(WorkToken: Copy);
+
+    #[test]
+    fn waiter_owner_identity_is_exact_and_clone_stable() {
+        let process = ProcessIdentity::current().expect("current process identity");
+        let first = WaiterOwner::new(process);
+        let same = first.clone();
+        let second = WaiterOwner::new(process);
+        let generation = NonZeroU64::new(1).expect("nonzero generation");
+
+        assert_eq!(first, same);
+        assert_ne!(first, second);
+        assert_ne!(
+            WatchToken {
+                owner: first,
+                generation,
+            },
+            WatchToken {
+                owner: second,
+                generation,
+            }
+        );
+    }
 
     struct FixtureChild(std::process::Child);
 
@@ -926,26 +978,22 @@ mod tests {
 
     #[test]
     fn normalization_is_deduplicated_ordered_and_discards_stale_watches() {
-        let owner = NonZeroU32::new(std::process::id()).expect("nonzero process id");
-        let waiter = NonZeroU64::new(17).expect("nonzero waiter");
+        let owner = WaiterOwner::new(ProcessIdentity::current().expect("current identity"));
         let current_watch = WatchToken {
-            owner,
-            waiter,
+            owner: owner.clone(),
             generation: NonZeroU64::new(2).expect("nonzero generation"),
         };
         let stale_watch = WatchToken {
-            owner,
-            waiter,
+            owner: owner.clone(),
             generation: NonZeroU64::new(1).expect("nonzero generation"),
         };
         let process = ProcessIdentity::current().expect("current process identity");
-        let mut watches = BTreeMap::from([(current_watch, process)]);
+        let mut watches = BTreeMap::from([(current_watch.clone(), process)]);
         let mut next_work = NonZeroU64::new(4);
         let mut pending_work = None;
 
         let batch = normalize_batch(
-            owner,
-            waiter,
+            &owner,
             &mut next_work,
             &mut pending_work,
             &mut watches,
@@ -955,7 +1003,7 @@ mod tests {
                     BackendEvent::ProcessExited(stale_watch),
                     BackendEvent::SignalObserved(ObservedSignal::Terminate),
                     BackendEvent::WorkSourceClosed,
-                    BackendEvent::ProcessExited(current_watch),
+                    BackendEvent::ProcessExited(current_watch.clone()),
                     BackendEvent::SignalObserved(ObservedSignal::Interrupt),
                     BackendEvent::SignalObserved(ObservedSignal::Interrupt),
                     BackendEvent::WorkReady,
@@ -966,19 +1014,18 @@ mod tests {
         .expect("normalize batch")
         .expect("nonempty batch");
         let work = WorkToken {
-            owner,
-            waiter,
+            owner: owner.clone(),
             generation: NonZeroU64::new(4).expect("nonzero generation"),
         };
 
         assert_eq!(
             batch.as_slice(),
             [
-                ProcessEvent::WorkReady(work),
+                ProcessEvent::WorkReady(work.clone()),
                 ProcessEvent::SignalObserved(ObservedSignal::Interrupt),
                 ProcessEvent::SignalObserved(ObservedSignal::Terminate),
                 ProcessEvent::ProcessExited {
-                    watch: current_watch,
+                    watch: current_watch.clone(),
                     process,
                 },
                 ProcessEvent::WorkSourceClosed,
@@ -991,11 +1038,9 @@ mod tests {
 
     #[test]
     fn stale_backend_facts_do_not_create_an_empty_public_batch() {
-        let owner = NonZeroU32::new(std::process::id()).expect("nonzero process id");
-        let waiter = NonZeroU64::new(9).expect("nonzero waiter");
+        let owner = WaiterOwner::new(ProcessIdentity::current().expect("current identity"));
         let stale = WatchToken {
-            owner,
-            waiter,
+            owner: owner.clone(),
             generation: NonZeroU64::new(8).expect("nonzero generation"),
         };
         let mut watches = BTreeMap::new();
@@ -1003,8 +1048,7 @@ mod tests {
         let mut pending_work = None;
 
         let batch = normalize_batch(
-            owner,
-            waiter,
+            &owner,
             &mut next_work,
             &mut pending_work,
             &mut watches,
@@ -1019,26 +1063,26 @@ mod tests {
 
     #[test]
     fn work_token_exhaustion_does_not_consume_observed_exit_registration() {
-        let owner = NonZeroU32::new(std::process::id()).expect("nonzero process id");
-        let waiter = NonZeroU64::new(11).expect("nonzero waiter");
+        let owner = WaiterOwner::new(ProcessIdentity::current().expect("current identity"));
         let watch = WatchToken {
-            owner,
-            waiter,
+            owner: owner.clone(),
             generation: NonZeroU64::new(3).expect("nonzero generation"),
         };
         let process = ProcessIdentity::current().expect("current process identity");
-        let mut watches = BTreeMap::from([(watch, process)]);
+        let mut watches = BTreeMap::from([(watch.clone(), process)]);
         let mut next_work = None;
         let mut pending_work = None;
 
         let result = normalize_batch(
-            owner,
-            waiter,
+            &owner,
             &mut next_work,
             &mut pending_work,
             &mut watches,
             BackendBatch {
-                events: vec![BackendEvent::ProcessExited(watch), BackendEvent::WorkReady],
+                events: vec![
+                    BackendEvent::ProcessExited(watch.clone()),
+                    BackendEvent::WorkReady,
+                ],
             },
         );
 
@@ -1106,7 +1150,7 @@ mod tests {
             .expect("represent test deadline");
         let batch = waiter.wait_until(Some(deadline)).expect("observe wake");
         let token = match batch.as_slice() {
-            [ProcessEvent::WorkReady(token)] => *token,
+            [ProcessEvent::WorkReady(token)] => token.clone(),
             events => panic!("expected one work event, got {events:?}"),
         };
         waiter

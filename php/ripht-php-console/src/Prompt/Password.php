@@ -4,15 +4,29 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Prompt;
 
+use Ripht\Console\Contract\Console;
+use Ripht\Console\Contract\Prompt;
+use Ripht\Contract\Context;
+
 /**
- * A password prompt — an {@see Input} with masking on. A thin named factory: the behavior (the reducer,
- * the run loop) is `Input`'s; only the render masks each character. Returns the entered string.
+ * A password prompt that composes an {@see Input} with masking on. The behavior (the reducer and run
+ * loop) is `Input`'s; only the rendered value is replaced with placeholders. Returns the entered string.
+ *
+ * @implements Prompt<string>
  */
-final class Password
+final class Password implements Prompt
 {
-    /** Build a masked input from the scope's carried terminal capability. */
-    public static function fromEnv(mixed $carried, string $label): Input
+    private readonly Input $input;
+
+    public function __construct(
+        Console $console,
+        string $label,
+    ) {
+        $this->input = new Input($console, $label, mask: true);
+    }
+
+    public function run(Context $ctx): string
     {
-        return Input::fromEnv($carried, $label, mask: true);
+        return $this->input->run($ctx);
     }
 }

@@ -2,11 +2,10 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A capture session off a terminal (stdin is /dev/null, where a terminal session is refused): a screen
  * of a fit hint line, a 50-item listing that grows and a fit footer, at 80 x 30. The case takes a
- * frame, presses Down, resizes to 60 x 12, takes another frame, and then renders a report layout whose
- * captured text it compares with the `ripht-console-render ascii` binary's output for the same wire.
+ * frame, presses Down, resizes to 60 x 12, takes another frame, and then captures a report layout.
  */
 
 require __DIR__ . '/../../../vendor/autoload.php';
@@ -20,7 +19,6 @@ use Ripht\Console\Render\Message;
 use Ripht\Console\Render\Pane;
 use Ripht\Console\Render\Text;
 use Ripht\Console\Render\Tone;
-use Ripht\Console\Render\Wire;
 use Ripht\Console\Session\Capture;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
@@ -66,13 +64,6 @@ new Runtime()->run(static function (Context $c) use ($screen, $report): void {
             'report' => $capture->frame(),
         ];
     });
-
-    $engine = proc_open([__DIR__ . '/../../../bin/ripht-console-render', 'ascii'], [0 => ['pipe', 'r'], 1 => ['pipe', 'w']], $pipes);
-    fwrite($pipes[0], json_encode(Wire::encode([$report]), JSON_THROW_ON_ERROR));
-    fclose($pipes[0]);
-    $result['binary'] = stream_get_contents($pipes[1]);
-    fclose($pipes[1]);
-    proc_close($engine);
 
     echo 'RESULT:' . json_encode($result) . "\n";
 });

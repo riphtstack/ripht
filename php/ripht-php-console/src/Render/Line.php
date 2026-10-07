@@ -18,7 +18,8 @@ final class Line implements Element
 
     public function __construct(
         public readonly Text $text,
-    ) {}
+    ) {
+    }
 
     /** A line of plain text, or of styled {@see Text}. */
     public static function of(string|Text $text): self

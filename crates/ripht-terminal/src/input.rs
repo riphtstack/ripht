@@ -9,6 +9,10 @@ use crate::event::normalize_event;
 use crate::sys;
 use crate::{RawMode, TerminalControlError, TerminalEvent};
 
+/// Longest portable finite wait before the platform-reserved Windows `INFINITE` value.
+/// External wakes end it immediately; it is not a recurring input poll.
+const INDEFINITE_WAIT: Duration = Duration::from_millis(u32::MAX as u64 - 1);
+
 bitflags::bitflags! {
     /// Terminal input-reporting modes requested for one input session.
     #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -108,6 +112,33 @@ pub enum TerminalInputState {
     RestorationPending,
 }
 
+/// Result of waiting for terminal input, an external wake, or a deadline.
+#[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum TerminalInputWait {
+    /// One normalized terminal event is ready.
+    Event(TerminalEvent),
+    /// An external owner woke the input wait without inserting an event.
+    Woken,
+    /// The requested deadline elapsed.
+    Deadline,
+}
+
+/// Cloneable handle that wakes the terminal input owner's current or next wait.
+#[derive(Clone, Debug)]
+pub struct TerminalInputWaker(crossterm::event::PollWaker);
+
+impl TerminalInputWaker {
+    /// Wakes the terminal input wait without inserting a synthetic event.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend error when the platform wake primitive fails.
+    pub fn wake(&self) -> Result<(), TerminalInputError> {
+        self.0.wake().map_err(Into::into)
+    }
+}
+
 /// Error while acquiring or operating a terminal input session.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -196,6 +227,7 @@ pub struct TerminalInput {
     raw: RawMode,
     config: TerminalInputConfig,
     state: TerminalInputState,
+    waker: TerminalInputWaker,
     #[cfg(unix)]
     control: Box<dyn Write>,
     #[cfg(unix)]
@@ -233,12 +265,14 @@ impl TerminalInput {
             return Err(TerminalInputError::MouseOutputNotTerminal);
         }
         let raw = RawMode::enable_with_input(true, mouse)?;
+        let waker = TerminalInputWaker(crossterm::event::poll_waker()?);
 
         #[cfg(unix)]
         let mut input = Self {
             raw,
             config,
             state: TerminalInputState::Active,
+            waker,
             control: Box::new(control),
             modes: sys::unix::UnixInputModes::new(),
             thread_bound: PhantomData,
@@ -252,6 +286,7 @@ impl TerminalInput {
                 raw,
                 config,
                 state: TerminalInputState::Active,
+                waker,
                 alt_codes: crate::alt_code::AltCodes::default(),
                 thread_bound: PhantomData,
             }
@@ -273,7 +308,12 @@ impl TerminalInput {
         self.state
     }
 
-    /// Waits up to `timeout` for one normalized terminal event.
+    /// Returns a handle that wakes this input session's current or next wait.
+    pub fn waker(&self) -> TerminalInputWaker {
+        self.waker.clone()
+    }
+
+    /// Waits for one normalized event, an external wake, or an optional deadline.
     ///
     /// On Windows, a character entered as an Alt code arrives as a press with no release.
     ///
@@ -281,20 +321,51 @@ impl TerminalInput {
     ///
     /// Returns [`TerminalInputError::InvalidState`] unless the session is
     /// active, or the backend polling, read, or coordinate-correction error.
-    pub fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, TerminalInputError> {
+    pub fn wait(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<TerminalInputWait, TerminalInputError> {
         if !self.is_active() {
             return Err(TerminalInputError::InvalidState(self.state));
         }
 
-        let started = Instant::now();
-
         loop {
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if !crossterm::event::poll(remaining)? {
-                return Ok(None);
+            let available = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(TerminalInputWait::Deadline);
+                    }
+                    match crossterm::event::poll(remaining) {
+                        Ok(available) => available,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                            return Ok(TerminalInputWait::Woken);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                None => match crossterm::event::poll(INDEFINITE_WAIT) {
+                    Ok(available) => available,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                        return Ok(TerminalInputWait::Woken);
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+            };
+            if !available {
+                return Ok(match deadline {
+                    Some(deadline) if Instant::now() >= deadline => TerminalInputWait::Deadline,
+                    _ => TerminalInputWait::Woken,
+                });
             }
 
-            let event = normalize_event(crossterm::event::read()?)?;
+            let event = match crossterm::event::read() {
+                Ok(event) => normalize_event(event)?,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    return Ok(TerminalInputWait::Woken);
+                }
+                Err(error) => return Err(error.into()),
+            };
             #[cfg(windows)]
             let event = self.alt_codes.admit(self.raw.correct_event(event)?);
             let unrequested_focus =
@@ -302,10 +373,7 @@ impl TerminalInput {
                     && !self.config.modes().contains(TerminalInputModes::FOCUS);
 
             if !unrequested_focus {
-                return Ok(Some(event));
-            }
-            if started.elapsed() >= timeout {
-                return Ok(None);
+                return Ok(TerminalInputWait::Event(event));
             }
         }
     }

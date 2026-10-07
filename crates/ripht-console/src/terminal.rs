@@ -101,9 +101,18 @@ pub fn size_of(stream: Stream) -> Option<(usize, usize)> {
 /// narrow output demonstrable without a pseudo-terminal. It is consulted only once the stream is known to
 /// be a terminal, so an exported `COLUMNS` cannot start measuring a pipe.
 pub fn width_of(stream: Stream) -> Option<usize> {
-    let (_rows, columns) = size_of(stream)?;
+    let facts = terminal_facts(stream);
+    if !facts.is_terminal() {
+        return None;
+    }
 
-    Some(declared_width().unwrap_or(columns))
+    resolved_width(facts, declared_width())
+}
+
+fn resolved_width(facts: TerminalFacts, declared: Option<usize>) -> Option<usize> {
+    let columns = usize::from(facts.size()?.columns());
+
+    Some(declared.unwrap_or(columns))
 }
 
 fn declared_width() -> Option<usize> {
@@ -164,6 +173,8 @@ fn color_enabled(stream: Stream) -> bool {
 mod tests {
     use std::ffi::OsStr;
 
+    use ripht_terminal::{AttachedTerminalFacts, ColorCapability, ForegroundStatus, TerminalSize};
+
     use super::*;
     use crate::theme::{Depth, Glyphs, Ground};
 
@@ -200,11 +211,22 @@ mod tests {
         assert!(!viewport.fits(81));
     }
 
-    /// Under `cargo test` neither stream is a terminal, so this is the real path for every test.
     #[test]
-    fn a_stream_that_is_not_a_terminal_has_no_width() {
-        assert_eq!(width_of(Stream::Answer), None);
-        assert_eq!(width_of(Stream::Commentary), None);
+    fn a_redirected_stream_has_no_width_even_when_one_is_declared() {
+        assert_eq!(resolved_width(TerminalFacts::Redirected, None), None);
+        assert_eq!(resolved_width(TerminalFacts::Redirected, Some(60)), None);
+    }
+
+    #[test]
+    fn an_attached_stream_uses_a_declared_width_before_its_device_width() {
+        let facts = TerminalFacts::Attached(AttachedTerminalFacts::new(
+            Some(TerminalSize::new(24, 80)),
+            ColorCapability::None,
+            ForegroundStatus::Unsupported,
+        ));
+
+        assert_eq!(resolved_width(facts, None), Some(80));
+        assert_eq!(resolved_width(facts, Some(60)), Some(60));
     }
 
     #[test]

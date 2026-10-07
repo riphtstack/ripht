@@ -135,7 +135,7 @@ mod native {
                 }
 
                 waiter
-                    .consume_work_notification(first_token)
+                    .consume_work_notification(first_token.clone())
                     .map_err(text)?;
                 send_control(&mut control, CONTROL_CONSUMED)?;
 
@@ -239,7 +239,7 @@ mod native {
                     [
                         ProcessEvent::WorkReady(token),
                         ProcessEvent::WorkSourceClosed,
-                    ] => *token,
+                    ] => token.clone(),
                     events => return Err(format!("data and EOF were not coalesced: {events:?}")),
                 };
                 waiter.consume_work_notification(token).map_err(text)?;
@@ -284,7 +284,7 @@ mod native {
                 let second_token = only_work_token(second.as_slice())?;
 
                 if !matches!(
-                    second_waiter.consume_work_notification(first_token),
+                    second_waiter.consume_work_notification(first_token.clone()),
                     Err(ProcessEventError::ForeignWorkToken)
                 ) {
                     return Err(
@@ -292,7 +292,7 @@ mod native {
                     );
                 }
                 if !matches!(
-                    first_waiter.consume_work_notification(second_token),
+                    first_waiter.consume_work_notification(second_token.clone()),
                     Err(ProcessEventError::ForeignWorkToken)
                 ) {
                     return Err(
@@ -300,7 +300,7 @@ mod native {
                     );
                 }
                 first_waiter
-                    .consume_work_notification(first_token)
+                    .consume_work_notification(first_token.clone())
                     .map_err(text)?;
                 match first_waiter.consume_work_notification(first_token) {
                     Err(ProcessEventError::StaleWorkToken) => {}
@@ -317,7 +317,7 @@ mod native {
                 let mut child = TargetChild::spawn()?;
                 let identity = child.identity()?;
                 let watch = first_waiter.watch(identity).map_err(text)?;
-                match second_waiter.unwatch(watch) {
+                match second_waiter.unwatch(watch.clone()) {
                     Err(ProcessEventError::ForeignWatchToken) => {}
                     other => {
                         return Err(format!(
@@ -725,7 +725,7 @@ mod native {
                         ProcessEvent::SignalObserved(ObservedSignal::Interrupt),
                         ProcessEvent::SignalObserved(ObservedSignal::Terminate),
                         ProcessEvent::DeadlineReached,
-                    ] => *token,
+                    ] => token.clone(),
                     events => return Err(format!("mixed batch was not canonical: {events:?}")),
                 };
                 waiter.consume_work_notification(token).map_err(text)
@@ -765,7 +765,7 @@ mod native {
                             watch: actual,
                             process,
                         },
-                    ] if *actual == watch && *process == identity => *work,
+                    ] if *actual == watch && *process == identity => work.clone(),
                     events => return Err(format!("mixed work/exit batch was {events:?}")),
                 };
                 waiter.consume_work_notification(work).map_err(text)?;
@@ -894,8 +894,8 @@ mod native {
                     other => return Err(format!("duplicate watch was not rejected: {other:?}")),
                 }
 
-                waiter.unwatch(first).map_err(text)?;
-                match waiter.unwatch(first) {
+                waiter.unwatch(first.clone()).map_err(text)?;
+                match waiter.unwatch(first.clone()) {
                     Err(ProcessEventError::StaleWatchToken) => {}
                     other => return Err(format!("removed watch token was not stale: {other:?}")),
                 }
@@ -2024,7 +2024,7 @@ mod native {
 
     fn only_work_token(events: &[ProcessEvent]) -> CaseResult<WorkToken> {
         match events {
-            [ProcessEvent::WorkReady(token)] => Ok(*token),
+            [ProcessEvent::WorkReady(token)] => Ok(token.clone()),
             _ => Err(format!("expected only work readiness, got {events:?}")),
         }
     }

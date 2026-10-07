@@ -39,7 +39,8 @@ final class Capture
 
     private function __construct(
         private readonly DuplexConsole $console,
-    ) {}
+    ) {
+    }
 
     /**
      * Opens a capture session `$columns` by `$rows`, each from 1 to
@@ -61,10 +62,18 @@ final class Capture
     {
         $capture = self::open($ctx, $columns, $rows, $brand);
         try {
-            return $work($ctx, $capture);
-        } finally {
-            $capture->close();
+            $result = $work($ctx, $capture);
+        } catch (\Throwable $fault) {
+            try {
+                $capture->close();
+            } catch (\Throwable) {
+            }
+
+            throw $fault;
         }
+        $capture->close();
+
+        return $result;
     }
 
     /** The console the screen under test renders to and reads events from. */

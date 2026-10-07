@@ -6,6 +6,7 @@ namespace Ripht\Contract;
 
 use Ripht\Apps;
 use Ripht\Channel\SelectResult;
+use Ripht\Outcome\CancelCause;
 use Ripht\Outcome\Refused;
 use Ripht\Progress;
 use Ripht\Runtime\Diagnostics;
@@ -63,6 +64,14 @@ interface Context
 
     /** Is this context (or an ancestor) cancelled? */
     public function cancelled(): bool;
+
+    /**
+     * The effective cancellation cause at this context, or `null` while it is not cancelled.
+     * A direct cancel keeps its cause if the same context's deadline later elapses. An elapsed
+     * deadline is `Deadline` (or `Grace` under a shield); an ancestor's explicit cancel is
+     * `ParentCancel`; a shield stops the ancestor walk.
+     */
+    public function effectiveCancelCause(): ?CancelCause;
 
     /**
      * A cooperative cancellation point for work that never parks (a CPU loop, a long parse):

@@ -18,5 +18,6 @@ final class Child implements Element
 
     public function __construct(
         public readonly Text $text,
-    ) {}
+    ) {
+    }
 }

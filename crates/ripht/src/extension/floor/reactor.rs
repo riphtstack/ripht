@@ -172,12 +172,11 @@ impl Reactor {
     }
 
     /// [`reset`](Self::reset) for a caller that must not wait on the thread running PHP: it
-    /// retries the reactor lock every `retry` for at most `wait`, and when the lock
-    /// stays busy it leaves the handles open. The standard descriptors' flags are
-    /// restored either way. Returns whether the handles were closed.
+    /// retries the reactor lock every `retry` until the absolute `deadline`, and when the lock
+    /// stays busy it leaves the handles open. `None` makes one non-blocking attempt. The standard
+    /// descriptors' flags are restored either way. Returns whether the handles were closed.
     #[cfg(unix)]
-    pub(crate) fn reset_within(&self, wait: Duration, retry: Duration) -> bool {
-        let deadline = Instant::now() + wait;
+    pub(crate) fn reset_before(&self, deadline: Option<Instant>, retry: Duration) -> bool {
         let closed = loop {
             match self.handles.try_lock() {
                 Ok(mut slot) => {
@@ -191,6 +190,9 @@ impl Reactor {
                     break true;
                 }
                 Err(TryLockError::WouldBlock) => {
+                    let Some(deadline) = deadline else {
+                        break false;
+                    };
                     let now = Instant::now();
 
                     if now >= deadline {
@@ -844,6 +846,23 @@ mod tests {
 
         assert_eq!(polled, Ok(0), "a woken poll reports nothing ready");
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reset_does_not_restart_an_expired_absolute_deadline() {
+        let _globals = test_globals();
+        let reactor = Reactor::new();
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("the monotonic clock has advanced");
+
+        reactor.hold_lock_while(|| {
+            assert!(
+                !reactor.reset_before(Some(expired), Duration::from_secs(1)),
+                "the busy lock was reported as taken after the deadline"
+            );
+        });
     }
 
     /// A handle id opened before a reset is unknown afterwards — including one

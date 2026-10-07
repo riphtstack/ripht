@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Exception\LogicFault;
+use Ripht\Console\Validation;
 
 /**
  * Encodes an {@see Element} tree into the versioned render-intent wire value the Rust engine decodes.
@@ -28,6 +31,8 @@ final class Wire
      */
     public static function encode(array $elements): array
     {
+        $elements = Validation::instances('elements', $elements, Element::class);
+
         return [
             'v' => self::VERSION,
             'elements' => array_map(self::element(...), $elements),
@@ -35,9 +40,13 @@ final class Wire
     }
 
     /** @return array<string, mixed> */
-    private static function element(Element $element): array
+    private static function element(Element $element, int $layoutDepth = 0): array
     {
         $kind = $element->kind->value;
+
+        if ($element instanceof Layout && $layoutDepth >= 16) {
+            throw InvalidArgument::value('layout', 'must not exceed 16 nested layouts');
+        }
 
         return match (true) {
             $element instanceof Heading => ['kind' => $kind, 'text' => $element->text, 'level' => $element->level->value],
@@ -87,7 +96,15 @@ final class Wire
             $element instanceof Message => ['kind' => $kind, 'tone' => $element->tone->value, 'text' => $element->text, 'hint' => $element->hint],
             $element instanceof Spinner => ['kind' => $kind, 'message' => $element->message],
             $element instanceof Progress => ['kind' => $kind, 'message' => $element->message, 'ratio' => $element->ratio],
-            $element instanceof InputField => ['kind' => $kind, 'label' => $element->label, 'value' => $element->value, 'cursor' => $element->cursor, 'mask' => $element->mask],
+            $element instanceof InputField => [
+                'kind' => $kind,
+                'label' => $element->label,
+                'value' => $element->mask
+                    ? str_repeat('*', mb_strlen($element->value, 'UTF-8'))
+                    : $element->value,
+                'cursor' => $element->cursor,
+                'mask' => $element->mask,
+            ],
             $element instanceof Confirm => ['kind' => $kind, 'label' => $element->label, 'value' => $element->value],
             $element instanceof ChoiceList => ['kind' => $kind, 'label' => $element->label, 'items' => $element->items, 'active' => $element->active, 'filter' => $element->filter],
             $element instanceof MultiChoiceList => ['kind' => $kind, 'label' => $element->label, 'items' => $element->items, 'active' => $element->active, 'selected' => $element->selected],
@@ -107,19 +124,23 @@ final class Wire
                 'gap' => $element->gap,
                 'children' => array_map(
                     static fn (Pane $pane): array => [
-                        'size' => match ($pane->size->kind) {
-                            SizeKind::Grow => ['grow' => $pane->size->amount],
-                            SizeKind::Fixed => ['fixed' => $pane->size->amount],
-                            SizeKind::Fit => ['fit' => true],
-                        },
-                        'element' => self::element($pane->element),
+                        'size' => self::size($pane->size),
+                        'element' => self::element($pane->element, $layoutDepth + 1),
                     ],
                     $element->panes,
                 ),
             ],
-            // Unreachable: Element is sealed to the variants above. Loud rather than a silent empty
-            // element so a new variant added without a wire arm fails here, not on the engine side.
-            default => throw new \LogicException('no wire encoding for element: ' . $element::class),
+            default => throw LogicFault::element($element),
+        };
+    }
+
+    /** @return array{grow: int}|array{fixed: int}|array{fit: true} */
+    private static function size(Size $size): array
+    {
+        return match ($size->kind) {
+            SizeKind::Grow => ['grow' => $size->amount],
+            SizeKind::Fixed => ['fixed' => $size->amount],
+            SizeKind::Fit => ['fit' => true],
         };
     }
 

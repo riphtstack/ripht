@@ -2,18 +2,19 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * INPUT REDUCER — the pure interaction state machine, verified with synthetic terminal events.
  *
  * No natives, no terminal: Input::reduce is a pure (state, event) -> state function, so the whole
  * keyboard behavior of the input prompt is checked by replaying events and asserting the state.
  * run()'s wiring to a live Console needs the Ripht runtime and is not exercised here.
  *
- * Run (from the package root): ~/.ripht/php/bin/php tests/input_reducer.php
+ * Run from the package root with `composer run test:reducers`.
  */
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\Console\Contract\TerminalEvent;
 use Ripht\Console\Prompt\Input;
 use Ripht\Console\Prompt\InputState;
 use Ripht\Console\Terminal\KeyCode;
@@ -31,11 +32,16 @@ $check = static function (bool $cond, string $label) use (&$failures): void {
 /**
  * @param list<\Ripht\Console\Contract\TerminalEvent> $events
  */
-$replay = static fn (InputState $state, array $events): InputState => array_reduce(
-    $events,
-    static fn (InputState $s, $e): InputState => Input::reduce($s, $e),
-    $state,
-);
+$replay = static function (InputState $state, array $events): InputState {
+    foreach ($events as $event) {
+        if (!$event instanceof TerminalEvent) {
+            throw new \LogicException('input replay expects terminal events');
+        }
+        $state = Input::reduce($state, $event);
+    }
+
+    return $state;
+};
 
 $typed = $replay(InputState::initial(), [new KeyEvent(null, 'h'), new KeyEvent(null, 'i')]);
 $check($typed->value === 'hi' && $typed->cursor === 2, 'typing inserts and advances the cursor');

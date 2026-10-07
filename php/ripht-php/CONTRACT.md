@@ -173,11 +173,18 @@ Opaque string waiter/token handles; no fd/pid/pointer ever crosses.
 - `ripht_reactor_watch(string waiter, int pid): {ok, token}` · `ripht_reactor_unwatch(waiter, token)`.
 - `ripht_reactor_notify(string sender): {ok, status}` — cross-fork wake (coalescing).
 - `ripht_reactor_consume_work(waiter, token)` · `ripht_reactor_close(handle)`.
-- **A waiter belongs to the thread that created it.** The process-events layer keeps its state per
-  thread (`crates/ripht-host/src/process/capabilities.rs:31-33`), so a waiter token validates only there:
-  `wait`/`watch`/`unwatch`/`consume_work`/`close` from any other thread refuse `wrong_thread`, and
-  `notify` given a waiter token refuses `wrong_kind` (`:555`, `:601`, `:639-646`). The natives pass
-  these refusals through verbatim.
+- **One owner per PHP execution.** On Unix the host opens
+  `EngineProcess::capability_scope()` immediately before entering PHP and keeps the non-send scope
+  through request shutdown. The scope issues and operates the opaque handles against the same
+  `CapabilityRuntime` captured by the owned floor-native closures. `run_application_worker_in`
+  opens one scope per request; a custom `PhpWorker` supplies the same lifetime through `request_scope`.
+  A waiter and receiver stay on the scope's execution thread; cross-thread access refuses
+  `wrong_thread`, callback re-entry refuses `reentrant_call`, and `notify` given a waiter token refuses
+  `wrong_kind`. Senders use the synchronized execution store and may run on serialized carrier
+  threads. Scope drop clears every endpoint, sender, waiter, watch, and work token before the next
+  execution; a forked child drops inherited waiters on its first access. `ripht run`, the test host,
+  and re-executed crossing children open the scope at their PHP entry point. Reusable application
+  workers must open one per request.
 - **Windows:** all six natives register and refuse `unsupported_platform` (`floor/natives.rs:459-551`).
 
 ## outbound network
@@ -551,8 +558,9 @@ the mechanism against the test host's `echo` endpoint.
   half-close or close as `Ok(0)` (0 misses in 1,920 measured), so the macOS rule under **Endpoint handlers
   bound their reads** does not apply: on Windows a tick serves cancellation, not EOF. The system timer
   rounds a tick up, so a 10, 50 or 100 ms wait lasts about 16, 63 or 111 ms. The `console` endpoint
-  follows this rule (`crates/ripht-console/src/session/wait.rs`) and is registered on Linux, macOS and
-  Windows.
+  ~~The `console` endpoint follows this ticking rule.~~ — superseded 2026-10-07: the console endpoint
+  uses nonblocking readiness plus an explicit teardown wake on every platform, with no periodic socket
+  tick. It remains registered on Linux, macOS and Windows.
 - **The single-owner loop (PHP, {@see \Ripht\Duplex}).** Exactly ONE spawned fiber owns the handle;
   two fibers cannot share it because the reactor's `arm` is last-arm-wins (non-additive) and a park is
   one waiter per handle. The loop parks ONCE per turn on a COMBINED interest
@@ -603,8 +611,9 @@ the mechanism against the test host's `echo` endpoint.
   **Idempotent:** on a closed, closing, or torn-down channel `finish` returns immediately; during a
   drain it waits for the teardown and returns. The close hook fires exactly once on every path — EOF,
   bound expiry, cancellation, and a refused emit. A second `finish` while one is waiting throws
-  `LogicException`. A refused half-close (`fd_shutdown_write: …`) closes the channel and `finish`
-  rethrows it.
+  `LogicException`. Timeout validation precedes these state checks: an invalid or overflowing bound
+  throws `ClockRefused` even when the channel would otherwise return immediately. A refused half-close
+  (`fd_shutdown_write: …`) closes the channel and `finish` rethrows it.
 - **Endpoint handlers do not block in `recv`.** On macOS a thread blocked in `recv` on an AF_UNIX stream
   socket can miss the wakeup for a half-close that lands just after the peer's last bytes: the end of
   stream is already readable (`recv(MSG_PEEK|MSG_DONTWAIT)` returns 0) but the sleeping thread is never
@@ -631,7 +640,8 @@ the mechanism against the test host's `echo` endpoint.
   on that channel throws `ReactorFault('duplex_closed')` although nothing is pending. `close()` discards nothing — unwritten output stays pending, so the
   first rule already makes a later `flush` throw. A cancel on the caller's scope propagates as its `CancelSignal`. A
   flush from the channel's own inbound handler throws `LogicException`: that handler runs on the only
-  fiber that writes. No new native.
+  fiber that writes. Timeout validation precedes the empty/closed checks, so an invalid or overflowing
+  bound throws `ClockRefused` even when no output is pending. No new native.
 - **Virtual clock.** Under `Runtime::deterministic()` a duplex loop parked on its handle holds the
   virtual clock unless `Duplex::holdTime(false)` released it. With no fiber ready and a handle parked,
   `Scheduler::waitForEvents` (1) polls with a zero timeout and serves whatever is ready, so ready input
@@ -653,7 +663,7 @@ the mechanism against the test host's `echo` endpoint.
 
 - **Observation.** `ripht run` calls `EngineProcess::observe_signals()` after the engine starts
   (`crates/ripht-cli/src/run.rs`); nothing else does, so `ripht serve` and its workers keep the default
-  dispositions. **The stop bound is the host's:** `observe_signals()` gives PHP 2 s
+  dispositions. **The stop bound is the host's:** `observe_signals()` bounds the process to 2 s
   (`EngineProcess::DEFAULT_STOP_BOUND`) to end its run after the first signal, and a host that embeds
   the floor sets its own with `EngineProcess::observe_signals_within(bound)`, refused with
   `EngineProcessError::StopBound` when the bound is zero or over one hour
@@ -663,6 +673,17 @@ the mechanism against the test host's `echo` endpoint.
   delivery to a close-on-exec self-pipe; a watcher thread does the rest. No signal mask changes and no
   signal is ignored, so a process the script starts with `exec`/`proc_open` gets the default actions; a
   `pcntl_fork` child that shares the handler takes the default action itself.
+- **Separate host cleanup.** `EngineProcess::observe_signals_for_shutdown()` uses the default
+  2 s stop and 1 s cleanup budgets; `EngineProcess::observe_signals_with_cleanup(stop, cleanup)`
+  sets both. Either fixes
+  `D = t0 + stop` when the first signal is framed. The watcher releases floor work at `D` when the
+  run has not ended. `SignalShutdownWatch::observed_stop()` returns the first framed signal and that
+  exact `D` without consuming the watch, changing either deadline, or starting cleanup; before a framed
+  stop it returns `None`, and repeated reads are stable. `SignalShutdownWatch::settle()` fixes
+  `E = min(settled_at, D) + cleanup`, returns both deadlines in `SignalShutdown`, and shortens the
+  watcher to `E`; unused stop time is never added to cleanup, and late settlement never restarts
+  either budget. Both finite, positive budgets are capped at one hour. A second signal forces the
+  exit during either phase. The one-budget observation methods and `ripht run` remain unchanged.
 - **The `signals` endpoint.** The `ripht` binary registers it (`crates/ripht-cli/src/engine.rs`); only
   `ripht run` observes signals. A subscriber first receives `{"kind":"subscribed"}`, then
   `{"kind":"signal","signal":"interrupt"|"terminate"}` for the first signal. Where no watcher runs (a
@@ -674,11 +695,14 @@ the mechanism against the test host's `echo` endpoint.
   `pcntl_signal` installed later replaces Ripht's handler from then on.
 - **Cooperative exit.** The first signal with a subscriber is framed to PHP, which cancels the root
   (`CancelCause::Interrupt|Terminate`; SURFACE § `Runtime::run`); open duplexes drain for at most 1.5 s
-  (§ duplex) inside that. When the run ends, the process exits by the signal: the handler is reset to
-  the default action and the signal re-raised after `EngineProcess` drops, so a shell sees 130 or 143
-  whatever PHP returned. The run ends quietly: an uncaught root interrupt exits 130, a terminate 143,
-  after teardown, with no fatal error or trace (SURFACE § `Runtime::run`, v1.24). The same holds for a
-  root cancelled by `Context::interrupt()` with no signal, under any host.
+  (§ duplex) inside that. The watcher publishes the absolute stop deadline before it makes the signal
+  visible; `SignalWatch::settle()` returns that same deadline in `SignalStop`, and the host calls
+  `EngineProcess::shutdown_by(stop.deadline)`. Teardown never starts a second grace period. The handler
+  is then reset to the default action and the signal re-raised, so a shell sees 130 or 143 whatever PHP
+  returned. The run ends quietly: an uncaught root interrupt exits 130, a terminate 143, after teardown,
+  with no fatal error or trace (SURFACE § `Runtime::run`, v1.24). The same holds for a root cancelled by
+  `Context::interrupt()` with no signal, under any host. `SignalStop` and `ObservedSignal` are public on
+  every platform; Windows has no observer until the separately versioned console-control implementation.
 - **The daemon hold.** `Context::awaitCancel()` (SURFACE v1.29) is the one wait that ends only on a cancel
   or a signal frame. With the watch live it parks the loop in `ripht_fd_poll(null)`, which blocks until
   the reactor reports an event (`kqueue` or `epoll` through the `polling` crate, no timeout), so the signals
@@ -713,14 +737,13 @@ the mechanism against the test host's `echo` endpoint.
   boots. The test host sets the entry explicitly at start (`ripht-php-test-host/src/host.rs`). A host
   that runs a daemon hold through a request of its own sets `max_execution_time=0` explicitly, as the
   test host does, and no code in the process calls `set_time_limit`.
-- **Forced exit.** A second SIGTERM or SIGINT (at once, whatever the stop bound), the stop bound passing
+- **Forced exit.** A second SIGTERM or SIGINT (at once, whatever the stop bound), the one-budget stop bound passing
   without the run ending (2 s under `ripht run`), or a first signal with no subscriber (a script that
-  never enters `Runtime::run`) ends the process from the watcher thread without waiting on
-  the engine: it closes every reactor handle (giving up on a busy reactor lock after 100 ms), joins
-  duplex handlers for up to 500 ms, restores the standard descriptors' flags (again after the join, for
-  an adoption made meanwhile), writes one line to stderr, and re-raises the signal. PHP shutdown
-  functions, destructors, and output buffers do not run on this path, and fork children are not killed.
-  Worst case ≈ the stop bound + 0.6 s from the first signal (≈ 2.6 s under `ripht run`).
+  never enters `Runtime::run`) ends the process from the watcher thread. One-budget observation uses
+  the last 600 ms of that same absolute bound to release floor handles and let endpoint handlers restore
+  process resources; it adds no later grace. At the deadline the watcher makes one non-blocking release
+  attempt, restores standard-descriptor flags, writes one line to stderr, and re-raises the signal. PHP
+  shutdown functions, destructors, and output buffers do not run on this path, and fork children are not killed.
 
 ## Operation fingerprint (`ripht_fingerprint_*`)
 

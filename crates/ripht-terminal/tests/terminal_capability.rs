@@ -25,9 +25,9 @@ use ripht_terminal::{
     AttachedTerminalFacts, ColorCapability, ForegroundStatus, KeyboardEnhancementFlags,
     ProcessGroupId, PublishError, RawMode, ReceiveError, TerminalControlError, TerminalEvent,
     TerminalFacts, TerminalInput, TerminalInputConfig, TerminalInputError, TerminalInputModes,
-    TerminalInputState, TerminalKeyCode, TerminalKeyEvent, TerminalKeyEventKind,
-    TerminalKeyEventState, TerminalKeyModifiers, TerminalNamedKey, TerminalSize, event_feed,
-    inspect_terminal, measure_color,
+    TerminalInputState, TerminalInputWait, TerminalInputWaker, TerminalKeyCode, TerminalKeyEvent,
+    TerminalKeyEventKind, TerminalKeyEventState, TerminalKeyModifiers, TerminalNamedKey,
+    TerminalSize, event_feed, inspect_terminal, measure_color,
 };
 use rustix::process::{Signal as RustixSignal, getpid, kill_process};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM, SIGTSTP};
@@ -37,6 +37,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 const FIXTURE_MODE: &str = "RIPHT_TERMINAL_FIXTURE_MODE";
 
 static_assertions::assert_not_impl_any!(TerminalInput: Send, Sync);
+static_assertions::assert_impl_all!(TerminalInputWaker: Clone, Send, Sync);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ModeSnapshot {
@@ -685,19 +686,24 @@ fn events() -> io::Result<()> {
         }
 
         match input
-            .read(Duration::from_millis(10))
+            .wait(Some(Instant::now() + Duration::from_millis(10)))
             .map_err(io::Error::other)?
         {
-            Some(TerminalEvent::Key(event)) if is_end_of_input(event) => return Ok(()),
-            Some(TerminalEvent::Key(event)) => {
+            TerminalInputWait::Event(TerminalEvent::Key(event)) if is_end_of_input(event) => {
+                return Ok(());
+            }
+            TerminalInputWait::Event(TerminalEvent::Key(event)) => {
                 println!("KEY {}", key_name(event));
                 io::stdout().flush()?;
             }
-            Some(TerminalEvent::Resize(size)) => {
+            TerminalInputWait::Event(TerminalEvent::Resize(size)) => {
                 println!("RESIZE {}", size_string(size));
                 io::stdout().flush()?;
             }
-            Some(_) | None => {}
+            TerminalInputWait::Event(_)
+            | TerminalInputWait::Woken
+            | TerminalInputWait::Deadline => {}
+            _ => {}
         }
     }
 }
@@ -818,9 +824,9 @@ fn suspend() -> io::Result<()> {
 
         if matches!(
             input
-                .read(Duration::from_millis(10))
+                .wait(Some(Instant::now() + Duration::from_millis(10)))
                 .map_err(io::Error::other)?,
-            Some(TerminalEvent::Key(event)) if is_end_of_input(event)
+            TerminalInputWait::Event(TerminalEvent::Key(event)) if is_end_of_input(event)
         ) {
             return Ok(());
         }

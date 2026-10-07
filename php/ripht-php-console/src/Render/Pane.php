@@ -12,7 +12,8 @@ final readonly class Pane
     public function __construct(
         public Size $size,
         public Element $element,
-    ) {}
+    ) {
+    }
 
     /** A pane taking a share of the room left after the fixed panes. */
     public static function grow(int $share, Element $element): self

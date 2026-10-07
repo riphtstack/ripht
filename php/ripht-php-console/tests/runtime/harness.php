@@ -124,12 +124,10 @@ function runtime_case(string $ripht, string $script, string $case, bool $pty, st
         }
     }
 
-    // Both streams at end-of-file before a status poll saw the exit: the child's end closed as it
-    // exited, so that is when it ended.
+    /** Both streams close when the child exits, even when the status poll has not reported it yet. */
     $exitedAt ??= $timedOut ? null : microtime(true);
 
-    // The child has exited but its last bytes can still be in flight through script(1) and the pipe:
-    // drain every stream to end-of-file (bounded) before deciding what the case printed.
+    /* The child's final bytes can remain in flight through script(1), so drain them before judging. */
     if (!$timedOut) {
         foreach ($streams as $fd => $stream) {
             stream_set_blocking($stream, true);

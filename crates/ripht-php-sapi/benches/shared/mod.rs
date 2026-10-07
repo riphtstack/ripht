@@ -2,6 +2,7 @@
 
 pub mod backend;
 pub mod env;
+#[cfg(unix)]
 pub mod fpm;
 pub mod frankenphp;
 pub mod pool;
@@ -14,6 +15,7 @@ pub use env::{
     fpm_bin, frankenphp_bin, scripts_dir, should_run_fpm_sapi,
     should_run_frankenphp_sapi, should_run_ripht_sapi, workers_from_env,
 };
+#[cfg(unix)]
 pub use fpm::FpmBackend;
 pub use frankenphp::FrankenPhpBackend;
 pub use pool::{Pool, PooledBackend};

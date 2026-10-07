@@ -20,3 +20,5 @@ serde_json.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["process", "rt", "signal", "time"] }
+sha2.workspace = true
+zip.workspace = true

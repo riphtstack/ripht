@@ -15,14 +15,8 @@ use std::path::{Path, PathBuf};
 /// of these per process, so the value has one per process too.
 const MIRRORS: &str = "mirrors";
 
-/// The phrase on a static the process-facts row gives an owner.
-const PROCESS_FACTS: &str = "moves with the process-facts row";
-
-/// The phrase on a static the host-counters row gives an owner.
-const HOST_COUNTERS: &str = "moves with the host-counters row";
-
 /// `(file, static or type, a phrase its comment must carry)`.
-const KEPT: [(&str, &str, &str); 50] = [
+const KEPT: [(&str, &str, &str); 33] = [
     // The engine: PHP keeps one engine per process.
     ("ripht-php-sapi/src/sapi/mod.rs", "PHP_INIT_RESULT", MIRRORS),
     ("ripht-php-sapi/src/sapi/mod.rs", "SAPI_CONFIG", MIRRORS),
@@ -69,7 +63,11 @@ const KEPT: [(&str, &str, &str); 50] = [
         MIRRORS,
     ),
     ("ripht/src/extension/floor/signals.rs", "STATE", MIRRORS),
-    ("ripht/src/extension/floor/signals.rs", "OBSERVED", MIRRORS),
+    (
+        "ripht/src/extension/floor/signals.rs",
+        "OBSERVATION",
+        MIRRORS,
+    ),
     ("ripht/src/extension/floor/signals.rs", "WATCHING", MIRRORS),
     ("ripht/src/extension/floor/children.rs", "TABLE", MIRRORS),
     (
@@ -128,93 +126,6 @@ const KEPT: [(&str, &str, &str); 50] = [
     ),
     // A leak's index: the leaked copies live for the process, so their index does.
     ("ripht-console/src/session.rs", "GLYPHS", "process-lifetime"),
-    // Process facts, which get an owner in their own row.
-    (
-        "ripht/src/extension/floor/signals.rs",
-        "SUBSCRIBERS",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht/src/extension/floor/signals.rs",
-        "NEXT_SUBSCRIBER",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht/src/extension/floor/mac.rs",
-        "INSTALLED",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht/src/extension/floor/fork.rs",
-        "ENTRY_WIRED",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht/src/extension/floor/fork.rs",
-        "FORK_BOOT",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht/src/extension/floor/fork.rs",
-        "FORK_INI",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht/src/extension/floor/protocol.rs",
-        "BASE",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht-build/src/spc_prefix.rs",
-        "PREFIX_PATH_SEQUENCE",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht-build/src/publication.rs",
-        "UNIQUE_PATH_COUNTER",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht-build/src/provider_bootstrap.rs",
-        "CACHE_ENTRY_GENERATION",
-        PROCESS_FACTS,
-    ),
-    (
-        "ripht-build/src/application_bundle/stage.rs",
-        "STAGE_COUNTER",
-        PROCESS_FACTS,
-    ),
-    // The host's counters and capability layer, which get an owner in their own row.
-    (
-        "ripht-host/src/status.rs",
-        "NEXT_HOST_SEQUENCE",
-        HOST_COUNTERS,
-    ),
-    (
-        "ripht-host/src/process/events.rs",
-        "NEXT_WAITER_ID",
-        HOST_COUNTERS,
-    ),
-    (
-        "ripht-host/src/process/capabilities.rs",
-        "NEXT_ID",
-        HOST_COUNTERS,
-    ),
-    (
-        "ripht-host/src/process/capabilities.rs",
-        "SENDERS",
-        HOST_COUNTERS,
-    ),
-    (
-        "ripht-host/src/process/capabilities.rs",
-        "THREAD",
-        HOST_COUNTERS,
-    ),
-    (
-        "ripht-host/src/process/capabilities.rs",
-        "STATE",
-        HOST_COUNTERS,
-    ),
 ];
 
 /// Rows of an immutable table PHP points into. Each may carry `unsafe impl Sync` (and
@@ -314,6 +225,8 @@ fn found(source: &str) -> Vec<Found> {
     let mut open: Option<(Block, usize, i32)> = None;
 
     for (index, line) in lines.iter().enumerate() {
+        let mut inline_test = false;
+
         if open.is_none() {
             let trimmed = line.trim();
 
@@ -324,8 +237,12 @@ fn found(source: &str) -> Vec<Found> {
                 && trimmed.ends_with('{')
             {
                 open = Some((Block::Extern, index, 0));
-            } else if is_test_attribute(trimmed) && !trimmed.ends_with(';') {
-                open = Some((Block::Test, index, 0));
+            } else if is_test_attribute(trimmed) {
+                inline_test = !strip_attributes(trimmed).is_empty();
+
+                if !inline_test && !trimmed.ends_with(';') {
+                    open = Some((Block::Test, index, 0));
+                }
             }
         }
 
@@ -335,9 +252,10 @@ fn found(source: &str) -> Vec<Found> {
 
         let block = open.map(|(block, at, _)| (block, at));
 
-        match block.map(|(block, _)| block) {
-            Some(Block::Extern | Block::Test) => {}
-            _ => {
+        match (inline_test, block.map(|(block, _)| block)) {
+            (true, _) => {}
+            (_, Some(Block::Extern | Block::Test)) => {}
+            (false, _) => {
                 if let Some((name, rest)) = declared(line) {
                     let local = block.map(|(_, at)| at);
                     let text = std::iter::once(rest)
@@ -385,9 +303,42 @@ fn found(source: &str) -> Vec<Found> {
 }
 
 fn is_test_attribute(line: &str) -> bool {
-    line.starts_with("#[cfg(test)]")
-        || line.starts_with("#[cfg(all(test")
-        || line.starts_with("#[cfg(any(test")
+    line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test")
+}
+
+/// Removes complete attributes that precede an item on the same line.
+fn strip_attributes(mut line: &str) -> &str {
+    loop {
+        let trimmed = line.trim_start();
+
+        if !trimmed.starts_with("#[") {
+            return trimmed;
+        }
+
+        let mut depth = 0_u32;
+        let mut end = None;
+
+        for (index, character) in trimmed.char_indices() {
+            match character {
+                '[' => depth += 1,
+                ']' => {
+                    depth = depth.saturating_sub(1);
+
+                    if depth == 0 {
+                        end = Some(index + character.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let Some(end) = end else {
+            return trimmed;
+        };
+
+        line = &trimmed[end..];
+    }
 }
 
 /// The type in `text`, up to the first `=` or `;` outside brackets.
@@ -425,7 +376,7 @@ fn braces(line: &str) -> i32 {
 
 /// `static NAME: …` (any visibility, `mut` or not): the name and the text after the colon.
 fn declared(line: &str) -> Option<(String, &str)> {
-    let mut rest = line.trim_start();
+    let mut rest = strip_attributes(line);
 
     if rest.starts_with("//") {
         return None;
@@ -452,7 +403,7 @@ fn declared(line: &str) -> Option<(String, &str)> {
 
 /// `unsafe impl Send for T` or `unsafe impl Sync for T`: the type's name.
 fn unsafe_impl(line: &str) -> Option<String> {
-    let rest = line.trim_start().strip_prefix("unsafe impl")?;
+    let rest = strip_attributes(line).strip_prefix("unsafe impl")?;
     let rest = rest.trim_start();
     let rest = rest
         .strip_prefix("Send for ")
@@ -584,6 +535,9 @@ static COUNTER: Counter = Counter::new();
 static POINTER: *const u8 = std::ptr::null();
 static CACHE: LazyLock<Mutex<HashMap<String, u8>>> =
     LazyLock::new(Mutex::default);
+#[allow(dead_code)] static ATTRIBUTED: Mutex<()> = Mutex::new(());
+#[cfg(any(test, windows))] static MIXED_CFG: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)] static INLINE_TEST_ONLY: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static SEEN: u8 = 0;
 }
@@ -614,10 +568,27 @@ fn a_plain_static_or_table_passes_and_state_is_refused() {
     assert_eq!(
         refused,
         [
-            "NEXT", "BYTES", "PROBE", "COUNTER", "POINTER", "CACHE", "SEEN", "Holder", "INSIDE",
+            "NEXT",
+            "BYTES",
+            "PROBE",
+            "COUNTER",
+            "POINTER",
+            "CACHE",
+            "ATTRIBUTED",
+            "MIXED_CFG",
+            "SEEN",
+            "Holder",
+            "INSIDE",
             "AFTER"
         ]
     );
+}
+
+#[test]
+fn only_a_configuration_that_requires_test_is_skipped() {
+    assert!(is_test_attribute("#[cfg(test)]"));
+    assert!(is_test_attribute("#[cfg(all(test, unix))]"));
+    assert!(!is_test_attribute("#[cfg(any(test, windows))]"));
 }
 
 #[test]

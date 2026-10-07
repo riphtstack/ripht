@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * Every prompt that reads Ctrl-C interrupts its scope, and an uncaught interrupt ends the process quietly
  * with status 130. Run with a prompt name, this file opens that prompt in a capture session and presses
  * Ctrl-C. Run with none, it runs itself once per prompt and reports each child's status and output.
@@ -53,6 +53,10 @@ if (is_string($name)) {
 $children = [];
 foreach (array_keys($prompts) as $prompt) {
     $process = proc_open([__DIR__ . '/../../../bin/ripht', 'run', __FILE__, $prompt], [0 => ['file', '/dev/null', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+    if (!is_resource($process)) {
+        $children[$prompt] = ['status' => -1, 'output' => 'failed to start child'];
+        continue;
+    }
     $output = stream_get_contents($pipes[1]) . stream_get_contents($pipes[2]);
     fclose($pipes[1]);
     fclose($pipes[2]);

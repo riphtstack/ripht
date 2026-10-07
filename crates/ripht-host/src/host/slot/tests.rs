@@ -63,7 +63,7 @@ async fn closed_event_channel_returns_live_child_after_cleanup_failure() {
         .send(SlotCommand::Stop {
             operation: OperationId(1),
             expected: identity,
-            grace: Duration::ZERO,
+            deadline: tokio::sync::watch::channel(tokio::time::Instant::now()).1,
             exit: WorkerExit::Crash,
         })
         .await

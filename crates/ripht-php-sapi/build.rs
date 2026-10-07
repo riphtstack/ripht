@@ -106,6 +106,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed={TRACER_TEST_HOOKS_FEATURE_ENV}");
     println!("cargo:rerun-if-env-changed={REQUIRE_BINDGEN_ENV}");
     println!("cargo:rustc-check-cfg=cfg(bindgen_available)");
+    println!("cargo:rustc-check-cfg=cfg(php_linked)");
     println!("cargo:rustc-check-cfg=cfg(php_8_6)");
 
     let link_owner = StaticPhpLinkOwner::from_consumer_feature(
@@ -121,6 +122,8 @@ fn main() {
         println!("cargo:warning=Building docs - skipping PHP linking");
         return;
     }
+
+    println!("cargo:rustc-cfg=php_linked");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

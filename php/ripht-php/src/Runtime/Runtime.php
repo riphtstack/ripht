@@ -27,7 +27,9 @@ use Ripht\Unwind;
  * root. A caller of `run()` can still catch it; every other cause leaves `run()` as before.
  *
  * `idle` installs the scheduler idle notification ({@see Idle}): its callback runs on the
- * loop once per idle period that lasts at least its threshold.
+ * loop once per idle period that lasts at least its threshold. If an absolute idle due
+ * point exceeds the integer clock, the run cancels, drains, and reaps the root tree before
+ * throwing {@see ClockRefused}.
  *
  * `heldClockLimit` bounds, in real seconds, how long a duplex that holds the deterministic
  * clock explicitly ({@see \Ripht\Duplex::holdTime}) may keep the loop waiting without input;
@@ -146,8 +148,14 @@ final class Runtime implements RuntimeContract
                 $this->await($scope, $root);
             } catch (\Throwable $error) {
                 $thrown = $error;
-                $root->cancel();
+                $error instanceof CancelSignal
+                    ? $root->cancelWith($error->cause)
+                    : $root->cancel();
                 $this->await($scope, $root);
+            } finally {
+                if ($current !== null) {
+                    $scheduler->unbindContext($current);
+                }
             }
         }, null);
         $scheduler->enqueue($fiber);
@@ -155,8 +163,16 @@ final class Runtime implements RuntimeContract
             $scheduler->onIdle($this->idle->afterNs, $this->idle->callback);
         }
         $this->watchSignals($scheduler, $root);
+        $schedulerFailure = null;
         try {
-            $scheduler->run();
+            try {
+                $scheduler->run();
+            } catch (ClockRefused $error) {
+                $schedulerFailure = $error;
+                $scheduler->disableIdle();
+                $root->cancel();
+                $scheduler->run();
+            }
         } finally {
             $scheduler->unwatchSignals();
         }
@@ -167,7 +183,11 @@ final class Runtime implements RuntimeContract
          * of their own. Runs after the loop so a scope's teardown sees its subtree done.
          */
         $root->reapAsRoot();
+        $scheduler->releaseRoot();
 
+        if ($schedulerFailure !== null) {
+            throw $schedulerFailure;
+        }
         if ($thrown !== null) {
             if ($thrown instanceof CancelSignal) {
                 self::exitQuietlyIfUncaught($thrown);

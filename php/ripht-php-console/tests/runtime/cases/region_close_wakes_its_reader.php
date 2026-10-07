@@ -2,12 +2,13 @@
 
 declare(strict_types=1);
 
-/** A fiber parked on a region's events wakes with ChannelClosed when another fiber closes the region. */
+/* A fiber parked on a region's events wakes with ChannelClosed when another fiber closes the region. */
 
 require __DIR__ . '/../../../vendor/autoload.php';
 
 use Ripht\Channel\ChannelClosed;
 use Ripht\Console\Contract\Console;
+use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Session\DuplexConsole;
 use Ripht\Console\Session\SessionMode;
 use Ripht\Contract\Context;
@@ -15,9 +16,9 @@ use Ripht\Runtime\Runtime;
 use Ripht\Time;
 
 new Runtime()->run(static function (Context $c): void {
-    $woke = DuplexConsole::session($c, SessionMode::Inline, null, static function (Context $ctx, Console $console): string {
+    $result = DuplexConsole::session($c, SessionMode::Inline, null, static function (Context $ctx, Console $console): array {
         if (!$console instanceof DuplexConsole) {
-            return 'no-session';
+            return ['woke' => 'no-session', 'brand_closed' => false];
         }
         $region = $console->region();
 
@@ -40,7 +41,18 @@ new Runtime()->run(static function (Context $c): void {
             },
         ]);
 
-        return (string) $outcomes[0]->value();
+        $outcome = $outcomes[0]->value();
+        $brandClosed = false;
+        try {
+            $region->brand();
+        } catch (ConsoleFault) {
+            $brandClosed = true;
+        }
+
+        return [
+            'woke' => is_string($outcome) ? $outcome : 'invalid-outcome',
+            'brand_closed' => $brandClosed,
+        ];
     });
-    echo 'RESULT:' . json_encode(['woke' => $woke]) . "\n";
+    echo 'RESULT:' . json_encode($result) . "\n";
 });

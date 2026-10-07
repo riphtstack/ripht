@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * Panes side by side (a row) or stacked (a column). The engine sizes each pane to the terminal and
@@ -16,6 +18,8 @@ use Ripht\Console\Contract\Element;
  */
 final class Layout implements Element
 {
+    private const int MAX_GAP = 1000;
+
     public ElementKind $kind { get => ElementKind::Layout; }
 
     /** @param list<Pane> $panes */
@@ -23,7 +27,12 @@ final class Layout implements Element
         public readonly Direction $direction,
         public readonly array $panes,
         public readonly int $gap = 0,
-    ) {}
+    ) {
+        Validation::instances('panes', $panes, Pane::class);
+        if ($gap < 0 || $gap > self::MAX_GAP) {
+            throw InvalidArgument::value('gap', 'must be between 0 and ' . self::MAX_GAP);
+        }
+    }
 
     /**
      * Panes side by side, `$gap` columns apart.

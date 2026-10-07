@@ -14,5 +14,6 @@ final readonly class BadFrame implements Inbound
 {
     public function __construct(
         public string $reason,
-    ) {}
+    ) {
+    }
 }

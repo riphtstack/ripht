@@ -18,10 +18,12 @@ declare(strict_types=1);
 require __DIR__ . '/../vendor/autoload.php';
 
 use Ripht\Contract\Context;
+use Ripht\Contract\Completion;
 use Ripht\Outcome\Cancelled;
 use Ripht\Outcome\CancelCause;
 use Ripht\Outcome\Completed;
 use Ripht\Runtime\CancelSignal;
+use Ripht\Runtime\Context as RuntimeContext;
 use Ripht\Runtime\Runtime;
 use Ripht\Time;
 use Ripht\Unwind;
@@ -80,6 +82,108 @@ $assert(
     'cancel_passes_catch_exception: the parked work settled Cancelled(Deadline)',
 );
 $assert($swallowed === [], 'cancel_passes_catch_exception: the catch (\\Exception) block never ran');
+
+/** 4) The public context contract reports the effective cause at the reading scope. */
+$causes = Runtime::deterministic()->run(static function (Context $c): array {
+    $parent = $c->child();
+    $child = $parent->child();
+    $deadline = $c->withDeadline(0.01);
+    $before = $child->effectiveCancelCause();
+
+    $parent->cancel();
+    Time::sleep(0.02);
+
+    return [
+        $before,
+        $parent->effectiveCancelCause(),
+        $child->effectiveCancelCause(),
+        $deadline->effectiveCancelCause(),
+    ];
+});
+$assert(
+    $causes === [null, CancelCause::Explicit, CancelCause::ParentCancel, CancelCause::Deadline],
+    'effective_cancel_cause: null, explicit, inherited, and deadline causes are public',
+);
+
+/** 5) A direct cancel keeps its cause when that context's later deadline elapses. */
+$precedence = Runtime::deterministic()->run(static function (Context $c): array {
+    $explicit = $c->withDeadline(0.01);
+    $interrupt = $c->withDeadline(0.01);
+    /** @var RuntimeContext $sibling */
+    $sibling = $c->withDeadline(0.01);
+
+    $explicit->cancel();
+    $interrupt->interrupt();
+    $sibling->cancelWith(CancelCause::SiblingFault);
+    Time::sleep(0.02);
+
+    return [
+        $explicit->effectiveCancelCause(),
+        $interrupt->effectiveCancelCause(),
+        $sibling->effectiveCancelCause(),
+    ];
+});
+$assert(
+    $precedence === [CancelCause::Explicit, CancelCause::Interrupt, CancelCause::SiblingFault],
+    'effective_cancel_cause: a direct cause outranks the same context deadline',
+);
+
+/** 6) An already elapsed own deadline outranks a later explicit cancel. */
+$deadlineFirst = Runtime::deterministic()->run(static function (Context $c): CancelCause {
+    $deadline = $c->withDeadline(0.01);
+
+    Time::sleep(0.02);
+    $deadline->cancel();
+
+    return $deadline->effectiveCancelCause() ?? CancelCause::Explicit;
+});
+$assert(
+    $deadlineFirst === CancelCause::Deadline,
+    'effective_cancel_cause: an elapsed deadline survives a later explicit cancel',
+);
+
+/** 7) Framed and root reap hooks see the cancellation that caused the unwind. */
+$reaped = [];
+Runtime::deterministic()->run(static function (Context $c) use (&$reaped): void {
+    $deadline = $c->withDeadline(0.01);
+    $deadline->parallel([
+        static function (Context $child) use (&$reaped): void {
+            $child->onReap(static function (Completion $completion) use ($child, &$reaped): void {
+                assert($completion instanceof Cancelled);
+                $reaped['deadline'] = [$completion->cause, $child->effectiveCancelCause()];
+            });
+            Time::sleep(1.0);
+        },
+    ]);
+});
+
+foreach ([CancelCause::Interrupt, CancelCause::Terminate] as $cause) {
+    try {
+        Runtime::deterministic()->run(static function (Context $c) use ($cause, &$reaped): void {
+            $c->onReap(static function (Completion $completion) use ($c, $cause, &$reaped): void {
+                assert($completion instanceof Cancelled);
+                $reaped[strtolower($cause->name)] = [$completion->cause, $c->effectiveCancelCause()];
+            });
+            /** @var RuntimeContext $c */
+            $c->cancelWith($cause);
+            $c->checkpoint();
+        });
+    } catch (CancelSignal $signal) {
+        $assert($signal->cause === $cause, "root_reap_cause: {$cause->name} leaves run unchanged");
+    }
+}
+$assert(
+    $reaped === [
+        'deadline' => [CancelCause::Deadline, CancelCause::Deadline],
+        'interrupt' => [CancelCause::Interrupt, CancelCause::Interrupt],
+        'terminate' => [CancelCause::Terminate, CancelCause::Terminate],
+    ],
+    'root_reap_cause: Deadline, Interrupt, and Terminate survive framed/root teardown: '
+        . json_encode(array_map(
+            static fn (array $pair): array => array_map(static fn (CancelCause $cause): string => $cause->name, $pair),
+            $reaped,
+        )),
+);
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

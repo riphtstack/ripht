@@ -10,8 +10,8 @@
 use serde_json::{Map, Value};
 
 use crate::element::{
-    Align, Column, Direction, Element, Level, Role, RuleStatus, Size, StatusEmphasis, Text, Tone,
-    TreeNode,
+    Align, Column, Direction, Element, Level, MAX_GAP, MAX_LAYOUT_DEPTH, MAX_TREE_DEPTH, Role,
+    RuleStatus, Size, StatusEmphasis, Text, Tone, TreeNode, layout_depth_error,
 };
 
 /// The wire envelope version this decoder accepts, matching PHP `Wire::VERSION`.
@@ -41,11 +41,12 @@ pub fn decode(value: Value) -> Result<Vec<Element>, String> {
     };
     finish(envelope)?;
 
-    elements.into_iter().map(element).collect()
+    elements
+        .into_iter()
+        .map(element)
+        .map(|decoded| decoded.map(Element::flattened))
+        .collect()
 }
-
-/// How deep layouts may nest inside one another before the wire is refused.
-const MAX_LAYOUT_DEPTH: usize = 16;
 
 /// One top-level element.
 fn element(value: Value) -> Result<Element, String> {
@@ -149,13 +150,11 @@ fn element_at(value: Value, depth: usize) -> Result<Element, String> {
         },
         "layout" => {
             if depth >= MAX_LAYOUT_DEPTH {
-                return Err(format!(
-                    "render layouts nest deeper than {MAX_LAYOUT_DEPTH}"
-                ));
+                return Err(layout_depth_error());
             }
             Element::Layout {
                 direction: direction(take(&mut fields, "direction")?)?,
-                gap: count(take(&mut fields, "gap")?, "gap")?,
+                gap: bounded_count(take(&mut fields, "gap")?, "gap", MAX_GAP)?,
                 children: layout_children(take(&mut fields, "children")?, depth + 1)?,
             }
         }
@@ -316,7 +315,7 @@ fn tree_nodes(value: Value) -> Result<Vec<TreeNode>, String> {
             };
             let node = TreeNode {
                 label: string(take(&mut fields, "label")?, "label")?,
-                depth: count(take(&mut fields, "depth")?, "depth")?,
+                depth: bounded_count(take(&mut fields, "depth")?, "tree depth", MAX_TREE_DEPTH)?,
                 expandable: boolean(take(&mut fields, "expandable")?, "expandable")?,
                 expanded: boolean(take(&mut fields, "expanded")?, "expanded")?,
             };
@@ -324,6 +323,15 @@ fn tree_nodes(value: Value) -> Result<Vec<TreeNode>, String> {
             Ok(node)
         })
         .collect()
+}
+
+fn bounded_count(value: Value, field: &str, maximum: usize) -> Result<usize, String> {
+    let value = count(value, field)?;
+    if value <= maximum {
+        Ok(value)
+    } else {
+        Err(format!("render {field} must be at most {maximum}"))
+    }
 }
 
 fn rule_status(value: Option<Value>) -> Result<Option<RuleStatus>, String> {
@@ -602,6 +610,51 @@ mod tests {
             }
         ));
         assert_eq!(children[1].0, Size::Grow(3));
+    }
+
+    #[test]
+    fn accepts_resource_limits_and_refuses_one_over() {
+        let layout = |gap| {
+            format!(
+                r#"{{"v":3,"elements":[{{"kind":"layout","direction":"row","gap":{gap},"children":[]}}]}}"#
+            )
+        };
+        assert!(decode_str(&layout(MAX_GAP)).is_ok());
+        assert_eq!(
+            decode_str(&layout(MAX_GAP + 1)).unwrap_err(),
+            format!("render gap must be at most {MAX_GAP}")
+        );
+
+        let tree = |depth| {
+            format!(
+                r#"{{"v":3,"elements":[{{"kind":"tree","nodes":[{{"label":"n","depth":{depth},"expandable":false,"expanded":false}}],"cursor":0}}]}}"#
+            )
+        };
+        assert!(decode_str(&tree(MAX_TREE_DEPTH)).is_ok());
+        assert_eq!(
+            decode_str(&tree(MAX_TREE_DEPTH + 1)).unwrap_err(),
+            format!("render tree depth must be at most {MAX_TREE_DEPTH}")
+        );
+    }
+
+    #[test]
+    fn decoded_elements_are_normalized_once_before_the_caller_stores_them() {
+        let elements = decode_str(
+            r#"{"v":3,"elements":[{"kind":"layout","direction":"column","gap":0,"children":[{"size":{"fit":true},"element":{"kind":"line","text":{"text":"first\nsecond","muted":false}}},{"size":{"fit":true},"element":{"kind":"spinner","message":"spin\tning"}}]}]}"#,
+        )
+        .unwrap();
+        let Element::Layout { children, .. } = &elements[0] else {
+            panic!("{elements:?}");
+        };
+        let Element::Line { text } = &children[0].1 else {
+            panic!("{children:?}");
+        };
+        let Element::Spinner { message, .. } = &children[1].1 else {
+            panic!("{children:?}");
+        };
+
+        assert_eq!(text.text, "first second");
+        assert_eq!(message, "spin ning");
     }
 
     #[test]

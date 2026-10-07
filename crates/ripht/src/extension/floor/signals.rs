@@ -2,24 +2,27 @@
 //!
 //! [`observe`] installs one `sigaction` handler for both signals and starts the
 //! `ripht-signals` watcher thread. The handler does the least a handler can: it
-//! records the first signal and writes one byte to a self-pipe. Everything else
+//! records the first signal and writes one delivery byte to a self-pipe. Everything else
 //! happens on the watcher, which never waits on the thread running PHP.
 //!
 //! ```text
 //! kill -> on_signal -> self-pipe -> watcher
 //!         watcher, first signal, a "signals" subscriber   frame it, start the stop bound
 //!         watcher, first signal, no subscriber            forced exit
+//!         watcher, final stop-window tail                 release floor handles
 //!         watcher, second signal or the bound expired     forced exit
 //! main  -> SignalWatch::settle                            the signal, if one arrived
 //!       -> EngineProcess drop -> exit_by_signal           cooperative exit
 //! ```
 //!
-//! The forced exit closes every reactor handle (giving up on a busy reactor lock
-//! after [`RESET_WAIT`]), joins duplex handlers for [`HANDLER_JOIN`], restores the
-//! standard descriptors' flags, writes one line to stderr, and re-raises the
-//! signal with its default action. It never runs `exit`: atexit handlers and
-//! static destructors would run while PHP is still executing on the main thread.
-//! PHP shutdown functions, destructors, and output buffers do not run on this path.
+//! One-budget observation reserves the last [`ONE_BUDGET_CLEANUP`] of the same
+//! absolute stop window to release floor handles and let handler threads restore
+//! resources; it adds no grace after the deadline. The forced exit then makes one
+//! non-blocking release attempt, restores the standard descriptors' flags, writes
+//! one line to stderr, and re-raises the signal with its default action. It never
+//! runs `exit`: atexit handlers and static destructors would run while PHP is still
+//! executing on the main thread. PHP shutdown functions, destructors, and output
+//! buffers do not run on this path.
 //!
 //! The signal mask is never changed and no signal is ignored, so a process the
 //! script starts with `exec` or `proc_open` receives both signals with their
@@ -36,37 +39,49 @@
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use libc::c_int;
 use ripht_host::process::events::ObservedSignal;
 
-use super::Floor;
 use super::duplex::DuplexEndpoints;
 use super::endpoint::DuplexSocket;
 use super::protocol::signal_name;
 use super::reactor::Reactor;
 use super::sys;
+use super::{Floor, SignalShutdown, SignalStop};
 use crate::extension::descriptor::{
     Capability, ExtensionDescriptor, ExtensionName, ExtensionVersion,
 };
 use crate::extension::error::ExtensionError;
 use crate::extension::set::{EngineExtension, ExtensionRegistry};
 
-/// How long the forced exit tries for the reactor lock before it moves on.
-const RESET_WAIT: Duration = Duration::from_millis(100);
-
-/// How long the forced exit waits for duplex handlers.
-const HANDLER_JOIN: Duration = Duration::from_millis(500);
-
 /// How long the forced exit sleeps between reactor lock attempts.
 const RESET_RETRY: Duration = Duration::from_millis(2);
 
+/// The tail of the one-budget stop window reserved for releasing floor handles
+/// and letting their handler threads restore process resources. This replaces
+/// the old grace that ran after the stop bound; the force deadline does not move.
+const ONE_BUDGET_CLEANUP: Duration = Duration::from_millis(600);
+
+/// How much of [`ONE_BUDGET_CLEANUP`] may be spent acquiring the reactor lock.
+const ONE_BUDGET_RESET_WAIT: Duration = Duration::from_millis(100);
+
 /// The duplex endpoint name PHP opens to receive signal frames.
 const ENDPOINT: &str = "signals";
+
+/// A watcher-control byte; signal-delivery bytes are nonzero.
+const DEADLINE_CHANGED: u8 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum SignalDelivery {
+    First = 1,
+    Repeated = 2,
+}
 
 /// What the forced exit releases: the floor's reactor and duplex endpoints, when
 /// the process has a floor. The watcher thread owns them for the process's life.
@@ -89,24 +104,44 @@ static PIPE_WRITE: AtomicI32 = AtomicI32::new(-1);
 /// It mirrors the process's one signal disposition.
 static STATE: AtomicU8 = AtomicU8::new(State::Idle as u8);
 
-/// Set once [`observe`] ran, so a second call is refused.
+/// Whether [`observe`] is idle, installing, or installed. Installation owns every
+/// fallible resource until it commits, so an error returns this to idle.
 /// It mirrors the process's one signal disposition.
-static OBSERVED: AtomicBool = AtomicBool::new(false);
+static OBSERVATION: AtomicU8 = AtomicU8::new(Observation::Idle as u8);
 
 /// Whether a watcher thread is reading the self-pipe.
 /// It mirrors the process's one signal disposition.
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
-/// The write side of every open `"signals"` subscription.
-/// It moves with the process-facts row.
-static SUBSCRIBERS: Mutex<Vec<Subscriber>> = Mutex::new(Vec::new());
-
-/// Numbers subscriptions; it moves with the process-facts row.
-static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
-
+#[derive(Debug)]
 struct Subscriber {
-    id: u64,
     stream: UnixStream,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SignalSubscribers {
+    entries: Mutex<Vec<Subscriber>>,
+}
+
+impl SignalSubscribers {
+    fn lock(&self) -> MutexGuard<'_, Vec<Subscriber>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn serve(&self, socket: DuplexSocket) {
+        if !watcher_is_live() || !(handler_is_ours(libc::SIGINT) || handler_is_ours(libc::SIGTERM))
+        {
+            return;
+        }
+
+        let Ok(stream) = socket.into_std() else {
+            return;
+        };
+        let Ok(writer) = stream.try_clone() else {
+            return;
+        };
+        serve_registered(self, &stream, writer);
+    }
 }
 
 /// Where the watcher stands. Stored in [`STATE`] as its `u8` discriminant.
@@ -119,8 +154,76 @@ enum State {
     Signalled = 1,
     /// The run ended and main took the exit.
     Settled = 2,
+    /// Admitted work ended and the separate cleanup deadline is running.
+    Cleaning = 3,
     /// The forced exit is running.
-    Forcing = 3,
+    Forcing = 4,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Observation {
+    Idle = 0,
+    Installing = 1,
+    Observed = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetupStep {
+    Pipe,
+    Interrupt,
+    Terminate,
+    Watcher,
+}
+
+struct SignalSetup {
+    write: Option<OwnedFd>,
+    installed: Vec<(c_int, libc::sigaction)>,
+    committed: bool,
+}
+
+impl SignalSetup {
+    fn new(write: OwnedFd) -> Self {
+        Self {
+            write: Some(write),
+            installed: Vec::with_capacity(2),
+            committed: false,
+        }
+    }
+
+    fn install(&mut self, signo: c_int) -> io::Result<()> {
+        let prior = install_handler(signo)?;
+        self.installed.push((signo, prior));
+
+        Ok(())
+    }
+
+    fn commit(mut self) {
+        let write = self.write.take().expect("signal setup owns its write end");
+
+        // The handler names this descriptor for the rest of the process.
+        std::mem::forget(write);
+        self.committed = true;
+    }
+}
+
+impl Drop for SignalSetup {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+
+        for (signo, prior) in self.installed.drain(..).rev() {
+            restore_handler(signo, &prior);
+        }
+
+        PIPE_WRITE.store(-1, Ordering::Release);
+        OWNER_PID.store(0, Ordering::Relaxed);
+        FIRST.store(0, Ordering::Release);
+        STATE.store(State::Idle as u8, Ordering::Release);
+        WATCHING.store(false, Ordering::Release);
+        OBSERVATION.store(Observation::Idle as u8, Ordering::Release);
+    }
 }
 
 impl State {
@@ -129,6 +232,7 @@ impl State {
             0 => Self::Idle,
             1 => Self::Signalled,
             2 => Self::Settled,
+            3 => Self::Cleaning,
             _ => Self::Forcing,
         }
     }
@@ -137,10 +241,14 @@ impl State {
 /// What reached the watcher.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Event {
-    /// A signal byte, and whether a subscriber was registered when it was read.
-    Signal { subscribed: bool },
-    /// The cooperative bound elapsed.
-    BoundExpired,
+    /// The first signal byte, and whether a subscriber was registered when it was read.
+    FirstSignal { subscribed: bool },
+    /// A signal delivered after the first one recorded by the handler.
+    RepeatedSignal,
+    /// The drain deadline elapsed and cleanup is available.
+    DrainExpired,
+    /// The only deadline, or the cleanup deadline, elapsed.
+    ForceExpired,
     /// A framed signal reached no subscriber.
     Undelivered,
 }
@@ -152,6 +260,8 @@ enum Action {
     Frame,
     /// Run the forced exit.
     Force,
+    /// Close floor work so cleanup can begin without ending the process.
+    BeginCleanup,
     Nothing,
 }
 
@@ -162,12 +272,16 @@ enum Action {
 /// not wait on a teardown that hangs.
 fn on_event(state: State, event: Event) -> (State, Action) {
     match (state, event) {
-        (State::Idle, Event::Signal { subscribed: true }) => (State::Signalled, Action::Frame),
-        (State::Idle, Event::Signal { subscribed: false })
-        | (State::Signalled | State::Settled, Event::Signal { .. })
-        | (State::Signalled, Event::BoundExpired | Event::Undelivered) => {
-            (State::Forcing, Action::Force)
-        }
+        (State::Idle, Event::FirstSignal { subscribed: true }) => (State::Signalled, Action::Frame),
+        (State::Idle, Event::FirstSignal { subscribed: false })
+        | (State::Signalled | State::Settled, Event::FirstSignal { .. })
+        | (
+            State::Idle | State::Signalled | State::Settled | State::Cleaning,
+            Event::RepeatedSignal,
+        )
+        | (State::Signalled | State::Cleaning, Event::ForceExpired)
+        | (State::Signalled, Event::Undelivered) => (State::Forcing, Action::Force),
+        (State::Signalled, Event::DrainExpired) => (State::Cleaning, Action::BeginCleanup),
         (_, _) => (state, Action::Nothing),
     }
 }
@@ -177,7 +291,78 @@ fn on_event(state: State, event: Event) -> (State, Action) {
 fn on_settle(state: State) -> State {
     match state {
         State::Forcing => State::Forcing,
-        State::Idle | State::Signalled | State::Settled => State::Settled,
+        State::Idle | State::Signalled | State::Settled | State::Cleaning => State::Settled,
+    }
+}
+
+/// Main's transition when admitted work ended and cleanup begins.
+fn on_cleanup(state: State) -> State {
+    match state {
+        State::Forcing => State::Forcing,
+        State::Idle | State::Signalled | State::Settled | State::Cleaning => State::Cleaning,
+    }
+}
+
+#[derive(Debug, Default)]
+struct WatchTiming {
+    drain: OnceLock<Instant>,
+    observed: OnceLock<SignalStop>,
+    force: Mutex<Option<Instant>>,
+}
+
+impl WatchTiming {
+    fn set_framed(&self, drain: Instant, force: Instant) {
+        let _ = self.drain.set(drain);
+        let mut current = self.force.lock().unwrap_or_else(PoisonError::into_inner);
+
+        *current = Some(current.map_or(force, |deadline| deadline.min(force)));
+    }
+
+    fn publish(&self, signal: ObservedSignal) {
+        if let Some(deadline) = self.drain.get().copied() {
+            let _ = self.observed.set(SignalStop { signal, deadline });
+        }
+    }
+
+    fn force_deadline(&self) -> Option<Instant> {
+        *self.force.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn shorten_force_deadline(&self, deadline: Instant) {
+        let mut force = self.force.lock().unwrap_or_else(PoisonError::into_inner);
+
+        *force = Some(force.map_or(deadline, |current| current.min(deadline)));
+    }
+}
+
+fn one_budget_cleanup_start(now: Instant, force: Instant, stop_bound: Duration) -> Instant {
+    force
+        .checked_sub(ONE_BUDGET_CLEANUP.min(stop_bound))
+        .unwrap_or(now)
+        .max(now)
+}
+
+fn cleanup_reset_deadline(
+    cleanup_bound: Option<Duration>,
+    force_deadline: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    match (cleanup_bound, force_deadline) {
+        (None, Some(force_deadline)) if force_deadline > now => Some(
+            now.checked_add(ONE_BUDGET_RESET_WAIT)
+                .map_or(force_deadline, |reset_deadline| {
+                    reset_deadline.min(force_deadline)
+                }),
+        ),
+        _ => None,
+    }
+}
+
+fn signal_delivery(byte: u8) -> Option<SignalDelivery> {
+    match byte {
+        byte if byte == SignalDelivery::First as u8 => Some(SignalDelivery::First),
+        byte if byte == SignalDelivery::Repeated as u8 => Some(SignalDelivery::Repeated),
+        _ => None,
     }
 }
 
@@ -260,8 +445,8 @@ fn errno_slot() -> *mut c_int {
 ///
 /// In a `pcntl_fork` child it restores the default action and re-raises, so the
 /// child ends as it would without Ripht and never feeds the parent's watcher.
-/// Otherwise it records the first signal and writes one byte, the signal number,
-/// to the self-pipe on every delivery, so a second signal reaches the watcher
+/// Otherwise it records the first signal and writes whether this is the first or
+/// a repeated delivery to the self-pipe, so a second signal reaches the watcher
 /// even while the first is being handled. A full pipe drops the byte; the pipe
 /// holds far more deliveries than the watcher ever needs.
 extern "C" fn on_signal(signo: c_int) {
@@ -279,11 +464,18 @@ extern "C" fn on_signal(signo: c_int) {
             libc::raise(signo);
         }
     } else {
-        let _ = FIRST.compare_exchange(0, signo, Ordering::AcqRel, Ordering::Relaxed);
+        let delivery = if FIRST
+            .compare_exchange(0, signo, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            SignalDelivery::First
+        } else {
+            SignalDelivery::Repeated
+        };
         let pipe = PIPE_WRITE.load(Ordering::Acquire);
 
         if pipe >= 0 {
-            let byte = u8::try_from(signo).unwrap_or(0);
+            let byte = delivery as u8;
 
             // SAFETY: `pipe` is the self-pipe's write end, open for the life of the
             // process; the source is one byte on this stack frame. A non-blocking
@@ -319,7 +511,7 @@ unsafe fn default_action(signo: c_int) {
     }
 }
 
-fn install_handler(signo: c_int) -> io::Result<()> {
+fn install_handler(signo: c_int) -> io::Result<libc::sigaction> {
     // SAFETY: an all-zero `sigaction` is a valid value to fill in.
     let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
     let handler: extern "C" fn(c_int) = on_signal;
@@ -332,13 +524,24 @@ fn install_handler(signo: c_int) -> io::Result<()> {
         libc::sigemptyset(&raw mut action.sa_mask);
     }
 
+    // SAFETY: an all-zero `sigaction` is a valid value for the kernel to fill.
+    let mut prior: libc::sigaction = unsafe { std::mem::zeroed() };
+
     // SAFETY: `action` names `on_signal`, an async-signal-safe `extern "C"`
-    // function with no panic path; the old-action pointer is null.
-    if unsafe { libc::sigaction(signo, &raw const action, std::ptr::null_mut()) } != 0 {
+    // function with no panic path; `prior` is a valid out pointer.
+    if unsafe { libc::sigaction(signo, &raw const action, &raw mut prior) } != 0 {
         return Err(io::Error::last_os_error());
     }
 
-    Ok(())
+    Ok(prior)
+}
+
+fn restore_handler(signo: c_int, prior: &libc::sigaction) {
+    // SAFETY: `prior` came from the successful `sigaction` that installed ours;
+    // restoring it changes only this process's disposition for `signo`.
+    unsafe {
+        libc::sigaction(signo, prior, std::ptr::null_mut());
+    }
 }
 
 /// Whether `signo`'s current handler is Ripht's.
@@ -412,43 +615,124 @@ pub(crate) enum ObserveError {
 /// Installs the handler for SIGINT and SIGTERM and starts the watcher, which
 /// gives PHP `stop_bound` to end its run after the first signal is framed.
 ///
-/// The self-pipe and the watcher exist before either handler is installed, so
-/// no delivery is ever written to a pipe nobody reads. The watcher holds `floor`'s
-/// reactor and duplex endpoints, which its forced exit releases.
+/// The self-pipe exists before either handler is installed. Both handlers are
+/// installed before the watcher starts, so a spawn failure can restore the prior
+/// dispositions and close the pipe without leaving a detached thread. A delivery
+/// in that short interval stays buffered until the watcher starts. The watcher
+/// holds `floor`'s reactor and duplex endpoints, which its forced exit releases.
 pub(crate) fn observe(
     stop_bound: Duration,
+    cleanup_bound: Option<Duration>,
     floor: Option<&Floor>,
+    subscribers: Arc<SignalSubscribers>,
 ) -> Result<SignalWatch, ObserveError> {
-    if OBSERVED.swap(true, Ordering::AcqRel) {
+    observe_at(stop_bound, cleanup_bound, floor, subscribers, None)
+}
+
+fn observe_at(
+    stop_bound: Duration,
+    cleanup_bound: Option<Duration>,
+    floor: Option<&Floor>,
+    subscribers: Arc<SignalSubscribers>,
+    fail_at: Option<SetupStep>,
+) -> Result<SignalWatch, ObserveError> {
+    if OBSERVATION
+        .compare_exchange(
+            Observation::Idle as u8,
+            Observation::Installing as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_err()
+    {
         return Err(ObserveError::AlreadyObserved);
     }
 
-    let (read, write) = self_pipe().map_err(ObserveError::Setup)?;
+    if fail_at == Some(SetupStep::Pipe) {
+        OBSERVATION.store(Observation::Idle as u8, Ordering::Release);
+
+        return Err(ObserveError::Setup(injected_setup_error(SetupStep::Pipe)));
+    }
+
+    let (read, write) = match self_pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => {
+            OBSERVATION.store(Observation::Idle as u8, Ordering::Release);
+
+            return Err(ObserveError::Setup(error));
+        }
+    };
+    let mut setup = SignalSetup::new(write);
 
     // SAFETY: `getpid` has no preconditions.
     OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
-    PIPE_WRITE.store(write.as_raw_fd(), Ordering::Release);
-    // The write end is referenced by the handler for the life of the process.
-    std::mem::forget(write);
+    PIPE_WRITE.store(
+        setup
+            .write
+            .as_ref()
+            .expect("signal setup owns its write end")
+            .as_raw_fd(),
+        Ordering::Release,
+    );
+
+    if fail_at == Some(SetupStep::Interrupt) {
+        return Err(ObserveError::Setup(injected_setup_error(
+            SetupStep::Interrupt,
+        )));
+    }
+    setup.install(libc::SIGINT).map_err(ObserveError::Setup)?;
+
+    if fail_at == Some(SetupStep::Terminate) {
+        return Err(ObserveError::Setup(injected_setup_error(
+            SetupStep::Terminate,
+        )));
+    }
+    setup.install(libc::SIGTERM).map_err(ObserveError::Setup)?;
 
     let held: Held = floor.map(Floor::release_parts);
+    let timing = Arc::new(WatchTiming::default());
+    let watcher_timing = Arc::clone(&timing);
+
+    if fail_at == Some(SetupStep::Watcher) {
+        return Err(ObserveError::Setup(injected_setup_error(
+            SetupStep::Watcher,
+        )));
+    }
 
     thread::Builder::new()
         .name("ripht-signals".to_string())
-        .spawn(move || watch(&read, stop_bound, &held))
+        .spawn(move || {
+            watch(
+                &read,
+                stop_bound,
+                cleanup_bound,
+                &watcher_timing,
+                &held,
+                &subscribers,
+            )
+        })
         .map_err(ObserveError::Setup)?;
     WATCHING.store(true, Ordering::Release);
+    OBSERVATION.store(Observation::Observed as u8, Ordering::Release);
+    setup.commit();
 
-    for signo in [libc::SIGINT, libc::SIGTERM] {
-        install_handler(signo).map_err(ObserveError::Setup)?;
-    }
+    Ok(SignalWatch { timing })
+}
 
-    Ok(SignalWatch { _private: () })
+fn injected_setup_error(step: SetupStep) -> io::Error {
+    io::Error::other(format!("injected {step:?} setup failure"))
 }
 
 /// The watcher: reads signal bytes and the expiry of `stop_bound`, and acts on
 /// each transition. A forced exit ends the process from here.
-fn watch(pipe: &OwnedFd, stop_bound: Duration, held: &Held) {
+fn watch(
+    pipe: &OwnedFd,
+    stop_bound: Duration,
+    cleanup_bound: Option<Duration>,
+    timing: &WatchTiming,
+    held: &Held,
+    subscribers: &SignalSubscribers,
+) {
     let mut deadline: Option<Instant> = None;
     let mut bytes = [0_u8; 16];
 
@@ -456,11 +740,35 @@ fn watch(pipe: &OwnedFd, stop_bound: Duration, held: &Held) {
         match wait_readable(pipe.as_raw_fd(), deadline) {
             Ok(Wake::Readable) => {}
             Ok(Wake::Expired) => {
-                deadline = None;
-                act(
-                    transition(|state| on_event(state, Event::BoundExpired)),
-                    held,
-                );
+                let state = State::from_u8(STATE.load(Ordering::Acquire));
+
+                if state == State::Cleaning
+                    && let Some(force) = timing.force_deadline()
+                    && Instant::now() < force
+                {
+                    deadline = Some(force);
+
+                    continue;
+                }
+
+                let force = timing.force_deadline();
+                let event = if state == State::Signalled
+                    && deadline
+                        .zip(force)
+                        .is_some_and(|(drain, force)| drain < force)
+                {
+                    Event::DrainExpired
+                } else {
+                    Event::ForceExpired
+                };
+                let action = transition(|state| on_event(state, event));
+                let reset_deadline =
+                    cleanup_reset_deadline(cleanup_bound, timing.force_deadline(), Instant::now());
+
+                act(action, held, subscribers, reset_deadline);
+                deadline = (action == Action::BeginCleanup)
+                    .then(|| timing.force_deadline())
+                    .flatten();
 
                 continue;
             }
@@ -481,34 +789,83 @@ fn watch(pipe: &OwnedFd, stop_bound: Duration, held: &Held) {
             return stop_watching();
         }
 
-        for _ in 0..read {
-            let subscribed = !subscribers().is_empty();
+        for byte in &bytes[..usize::try_from(read).unwrap_or(0)] {
+            if *byte == DEADLINE_CHANGED {
+                deadline = timing.force_deadline();
+
+                continue;
+            }
+
+            let event = match signal_delivery(*byte) {
+                Some(SignalDelivery::First) => Event::FirstSignal {
+                    subscribed: !subscribers.lock().is_empty(),
+                },
+                Some(SignalDelivery::Repeated) => Event::RepeatedSignal,
+                None => continue,
+            };
+            let framed_deadline = if matches!(event, Event::FirstSignal { subscribed: true })
+                && timing.drain.get().is_none()
+            {
+                let now = Instant::now();
+                let drain = now.checked_add(stop_bound);
+                let force = drain.and_then(|deadline| {
+                    cleanup_bound.map_or(Some(deadline), |cleanup| deadline.checked_add(cleanup))
+                });
+
+                match (drain, force) {
+                    (Some(drain), Some(force)) => {
+                        timing.set_framed(drain, force);
+                        Some(cleanup_bound.map_or_else(
+                            || one_budget_cleanup_start(now, force, stop_bound),
+                            |_| drain,
+                        ))
+                    }
+                    _ => Some(now),
+                }
+            } else {
+                timing.force_deadline()
+            };
 
             if act(
-                transition(|state| on_event(state, Event::Signal { subscribed })),
+                transition(|state| on_event(state, event)),
                 held,
+                subscribers,
+                None,
             ) {
-                deadline = Instant::now().checked_add(stop_bound);
+                timing.publish(first_signal().unwrap_or(ObservedSignal::Interrupt));
+                deadline = framed_deadline;
             }
         }
     }
 }
 
 /// Carries out `action`. Returns whether a frame reached a subscriber.
-fn act(action: Action, held: &Held) -> bool {
+fn act(
+    action: Action,
+    held: &Held,
+    subscribers: &SignalSubscribers,
+    cleanup_reset_deadline: Option<Instant>,
+) -> bool {
     let signal = first_signal().unwrap_or(ObservedSignal::Interrupt);
 
     match action {
         Action::Nothing => false,
         Action::Force => forced_exit(signal, held),
+        Action::BeginCleanup => {
+            release(held, cleanup_reset_deadline, Duration::ZERO);
+
+            false
+        }
         Action::Frame => {
-            if deliver(signal) {
+            if deliver(subscribers, signal) {
                 return true;
             }
 
             act(
                 transition(|state| on_event(state, Event::Undelivered)),
                 held,
+                subscribers,
+                cleanup_reset_deadline,
             )
         }
     }
@@ -517,11 +874,11 @@ fn act(action: Action, held: &Held) -> bool {
 /// Writes `signal`'s frame to every subscriber without blocking. A subscriber
 /// the frame does not reach whole is shut down, so PHP reads end-of-file rather
 /// than a torn frame. Returns whether any subscriber received it.
-fn deliver(signal: ObservedSignal) -> bool {
+fn deliver(subscribers: &SignalSubscribers, signal: ObservedSignal) -> bool {
     let frame = signal_frame(signal);
     let mut delivered = false;
 
-    for subscriber in subscribers().iter() {
+    for subscriber in subscribers.lock().iter() {
         if send_whole(&subscriber.stream, &frame) {
             delivered = true;
         } else {
@@ -611,14 +968,14 @@ fn stop_watching() {
 }
 
 /// Releases what PHP holds without waiting on the thread running it: closes the
-/// reactor's handles unless its lock stays busy for `reset_wait`, joins duplex
+/// reactor's handles unless its lock stays busy through `reset_deadline`, joins duplex
 /// handlers for up to `join`, and restores the standard descriptors' flags. Each
 /// step runs whatever the one before it managed. The reset restores the flags
 /// too; the restore after the join covers a descriptor PHP adopts while the
 /// handlers are joined, since PHP keeps running on its own thread.
-fn release(held: &Held, reset_wait: Duration, join: Duration) {
+fn release(held: &Held, reset_deadline: Option<Instant>, join: Duration) {
     if let Some((reactor, endpoints)) = held {
-        let _ = reactor.reset_within(reset_wait, RESET_RETRY);
+        let _ = reactor.reset_before(reset_deadline, RESET_RETRY);
         let _ = endpoints.join_handlers(join);
     }
 
@@ -628,23 +985,32 @@ fn release(held: &Held, reset_wait: Duration, join: Duration) {
 /// The forced exit: [`release`], one line on stderr, then the signal's default
 /// action.
 fn forced_exit(signal: ObservedSignal, held: &Held) -> ! {
-    release(held, RESET_WAIT, HANDLER_JOIN);
+    release(held, None, Duration::ZERO);
     write_notice(signal);
     exit_by_signal(signal)
 }
 
-/// Writes the forced exit's line with one `write(2)`, which takes no lock and
-/// cannot block on Rust's stderr buffer.
+/// Writes the forced exit's line once with stderr temporarily non-blocking.
 fn write_notice(signal: ObservedSignal) {
     let line: &[u8] = match signal {
         ObservedSignal::Interrupt => b"ripht: SIGINT, exiting without PHP shutdown\n",
         ObservedSignal::Terminate => b"ripht: SIGTERM, exiting without PHP shutdown\n",
     };
 
-    // SAFETY: fd 2 is a descriptor number; the buffer is a static slice valid for
-    // its length. A closed or full stderr loses the line and nothing else.
+    // SAFETY: fd 2 is a descriptor number; F_GETFL/F_SETFL touch only its open-file
+    // flags, and the buffer is a static slice valid for its length. A closed or full
+    // stderr loses the line. Restoring the inherited flags precedes the signal exit.
     unsafe {
-        libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+        let flags = libc::fcntl(libc::STDERR_FILENO, libc::F_GETFL);
+
+        if flags < 0
+            || libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+        {
+            return;
+        }
+
+        let _ = libc::write(libc::STDERR_FILENO, line.as_ptr().cast(), line.len());
+        let _ = libc::fcntl(libc::STDERR_FILENO, libc::F_SETFL, flags);
     }
 }
 
@@ -684,10 +1050,6 @@ fn watcher_is_live() -> bool {
         && unsafe { libc::getpid() } == OWNER_PID.load(Ordering::Relaxed)
 }
 
-fn subscribers() -> MutexGuard<'static, Vec<Subscriber>> {
-    SUBSCRIBERS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Observation of SIGINT and SIGTERM, from
 /// [`EngineProcess::observe_signals`](super::EngineProcess::observe_signals).
 ///
@@ -700,17 +1062,93 @@ fn subscribers() -> MutexGuard<'static, Vec<Subscriber>> {
 #[derive(Debug)]
 #[must_use = "settle the watch when the run ends"]
 pub struct SignalWatch {
-    _private: (),
+    timing: Arc<WatchTiming>,
 }
 
 impl SignalWatch {
-    /// Ends the watch's cooperative window and returns the first signal that
-    /// arrived, if any. A signal after this forces the exit.
+    /// Ends the watch's cooperative window and returns the first signal and its
+    /// absolute stop deadline, if one arrived. A signal after this forces the exit.
     #[must_use]
-    pub fn settle(self) -> Option<ObservedSignal> {
-        transition(|state| (on_settle(state), ()));
+    pub fn settle(self) -> Option<SignalStop> {
+        let prior = transition(|state| (on_settle(state), state));
+        let signal = first_signal()?;
+        let now = Instant::now();
+        let deadline = match prior {
+            State::Signalled => self.timing.drain.get().copied().unwrap_or(now),
+            State::Idle | State::Settled | State::Cleaning | State::Forcing => now,
+        };
 
-        first_signal()
+        Some(SignalStop { signal, deadline })
+    }
+}
+
+/// Observation of a signal-triggered host shutdown with separate drain and
+/// cleanup budgets.
+#[derive(Debug)]
+#[must_use = "settle the watch when admitted work ends"]
+pub struct SignalShutdownWatch {
+    watch: SignalWatch,
+    cleanup_bound: Duration,
+}
+
+impl SignalShutdownWatch {
+    pub(crate) fn new(watch: SignalWatch, cleanup_bound: Duration) -> Self {
+        Self {
+            watch,
+            cleanup_bound,
+        }
+    }
+
+    /// Returns the first framed signal and its fixed drain deadline without
+    /// ending the drain window or changing either shutdown deadline.
+    #[must_use]
+    pub fn observed_stop(&self) -> Option<SignalStop> {
+        self.watch.timing.observed.get().copied()
+    }
+
+    /// Starts cleanup and returns the absolute deadlines fixed by this signal.
+    ///
+    /// The drain deadline was fixed when the signal was framed. The cleanup
+    /// deadline is `min(now, drain_deadline) + cleanup_bound`, so an early drain
+    /// never donates time and a late settlement never extends the total bound.
+    /// The watcher forces the exit at the cleanup deadline, and still forces it
+    /// immediately on a second signal.
+    #[must_use]
+    pub fn settle(self) -> Option<SignalShutdown> {
+        let signal = first_signal()?;
+        let now = Instant::now();
+        let drain_deadline = self.watch.timing.drain.get().copied().unwrap_or(now);
+        let cleanup_start = now.min(drain_deadline);
+        let cleanup_deadline = cleanup_start
+            .checked_add(self.cleanup_bound)
+            .unwrap_or(cleanup_start);
+
+        self.watch.timing.shorten_force_deadline(cleanup_deadline);
+        transition(|state| (on_cleanup(state), ()));
+        wake_deadline_change();
+
+        Some(SignalShutdown {
+            signal,
+            drain_deadline,
+            cleanup_deadline,
+        })
+    }
+}
+
+/// Wakes the watcher after main shortens its forced-exit deadline.
+fn wake_deadline_change() {
+    let pipe = PIPE_WRITE.load(Ordering::Acquire);
+
+    if pipe < 0 {
+        return;
+    }
+
+    let byte = DEADLINE_CHANGED;
+
+    // SAFETY: `pipe` is the installed self-pipe's write end. A non-blocking
+    // one-byte write cannot park; a full pipe is already readable by the watcher.
+    unsafe {
+        libc::write(pipe, (&raw const byte).cast(), 1);
     }
 }
 
@@ -744,7 +1182,11 @@ impl EngineExtension for SignalEndpoint {
     }
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
-        registry.duplex()?.endpoint(ENDPOINT, signal_subscriber)
+        let subscriber = signal_subscriber(registry);
+
+        registry
+            .duplex()?
+            .endpoint(ENDPOINT, move |socket| subscriber(socket))
     }
 }
 
@@ -766,21 +1208,17 @@ impl EngineExtension for SignalEndpoint {
 /// twenty times a second for as long as the subscription lives. The socket is in
 /// non-blocking mode, so the watcher's writes never block on it either.
 ///
-/// Public for a host that registers the `"signals"` endpoint under its own
-/// extension and runs this handler from its own.
+/// Builds the `"signals"` handler and hands its subscriber list to the engine
+/// process that will observe signals. Public for a host that registers the
+/// endpoint under its own extension and wraps this handler with host policy.
 #[doc(hidden)]
-pub fn signal_subscriber(socket: DuplexSocket) {
-    if !watcher_is_live() || !(handler_is_ours(libc::SIGINT) || handler_is_ours(libc::SIGTERM)) {
-        return;
-    }
+pub fn signal_subscriber(
+    registry: &mut ExtensionRegistry<'_>,
+) -> Arc<dyn Fn(DuplexSocket) + Send + Sync + 'static> {
+    let subscribers = Arc::new(SignalSubscribers::default());
+    registry.hand_signal_subscribers(Arc::clone(&subscribers));
 
-    let Ok(stream) = socket.into_std() else {
-        return;
-    };
-    let Ok(writer) = stream.try_clone() else {
-        return;
-    };
-    serve_registered(&stream, writer);
+    Arc::new(move |socket| subscribers.serve(socket))
 }
 
 /// Registers `writer` with the list the watcher frames signals to under an id no other
@@ -796,26 +1234,28 @@ pub fn signal_subscriber(socket: DuplexSocket) {
 /// `stream` share one open file description), so that no write on it can block the
 /// thread holding the list's lock: see [`send_whole`]. The reads are unaffected, since
 /// they wait in `poll(2)` and read with `MSG_DONTWAIT`.
-fn serve_registered(stream: &UnixStream, writer: UnixStream) {
+fn serve_registered(subscribers: &SignalSubscribers, stream: &UnixStream, writer: UnixStream) {
     if writer.set_nonblocking(true).is_err() {
         return;
     }
 
-    let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+    let id = writer.as_raw_fd();
 
     {
-        let mut subscribers = subscribers();
+        let mut subscribers = subscribers.lock();
 
         if !send_whole(&writer, &frame(SUBSCRIBED_BODY)) {
             return;
         }
 
-        subscribers.push(Subscriber { id, stream: writer });
+        subscribers.push(Subscriber { stream: writer });
     }
 
     read_subscriber(stream);
 
-    subscribers().retain(|subscriber| subscriber.id != id);
+    subscribers
+        .lock()
+        .retain(|subscriber| subscriber.stream.as_raw_fd() != id);
 }
 
 /// What the subscriber thread waits in between reads: `poll(2)` on `fd` with no timeout.
@@ -932,20 +1372,24 @@ fn read_until_end(reader: &mut impl Read, mut wait: impl FnMut() -> io::Result<(
 mod tests {
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::{Duration, Instant};
 
     use ripht_host::process::events::ObservedSignal;
 
     use super::{
-        Action, Event, Held, NonBlockingRead, SUBSCRIBED_BODY, State, frame, on_event, on_settle,
-        read_subscriber, read_until_end, release, serve_registered, signal_frame, subscriber_wait,
-        subscribers,
+        Action, DEADLINE_CHANGED, Event, FIRST, Held, NonBlockingRead, OBSERVATION, OWNER_PID,
+        Observation, PIPE_WRITE, STATE, SUBSCRIBED_BODY, SetupStep, SignalDelivery,
+        SignalShutdownWatch, SignalSubscribers, SignalWatch, State, WATCHING, WatchTiming,
+        cleanup_reset_deadline, frame, observe_at, on_cleanup, on_event, on_settle, on_signal,
+        one_budget_cleanup_start, read_subscriber, read_until_end, release, self_pipe,
+        serve_registered, signal_delivery, signal_frame, subscriber_wait, transition,
     };
     use crate::extension::floor::duplex::DuplexEndpoints;
     use crate::extension::floor::reactor::Reactor;
     use crate::extension::floor::test_globals;
-    use std::sync::Arc;
 
     /// A floor's reactor and duplex endpoints, as the watcher holds them.
     fn held() -> (Arc<Reactor>, Arc<DuplexEndpoints>, Held) {
@@ -979,13 +1423,106 @@ mod tests {
         (reader, source)
     }
 
-    const SIGNAL: Event = Event::Signal { subscribed: true };
-    const UNSUBSCRIBED: Event = Event::Signal { subscribed: false };
+    const FIRST_SIGNAL: Event = Event::FirstSignal { subscribed: true };
+    const NO_SUBSCRIBER: Event = Event::FirstSignal { subscribed: false };
+    const REPEATED_SIGNAL: Event = Event::RepeatedSignal;
+
+    struct SignalStateReset;
+
+    impl Drop for SignalStateReset {
+        fn drop(&mut self) {
+            PIPE_WRITE.store(-1, Ordering::Release);
+            OWNER_PID.store(0, Ordering::Relaxed);
+            FIRST.store(0, Ordering::Release);
+            STATE.store(State::Idle as u8, Ordering::Release);
+        }
+    }
+
+    fn read_signal_delivery(pipe: RawFd) -> SignalDelivery {
+        let mut byte = 0_u8;
+
+        // SAFETY: `pipe` is the live read end of the test-owned self-pipe and `byte` is a valid
+        // one-byte destination.
+        assert_eq!(
+            unsafe { libc::read(pipe, (&raw mut byte).cast(), 1) },
+            1,
+            "read one handler delivery"
+        );
+
+        signal_delivery(byte).expect("the handler wrote a delivery byte")
+    }
+
+    fn watch_with_deadline(deadline: Option<Instant>) -> SignalWatch {
+        let timing = Arc::new(WatchTiming::default());
+
+        if let Some(deadline) = deadline {
+            timing.set_framed(deadline, deadline);
+        }
+
+        SignalWatch { timing }
+    }
+
+    fn disposition(signo: libc::c_int) -> libc::sigaction {
+        // SAFETY: an all-zero action is valid for the kernel to fill; a null new
+        // action queries without changing the disposition.
+        unsafe {
+            let mut action = std::mem::zeroed();
+
+            assert_eq!(
+                libc::sigaction(signo, std::ptr::null(), &raw mut action),
+                0,
+                "query signal {signo}"
+            );
+
+            action
+        }
+    }
+
+    #[test]
+    fn every_signal_setup_failure_rolls_back_and_allows_a_retry() {
+        let _globals = test_globals();
+        let interrupt = disposition(libc::SIGINT);
+        let terminate = disposition(libc::SIGTERM);
+
+        for step in [
+            SetupStep::Pipe,
+            SetupStep::Interrupt,
+            SetupStep::Terminate,
+            SetupStep::Watcher,
+        ] {
+            let error = observe_at(
+                Duration::from_secs(1),
+                None,
+                None,
+                Arc::new(SignalSubscribers::default()),
+                Some(step),
+            )
+            .expect_err("the injected setup step fails");
+
+            assert!(matches!(error, super::ObserveError::Setup(_)));
+            assert_eq!(
+                OBSERVATION.load(Ordering::Acquire),
+                Observation::Idle as u8,
+                "{step:?} left observation claimed"
+            );
+            assert_eq!(PIPE_WRITE.load(Ordering::Acquire), -1);
+            assert_eq!(OWNER_PID.load(Ordering::Relaxed), 0);
+            assert!(!WATCHING.load(Ordering::Acquire));
+
+            let restored_interrupt = disposition(libc::SIGINT);
+            let restored_terminate = disposition(libc::SIGTERM);
+
+            assert_eq!(restored_interrupt.sa_sigaction, interrupt.sa_sigaction);
+            assert_eq!(restored_interrupt.sa_flags, interrupt.sa_flags);
+            assert_eq!(restored_terminate.sa_sigaction, terminate.sa_sigaction);
+            assert_eq!(restored_terminate.sa_flags, terminate.sa_flags);
+        }
+    }
 
     #[test]
     fn first_signal_with_a_subscriber_frames_it() {
         assert_eq!(
-            on_event(State::Idle, SIGNAL),
+            on_event(State::Idle, FIRST_SIGNAL),
             (State::Signalled, Action::Frame)
         );
     }
@@ -993,7 +1530,7 @@ mod tests {
     #[test]
     fn no_subscriber_forces_on_first_signal() {
         assert_eq!(
-            on_event(State::Idle, UNSUBSCRIBED),
+            on_event(State::Idle, NO_SUBSCRIBER),
             (State::Forcing, Action::Force)
         );
     }
@@ -1001,20 +1538,32 @@ mod tests {
     #[test]
     fn second_signal_forces_from_signalled() {
         assert_eq!(
-            on_event(State::Signalled, SIGNAL),
-            (State::Forcing, Action::Force)
-        );
-        assert_eq!(
-            on_event(State::Signalled, UNSUBSCRIBED),
+            on_event(State::Signalled, REPEATED_SIGNAL),
             (State::Forcing, Action::Force)
         );
     }
 
     #[test]
-    fn bound_expiry_forces_from_signalled() {
+    fn a_repeat_forces_before_the_first_delivery_byte_is_processed() {
         assert_eq!(
-            on_event(State::Signalled, Event::BoundExpired),
+            on_event(State::Idle, REPEATED_SIGNAL),
             (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn one_budget_expiry_forces_from_signalled() {
+        assert_eq!(
+            on_event(State::Signalled, Event::ForceExpired),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn drain_expiry_begins_cleanup_without_forcing() {
+        assert_eq!(
+            on_event(State::Signalled, Event::DrainExpired),
+            (State::Cleaning, Action::BeginCleanup)
         );
     }
 
@@ -1029,15 +1578,93 @@ mod tests {
     #[test]
     fn bound_expiry_after_settle_is_ignored() {
         assert_eq!(
-            on_event(State::Settled, Event::BoundExpired),
+            on_event(State::Settled, Event::ForceExpired),
             (State::Settled, Action::Nothing)
+        );
+    }
+
+    #[test]
+    fn cleanup_ignores_the_queued_first_signal_but_forces_on_a_repeat() {
+        assert_eq!(
+            on_event(State::Cleaning, FIRST_SIGNAL),
+            (State::Cleaning, Action::Nothing)
+        );
+        assert_eq!(
+            on_event(State::Cleaning, Event::ForceExpired),
+            (State::Forcing, Action::Force)
+        );
+        assert_eq!(
+            on_event(State::Cleaning, REPEATED_SIGNAL),
+            (State::Forcing, Action::Force)
+        );
+    }
+
+    #[test]
+    fn handler_deliveries_keep_their_identity_when_cleanup_precedes_pipe_drain() {
+        let _globals = test_globals();
+        let (read, write) = self_pipe().expect("self-pipe");
+        let _reset = SignalStateReset;
+
+        // SAFETY: `getpid` has no preconditions.
+        OWNER_PID.store(unsafe { libc::getpid() }, Ordering::Relaxed);
+        PIPE_WRITE.store(write.as_raw_fd(), Ordering::Release);
+
+        on_signal(libc::SIGTERM);
+        let shutdown =
+            SignalShutdownWatch::new(watch_with_deadline(None), Duration::from_millis(40))
+                .settle()
+                .expect("the handler recorded the first signal");
+
+        assert_eq!(shutdown.signal, ObservedSignal::Terminate);
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Cleaning
+        );
+        assert_eq!(
+            read_signal_delivery(read.as_raw_fd()),
+            SignalDelivery::First
+        );
+        assert_eq!(
+            transition(|state| on_event(state, Event::FirstSignal { subscribed: true })),
+            Action::Nothing
+        );
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Cleaning
+        );
+
+        let mut deadline_changed = 1_u8;
+        // SAFETY: as above; settlement queued one watcher-control byte after the first delivery.
+        assert_eq!(
+            unsafe { libc::read(read.as_raw_fd(), (&raw mut deadline_changed).cast(), 1,) },
+            1,
+            "read the deadline-change wake"
+        );
+        assert_eq!(deadline_changed, DEADLINE_CHANGED);
+
+        on_signal(libc::SIGTERM);
+        assert_eq!(
+            read_signal_delivery(read.as_raw_fd()),
+            SignalDelivery::Repeated
+        );
+        assert_eq!(
+            transition(|state| on_event(state, Event::RepeatedSignal)),
+            Action::Force
+        );
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Forcing
         );
     }
 
     #[test]
     fn a_signal_after_settle_forces() {
         assert_eq!(
-            on_event(State::Settled, SIGNAL),
+            on_event(State::Settled, FIRST_SIGNAL),
+            (State::Forcing, Action::Force)
+        );
+        assert_eq!(
+            on_event(State::Settled, REPEATED_SIGNAL),
             (State::Forcing, Action::Force)
         );
     }
@@ -1045,9 +1672,11 @@ mod tests {
     #[test]
     fn nothing_moves_a_forced_exit() {
         for event in [
-            SIGNAL,
-            UNSUBSCRIBED,
-            Event::BoundExpired,
+            FIRST_SIGNAL,
+            NO_SUBSCRIBER,
+            REPEATED_SIGNAL,
+            Event::DrainExpired,
+            Event::ForceExpired,
             Event::Undelivered,
         ] {
             assert_eq!(
@@ -1064,9 +1693,298 @@ mod tests {
 
     #[test]
     fn settle_ends_the_cooperative_window() {
-        for state in [State::Idle, State::Signalled, State::Settled] {
+        for state in [
+            State::Idle,
+            State::Signalled,
+            State::Settled,
+            State::Cleaning,
+        ] {
             assert_eq!(on_settle(state), State::Settled);
         }
+    }
+
+    #[test]
+    fn cleanup_starts_from_every_cooperative_state() {
+        for state in [
+            State::Idle,
+            State::Signalled,
+            State::Settled,
+            State::Cleaning,
+        ] {
+            assert_eq!(on_cleanup(state), State::Cleaning);
+        }
+        assert_eq!(on_cleanup(State::Forcing), State::Forcing);
+    }
+
+    #[test]
+    fn one_budget_cleanup_uses_the_tail_without_moving_the_force_deadline() {
+        let now = Instant::now();
+        let force = now + Duration::from_secs(2);
+
+        assert_eq!(
+            one_budget_cleanup_start(now, force, Duration::from_secs(2)),
+            force - Duration::from_millis(600)
+        );
+        assert_eq!(
+            one_budget_cleanup_start(
+                now,
+                now + Duration::from_millis(20),
+                Duration::from_millis(20)
+            ),
+            now
+        );
+    }
+
+    #[test]
+    fn signal_delivery_bytes_distinguish_the_first_signal_from_repeats() {
+        assert_eq!(
+            signal_delivery(SignalDelivery::First as u8),
+            Some(SignalDelivery::First)
+        );
+        assert_eq!(
+            signal_delivery(SignalDelivery::Repeated as u8),
+            Some(SignalDelivery::Repeated)
+        );
+        assert_eq!(signal_delivery(DEADLINE_CHANGED), None);
+    }
+
+    #[test]
+    fn cleanup_reset_deadline_uses_only_the_remaining_one_budget_time() {
+        let now = Instant::now();
+
+        assert_eq!(cleanup_reset_deadline(None, None, now), None);
+        assert_eq!(
+            cleanup_reset_deadline(None, Some(now - Duration::from_millis(1)), now),
+            None
+        );
+        assert_eq!(
+            cleanup_reset_deadline(None, Some(now + Duration::from_millis(20)), now),
+            Some(now + Duration::from_millis(20))
+        );
+        assert_eq!(
+            cleanup_reset_deadline(None, Some(now + Duration::from_millis(200)), now),
+            Some(now + Duration::from_millis(100))
+        );
+        assert_eq!(
+            cleanup_reset_deadline(
+                Some(Duration::from_millis(20)),
+                Some(now + Duration::from_millis(200)),
+                now
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn framing_never_lengthens_a_shorter_force_deadline() {
+        let now = Instant::now();
+        let cleanup = now + Duration::from_millis(20);
+        let drain = now + Duration::from_secs(1);
+        let force = drain + Duration::from_secs(1);
+        let timing = WatchTiming::default();
+
+        timing.shorten_force_deadline(cleanup);
+        timing.set_framed(drain, force);
+        assert_eq!(timing.force_deadline(), Some(cleanup));
+
+        let timing = WatchTiming::default();
+
+        timing.set_framed(drain, force);
+        timing.shorten_force_deadline(cleanup);
+        assert_eq!(timing.force_deadline(), Some(cleanup));
+    }
+
+    #[test]
+    fn settle_returns_the_framed_deadline_and_no_later_grace() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        let framed = Instant::now() + Duration::from_secs(2);
+
+        FIRST.store(libc::SIGTERM, Ordering::Release);
+        STATE.store(State::Signalled as u8, Ordering::Release);
+
+        let stop = watch_with_deadline(Some(framed))
+            .settle()
+            .expect("the framed signal is returned");
+
+        assert_eq!(stop.signal, ObservedSignal::Terminate);
+        assert_eq!(stop.deadline, framed);
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Settled
+        );
+    }
+
+    #[test]
+    fn settle_without_a_framed_window_uses_now_only_when_a_signal_exists() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+
+        STATE.store(State::Idle as u8, Ordering::Release);
+        FIRST.store(0, Ordering::Release);
+        assert!(watch_with_deadline(None).settle().is_none());
+
+        STATE.store(State::Idle as u8, Ordering::Release);
+        FIRST.store(libc::SIGINT, Ordering::Release);
+        let before = Instant::now();
+        let stop = watch_with_deadline(None)
+            .settle()
+            .expect("the signal recorded before framing is returned");
+        let after = Instant::now();
+
+        assert_eq!(stop.signal, ObservedSignal::Interrupt);
+        assert!(stop.deadline >= before && stop.deadline <= after);
+
+        for state in [State::Settled, State::Forcing] {
+            STATE.store(state as u8, Ordering::Release);
+            let before = Instant::now();
+            let stop = watch_with_deadline(None)
+                .settle()
+                .expect("the recorded signal is returned");
+            let after = Instant::now();
+
+            assert!(stop.deadline >= before && stop.deadline <= after);
+        }
+    }
+
+    #[test]
+    fn separate_cleanup_never_borrows_or_restarts_drain_time() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        let drain = Instant::now() + Duration::from_secs(2);
+        let watch = watch_with_deadline(Some(drain));
+
+        FIRST.store(libc::SIGTERM, Ordering::Release);
+        STATE.store(State::Signalled as u8, Ordering::Release);
+
+        let before = Instant::now();
+        let shutdown = SignalShutdownWatch::new(watch, Duration::from_millis(40))
+            .settle()
+            .expect("the framed signal is returned");
+        let after = Instant::now();
+
+        assert_eq!(shutdown.signal, ObservedSignal::Terminate);
+        assert_eq!(shutdown.drain_deadline, drain);
+        assert!(shutdown.cleanup_deadline >= before + Duration::from_millis(40));
+        assert!(shutdown.cleanup_deadline <= after + Duration::from_millis(40));
+        assert!(shutdown.cleanup_deadline < drain);
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Cleaning
+        );
+    }
+
+    #[test]
+    fn cleanup_consumes_a_queued_first_signal_and_a_repeat_still_forces() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        let timing = Arc::new(WatchTiming::default());
+        let watch = SignalWatch {
+            timing: Arc::clone(&timing),
+        };
+
+        FIRST.store(libc::SIGTERM, Ordering::Release);
+        STATE.store(State::Idle as u8, Ordering::Release);
+
+        let shutdown = SignalShutdownWatch::new(watch, Duration::from_millis(40))
+            .settle()
+            .expect("the queued first signal is returned");
+
+        assert_eq!(
+            transition(|state| on_event(state, FIRST_SIGNAL)),
+            Action::Nothing
+        );
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Cleaning
+        );
+
+        let later = shutdown.cleanup_deadline + Duration::from_secs(1);
+
+        timing.set_framed(later, later);
+        assert_eq!(
+            timing.force_deadline(),
+            Some(shutdown.cleanup_deadline),
+            "late framing extended the cleanup deadline"
+        );
+        assert_eq!(
+            transition(|state| on_event(state, REPEATED_SIGNAL)),
+            Action::Force
+        );
+    }
+
+    #[test]
+    fn shutdown_watch_observes_the_framed_stop_without_settling_it() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        let drain = Instant::now() + Duration::from_secs(2);
+        let watch =
+            SignalShutdownWatch::new(watch_with_deadline(Some(drain)), Duration::from_millis(40));
+
+        assert!(watch.observed_stop().is_none());
+
+        FIRST.store(libc::SIGTERM, Ordering::Release);
+        STATE.store(State::Signalled as u8, Ordering::Release);
+        assert!(
+            watch.observed_stop().is_none(),
+            "a reserved deadline is not observable before frame delivery"
+        );
+        watch.watch.timing.publish(ObservedSignal::Terminate);
+
+        let first = watch
+            .observed_stop()
+            .expect("the framed stop is observable");
+        let second = watch.observed_stop().expect("observation is repeatable");
+
+        assert_eq!(first.signal, ObservedSignal::Terminate);
+        assert_eq!(first.deadline, drain);
+        assert_eq!(second, first);
+        assert_eq!(
+            State::from_u8(STATE.load(Ordering::Acquire)),
+            State::Signalled
+        );
+
+        let shutdown = watch.settle().expect("settlement keeps the same stop");
+
+        assert_eq!(shutdown.signal, first.signal);
+        assert_eq!(shutdown.drain_deadline, first.deadline);
+    }
+
+    #[test]
+    fn shutdown_watch_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send_sync::<SignalShutdownWatch>();
+    }
+
+    #[test]
+    fn shutdown_watch_does_not_report_an_unframed_signal() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        let watch = SignalShutdownWatch::new(watch_with_deadline(None), Duration::from_millis(40));
+
+        FIRST.store(libc::SIGINT, Ordering::Release);
+        STATE.store(State::Forcing as u8, Ordering::Release);
+
+        assert!(watch.observed_stop().is_none());
+    }
+
+    #[test]
+    fn late_settlement_caps_cleanup_at_drain_plus_cleanup() {
+        let _globals = test_globals();
+        let _reset = SignalStateReset;
+        let drain = Instant::now() - Duration::from_millis(10);
+        let watch = watch_with_deadline(Some(drain));
+
+        FIRST.store(libc::SIGINT, Ordering::Release);
+        STATE.store(State::Signalled as u8, Ordering::Release);
+
+        let shutdown = SignalShutdownWatch::new(watch, Duration::from_millis(40))
+            .settle()
+            .expect("the framed signal is returned");
+
+        assert_eq!(shutdown.drain_deadline, drain);
+        assert_eq!(shutdown.cleanup_deadline, drain + Duration::from_millis(40));
     }
 
     #[test]
@@ -1099,14 +2017,16 @@ mod tests {
         let (reactor, _endpoints, held) = held();
 
         reactor.hold_lock_while(|| {
+            let reset_deadline = Instant::now() + Duration::from_millis(10);
             assert!(
-                !reactor.reset_within(Duration::from_millis(10), Duration::from_millis(2)),
+                !reactor.reset_before(Some(reset_deadline), Duration::from_millis(2)),
                 "the busy lock was reported as taken"
             );
 
             let started = Instant::now();
+            let reset_deadline = started + Duration::from_millis(20);
 
-            release(&held, Duration::from_millis(20), Duration::from_millis(20));
+            release(&held, Some(reset_deadline), Duration::from_millis(20));
 
             assert!(
                 started.elapsed() < Duration::from_millis(500),
@@ -1123,7 +2043,11 @@ mod tests {
         let (_reader, source) = adopted_pipe(&reactor);
 
         reactor.hold_lock_while(|| {
-            release(&held, Duration::from_millis(10), Duration::from_millis(10));
+            release(
+                &held,
+                Some(Instant::now() + Duration::from_millis(10)),
+                Duration::from_millis(10),
+            );
         });
 
         assert!(
@@ -1156,7 +2080,11 @@ mod tests {
             adopter.adopt_as_std(fd).expect("adopt the pipe again");
         });
 
-        release(&held, Duration::from_millis(100), Duration::from_secs(5));
+        release(
+            &held,
+            Some(Instant::now() + Duration::from_millis(100)),
+            Duration::from_secs(5),
+        );
 
         assert!(
             !nonblocking(fd),
@@ -1345,18 +2273,21 @@ mod tests {
         }
     }
 
-    /// The id the list the watcher frames signals to holds for the subscriber whose write
-    /// side is `fd`. A descriptor is unique while it is open, so this identifies a serving
-    /// subscriber; an ended one is looked up by the id it had, which is never reused.
-    fn registered_id(fd: RawFd) -> Option<u64> {
-        subscribers()
+    /// The descriptor the list holds for the subscriber whose write side is `fd`.
+    /// It is unique while the registered stream stays open.
+    fn registered_id(subscribers: &SignalSubscribers, fd: RawFd) -> Option<RawFd> {
+        subscribers
+            .lock()
             .iter()
             .find(|subscriber| subscriber.stream.as_raw_fd() == fd)
-            .map(|subscriber| subscriber.id)
+            .map(|subscriber| subscriber.stream.as_raw_fd())
     }
 
-    fn still_registered(id: u64) -> bool {
-        subscribers().iter().any(|subscriber| subscriber.id == id)
+    fn still_registered(subscribers: &SignalSubscribers, id: RawFd) -> bool {
+        subscribers
+            .lock()
+            .iter()
+            .any(|subscriber| subscriber.stream.as_raw_fd() == id)
     }
 
     /// Reads the `subscribed` frame from `peer`. The read is bounded so that a subscriber
@@ -1394,18 +2325,20 @@ mod tests {
     /// A subscriber is registered while it serves, acknowledged first, and removed when it ends.
     #[test]
     fn a_subscriber_is_registered_while_it_serves_and_removed_when_it_ends() {
+        let subscribers = Arc::new(SignalSubscribers::default());
         let (local, mut peer) = pair();
         let writer = local.try_clone().expect("clone");
         let fd = writer.as_raw_fd();
-        let server = thread::spawn(move || serve_registered(&local, writer));
+        let serving = Arc::clone(&subscribers);
+        let server = thread::spawn(move || serve_registered(&serving, &local, writer));
 
         read_acknowledgement(&mut peer);
-        let id = registered_id(fd).expect("a live subscriber is registered");
+        let id = registered_id(&subscribers, fd).expect("a live subscriber is registered");
         drop(peer);
         server.join().expect("server");
 
         assert!(
-            !still_registered(id),
+            !still_registered(&subscribers, id),
             "the ended subscriber is still registered"
         );
     }
@@ -1422,13 +2355,14 @@ mod tests {
         use std::io::Read;
 
         let (local, peer) = pair();
+        let subscribers = SignalSubscribers::default();
         let (writer, mut acknowledgements) = pair();
         fill_send_buffer(&writer);
         acknowledgements
             .set_read_timeout(Some(Duration::from_secs(1)))
             .expect("bound the drain");
         let (returned, server) = finishes_within(Duration::from_secs(5), move || {
-            serve_registered(&local, writer);
+            serve_registered(&subscribers, &local, writer);
         });
         let mut drained = [0_u8; 4_096];
         let end = loop {
@@ -1456,13 +2390,15 @@ mod tests {
     /// signal frame never lands between the acknowledgement and the registration.
     #[test]
     fn the_acknowledgement_is_written_under_the_list_lock() {
+        let subscribers = Arc::new(SignalSubscribers::default());
         use std::io::Read;
 
         let (local, mut peer) = pair();
         let writer = local.try_clone().expect("clone");
         let fd = writer.as_raw_fd();
-        let held = subscribers();
-        let server = thread::spawn(move || serve_registered(&local, writer));
+        let held = subscribers.lock();
+        let serving = Arc::clone(&subscribers);
+        let server = thread::spawn(move || serve_registered(&serving, &local, writer));
 
         peer.set_read_timeout(Some(Duration::from_millis(300)))
             .expect("bound the read");
@@ -1473,12 +2409,12 @@ mod tests {
         );
         drop(held);
         read_acknowledgement(&mut peer);
-        let id = registered_id(fd).expect("a live subscriber is registered");
+        let id = registered_id(&subscribers, fd).expect("a live subscriber is registered");
         drop(peer);
         server.join().expect("server");
 
         assert!(
-            !still_registered(id),
+            !still_registered(&subscribers, id),
             "the ended subscriber is still registered"
         );
     }
@@ -1486,32 +2422,38 @@ mod tests {
     /// Two subscribers served at once hold distinct ids, and ending one leaves the other.
     #[test]
     fn ending_one_subscriber_leaves_another_registered() {
+        let subscribers = Arc::new(SignalSubscribers::default());
         let (local_a, mut peer_a) = pair();
         let (local_b, mut peer_b) = pair();
         let writer_a = local_a.try_clone().expect("clone");
         let writer_b = local_b.try_clone().expect("clone");
         let (fd_a, fd_b) = (writer_a.as_raw_fd(), writer_b.as_raw_fd());
-        let server_a = thread::spawn(move || serve_registered(&local_a, writer_a));
-        let server_b = thread::spawn(move || serve_registered(&local_b, writer_b));
+        let serving_a = Arc::clone(&subscribers);
+        let serving_b = Arc::clone(&subscribers);
+        let server_a = thread::spawn(move || serve_registered(&serving_a, &local_a, writer_a));
+        let server_b = thread::spawn(move || serve_registered(&serving_b, &local_b, writer_b));
 
         read_acknowledgement(&mut peer_a);
         read_acknowledgement(&mut peer_b);
-        let a = registered_id(fd_a).expect("the first subscriber is registered");
-        let b = registered_id(fd_b).expect("the second subscriber is registered");
+        let a = registered_id(&subscribers, fd_a).expect("the first subscriber is registered");
+        let b = registered_id(&subscribers, fd_b).expect("the second subscriber is registered");
         assert_ne!(a, b, "two subscribers share one id");
 
         drop(peer_a);
         server_a.join().expect("first server");
         assert!(
-            !still_registered(a),
+            !still_registered(&subscribers, a),
             "the ended subscriber is still registered"
         );
-        assert!(still_registered(b), "ending one subscriber removed another");
+        assert!(
+            still_registered(&subscribers, b),
+            "ending one subscriber removed another"
+        );
 
         drop(peer_b);
         server_b.join().expect("second server");
         assert!(
-            !still_registered(b),
+            !still_registered(&subscribers, b),
             "the ended subscriber is still registered"
         );
     }

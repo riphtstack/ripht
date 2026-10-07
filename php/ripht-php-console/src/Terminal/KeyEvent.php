@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Ripht\Console\Terminal;
 
 use Ripht\Console\Contract\TerminalEvent;
+use Ripht\Console\Exception\InvalidArgument;
 
 /**
  * A key press: EITHER a named {@see KeyCode} (`$code` set, `$char` null) OR a printable
@@ -29,5 +30,15 @@ final class KeyEvent implements TerminalEvent
         public readonly bool $meta = false,
         /** In a capture session, the id of the press this key answers; null from a terminal. */
         public readonly ?int $seq = null,
-    ) {}
+    ) {
+        if (($code === null) === ($char === null)) {
+            throw InvalidArgument::value('key', 'must contain exactly one code or character');
+        }
+        if ($char !== null && (!mb_check_encoding($char, 'UTF-8') || mb_strlen($char, 'UTF-8') !== 1)) {
+            throw InvalidArgument::value('char', 'must be one UTF-8 character');
+        }
+        if ($seq !== null && $seq < 0) {
+            throw InvalidArgument::value('seq', 'must be nonnegative');
+        }
+    }
 }

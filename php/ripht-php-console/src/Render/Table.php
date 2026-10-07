@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * A columnar table. `hidden` counts rows left out of this render — counted, not silently
@@ -25,5 +27,16 @@ final class Table implements Element
         public readonly array $columns,
         public readonly array $rows,
         public readonly int $hidden = 0,
-    ) {}
+    ) {
+        Validation::instances('columns', $columns, Column::class);
+        if (!array_is_list($rows)) {
+            throw InvalidArgument::value('rows', 'must be a list of Text lists');
+        }
+        foreach ($rows as $index => $cells) {
+            Validation::instances("rows[{$index}]", $cells, Text::class);
+        }
+        if ($hidden < 0) {
+            throw InvalidArgument::value('hidden', 'must be nonnegative');
+        }
+    }
 }

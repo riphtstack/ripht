@@ -48,15 +48,16 @@ impl EngineExtension for DelayedSignalEndpoint {
 
     fn register(&self, registry: &mut ExtensionRegistry<'_>) -> Result<(), ExtensionError> {
         let delay = self.delay;
+        let subscriber = signal_subscriber(registry);
 
-        registry
-            .duplex()?
-            .endpoint(ENDPOINT, move |socket| delayed_subscriber(socket, delay))
+        registry.duplex()?.endpoint(ENDPOINT, move |socket| {
+            delayed_subscriber(socket, delay, subscriber.as_ref())
+        })
     }
 }
 
-fn delayed_subscriber(socket: DuplexSocket, delay: Duration) {
+fn delayed_subscriber(socket: DuplexSocket, delay: Duration, subscriber: &dyn Fn(DuplexSocket)) {
     thread::sleep(delay);
 
-    signal_subscriber(socket);
+    subscriber(socket);
 }

@@ -12,7 +12,7 @@ namespace Ripht\Tests\Runner;
  * A report may list `skipped` cases this host cannot exercise; the runner prints each one.
  * `Marker` is the example contract: stdout contains the example's result marker.
  * `StdStreaming` is the std-streaming gate: the stdout sentinels and report, plus the
- * 256 KiB `i % 251` payload framed on stderr and compared byte-exact.
+ * 2 MiB `i % 251` payload framed on stderr and compared byte-exact.
  */
 enum Check
 {
@@ -23,7 +23,7 @@ enum Check
     private const string STDIN_INPUT = 'STD-STDIN-INPUT-bytes';
     private const string ERR_BEGIN = "STD-ERR-BEGIN\n";
     private const string ERR_END = "\nSTD-ERR-END";
-    private const int PAYLOAD_LEN = 262144;
+    private const int PAYLOAD_LEN = 2 * 1024 * 1024;
     private const int STDERR_HOLD_MS = 150;
 
     /** @var list<string> */

@@ -26,6 +26,15 @@
 //! tool inject their own accent and mark without forking the renderer.
 //!
 //! Body text is never repainted: a terminal's foreground is the reader's choice.
+//!
+//! # Resource limits
+//!
+//! Render wire v3 accepts layout gaps through [`element::MAX_GAP`], tree depths through
+//! [`element::MAX_TREE_DEPTH`], and layout nesting through [`element::MAX_LAYOUT_DEPTH`]. Brand
+//! Unicode marks are one printable, one-column grapheme through
+//! [`theme::MAX_BRAND_GLYPH_BYTES`]; ASCII marks are one printable byte. The wire refuses values over
+//! those limits. Direct Rust rendering clamps gaps and tree indentation and draws a diagnostic for
+//! excessive layout nesting.
 
 pub mod element;
 pub mod facts;

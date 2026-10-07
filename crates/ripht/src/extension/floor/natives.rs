@@ -15,12 +15,11 @@
 //!   process-events capability layer (opaque `String` handles), which already
 //!   refuses to hand PHP an fd/pid/pointer. A waiter is bound to the OS thread
 //!   that created it by construction, so the floor keeps no thread binding of its
-//!   own: the layer's state is `thread_local!` and a waiter is minted into the
-//!   creating thread's table, stamped with that thread's id. Named from any other
-//!   thread it is refused `wrong_thread` — with no capability scope there, or
-//!   under that thread's own scope, since the layer checks the minting thread
-//!   before the scope — and these natives pass the refusal through verbatim.
-//!   Nothing can adopt a waiter onto another thread.
+//!   own: every owned native captures the floor's capability runtime, whose
+//!   execution scope records its calling thread and keeps the waiter table behind
+//!   that check. Named from any other thread it is refused `wrong_thread`; sender
+//!   operations alone use the runtime's synchronized carrier store. Nothing can
+//!   adopt a waiter onto another thread.
 //! - **Rust-owned forking** (`ripht_process_run`): re-execs `current_exe` as a fresh
 //!   sibling over an inherited socket, returning `{ok, handle, pid}` — PHP writes
 //!   the init frame over `handle`, parks on it, reads the reply, and reaps `pid`.
@@ -55,10 +54,9 @@
 //! `'static`, because PHP retains the name and arginfo pointers for the life of the
 //! process.
 //!
-//! The 17 natives that reach a floor part are owned natives ([`register`]): each
-//! closure captures the `Arc` of the [`Reactor`], [`OffloadPool`], or
-//! [`DuplexEndpoints`] it uses. The other 11 touch no floor part and stay plain
-//! `zif_` handlers in [`FUNCTIONS`].
+//! The 25 natives that reach a floor part or process fact are owned natives
+//! ([`register`]): each closure captures the exact owner it uses. The other 3 stay
+//! plain `zif_` handlers in [`FUNCTIONS`].
 
 use std::ffi::{CStr, c_void};
 use std::hint::black_box;
@@ -69,49 +67,30 @@ use std::time::Duration;
 #[cfg(unix)]
 use ripht_host::process::ProcessIdentity;
 #[cfg(unix)]
-use ripht_host::process::capabilities;
+use ripht_host::process::capabilities::CapabilityRuntime;
 #[cfg(unix)]
 use ripht_host::process::events::WakeStatus;
 use ripht_php_sapi::native::{
     self, ArgInfo, Call, Function, Handler, NativeResult, NativeType, PhpValue, ReturnValue,
 };
 
-use super::Floor;
 use super::children::{self, Exit};
 use super::duplex::DuplexEndpoints;
 use super::fork;
-use super::mac::{self, VerifyOutcome};
+use super::mac::{FingerprintState, VerifyOutcome};
 use super::memory;
 use super::offload::OffloadPool;
 use super::protocol;
 use super::reactor::Reactor;
 use super::sys::{self, Owned};
+use super::{Floor, ProcessFacts};
 use crate::extension::error::ExtensionError;
 use crate::extension::php::PhpRegistry;
 
 /// The floor's plain natives, in CONTRACT.md order: the ones that reach no floor
 /// part. All data is `'static`, as PHP retains the name and arginfo pointers for
 /// the life of the process.
-pub static FUNCTIONS: [Function; 11] = [
-    // --- process-events capability layer (ripht_reactor_*): opaque string handles ---
-    native(c"ripht_reactor_wait", zif_reactor_wait, &WAIT_ARGINFO),
-    native(c"ripht_reactor_watch", zif_reactor_watch, &WATCH_ARGINFO),
-    native(
-        c"ripht_reactor_unwatch",
-        zif_reactor_unwatch,
-        &WAITER_TOKEN_ARGINFO,
-    ),
-    native(c"ripht_reactor_notify", zif_reactor_notify, &NOTIFY_ARGINFO),
-    native(
-        c"ripht_reactor_consume_work",
-        zif_reactor_consume_work,
-        &WAITER_TOKEN_ARGINFO,
-    ),
-    native(
-        c"ripht_reactor_close",
-        zif_reactor_close,
-        &ONE_HANDLE_ARGINFO,
-    ),
+pub static FUNCTIONS: [Function; 3] = [
     // --- spawned children: kill and reap exactly one pid ripht_process_run
     //     spawned ---
     native(
@@ -123,18 +102,6 @@ pub static FUNCTIONS: [Function; 11] = [
         c"ripht_process_reap",
         zif_process_reap,
         &PROCESS_PID_ARGINFO,
-    ),
-    // --- operation fingerprint: HMAC-SHA256 mint + constant-time verify over a
-    //     PHP-canonicalized wire body; Rust holds only the secret + primitive ---
-    native(
-        c"ripht_fingerprint_mint",
-        zif_fingerprint_mint,
-        &FP_MINT_ARGINFO,
-    ),
-    native(
-        c"ripht_fingerprint_verify",
-        zif_fingerprint_verify,
-        &FP_VERIFY_ARGINFO,
     ),
     // --- process memory: resident set size and its peak, read from the kernel ---
     native(
@@ -298,146 +265,100 @@ static STD_STREAM_ARGINFO: [ArgInfo; 2] = [
     ArgInfo::required(c"which".as_ptr(), NativeType::Int),
 ];
 
-/// `ripht_reactor_wait(string $waiter, ?int $timeout_ns): array`
-///
-/// Blocks on the waiter until an event or the (optional, clamped) deadline, and
-/// returns a versioned `EventBatch` value — or a `refused` value if the
-/// capability layer declines (e.g. `wrong_thread`, which means PHP ran on a
-/// thread the occupancy model did not admit).
-unsafe extern "C" fn zif_reactor_wait(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let waiter = call.arg_value(1)?.string()?;
-                let requested = optional_int(call, 2)?;
-                let timeout = protocol::clamp_timeout(requested, call.execution_time_remaining());
+fn capability_wait(facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let waiter = call.arg_value(1)?.string()?;
+    let requested = optional_int(call, 2)?;
+    let timeout = protocol::clamp_timeout(requested, call.execution_time_remaining());
 
-                Ok(reactor_wait(waiter, timeout))
-            },
-        )
-    };
+    #[cfg(unix)]
+    return Ok(reactor_wait(
+        &facts.capabilities,
+        &facts.clock,
+        waiter,
+        timeout,
+    ));
+    #[cfg(windows)]
+    return Ok(reactor_wait(&facts.clock, waiter, timeout));
 }
 
-/// `ripht_reactor_watch(string $waiter, int $pid): array` → `{ok, token}` or a
-/// refusal.
-unsafe extern "C" fn zif_reactor_watch(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: as above.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let waiter = call.arg_value(1)?.string()?;
-                let raw_pid = call.arg_value(2)?.int()?;
+fn capability_watch(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let waiter = call.arg_value(1)?.string()?;
+    let raw_pid = call.arg_value(2)?.int()?;
 
-                Ok(reactor_watch(waiter, raw_pid))
-            },
-        )
-    };
+    #[cfg(unix)]
+    return Ok(reactor_watch(&_facts.capabilities, waiter, raw_pid));
+    #[cfg(windows)]
+    return Ok(reactor_watch(waiter, raw_pid));
 }
 
-/// `ripht_reactor_unwatch(string $waiter, string $token): array`
-unsafe extern "C" fn zif_reactor_unwatch(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: as above.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let waiter = call.arg_value(1)?.string()?;
-                let token = call.arg_value(2)?.string()?;
+fn capability_unwatch(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let waiter = call.arg_value(1)?.string()?;
+    let token = call.arg_value(2)?.string()?;
 
-                Ok(reactor_unwatch(waiter, token))
-            },
-        )
-    };
+    #[cfg(unix)]
+    return Ok(reactor_unwatch(&_facts.capabilities, waiter, token));
+    #[cfg(windows)]
+    return Ok(reactor_unwatch(waiter, token));
 }
 
-/// `ripht_reactor_notify(string $sender): array` → `{ok, status}`
-unsafe extern "C" fn zif_reactor_notify(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: as above.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let sender = call.arg_value(1)?.string()?;
+fn capability_notify(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let sender = call.arg_value(1)?.string()?;
 
-                Ok(reactor_notify(sender))
-            },
-        )
-    };
+    #[cfg(unix)]
+    return Ok(reactor_notify(&_facts.capabilities, sender));
+    #[cfg(windows)]
+    return Ok(reactor_notify(sender));
 }
 
-/// `ripht_reactor_consume_work(string $waiter, string $token): array`
-unsafe extern "C" fn zif_reactor_consume_work(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: as above.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let waiter = call.arg_value(1)?.string()?;
-                let token = call.arg_value(2)?.string()?;
+fn capability_consume_work(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let waiter = call.arg_value(1)?.string()?;
+    let token = call.arg_value(2)?.string()?;
 
-                Ok(reactor_consume_work(waiter, token))
-            },
-        )
-    };
+    #[cfg(unix)]
+    return Ok(reactor_consume_work(&_facts.capabilities, waiter, token));
+    #[cfg(windows)]
+    return Ok(reactor_consume_work(waiter, token));
 }
 
-/// `ripht_reactor_close(string $handle): array`
-unsafe extern "C" fn zif_reactor_close(execute_data: *mut c_void, return_value: *mut ReturnValue) {
-    // SAFETY: as above.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let handle = call.arg_value(1)?.string()?;
+fn capability_close(_facts: &ProcessFacts, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let handle = call.arg_value(1)?.string()?;
 
-                Ok(reactor_close(handle))
-            },
-        )
-    };
+    #[cfg(unix)]
+    return Ok(reactor_close(&_facts.capabilities, handle));
+    #[cfg(windows)]
+    return Ok(reactor_close(handle));
 }
 
 #[cfg(unix)]
-fn reactor_wait(waiter: &str, timeout: Option<i64>) -> PhpValue {
-    match capabilities::wait(waiter, timeout) {
-        Ok(events) => protocol::batch_value(&events),
+fn reactor_wait(
+    runtime: &CapabilityRuntime,
+    clock: &protocol::ProtocolClock,
+    waiter: &str,
+    timeout: Option<i64>,
+) -> PhpValue {
+    match runtime.wait(waiter, timeout) {
+        Ok(events) => protocol::batch_value(clock, &events),
         Err(error) => protocol::refused_value(error.reason()),
     }
 }
 
 #[cfg(windows)]
-fn reactor_wait(_waiter: &str, _timeout: Option<i64>) -> PhpValue {
+fn reactor_wait(
+    _clock: &protocol::ProtocolClock,
+    _waiter: &str,
+    _timeout: Option<i64>,
+) -> PhpValue {
     protocol::unsupported_platform()
 }
 
 #[cfg(unix)]
-fn reactor_watch(waiter: &str, raw_pid: i64) -> PhpValue {
+fn reactor_watch(runtime: &CapabilityRuntime, waiter: &str, raw_pid: i64) -> PhpValue {
     let Ok(pid) = u32::try_from(raw_pid) else {
         return protocol::refused_value("bad_pid");
     };
 
     match ProcessIdentity::read(pid) {
-        Ok(Some(identity)) => match capabilities::watch(waiter, identity) {
+        Ok(Some(identity)) => match runtime.watch(waiter, identity) {
             Ok(token) => protocol::ok_value([("token", PhpValue::from(token.as_str()))]),
             Err(error) => protocol::refused_value(error.reason()),
         },
@@ -452,8 +373,8 @@ fn reactor_watch(_waiter: &str, _raw_pid: i64) -> PhpValue {
 }
 
 #[cfg(unix)]
-fn reactor_unwatch(waiter: &str, token: &str) -> PhpValue {
-    match capabilities::unwatch(waiter, token) {
+fn reactor_unwatch(runtime: &CapabilityRuntime, waiter: &str, token: &str) -> PhpValue {
+    match runtime.unwatch(waiter, token) {
         Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
@@ -467,8 +388,8 @@ fn reactor_unwatch(_waiter: &str, _token: &str) -> PhpValue {
 /// A sender is not a waiter: the capability layer lets any serialized carrier
 /// notify through one.
 #[cfg(unix)]
-fn reactor_notify(sender: &str) -> PhpValue {
-    match capabilities::notify(sender) {
+fn reactor_notify(runtime: &CapabilityRuntime, sender: &str) -> PhpValue {
+    match runtime.notify(sender) {
         Ok(status) => protocol::ok_value([(
             "status",
             PhpValue::from(match status {
@@ -486,8 +407,8 @@ fn reactor_notify(_sender: &str) -> PhpValue {
 }
 
 #[cfg(unix)]
-fn reactor_consume_work(waiter: &str, token: &str) -> PhpValue {
-    match capabilities::consume_work(waiter, token) {
+fn reactor_consume_work(runtime: &CapabilityRuntime, waiter: &str, token: &str) -> PhpValue {
+    match runtime.consume_work(waiter, token) {
         Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
@@ -499,8 +420,8 @@ fn reactor_consume_work(_waiter: &str, _token: &str) -> PhpValue {
 }
 
 #[cfg(unix)]
-fn reactor_close(handle: &str) -> PhpValue {
-    match capabilities::close(handle) {
+fn reactor_close(runtime: &CapabilityRuntime, handle: &str) -> PhpValue {
+    match runtime.close(handle) {
         Ok(()) => protocol::ok_value([]),
         Err(error) => protocol::refused_value(error.reason()),
     }
@@ -530,12 +451,13 @@ fn optional_int(call: &Call<'_>, n: usize) -> native::NativeResult<Option<i64>> 
 // Owned natives: each closure captures the floor part it reaches
 // ---------------------------------------------------------------------------
 
-/// Registers the floor's natives on `php`: the plain [`FUNCTIONS`], then the 17
-/// owned natives, each closure capturing an `Arc` of the part of `floor` it uses.
+/// Registers the floor's natives on `php`: the plain [`FUNCTIONS`], then the owned
+/// natives, each closure capturing the exact part or process fact it uses.
 pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), ExtensionError> {
     php.functions(&FUNCTIONS)?;
 
     let reactor = floor.reactor();
+    let facts = floor.facts();
 
     // --- fd-readiness reactor (ripht_fd_*): int handles, distinct from the
     //     capability ripht_reactor_* family ---
@@ -645,6 +567,62 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             with(&reactor, std_stream),
         )
     }?;
+    // --- process-events capabilities: every callback captures this floor's one
+    //     execution-owned runtime ---
+    // SAFETY: each arginfo table is static and built only from valid `ArgInfo` rows.
+    unsafe {
+        owned(
+            php,
+            c"ripht_reactor_wait",
+            &WAIT_ARGINFO,
+            with_facts(&facts, capability_wait),
+        )
+    }?;
+    // SAFETY: as above.
+    unsafe {
+        owned(
+            php,
+            c"ripht_reactor_watch",
+            &WATCH_ARGINFO,
+            with_facts(&facts, capability_watch),
+        )
+    }?;
+    // SAFETY: as above.
+    unsafe {
+        owned(
+            php,
+            c"ripht_reactor_unwatch",
+            &WAITER_TOKEN_ARGINFO,
+            with_facts(&facts, capability_unwatch),
+        )
+    }?;
+    // SAFETY: as above.
+    unsafe {
+        owned(
+            php,
+            c"ripht_reactor_notify",
+            &NOTIFY_ARGINFO,
+            with_facts(&facts, capability_notify),
+        )
+    }?;
+    // SAFETY: as above.
+    unsafe {
+        owned(
+            php,
+            c"ripht_reactor_consume_work",
+            &WAITER_TOKEN_ARGINFO,
+            with_facts(&facts, capability_consume_work),
+        )
+    }?;
+    // SAFETY: as above.
+    unsafe {
+        owned(
+            php,
+            c"ripht_reactor_close",
+            &ONE_HANDLE_ARGINFO,
+            with_facts(&facts, capability_close),
+        )
+    }?;
     // --- outbound network: connect in Rust, hand PHP an opaque reactor handle ---
     // SAFETY: `NET_CONNECT_ARGINFO` is a static of this module built only from
     // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
@@ -670,12 +648,14 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
     //     Windows ---
     // SAFETY: `PROCESS_RUN_ARGINFO` is a static of this module built only from
     // `ArgInfo::return_type`, `ArgInfo::required` and `ArgInfo::nullable` rows.
+    let process_facts = Arc::clone(&facts);
+    let process_reactor = Arc::clone(&reactor);
     unsafe {
         owned(
             php,
             c"ripht_process_run",
             &PROCESS_RUN_ARGINFO,
-            with(&reactor, process_run),
+            move |call: &Call<'_>| process_run(&process_facts, &process_reactor, call),
         )
     }?;
     // SAFETY: `PROCESS_HARD_EXIT_ARGINFO` is a static of this module built only from
@@ -700,6 +680,30 @@ pub(super) fn register(php: &mut PhpRegistry<'_>, floor: &Floor) -> Result<(), E
             c"ripht_duplex_open",
             &DUPLEX_OPEN_ARGINFO,
             move |call: &Call<'_>| duplex_open(&endpoints, &opener, call),
+        )
+    }?;
+
+    // --- operation fingerprint: the secret is owned by this floor's process
+    //     facts and captured by both natives ---
+    let mint_state = Arc::clone(&facts);
+    // SAFETY: `FP_MINT_ARGINFO` is a static of this module built only from
+    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    unsafe {
+        owned(
+            php,
+            c"ripht_fingerprint_mint",
+            &FP_MINT_ARGINFO,
+            move |call: &Call<'_>| fingerprint_mint(&mint_state.fingerprints, call),
+        )
+    }?;
+    // SAFETY: `FP_VERIFY_ARGINFO` is a static of this module built only from
+    // `ArgInfo::return_type` and `ArgInfo::required` rows.
+    unsafe {
+        owned(
+            php,
+            c"ripht_fingerprint_verify",
+            &FP_VERIFY_ARGINFO,
+            move |call: &Call<'_>| fingerprint_verify(&facts.fingerprints, call),
         )
     }?;
 
@@ -728,6 +732,18 @@ where
     let reactor = Arc::clone(reactor);
 
     move |call: &Call<'_>| native(&reactor, call)
+}
+
+fn with_facts<N>(
+    facts: &Arc<ProcessFacts>,
+    native: N,
+) -> impl for<'f> Fn(&'f Call<'f>) -> NativeResult<PhpValue> + Send + Sync + 'static
+where
+    N: Fn(&ProcessFacts, &Call<'_>) -> NativeResult<PhpValue> + Send + Sync + 'static,
+{
+    let facts = Arc::clone(facts);
+
+    move |call: &Call<'_>| native(&facts, call)
 }
 
 /// Registers `body` as the owned native `name`, answering `internal_error` when the
@@ -977,14 +993,20 @@ fn net_connect_result(reactor: &Reactor, call: &Call<'_>) -> NativeResult<PhpVal
 /// class, config snapshot, and the projected wires) is PHP-built and travels over
 /// the socket, never argv/env. Refuses `fork_entry_unwired` until the engine entry
 /// has wired the fork.
-fn process_run(reactor: &Reactor, _call: &Call<'_>) -> NativeResult<PhpValue> {
-    Ok(match fork::spawn_child(reactor) {
-        Ok((handle, pid)) => protocol::ok_value([
-            ("handle", PhpValue::from(handle as i64)),
-            ("pid", PhpValue::from(pid)),
-        ]),
-        Err(reason) => protocol::refused_value(&reason),
-    })
+fn process_run(
+    facts: &super::ProcessFacts,
+    reactor: &Reactor,
+    _call: &Call<'_>,
+) -> NativeResult<PhpValue> {
+    Ok(
+        match fork::spawn_child(&facts.fork, &facts.fingerprints, reactor) {
+            Ok((handle, pid)) => protocol::ok_value([
+                ("handle", PhpValue::from(handle as i64)),
+                ("pid", PhpValue::from(pid)),
+            ]),
+            Err(reason) => protocol::refused_value(&reason),
+        },
+    )
 }
 
 /// `ripht_process_hard_exit(): never` ends this process at once: `SIGKILL` to
@@ -1115,56 +1137,28 @@ unsafe extern "C" fn zif_process_reap(execute_data: *mut c_void, return_value: *
 /// or a refusal `{…reason: 'secret_unavailable'}` when no secret is installed
 /// (FAIL-CLOSED). The MAC is HMAC-SHA256 over the exact bytes PHP hands us; Rust never
 /// sees the wire's structure.
-unsafe extern "C" fn zif_fingerprint_mint(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let body = call.arg_value(1)?.bytes()?;
+fn fingerprint_mint(state: &FingerprintState, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let body = call.arg_value(1)?.bytes()?;
 
-                Ok(match mac::mint(body) {
-                    Some(fp) => protocol::ok_value([("fp", PhpValue::from(fp.as_str()))]),
-                    None => protocol::refused_value("secret_unavailable"),
-                })
-            },
-        )
-    };
+    Ok(match state.mint(body) {
+        Some(fp) => protocol::ok_value([("fp", PhpValue::from(fp.as_str()))]),
+        None => protocol::refused_value("secret_unavailable"),
+    })
 }
 
 /// `ripht_fingerprint_verify(string $canonical_body, string $fp): array` →
 /// `{ok: true}` when a fresh MAC of the body matches `$fp` (CONSTANT-TIME compare), a
 /// refusal `fingerprint_invalid` when it does not, or `secret_unavailable` when no
 /// secret is installed. Never throws across the boundary.
-unsafe extern "C" fn zif_fingerprint_verify(
-    execute_data: *mut c_void,
-    return_value: *mut ReturnValue,
-) {
-    // SAFETY: PHP supplies both pointers for this active native invocation.
-    let _ = unsafe {
-        native::invoke(
-            execute_data,
-            return_value,
-            protocol::refused_value("internal_error"),
-            |call| {
-                let body = call.arg_value(1)?.bytes()?;
-                let fp = call.arg_value(2)?.string()?;
+fn fingerprint_verify(state: &FingerprintState, call: &Call<'_>) -> NativeResult<PhpValue> {
+    let body = call.arg_value(1)?.bytes()?;
+    let fp = call.arg_value(2)?.string()?;
 
-                Ok(match mac::verify(body, fp) {
-                    VerifyOutcome::Valid => protocol::ok_value([]),
-                    VerifyOutcome::Invalid => protocol::refused_value("fingerprint_invalid"),
-                    VerifyOutcome::SecretUnavailable => {
-                        protocol::refused_value("secret_unavailable")
-                    }
-                })
-            },
-        )
-    };
+    Ok(match state.verify(body, fp) {
+        VerifyOutcome::Valid => protocol::ok_value([]),
+        VerifyOutcome::Invalid => protocol::refused_value("fingerprint_invalid"),
+        VerifyOutcome::SecretUnavailable => protocol::refused_value("secret_unavailable"),
+    })
 }
 
 /// `ripht_process_memory(): array` → `{ok: true, rss: int, peak_rss: int}` in bytes,
@@ -1195,7 +1189,7 @@ mod tests {
     use std::thread;
 
     #[cfg(unix)]
-    use ripht_host::process::capabilities::{self, CapabilityScope};
+    use ripht_host::process::capabilities::{CapabilityRuntime, CapabilityScope};
     #[cfg(unix)]
     use ripht_host::process::events::ProcessEventOptions;
     #[cfg(unix)]
@@ -1238,15 +1232,19 @@ mod tests {
     /// Every reactor native that takes a waiter (plus `notify`, handed the waiter in
     /// a sender's place), called on the current thread, as `name=refusal` lines.
     #[cfg(unix)]
-    fn every_reactor_native(waiter: &str) -> String {
+    fn every_reactor_native(runtime: &CapabilityRuntime, waiter: &str) -> String {
+        let clock = protocol::ProtocolClock::default();
         let pid = i64::from(std::process::id());
         let answers = [
-            ("wait", reactor_wait(waiter, Some(0))),
-            ("watch", reactor_watch(waiter, pid)),
-            ("unwatch", reactor_unwatch(waiter, "token")),
-            ("notify", reactor_notify(waiter)),
-            ("consume_work", reactor_consume_work(waiter, "token")),
-            ("close", reactor_close(waiter)),
+            ("wait", reactor_wait(runtime, &clock, waiter, Some(0))),
+            ("watch", reactor_watch(runtime, waiter, pid)),
+            ("unwatch", reactor_unwatch(runtime, waiter, "token")),
+            ("notify", reactor_notify(runtime, waiter)),
+            (
+                "consume_work",
+                reactor_consume_work(runtime, waiter, "token"),
+            ),
+            ("close", reactor_close(runtime, waiter)),
         ];
 
         answers
@@ -1260,27 +1258,38 @@ mod tests {
     /// names it with no scope, and — once A's scope is gone, since the layer allows
     /// one scope per process — under a scope of its own.
     #[cfg(unix)]
-    fn off_thread_report(scope: CapabilityScope, receiver: &str) -> String {
-        let waiter = match capabilities::after_fork(receiver, ProcessEventOptions::default()) {
+    fn off_thread_report(
+        runtime: &CapabilityRuntime,
+        scope: CapabilityScope,
+        receiver: &str,
+    ) -> String {
+        let waiter = match runtime.after_fork(receiver, ProcessEventOptions::default()) {
             Ok(waiter) => waiter,
             Err(error) => return format!("after_fork={}\n", error.reason()),
         };
-        let own = refusal_of(&reactor_wait(&waiter, Some(0)));
+        let own = refusal_of(&reactor_wait(
+            runtime,
+            &protocol::ProtocolClock::default(),
+            &waiter,
+            Some(0),
+        ));
         let mut report = format!("own_thread_wait={own}\n");
 
         let unscoped = waiter.clone();
+        let unscoped_runtime = runtime.clone();
         report.push_str("[no_scope]\n");
         report.push_str(
-            &thread::spawn(move || every_reactor_native(&unscoped))
+            &thread::spawn(move || every_reactor_native(&unscoped_runtime, &unscoped))
                 .join()
                 .unwrap_or_else(|_| "panicked\n".to_string()),
         );
 
         drop(scope);
+        let scoped_runtime = runtime.clone();
         report.push_str("[own_scope]\n");
         report.push_str(
-            &thread::spawn(move || match CapabilityScope::enter() {
-                Ok(_scope) => every_reactor_native(&waiter),
+            &thread::spawn(move || match scoped_runtime.enter() {
+                Ok(_scope) => every_reactor_native(&scoped_runtime, &waiter),
                 Err(error) => format!("scope={}\n", error.reason()),
             })
             .join()
@@ -1301,8 +1310,9 @@ mod tests {
         let _globals = test_globals();
 
         let report = thread::spawn(|| {
-            let scope = CapabilityScope::enter().expect("capability scope on thread A");
-            let (sender, receiver) = capabilities::create_channel().expect("wake channel");
+            let runtime = CapabilityRuntime::default();
+            let scope = runtime.enter().expect("capability scope on thread A");
+            let (sender, receiver) = runtime.create_channel().expect("wake channel");
             let (mut read_end, write_end) = std::io::pipe().expect("report pipe");
 
             // SAFETY: the child runs only this thread's code and leaves by `_exit`,
@@ -1314,7 +1324,7 @@ mod tests {
             if pid == 0 {
                 drop(read_end);
                 let report = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    off_thread_report(scope, &receiver)
+                    off_thread_report(&runtime, scope, &receiver)
                 }))
                 .unwrap_or_else(|_| "child panicked\n".to_string());
                 let mut write_end = write_end;
@@ -1339,8 +1349,8 @@ mod tests {
                 "child status {status}: {report}"
             );
 
-            let _ = capabilities::close(&sender);
-            let _ = capabilities::close(&receiver);
+            let _ = runtime.close(&sender);
+            let _ = runtime.close(&receiver);
             drop(scope);
             report
         })
@@ -1430,8 +1440,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert_eq!(plain.len(), 11);
-        assert_eq!(owned.len(), 17);
+        assert_eq!(plain.len(), 3);
+        assert_eq!(owned.len(), 25);
         assert_eq!(plain, in_contract_order(&plain));
         assert_eq!(owned, in_contract_order(&owned));
         assert_eq!(registered.native_functions().len(), plain.len());

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Ripht\Console\Render;
 
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * A number field: a label and the value as entered, with optional bounds shown as a hint. The reducer
@@ -23,5 +25,19 @@ final class NumberField implements Element
         public readonly ?float $min = null,
         public readonly ?float $max = null,
         public readonly ?float $step = null,
-    ) {}
+    ) {
+        Validation::utf8('label', $label);
+        Validation::utf8('value', $value);
+        foreach (['min' => $min, 'max' => $max, 'step' => $step] as $name => $number) {
+            if ($number !== null && !is_finite($number)) {
+                throw InvalidArgument::value($name, 'must be finite');
+            }
+        }
+        if ($min !== null && $max !== null && $min > $max) {
+            throw InvalidArgument::value('min', 'must not exceed max');
+        }
+        if ($step !== null && $step <= 0.0) {
+            throw InvalidArgument::value('step', 'must be greater than zero');
+        }
+    }
 }

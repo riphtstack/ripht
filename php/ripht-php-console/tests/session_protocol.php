@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * SESSION PROTOCOL — inbound frame classification and the session's output hold, both pure.
  *
  * Handler-shaped bodies classify into ReadyFrame, RefusedFrame, and EventFrame in arrival order; a
@@ -11,7 +11,7 @@ declare(strict_types=1);
  * capacity, counts and flags what it drops, and always hands the output buffer ''. No natives, no
  * terminal.
  *
- * Run (from the package root): ~/.ripht/php/bin/php tests/session_protocol.php
+ * Run from the package root with `composer run test:protocol`.
  */
 
 require __DIR__ . '/../vendor/autoload.php';

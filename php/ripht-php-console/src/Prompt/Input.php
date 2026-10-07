@@ -5,10 +5,9 @@ declare(strict_types=1);
 namespace Ripht\Console\Prompt;
 
 use Ripht\Console\Contract\Console;
-use Ripht\Console\Contract\Prompt;
 use Ripht\Console\Contract\Element;
+use Ripht\Console\Contract\Prompt;
 use Ripht\Console\Contract\TerminalEvent;
-use Ripht\Console\Native\ConsoleFault;
 use Ripht\Console\Render\InputField;
 use Ripht\Console\Terminal\KeyCode;
 use Ripht\Console\Terminal\KeyEvent;
@@ -32,49 +31,7 @@ final class Input implements Prompt
         private readonly Console $console,
         private readonly string $label,
         private readonly bool $mask = false,
-    ) {}
-
-    /**
-     * Resolve the terminal capability from the scope's carried value (§6) and build the prompt.
-     * Refuses (as a fault) when no `Console` was carried — a dispatch-site mistake, surfaced loudly.
-     */
-    public static function fromEnv(mixed $carried, string $label, bool $mask = false): self
-    {
-        if (!$carried instanceof Console) {
-            throw ConsoleFault::noConsole();
-        }
-
-        return new self($carried, $label, $mask);
-    }
-
-    /**
-     * Each turn parks kernel-woken on the next event; a parent cancel or a Ctrl-C unwinds the park as a
-     * CancelSignal. Ctrl-C in raw mode is a key event, not a signal (§8), so an aborted state interrupts
-     * the scope, as SIGINT would: the next park releases as a CancelSignal with cause `Interrupt`, and
-     * one that leaves `Runtime::run` uncaught ends the process quietly with status 130.
-     */
-    public function run(Context $ctx): string
-    {
-        $events = $this->console->events($ctx);
-        $state = InputState::initial();
-
-        while (true) {
-            $this->console->render($this->view($state));
-            $state = self::reduce($state, $events->receive());
-
-            if ($state->submitted) {
-                return $state->value;
-            }
-            if ($state->aborted) {
-                $ctx->interrupt();
-            }
-        }
-    }
-
-    /** Packs interaction state into a render-intent. No glyphs/layout here — the engine owns those. */
-    private function view(InputState $state): Element
-    {
-        return new InputField($this->label, $state->value, $state->cursor, $this->mask);
+    ) {
     }
 
     /**
@@ -107,17 +64,41 @@ final class Input implements Prompt
         return $state;
     }
 
+    /**
+     * Each turn parks kernel-woken on the next event; a parent cancel or a Ctrl-C unwinds the park as a
+     * CancelSignal. Ctrl-C in raw mode is a key event, not a signal (§8), so an aborted state interrupts
+     * the scope, as SIGINT would: the next park releases as a CancelSignal with cause `Interrupt`, and
+     * one that leaves `Runtime::run` uncaught ends the process quietly with status 130.
+     */
+    public function run(Context $ctx): string
+    {
+        $events = $this->console->events($ctx);
+        $state = InputState::initial();
+
+        while (true) {
+            $this->console->render($this->view($state));
+            $state = self::reduce($state, $events->receive());
+
+            if ($state->submitted) {
+                return $state->value;
+            }
+            if ($state->aborted) {
+                $ctx->interrupt();
+            }
+        }
+    }
+
     private static function length(string $value): int
     {
-        return mb_strlen($value);
+        return mb_strlen($value, 'UTF-8');
     }
 
     private static function insert(InputState $state, string $text): InputState
     {
-        $chars = mb_str_split($state->value);
-        array_splice($chars, $state->cursor, 0, mb_str_split($text));
+        $chars = mb_str_split($state->value, 1, 'UTF-8');
+        array_splice($chars, $state->cursor, 0, mb_str_split($text, 1, 'UTF-8'));
 
-        return new InputState(implode('', $chars), $state->cursor + mb_strlen($text));
+        return new InputState(implode('', $chars), $state->cursor + mb_strlen($text, 'UTF-8'));
     }
 
     private static function deleteBefore(InputState $state): InputState
@@ -125,7 +106,7 @@ final class Input implements Prompt
         if ($state->cursor === 0) {
             return $state;
         }
-        $chars = mb_str_split($state->value);
+        $chars = mb_str_split($state->value, 1, 'UTF-8');
         array_splice($chars, $state->cursor - 1, 1);
 
         return new InputState(implode('', $chars), $state->cursor - 1);
@@ -133,12 +114,18 @@ final class Input implements Prompt
 
     private static function deleteAt(InputState $state): InputState
     {
-        $chars = mb_str_split($state->value);
+        $chars = mb_str_split($state->value, 1, 'UTF-8');
         if ($state->cursor >= count($chars)) {
             return $state;
         }
         array_splice($chars, $state->cursor, 1);
 
         return new InputState(implode('', $chars), $state->cursor);
+    }
+
+    /** Packs interaction state into a render-intent. No glyphs/layout here — the engine owns those. */
+    private function view(InputState $state): Element
+    {
+        return new InputField($this->label, $state->value, $state->cursor, $this->mask);
     }
 }

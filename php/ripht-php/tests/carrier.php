@@ -4,7 +4,7 @@ declare(strict_types=1);
 
 /**
  * The Wire/Registry projection carrier. Any Projectable projects to an inert
- * versioned value, crosses a REAL process boundary (pcntl fork + socket pair), and
+ * versioned value, crosses a REAL process boundary through `runProcess`, and
  * rehydrates-or-refuses on the far side; identity survives. Gating (undeclared /
  * ungranted / version-skew) is refusal-as-value, never a throw.
  *
@@ -14,13 +14,19 @@ declare(strict_types=1);
 
 require __DIR__ . '/../vendor/autoload.php';
 
+use Ripht\AppEntry;
+use Ripht\Apps;
+use Ripht\Contract\Context;
 use Ripht\Contract\HasCapabilities;
 use Ripht\Contract\IdentityKeyed;
 use Ripht\Contract\Projectable;
+use Ripht\Fixtures\CrossedPoint;
 use Ripht\Fixtures\FileCapability;
 use Ripht\Native\Fingerprint;
+use Ripht\Outcome\Completed;
 use Ripht\Outcome\Refused;
 use Ripht\Registry;
+use Ripht\Runtime\Runtime;
 use Ripht\Wire;
 
 /** A plain Projectable — identity is derived from its ctor args. */
@@ -126,38 +132,22 @@ try {
 $assert($notWireSafe, 'a non-wire-safe ctor arg throws at project-time (not a silent dead ref)');
 
 /**
- * 6) REAL process boundary: parent projects, a forked child rehydrates and returns
+ * 6) REAL process boundary: parent projects, a fresh child rehydrates and returns
  *    the rebuilt identity + a computed value; identity survives the crossing.
  */
-[$parentSock, $childSock] = stream_socket_pair(STREAM_PF_UNIX, STREAM_SOCK_STREAM, STREAM_IPPROTO_IP);
-$crossed = new Point(11, 31);
+$parentPid = getmypid() ?: 0;
+$crossed = new CrossedPoint(11, 31);
 $crossedWire = Wire::project($crossed);
-$pid = pcntl_fork();
-if ($pid === 0) {
-    fclose($parentSock);
-    $incoming = stream_get_contents($childSock);
-    /** @var array{v?: int, class?: string, args?: array<string, mixed>, id?: string, caps?: list<string>} $decoded */
-    $decoded = json_decode($incoming, true);
-    $childRegistry = new Registry();
-    $childRegistry->declare(Point::class);
-    $result = $childRegistry->rehydrate($decoded);
-    $reply = $result instanceof Point
-        ? json_encode(['id' => Wire::project($result)['id'], 'sum' => $result->x + $result->y], JSON_THROW_ON_ERROR)
-        : json_encode(['refused' => true], JSON_THROW_ON_ERROR);
-    fwrite($childSock, $reply);
-    fclose($childSock);
-    exit(0);
-}
-fclose($childSock);
-fwrite($parentSock, json_encode($crossedWire, JSON_THROW_ON_ERROR));
-stream_socket_shutdown($parentSock, STREAM_SHUT_WR);
-$reply = stream_get_contents($parentSock);
-fclose($parentSock);
-pcntl_waitpid($pid, $status);
-/** @var array{id?: string, sum?: int, refused?: bool} $childResult */
-$childResult = json_decode($reply, true);
+$child = new Runtime(
+    apps: Apps::single(new AppEntry(__DIR__ . '/fixtures/boot/app.php')),
+)->run(static fn (Context $context): mixed => $context->runProcess($crossed));
+$childResult = $child instanceof Completed && is_array($child->value) ? $child->value : [];
 $assert(($childResult['id'] ?? null) === $crossedWire['id'], 'identity survived a real process boundary');
 $assert(($childResult['sum'] ?? null) === 42, 'the far-side rehydrated object computed on real state (11+31)');
+$assert(
+    ($childResult['pid'] ?? 0) !== 0 && ($childResult['pid'] ?? 0) !== $parentPid,
+    'the projected value crossed into a fresh child process',
+);
 
 echo json_encode(['ok' => $failures === [], 'failures' => $failures], JSON_PRETTY_PRINT), "\n";
 exit($failures === [] ? 0 : 1);

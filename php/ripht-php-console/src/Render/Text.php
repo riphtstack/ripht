@@ -4,7 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Render;
 
-use Ripht\Console\Native\ConsoleFault;
+use Ripht\Console\Exception\InvalidArgument;
+use Ripht\Console\Validation;
 
 /**
  * One piece of text, and whether it is primary or incidental. `muted` marks incidental
@@ -22,7 +23,16 @@ final readonly class Text
         public string $text,
         public bool $muted = false,
         public array $spans = [],
-    ) {}
+    ) {
+        Validation::utf8('text', $text);
+        Validation::instances('spans', $spans, Span::class);
+        if ($spans !== [] && $text !== implode('', array_map(static fn (Span $span): string => $span->text, $spans))) {
+            throw InvalidArgument::value('text', 'must equal the concatenated span text');
+        }
+        if ($spans !== [] && $muted) {
+            throw InvalidArgument::value('muted', 'must be false for styled text');
+        }
+    }
 
     /** Incidental, de-emphasized text (a path, a timing, a count). */
     public static function muted(string $text): self
@@ -37,6 +47,11 @@ final readonly class Text
      */
     public static function spans(array $spans): self
     {
+        $spans = Validation::instances('spans', $spans, Span::class);
+        if ($spans === []) {
+            throw InvalidArgument::value('spans', 'must not be empty');
+        }
+
         return new self(implode('', array_map(static fn (Span $span): string => $span->text, $spans)), spans: $spans);
     }
 
@@ -45,10 +60,11 @@ final readonly class Text
      * token, `[/]` ends it, and `[[` is a literal `[`. Roles do not nest. Parsed once, here, into the
      * same value {@see self::spans()} builds; a string with no `[` is plain text and is not parsed.
      *
-     * @throws ConsoleFault on an unknown role, a nested or unclosed role, or an unmatched `[/]`
+     * @throws InvalidArgument on an unknown role, a nested or unclosed role, or an unmatched `[/]`
      */
     public static function markup(string $markup): self
     {
+        Validation::utf8('markup', $markup);
         if (!str_contains($markup, '[')) {
             return new self($markup);
         }
@@ -72,14 +88,14 @@ final readonly class Text
             }
             $close = strpos($markup, ']', $open);
             if ($close === false) {
-                throw ConsoleFault::badMarkup('a [ with no closing ]');
+                throw InvalidArgument::markup('a [ with no closing ]');
             }
             $tag = substr($markup, $open + 1, $close - $open - 1);
             $at = $close + 1;
 
             if ($tag === '/') {
                 if ($role === null) {
-                    throw ConsoleFault::badMarkup('a [/] with no open role');
+                    throw InvalidArgument::markup('a [/] with no open role');
                 }
                 $spans = self::withPart($spans, $buffer, $role);
                 $buffer = '';
@@ -87,14 +103,14 @@ final readonly class Text
                 continue;
             }
             if ($role !== null) {
-                throw ConsoleFault::badMarkup('roles do not nest');
+                throw InvalidArgument::markup('roles do not nest');
             }
             $spans = self::withPart($spans, $buffer, Role::Plain);
             $buffer = '';
-            $role = Role::tryFrom($tag) ?? throw ConsoleFault::badMarkup("unknown role [{$tag}]");
+            $role = Role::tryFrom($tag) ?? throw InvalidArgument::markup("unknown role [{$tag}]");
         }
         if ($role !== null) {
-            throw ConsoleFault::badMarkup("an unclosed [{$role->value}]");
+            throw InvalidArgument::markup("an unclosed [{$role->value}]");
         }
         $spans = self::withPart($spans, $buffer, Role::Plain);
 

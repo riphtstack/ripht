@@ -111,11 +111,11 @@ final class Scheduler
      */
     private ?array $idle = null;
 
-    /**
-     * When the open idle period reaches its threshold, or `PHP_INT_MAX` once the callback
-     * fired for it; null while no idle period is open.
-     */
+    /** When the open idle period reaches its threshold; null while none is open. */
     private ?int $idleDue = null;
+
+    /** Whether the callback already fired for the current idle period. */
+    private bool $idleFired = false;
 
     private int $virtualNs = 0;
 
@@ -319,6 +319,12 @@ final class Scheduler
         $this->root = $root;
     }
 
+    /** Break the run's completed root/scheduler reference after root teardown. @internal */
+    public function releaseRoot(): void
+    {
+        $this->root = null;
+    }
+
     /**
      * The run's root context, or null before a {@see Runtime} adopted one.
      *
@@ -428,12 +434,44 @@ final class Scheduler
         $this->ready[] = [$fiber, $value];
     }
 
+    /** Convert a float timer duration without allowing PHP's float-to-int overflow behavior. @internal */
+    public static function timerNanoseconds(float $seconds, string $operation): int
+    {
+        if (!is_finite($seconds)) {
+            throw ClockRefused::duration($operation, $seconds);
+        }
+        $nanoseconds = max(0.0, $seconds) * 1_000_000_000;
+        if ($nanoseconds >= (float) PHP_INT_MAX) {
+            throw ClockRefused::duration($operation, $seconds);
+        }
+
+        return (int) $nanoseconds;
+    }
+
+    /** Add a timer delay to this scheduler's clock without wrapping or saturating. @internal */
+    public function deadlineAfter(int $nanoseconds, string $operation): int
+    {
+        $delay = max(0, $nanoseconds);
+        $now = $this->now();
+        if ($now > PHP_INT_MAX - $delay) {
+            throw ClockRefused::deadlineOverflow($operation, $now, $delay);
+        }
+
+        return $now + $delay;
+    }
+
     /** Park the running fiber until `$ns` from now elapses (or its context cancels). */
     public function parkOnTimer(int $ns): void
     {
+        $this->parkUntil($this->deadlineAfter($ns, 'a scheduled timer'));
+    }
+
+    /** Park the running fiber until an already-checked absolute deadline. @internal */
+    public function parkUntil(int $deadlineNs): void
+    {
         $fiber = \Fiber::getCurrent()
-            ?? throw new \LogicException('parkOnTimer must run inside a scheduled fiber');
-        $this->timers[] = [$this->now() + max(0, $ns), $fiber];
+            ?? throw new \LogicException('a timer park must run inside a scheduled fiber');
+        $this->timers[] = [$deadlineNs, $fiber];
         $signal = \Fiber::suspend();
         if ($signal instanceof CancelSignal) {
             throw $signal;
@@ -769,7 +807,11 @@ final class Scheduler
      */
     public function awaitSignalSubscription(): void
     {
-        $deadline = hrtime(true) + self::SUBSCRIPTION_WAIT_NS;
+        $started = hrtime(true);
+        if ($started > PHP_INT_MAX - self::SUBSCRIPTION_WAIT_NS) {
+            throw ClockRefused::deadlineOverflow('the signal subscription wait', $started, self::SUBSCRIPTION_WAIT_NS);
+        }
+        $deadline = $started + self::SUBSCRIPTION_WAIT_NS;
         while ($this->signalWatch !== null) {
             $remainingNs = $deadline - hrtime(true);
             if ($remainingNs <= 0) {
@@ -827,6 +869,7 @@ final class Scheduler
                 /** A fiber about to step ends the open idle period. */
                 if ($this->ready !== []) {
                     $this->idleDue = null;
+                    $this->idleFired = false;
                 }
                 while ($this->ready !== []) {
                     [$fiber, $value] = array_shift($this->ready);
@@ -1021,7 +1064,7 @@ final class Scheduler
         $now = Clock::nowNs();
         $this->heldSinceNs ??= $now;
 
-        return max(0, $this->heldSinceNs + $this->heldClockLimitNs - $now);
+        return max(0, $this->heldClockLimitNs - ($now - $this->heldSinceNs));
     }
 
     /**
@@ -1087,36 +1130,45 @@ final class Scheduler
 
     /**
      * The due point of the open idle period, opening one at `now() + $afterNs` when none is
-     * open; null once the period's callback fired. A due point past the clock's range
-     * saturates to `PHP_INT_MAX`, which never fires and never bounds a wait.
+     * open; null once the period's callback fired.
      */
     private function openIdlePeriod(int $afterNs): ?int
     {
+        if ($this->idleFired) {
+            return null;
+        }
         if ($this->idleDue === null) {
-            $now = $this->now();
-            $this->idleDue = $now > PHP_INT_MAX - $afterNs ? PHP_INT_MAX : $now + $afterNs;
+            $this->idleDue = $this->deadlineAfter($afterNs, 'an idle callback');
         }
 
-        return $this->idleDue === PHP_INT_MAX ? null : $this->idleDue;
+        return $this->idleDue;
     }
 
     /**
      * Run the idle callback when the open period reached `$idleDue`, once: the period's due
-     * point moves to `PHP_INT_MAX` before the call, so it cannot fire again until a fiber
-     * steps. The call is on the loop, outside every fiber; a throw, including the one a park
-     * raises there, is recorded in {@see faults}.
+     * point is marked fired before the call, so it cannot fire again until a fiber steps.
+     * The call is on the loop, outside every fiber; a throw, including the one a park raises
+     * there, is recorded in {@see faults}.
      */
     private function fireIdleWhenDue(?int $idleDue): void
     {
         if ($idleDue === null || $this->idle === null || $this->now() < $idleDue) {
             return;
         }
-        $this->idleDue = PHP_INT_MAX;
+        $this->idleFired = true;
         try {
             ($this->idle['callback'])();
         } catch (\Throwable $fault) {
             $this->faults[] = $fault;
         }
+    }
+
+    /** Remove the idle hook after its deadline computation refuses. @internal */
+    public function disableIdle(): void
+    {
+        $this->idle = null;
+        $this->idleDue = null;
+        $this->idleFired = false;
     }
 
     /** Read a signal frame already waiting on the watch, without blocking. */

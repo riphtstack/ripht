@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Ripht\Console\Prompt;
 
+use Ripht\Console\Validation;
+
 /**
  * One option in a {@see Select} or {@see MultiSelect}: a display label and the value it stands for.
  * The prompt shows labels and returns values, so `Select<T>` returns the chosen `T` (not the wrapper)
@@ -17,5 +19,7 @@ final readonly class Choice
     public function __construct(
         public string $label,
         public mixed $value,
-    ) {}
+    ) {
+        Validation::utf8('choice label', $label);
+    }
 }

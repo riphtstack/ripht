@@ -733,8 +733,7 @@ where
             .map(|(slot, command)| (slot as u32, command))
             .collect::<BTreeMap<_, _>>();
         let init = Arc::new(init);
-        let snapshot_origin =
-            HostSnapshotOrigin::allocate().ok_or(RuntimeError::HostSnapshotIdentityExhausted)?;
+        let snapshot_origin = HostSnapshotOrigin::allocate();
         let (status_tx, status) = watch::channel(HostSnapshotPublication::Unavailable(
             HostSnapshotUnavailable::Incomplete,
         ));

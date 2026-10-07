@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * A multi-select and a spinner running concurrently in one session, each in its own region: whether
  * the list stays on screen while the spinner animates.
  */
@@ -27,12 +27,14 @@ new Runtime()->run(static function (Context $c): void {
         $spinning = $console->region();
         $picking = $console->region();
         $ctx->parallel([
-            static fn (Context $x): array => MultiSelect::fromEnv($picking, 'PICK-FEATURES', [
+            static fn (Context $x): array => new MultiSelect($picking, 'PICK-FEATURES', [
                 new Choice('auth', 'auth'),
                 new Choice('cache', 'cache'),
             ])->run($x),
-            static fn (Context $x): mixed => Spinner::fromEnv($spinning)->run($x, 'LOADING-DEFAULTS', static function (Context $w): void {
+            static fn (Context $x): bool => new Spinner($spinning)->run($x, 'LOADING-DEFAULTS', static function (Context $w): bool {
                 Time::sleep(1.5);
+
+                return true;
             }),
         ]);
     });

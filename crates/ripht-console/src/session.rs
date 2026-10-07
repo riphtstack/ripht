@@ -44,8 +44,8 @@ use std::time::{Duration, Instant};
 use anstyle::RgbColor;
 use ripht_terminal::{
     AltScreen, ForegroundStatus, TerminalEvent, TerminalInput, TerminalInputConfig,
-    TerminalKeyCode, TerminalKeyEventKind, TerminalKeyModifiers, TerminalNamedKey, TerminalOutput,
-    inspect_terminal,
+    TerminalInputWait, TerminalKeyCode, TerminalKeyEventKind, TerminalKeyModifiers,
+    TerminalNamedKey, TerminalOutput, inspect_terminal,
 };
 use serde_json::{Map, Value, json};
 
@@ -53,7 +53,7 @@ use crate::element::{Element, Tone};
 use crate::facts::{ENV_NAMES, EnvSnapshot, Facts};
 use crate::human;
 use crate::terminal::Viewport;
-use crate::theme::Brand;
+use crate::theme::{Brand, Glyphs, MAX_BRAND_GLYPH_BYTES, brand_glyph_is_valid};
 use crate::wire;
 
 mod capture;
@@ -65,10 +65,6 @@ pub const VERSION: u64 = wire::VERSION;
 /// The largest frame body accepted. A larger length prefix means the stream is corrupt or hostile, and
 /// no allocation is made for it. PHP's own encoder refuses a larger render before sending it.
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
-
-/// How long the terminal thread waits on input before it looks at the socket again. It bounds the delay
-/// between a render frame arriving and it being drawn.
-const INPUT_POLL: Duration = Duration::from_millis(20);
 
 /// How often a shown spinner advances one frame. The engine owns the clock, so the spinner keeps
 /// turning while PHP is busy and costs PHP nothing.
@@ -83,26 +79,12 @@ const INBOUND_CAPACITY: usize = 8;
 /// session.
 const OUTBOUND_CAPACITY: usize = 1024;
 
-/// How long the writer waits on a peer that is not reading before it checks whether the session is
-/// closing. On Unix it is the socket send timeout; on Windows it bounds a `WSAPoll` for writability
-/// (see [`wait`]).
-const WRITE_TICK: Duration = Duration::from_millis(100);
-
-/// How long the reader waits on a quiet socket before it reads it again. On Unix it is the socket
-/// receive timeout: on macOS a thread blocked in `recv` on a Unix stream socket can miss the wakeup for
-/// the peer's half-close when it lands just after the peer's last bytes, and then sleeps with EOF
-/// already readable. A fresh read returns that EOF at once, so this bounds how late the reader sees
-/// PHP's `finish`. On Windows it bounds a `WSAPoll` for readability, which reports a half-close on its
-/// own; there the tick only bounds how long the reader goes between reads.
-const READ_TICK: Duration = Duration::from_millis(50);
-
 /// How long the whole closing drain — whatever is still queued, then the refusal — may take once the
 /// session is closing. After it the writer stops, however much is left.
 const CLOSING_DRAIN: Duration = Duration::from_secs(1);
 
-/// The longest glyph accepted in a brand, in bytes, and how many distinct glyphs the process keeps.
-/// Brand glyphs are interned for the life of the process, so both bound the leak.
-const MAX_GLYPH: usize = 32;
+/// How many distinct brand glyphs the process keeps. Brand glyphs are interned for the life of the
+/// process, so this bounds the leak.
 const MAX_GLYPHS: usize = 256;
 
 /// The longest value one environment variable may carry in the config.
@@ -226,13 +208,21 @@ pub trait SessionTerminal {
     /// Returns why the frame could not be written; the session refuses `terminal_failed`.
     fn draw(&mut self, rendered: &str) -> Result<(), String>;
 
-    /// Waits up to `timeout` for one terminal event.
+    /// Returns a thread-safe handle that wakes the current or next input wait.
+    fn waker(&self) -> Result<SessionWaker, String>;
+
+    /// Waits for one terminal event, an external wake, or the optional deadline.
     ///
     /// # Errors
     ///
     /// Returns why input could not be read; the session refuses `terminal_failed`.
-    fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, String>;
+    fn wait(&mut self, deadline: Option<Instant>) -> Result<TerminalInputWait, String>;
 }
+
+/// Thread-safe wake action for one session terminal.
+pub type SessionWaker = Arc<dyn Fn() + Send + Sync>;
+
+type SessionWakeSlot = Arc<Mutex<Option<SessionWaker>>>;
 
 /// The socket a session is served over: the std stream a duplex endpoint's socket converts into, a Unix
 /// stream socket on Unix.
@@ -266,17 +256,27 @@ pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result
     wait::prepare(&socket).map_err(broken)?;
     let reader = thread_socket(&socket).map_err(broken)?;
     let writer = thread_socket(&socket).map_err(broken)?;
+    let (reader_wait, reader_wake) =
+        wait::SocketWait::new(&reader, wait::Interest::Read).map_err(broken)?;
+    let (writer_wait, writer_wake) =
+        wait::SocketWait::new(&writer, wait::Interest::Write).map_err(broken)?;
 
     let (frames, queue) = mpsc::sync_channel(INBOUND_CAPACITY);
     let outbox = Arc::new(Outbox::default());
+    let wake = SessionWakeSlot::default();
     let mut hangup = Hangup {
         socket,
         outbox: Arc::clone(&outbox),
         writer: Some(thread::spawn({
             let outbox = Arc::clone(&outbox);
-            move || write_frames(writer, &outbox)
+            move || write_frames(writer, &outbox, writer_wait)
         })),
-        reader: Some(thread::spawn(move || read_frames(reader, &frames))),
+        reader: Some(thread::spawn({
+            let wake = Arc::clone(&wake);
+            move || read_frames(reader, frames, &wake, reader_wait)
+        })),
+        writer_wake,
+        reader_wake,
     };
 
     // Rebound after `hangup` so the receiver drops first on every path, including unwinding: a reader
@@ -285,7 +285,7 @@ pub fn session<T: SessionTerminal>(socket: SessionSocket, terminal: T) -> Result
     // Declared last so it drops first: the terminal is restored before anything reaches PHP.
     let mut terminal = terminal;
 
-    let outcome = serve(&queue, &outbox, &mut terminal);
+    let outcome = serve(&queue, &outbox, &wake, &mut terminal);
     drop(terminal);
 
     let refusal = outcome.as_ref().err().map(|refusal| {
@@ -315,6 +315,7 @@ fn thread_socket(socket: &SessionSocket) -> io::Result<SessionSocket> {
 fn serve<T: SessionTerminal>(
     queue: &Receiver<Inbound>,
     outbox: &Outbox,
+    wake: &SessionWakeSlot,
     terminal: &mut T,
 ) -> Result<(), Refusal> {
     let config = match queue.recv() {
@@ -339,6 +340,11 @@ fn serve<T: SessionTerminal>(
     terminal
         .open(config.mode)
         .map_err(|detail| Refusal::new(RefusalCode::TerminalUnavailable, detail))?;
+    *wake.lock().unwrap_or_else(PoisonError::into_inner) = Some(
+        terminal
+            .waker()
+            .map_err(|detail| Refusal::new(RefusalCode::TerminalUnavailable, detail))?,
+    );
     outbox.push(ready(), Kind::Other)?;
 
     let mut shown: Vec<Element> = Vec::new();
@@ -379,7 +385,7 @@ fn serve<T: SessionTerminal>(
             shown = elements;
             clock = shown
                 .iter()
-                .any(|element| matches!(element, Element::Spinner { .. }))
+                .any(contains_spinner)
                 .then(|| clock.unwrap_or_else(Instant::now));
             animate(&mut shown, clock);
             draw(terminal, &shown, facts, brand)?;
@@ -396,11 +402,14 @@ fn serve<T: SessionTerminal>(
             drawn_at = Instant::now();
         }
 
-        let Some(event) = terminal
-            .read(INPUT_POLL)
+        let deadline = clock.map(|_| drawn_at + SPINNER_TICK);
+        let event = match terminal
+            .wait(deadline)
             .map_err(|detail| Refusal::new(RefusalCode::TerminalFailed, detail))?
-        else {
-            continue;
+        {
+            TerminalInputWait::Event(event) => event,
+            TerminalInputWait::Woken | TerminalInputWait::Deadline => continue,
+            _ => continue,
         };
 
         let resize = matches!(event, TerminalEvent::Resize(_));
@@ -438,9 +447,29 @@ fn animate(elements: &mut [Element], clock: Option<Instant>) {
     let now = (start.elapsed().as_millis() / SPINNER_TICK.as_millis()) as usize;
 
     for element in elements {
-        if let Element::Spinner { frame, .. } = element {
-            *frame = now;
+        animate_element(element, now);
+    }
+}
+
+fn contains_spinner(element: &Element) -> bool {
+    match element {
+        Element::Spinner { .. } => true,
+        Element::Layout { children, .. } => {
+            children.iter().any(|(_, child)| contains_spinner(child))
         }
+        _ => false,
+    }
+}
+
+fn animate_element(element: &mut Element, frame: usize) {
+    match element {
+        Element::Spinner { frame: current, .. } => *current = frame,
+        Element::Layout { children, .. } => {
+            for (_, child) in children {
+                animate_element(child, frame);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -597,35 +626,41 @@ impl Outbox {
     fn expired(&self) -> bool {
         self.lock().expired()
     }
+
+    fn close_deadline(&self) -> Option<Instant> {
+        self.lock().closing.map(|since| since + CLOSING_DRAIN)
+    }
 }
 
 /// Ends the session's socket and threads when dropped: starts the closing drain, waits for the writer,
 /// shuts the socket down, waits for the reader.
 ///
 /// Shutting down both directions is what wakes a reader waiting on the socket and what PHP observes as
-/// the close; dropping this end's handles alone would not, because the threads hold clones. While
-/// unwinding the joins are skipped — the writer still exits within one [`WRITE_TICK`], because its
-/// next write fails on the shut-down socket. On Unix that failure is an `EPIPE` error, not a fatal
-/// `SIGPIPE`, because a Rust host ignores `SIGPIPE` from startup.
+/// the close; dropping this end's handles alone would not, because the threads hold clones. Both I/O
+/// owners receive explicit wakes and are joined on ordinary and unwinding paths. On Unix a peer-close
+/// write failure is `EPIPE`, not a fatal `SIGPIPE`, because a Rust host ignores `SIGPIPE` from startup.
 struct Hangup {
     socket: SessionSocket,
     outbox: Arc<Outbox>,
     writer: Option<JoinHandle<()>>,
     reader: Option<JoinHandle<()>>,
+    writer_wake: wait::SocketWaker,
+    reader_wake: wait::SocketWaker,
 }
 
 impl Hangup {
     fn finish(&mut self) {
         self.outbox.close(None);
+        self.writer_wake.wake();
 
-        let joining = !thread::panicking();
-        if joining && let Some(writer) = self.writer.take() {
+        if let Some(writer) = self.writer.take() {
             let _ = writer.join();
         }
 
         let _ = self.socket.shutdown(Shutdown::Both);
+        self.reader_wake.wake();
 
-        if joining && let Some(reader) = self.reader.take() {
+        if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
     }
@@ -638,9 +673,16 @@ impl Drop for Hangup {
 }
 
 /// The writer thread: queued frames onto the socket until the closing drain ends.
-fn write_frames(mut socket: SessionSocket, outbox: &Outbox) {
+fn write_frames(mut socket: SessionSocket, outbox: &Outbox, mut wait: wait::SocketWait) {
     while let Some(frame) = outbox.next() {
-        if write_resuming(&mut socket, &frame, || outbox.expired(), wait::idle_write).is_err() {
+        if write_resuming(
+            &mut socket,
+            &frame,
+            || outbox.expired(),
+            |socket| wait.wait(socket, outbox.close_deadline()),
+        )
+        .is_err()
+        {
             return;
         }
     }
@@ -653,7 +695,7 @@ fn write_resuming<W: Write>(
     writer: &mut W,
     frame: &[u8],
     give_up: impl Fn() -> bool,
-    idle: impl Fn(&W),
+    mut idle: impl FnMut(&W) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut offset = 0;
 
@@ -672,7 +714,7 @@ fn write_resuming<W: Write>(
                 if give_up() {
                     return Err(error);
                 }
-                idle(&*writer);
+                idle(&*writer)?;
             }
             Err(error) => return Err(error),
         }
@@ -683,26 +725,49 @@ fn write_resuming<W: Write>(
 
 /// The reader thread: frames off the socket into the queue until EOF, a fault, or the terminal thread
 /// stops listening.
-fn read_frames(mut socket: SessionSocket, frames: &SyncSender<Inbound>) {
+fn read_frames(
+    mut socket: SessionSocket,
+    frames: SyncSender<Inbound>,
+    wake: &SessionWakeSlot,
+    mut wait: wait::SocketWait,
+) {
     loop {
-        let inbound = match read_frame(&mut socket, &wait::idle_read) {
+        let inbound = match read_frame(&mut socket, |socket| wait.wait(socket, None)) {
             Ok(Some(body)) => Inbound::Frame(body),
-            Ok(None) => return,
+            Ok(None) => {
+                drop(frames);
+                wake_session(wake);
+                return;
+            }
             Err(error) => Inbound::Fault(error.to_string()),
         };
         let fault = matches!(inbound, Inbound::Fault(_));
 
-        if frames.send(inbound).is_err() || fault {
+        if frames.send(inbound).is_err() {
+            return;
+        }
+        wake_session(wake);
+        if fault {
             return;
         }
     }
 }
 
+fn wake_session(wake: &SessionWakeSlot) {
+    let waker = wake.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    if let Some(waker) = waker {
+        waker();
+    }
+}
+
 /// Reads one frame body, or `None` at a clean EOF between frames. `idle` waits on a quiet reader (see
 /// [`fill`]).
-fn read_frame<R: Read>(reader: &mut R, idle: &impl Fn(&R)) -> io::Result<Option<Vec<u8>>> {
+fn read_frame<R: Read>(
+    reader: &mut R,
+    mut idle: impl FnMut(&R) -> io::Result<()>,
+) -> io::Result<Option<Vec<u8>>> {
     let mut header = [0_u8; 4];
-    if !fill(reader, &mut header, idle)? {
+    if !fill(reader, &mut header, &mut idle)? {
         return Ok(None);
     }
 
@@ -715,7 +780,7 @@ fn read_frame<R: Read>(reader: &mut R, idle: &impl Fn(&R)) -> io::Result<Option<
     }
 
     let mut body = vec![0_u8; length];
-    if !fill(reader, &mut body, idle)? && length > 0 {
+    if !fill(reader, &mut body, &mut idle)? && length > 0 {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
 
@@ -725,7 +790,11 @@ fn read_frame<R: Read>(reader: &mut R, idle: &impl Fn(&R)) -> io::Result<Option<
 /// Fills `buffer`, returning `false` when EOF arrives before the first byte. EOF part-way through is an
 /// error: the stream ended inside a frame. A read that finds nothing — a receive timeout on Unix,
 /// `WouldBlock` on Windows — waits with `idle` and is read again from the byte it reached.
-fn fill<R: Read>(reader: &mut R, buffer: &mut [u8], idle: &impl Fn(&R)) -> io::Result<bool> {
+fn fill<R: Read>(
+    reader: &mut R,
+    buffer: &mut [u8],
+    idle: &mut impl FnMut(&R) -> io::Result<()>,
+) -> io::Result<bool> {
     let mut filled = 0;
 
     while filled < buffer.len() {
@@ -741,7 +810,7 @@ fn fill<R: Read>(reader: &mut R, buffer: &mut [u8], idle: &impl Fn(&R)) -> io::R
                         | io::ErrorKind::Interrupted
                 ) =>
             {
-                idle(&*reader);
+                idle(&*reader)?;
             }
             Err(error) => return Err(error),
         }
@@ -887,14 +956,18 @@ fn decode_ramp(value: Value, field: &str) -> Result<([RgbColor; 3], [u8; 3]), St
 fn decode_glyph(value: Value, name: &str) -> Result<(&'static str, &'static str), String> {
     let path = format!("brand.marks.{name}");
     let mut glyph = object(value, &path)?;
-    let mut text = |form: &str| match take(&mut glyph, form)? {
-        Value::String(text) if !text.is_empty() && text.len() <= MAX_GLYPH => intern(text)
+    let mut text = |form: &str, glyphs: Glyphs| match take(&mut glyph, form)? {
+        Value::String(text) if brand_glyph_is_valid(&text, glyphs) => intern(text)
             .ok_or_else(|| format!("more than {MAX_GLYPHS} distinct brand glyphs in this process")),
-        _ => Err(format!(
-            "{path}.{form} must be a string of 1 to {MAX_GLYPH} bytes"
+        _ if glyphs == Glyphs::Unicode => Err(format!(
+            "{path}.{form} must be one printable, one-column grapheme of 1 to {MAX_BRAND_GLYPH_BYTES} bytes"
         )),
+        _ => Err(format!("{path}.{form} must be one printable ASCII byte")),
     };
-    let pair = (text("unicode")?, text("ascii")?);
+    let pair = (
+        text("unicode", Glyphs::Unicode)?,
+        text("ascii", Glyphs::Ascii)?,
+    );
     finish(glyph, &path)?;
 
     Ok(pair)
@@ -1126,13 +1199,25 @@ impl SessionTerminal for Tty {
         Ok(())
     }
 
-    fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, String> {
+    fn waker(&self) -> Result<SessionWaker, String> {
+        let waker = self
+            .input
+            .as_ref()
+            .ok_or_else(|| "terminal input is not open".to_string())?
+            .waker();
+
+        Ok(Arc::new(move || {
+            let _ = waker.wake();
+        }))
+    }
+
+    fn wait(&mut self, deadline: Option<Instant>) -> Result<TerminalInputWait, String> {
         let input = self
             .input
             .as_mut()
             .ok_or_else(|| "terminal input is not open".to_string())?;
 
-        input.read(timeout).map_err(|error| error.to_string())
+        input.wait(deadline).map_err(|error| error.to_string())
     }
 }
 
@@ -1166,6 +1251,8 @@ mod tests {
         panic_on_draw: bool,
         /// Unmeasured unless a test sets it; a scripted resize sets it to the new row count.
         rows: Option<usize>,
+        wake: Arc<(Mutex<u64>, Condvar)>,
+        observed_wake: u64,
     }
 
     impl Scripted {
@@ -1177,6 +1264,8 @@ mod tests {
                 drawn: false,
                 panic_on_draw: false,
                 rows: None,
+                wake: Arc::new((Mutex::new(0), Condvar::new())),
+                observed_wake: 0,
             }
         }
 
@@ -1210,18 +1299,54 @@ mod tests {
             Ok(())
         }
 
-        fn read(&mut self, timeout: Duration) -> Result<Option<TerminalEvent>, String> {
+        fn waker(&self) -> Result<SessionWaker, String> {
+            let wake = Arc::clone(&self.wake);
+
+            Ok(Arc::new(move || {
+                let (generation, ready) = &*wake;
+                let mut generation = generation.lock().unwrap_or_else(PoisonError::into_inner);
+                *generation = generation.wrapping_add(1);
+                ready.notify_one();
+            }))
+        }
+
+        fn wait(&mut self, deadline: Option<Instant>) -> Result<TerminalInputWait, String> {
             // Input starts once something is on screen, so a resize always has a frame to redraw.
             match self.drawn.then(|| self.events.pop_front()).flatten() {
                 Some(event) => {
                     if let TerminalEvent::Resize(size) = &event {
                         self.rows = Some(usize::from(size.rows()));
                     }
-                    Ok(Some(event))
+                    Ok(TerminalInputWait::Event(event))
                 }
                 None => {
-                    thread::sleep(timeout);
-                    Ok(None)
+                    let (generation, ready) = &*self.wake;
+                    let mut current = generation.lock().unwrap_or_else(PoisonError::into_inner);
+                    loop {
+                        if *current != self.observed_wake {
+                            self.observed_wake = *current;
+                            return Ok(TerminalInputWait::Woken);
+                        }
+                        match deadline {
+                            Some(deadline) => {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    return Ok(TerminalInputWait::Deadline);
+                                }
+                                let (next, timeout) = ready
+                                    .wait_timeout(current, remaining)
+                                    .unwrap_or_else(PoisonError::into_inner);
+                                current = next;
+                                if timeout.timed_out() && *current == self.observed_wake {
+                                    return Ok(TerminalInputWait::Deadline);
+                                }
+                            }
+                            None => {
+                                current =
+                                    ready.wait(current).unwrap_or_else(PoisonError::into_inner);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1308,7 +1433,7 @@ mod tests {
                 socket: &mut self.0,
                 until: Instant::now() + Duration::from_secs(5),
             };
-            read_frame(&mut reader, &|_| {})
+            read_frame(&mut reader, |_| Ok(()))
         }
 
         fn close(&self) {
@@ -1792,6 +1917,31 @@ mod tests {
     }
 
     #[test]
+    fn config_refuses_invalid_brand_marks_before_interning() {
+        for invalid in ["\n", "two", "界"] {
+            let mut value = config("inline");
+            value["brand"]["marks"]["wedge"]["unicode"] = json!(invalid);
+            assert_eq!(
+                decode_config(value).unwrap_err(),
+                format!(
+                    "brand.marks.wedge.unicode must be one printable, one-column grapheme of 1 to {MAX_BRAND_GLYPH_BYTES} bytes"
+                )
+            );
+        }
+
+        let mut ascii = config("inline");
+        ascii["brand"]["marks"]["wedge"]["ascii"] = json!("OK");
+        assert_eq!(
+            decode_config(ascii).unwrap_err(),
+            "brand.marks.wedge.ascii must be one printable ASCII byte"
+        );
+
+        let mut combining = config("inline");
+        combining["brand"]["marks"]["wedge"]["unicode"] = json!("e\u{301}");
+        assert!(decode_config(combining).is_ok());
+    }
+
+    #[test]
     fn a_config_with_an_unknown_field_is_refused() {
         let mut value = config("inline");
         value["color"] = json!(true);
@@ -1830,7 +1980,7 @@ mod tests {
         php.send(&config("inline"));
         php.receive();
         php.send(&json!({"v": 9, "elements": []}));
-        thread::sleep(INPUT_POLL * 3);
+        thread::sleep(Duration::from_millis(60));
         php.send(&render("recovered"));
         php.close();
         php.receive();
@@ -1877,6 +2027,24 @@ mod tests {
         assert!(draws(&log).last().unwrap().contains("last"));
     }
 
+    fn nested_spinner(message: &str) -> Value {
+        json!({
+            "v": 3,
+            "elements": [
+                {"kind": "line", "text": {"text": "top", "muted": false}},
+                {
+                    "kind": "layout",
+                    "direction": "column",
+                    "gap": 0,
+                    "children": [{
+                        "size": {"fit": true},
+                        "element": {"kind": "spinner", "message": message}
+                    }]
+                }
+            ]
+        })
+    }
+
     fn spinner(message: &str) -> Value {
         json!({"v": 3, "elements": [{"kind": "spinner", "message": message}]})
     }
@@ -1888,7 +2056,7 @@ mod tests {
 
         php.send(&config("inline"));
         php.receive();
-        php.send(&spinner("waiting"));
+        php.send(&nested_spinner("waiting"));
         thread::sleep(Duration::from_millis(500));
         php.close();
         php.receive();
@@ -2222,7 +2390,7 @@ mod tests {
 
         let fixture = b"\x00\x00\x00\x14{\"ready\":true,\"v\":3}";
         assert_eq!(
-            read_frame(&mut &fixture[..], &|_| {}).unwrap(),
+            read_frame(&mut &fixture[..], |_| Ok(())).unwrap(),
             Some(br#"{"ready":true,"v":3}"#.to_vec())
         );
     }
@@ -2327,7 +2495,7 @@ mod tests {
             calls: 0,
         };
 
-        write_resuming(&mut writer, &frame, || false, |_| {}).unwrap();
+        write_resuming(&mut writer, &frame, || false, |_| Ok(())).unwrap();
 
         assert_eq!(
             writer.written, frame,
@@ -2350,6 +2518,8 @@ mod tests {
             .unwrap();
         wait::prepare(&endpoint).expect("the endpoint is prepared");
         let writer = thread_socket(&endpoint).expect("the writer's socket");
+        let (writer_wait, _writer_wake) =
+            wait::SocketWait::new(&writer, wait::Interest::Write).expect("writer wait");
         let outbox = Arc::new(Outbox::default());
         for body in &bodies {
             let mut frame = (body.len() as u32).to_be_bytes().to_vec();
@@ -2358,11 +2528,11 @@ mod tests {
         }
         let writing = thread::spawn({
             let outbox = Arc::clone(&outbox);
-            move || write_frames(writer, &outbox)
+            move || write_frames(writer, &outbox, writer_wait)
         });
 
-        // PHP reads nothing for several write ticks, then drains.
-        thread::sleep(WRITE_TICK * 6);
+        // PHP reads nothing long enough to fill the socket, then drains.
+        thread::sleep(Duration::from_millis(600));
         let mut php = Php(php);
         for (index, expected) in bodies.iter().enumerate() {
             let received = php
@@ -2425,7 +2595,7 @@ mod tests {
             calls: 0,
         };
 
-        let read = read_frame(&mut reader, &|_| {})
+        let read = read_frame(&mut reader, |_| Ok(()))
             .unwrap()
             .expect("one whole frame");
         assert_eq!(
@@ -2434,7 +2604,7 @@ mod tests {
             "byte-exact, with no restarted prefix"
         );
         assert!(
-            read_frame(&mut reader, &|_| {}).unwrap().is_none(),
+            read_frame(&mut reader, |_| Ok(())).unwrap().is_none(),
             "a clean EOF between frames"
         );
     }

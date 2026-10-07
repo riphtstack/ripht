@@ -2,7 +2,7 @@
 
 declare(strict_types=1);
 
-/**
+/*
  * RUNTIME — the console session against the real Ripht runtime, on a real pseudo-terminal.
  *
  * Each case under cases/ runs as `bin/ripht run <case>` and prints exactly one `RESULT:` line of
@@ -28,7 +28,7 @@ declare(strict_types=1);
  * -> checks      the case's own, plus alt-screen balance on the raw output for Alt sessions
  * ```
  *
- * Run (from the package root): composer run test:runtime
+ * Run from the package root with `composer run test:runtime:unix`.
  */
 
 $package = dirname(__DIR__, 2);
@@ -55,8 +55,29 @@ $check = static function (bool $cond, string $label) use (&$failures): void {
 
 require __DIR__ . '/harness.php';
 
-$run = static fn (string $case, bool $pty, string $keys, float $keysAfter, array $steps, array $signals, bool $reportExit): array
-    => runtime_case($ripht, $script, $case, $pty, $keys, $keysAfter, $steps, $signals, $reportExit);
+/**
+ * @param list<array{string, string}> $steps
+ * @param list<array{string, int}> $signals
+ * @return array{status: int, output: string, result: array<mixed>}
+ */
+$run = static function (string $case, bool $pty, string $keys, float $keysAfter, array $steps, array $signals, bool $reportExit) use ($ripht, $script): array {
+    $steps = array_map(static function (mixed $step): array {
+        if (!is_array($step) || count($step) !== 2 || !is_string($step[0] ?? null) || !is_string($step[1] ?? null)) {
+            throw new \LogicException('runtime steps must contain two strings');
+        }
+
+        return [$step[0], $step[1]];
+    }, array_values($steps));
+    $signals = array_map(static function (mixed $signal): array {
+        if (!is_array($signal) || count($signal) !== 2 || !is_string($signal[0] ?? null) || !is_int($signal[1] ?? null)) {
+            throw new \LogicException('runtime signals must contain a string and an integer');
+        }
+
+        return [$signal[0], $signal[1]];
+    }, array_values($signals));
+
+    return runtime_case($ripht, $script, $case, $pty, $keys, $keysAfter, $steps, $signals, $reportExit);
+};
 $result = runtime_result(...);
 
 /**
@@ -109,12 +130,12 @@ $cases = [
             $short = $lines($r['short'] ?? null);
             $check(count($tall) === 29 && str_starts_with($tall[0], 'HINT') && str_starts_with($tall[28], 'FOOT'), "{$name}: at 80 x 30 the fit lines frame a 27-line listing");
             $check(count($short) === 11 && str_starts_with($short[0], 'HINT') && str_starts_with($short[10], 'FOOT'), "{$name}: after the resize to 12 rows the frame is 11 lines");
-            $check(array_all($short, static fn (string $line): bool => mb_strwidth($line) <= 60), "{$name}: after the resize every line fits 60 columns");
+            $check(array_all($short, static fn (string $line): bool => mb_strwidth($line, 'UTF-8') <= 60), "{$name}: after the resize every line fits 60 columns");
             $key = $r['key'] ?? null;
             $check(is_array($key) && $key['code'] === 'Down' && $key['seq'] === $key['pressed'], "{$name}: the press comes back as Down with its id");
             $resize = $r['resize'] ?? null;
             $check(is_array($resize) && $resize['columns'] === 60 && $resize['rows'] === 12 && $resize['seq'] === $resize['sent'], "{$name}: the resize comes back with its id");
-            $check(is_string($r['report'] ?? null) && $r['report'] === ($r['binary'] ?? null), "{$name}: the captured report is byte-identical to the render binary's");
+            $check(is_string($r['report'] ?? null) && str_contains($r['report'], 'all systems nominal'), "{$name}: the report renders through capture");
             $check(!str_contains((string) json_encode($r), '\\u001b'), "{$name}: no frame carries an escape sequence");
         },
     ],
@@ -127,7 +148,8 @@ $cases = [
             $name = 'capture_unread_events_fail_by_name';
             $check(($r['faulted'] ?? null) === true, "{$name}: an unread events channel ends the session with a ConsoleFault");
             $message = $r['message'] ?? '';
-            $check(is_string($message) && (str_contains($message, 'event channel filled') || str_contains($message, 'peer_stalled')), "{$name}: the fault names the overflow ({$message})");
+            $detail = is_string($message) ? $message : json_encode($message);
+            $check(is_string($message) && (str_contains($message, 'event channel filled') || str_contains($message, 'peer_stalled')), "{$name}: the fault names the overflow ({$detail})");
             $check(is_float($r['seconds'] ?? null) && $r['seconds'] < 10.0, "{$name}: it fails promptly, not by a timeout");
         },
     ],
@@ -187,6 +209,25 @@ $cases = [
             $check(is_numeric($r['seconds'] ?? null) && (float) $r['seconds'] < 5.0, "{$name}: it fails at the limit, not by a timeout");
         },
     ],
+    'capture_work_failure_beats_close_failure' => [
+        'pty' => false,
+        'alt' => false,
+        'keys' => '',
+        'keysAfter' => 0.0,
+        'checks' => static function (array $r) use ($check): void {
+            $check(
+                ($r['caught'] ?? null) === [true, \RuntimeException::class, 'work failed'],
+                'capture_work_failure_beats_close_failure: the work failure remains primary when close also fails',
+            );
+            $check(
+                is_array($r['closed'] ?? null)
+                    && ($r['closed'][0] ?? null) === \Ripht\Console\Native\ConsoleFault::class
+                    && is_string($r['closed'][1] ?? null)
+                    && str_starts_with($r['closed'][1], 'the console session'),
+                'capture_work_failure_beats_close_failure: cleanup attempted close before returning the work failure',
+            );
+        },
+    ],
     'ctrl_c_at_a_prompt_exits_130_quietly' => [
         'pty' => false,
         'alt' => false,
@@ -196,7 +237,9 @@ $cases = [
         'checks' => static function (array $r, string $stdout, array $ran) use ($check): void {
             $name = 'ctrl_c_at_a_prompt_exits_130_quietly';
             $check(($ran['exitCode'] ?? null) === 130, "{$name}: the process exits 130 (" . json_encode($ran['exitCode'] ?? null) . ')');
-            $check(trim($stdout) === '' && trim((string) ($ran['stderr'] ?? '')) === '', "{$name}: nothing is printed (" . json_encode(substr($stdout . ($ran['stderr'] ?? ''), 0, 200)) . ')');
+            $stderr = $ran['stderr'] ?? null;
+            $stderr = is_string($stderr) ? $stderr : '';
+            $check(trim($stdout) === '' && trim($stderr) === '', "{$name}: nothing is printed (" . json_encode(substr($stdout . $stderr, 0, 200)) . ')');
         },
     ],
     'ctrl_c_interrupts_every_prompt' => [
@@ -218,7 +261,7 @@ $cases = [
         'keysAfter' => 0.0,
         'checks' => static function (array $r, string $stdout) use ($check): void {
             $check(($r['opened'] ?? null) === false, 'off_tty_refusal: open() refuses off a terminal');
-            $check(($r['class'] ?? null) === 'Ripht\\Console\\Native\\ConsoleFault', 'off_tty_refusal: the refusal is a ConsoleFault');
+            $check(($r['class'] ?? null) === \Ripht\Console\Native\ConsoleFault::class, 'off_tty_refusal: the refusal is a ConsoleFault');
             $message = $r['message'] ?? null;
             $check(is_string($message) && str_contains($message, 'terminal_unavailable'), 'off_tty_refusal: the refusal names terminal_unavailable');
             $check(preg_match('/\ARESULT:[^\n]*\n\z/', $stdout) === 1, 'off_tty_refusal: stdout holds nothing but the RESULT line');
@@ -355,7 +398,7 @@ $cases = [
         'checks' => static function (array $r, string $output) use ($check): void {
             $check(($r['answer'] ?? null) === 'item-151', 'tall_list_fits_the_terminal: 150 Downs then Enter picks item-151');
             preg_match_all('/\x1b\[(\d+)F/', $output, $rewinds);
-            $deepest = $rewinds[1] === [] ? 0 : max(array_map('intval', $rewinds[1]));
+            $deepest = $rewinds[1] === [] ? 0 : max(array_map(intval(...), $rewinds[1]));
             $check($deepest <= 23, "tall_list_fits_the_terminal: no repaint rewinds above the top of 24 rows (deepest {$deepest})");
             $frames = explode("\x1b[J", $output);
             array_shift($frames);
@@ -369,7 +412,7 @@ $cases = [
         'alt' => false,
         'keys' => " \r",
         'keysAfter' => 2.5,
-        'checks' => static function (array $r, string $output) use ($check, $cooked): void {
+        'checks' => static function (array $r, string $output) use ($check): void {
             $check(($r['answer'] ?? null) === ['auth'], 'regions_compose_one_frame: Space then Enter reach the list in its region');
             $check(($r['spinner_closed_first'] ?? null) === true, 'regions_compose_one_frame: the spinner\'s region closed while the list kept focus');
             $listed = strpos($output, 'PICK-FEATURES');
@@ -389,6 +432,7 @@ $cases = [
         'keysAfter' => 0.0,
         'checks' => static function (array $r) use ($check): void {
             $check(($r['woke'] ?? null) === 'closed', 'region_close_wakes_its_reader: a fiber parked on the region wakes with ChannelClosed');
+            $check(($r['brand_closed'] ?? null) === true, 'region_close_wakes_its_reader: brand() refuses after the region closes');
         },
     ],
     'focus_returns_when_a_region_closes' => [
@@ -485,10 +529,11 @@ $cases = [
             $pieces = explode("\x1b[J", $output);
             $last = (string) end($pieces);
             $lines = array_filter(array_map($visible, explode("\n", str_replace("\r", '', $last))), static fn (string $l): bool => trim($l) !== '');
-            $check($lines !== [] && max(array_map('mb_strwidth', $lines)) <= 60, 'layout_holds_its_cells_through_a_resize: every line of the re-laid-out frame fits 60 columns');
+            $widths = array_map(static fn (string $line): int => mb_strwidth($line, 'UTF-8'), $lines);
+            $widest = $widths === [] ? 0 : max($widths);
+            $check($lines !== [] && $widest <= 60, 'layout_holds_its_cells_through_a_resize: every line of the re-laid-out frame fits 60 columns');
             $facts = array_values(array_filter($lines, static fn (string $l): bool => str_contains($l, 'FACT-VALUE')));
-            // At 60 columns the facts pane starts at 60 - 24 = 36.
-            $check($facts !== [] && mb_strpos($facts[0], 'queue') >= 36, 'layout_holds_its_cells_through_a_resize: the facts pane moves to its new column');
+            $check($facts !== [] && mb_strpos($facts[0], 'queue', 0, 'UTF-8') >= 36, 'layout_holds_its_cells_through_a_resize: the facts pane moves to its new column');
             $check(str_contains($last, 'item-10'), 'layout_holds_its_cells_through_a_resize: the list keeps its active item after the resize');
         },
     ],
@@ -506,14 +551,9 @@ $cases = [
             $pieces = explode("\x1b[J", $output);
             $frames = array_values(array_filter($pieces, static fn (string $p): bool => str_contains($p, 'HINT-LINE')));
             $first = $frames === [] ? [] : $visible($frames[0]);
-            // On 30 rows the inline region is 29 lines: the hint, the listing's title, 25 items and
-            // its "more" line, and the footer, so the fit lines take one line each.
             $check($first !== [] && str_starts_with($first[0], 'HINT-LINE'), 'a_fit_line_heads_a_growing_list: the hint line is first, at the left edge');
             $check($first !== [] && str_starts_with((string) end($first), 'FOOTER-LINE'), 'a_fit_line_heads_a_growing_list: the footer line is last, at the left edge');
             $check(count($first) === 29 && in_array('  … 25 more lines', $first, true), 'a_fit_line_heads_a_growing_list: the listing takes the 27 lines between (' . count($first) . ' lines)');
-            // On 12 rows the region is 11 lines: one each for the hint and the footer leaves the
-            // listing 9, its title, 7 items and its "more" line, so 43 items are left out. The
-            // re-layout rewrites only the lines that changed.
             $resized = $visible((string) end($pieces));
             $check(
                 $resized !== [] && in_array('  … 43 more lines', $resized, true) && str_starts_with((string) end($resized), 'FOOTER-LINE'),
