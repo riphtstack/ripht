@@ -12,8 +12,8 @@ WHAT IT IS
   A general, PHP-native runtime library: transparent Swoole-style scheduling of I/O
   and CPU work over the Ripht (Rust) reactor, with NO async/await; a versioned
   value-projection carrier for crossing process/wire boundaries; capability-carrying
-  execution contexts. Framework-agnostic — a plain PHP app, Consumer, or any framework
-  are equally consumers. It is NOT built for Consumer.
+  execution contexts. Framework-agnostic — a plain PHP app or any framework
+  are equally consumers. It is NOT built for any one framework.
 
   Two ratified contracts bound the work:
     CONTRACT.md  — the frozen ripht_* NATIVE floor (ripht <-> ripht-php), 22 functions.
@@ -36,14 +36,14 @@ PROVEN (each stage green before the next; all PHPStan level max, clippy -D warni
         Refused when ungranted; calling fiber parks.                                  c55_runprocess.php
   C6    Cancellable Transport on ripht_net_connect: fixture request returns; a
         deadline cancels an in-flight read as Cancelled(Deadline).                    c6_transport.php
-  C7    Generality: a PLAIN non-Consumer app runs concurrently, no await; opt-in
+  C7    Generality: a PLAIN app with no framework runs concurrently, no await; opt-in
         Ripht\Interop\Revolt runs an Amp coroutine.                     c7_generality.php + examples/plain_app.php
   C8    SURFACE v1.4 ratified + proven; handed to the framework session; P1 native-
         swap path recorded (below).
   C9    Channel/select streaming (same-scheduler, no native): backpressure, capacity-0
         rendezvous, fan-out, select fan-in, close/drain, SendOnClosed, deadline-cancel,
         and an unwakeable cycle → HostFault(deadlock).                                c9_channel.php
-  --    Example suite: seven runnable non-Consumer examples cover the whole surface.  stage_examples.rs
+  --    Example suite: seven runnable no-framework examples cover the whole surface.  stage_examples.rs
         (plain_app · streaming · worker_pool · supervision · capabilities · remote_call · interop)
   FIX   Fixed-Findings round (SURFACE v1.6): cancel-safe runProcess/Cpu (SIGKILL+reap,   c8_cancel_cleanup.php
         no leak); non-blocking + deadline-cancellable connect (17 natives, +net_connect_result);
@@ -109,7 +109,7 @@ VERIFY
   cargo test -p ripht-php-host -- --test-threads=1   # all stage gates (serial; non-ZTS)
   php/vendor/bin/phpstan clear-result-cache && composer -d php run stan   # PHPStan level max @ 8.4
   cargo clippy -p ripht-php-host --all-targets --all-features -- -D warnings && cargo fmt -p ripht-php-host --check
-  composer -d php run example                        # the plain, non-Consumer app
+  composer -d php run example                        # the plain app, no framework
   grep -rn -E "async\(|->await\(|Amp\\\\" php/src | grep -v src/Interop/   # MUST be empty
   # gates are scoped to the ripht-php-host package: the shared workspace carries an
   # in-progress console crate, so --workspace fmt/clippy/test are contended, not this library's state.

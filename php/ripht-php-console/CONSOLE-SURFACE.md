@@ -1,9 +1,9 @@
 # CONSOLE-SURFACE — v1.18 (2026-10-01, both sides)
 
 The ratified seam between **`ripht-php-console` (terminal mechanism)** and its **consumers** (a plain PHP
-CLI, consumer `Tui`/`Console`, any tool). This file IS the boundary: consumers code to it, the lib
+CLI, a framework's TUI layer, any tool). This file IS the boundary: consumers code to it, the lib
 implements it, both sides ratify every change — mirroring `ripht-php/SURFACE.md`. Reconciled from consumer's
-v0.1 draft + the mechanism-side answers to its four ⚑; **signed off by the consumer consumer + this lib's
+v0.1 draft + the mechanism-side answers to its four ⚑; **signed off by the consumer review + this lib's
 owner**. Changes after v1.0 are ratified by both sides.
 
 > **v1.1 (2026-09-27, both-signed):** §1 corrected — a prompt is **NOT** a `Ripht\Contract\Runnable`.
@@ -74,12 +74,12 @@ owner**. Changes after v1.0 are ratified by both sides.
 > to the focused region. **`Console::flush()`** (§5.2): a render is on its way before busy work starts.
 > **Emit economy** (§5.2): identical frames are never sent twice.
 
-> **v1.9 (2026-09-29, the CONSUMER foundations asks; boundary-approved plan, owner go):** **batching**
+> **v1.9 (2026-09-29, a consumer's foundations asks; boundary-approved plan, owner go):** **batching**
 > (§5.2): several region changes, one composed frame. **Wire v3** (§5.1, §10): styled **text spans**
 > with theme roles, and a **layout** element (panes in rows and columns, laid out in Rust by taffy). A
 > retained element tree with patches is scoped only (§10, "Retained tree"), not built.
 
-> **v1.10 (2026-09-30, the CONSUMER screen asks; boundary-approved plan, owner approved):** a **`fit`** pane
+> **v1.10 (2026-09-30, a consumer's screen asks; boundary-approved plan, owner approved):** a **`fit`** pane
 > size, as large as the pane's content, and a **`Line`** element, text from the left edge with no glyph
 > (§10). Both are additive on wire v3, so `v` stays 3.
 
@@ -97,7 +97,7 @@ owner**. Changes after v1.0 are ratified by both sides.
 > (§5.3): the same handler, decode, layout and render, drawing on no terminal and sending each frame back
 > to PHP as text when asked. It is how a screen is tested on the production path. Additive on wire v3.
 
-> **v1.15 (2026-10-01, the CONSUMER screen-test move):** a capture session runs on the deterministic clock
+> **v1.15 (2026-10-01, a consumer's screen-test move):** a capture session runs on the deterministic clock
 > (§5.3): it holds the clock only while a control's reply is owed. A closed capture session leaves no PHP
 > heap behind (on ripht-php SURFACE v1.23's `Duplex::holdTime`, `closedBy()` and `forgetReap`).
 
@@ -116,8 +116,8 @@ interfaces only (see v1.2). All PHP is `declare(strict_types=1)`, PHPStan **leve
 
 ## The one test that decides every line
 
-> Would a plain, non-Consumer PHP CLI need this? **Yes → MECHANISM**, lives in `ripht-php-console`.
-> **No, it encodes an app decision → POLICY**, lives in consumer `Tui`/`Console`.
+> Would a plain PHP CLI with no framework need this? **Yes → MECHANISM**, lives in `ripht-php-console`.
+> **No, it encodes an app decision → POLICY**, lives in the consumer's TUI layer.
 
 `ripht-php-console` speaks **only Ripht vocabulary**. No consumer type ever appears in it — no `Err`, no
 `Scope`, no consumer `Cancelled`. The mechanism renders + reads events; the consumer classifies + composes.
@@ -172,13 +172,13 @@ $choice = $ctx->spawn(
 ```
 
 **`Choice<T>` carries a generic value:** `Select<T>` returns the selected **value `T`** (not the `Choice`
-wrapper), and `MultiSelect<T>` returns `list<T>`. A prompt returning its bare value means consumer's
+wrapper), and `MultiSelect<T>` returns `list<T>`. A prompt returning its bare value means the consumer's
 `Completed(T)→T` mapping needs no unwrap step.
 
 - Returns **`T`** (the chosen/entered value) on normal completion.
 - Its outcome, observed by the runner, is a ripht `Completion` — `Completed($value)` normally,
   `Cancelled` on Ctrl-C-as-event.
-- The consumer maps it. consumer `Classify`: `Completed→T`, `Cancelled→` consumer `Cancelled`. **The lib
+- The consumer maps it, for example `Completed→T`, `Cancelled→` its own `Cancelled`. **The lib
   never knows those consumer types exist.**
 
 ## §2 — Terminal events as reactor input (zero-poll)
@@ -232,18 +232,18 @@ every consumer, so it is MECHANISM:
 `Table` · `Tree`
 
 Each is **policy-free**: structural config + injected `Brand`, returns `T`. **No** baked theming, **no**
-validation beyond structural, **no** app semantics, **no** i18n. Everything above that line is consumer (§7).
+validation beyond structural, **no** app semantics, **no** i18n. Everything above that line is the consumer's (§7).
 
 ## §4 — Render engine, Brand, and render-intents
 
-The render engine is Rust-side (`crates/ripht-console`, promoted from Consumer's `render/`). A PHP component
+The render engine is Rust-side (`crates/ripht-console`). A PHP component
 computes interaction **state** (selected index, filter text, cursor) and emits a structured render
 **intent**; Rust renders width-aware/unicode-correct. **PHP never builds ANSI.**
 
 The render-intent is **not a bespoke schema — it is the engine's `Element` content model** (§10). PHP
 builds an `Element` tree (the `Ripht\Console\Contract` mirror) + state, and emits it as a **versioned
 wire value** via `Native\Renderer`; Rust decodes wire→`Element`→`human::render`→bytes (the decoder is
-`crates/ripht-console/src/wire.rs`, promoted from Consumer's `render/native.rs`). Transport today is a pipe
+`crates/ripht-console/src/wire.rs`). Transport today is a pipe
 to the compiled `ripht-console-render` binary; ~~at Phase 3 it becomes the in-process `ripht_console_render`
 native over the same wire + decoder (§10, v1.4).~~ — superseded 2026-09-28 (v1.5): at Phase 3 it becomes the
 `"console"` duplex endpoint (§5.1), whose handler runs the same `wire.rs` decoder on the frame bytes.
@@ -260,7 +260,7 @@ final readonly class Brand {
 ```
 Laws: `Brand` carries **accent + marks only** — semantic colors (green=success…) and box-drawing are
 **universal, owned by the engine**, never in `Brand`. Body text is never repainted. **`Brand` TYPE ∈ this
-lib; `Brand` VALUES ∈ consumer.**
+lib; `Brand` VALUES ∈ the consumer.**
 
 ## §5 — Output path / duplex (v1 scope)
 
@@ -535,7 +535,7 @@ enum caps). Build against `ripht-php` SURFACE **v1.6**.
 Reduction: console needs authority + one terminal capability, not Context's capability-half, so the
 Context→authority-only split lands on its own timeline without blocking console.
 
-## §7 — What consumer owns (explicitly OUT of the lib)
+## §7 — What a consumer owns (explicitly OUT of the lib)
 
 | Concern | Owner |
 |---|---|
@@ -543,10 +543,10 @@ Context→authority-only split lands on its own timeline without blocking consol
 | Component catalog as policy-free Units | console lib |
 | Render engine, box-drawing, semantic colors | console lib (Rust) |
 | `Brand` TYPE, `Element` mirror TYPES, terminal `Capability` TYPE | console lib |
-| `Brand` VALUES (accent, glyphs), `Element` VALUES | consumer `Tui` |
-| Flow/wizard composition, prompt sequencing | consumer `Tui` |
-| Validation policy, i18n, label resolution | consumer `Tui`/`Console` |
-| Mapping a `Completion` into consumer `T`/`Err`/`Cancelled` | consumer `Classify` |
+| `Brand` VALUES (accent, glyphs), `Element` VALUES | the consumer's TUI layer |
+| Flow/wizard composition, prompt sequencing | the consumer's TUI layer |
+| Validation policy, i18n, label resolution | the consumer's TUI layer |
+| Mapping a `Completion` into the consumer's `T`/`Err`/`Cancelled` | the consumer's classifier |
 
 ## §8 — Cancellation and cleanup (cannot be skipped)
 
@@ -574,7 +574,7 @@ Context→authority-only split lands on its own timeline without blocking consol
 Every output is an `Element` render-intent over the one output path; the difference is a **render mode**
 the lib owns:
 
-- **Inline redrawable region** (Consumer's promoted `render/live.rs` `Console`: redraw-a-card, pipe-safe
+- **Inline redrawable region** (the `crates/ripht-console` live `Console`: redraw-a-card, pipe-safe
   transcript fallback) — the default for single/multi-line prompts (Input/Select/MultiSelect/Spinner/
   Progress).
 - **Alt-screen mode** (enter/leave the alternate buffer, RAII-restored exactly like raw-mode) — the
@@ -588,7 +588,7 @@ frame); changing mode means a new session: layout is the lib's, display-context 
 ## §10 — The `Element` mirror + Tone set + render-intent wire (co-defined)
 
 The PHP `Element` mirror TYPES live in `Ripht\Console\Render` (concrete mechanism vocabulary — NOT
-`Contract/` per v1.2; consumer builds values, the types are the lib's). Mirrors the Rust engine's
+`Contract/` per v1.2; the consumer builds values, the types are the lib's). Mirrors the Rust engine's
 `element.rs`:
 
 - `Element` variants: `Heading{level}` · `Facts` · `Table{columns,rows}` · `Status{tone,emphasis,subject,
@@ -675,10 +675,10 @@ consumer ever needs a primitive the set lacks, that is a ratified addition here,
   where each element is an assoc keyed by its backed-`ElementKind` `kind` token (lowercase; widget kinds
   snake_case, e.g. `input_field`, `multi_choice_list`) carrying its reified fields; enums travel as their
   `->value`; `Text` is `{text, muted}`. The PHP `Render\Wire::encode(list<Element>): array` is the single
-  encoder (never hand-craft wire); the Rust decoder (`crates/ripht-console/src/wire.rs`, promoting Consumer's
+  encoder (never hand-craft wire); the Rust decoder (`crates/ripht-console/src/wire.rs`, extending the earlier
   `render/native.rs` pattern) reads it **destructively, refusing unknown keys/kinds/enums as a VALUE** (a
   rendered red diagnostic, never a panic) and **refuses an unknown `v` as a value** too. This extends
-  Consumer's (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
+  (unversioned) terminal wire with the `v` envelope + full `Tone`(6)/`StatusEmphasis`/verdict-`Rule`
   coverage its decoder lacked. **Landed [v1.4]:** `Render\Wire` encoder + the Rust `wire.rs` decoder +
   the `ripht-console-render` binary, proven end-to-end over a pipe transport. ~~The Phase-3
   `ConsoleExtension` reuses `wire.rs` as a PhpValue front-end (no second decoder).~~ — superseded 2026-09-28
@@ -697,14 +697,14 @@ cannot outlive its session. The `Spinner` prompt clears its line when its work s
 
 ## §11 — Ratification
 
-**v1.0 — frozen 2026-09-27, both sides** (this lib's owner + the consumer consumer). The consumer consumer
+**v1.0 — frozen 2026-09-27, both sides** (this lib's owner + the consumer review). The consumer review
 signed off; the two previously-open items are closed — `TerminalEvent` shape = interface + sealed variant
 classes + `TerminalEventKind` enum (§2); the render-intent wire's consumer contract is versioned /
 validated-at-emit / refused-as-value, with the exact bytes the lib's to finalize (§10). Changes after v1.0
 are ratified by both sides, same loop that took `ripht-php`'s SURFACE to v1.6.
 
 **v1.5 — 2026-09-28.** The console duplex endpoint and its session protocol (§5.1), control fixed at open, and the
-removal of the four `Console` terminal-control methods. The owner ratified the removal; the Consumer side
+removal of the four `Console` terminal-control methods. The owner ratified the removal; the consumer side
 has no callers of them. The core worker (endpoint wiring) and the boundary review (source gate on the
 handler, `142a0b8`) signed.
 
@@ -722,23 +722,23 @@ ripht-php's `Duplex::flush`, and identical frames sent once (RE-5). The boundary
 before it was built; the phase commits went to its gate one by one.
 
 **v1.9 — 2026-09-29.** `batch()` (§5.2), styled text spans and the `layout` element on wire v3 (§5.1, §10),
-and the retained-tree scoping note. These answer the CONSUMER foundations asks. The boundary review approved
+and the retained-tree scoping note. These answer a consumer's foundations asks. The boundary review approved
 the plan, and the owner gave the go; each part went to the boundary gate as it landed.
 
 **v1.10 — 2026-09-30.** The `fit` pane size and the `line` element on wire v3 (§5.1, §10), with `Size`
-carrying a `SizeKind`. These answer the CONSUMER screen asks. The boundary review approved the plan, and the
+carrying a `SizeKind`. These answer a consumer's screen asks. The boundary review approved the plan, and the
 owner approved it; it goes to the boundary gate before it lands.
 
 **v1.11 — 2026-09-30.** The `console` endpoint on Windows (§5), with the session's socket waits in
 `WSAPoll`, and the foreground rule scoped to platforms that have a foreground process group (§5.1). No wire
 or PHP API change.
 
-**v1.12 — 2026-10-01.** A fit pane keeps at least one line or column (§10 `layout`): measured on CONSUMER
+**v1.12 — 2026-10-01.** A fit pane keeps at least one line or column (§10 `layout`): measured on a consumer's
 screens, a one-line fit header shrank to nothing under overflow. The boundary seat found it and gates the
 fix.
 
 **v1.13 — 2026-10-01.** A frame or box with room for one line shows its first line cut with `…`, not a
-bare count (§5.1): measured on CONSUMER screens, a one-line hint or failure line wider than the terminal
+bare count (§5.1): measured on a consumer's screens, a one-line hint or failure line wider than the terminal
 showed only "… N more lines". The boundary seat found it and gates the fix.
 
 **v1.14 — 2026-10-01.** Capture sessions (§5.3): the `capture` config mode, the `press`, `resize` and
@@ -750,7 +750,7 @@ an in-process render native; core and the boundary seat reviewed it.
 
 **v1.15 — 2026-10-01.** Capture sessions on the deterministic clock, and no heap kept after close (§5.3),
 on core's `Duplex::holdTime`, `closedBy()` and `Context::forgetReap` (ripht-php SURFACE v1.23). Found by the
-boundary seat's CONSUMER screen-test move.
+boundary seat's screen-test move.
 
 **v1.16 — 2026-10-01.** Ctrl-C at a prompt interrupts instead of cancelling (§8), on ripht-php SURFACE
 v1.24's `Context::interrupt()` and `Runtime::run`'s quiet exit 130. This is the owner's decision on row 42:
@@ -758,9 +758,9 @@ Ctrl-C used to end the process with a PHP fatal error and a stack trace.
 
 **v1.17 — 2026-10-01.** Layout measuring (§10 `layout`): per frame at 80×23, the column above allocates
 14 KB, down from 81 KB (8.3 KB without the layout), and a row of two 12-item lists 12 KB, down from 66 KB
-(3.8 KB without it). Pinned by `crates/ripht-console/tests/layout_allocations.rs`. Found in the CONSUMER
+(3.8 KB without it). Pinned by `crates/ripht-console/tests/layout_allocations.rs`. Found in a consumer's
 screen review.
 
 **v1.18 — 2026-10-01.** Narrow text (§5.1): under 8 columns of room, a body is cut to one line ending in
 `…` (`...` in ASCII), so at 5 columns a listing item reads as one line instead of one letter per line.
-Found in the CONSUMER screen review.
+Found in a consumer's screen review.

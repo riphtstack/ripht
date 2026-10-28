@@ -63,7 +63,7 @@ landed and green (PHPStan level max @ 8.4 · clippy · fmt · full stage suite +
   general docblocks, CONTRACT refusal-shape/versioned-claim/native-header corrected, `Io::accept` marked
   RESERVED, the timer-only `usleep` marked interim (first consumer of the reserved Unified-wait native).
 - **Deferred (recorded, not this round):** tests are verified by EXECUTION (the Rust stage gates), not
-  static-analyzed — a deliberate scope choice, noted in `php/phpstan.neon`. The consumer design backlog
+  static-analyzed — a deliberate scope choice, noted in `php/phpstan.neon`. The framework design backlog
   (#1 Rust-owned forking … ripht-php-console) stays future work; `Cancelled` British spelling kept
   (ratified surface name).
 
@@ -86,7 +86,7 @@ Per-stage progress against the plan (C0–C8). Each stage is green before the ne
 | C7 | Plain-PHP generality example + opt-in Revolt interop | ✅ done | `cargo test --test stage_c7_generality` + `c7_generality.php` + `examples/plain_app.php`; PHPStan max clean |
 | C8 | Ratify proven surface + hand off + P1 native swap | ✅ done | SURFACE v1.4 proven (C1–C7) + ratified; `VERDICT.txt` + `README.md`; P1 swap recorded |
 | C9 | Channel / select streaming (same-scheduler) | ✅ done | `cargo test --test stage_c9_channel` + `c9_channel.php` (8 cases); PHPStan max @ 8.4 clean |
-| — | Example suite (7 examples, non-Consumer) | ✅ done | `cargo test --test stage_examples`; PHPStan max clean; `composer -d php run example:<name>` |
+| — | Example suite (7 examples, no framework) | ✅ done | `cargo test --test stage_examples`; PHPStan max clean; `composer -d php run example:<name>` |
 
 ## C1 — proven (2026-09-27)
 
@@ -227,10 +227,10 @@ reactor mechanics without a live call.
 
 Generality + interop:
 
-- **Plain-PHP app, no Consumer:** `examples/plain_app.php` fetches four sources concurrently (I/O latency
+- **Plain-PHP app, no framework:** `examples/plain_app.php` fetches four sources concurrently (I/O latency
   parks the fiber), CPU-processes each off the carrier, and aggregates — straight-line, no async/await, no
   Unit/outcome/finish. Four 20ms fetches finish in `< 60ms` (not the 80ms serial sum): transparent
-  scheduling proven on a non-Consumer app. Aggregate length `19`.
+  scheduling proven on an app with no framework. Aggregate length `19`.
 - **Opt-in Revolt interop:** `Ripht\Interop\Revolt::run($fn)` runs an Amp coroutine (using `Amp\delay`) to
   completion and returns its result — an existing Amp library runs in a ripht process.
 
@@ -259,7 +259,7 @@ Ratify + hand off:
 
 The owner asked for a cohesive control-flow layer with map/mapFailure conveniences (explicitly **not
 "monadic mush"**). The mechanism-vs-policy question is decided: it is **policy, owned by the framework
-(consumer) session, built in the spine** — `Completion` here stays a raw marker + 4 variants, unchanged.
+session, built in the spine** — `Completion` here stays a raw marker + 4 variants, unchanged.
 
 - Predicates (`ok`/`failed`) = classification = the consumer's Frame OVER the raw `Completion`, never
   methods on the `Completion` value.
@@ -293,7 +293,7 @@ maps to `HostFault`. `join`/`parallel` parents stay bare suspends (transitively 
 
 ## Example suite — proven (2026-09-27)
 
-Seven runnable, non-Consumer examples cover the whole surface (`cargo test --test stage_examples`; each
+Seven runnable examples with no framework cover the whole surface (`cargo test --test stage_examples`; each
 also `composer -d php run example:<name>`):
 
 - `plain_app` — concurrent I/O + CPU pipeline (transparent scheduling).

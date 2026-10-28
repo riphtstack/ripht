@@ -177,7 +177,7 @@ consumers  →  ripht-php SURFACE (this file)  →  ripht_* native contract (CON
     whatever the host, and which fatal error ends it is a property of the loop's wait: a loop whose only wait is the
     hold dies by PHP's hard stage (exit 124 at the limit plus the 2 s hard timeout, no stop hooks), a loop with any
     bounded wait (a timer, a deadline, an idle point) gets the soft fatal error at the limit itself (exit 255); under
-    `consumer serve` the parent restarts the worker either way. CONTRACT § signals says where a hold's 0 comes from (a
+    a supervising host the parent restarts the worker either way. CONTRACT § signals says where a hold's 0 comes from (a
     `CliRequest`'s default override, a fork child's start entry, or the host's explicit entry); a host that runs a
     daemon hold leaves it 0.
     End of stream on the signal watch (the host closed it, or only half-closed its write side: both read as end of

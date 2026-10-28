@@ -697,8 +697,8 @@ the mechanism against the test host's `echo` endpoint.
   at 4.1 s). A loop with any bounded wait (a timer, a deadline, an idle point) returns to PHP at that
   wait's bound and gets the soft fatal error at the limit itself: `Maximum execution time of N seconds
   exceeded`, exit status 255 (measured under the same binary: the same hold beside a sibling fiber
-  looping `Time::sleep(0.5)` ends at 2.0 s with `2 seconds exceeded`, exit 255). Under `consumer serve
-  --workers N` the parent restarts the worker either way, after its 100/200/400 ms backoff, and the
+  looping `Time::sleep(0.5)` ends at 2.0 s with `2 seconds exceeded`, exit 255). Under a supervising
+  host that runs N workers, the parent restarts the worker either way, after its 100/200/400 ms backoff, and the
   restarted worker runs its ready entries again: a worker that "stays alive" after a `set_time_limit`
   is the role being restarted, not one process surviving. The timer is armed against wall-clock time on
   this platform (Apple Silicon; `Call::execution_time_remaining` in `ripht-php-sapi`).
@@ -706,10 +706,10 @@ the mechanism against the test host's `echo` endpoint.
   default of 30 s applies, armed at request start: a host whose config sets no entry and whose request
   carries no override gets the soft fatal error at 30 s, exit 255. A hold runs with 0 by one of three
   mechanisms. A `CliRequest` carries `max_execution_time=0` among its default INI overrides
-  (`ripht-php-sapi/src/adapters/cli.rs`), and that is what `ripht run` and `consumer script` execute
-  (measured: `ini_get('max_execution_time') === '0'` under both). A re-executed fork child starts with
+  (`ripht-php-sapi/src/adapters/cli.rs`), and that is what `ripht run` and a consumer's script runner
+  execute (measured: `ini_get('max_execution_time') === '0'` under both). A re-executed fork child starts with
   `max_execution_time=0` added by `InheritedIni::child_config` when the host set none
-  (`floor/fork.rs`), and its boot PHP runs as a `CliRequest` as well; that is how a `consumer serve` worker
+  (`floor/fork.rs`), and its boot PHP runs as a `CliRequest` as well; that is how a supervised worker
   boots. The test host sets the entry explicitly at start (`ripht-php-test-host/src/host.rs`). A host
   that runs a daemon hold through a request of its own sets `max_execution_time=0` explicitly, as the
   test host does, and no code in the process calls `set_time_limit`.

@@ -883,7 +883,7 @@ mod tests {
     fn host_ini() -> InheritedIni {
         InheritedIni::of(
             &SapiConfig::new()
-                .ini_entry("auto_prepend_file", "consumer://vocabulary.php")
+                .ini_entry("auto_prepend_file", "app://vocabulary.php")
                 .ini_entry("memory_limit", "-1")
                 .ignore_php_ini(true)
                 .ini_path("/etc/host"),
@@ -916,7 +916,7 @@ mod tests {
         assert!(
             config
                 .ini_entries
-                .contains(&("auto_prepend_file".into(), "consumer://vocabulary.php".into()))
+                .contains(&("auto_prepend_file".into(), "app://vocabulary.php".into()))
         );
         assert_eq!(
             config.ini_entries.last(),

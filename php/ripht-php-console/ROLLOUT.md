@@ -21,13 +21,13 @@ crates/ripht-console    RENDER ENGINE (this session) — Element/Report/human/su
 crates/ripht (ConsoleExtension)  ripht_console_*/ripht_term_* natives (this session, EngineExtension)
 ripht-php (Ripht\)      reactor/Context/Completion/Channel (reactor session — ripht-php-findings-review)
 ripht-php-console (Ripht\Console\)  THIS lib — TerminalEvent · Native\* adapters · prompt Units (this session)
-consumer Tui/Console     POLICY consumer — Brand values, composition, theming (consumer-unified-runtime-poc)
+consumer TUI layer      POLICY consumer — Brand values, composition, theming
 ```
 
 ## Contracts
 
 - **[`CONSOLE-SURFACE.md`](CONSOLE-SURFACE.md) — v1.1 (2026-09-27, both sides).** The PHP seam;
-  co-ratified with the consumer consumer. Changes ratified by both sides. v1.1: a prompt is an **in-process
+  co-ratified with the consumer review. Changes ratified by both sides. v1.1: a prompt is an **in-process
   component** (`fromEnv` + `run(Context): mixed`), **NOT a `Runnable`** — `Runnable extends Projectable`
   is the fork-crossable marker and a prompt holds an unprojectable live `Channel<TerminalEvent>`; the
   spawn closure is the `callable(Context)`. Caught by the reactor session, ratified by consumer.
@@ -45,7 +45,7 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 | 2 | Rust render engine (`crates/ripht-console`) | ✅ **functionally done** — `theme` (`d20fc84`) · `element` (`ddb3c3c`) · `report` (`e9c8e6a`) · `terminal`/`Viewport` (`0a951e4`) · `human` renderer (`ed3e408`) · value contract `Project`+`schema`+`json` (`fb1d382`) · `surface` byte-writer (`003679a`) · `live` region (`72200a2`) · `help` styling (`820d2e4`). 82 tests, clippy `-D warnings` + fmt clean. **`banner` deferred → Phase K** (literal wordmark artwork; pairs with the Ripht brand-identity design). `interactive`/`clack` NOT promoted (cliclack blocks; prompts are reactor-native). |
 | 2 | Rust render engine (`crates/ripht-console`) | ✅ **done** — theme·element·report·terminal·human·value-contract·surface·live·help + the full **widget vocabulary** (`widget.rs`: Spinner·Progress·InputField·Confirm·ChoiceList·MultiChoiceList·NumberField·PathField·Tree, engine-owned rendering, golden-tested). 104 tests, clippy `-D warnings` + fmt clean. `banner` deferred → Phase K. |
 | R | Render loop bring-up (`wire.rs` decoder + `ripht-console-render` binary + PHP `Native\Renderer`) | ✅ **done** — the versioned wire decoder (`crates/ripht-console/src/wire.rs`, all 17 kinds, refuses unknown version/kind/field as a value not a panic) + the compiled `ripht-console-render` binary (stdin wire → `human::render` → tty) + PHP `Native\Renderer::draw()` piping the wire to it. Every example now draws through the compiled engine. **Transport = a process pipe now; the in-process native at Phase 3 swaps in via the same wire + decoder, no example change.** |
-| 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ **gated (Phase 3)** — `ripht_console_render` (a PhpValue front-end **reusing the Phase-R `wire.rs` decoder**, no second decoder) + `ripht_term_*` event channel. Decoder + wire + render proven end-to-end (Phase R); needs the `crates/ripht` EngineExtension + P1 registration + reactor S7 freeze. Co-design the duplex seam with `consumer-unified-runtime-poc`. `$ripht-sapi-native-boundary`. |
+| 3 | `ConsoleExtension` natives (`crates/ripht`) | ⏳ **gated (Phase 3)** — `ripht_console_render` (a PhpValue front-end **reusing the Phase-R `wire.rs` decoder**, no second decoder) + `ripht_term_*` event channel. Decoder + wire + render proven end-to-end (Phase R); needs the `crates/ripht` EngineExtension + P1 registration + reactor S7 freeze. Co-design the duplex seam with the consumer review. `$ripht-sapi-native-boundary`. |
 | 4 | `ripht-php-console` PHP lib (domain-grouped: `Contract/` interfaces-only · `Terminal/` · `Theme/` · `Render/` · `Prompt/` · `Native/`) | ✅ **done** — CONSOLE-SURFACE **v1.3**. `Contract/` (Console·Prompt·Element·TerminalEvent) · `Terminal/` (events + `TerminalCapability`) · `Theme/` (Brand reconciled 1:1 w/ Rust) · `Render/` (17-variant Element mirror + `Wire` encoder, backed enums) · `Prompt/` (full catalog) · `Native/ConsoleFault`. PHPStan level max clean throughout. |
 | 5 | Integration run (PHP lib on a live host) | ⏳ **gated** — needs Phase 3 natives + the **P1** runtime (`crates/ripht` core floor + ConsoleExtension). The `Native\Console` seam is the swap point; no rewrite. |
 | 6 | Prompt component catalog | ✅ **done** — Input·Password·Confirm·Select·MultiSelect·Number·Path·Tree (pure reducers + trivial state-packing + `run()` loops over `Native\Console`) + Spinner·Progress (reactor-animated). Every reducer unit-tested with synthetic events under `bin/php`. Table = report-Element display; selectable-Table parked (v1.4-if-needed). |
@@ -69,16 +69,16 @@ consumer Tui/Console     POLICY consumer — Brand values, composition, theming 
 ## Confirmed cross-session alignment (✅ all 3 sessions, 2026-09-27)
 
 Signed off by `ripht-closing-iteration-release` (console lane), `ripht-php-findings-review` (core/reactor
-— authority on workspace/core shape), `consumer-unified-runtime-poc` (consumer/policy + watchdog).
+— authority on workspace/core shape), the consumer review (policy + watchdog).
 
 - **Workspace:** `ripht-php` = mechanism-only core; companion PHP libs are **siblings** depending on it
   (`ripht-php-console` is a peer, not a subtree); one-way dependency layering; framework-agnostic.
 - **Native taxonomy (WHO-CALLS-IT):** core floor (reactor session's, called by `Ripht\Native\*`) vs
   companion extensions (mine + host, via the EngineExtension seam — `ripht_console_*`/`ripht_term_*`); both
   register in `crates/ripht` at P1.
-- **Ownership:** mine = `crates/ripht-console` (one crate, consumers = ripht-cli + this lib + Consumer) ·
+- **Ownership:** mine = `crates/ripht-console` (one crate, consumers = ripht-cli + this lib + any host) ·
   `crates/ripht` `ConsoleExtension` · `ripht-php-console`. Reactor's = `ripht-php` core/host, SURFACE/
-  CONTRACT, the 4 core-floor natives. consumer `Tui` = policy consumer.
+  CONTRACT, the 4 core-floor natives. A consumer's TUI layer = policy consumer.
 - **Namespace:** `Ripht\Console\*` + `Ripht\Term\*` mine; `Ripht\Process\*` reactor's.
 - **Signals (scoped, prevents a handler conflict):** console interprets a signal ONLY while it owns the
   terminal (raw mode) — `SIGWINCH`→resize, `Ctrl-C`→cancel only while a prompt owns raw mode (ISIG off,
