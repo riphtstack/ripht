@@ -136,7 +136,17 @@ fn reflection_modes_match_php_cli_output_and_failure_shapes() {
             let attached = format!("{option}=");
             let parsed = ripht::Command::parse(&[attached.clone().into()]);
 
-            assert_eq!(parsed, Err(CommandParseError::MissingOperand { option }));
+            assert!(
+                matches!(
+                    parsed,
+                    Err(CommandParseError::Option(ripht::command::OptionError {
+                        argument: 1,
+                        char: 1,
+                        kind: ripht::command::OptionErrorKind::MissingOperand(b'-'),
+                    }))
+                ),
+                "{option}: {parsed:?}"
+            );
 
             if let Some(stock) = &stock {
                 let output = std::process::Command::new(stock)

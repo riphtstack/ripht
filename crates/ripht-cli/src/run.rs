@@ -16,15 +16,19 @@ use ripht::advanced::execution::SapiConfig;
 use ripht::advanced::extension::SignalStop;
 use ripht::advanced::extension::{EngineProcess, FingerprintSecret, ForkBoot};
 use ripht::command::{
-    self, Command, CommandAction, CommandExecutionError, CommandStartup, IniSelection,
+    self, Command, CommandAction, CommandExecutionError, CommandParseError, CommandStartup,
+    IniSelection,
 };
-use ripht::execution::FunctionTrace;
+use ripht::execution::{CliRequestError, ExecutionError, FunctionTrace};
 
 const MAX_DISPLAY_NODES: usize = 200;
 const MAX_DISPLAY_DEPTH: u32 = 32;
 
+/// `ripht run` takes php-cli's arguments as `php` does, so `main` hands them
+/// over raw; this definition gives `ripht help run` its text.
 #[derive(Debug, Args)]
 #[command(
+    disable_help_flag = true,
     after_help = "Trace one command: place repeatable --trace PATTERN and --trace-exclude PATTERN before the PHP action. Example: ripht run --trace='App\\*' script.php"
 )]
 pub(super) struct RunArgs {
@@ -45,10 +49,97 @@ pub(super) fn execute(
         )
         .into());
     }
-    let command = Command::parse_with_trace(&args.arguments)?;
+    execute_arguments(&args.arguments, process)
+}
+
+/// `php -l a.php b.php`: php lints each script in a request of its own, says
+/// so for one it cannot open and goes on, and exits with the last failure it
+/// recorded: 255 for a script with errors, 1 for a missing one.
+fn lint_each(
+    paths: Vec<OsString>,
+    working_dir: &Path,
+) -> Result<ripht::execution::ExecutionResult, CommandExecutionError> {
+    let mut exit_status = 0;
+    for path in paths {
+        let lint = CommandAction::Lint {
+            paths: vec![path.clone()],
+        };
+        match lint
+            .prepare(working_dir)
+            .and_then(|prepared| prepared.execute_to_stdout())
+        {
+            Ok(result) => {
+                if result.exit_status() != 0 {
+                    exit_status = result.exit_status();
+                }
+            }
+            Err(CommandExecutionError::Execution(ExecutionError::ScriptNotFound(_))) => {
+                could_not_open(path.as_encoded_bytes());
+                exit_status = 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ripht::execution::ExecutionResult::new(
+        200,
+        exit_status,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ))
+}
+
+/// php-cli's message for a script it cannot open (`cli_seek_file_begin`), the
+/// name written as given.
+fn could_not_open(name: &[u8]) -> ExitCode {
+    let mut stderr = io::stderr().lock();
+    let _ = stderr.write_all(b"Could not open input file: ");
+    let _ = stderr.write_all(name);
+    let _ = stderr.write_all(b"\n");
+    ExitCode::from(1)
+}
+
+/// The command name `ripht run`'s usage text shows.
+const PROGRAM: &str = "ripht run";
+
+/// Runs php-cli's `arguments`, as `php` would: its usage for `-h`, its own
+/// messages for refused options, and the program's exit status otherwise.
+pub(super) fn execute_arguments(
+    arguments: &[OsString],
+    process: &EngineProcess,
+) -> Result<ExitCode, Box<dyn Error>> {
+    if arguments.first().is_some_and(|first| {
+        first == "--config" || first.as_encoded_bytes().starts_with(b"--config=")
+    }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ripht run accepts PHP -c for php.ini; Ripht --config applies to application commands",
+        )
+        .into());
+    }
+    let command = match Command::parse_with_trace(arguments) {
+        Ok(command) => command,
+        Err(CommandParseError::Option(error)) => {
+            let mut stderr = io::stderr().lock();
+            let _ = stderr.write_all(&error.message());
+            let _ = stderr.write_all(b"\n");
+            print!("{}", command::usage(PROGRAM));
+            return Ok(ExitCode::from(1));
+        }
+        Err(CommandParseError::Parameter(message)) => {
+            println!("{message}");
+            return Ok(ExitCode::from(1));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    if command.action == CommandAction::Help {
+        print!("{}", command::usage(PROGRAM));
+        return Ok(ExitCode::SUCCESS);
+    }
     let Command {
         action,
         mut startup,
+        checked_script,
     } = command;
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
@@ -76,18 +167,38 @@ pub(super) fn execute(
         CommandAction::Script { path, .. } => Some(working_dir.join(path)),
         _ => None,
     };
-    let prepared = action.prepare(&working_dir)?;
-
-    // `prepare` has confirmed the script exists, so its directory does too.
-    if let Some(script) = &script
-        && let Some(boot) = script_fork_boot(script)
+    if let Some(path) = &checked_script
+        && std::fs::File::open(working_dir.join(path)).is_err()
     {
-        process.fork_boot(boot)?;
+        return Ok(could_not_open(path.as_encoded_bytes()));
     }
-
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let _capabilities = process.capability_scope()?;
-    let result = prepared.execute_to_stdout();
+    let result = match action {
+        CommandAction::Lint { paths } if !paths.is_empty() => lint_each(paths, &working_dir),
+        action => {
+            let named = match &action {
+                CommandAction::Script { path, .. } => path.clone(),
+                _ => OsString::new(),
+            };
+            let prepared = match action.prepare(&working_dir) {
+                Ok(prepared) => prepared,
+                Err(CommandExecutionError::Request(CliRequestError::ScriptNotFound(_))) => {
+                    return Ok(could_not_open(named.as_encoded_bytes()));
+                }
+                Err(error) => return Err(error.into()),
+            };
+
+            // `prepare` has confirmed the script exists, so its directory does too.
+            if let Some(script) = &script
+                && let Some(boot) = script_fork_boot(script)
+            {
+                process.fork_boot(boot)?;
+            }
+
+            prepared.execute_to_stdout()
+        }
+    };
 
     // Once a signal arrived, the exit is the signal's, whatever PHP returned.
     #[cfg(any(target_os = "linux", target_os = "macos"))]

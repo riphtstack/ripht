@@ -14,6 +14,7 @@
 #include <main/php_network.h>
 #include <main/php_streams.h>
 #include <main/php_variables.h>
+#include <main/build-defs.h>
 #include <ext/standard/info.h>
 #include <Zend/zend_call_stack.h>
 #include <Zend/zend_execute.h>
@@ -294,6 +295,112 @@ int ripht_sapi_print_info(void) {
 
     zend_try {
         php_print_info(PHP_INFO_ALL & ~PHP_INFO_CREDITS);
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
+
+/* `php -v`: php-cli prints the version through the same function. */
+int ripht_sapi_print_version(void) {
+    zend_result result = SUCCESS;
+
+    zend_try {
+        php_print_version(&sapi_module);
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
+
+/* Defined by main/php_ini.c, declared by no installed header; php-cli declares
+ * them the same way. */
+extern PHPAPI char *php_ini_opened_path;
+extern PHPAPI char *php_ini_scanned_path;
+extern PHPAPI char *php_ini_scanned_files;
+
+/* `php --ini`, as sapi/cli/php_cli.c `PHP_CLI_MODE_SHOW_INI_CONFIG` prints it:
+ * from PHP 8.5 with the paths quoted, before it without. */
+int ripht_sapi_print_ini_config(void) {
+    zend_result result = SUCCESS;
+
+#if PHP_VERSION_ID < 80500
+    zend_try {
+        zend_printf("Configuration File (php.ini) Path: %s\n", PHP_CONFIG_FILE_PATH);
+        zend_printf("Loaded Configuration File:         %s\n", php_ini_opened_path ? php_ini_opened_path : "(none)");
+        zend_printf("Scan for additional .ini files in: %s\n", php_ini_scanned_path ? php_ini_scanned_path : "(none)");
+        zend_printf("Additional .ini files parsed:      %s\n", php_ini_scanned_files ? php_ini_scanned_files : "(none)");
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+#else
+    zend_try {
+        zend_printf("Configuration File (php.ini) Path: \"%s\"\n", PHP_CONFIG_FILE_PATH);
+        if (php_ini_opened_path) {
+            zend_printf("Loaded Configuration File:         \"%s\"\n", php_ini_opened_path);
+        } else {
+            zend_printf("Loaded Configuration File:         (none)\n");
+        }
+        if (php_ini_scanned_path) {
+            zend_printf("Scan for additional .ini files in: \"%s\"\n", php_ini_scanned_path);
+        } else {
+            zend_printf("Scan for additional .ini files in: (none)\n");
+        }
+        zend_printf("Additional .ini files parsed:      %s\n", php_ini_scanned_files ? php_ini_scanned_files : "(none)");
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+#endif
+
+    return result;
+}
+
+#if PHP_VERSION_ID >= 80500
+static int ripht_sapi_ini_entry_cmp(Bucket *a, Bucket *b) {
+    zend_ini_entry *left = Z_PTR(a->val);
+    zend_ini_entry *right = Z_PTR(b->val);
+
+    return zend_binary_strcasecmp(ZSTR_VAL(left->name), ZSTR_LEN(left->name), ZSTR_VAL(right->name), ZSTR_LEN(right->name));
+}
+
+#endif
+
+/* `php --ini=diff` (PHP 8.5 and later), as php-cli's
+ * `PHP_CLI_MODE_SHOW_INI_DIFF` prints it. PHP 8.4 keeps no built-in default
+ * per entry (`zend_ini_entry.def`), so there only the heading prints. */
+int ripht_sapi_print_ini_diff(void) {
+    zend_result result = SUCCESS;
+
+    zend_try {
+        zend_printf("Non-default INI settings:\n");
+#if PHP_VERSION_ID >= 80500
+        zend_ini_entry *ini_entry;
+        HashTable *sorted = zend_array_dup(EG(ini_directives));
+        zend_array_sort(sorted, ripht_sapi_ini_entry_cmp, 1);
+        ZEND_HASH_PACKED_FOREACH_PTR(sorted, ini_entry) {
+            if (ini_entry->value == NULL && ini_entry->def->value == NULL) {
+                continue;
+            }
+            if (ini_entry->value != NULL && ini_entry->def->value != NULL
+                && zend_string_equals_cstr(ini_entry->value, ini_entry->def->value, ini_entry->def->value_length)) {
+                continue;
+            }
+
+            zend_printf(
+                "%s: %s%s%s -> %s%s%s\n",
+                ZSTR_VAL(ini_entry->name),
+                ini_entry->def->value ? "\"" : "",
+                ini_entry->def->value ? ini_entry->def->value : "(none)",
+                ini_entry->def->value ? "\"" : "",
+                ini_entry->value ? "\"" : "",
+                ini_entry->value ? ZSTR_VAL(ini_entry->value) : "(none)",
+                ini_entry->value ? "\"" : ""
+            );
+        } ZEND_HASH_FOREACH_END();
+        zend_array_destroy(sorted);
+#endif
     } zend_catch {
         result = FAILURE;
     } zend_end_try();

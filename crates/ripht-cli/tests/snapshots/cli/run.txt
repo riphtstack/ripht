@@ -7,6 +7,5 @@ Arguments:
 
 Options:
       --config <PATH>  Configuration file; otherwise discover ripht.toml for this command
-  -h, --help           Print help
 
 Trace one command: place repeatable --trace PATTERN and --trace-exclude PATTERN before the PHP action. Example: ripht run --trace='App\*' script.php

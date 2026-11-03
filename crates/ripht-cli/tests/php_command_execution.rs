@@ -427,13 +427,108 @@ fn command_trace_stderr_failure_keeps_php_exit_status() {
 
 #[test]
 fn run_help_documents_pre_action_trace_flags() {
-    let result = run_bounded(&ripht(), &["run".into(), "--help".into()], None, None);
+    let result = run_bounded(&ripht(), &["help".into(), "run".into()], None, None);
 
     assert_eq!(result.status.code(), Some(0));
     let help = String::from_utf8_lossy(&result.stdout);
     assert!(help.contains("--trace PATTERN"));
     assert!(help.contains("--trace-exclude PATTERN"));
     assert!(help.contains("before the PHP action"));
+}
+
+fn os(args: &[&str]) -> Vec<OsString> {
+    args.iter().map(OsString::from).collect()
+}
+
+/// `ripht run`'s output with its usage text's command name read as `php`'s.
+fn as_php(mut output: Output) -> Output {
+    output.stdout = String::from_utf8_lossy(&output.stdout)
+        .replace("ripht run", "php")
+        .into_bytes();
+    output
+}
+
+#[test]
+fn help_and_option_errors_match_stock_php() {
+    let empty = tempfile::tempdir().expect("directory without php.ini");
+    for args in [
+        &["-h"][..],
+        &["--help"],
+        &["-?"],
+        &["--usage"],
+        &["-h", "-v"],
+        &["-h", "-i"],
+        &["-h", "-f", "/dev/null"],
+        &["-h", "-x"],
+        &["-x"],
+        &["-n", "-x"],
+        &["-nx"],
+        &["--foo"],
+        &["-r"],
+        &["-n", "-r"],
+    ] {
+        let (stock, ripht) = pair(&os(args), None, Some(empty.path()));
+        assert_same_streams(&stock, &as_php(ripht));
+    }
+
+    // php writes the option's own byte, UTF-8 or not.
+    use std::os::unix::ffi::OsStringExt;
+    let (stock, ripht) = pair(
+        &[OsString::from_vec(vec![b'-', 0xff])],
+        None,
+        Some(empty.path()),
+    );
+    assert_eq!(ripht.stderr, stock.stderr);
+}
+
+#[test]
+fn version_and_ini_match_stock_php() {
+    let empty = tempfile::tempdir().expect("directory without php.ini");
+    for args in [
+        &["-v"][..],
+        &["--version"],
+        &["-v", "-h"],
+        &["-v", "-x"],
+        &["--ini"],
+    ] {
+        let (stock, ripht) = pair(&os(args), None, Some(empty.path()));
+        assert_same_streams(&stock, &ripht);
+    }
+}
+
+#[test]
+fn compatibility_flags_separator_and_missing_scripts_match_stock_php() {
+    let directory = tempfile::tempdir().expect("script directory");
+    fs::write(
+        directory.path().join("s.php"),
+        "<?php echo 'script:', implode(',', array_slice($argv, 1));",
+    )
+    .expect("write s.php");
+    fs::write(directory.path().join("bad.php"), "<?php echo (;").expect("write bad.php");
+    for args in [
+        &["-q", "-r", "echo 1;"][..],
+        &["-C", "-r", "echo 1;"],
+        &["--", "s.php", "a"],
+        &["s.php", "--", "a"],
+        &["missing.php"],
+        &["-f", "missing.php"],
+        &["-r", "echo 1;", "-r", "echo 2;"],
+        &["-f", "a.php", "-f", "b.php"],
+        &["-r", "echo 1;", "-f", "x.php"],
+        &["-l", "s.php", "bad.php"],
+        &["-l", "bad.php", "s.php"],
+        &["-l", "s.php", "missing.php", "s.php"],
+        &["-l", "missing.php"],
+        &["-f", "missing.php", "-r", "echo 7;"],
+        &["-f", "s.php", "-r", "echo 7;"],
+        &["--ini", "missing"],
+        &["--rf", "strlen", "missing.php"],
+        &["-a", "-v"],
+        &["-a", "-h"],
+    ] {
+        let (stock, ripht) = pair(&os(args), Some(b""), Some(directory.path()));
+        assert_same_streams(&stock, &as_php(ripht));
+    }
 }
 
 #[test]

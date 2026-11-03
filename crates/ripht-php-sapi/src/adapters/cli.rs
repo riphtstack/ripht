@@ -58,6 +58,9 @@ pub(crate) enum CliCommandMode {
     LintFile(PathBuf),
     LintStdin,
     Info,
+    Version,
+    IniConfig,
+    IniDiff,
     Modules,
     ModuleInfo(Vec<u8>),
 }
@@ -233,6 +236,27 @@ impl CliRequest {
     #[must_use]
     pub fn build_info(self) -> CliCommand {
         self.command(CliCommandMode::Info, false)
+    }
+
+    /// Builds a `php -v` command using PHP's own version printer.
+    #[must_use]
+    pub fn build_version(self) -> CliCommand {
+        self.command(CliCommandMode::Version, false)
+    }
+
+    /// Builds a `php --ini` command: the configuration file path, the loaded
+    /// php.ini, and the scanned directory and files.
+    #[must_use]
+    pub fn build_ini_config(self) -> CliCommand {
+        self.command(CliCommandMode::IniConfig, false)
+    }
+
+    /// Builds a `php --ini=diff` command: every INI entry whose value differs
+    /// from its built-in default. PHP 8.4 has no `--ini=diff` and keeps no
+    /// built-in default per entry, so there it prints only the heading.
+    #[must_use]
+    pub fn build_ini_diff(self) -> CliCommand {
+        self.command(CliCommandMode::IniDiff, false)
     }
 
     /// Builds a `php -m` command using PHP's loaded module registries.

@@ -289,7 +289,7 @@ fn main() -> ExitCode {
         return code;
     }
 
-    let outcome = run(Cli::parse(), &process);
+    let outcome = dispatch(&process);
 
     if let Err(error) = &outcome
         && let Some(run::SignalExit(stop)) = error.downcast_ref::<run::SignalExit>()
@@ -324,7 +324,7 @@ fn main() -> ExitCode {
         }
     };
 
-    let code = exit_code(run(Cli::parse(), &process));
+    let code = exit_code(dispatch(&process));
 
     drop(process);
 
@@ -347,6 +347,16 @@ fn serve_as_worker(process: &EngineProcess) -> Result<(), Box<dyn Error>> {
     process.fingerprint_secret(FingerprintSecret::ephemeral()?)?;
 
     Ok(ripht::run_application_worker_in(process)?)
+}
+
+/// `ripht run` takes php-cli's arguments and reads them as php does, which
+/// clap cannot: it would take `-h` and a leading `--` for itself.
+fn dispatch(process: &EngineProcess) -> Result<ExitCode, Box<dyn Error>> {
+    let arguments: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if arguments.get(1).is_some_and(|command| command == "run") {
+        return run::execute_arguments(&arguments[2..], process);
+    }
+    run(Cli::parse_from(arguments), process)
 }
 
 fn exit_code(outcome: Result<ExitCode, Box<dyn Error>>) -> ExitCode {

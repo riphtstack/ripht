@@ -1,5 +1,6 @@
 //! PHP CLI parsing and execution without application command policy.
 
+mod getopt;
 mod stdout;
 
 use std::cell::RefCell;
@@ -9,6 +10,8 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+
+pub use getopt::{OptionError, OptionErrorKind};
 
 use crate::Engine;
 use crate::advanced::execution::{SinkResult, TracePatterns};
@@ -23,6 +26,10 @@ pub struct Command {
     pub action: CommandAction,
     /// Configuration inputs evaluated before PHP engine startup.
     pub startup: CommandStartup,
+    /// A script php opens before running an action that does not execute it
+    /// (`-f FILE -r CODE`, `--ini FILE`, `--rf NAME FILE`): php refuses the
+    /// command when it is missing.
+    pub checked_script: Option<OsString>,
 }
 
 impl Command {
@@ -39,148 +46,232 @@ impl Command {
         Self::parse_options(args, true)
     }
 
+    /// php-cli's own reading of its arguments (`sapi/cli/php_cli.c` `main` and
+    /// `do_cli`): the first `-h`, `-?`, `-i`, `-v`, `-m`, or invalid option ends
+    /// the scan; modes and their conflicts follow `do_cli`; options end at the
+    /// first non-option, a lone `-`, or `--`.
     fn parse_options(args: &[OsString], trace_options: bool) -> Result<Self, CommandParseError> {
         let mut startup = CommandStartup::default();
-        let mut action = None;
-        let mut inspection = None;
-        let mut index = 0;
+        let mut scan = getopt::Getopt::new(args);
+        let mut mode = Mode::Standard;
+        let mut script_file = None;
+        let mut exec_direct = None;
+        let mut param_error = None;
+        let mut unsupported = None;
 
-        while let Some(token) = args.get(index) {
-            let bytes = token.as_encoded_bytes();
-
+        loop {
             if trace_options
-                && matches!(
-                    action.as_ref(),
-                    Some(CommandAction::Script { .. } | CommandAction::Inline { .. })
-                )
-                && (bytes == b"--trace"
-                    || bytes.starts_with(b"--trace=")
-                    || bytes == b"--trace-exclude"
-                    || bytes.starts_with(b"--trace-exclude="))
+                && let Some(token) = scan.peek()
+                && is_trace_option(token)
             {
-                action = action.map(|selected| with_arguments(selected, &args[index..]));
-                break;
-            }
-
-            if bytes == b"--" {
-                action = Some(with_arguments(
-                    action.unwrap_or(CommandAction::Stdin {
-                        arguments: Vec::new(),
-                    }),
-                    &args[index + 1..],
-                ));
-                break;
-            }
-
-            if bytes.first() != Some(&b'-') || bytes.len() == 1 {
-                action = Some(with_positional(action, &args[index..]));
-                break;
-            }
-
-            if bytes.get(1) == Some(&b'-') {
-                if trace_options && parse_trace_option(args, &mut index, &mut startup.trace)? {
-                    index += 1;
-                    continue;
+                match mode {
+                    // After the PHP program, trace options are its arguments.
+                    Mode::CliDirect => break,
+                    Mode::Standard if script_file.is_some() => break,
+                    Mode::Standard => {}
+                    _ => return Err(CommandParseError::UnsupportedTraceAction),
                 }
-
-                parse_long_option(args, &mut index, &mut action)?;
-                if inspection.is_none() && matches!(bytes, b"--version") {
-                    inspection = action.clone();
-                }
-                index += 1;
+                let mut index = scan.optind() - 1;
+                let start = index;
+                parse_trace_option(args, &mut index, &mut startup.trace)?;
+                scan.skip(index - start + 1);
                 continue;
             }
 
-            let mut position = 1;
-
-            while position < bytes.len() {
-                let option = bytes[position];
-
-                match option {
-                    b'n' => {
-                        if !matches!(startup.ini, IniSelection::Path(_)) {
-                            startup.ini = IniSelection::Ignore;
-                        }
-                    }
-                    b'h' | b'v' | b'i' | b'm' => {
-                        let selected = match option {
-                            b'h' => CommandAction::Help,
-                            b'v' => CommandAction::Version,
-                            b'i' => CommandAction::Info,
-                            b'm' => CommandAction::Modules,
-                            _ => unreachable!("inspection option was matched"),
-                        };
-                        if inspection.is_none() && option != b'h' {
-                            inspection = Some(selected.clone());
-                        }
-                        action = Some(selected);
-                    }
-                    b'l' => action = Some(lint_action(action.take())?),
-                    b'c' | b'd' | b'f' | b'r' => {
-                        let value = if position + 1 < bytes.len() {
-                            suffix(token, position + 1)?
-                        } else {
-                            index += 1;
-                            args.get(index)
-                                .cloned()
-                                .ok_or(CommandParseError::MissingOperand {
-                                    option: option_name(option),
-                                })?
-                        };
-
-                        match option {
-                            b'c' => startup.ini = IniSelection::Path(value),
-                            b'd' => startup.directives.push(value),
-                            b'f' => action = Some(script_action(action.take(), value)?),
-                            b'r' => action = Some(inline_action(action.take(), value)?),
-                            _ => unreachable!("the option has an operand"),
-                        }
-
-                        break;
-                    }
-                    b'a' | b'B' | b'E' | b'F' | b'H' | b'R' | b'S' | b'e' | b's' | b't' | b'w' => {
-                        return Err(CommandParseError::UnsupportedOption {
-                            option: OsString::from(option_name(option)),
-                        });
-                    }
-                    _ => {
-                        return Err(CommandParseError::UnknownOption {
-                            option: token.clone(),
-                        });
+            let (code, operand) = match scan.next() {
+                getopt::Scanned::End => break,
+                getopt::Scanned::Invalid(error) => return Err(CommandParseError::Option(error)),
+                getopt::Scanned::Option { code, operand } => (code, operand),
+            };
+            match code {
+                b'c' => startup.ini = IniSelection::Path(operand.unwrap_or_default()),
+                b'n' => {
+                    if !matches!(startup.ini, IniSelection::Path(_)) {
+                        startup.ini = IniSelection::Ignore;
                     }
                 }
-
-                position += 1;
+                b'd' => startup.directives.push(operand.unwrap_or_default()),
+                b'h' | b'?' => return finish(CommandAction::Help, startup),
+                b'i' => return finish(CommandAction::Info, startup),
+                b'v' => return finish(CommandAction::Version, startup),
+                b'm' => return finish(CommandAction::Modules, startup),
+                b'C' | b'q' => {}
+                b'f' => {
+                    if mode == Mode::CliDirect {
+                        param_error = Some(PARAM_MODE_CONFLICT);
+                    } else if script_file.is_some() {
+                        param_error = Some("You can use -f only once.");
+                    } else {
+                        script_file = operand;
+                    }
+                }
+                b'r' => {
+                    if mode == Mode::CliDirect {
+                        if exec_direct.is_some() || script_file.is_some() {
+                            param_error = Some("You can use -r only once.");
+                            continue;
+                        }
+                    } else if mode != Mode::Standard {
+                        param_error = Some(PARAM_MODE_CONFLICT);
+                        continue;
+                    }
+                    mode = Mode::CliDirect;
+                    exec_direct = operand;
+                }
+                b'l' => {
+                    if mode == Mode::Standard {
+                        mode = Mode::Lint;
+                    }
+                }
+                getopt::RFUNCTION => mode = reflection(ReflectionTarget::Function, operand),
+                getopt::RCLASS => mode = reflection(ReflectionTarget::Class, operand),
+                getopt::REXTENSION => mode = reflection(ReflectionTarget::Extension, operand),
+                getopt::RZENDEXTENSION => {
+                    mode = reflection(ReflectionTarget::ZendExtension, operand)
+                }
+                getopt::REXTINFO => mode = reflection(ReflectionTarget::ExtensionInfo, operand),
+                getopt::INI => match operand {
+                    None => mode = Mode::Ini { diff: false },
+                    Some(value) if value == "diff" => mode = Mode::Ini { diff: true },
+                    Some(_) => param_error = Some("Unknown argument for --ini"),
+                },
+                // php's main() still acts on a later -h, -v, -i, -m, or invalid
+                // option, so the refusal waits for the scan to end.
+                code => {
+                    unsupported.get_or_insert(code);
+                }
             }
-
-            index += 1;
         }
 
-        let action = inspection.or(action).unwrap_or(CommandAction::Stdin {
-            arguments: Vec::new(),
-        });
+        if let Some(message) = param_error {
+            return Err(CommandParseError::Parameter(message));
+        }
+        if let Some(code) = unsupported {
+            return Err(CommandParseError::UnsupportedOption {
+                option: OsString::from(option_label(code)),
+            });
+        }
 
-        if startup.trace.is_some()
-            && !matches!(
-                &action,
-                CommandAction::Script { .. }
-                    | CommandAction::Inline { .. }
-                    | CommandAction::Stdin { .. }
-            )
+        let optind = scan.optind();
+        let mut remaining = args.get(optind - 1..).unwrap_or_default();
+        let follows_separator = optind >= 2 && args[optind - 2] == "--";
+        if script_file.is_none()
+            && mode != Mode::CliDirect
+            && !follows_separator
+            && let Some((script, rest)) = remaining.split_first()
         {
-            return Err(CommandParseError::UnsupportedTraceAction);
+            script_file = Some(script.clone());
+            remaining = rest;
         }
+        let arguments = remaining.to_vec();
 
-        if startup
-            .trace
-            .as_ref()
-            .is_some_and(|trace| trace.include.is_empty())
-        {
-            return Err(CommandParseError::TraceRequiresInclude);
-        }
-
-        Ok(Self { action, startup })
+        let mut checked_script = None;
+        let action = match mode {
+            Mode::Standard => match script_file {
+                Some(path) => CommandAction::Script { path, arguments },
+                None => CommandAction::Stdin { arguments },
+            },
+            Mode::CliDirect => {
+                checked_script = script_file;
+                CommandAction::Inline {
+                    code: exec_direct.unwrap_or_default(),
+                    arguments,
+                }
+            }
+            // php lints the first script, then each argument up to a `--`, each
+            // in a request of its own.
+            Mode::Lint => CommandAction::Lint {
+                paths: script_file
+                    .into_iter()
+                    .chain(
+                        arguments
+                            .into_iter()
+                            .take_while(|argument| argument != "--"),
+                    )
+                    .collect(),
+            },
+            Mode::Ini { diff } => {
+                checked_script = script_file;
+                CommandAction::Ini { diff }
+            }
+            Mode::Reflection { target, name } => {
+                checked_script = script_file;
+                CommandAction::Reflection { target, name }
+            }
+        };
+        let mut command = finish(action, startup)?;
+        command.checked_script = checked_script;
+        Ok(command)
     }
+}
+
+/// php's `param_mode_conflict` (`sapi/cli/php_cli.c`).
+const PARAM_MODE_CONFLICT: &str = "Either execute direct code, process stdin or use a file.";
+
+/// `do_cli`'s `context.mode`, as far as Ripht runs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Mode {
+    Standard,
+    CliDirect,
+    Lint,
+    Ini {
+        diff: bool,
+    },
+    Reflection {
+        target: ReflectionTarget,
+        name: OsString,
+    },
+}
+
+fn reflection(target: ReflectionTarget, name: Option<OsString>) -> Mode {
+    Mode::Reflection {
+        target,
+        name: name.unwrap_or_default(),
+    }
+}
+
+fn is_trace_option(token: &OsStr) -> bool {
+    let bytes = token.as_encoded_bytes();
+    bytes == b"--trace"
+        || bytes.starts_with(b"--trace=")
+        || bytes == b"--trace-exclude"
+        || bytes.starts_with(b"--trace-exclude=")
+}
+
+/// The option as php's usage writes it, for an option Ripht does not run.
+fn option_label(code: u8) -> String {
+    match code {
+        getopt::REPEAT => "--repeat".to_string(),
+        code => format!("-{}", char::from(code)),
+    }
+}
+
+/// Refuses trace selection on an action that runs no PHP program.
+fn finish(action: CommandAction, startup: CommandStartup) -> Result<Command, CommandParseError> {
+    if startup.trace.is_some()
+        && !matches!(
+            &action,
+            CommandAction::Script { .. }
+                | CommandAction::Inline { .. }
+                | CommandAction::Stdin { .. }
+        )
+    {
+        return Err(CommandParseError::UnsupportedTraceAction);
+    }
+
+    if startup
+        .trace
+        .as_ref()
+        .is_some_and(|trace| trace.include.is_empty())
+    {
+        return Err(CommandParseError::TraceRequiresInclude);
+    }
+
+    Ok(Command {
+        action,
+        startup,
+        checked_script: None,
+    })
 }
 
 /// PHP's requested operation. Executing it is a separate capability.
@@ -207,8 +298,9 @@ pub enum CommandAction {
     },
     /// Check PHP syntax without executing a program.
     Lint {
-        /// A script path, or `None` to lint standard input.
-        path: Option<OsString>,
+        /// The scripts, each linted in its own request; none lints standard
+        /// input.
+        paths: Vec<OsString>,
     },
     /// Print PHP configuration and runtime information (`-i`).
     Info,
@@ -237,8 +329,51 @@ pub enum CommandAction {
 pub enum PreparedCommand {
     /// A named PHP script with its byte-preserving program arguments.
     Script(ExecutionContext),
-    /// A native interpreter command such as inline source, lint, or phpinfo.
+    /// A native interpreter command such as inline source, stdin lint, or
+    /// phpinfo.
     Native(CliCommand),
+    /// Scripts to lint, each in a request of its own, in order.
+    Lint(LintScripts),
+}
+
+/// `php -l a.php b.php`: each script is linted in a request of its own, and a
+/// missing one stops the run there, after the scripts before it.
+#[derive(Debug)]
+pub struct LintScripts {
+    working_dir: PathBuf,
+    paths: Vec<OsString>,
+}
+
+impl LintScripts {
+    /// Lints each script with `lint`, joining their output and messages. The
+    /// exit status is 255 when any script fails, as php's is.
+    fn run(
+        self,
+        mut lint: impl FnMut(CliCommand) -> Result<ExecutionResult, ExecutionError>,
+    ) -> Result<ExecutionResult, ExecutionError> {
+        let mut exit_status = 0;
+        let mut body = Vec::new();
+        let mut messages = Vec::new();
+        for path in self.paths {
+            let command = CliRequest::new()
+                .with_working_dir(&self.working_dir)
+                .build_lint(PathBuf::from(&path))
+                .map_err(|_| ExecutionError::ScriptNotFound(PathBuf::from(path)))?;
+            let mut result = lint(command)?;
+            if result.exit_status() != 0 {
+                exit_status = result.exit_status();
+            }
+            body.append(&mut result.take_body());
+            messages.extend(result.all_messages().cloned());
+        }
+        Ok(ExecutionResult::new(
+            200,
+            exit_status,
+            body,
+            Vec::new(),
+            messages,
+        ))
+    }
 }
 
 /// Preparation, execution, or output failure for a PHP command.
@@ -320,11 +455,13 @@ impl CommandAction {
                 let request = request.with_args(program_bytes(arguments)?);
                 Ok(PreparedCommand::Native(request.build_stdin()))
             }
-            Self::Lint { path: Some(path) } => request
-                .build_lint(PathBuf::from(path))
-                .map(PreparedCommand::Native)
-                .map_err(CommandExecutionError::Request),
-            Self::Lint { path: None } => Ok(PreparedCommand::Native(request.build_lint_stdin())),
+            Self::Lint { paths } if paths.is_empty() => {
+                Ok(PreparedCommand::Native(request.build_lint_stdin()))
+            }
+            Self::Lint { paths } => Ok(PreparedCommand::Lint(LintScripts {
+                working_dir: working_dir.to_path_buf(),
+                paths,
+            })),
             Self::Info => Ok(PreparedCommand::Native(request.build_info())),
             Self::Modules => Ok(PreparedCommand::Native(request.build_modules())),
             Self::Reflection { target, name } => {
@@ -338,9 +475,11 @@ impl CommandAction {
                     request.build_inline(reflection_source(target, &name)),
                 ))
             }
-            Self::Ini { .. } | Self::Help | Self::Version => {
-                Err(CommandExecutionError::UnsupportedAction)
-            }
+            Self::Version => Ok(PreparedCommand::Native(request.build_version())),
+            Self::Ini { diff: false } => Ok(PreparedCommand::Native(request.build_ini_config())),
+            Self::Ini { diff: true } => Ok(PreparedCommand::Native(request.build_ini_diff())),
+            // Help is text, printed by the caller with `usage`.
+            Self::Help => Err(CommandExecutionError::UnsupportedAction),
         }
     }
 }
@@ -355,6 +494,7 @@ impl PreparedCommand {
         match self {
             Self::Script(context) => Engine::execute(context),
             Self::Native(command) => Engine::execute_cli(command),
+            Self::Lint(scripts) => scripts.run(Engine::execute_cli),
         }
     }
 
@@ -370,6 +510,15 @@ impl PreparedCommand {
         match self {
             Self::Script(context) => Engine::execute_streaming(context, on_output),
             Self::Native(command) => Engine::execute_cli_streaming(command, on_output),
+            Self::Lint(scripts) => {
+                let on_output = Rc::new(RefCell::new(on_output));
+                scripts.run(|command| {
+                    let on_output = Rc::clone(&on_output);
+                    Engine::execute_cli_streaming(command, move |chunk| {
+                        (on_output.borrow_mut())(chunk);
+                    })
+                })
+            }
         }
     }
 
@@ -390,20 +539,27 @@ impl PreparedCommand {
     /// completed execution.
     pub fn execute_to_writer<W: Write + 'static>(
         self,
-        mut writer: W,
+        writer: W,
     ) -> Result<ExecutionResult, CommandExecutionError> {
         let output_error = Rc::new(RefCell::new(None));
-        let callback_error = Rc::clone(&output_error);
-        let on_output = move |chunk: &[u8]| match writer.write_all(chunk) {
-            Ok(()) => SinkResult::Continue,
-            Err(error) => {
-                *callback_error.borrow_mut() = Some(error);
-                SinkResult::Closed
+        let writer = Rc::new(RefCell::new(writer));
+        let output = || {
+            let writer = Rc::clone(&writer);
+            let output_error = Rc::clone(&output_error);
+            move |chunk: &[u8]| match writer.borrow_mut().write_all(chunk) {
+                Ok(()) => SinkResult::Continue,
+                Err(error) => {
+                    *output_error.borrow_mut() = Some(error);
+                    SinkResult::Closed
+                }
             }
         };
         let result = match self {
-            Self::Script(context) => Engine::execute_streaming_fallible(context, on_output),
-            Self::Native(command) => Engine::execute_cli_streaming_fallible(command, on_output),
+            Self::Script(context) => Engine::execute_streaming_fallible(context, output()),
+            Self::Native(command) => Engine::execute_cli_streaming_fallible(command, output()),
+            Self::Lint(scripts) => {
+                scripts.run(|command| Engine::execute_cli_streaming_fallible(command, output()))
+            }
         }
         .map_err(CommandExecutionError::Execution)?;
 
@@ -443,6 +599,104 @@ impl PreparedCommand {
         self.execute_to_writer(stdout)
     }
 }
+
+/// php-cli's usage text (`sapi/cli/php_cli.c` `php_cli_usage`, PHP License
+/// 3.01) for the linked PHP version, naming the command `program`.
+#[must_use]
+pub fn usage(program: &str) -> String {
+    let options = if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+        USAGE_OPTIONS_8_4
+    } else {
+        USAGE_OPTIONS
+    };
+    format!(
+        "Usage: {program} [options] [-f] <file> [--] [args...]\n   \
+         {program} [options] -r <code> [--] [args...]\n   \
+         {program} [options] [-B <begin_code>] -R <code> [-E <end_code>] [--] [args...]\n   \
+         {program} [options] [-B <begin_code>] -F <file> [-E <end_code>] [--] [args...]\n   \
+         {program} [options] -S <addr>:<port> [-t docroot] [router]\n   \
+         {program} [options] -- [args...]\n   \
+         {program} [options] -a\n\n{options}"
+    )
+}
+
+const USAGE_OPTIONS: &str =
+    "  -a               Run as interactive shell (requires readline extension)
+  -c <path>|<file> Look for php.ini file in this directory
+  -n               No configuration (ini) files will be used
+  -d foo[=bar]     Define INI entry foo with value 'bar'
+  -e               Generate extended information for debugger/profiler
+  -f <file>        Parse and execute <file>.
+  -h               This help
+  -i               PHP information
+  -l               Syntax check only (lint)
+  -m               Show compiled in modules
+  -r <code>        Run PHP <code> without using script tags <?..?>
+  -B <begin_code>  Run PHP <begin_code> before processing input lines
+  -R <code>        Run PHP <code> for every input line
+  -F <file>        Parse and execute <file> for every input line
+  -E <end_code>    Run PHP <end_code> after processing all input lines
+  -H               Hide any passed arguments from external tools.
+  -S <addr>:<port> Run with built-in web server.
+  -t <docroot>     Specify document root <docroot> for built-in web server.
+  -s               Output HTML syntax highlighted source.
+  -v               Version number
+  -w               Output source with stripped comments and whitespace.
+
+  args...          Arguments passed to script. Use -- args when first argument
+                   starts with - or script is read from stdin
+
+  --ini            Show configuration file names
+  --ini=diff       Show INI entries that differ from the built-in default
+
+  --rf <name>      Show information about function <name>.
+  --rc <name>      Show information about class <name>.
+  --re <name>      Show information about extension <name>.
+  --rz <name>      Show information about Zend extension <name>.
+  --ri <name>      Show configuration for extension <name>.
+
+  --repeat <count> Repeat script execution <count> times.
+                   For internal purposes only.
+
+";
+
+/// php-cli 8.4's options: `-z`, and no `--ini=diff` or `--repeat`.
+const USAGE_OPTIONS_8_4: &str =
+    "  -a               Run as interactive shell (requires readline extension)
+  -c <path>|<file> Look for php.ini file in this directory
+  -n               No configuration (ini) files will be used
+  -d foo[=bar]     Define INI entry foo with value 'bar'
+  -e               Generate extended information for debugger/profiler
+  -f <file>        Parse and execute <file>.
+  -h               This help
+  -i               PHP information
+  -l               Syntax check only (lint)
+  -m               Show compiled in modules
+  -r <code>        Run PHP <code> without using script tags <?..?>
+  -B <begin_code>  Run PHP <begin_code> before processing input lines
+  -R <code>        Run PHP <code> for every input line
+  -F <file>        Parse and execute <file> for every input line
+  -E <end_code>    Run PHP <end_code> after processing all input lines
+  -H               Hide any passed arguments from external tools.
+  -S <addr>:<port> Run with built-in web server.
+  -t <docroot>     Specify document root <docroot> for built-in web server.
+  -s               Output HTML syntax highlighted source.
+  -v               Version number
+  -w               Output source with stripped comments and whitespace.
+  -z <file>        Load Zend extension <file>.
+
+  args...          Arguments passed to script. Use -- args when first argument
+                   starts with - or script is read from stdin
+
+  --ini            Show configuration file names
+
+  --rf <name>      Show information about function <name>.
+  --rc <name>      Show information about class <name>.
+  --re <name>      Show information about extension <name>.
+  --rz <name>      Show information about Zend extension <name>.
+  --ri <name>      Show configuration for extension <name>.
+
+";
 
 /// Return PHP's one-byte process exit status from an execution result.
 #[must_use]
@@ -566,30 +820,22 @@ pub enum IniSelection {
 /// A malformed or unsupported PHP CLI command line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CommandParseError {
-    /// An option requiring a following operand had none.
+    /// php refuses the option: unknown, missing its operand, or `-:`. php
+    /// prints this and its usage, and exits 1.
+    Option(OptionError),
+    /// php refuses the combination of options (`You can use -f only once.`),
+    /// printing the message on stdout and exiting 1.
+    Parameter(&'static str),
+    /// A trace option requiring a pattern had none.
     MissingOperand {
-        /// The short or long PHP option name.
+        /// The trace option's name.
         option: &'static str,
-    },
-    /// The option is not part of the PHP CLI grammar.
-    UnknownOption {
-        /// The unrecognized original argument.
-        option: OsString,
     },
     /// PHP recognizes the option, but this command API does not support it.
     UnsupportedOption {
         /// The unsupported option name.
         option: OsString,
     },
-    /// A single invocation selected incompatible execution modes.
-    ConflictingModes,
-    /// A source-selecting option was supplied more than once.
-    DuplicateMode {
-        /// The repeated option name.
-        option: &'static str,
-    },
-    /// An attached option operand cannot be represented on this platform.
-    NonUnicodeOperand,
     /// A trace option's pattern was not valid UTF-8.
     NonUnicodeTracePattern,
     /// Exclusions without an include pattern cannot select any function.
@@ -601,29 +847,14 @@ pub enum CommandParseError {
 impl fmt::Display for CommandParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Option(error) => error.fmt(formatter),
+            Self::Parameter(message) => formatter.write_str(message),
             Self::MissingOperand { option } => write!(formatter, "{option} requires an operand"),
-            Self::UnknownOption { option } => {
-                write!(
-                    formatter,
-                    "unknown PHP option: {}",
-                    option.to_string_lossy()
-                )
-            }
             Self::UnsupportedOption { option } => {
                 write!(
                     formatter,
                     "unsupported PHP option: {}",
                     option.to_string_lossy()
-                )
-            }
-            Self::ConflictingModes => write!(formatter, "conflicting PHP execution modes"),
-            Self::DuplicateMode { option } => {
-                write!(formatter, "{option} was supplied more than once")
-            }
-            Self::NonUnicodeOperand => {
-                write!(
-                    formatter,
-                    "attached PHP option operand cannot be represented"
                 )
             }
             Self::NonUnicodeTracePattern => write!(formatter, "trace pattern is not UTF-8"),
@@ -641,7 +872,7 @@ fn parse_trace_option(
     args: &[OsString],
     index: &mut usize,
     trace: &mut Option<CommandTraceSelection>,
-) -> Result<bool, CommandParseError> {
+) -> Result<(), CommandParseError> {
     let token = &args[*index];
     let bytes = token.as_encoded_bytes();
     let (option, pattern) = match bytes {
@@ -662,9 +893,11 @@ fn parse_trace_option(
 
             (option, pattern.clone())
         }
-        _ if bytes.starts_with(b"--trace=") => ("--trace", suffix(token, 8)?),
-        _ if bytes.starts_with(b"--trace-exclude=") => ("--trace-exclude", suffix(token, 16)?),
-        _ => return Ok(false),
+        _ if bytes.starts_with(b"--trace=") => ("--trace", getopt::attached(token, 8)),
+        _ if bytes.starts_with(b"--trace-exclude=") => {
+            ("--trace-exclude", getopt::attached(token, 16))
+        }
+        _ => unreachable!("the caller saw a trace option"),
     };
 
     let pattern = pattern
@@ -684,205 +917,5 @@ fn parse_trace_option(
         trace.exclude.push(pattern.to_owned());
     }
 
-    Ok(true)
-}
-
-fn parse_long_option(
-    args: &[OsString],
-    index: &mut usize,
-    action: &mut Option<CommandAction>,
-) -> Result<(), CommandParseError> {
-    let token = &args[*index];
-
-    match token.as_encoded_bytes() {
-        b"--help" => *action = Some(CommandAction::Help),
-        b"--version" => *action = Some(CommandAction::Version),
-        b"--ini" => *action = Some(CommandAction::Ini { diff: false }),
-        b"--ini=diff" => *action = Some(CommandAction::Ini { diff: true }),
-        b"--rf" | b"--rc" | b"--re" | b"--ri" | b"--rz" => {
-            *index += 1;
-            let name = args
-                .get(*index)
-                .cloned()
-                .ok_or(CommandParseError::MissingOperand {
-                    option: reflection_option(token.as_encoded_bytes()),
-                })?;
-
-            *action = Some(CommandAction::Reflection {
-                target: reflection_target(token.as_encoded_bytes()),
-                name,
-            });
-        }
-        bytes
-            if bytes.starts_with(b"--rf=")
-                || bytes.starts_with(b"--rc=")
-                || bytes.starts_with(b"--re=")
-                || bytes.starts_with(b"--ri=")
-                || bytes.starts_with(b"--rz=") =>
-        {
-            let name = suffix(token, 5)?;
-            if name.is_empty() {
-                return Err(CommandParseError::MissingOperand {
-                    option: reflection_option(&bytes[..4]),
-                });
-            }
-
-            *action = Some(CommandAction::Reflection {
-                target: reflection_target(&bytes[..4]),
-                name,
-            });
-        }
-        b"--repeat" => {
-            return Err(CommandParseError::UnsupportedOption {
-                option: token.clone(),
-            });
-        }
-        _ => {
-            return Err(CommandParseError::UnknownOption {
-                option: token.clone(),
-            });
-        }
-    }
-
     Ok(())
-}
-
-fn reflection_option(option: &[u8]) -> &'static str {
-    match option {
-        b"--rf" => "--rf",
-        b"--rc" => "--rc",
-        b"--re" => "--re",
-        b"--ri" => "--ri",
-        b"--rz" => "--rz",
-        _ => unreachable!("reflection option was recognized"),
-    }
-}
-
-fn reflection_target(option: &[u8]) -> ReflectionTarget {
-    match option {
-        b"--rf" => ReflectionTarget::Function,
-        b"--rc" => ReflectionTarget::Class,
-        b"--re" => ReflectionTarget::Extension,
-        b"--ri" => ReflectionTarget::ExtensionInfo,
-        b"--rz" => ReflectionTarget::ZendExtension,
-        _ => unreachable!("reflection option was recognized"),
-    }
-}
-
-fn option_name(option: u8) -> &'static str {
-    match option {
-        b'c' => "-c",
-        b'd' => "-d",
-        b'f' => "-f",
-        b'r' => "-r",
-        b'a' => "-a",
-        b'B' => "-B",
-        b'E' => "-E",
-        b'F' => "-F",
-        b'H' => "-H",
-        b'R' => "-R",
-        b'S' => "-S",
-        b'e' => "-e",
-        b's' => "-s",
-        b't' => "-t",
-        b'w' => "-w",
-        _ => unreachable!("option was recognized"),
-    }
-}
-
-fn script_action(
-    action: Option<CommandAction>,
-    path: OsString,
-) -> Result<CommandAction, CommandParseError> {
-    match action {
-        Some(CommandAction::Inline { .. }) => Err(CommandParseError::ConflictingModes),
-        Some(CommandAction::Script { .. }) => {
-            Err(CommandParseError::DuplicateMode { option: "-f" })
-        }
-        Some(CommandAction::Lint { path: Some(_) }) => {
-            Err(CommandParseError::DuplicateMode { option: "-f" })
-        }
-        Some(CommandAction::Lint { path: None }) => Ok(CommandAction::Lint { path: Some(path) }),
-        _ => Ok(CommandAction::Script {
-            path,
-            arguments: Vec::new(),
-        }),
-    }
-}
-
-fn inline_action(
-    action: Option<CommandAction>,
-    code: OsString,
-) -> Result<CommandAction, CommandParseError> {
-    match action {
-        Some(CommandAction::Inline { .. }) => {
-            return Err(CommandParseError::DuplicateMode { option: "-r" });
-        }
-        Some(CommandAction::Script { .. } | CommandAction::Lint { .. }) => {
-            return Err(CommandParseError::ConflictingModes);
-        }
-        _ => {}
-    }
-
-    Ok(CommandAction::Inline {
-        code,
-        arguments: Vec::new(),
-    })
-}
-
-fn lint_action(action: Option<CommandAction>) -> Result<CommandAction, CommandParseError> {
-    match action {
-        Some(CommandAction::Inline { .. }) => Err(CommandParseError::ConflictingModes),
-        Some(CommandAction::Script { path, .. }) => Ok(CommandAction::Lint { path: Some(path) }),
-        Some(CommandAction::Lint { path }) => Ok(CommandAction::Lint { path }),
-        _ => Ok(CommandAction::Lint { path: None }),
-    }
-}
-
-fn with_positional(action: Option<CommandAction>, remaining: &[OsString]) -> CommandAction {
-    match action {
-        None => CommandAction::Script {
-            path: remaining[0].clone(),
-            arguments: remaining[1..].to_vec(),
-        },
-        Some(CommandAction::Lint { path: None }) => CommandAction::Lint {
-            path: Some(remaining[0].clone()),
-        },
-        Some(existing) => with_arguments(existing, remaining),
-    }
-}
-
-fn with_arguments(action: CommandAction, arguments: &[OsString]) -> CommandAction {
-    match action {
-        CommandAction::Script { path, .. } => CommandAction::Script {
-            path,
-            arguments: arguments.to_vec(),
-        },
-        CommandAction::Inline { code, .. } => CommandAction::Inline {
-            code,
-            arguments: arguments.to_vec(),
-        },
-        CommandAction::Stdin { .. } => CommandAction::Stdin {
-            arguments: arguments.to_vec(),
-        },
-        existing => existing,
-    }
-}
-
-#[cfg(unix)]
-fn suffix(token: &OsStr, start: usize) -> Result<OsString, CommandParseError> {
-    use std::os::unix::ffi::OsStringExt;
-
-    Ok(OsString::from_vec(
-        token.as_encoded_bytes()[start..].to_vec(),
-    ))
-}
-
-#[cfg(not(unix))]
-fn suffix(token: &OsStr, start: usize) -> Result<OsString, CommandParseError> {
-    token
-        .to_str()
-        .and_then(|value| value.get(start..))
-        .map(OsString::from)
-        .ok_or(CommandParseError::NonUnicodeOperand)
 }

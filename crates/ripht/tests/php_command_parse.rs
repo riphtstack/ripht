@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use ripht::Command;
 use ripht::command::{
     CommandAction, CommandExecutionError, CommandParseError, CommandStartup, IniSelection,
-    PreparedCommand, ReflectionTarget,
+    OptionError, OptionErrorKind, PreparedCommand, ReflectionTarget,
 };
 
 fn parse(args: &[&str]) -> Command {
@@ -24,7 +24,7 @@ fn parse_with_trace(args: &[&str]) -> Result<Command, CommandParseError> {
 fn trace_options_are_opt_in_and_keep_php_startup_order() {
     assert!(matches!(
         Command::parse(&["--trace=App\\*".into(), "script.php".into()]),
-        Err(CommandParseError::UnknownOption { .. })
+        Err(CommandParseError::Option(_))
     ));
 
     let command = parse_with_trace(&[
@@ -233,26 +233,76 @@ fn stdin_and_separator_keep_program_arguments() {
 }
 
 #[test]
-fn lint_accepts_stdin_bare_script_and_explicit_file() {
-    assert_eq!(parse(&["-l"]).action, CommandAction::Lint { path: None });
-    assert_eq!(
-        parse(&["-l", "script.php"]).action,
-        CommandAction::Lint {
-            path: Some("script.php".into()),
-        }
-    );
+fn lint_accepts_stdin_bare_scripts_and_explicit_file() {
+    let paths = |paths: &[&str]| CommandAction::Lint {
+        paths: paths.iter().map(OsString::from).collect(),
+    };
+    assert_eq!(parse(&["-l"]).action, paths(&[]));
+    assert_eq!(parse(&["-l", "script.php"]).action, paths(&["script.php"]));
     assert_eq!(
         parse(&["-f", "script.php", "-l"]).action,
-        CommandAction::Lint {
-            path: Some("script.php".into()),
-        }
+        paths(&["script.php"])
     );
     assert_eq!(
         parse(&["-l", "-fscript.php"]).action,
-        CommandAction::Lint {
-            path: Some("script.php".into()),
-        }
+        paths(&["script.php"])
     );
+    // php lints each argument after the first script, up to a `--`.
+    assert_eq!(
+        parse(&["-l", "a.php", "b.php", "--", "c.php"]).action,
+        paths(&["a.php", "b.php"])
+    );
+    assert_eq!(
+        parse(&["-f", "a.php", "-l", "b.php"]).action,
+        paths(&["a.php", "b.php"])
+    );
+}
+
+#[test]
+fn scripts_an_action_does_not_run_are_still_checked() {
+    assert_eq!(
+        parse(&["-f", "a.php", "-r", "echo 1;"]).checked_script,
+        Some("a.php".into())
+    );
+    assert_eq!(
+        parse(&["--ini", "diff"]).checked_script,
+        Some("diff".into())
+    );
+    assert_eq!(
+        parse(&["--rf", "strlen", "x.php"]).checked_script,
+        Some("x.php".into())
+    );
+    assert_eq!(parse(&["-r", "echo 1;", "a.php"]).checked_script, None);
+}
+
+#[test]
+fn an_unsupported_option_yields_to_a_later_inspection() {
+    assert_eq!(parse(&["-a", "-v"]).action, CommandAction::Version);
+    assert_eq!(parse(&["-a", "-h"]).action, CommandAction::Help);
+    assert!(matches!(
+        Command::parse(&["-a".into(), "-x".into()]),
+        Err(CommandParseError::Option(_))
+    ));
+    assert!(matches!(
+        Command::parse(&["-a".into(), "-r".into(), "echo 1;".into()]),
+        Err(CommandParseError::UnsupportedOption { .. })
+    ));
+}
+
+#[test]
+fn trace_options_after_a_non_running_action_are_refused() {
+    for action in [&["-l"][..], &["--ini"], &["--rf", "strlen"]] {
+        let args = action
+            .iter()
+            .copied()
+            .chain(["--trace", "x"])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            parse_with_trace(&args),
+            Err(CommandParseError::UnsupportedTraceAction),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]
@@ -260,9 +310,12 @@ fn diagnostics_and_reflection_are_typed() {
     assert_eq!(parse(&["-i"]).action, CommandAction::Info);
     assert_eq!(parse(&["-m"]).action, CommandAction::Modules);
     assert_eq!(parse(&["--ini"]).action, CommandAction::Ini { diff: false });
+    // php-cli 8.4's `--ini` takes no operand.
     assert_eq!(
         parse(&["--ini=diff"]).action,
-        CommandAction::Ini { diff: true }
+        CommandAction::Ini {
+            diff: ripht_php_sapi::PHP_VERSION_ID >= 80500
+        }
     );
     assert_eq!(parse(&["-h"]).action, CommandAction::Help);
     assert_eq!(parse(&["--version"]).action, CommandAction::Version);
@@ -283,7 +336,7 @@ fn diagnostics_and_reflection_are_typed() {
 }
 
 #[test]
-fn attached_empty_reflection_operands_are_missing() {
+fn attached_empty_reflection_operands_name_no_option() {
     for (option, target) in [
         ("--rf", ReflectionTarget::Function),
         ("--rc", ReflectionTarget::Class),
@@ -291,9 +344,12 @@ fn attached_empty_reflection_operands_are_missing() {
         ("--ri", ReflectionTarget::ExtensionInfo),
         ("--rz", ReflectionTarget::ZendExtension),
     ] {
+        // php's long-name scan never splits at a final `=`, so `--rf=` names
+        // no option, and php reports its own `-` as missing.
         assert_eq!(
             Command::parse(&[format!("{option}=").into()]),
-            Err(CommandParseError::MissingOperand { option })
+            Err(option_error(1, 1, OptionErrorKind::MissingOperand(b'-'))),
+            "{option}"
         );
         assert_eq!(
             parse(&[option, ""]).action,
@@ -313,6 +369,10 @@ fn command_preparation_keeps_native_modes_and_unsupported_actions_typed() {
     ));
     assert!(matches!(
         CommandAction::Ini { diff: false }.prepare(std::path::Path::new(".")),
+        Ok(PreparedCommand::Native(_))
+    ));
+    assert!(matches!(
+        CommandAction::Help.prepare(std::path::Path::new(".")),
         Err(CommandExecutionError::UnsupportedAction)
     ));
     assert!(matches!(
@@ -331,8 +391,11 @@ fn first_inspection_option_precedes_program_execution() {
     assert_eq!(parse(&["-r", "echo 1;", "-i"]).action, CommandAction::Info);
     assert_eq!(parse(&["-m", "-v"]).action, CommandAction::Modules);
     assert_eq!(parse(&["-v", "-m"]).action, CommandAction::Version);
-    assert_eq!(parse(&["-h", "-i"]).action, CommandAction::Info);
-    assert_eq!(parse(&["--help", "-m"]).action, CommandAction::Modules);
+    // php acts on the first of -h, -?, -i, -v and -m.
+    assert_eq!(parse(&["-h", "-i"]).action, CommandAction::Help);
+    assert_eq!(parse(&["--help", "-m"]).action, CommandAction::Help);
+    assert_eq!(parse(&["-v", "-h"]).action, CommandAction::Version);
+    assert_eq!(parse(&["-h", "-x"]).action, CommandAction::Help);
     assert_eq!(parse(&["-i", "-h"]).action, CommandAction::Info);
 }
 
@@ -389,45 +452,98 @@ fn operands_can_look_like_options_and_subcommand_names_are_not_special() {
     );
 }
 
+fn option_error(argument: usize, char: usize, kind: OptionErrorKind) -> CommandParseError {
+    CommandParseError::Option(OptionError {
+        argument,
+        char,
+        kind,
+    })
+}
+
 #[test]
-fn errors_identify_missing_unknown_unsupported_and_conflicting_options() {
+fn errors_name_what_php_names_at_the_position_php_names() {
     assert_eq!(
         Command::parse(&["-d".into()]),
-        Err(CommandParseError::MissingOperand { option: "-d" })
+        Err(option_error(1, 2, OptionErrorKind::MissingOperand(b'd')))
     );
     assert_eq!(
-        Command::parse(&["-z".into()]),
-        Err(CommandParseError::UnknownOption {
-            option: "-z".into(),
-        })
+        Command::parse(&["-n".into(), "-x".into()]),
+        Err(option_error(2, 2, OptionErrorKind::NotFound(b'x')))
     );
     assert_eq!(
-        Command::parse(&["-S".into()]),
+        Command::parse(&["-nx".into()]),
+        Err(option_error(1, 3, OptionErrorKind::NotFound(b'x')))
+    );
+    // An unknown long option reads as php reads it: its own `-`, missing.
+    assert_eq!(
+        Command::parse(&["--foo".into()]),
+        Err(option_error(1, 1, OptionErrorKind::MissingOperand(b'-')))
+    );
+    // `-z` loads a Zend extension in php-cli 8.4 and is unknown from 8.5.
+    let zend_extension = Command::parse(&["-z".into(), "x.so".into()]);
+    if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+        assert_eq!(
+            zend_extension,
+            Err(CommandParseError::UnsupportedOption {
+                option: "-z".into(),
+            })
+        );
+    } else {
+        assert_eq!(
+            zend_extension,
+            Err(option_error(1, 2, OptionErrorKind::NotFound(b'z')))
+        );
+    }
+    assert_eq!(
+        Command::parse(&["-S".into(), "localhost:8000".into()]),
         Err(CommandParseError::UnsupportedOption {
             option: "-S".into(),
         })
     );
+}
+
+#[test]
+fn conflicting_modes_refuse_with_php_messages() {
+    for (args, message) in [
+        (
+            &["-r", "echo 1;", "-f", "x.php"][..],
+            "Either execute direct code, process stdin or use a file.",
+        ),
+        (
+            &["-f", "a.php", "-f", "b.php"][..],
+            "You can use -f only once.",
+        ),
+        (
+            &["-r", "echo 1;", "-r", "echo 2;"][..],
+            "You can use -r only once.",
+        ),
+        (
+            &["-l", "-f", "a.php", "-f", "b.php"][..],
+            "You can use -f only once.",
+        ),
+    ] {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            Command::parse(&args),
+            Err(CommandParseError::Parameter(message)),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn errors_print_as_php_prints_them() {
     assert_eq!(
-        Command::parse(&["-r".into(), "echo 1;".into(), "-f".into(), "x.php".into()]),
-        Err(CommandParseError::ConflictingModes)
+        option_error(1, 2, OptionErrorKind::NotFound(b'x')).to_string(),
+        "Error in argument 1, char 2: option not found x"
     );
     assert_eq!(
-        Command::parse(&["-f".into(), "a.php".into(), "-f".into(), "b.php".into()]),
-        Err(CommandParseError::DuplicateMode { option: "-f" })
+        option_error(2, 2, OptionErrorKind::MissingOperand(b'r')).to_string(),
+        "Error in argument 2, char 2: no argument for option r"
     );
     assert_eq!(
-        Command::parse(&["-r".into(), "echo 1;".into(), "-r".into(), "echo 2;".into()]),
-        Err(CommandParseError::DuplicateMode { option: "-r" })
-    );
-    assert_eq!(
-        Command::parse(&[
-            "-l".into(),
-            "-f".into(),
-            "a.php".into(),
-            "-f".into(),
-            "b.php".into(),
-        ]),
-        Err(CommandParseError::DuplicateMode { option: "-f" })
+        CommandParseError::Parameter("You can use -f only once.").to_string(),
+        "You can use -f only once."
     );
 }
 
@@ -481,5 +597,40 @@ fn program_arguments_and_startup_operands_keep_non_utf8_bytes() {
             code: inline_code,
             arguments: Vec::new(),
         }
+    );
+}
+
+#[test]
+fn ini_takes_only_diff() {
+    if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+        assert_eq!(
+            parse(&["--ini=x"]).action,
+            CommandAction::Ini { diff: false }
+        );
+        return;
+    }
+    assert_eq!(
+        Command::parse(&["--ini=x".into()]),
+        Err(CommandParseError::Parameter("Unknown argument for --ini"))
+    );
+}
+
+/// The usage text is the linked PHP's own, when that PHP's CLI is at hand.
+#[test]
+fn usage_is_the_linked_php_clis() {
+    let Some(prefix) = std::env::var_os("RIPHT_PHP_SAPI_PREFIX") else {
+        return;
+    };
+    let php = std::path::Path::new(&prefix).join("bin/php");
+    if !php.is_file() {
+        return;
+    }
+    let output = std::process::Command::new(php)
+        .arg("-h")
+        .output()
+        .expect("the prefix's php runs");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        ripht::command::usage("php")
     );
 }

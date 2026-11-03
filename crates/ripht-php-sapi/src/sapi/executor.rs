@@ -258,6 +258,9 @@ impl Executor {
                 ),
                 CliCommandMode::LintStdin => ffi::ripht_sapi_lint_stdin(),
                 CliCommandMode::Info => ffi::ripht_sapi_print_info(),
+                CliCommandMode::Version => ffi::ripht_sapi_print_version(),
+                CliCommandMode::IniConfig => ffi::ripht_sapi_print_ini_config(),
+                CliCommandMode::IniDiff => ffi::ripht_sapi_print_ini_diff(),
                 CliCommandMode::Modules => ffi::ripht_sapi_print_modules(),
                 CliCommandMode::ModuleInfo(name) => {
                     ffi::ripht_sapi_print_module_info(

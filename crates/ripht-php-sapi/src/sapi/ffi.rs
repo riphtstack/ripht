@@ -953,6 +953,9 @@ unsafe extern "C" {
     pub fn ripht_sapi_lint_file(path: *const c_char) -> c_int;
     pub fn ripht_sapi_lint_stdin() -> c_int;
     pub fn ripht_sapi_print_info() -> c_int;
+    pub fn ripht_sapi_print_version() -> c_int;
+    pub fn ripht_sapi_print_ini_config() -> c_int;
+    pub fn ripht_sapi_print_ini_diff() -> c_int;
     pub fn ripht_sapi_print_modules() -> c_int;
     pub fn ripht_sapi_print_module_info(
         name: *const c_char,
