@@ -189,6 +189,19 @@ const ARCHIVE_HEADER_LEN: u64 = 60;
 const MAX_ARCHIVE_MEMBER_NAME_LEN: usize = 4_096;
 const JIT_ARCHIVE_MEMBER: &str = "zend_jit.o";
 
+/// php-cli's own SAPI object. Some static builds archive it into `libphp.a`,
+/// and the embed shim then must not define its symbols again.
+const CLI_SAPI_ARCHIVE_MEMBER: &str = "php_cli.o";
+
+/// Whether `libphp.a` under `prefix` archives php-cli's own SAPI object.
+///
+/// # Errors
+///
+/// Returns why the archive could not be read.
+pub fn libphp_archives_cli_sapi(prefix: &Path) -> Result<bool, String> {
+    Ok(archive_members(&prefix.join("lib/libphp.a"))?.contains(CLI_SAPI_ARCHIVE_MEMBER))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LinkPlan {

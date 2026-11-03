@@ -235,6 +235,9 @@ pub struct SapiConfig {
     /// without it the two title functions warn and fail, as they do in a
     /// php-cli whose platform has no process title.
     pub cli_functions: bool,
+    /// Compile every script with extended statement information, which
+    /// debuggers and profilers read, as `php -e` does. Default: `false`.
+    pub extended_info: bool,
     native_functions: Vec<zend_function_entry>,
     owned_functions: Vec<OwnedFunction>,
 }
@@ -264,6 +267,7 @@ impl Default for SapiConfig {
             fastcgi_finish_request_compatibility: true,
             session_upload_progress: false,
             cli_functions: false,
+            extended_info: false,
             native_functions: Vec::new(),
             owned_functions: Vec::new(),
         }
@@ -414,6 +418,14 @@ impl SapiConfig {
     #[must_use]
     pub fn cli_functions(mut self, enabled: bool) -> Self {
         self.cli_functions = enabled;
+        self
+    }
+
+    /// Compiles with extended statement information; see
+    /// [`extended_info`](Self::extended_info).
+    #[must_use]
+    pub fn extended_info(mut self, enabled: bool) -> Self {
+        self.extended_info = enabled;
         self
     }
 
@@ -620,6 +632,7 @@ impl SapiConfig {
             ini_defaults,
             session_upload_progress: self.session_upload_progress,
             cli_functions: self.cli_functions,
+            extended_info: self.extended_info,
             ignore_php_ini: self.ignore_php_ini,
             ignore_cwd_ini: self.ignore_cwd_ini,
             phpinfo_as_text: self.phpinfo_as_text,
@@ -682,6 +695,7 @@ pub(crate) struct ResolvedConfig {
     pub ini_defaults: &'static [(CString, CString)],
     pub session_upload_progress: bool,
     pub cli_functions: bool,
+    pub extended_info: bool,
     pub ignore_php_ini: bool,
     pub ignore_cwd_ini: bool,
     pub phpinfo_as_text: bool,

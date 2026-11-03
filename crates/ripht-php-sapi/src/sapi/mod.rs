@@ -933,6 +933,10 @@ impl RiphtSapi {
                     ffi::ripht_cli_request_constants(c_int::from(
                         resolved.cli_functions,
                     ));
+                    // After startup, as php-cli's `main` sets it.
+                    if resolved.extended_info {
+                        ffi::ripht_sapi_extended_info();
+                    }
                     #[cfg(feature = "tracing")]
                     info!("SAPI module initialized");
                     Ok(())
@@ -1455,6 +1459,15 @@ impl RiphtSapi {
 
     pub(crate) fn retire() {
         ENGINE_RETIRED.store(true, Ordering::Release);
+    }
+
+    /// Whether PHP's interactive shell (`php -a`) is available: the readline
+    /// extension installs it at startup into callbacks it finds by name, so it
+    /// exists only in an engine that has readline, running in a binary that
+    /// exports `php_cli_get_shell_callbacks`. False before startup.
+    pub fn has_interactive_shell() -> bool {
+        // SAFETY: reads a C static that only module startup writes.
+        unsafe { ffi::ripht_sapi_has_interactive_shell() }
     }
 
     /// True while the engine is initialized and not shut down.

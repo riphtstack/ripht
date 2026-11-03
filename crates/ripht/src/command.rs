@@ -16,7 +16,8 @@ pub use getopt::{OptionError, OptionErrorKind};
 use crate::Engine;
 use crate::advanced::execution::{SinkResult, TracePatterns};
 use crate::execution::{
-    CliCommand, CliRequest, CliRequestError, ExecutionContext, ExecutionError, ExecutionResult,
+    CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext, ExecutionError,
+    ExecutionResult,
 };
 
 /// A parsed PHP CLI invocation, excluding the executable name.
@@ -56,6 +57,11 @@ impl Command {
         let mut mode = Mode::Standard;
         let mut script_file = None;
         let mut exec_direct = None;
+        let mut exec_begin = None;
+        let mut exec_run = None;
+        let mut exec_end = None;
+        let mut hide_argv = false;
+        let mut interactive = false;
         let mut param_error = None;
         let mut unsupported = None;
 
@@ -96,8 +102,73 @@ impl Command {
                 b'v' => return finish(CommandAction::Version, startup),
                 b'm' => return finish(CommandAction::Modules, startup),
                 b'C' | b'q' => {}
+                b'e' => startup.extended_info = true,
+                b'a' => {
+                    if !interactive {
+                        if mode != Mode::Standard {
+                            param_error = Some(PARAM_MODE_CONFLICT);
+                            continue;
+                        }
+                        interactive = true;
+                    }
+                }
+                b'H' => hide_argv = true,
+                b'F' | b'R' => {
+                    if mode == Mode::ProcessStdin {
+                        if exec_run.is_some() || script_file.is_some() {
+                            param_error = Some("You can use -R or -F only once.");
+                            continue;
+                        }
+                    } else if mode != Mode::Standard {
+                        param_error = Some(PARAM_MODE_CONFLICT);
+                        continue;
+                    }
+                    mode = Mode::ProcessStdin;
+                    if code == b'F' {
+                        script_file = operand;
+                    } else {
+                        exec_run = operand;
+                    }
+                }
+                b'B' | b'E' => {
+                    let slot = if code == b'B' {
+                        &mut exec_begin
+                    } else {
+                        &mut exec_end
+                    };
+                    if mode == Mode::ProcessStdin {
+                        if slot.is_some() {
+                            param_error = Some(if code == b'B' {
+                                "You can use -B only once."
+                            } else {
+                                "You can use -E only once."
+                            });
+                            continue;
+                        }
+                    } else if mode != Mode::Standard || interactive {
+                        param_error = Some(PARAM_MODE_CONFLICT);
+                        continue;
+                    }
+                    mode = Mode::ProcessStdin;
+                    *slot = operand;
+                }
+                b's' | b'w' => {
+                    if matches!(mode, Mode::CliDirect | Mode::ProcessStdin) {
+                        param_error = Some(if code == b's' {
+                            "Source highlighting only works for files."
+                        } else {
+                            "Source stripping only works for files."
+                        });
+                        continue;
+                    }
+                    mode = if code == b's' {
+                        Mode::Highlight
+                    } else {
+                        Mode::Strip
+                    };
+                }
                 b'f' => {
-                    if mode == Mode::CliDirect {
+                    if matches!(mode, Mode::CliDirect | Mode::ProcessStdin) {
                         param_error = Some(PARAM_MODE_CONFLICT);
                     } else if script_file.is_some() {
                         param_error = Some("You can use -f only once.");
@@ -111,7 +182,7 @@ impl Command {
                             param_error = Some("You can use -r only once.");
                             continue;
                         }
-                    } else if mode != Mode::Standard {
+                    } else if mode != Mode::Standard || interactive {
                         param_error = Some(PARAM_MODE_CONFLICT);
                         continue;
                     }
@@ -156,7 +227,7 @@ impl Command {
         let mut remaining = args.get(optind - 1..).unwrap_or_default();
         let follows_separator = optind >= 2 && args[optind - 2] == "--";
         if script_file.is_none()
-            && mode != Mode::CliDirect
+            && !matches!(mode, Mode::CliDirect | Mode::ProcessStdin)
             && !follows_separator
             && let Some((script, rest)) = remaining.split_first()
         {
@@ -165,8 +236,36 @@ impl Command {
         }
         let arguments = remaining.to_vec();
 
+        // php's -H clears its copy of the arguments once the request starts,
+        // and the operands it reads after that point into the cleared copy.
+        if hide_argv {
+            for code in [
+                &mut exec_direct,
+                &mut exec_begin,
+                &mut exec_run,
+                &mut exec_end,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                code.clear();
+            }
+            if let Mode::Reflection { name, .. } = &mut mode {
+                name.clear();
+            }
+        }
+
+        startup.interactive = interactive;
         let mut checked_script = None;
         let action = match mode {
+            // php names the script, opens it and runs the shell instead.
+            Mode::Standard if interactive => {
+                checked_script = script_file.clone();
+                CommandAction::Interactive {
+                    script: script_file,
+                    arguments,
+                }
+            }
             Mode::Standard => match script_file {
                 Some(path) => CommandAction::Script { path, arguments },
                 None => CommandAction::Stdin { arguments },
@@ -194,6 +293,30 @@ impl Command {
                 checked_script = script_file;
                 CommandAction::Ini { diff }
             }
+            Mode::ProcessStdin => {
+                let each = match (exec_run, &script_file) {
+                    (Some(code), _) => Some(LineAction::Code(code)),
+                    // php reopens the script for each line from the cleared copy.
+                    (None, Some(_)) if hide_argv => Some(LineAction::Script(OsString::new())),
+                    (None, Some(path)) => Some(LineAction::Script(path.clone())),
+                    (None, None) => None,
+                };
+                checked_script = script_file;
+                CommandAction::LineLoop {
+                    begin: exec_begin,
+                    each,
+                    end: exec_end,
+                    arguments,
+                }
+            }
+            Mode::Strip => {
+                checked_script = script_file.clone();
+                CommandAction::Strip { path: script_file }
+            }
+            Mode::Highlight => {
+                checked_script = script_file.clone();
+                CommandAction::Highlight { path: script_file }
+            }
             Mode::Reflection { target, name } => {
                 checked_script = script_file;
                 CommandAction::Reflection { target, name }
@@ -213,6 +336,9 @@ const PARAM_MODE_CONFLICT: &str = "Either execute direct code, process stdin or 
 enum Mode {
     Standard,
     CliDirect,
+    ProcessStdin,
+    Strip,
+    Highlight,
     Lint,
     Ini {
         diff: bool,
@@ -296,6 +422,36 @@ pub enum CommandAction {
         /// Arguments passed to the standard-input PHP program.
         arguments: Vec<OsString>,
     },
+    /// Run PHP's interactive shell (`-a`).
+    Interactive {
+        /// The script php-cli names as the program and does not run.
+        script: Option<OsString>,
+        /// Arguments passed to the PHP program.
+        arguments: Vec<OsString>,
+    },
+    /// Run code for each line of standard input (`-B`, `-R`, `-F`, `-E`).
+    LineLoop {
+        /// Code run before the first line (`-B`).
+        begin: Option<OsString>,
+        /// What runs for each line (`-R` or `-F`).
+        each: Option<LineAction>,
+        /// Code run after the last line (`-E`).
+        end: Option<OsString>,
+        /// Arguments passed to the PHP program.
+        arguments: Vec<OsString>,
+    },
+    /// Print the source without comments and redundant whitespace (`-w`);
+    /// standard input when no path is given.
+    Strip {
+        /// The script, retaining the operating system's original bytes.
+        path: Option<OsString>,
+    },
+    /// Print the source as highlighted HTML (`-s`); standard input when no
+    /// path is given.
+    Highlight {
+        /// The script, retaining the operating system's original bytes.
+        path: Option<OsString>,
+    },
     /// Check PHP syntax without executing a program.
     Lint {
         /// The scripts, each linted in its own request; none lints standard
@@ -322,6 +478,15 @@ pub enum CommandAction {
         /// The requested name, retaining original operating-system bytes.
         name: OsString,
     },
+}
+
+/// What a [`CommandAction::LineLoop`] runs for each line.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LineAction {
+    /// Code without PHP opening tags (`-R`).
+    Code(OsString),
+    /// A script, opened for each line (`-F`).
+    Script(OsString),
 }
 
 /// A PHP command prepared for the configured engine.
@@ -455,6 +620,45 @@ impl CommandAction {
                 let request = request.with_args(program_bytes(arguments)?);
                 Ok(PreparedCommand::Native(request.build_stdin()))
             }
+            Self::LineLoop {
+                begin,
+                each,
+                end,
+                arguments,
+            } => {
+                let request = request.with_args(program_bytes(arguments)?);
+                let each = match each {
+                    Some(LineAction::Code(code)) => Some(CliLineAction::Code(command_bytes(code)?)),
+                    Some(LineAction::Script(path)) => {
+                        Some(CliLineAction::Script(PathBuf::from(path)))
+                    }
+                    None => None,
+                };
+                Ok(PreparedCommand::Native(request.build_line_loop(
+                    begin.map(command_bytes).transpose()?,
+                    each,
+                    end.map(command_bytes).transpose()?,
+                )))
+            }
+            Self::Interactive { script, arguments } => {
+                let request = request.with_args(program_bytes(arguments)?);
+                let script = script.map(PathBuf::from);
+                Ok(PreparedCommand::Native(
+                    request.build_interactive(script.as_deref()),
+                ))
+            }
+            Self::Strip { path: None } => Ok(PreparedCommand::Native(request.build_strip_stdin())),
+            Self::Strip { path: Some(path) } => request
+                .build_strip(PathBuf::from(path))
+                .map(PreparedCommand::Native)
+                .map_err(CommandExecutionError::Request),
+            Self::Highlight { path: None } => {
+                Ok(PreparedCommand::Native(request.build_highlight_stdin()))
+            }
+            Self::Highlight { path: Some(path) } => request
+                .build_highlight(PathBuf::from(path))
+                .map(PreparedCommand::Native)
+                .map_err(CommandExecutionError::Request),
             Self::Lint { paths } if paths.is_empty() => {
                 Ok(PreparedCommand::Native(request.build_lint_stdin()))
             }
@@ -781,6 +985,11 @@ pub struct CommandStartup {
     pub directives: Vec<OsString>,
     /// Optional function selection applied before one PHP command executes.
     pub trace: Option<CommandTraceSelection>,
+    /// Compile with extended statement information (`-e`).
+    pub extended_info: bool,
+    /// `-a` was given: php announces its interactive shell, which runs in
+    /// place of a script.
+    pub interactive: bool,
 }
 
 /// Launch-time function selection for one PHP command.

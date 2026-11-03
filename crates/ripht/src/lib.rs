@@ -88,10 +88,10 @@ pub mod execution {
     //! Stable request, result, and execution-fact values.
 
     pub use ripht_php_sapi::{
-        AbortReason, CliCommand, CliRequest, CliRequestError, ExecutionContext, ExecutionError,
-        ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace, InvalidMethod, Method,
-        ResponseHeader, SyslogLevel, TraceContext, TraceNode, WebRequest, WebRequestError,
-        from_http_parts, from_http_request,
+        AbortReason, CliCommand, CliLineAction, CliRequest, CliRequestError, ExecutionContext,
+        ExecutionError, ExecutionMessage, ExecutionReport, ExecutionResult, FunctionTrace,
+        InvalidMethod, Method, ResponseHeader, SyslogLevel, TraceContext, TraceNode, WebRequest,
+        WebRequestError, from_http_parts, from_http_request,
     };
 }
 

@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use ripht::Command;
 use ripht::command::{
     CommandAction, CommandExecutionError, CommandParseError, CommandStartup, IniSelection,
-    OptionError, OptionErrorKind, PreparedCommand, ReflectionTarget,
+    LineAction, OptionError, OptionErrorKind, PreparedCommand, ReflectionTarget,
 };
 
 fn parse(args: &[&str]) -> Command {
@@ -277,14 +277,17 @@ fn scripts_an_action_does_not_run_are_still_checked() {
 
 #[test]
 fn an_unsupported_option_yields_to_a_later_inspection() {
-    assert_eq!(parse(&["-a", "-v"]).action, CommandAction::Version);
-    assert_eq!(parse(&["-a", "-h"]).action, CommandAction::Help);
+    assert_eq!(
+        parse(&["--repeat", "2", "-v"]).action,
+        CommandAction::Version
+    );
+    assert_eq!(parse(&["--repeat", "2", "-h"]).action, CommandAction::Help);
     assert!(matches!(
-        Command::parse(&["-a".into(), "-x".into()]),
+        Command::parse(&["--repeat".into(), "2".into(), "-x".into()]),
         Err(CommandParseError::Option(_))
     ));
     assert!(matches!(
-        Command::parse(&["-a".into(), "-r".into(), "echo 1;".into()]),
+        Command::parse(&["--repeat".into(), "2".into(), "-r".into(), "echo 1;".into()]),
         Err(CommandParseError::UnsupportedOption { .. })
     ));
 }
@@ -633,4 +636,150 @@ fn usage_is_the_linked_php_clis() {
         String::from_utf8_lossy(&output.stdout),
         ripht::command::usage("php")
     );
+}
+
+#[test]
+fn line_modes_parse_as_php_reads_them() {
+    let command = parse(&["-B", "begin", "-R", "run", "-E", "end", "--", "a", "b"]);
+    assert_eq!(
+        command.action,
+        CommandAction::LineLoop {
+            begin: Some("begin".into()),
+            each: Some(LineAction::Code("run".into())),
+            end: Some("end".into()),
+            arguments: vec!["a".into(), "b".into()],
+        }
+    );
+
+    // A non-option after -F is a program argument, not a second script.
+    let command = parse(&["-F", "line.php", "extra"]);
+    assert_eq!(
+        command.action,
+        CommandAction::LineLoop {
+            begin: None,
+            each: Some(LineAction::Script("line.php".into())),
+            end: None,
+            arguments: vec!["extra".into()],
+        }
+    );
+    assert_eq!(command.checked_script, Some("line.php".into()));
+
+    let command = parse(&["-B", "begin"]);
+    assert!(matches!(
+        command.action,
+        CommandAction::LineLoop { each: None, .. }
+    ));
+}
+
+#[test]
+fn source_modes_take_a_file_or_standard_input() {
+    assert_eq!(
+        parse(&["-w", "source.php"]).action,
+        CommandAction::Strip {
+            path: Some("source.php".into())
+        }
+    );
+    assert_eq!(
+        parse(&["-s"]).action,
+        CommandAction::Highlight { path: None }
+    );
+    // The later of -w and -s wins, as php's mode switch does.
+    assert_eq!(
+        parse(&["-w", "-s", "source.php"]).action,
+        CommandAction::Highlight {
+            path: Some("source.php".into())
+        }
+    );
+}
+
+#[test]
+fn hidden_arguments_clear_the_operands_php_reads_after_startup() {
+    assert_eq!(
+        parse(&["-H", "-r", "echo 1;"]).action,
+        CommandAction::Inline {
+            code: OsString::new(),
+            arguments: Vec::new(),
+        }
+    );
+    let command = parse(&["-H", "-F", "line.php"]);
+    assert!(matches!(
+        command.action,
+        CommandAction::LineLoop { each: Some(LineAction::Script(ref path)), .. } if path.is_empty()
+    ));
+    assert_eq!(command.checked_script, Some("line.php".into()));
+    assert_eq!(
+        parse(&["-H", "script.php", "secret"]).action,
+        CommandAction::Script {
+            path: "script.php".into(),
+            arguments: vec!["secret".into()],
+        }
+    );
+    assert!(parse(&["-e", "script.php"]).startup.extended_info);
+}
+
+#[test]
+fn line_and_source_mode_conflicts_use_phps_messages() {
+    for (args, message) in [
+        (
+            &["-r", "x", "-R", "y"][..],
+            "Either execute direct code, process stdin or use a file.",
+        ),
+        (
+            &["-R", "x", "-F", "f.php"],
+            "You can use -R or -F only once.",
+        ),
+        (&["-B", "x", "-B", "y"], "You can use -B only once."),
+        (&["-E", "x", "-E", "y"], "You can use -E only once."),
+        (
+            &["-R", "x", "-f", "f.php"],
+            "Either execute direct code, process stdin or use a file.",
+        ),
+        (
+            &["-R", "x", "-s"],
+            "Source highlighting only works for files.",
+        ),
+        (&["-r", "x", "-w"], "Source stripping only works for files."),
+    ] {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(
+            matches!(Command::parse(&args), Err(CommandParseError::Parameter(found)) if found == message),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn interactive_runs_in_place_of_a_script_and_conflicts_as_php_says() {
+    let command = parse(&["-a", "script.php", "x"]);
+    assert!(command.startup.interactive);
+    assert_eq!(
+        command.action,
+        CommandAction::Interactive {
+            script: Some("script.php".into()),
+            arguments: vec!["x".into()],
+        }
+    );
+    assert_eq!(command.checked_script, Some("script.php".into()));
+
+    // -R and -F do not check for -a; the line loop runs after the banner.
+    let command = parse(&["-a", "-R", "echo 1;"]);
+    assert!(command.startup.interactive);
+    assert!(matches!(command.action, CommandAction::LineLoop { .. }));
+
+    for args in [
+        &["-a", "-r", "x"][..],
+        &["-a", "-B", "x"],
+        &["-a", "-E", "x"],
+        &["-r", "x", "-a"],
+    ] {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(
+            matches!(
+                Command::parse(&args),
+                Err(CommandParseError::Parameter(message))
+                    if message == "Either execute direct code, process stdin or use a file."
+            ),
+            "{args:?}"
+        );
+    }
 }

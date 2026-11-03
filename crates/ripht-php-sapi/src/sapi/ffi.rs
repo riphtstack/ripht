@@ -952,6 +952,26 @@ unsafe extern "C" {
     pub fn ripht_sapi_execute_stdin() -> c_int;
     pub fn ripht_sapi_lint_file(path: *const c_char) -> c_int;
     pub fn ripht_sapi_lint_stdin() -> c_int;
+    /// php -w on `path`, or on stdin when null.
+    pub fn ripht_sapi_strip(path: *const c_char) -> c_int;
+    /// php -s on `path`, or on stdin when null.
+    pub fn ripht_sapi_highlight(path: *const c_char) -> c_int;
+    /// php -B/-R/-F/-E; absent parts are null.
+    pub fn ripht_sapi_process_stdin(
+        begin: *const c_char,
+        begin_len: usize,
+        run: *const c_char,
+        run_len: usize,
+        file: *const c_char,
+        end: *const c_char,
+        end_len: usize,
+    ) -> c_int;
+    /// php -a in the current request; -5 without a shell.
+    pub fn ripht_sapi_interactive() -> c_int;
+    /// Whether readline installed php's interactive shell.
+    pub fn ripht_sapi_has_interactive_shell() -> bool;
+    /// php -e: extended statement information from here on.
+    pub fn ripht_sapi_extended_info();
     pub fn ripht_sapi_print_info() -> c_int;
     pub fn ripht_sapi_ini_default(
         configuration_hash: *mut c_void,

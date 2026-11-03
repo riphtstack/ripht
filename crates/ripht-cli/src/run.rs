@@ -253,6 +253,7 @@ pub(super) fn execute_arguments(
     } = command;
     let trace = startup.trace.take();
     let trace_enabled = trace.is_some();
+    let interactive = startup.interactive;
     let startup = configure(startup, trace_enabled, invocation.php_binary()?)?;
     // php-cli takes the argument area for its process title once it has read
     // its arguments. Refused while another thread runs, and then
@@ -284,6 +285,16 @@ pub(super) fn execute_arguments(
         CommandAction::Script { path, .. } => Some(working_dir.join(path)),
         _ => None,
     };
+    // php refuses -a while parsing when readline installed no shell, and
+    // announces the shell before it opens any script.
+    if interactive {
+        if !Engine::has_interactive_shell() {
+            println!("Interactive shell (-a) requires the readline extension.");
+            return Ok(ExitCode::from(1));
+        }
+        print!("Interactive shell\n\n");
+        io::stdout().flush()?;
+    }
     if let Some(path) = &checked_script
         && std::fs::File::open(working_dir.join(path)).is_err()
     {
@@ -413,6 +424,7 @@ fn configure(
         .ignore_cwd_ini(true)
         .fastcgi_finish_request_compatibility(false)
         .cli_functions(true)
+        .extended_info(startup.extended_info)
         .executable_location(executable);
 
     match startup.ini {

@@ -57,9 +57,10 @@ use ripht_runtime_manifest::{
     PHP_VERSION_ENV, PHP_VERSION_HEADER, PhpPrefix, PrefixSelectionError,
     PrefixValidationError, StaticPhpLinkOwner, cargo_plan_from_bytes,
     check_prefix_release, docs_rs_enabled, generate_link_plan,
-    invalid_prefix_message, missing_prefix_message, php_include_dir,
-    php_static_library, php_version_id, prefix_candidates, sapi_shim_defines,
-    select_php_prefix, selected_prefix_message, windows_crt_static_required,
+    invalid_prefix_message, libphp_archives_cli_sapi, missing_prefix_message,
+    php_include_dir, php_static_library, php_version_id, prefix_candidates,
+    sapi_shim_defines, select_php_prefix, selected_prefix_message,
+    windows_crt_static_required,
 };
 
 /// The most nodes one request's trace can hold.
@@ -117,6 +118,7 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(php_linked)");
     println!("cargo:rustc-check-cfg=cfg(php_8_5)");
     println!("cargo:rustc-check-cfg=cfg(php_8_6)");
+    println!("cargo:rustc-check-cfg=cfg(libphp_cli_sapi)");
 
     let link_owner = StaticPhpLinkOwner::from_consumer_feature(
         env::var_os(CONSUMER_LINKS_STATIC_PHP_FEATURE_ENV).is_some(),
@@ -421,6 +423,18 @@ fn compile_sapi_shim(php_prefix: &Path) {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     for define in sapi_shim_defines(&target_os) {
         build.define(define, None);
+    }
+    // Such a libphp defines php-cli's shell callbacks itself; a second
+    // definition would not link.
+    if target_os != "windows"
+        && libphp_archives_cli_sapi(php_prefix).unwrap_or_else(|error| {
+            panic!("RIPHT_STATIC_PHP_ARCHIVE_UNREADABLE: {error}")
+        })
+    {
+        build.define("RIPHT_LIBPHP_HAS_CLI_SAPI", None);
+        // Its php_cli.o also exports the callbacks, so every binary linking
+        // it has the shell.
+        println!("cargo:rustc-cfg=libphp_cli_sapi");
     }
     if env::var_os(ENGINE_TEST_HOOKS_FEATURE_ENV).is_some() {
         build.define("RIPHT_ENGINE_TEST_HOOKS", None);

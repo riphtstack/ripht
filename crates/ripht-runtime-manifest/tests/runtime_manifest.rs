@@ -11,8 +11,8 @@ use ripht_runtime_manifest::{
     PrefixSelectionError, PrefixValidationError, REQUIRED_PHP_HEADERS, StaticPhpLinkOwner,
     archive_name, cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives,
     docs_rs_enabled, fallback_prefixes, generate_link_plan as generate, inspect_link_plan,
-    invalid_prefix_message, link_plan_input, missing_prefix_message, php_version_id,
-    prefix_candidates, propagating_directive, sapi_shim_defines, select_php_prefix,
+    invalid_prefix_message, libphp_archives_cli_sapi, link_plan_input, missing_prefix_message,
+    php_version_id, prefix_candidates, propagating_directive, sapi_shim_defines, select_php_prefix,
     selected_prefix_message, validate_runtime_prefix, validate_static_runtime_contract,
 };
 use ripht_runtime_manifest::{
@@ -317,6 +317,18 @@ fn prefix_validation_requires_complete_static_php_prefix() {
         PathBuf::from("/tmp/ripht/.ripht/php")
     );
     let _ = fs::remove_dir_all(prefix);
+}
+
+#[test]
+fn a_libphp_that_archives_php_clis_own_sapi_object_is_recognized() {
+    let prefix = prefix("cli-sapi-member");
+
+    write_static_archive(&prefix, &["zend_jit.o"]);
+    assert!(!libphp_archives_cli_sapi(&prefix).expect("readable archive"));
+    write_static_archive(&prefix, &["zend_jit.o", "php_cli.o"]);
+    assert!(libphp_archives_cli_sapi(&prefix).expect("readable archive"));
+    write_gnu_static_archive(&prefix, &["php_cli_server.o", "php_cli.o"]);
+    assert!(libphp_archives_cli_sapi(&prefix).expect("readable archive"));
 }
 
 #[test]

@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::ffi::{CString, c_int};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::rc::Rc;
 
 use thiserror::Error;
@@ -18,7 +19,7 @@ use super::SapiError;
 use super::ffi;
 use super::response::{FallibleStreamingSink, StreamingResponseSink};
 use super::server_context::ServerContext;
-use crate::adapters::cli::{CliCommand, CliCommandMode};
+use crate::adapters::cli::{CliCommand, CliCommandMode, CliLineAction};
 use crate::execution::{
     ExecutionContext, ExecutionHooks, ExecutionOptions, ExecutionReport,
     ExecutionResult, NoOpHooks, OutputAction, ResponseHeader, ResponseSink,
@@ -48,6 +49,11 @@ pub enum ExecutionError {
     /// Process stdin could not be duplicated for a CLI source reader.
     #[error("Process stdin is unavailable")]
     InputUnavailable,
+
+    /// No interactive shell is available: PHP's readline extension provides
+    /// it, and finds the shell callbacks only in a binary that exports them.
+    #[error("Interactive shell (-a) requires the readline extension.")]
+    InteractiveShellUnavailable,
 
     /// PHP command source preparation could not allocate a file handle.
     #[error("PHP command source could not be prepared")]
@@ -191,27 +197,25 @@ impl Executor {
     ) -> Result<ExecutionResult, ExecutionError> {
         let CliCommand { context, mode } = command;
         let path = match &mode {
-            CliCommandMode::LintFile(path) => {
+            CliCommandMode::LintFile(path)
+            | CliCommandMode::Strip(Some(path))
+            | CliCommandMode::Highlight(Some(path)) => {
                 if !path.exists() {
                     return Err(ExecutionError::ScriptNotFound(path.clone()));
                 }
-
-                #[cfg(unix)]
-                let encoded = CString::new(path.as_os_str().as_bytes());
-                #[cfg(not(unix))]
-                let encoded = CString::new(
-                    path.to_string_lossy()
-                        .as_bytes(),
-                );
-
-                Some(encoded.map_err(|_| {
-                    ExecutionError::InvalidPath(
-                        "Path contains null byte".to_string(),
-                    )
-                })?)
+                Some(c_path(path)?)
             }
+            // php-cli opens the script afresh for each line and reports a
+            // missing one there.
+            CliCommandMode::LineLoop {
+                each: Some(CliLineAction::Script(path)),
+                ..
+            } => Some(c_path(path)?),
             _ => None,
         };
+        let path_ptr = path
+            .as_ref()
+            .map_or(std::ptr::null(), |path| path.as_ptr());
 
         let _entry = super::RiphtSapi::enter_engine_scope()
             .map_err(ExecutionError::from)?;
@@ -255,6 +259,25 @@ impl Executor {
                         .as_ptr(),
                 ),
                 CliCommandMode::LintStdin => ffi::ripht_sapi_lint_stdin(),
+                CliCommandMode::LineLoop { begin, each, end } => {
+                    let (begin, begin_len) = code_parts(begin.as_deref());
+                    let run = match each {
+                        Some(CliLineAction::Code(code)) => {
+                            Some(code.as_slice())
+                        }
+                        _ => None,
+                    };
+                    let (run, run_len) = code_parts(run);
+                    let (end, end_len) = code_parts(end.as_deref());
+                    ffi::ripht_sapi_process_stdin(
+                        begin, begin_len, run, run_len, path_ptr, end, end_len,
+                    )
+                }
+                CliCommandMode::Strip(_) => ffi::ripht_sapi_strip(path_ptr),
+                CliCommandMode::Interactive => ffi::ripht_sapi_interactive(),
+                CliCommandMode::Highlight(_) => {
+                    ffi::ripht_sapi_highlight(path_ptr)
+                }
                 CliCommandMode::Info => ffi::ripht_sapi_print_info(),
                 CliCommandMode::Version => ffi::ripht_sapi_print_version(),
                 CliCommandMode::IniConfig => ffi::ripht_sapi_print_ini_config(),
@@ -272,12 +295,18 @@ impl Executor {
             if result == -2 {
                 return Err(ExecutionError::InputUnavailable);
             }
+            if result == -5 {
+                return Err(ExecutionError::InteractiveShellUnavailable);
+            }
             if result == -3 {
                 return Err(ExecutionError::CommandPreparationFailed);
             }
             if result == -4 {
-                let CliCommandMode::LintFile(path) = mode else {
-                    unreachable!("only file lint opens a source path")
+                let (CliCommandMode::LintFile(path)
+                | CliCommandMode::Strip(Some(path))
+                | CliCommandMode::Highlight(Some(path))) = mode
+                else {
+                    unreachable!("only a named source opens a path")
                 };
                 return Err(ExecutionError::SourceOpenFailed(path));
             }
@@ -1052,6 +1081,27 @@ impl Drop for RequestGuard {
         #[cfg(not(feature = "tracing"))]
         let _ = teardown_panicked;
     }
+}
+
+/// `path` as the C string PHP opens.
+fn c_path(path: &Path) -> Result<CString, ExecutionError> {
+    #[cfg(unix)]
+    let encoded = CString::new(path.as_os_str().as_bytes());
+    #[cfg(not(unix))]
+    let encoded = CString::new(
+        path.to_string_lossy()
+            .as_bytes(),
+    );
+    encoded.map_err(|_| {
+        ExecutionError::InvalidPath("Path contains null byte".to_string())
+    })
+}
+
+/// Code as the pointer and length C takes; null for absent code.
+fn code_parts(code: Option<&[u8]>) -> (*const std::ffi::c_char, usize) {
+    code.map_or((std::ptr::null(), 0), |code| {
+        (code.as_ptr().cast(), code.len())
+    })
 }
 
 #[cfg(test)]

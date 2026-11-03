@@ -23,10 +23,11 @@ pub use build_contract::{
     WINDOWS_EMBED_LIBRARY, WINDOWS_REQUIRED_LINK_DIRECTIVES, WINDOWS_REQUIRED_PHP_HEADERS,
     cargo_plan, cargo_plan_from_bytes, complete_generated_platform_directives, docs_rs_enabled,
     fallback_prefixes, inspect_link_plan, inspect_link_plan_from_bytes, invalid_prefix_message,
-    link_plan_input, missing_prefix_message, php_include_dir, php_static_library, php_version_id,
-    prefix_candidates, propagating_directive, propagating_directive_for_target, sapi_shim_defines,
-    select_php_prefix, selected_prefix_message, staged_link_plan, staged_link_plan_entry,
-    validate_runtime_prefix, validate_static_runtime_contract, windows_crt_static_required,
+    libphp_archives_cli_sapi, link_plan_input, missing_prefix_message, php_include_dir,
+    php_static_library, php_version_id, prefix_candidates, propagating_directive,
+    propagating_directive_for_target, sapi_shim_defines, select_php_prefix,
+    selected_prefix_message, staged_link_plan, staged_link_plan_entry, validate_runtime_prefix,
+    validate_static_runtime_contract, windows_crt_static_required,
 };
 pub use link_plan_gen::{
     GenerateError, archive_name, generate as generate_link_plan,

@@ -19,6 +19,8 @@
 #include <Zend/zend_call_stack.h>
 #include <Zend/zend_execute.h>
 #include <Zend/zend_extensions.h>
+#include <Zend/zend_highlight.h>
+#include <ext/standard/basic_functions.h>
 #include <Zend/zend_ini.h>
 #include <Zend/zend_signal.h>
 /* After the PHP headers: they include winsock2.h ahead of windows.h, and a
@@ -171,12 +173,81 @@ int ripht_sapi_execute_inline(const char *source, size_t length) {
     return result;
 }
 
-/* The source reader gets a duplicate of fd 0. Zend owns and closes that
- * duplicate; the host's stdin remains open after execution or a parse error. */
-static int ripht_sapi_run_stdin(bool lint) {
+/* What a source runner does with its source, as php-cli's modes do. */
+typedef enum {
+    RIPHT_SOURCE_EXECUTE,
+    RIPHT_SOURCE_LINT,
+    RIPHT_SOURCE_STRIP,
+    RIPHT_SOURCE_HIGHLIGHT,
+} ripht_source_action;
+
+/* Runs `action` on `input` named `name`, then closes it. Zend owns `input` once
+ * the file handle is initialized and closes it when the handle is destroyed. */
+static int ripht_sapi_run_source(FILE *input, const char *name, ripht_source_action action) {
     zend_file_handle *file_handle;
     zend_result result = FAILURE;
     volatile bool initialized = false;
+
+    file_handle = calloc(1, sizeof(*file_handle));
+    if (file_handle == NULL) {
+        fclose(input);
+        return -3;
+    }
+
+    zend_try {
+        zend_stream_init_fp(file_handle, input, name);
+        initialized = true;
+        file_handle->primary_script = 1;
+        PG(during_request_startup) = 0;
+
+        switch (action) {
+        case RIPHT_SOURCE_EXECUTE:
+            result = php_execute_script(file_handle) ? SUCCESS : FAILURE;
+            break;
+        case RIPHT_SOURCE_LINT:
+            result = php_lint_script(file_handle);
+            if (result == SUCCESS) {
+                zend_printf("No syntax errors detected in %s\n", name);
+            } else {
+                zend_printf("Errors parsing %s\n", name);
+                EG(exit_status) = 255;
+            }
+            break;
+        case RIPHT_SOURCE_STRIP:
+            if (open_file_for_scanning(file_handle) == SUCCESS) {
+                zend_strip();
+            }
+            result = SUCCESS;
+            break;
+        case RIPHT_SOURCE_HIGHLIGHT:
+            if (open_file_for_scanning(file_handle) == SUCCESS) {
+                zend_syntax_highlighter_ini highlight;
+                php_get_highlight_struct(&highlight);
+                zend_highlight(&highlight);
+            }
+            result = SUCCESS;
+            break;
+        }
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    if (initialized) {
+        zend_try {
+            zend_destroy_file_handle(file_handle);
+        } zend_catch {
+            result = FAILURE;
+        } zend_end_try();
+    } else {
+        fclose(input);
+    }
+    free(file_handle);
+    return result;
+}
+
+/* The source reader gets a duplicate of fd 0. Zend owns and closes that
+ * duplicate; the host's stdin remains open after execution or a parse error. */
+static int ripht_sapi_run_stdin(ripht_source_action action) {
     int input_fd = ripht_dup(STDIN_FILENO);
     FILE *input;
 
@@ -196,98 +267,44 @@ static int ripht_sapi_run_stdin(bool lint) {
         return -2;
     }
 
-    file_handle = calloc(1, sizeof(*file_handle));
-    if (file_handle == NULL) {
-        fclose(input);
-        return -3;
-    }
-
-    zend_try {
-        zend_stream_init_fp(file_handle, input, "Standard input code");
-        initialized = true;
-        file_handle->primary_script = 1;
-        PG(during_request_startup) = 0;
-
-        if (lint) {
-            result = php_lint_script(file_handle);
-            if (result == SUCCESS) {
-                zend_printf("No syntax errors detected in Standard input code\n");
-            } else {
-                zend_printf("Errors parsing Standard input code\n");
-                EG(exit_status) = 255;
-            }
-        } else {
-            result = php_execute_script(file_handle) ? SUCCESS : FAILURE;
-        }
-    } zend_catch {
-        result = FAILURE;
-    } zend_end_try();
-
-    if (initialized) {
-        zend_try {
-            zend_destroy_file_handle(file_handle);
-        } zend_catch {
-            result = FAILURE;
-        } zend_end_try();
-    } else {
-        fclose(input);
-    }
-    free(file_handle);
-    return result;
+    return ripht_sapi_run_source(input, "Standard input code", action);
 }
 
-int ripht_sapi_execute_stdin(void) {
-    return ripht_sapi_run_stdin(false);
-}
-
-int ripht_sapi_lint_stdin(void) {
-    return ripht_sapi_run_stdin(true);
-}
-
-int ripht_sapi_lint_file(const char *path) {
+/* `path` from the file system; -4 when it cannot be opened. */
+static int ripht_sapi_run_file(const char *path, ripht_source_action action) {
     FILE *input = VCWD_FOPEN(path, "rb");
-    zend_file_handle *file_handle;
-    zend_result result = FAILURE;
-    volatile bool initialized = false;
 
     if (input == NULL) {
         return -4;
     }
+    return ripht_sapi_run_source(input, path, action);
+}
 
-    file_handle = calloc(1, sizeof(*file_handle));
-    if (file_handle == NULL) {
-        fclose(input);
-        return -3;
-    }
+int ripht_sapi_execute_stdin(void) {
+    return ripht_sapi_run_stdin(RIPHT_SOURCE_EXECUTE);
+}
 
-    zend_try {
-        zend_stream_init_fp(file_handle, input, path);
-        initialized = true;
-        file_handle->primary_script = 1;
-        PG(during_request_startup) = 0;
+int ripht_sapi_lint_stdin(void) {
+    return ripht_sapi_run_stdin(RIPHT_SOURCE_LINT);
+}
 
-        result = php_lint_script(file_handle);
-        if (result == SUCCESS) {
-            zend_printf("No syntax errors detected in %s\n", path);
-        } else {
-            zend_printf("Errors parsing %s\n", path);
-            EG(exit_status) = 255;
-        }
-    } zend_catch {
-        result = FAILURE;
-    } zend_end_try();
+int ripht_sapi_lint_file(const char *path) {
+    return ripht_sapi_run_file(path, RIPHT_SOURCE_LINT);
+}
 
-    if (initialized) {
-        zend_try {
-            zend_destroy_file_handle(file_handle);
-        } zend_catch {
-            result = FAILURE;
-        } zend_end_try();
-    } else {
-        fclose(input);
-    }
-    free(file_handle);
-    return result;
+/* php -w: the source without comments and redundant whitespace; stdin when
+ * `path` is NULL. */
+int ripht_sapi_strip(const char *path) {
+    return path == NULL
+        ? ripht_sapi_run_stdin(RIPHT_SOURCE_STRIP)
+        : ripht_sapi_run_file(path, RIPHT_SOURCE_STRIP);
+}
+
+/* php -s: the source as highlighted HTML; stdin when `path` is NULL. */
+int ripht_sapi_highlight(const char *path) {
+    return path == NULL
+        ? ripht_sapi_run_stdin(RIPHT_SOURCE_HIGHLIGHT)
+        : ripht_sapi_run_file(path, RIPHT_SOURCE_HIGHLIGHT);
 }
 
 int ripht_sapi_print_info(void) {
@@ -966,13 +983,17 @@ void ripht_sapi_register_cli_file_handles(void) {
     );
 }
 
+void ripht_cli_shell_writes_for_request(int cli);
+
 /* Sets up how the next request registers `$argv` and `$_SERVER`, before it
  * starts. php-cli builds `$_SERVER` while the request starts; a web request
  * builds it when a script first names it (the auto-global's `jit` flag, read
  * when the request activates its globals). Before PHP 8.5, PHP registers argv
  * only while `register_argc_argv` is on, and php-cli runs with it on; from 8.5
- * a SAPI-supplied argv is registered either way. */
+ * a SAPI-supplied argv is registered either way. A CLI request's output also
+ * passes php-cli's shell write hooks. */
 void ripht_sapi_prepare_request_globals(int cli) {
+    ripht_cli_shell_writes_for_request(cli);
     zend_auto_global *server = zend_hash_str_find_ptr(CG(auto_globals), "_SERVER", sizeof("_SERVER") - 1);
     if (server != NULL) {
         server->jit = cli == 0;

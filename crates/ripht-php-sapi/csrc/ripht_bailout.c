@@ -39,6 +39,7 @@ void ripht_bailout_resume(void) {
 
 /* The Rust callbacks (`src/sapi/callbacks.rs`), which never call PHP. */
 size_t ripht_sapi_ub_write(const char *str, size_t str_length);
+size_t ripht_cli_shell_write(const char *str, size_t str_length);
 void ripht_sapi_flush(void *server_context);
 void ripht_sapi_register_server_variables(zval *track_vars_array);
 int ripht_sapi_finish_request_begin(void);
@@ -67,6 +68,10 @@ size_t ripht_sapi_ub_write_entry(const char *str, size_t str_length) {
     }
     if (!SG(headers_sent)) {
         sapi_send_headers();
+    }
+    size_t hooked = ripht_cli_shell_write(str, str_length);
+    if (hooked != (size_t) -1) {
+        return hooked;
     }
     size_t written = ripht_sapi_ub_write(str, str_length);
     ripht_sapi_abort_refused_cli_output(true);

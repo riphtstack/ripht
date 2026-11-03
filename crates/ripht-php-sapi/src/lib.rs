@@ -210,8 +210,8 @@ mod php_version {
 mod php_carrier_tests;
 
 pub use adapters::{
-    AdapterError, CliCommand, CliRequest, CliRequestError, InvalidMethod,
-    Method, PhpSapiAdapter, WebRequest, WebRequestError,
+    AdapterError, CliCommand, CliLineAction, CliRequest, CliRequestError,
+    InvalidMethod, Method, PhpSapiAdapter, WebRequest, WebRequestError,
 };
 
 pub use sapi::{

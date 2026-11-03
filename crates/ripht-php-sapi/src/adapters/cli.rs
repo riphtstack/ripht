@@ -57,12 +57,29 @@ pub(crate) enum CliCommandMode {
     Stdin,
     LintFile(PathBuf),
     LintStdin,
+    LineLoop {
+        begin: Option<Vec<u8>>,
+        each: Option<CliLineAction>,
+        end: Option<Vec<u8>>,
+    },
+    Strip(Option<PathBuf>),
+    Highlight(Option<PathBuf>),
+    Interactive,
     Info,
     Version,
     IniConfig,
     IniDiff,
     Modules,
     ModuleInfo(Vec<u8>),
+}
+
+/// What `php -R` or `php -F` runs for each line of standard input.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CliLineAction {
+    /// `-R`: code, without PHP opening tags, compiled as `Command line run code`.
+    Code(Vec<u8>),
+    /// `-F`: a script, opened afresh for each line.
+    Script(PathBuf),
 }
 
 /// php-cli turns `register_argc_argv` on before PHP 8.5; from 8.5 it keeps
@@ -239,6 +256,88 @@ impl CliRequest {
         self.command(CliCommandMode::LintStdin, false)
     }
 
+    /// Builds php's `-B`/`-R`/`-F`/`-E` command: `begin` runs once, then
+    /// `each` for every line of the process's stdin, with `$argn` holding the
+    /// line and `$argi` its number, while the exit status stays 0, then `end`.
+    ///
+    /// The program is `Standard input code`, or under `-F` the script, which
+    /// is `$argv[0]`. A script that cannot be opened is reported on stderr at
+    /// its first line and ends the loop with exit status 1, as in php-cli.
+    #[must_use]
+    pub fn build_line_loop(
+        self,
+        begin: Option<Vec<u8>>,
+        each: Option<CliLineAction>,
+        end: Option<Vec<u8>>,
+    ) -> CliCommand {
+        let script = match &each {
+            Some(CliLineAction::Script(path)) => Some(path.clone()),
+            _ => None,
+        };
+        let mode = CliCommandMode::LineLoop { begin, each, end };
+        match script {
+            Some(path) => self.script_command(mode, &path),
+            None => self.command(mode, true),
+        }
+    }
+
+    /// Builds a `php -a` command: PHP's interactive shell, reading code from
+    /// the terminal or the process's stdin, in one request. Its program is
+    /// `Standard input code`, or `script`, which php-cli names but does not
+    /// run. The shell exists only where
+    /// [`RiphtSapi::has_interactive_shell`](crate::RiphtSapi::has_interactive_shell)
+    /// says so; elsewhere the command fails with
+    /// [`ExecutionError::InteractiveShellUnavailable`](crate::ExecutionError::InteractiveShellUnavailable).
+    #[must_use]
+    pub fn build_interactive(self, script: Option<&Path>) -> CliCommand {
+        match script {
+            Some(path) => {
+                self.script_command(CliCommandMode::Interactive, path)
+            }
+            None => self.command(CliCommandMode::Interactive, true),
+        }
+    }
+
+    /// Builds a `php -w <path>` command: the source without comments and
+    /// redundant whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] for a missing path.
+    pub fn build_strip(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<CliCommand, CliRequestError> {
+        let path = existing(path.as_ref())?;
+        Ok(self.command(CliCommandMode::Strip(Some(path)), false))
+    }
+
+    /// Builds a `php -w` command that strips source from process stdin.
+    #[must_use]
+    pub fn build_strip_stdin(self) -> CliCommand {
+        self.command(CliCommandMode::Strip(None), false)
+    }
+
+    /// Builds a `php -s <path>` command: the source as highlighted HTML,
+    /// coloured by the `highlight.*` settings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliRequestError::ScriptNotFound`] for a missing path.
+    pub fn build_highlight(
+        self,
+        path: impl AsRef<Path>,
+    ) -> Result<CliCommand, CliRequestError> {
+        let path = existing(path.as_ref())?;
+        Ok(self.command(CliCommandMode::Highlight(Some(path)), false))
+    }
+
+    /// Builds a `php -s` command that highlights source from process stdin.
+    #[must_use]
+    pub fn build_highlight_stdin(self) -> CliCommand {
+        self.command(CliCommandMode::Highlight(None), false)
+    }
+
     /// Builds a `php -i` command using PHP's native info printer.
     #[must_use]
     pub fn build_info(self) -> CliCommand {
@@ -276,6 +375,40 @@ impl CliRequest {
     #[must_use]
     pub fn build_module_info(self, name: impl Into<Vec<u8>>) -> CliCommand {
         self.command(CliCommandMode::ModuleInfo(name.into()), false)
+    }
+
+    /// A command whose program is the script at `path`, as spelled: its
+    /// `PHP_SELF`, `SCRIPT_FILENAME` and `$argv[0]`, as [`build`](Self::build)
+    /// names a script.
+    fn script_command(self, mode: CliCommandMode, path: &Path) -> CliCommand {
+        let name = path
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(unix)]
+        let argv0 = {
+            use std::os::unix::ffi::OsStrExt;
+
+            path.as_os_str()
+                .as_bytes()
+                .to_vec()
+        };
+        #[cfg(not(unix))]
+        let argv0 = name.clone().into_bytes();
+        let mut vars = ServerVars::cli_defaults();
+        vars.cli_script(&name, &name)
+            .cli_argv(std::iter::once(argv0).chain(self.argv));
+
+        CliCommand {
+            context: ExecutionContext {
+                script_path: PathBuf::new(),
+                server_vars: vars,
+                input: self.stdin,
+                env_vars: self.env_vars,
+                ini_overrides: self.ini_overrides,
+                log_to_stderr: true,
+            },
+            mode,
+        }
     }
 
     fn command(self, mode: CliCommandMode, program_argv: bool) -> CliCommand {
@@ -411,6 +544,14 @@ impl CliRequest {
             log_to_stderr: true,
         })
     }
+}
+
+/// `path`, when it exists.
+fn existing(path: &Path) -> Result<PathBuf, CliRequestError> {
+    if !path.exists() {
+        return Err(CliRequestError::ScriptNotFound(path.to_path_buf()));
+    }
+    Ok(path.to_path_buf())
 }
 
 #[cfg(test)]

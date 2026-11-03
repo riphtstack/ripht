@@ -985,3 +985,177 @@ fn run_command(mut command: Command, args: &[OsString], cwd: &Path) -> Output {
         stderr: output.stderr,
     }
 }
+
+/// php-cli's stdin line modes, source modes, `-e` and `-H`, each against
+/// stock php with the same input.
+#[test]
+fn cli_modes_match_stock_php() {
+    let directory = tempfile::tempdir().expect("working directory");
+    fs::write(
+        directory.path().join("line.php"),
+        "<?php echo '[', $argi, ':', $argn, \"]\\n\";",
+    )
+    .expect("line.php");
+    fs::write(
+        directory.path().join("source.php"),
+        "<?php\n// a comment\n$greeting = \"hi\";   /* block */\necho $greeting, PHP_EOL;\n",
+    )
+    .expect("source.php");
+    let lines: &[u8] = b"alpha\r\nbeta\n\ngamma";
+    let source: &[u8] = b"<?php\n# note\necho  1 + 2;\n";
+    let cases: &[(&[&str], Option<&[u8]>)] = &[
+        (
+            &["-R", r#"echo strtoupper($argn), $argi, "\n";"#],
+            Some(lines),
+        ),
+        (
+            &[
+                "-B",
+                r#"echo "begin\n";"#,
+                "-R",
+                "echo $argn, ';';",
+                "-E",
+                r#"echo "end", $argi;"#,
+            ],
+            Some(lines),
+        ),
+        (&["-B", "echo 'only begin';"], Some(b"")),
+        (&["-E", "echo $argi ?? 'none';"], Some(lines)),
+        (&["-F", "line.php"], Some(lines)),
+        (&["-F", "line.php", "--", "x"], Some(lines)),
+        (&["-R", r#"echo $argn, '|', fgets(STDIN);"#], Some(lines)),
+        (
+            &["-R", "if ($argi === 2) exit(3); echo $argn;"],
+            Some(lines),
+        ),
+        (
+            &["-R", "echo $argv[1] ?? '-', count($argv);", "--", "one"],
+            Some(lines),
+        ),
+        (&["-r", "echo 1;", "-R", "echo 2;"], Some(lines)),
+        (&["-R", "echo 1;", "-R", "echo 2;"], Some(lines)),
+        (&["-R", "echo 1;", "-F", "line.php"], Some(lines)),
+        (&["-B", "echo 1;", "-B", "echo 2;"], Some(lines)),
+        (&["-E", "echo 1;", "-E", "echo 2;"], Some(lines)),
+        (&["-R", "echo 1;", "-f", "line.php"], Some(lines)),
+        (&["-R", "echo 1;", "-r", "echo 2;"], Some(lines)),
+        (&["-R", "echo 1;", "-s"], Some(lines)),
+        (&["-r", "echo 1;", "-w"], None),
+        (&["-F", "missing.php"], Some(lines)),
+        (&["-w", "source.php"], None),
+        (&["-s", "source.php"], None),
+        (&["-w"], Some(source)),
+        (&["-s"], Some(source)),
+        (&["-w", "missing.php"], None),
+        (&["-H", "-r", "echo 'hidden';"], None),
+        (&["-H", "-R", "echo $argn;"], Some(lines)),
+        (&["-H", "-F", "line.php"], Some(lines)),
+        (&["-H", "source.php", "secret"], None),
+        (
+            &[
+                "-e",
+                "-d",
+                "opcache.enable_cli=1",
+                "-d",
+                "opcache.opt_debug_level=0x10000",
+                "source.php",
+            ],
+            None,
+        ),
+        (
+            &[
+                "-d",
+                "opcache.enable_cli=1",
+                "-d",
+                "opcache.opt_debug_level=0x10000",
+                "source.php",
+            ],
+            None,
+        ),
+    ];
+    for (args, input) in cases {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        let (stock, ripht) = pair(&args, *input, Some(directory.path()));
+        assert_same_streams(&stock, &ripht);
+    }
+}
+
+/// `-a` runs php's own interactive shell from the readline extension. The
+/// expected output is php 8.5.12 with readline (Homebrew's), since the static
+/// php beside the prefix exports no shell callbacks and so has no shell.
+#[test]
+fn interactive_shell_is_phps_readline_shell() {
+    let directory = tempfile::tempdir().expect("working directory");
+    let home = directory.path().join("home");
+    fs::create_dir(&home).expect("home");
+    fs::write(directory.path().join("line.php"), "<?php echo \"[$argn]\";").expect("line.php");
+    let input: &[u8] = b"echo 1;\nexit\necho 2;\n";
+    let conflict = "Either execute direct code, process stdin or use a file.\n";
+    for (args, stdout, stderr, code) in [
+        (&["-a"][..], "Interactive shell\n\n1\n", "", 0),
+        (&["-a", "line.php", "x"], "Interactive shell\n\n1\n", "", 0),
+        (
+            &["-a", "-F", "line.php"],
+            "Interactive shell\n\n[echo 1;][exit][echo 2;]",
+            "",
+            0,
+        ),
+        (&["-a", "-r", "echo 1;"], conflict, "", 1),
+        (&["-a", "-B", "echo 1;"], conflict, "", 1),
+        (&["-r", "echo 1;", "-a"], conflict, "", 1),
+        (
+            &["-a", "missing.php"],
+            "Interactive shell\n\n",
+            "Could not open input file: missing.php\n",
+            1,
+        ),
+    ] {
+        let mut command = Command::new(ripht());
+        command
+            .arg("run")
+            .args(args)
+            .env("HOME", &home)
+            .env("TERM", "dumb")
+            .current_dir(directory.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().expect("ripht runs");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input)
+            .expect("write input");
+        let output = child.wait_with_output().expect("ripht ends");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{args:?}");
+        assert_eq!(String::from_utf8_lossy(&output.stderr), stderr, "{args:?}");
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+    }
+    // The shell keeps php's history file.
+    assert!(home.join(".php_history").is_file());
+}
+
+/// Stock php reads a freed stream when the loop's code closes STDIN, and
+/// crashes; Ripht's loop ends at the closed stream.
+#[test]
+fn closing_stdin_ends_the_line_loop() {
+    for (args, stdout) in [
+        (&["-B", "fclose(STDIN);", "-R", "echo $argn;"][..], ""),
+        (
+            &["-R", "fclose(STDIN); echo $argn;", "-E", "echo '|end';"],
+            "a|end",
+        ),
+    ] {
+        let mut ripht_args = vec![OsString::from("run")];
+        ripht_args.extend(args.iter().map(OsString::from));
+        let output = run_bounded(&ripht(), &ripht_args, Some(b"a\nb\n"), None);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), stdout, "{args:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

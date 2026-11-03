@@ -8,6 +8,8 @@
 #include "php.h"
 #include "ext/standard/dl.h"
 #include "ext/standard/dl_arginfo.h"
+#include "main/php_main.h"
+#include "sapi/cli/cli.h"
 
 #include <stdbool.h>
 
@@ -153,4 +155,157 @@ bool ripht_sapi_capture_process_title(void) {
         }
     }
     return is_ps_title_available() == PS_TITLE_SUCCESS;
+}
+
+/* php-cli's `cli_seek_file_begin`: opens `path` as the primary script, or says
+ * it cannot. */
+static zend_result ripht_cli_seek_file_begin(zend_file_handle *file_handle, const char *path) {
+    FILE *input = VCWD_FOPEN(path, "rb");
+    if (input == NULL) {
+        fprintf(stderr, "Could not open input file: %s\n", path);
+        return FAILURE;
+    }
+    zend_stream_init_fp(file_handle, input, path);
+    file_handle->primary_script = 1;
+    return SUCCESS;
+}
+
+/* Whether `resource` is still an open stream. */
+static bool ripht_cli_stream_open(const zend_resource *resource) {
+    return resource->ptr != NULL
+        && (resource->type == php_file_le_stream() || resource->type == php_file_le_pstream());
+}
+
+/* php -B/-R/-F/-E (sapi/cli/php_cli.c, PHP_CLI_MODE_PROCESS_STDIN): `begin`,
+ * then for each line of the request's STDIN stream, with `$argn` and `$argi`
+ * set, `run` or the script at `file`, while the exit status stays 0, then
+ * `end`. Absent parts are NULL. Reading the request's own STDIN means the
+ * code's reads from it interleave with the loop's, as in php-cli; the loop
+ * ends once the code closes it, where php-cli reads the freed stream. A line keeps
+ * php's own trimming: trailing CR and LF go, and an empty line reads "\0". */
+int ripht_sapi_process_stdin(
+    const char *begin, size_t begin_len,
+    const char *run, size_t run_len,
+    const char *file,
+    const char *end, size_t end_len
+) {
+    int result = SUCCESS;
+
+    PG(during_request_startup) = 0;
+    zend_try {
+        zval *constant = zend_get_constant_str(ZEND_STRL("STDIN"));
+        /* The constant holds a reference, so the resource outlives an
+         * `fclose(STDIN)`, which only clears its type and stream. */
+        zend_resource *input = constant != NULL && Z_TYPE_P(constant) == IS_RESOURCE
+            ? Z_RES_P(constant)
+            : NULL;
+        char *line;
+        size_t len, index = 0;
+        zval argn, argi;
+
+        if (begin != NULL) {
+            zend_eval_stringl_ex(begin, begin_len, NULL, "Command line begin code", true);
+        }
+        while (input != NULL && ripht_cli_stream_open(input) && EG(exit_status) == SUCCESS
+            && (line = php_stream_gets((php_stream *) input->ptr, NULL, 0)) != NULL) {
+            len = strlen(line);
+            while (len > 0 && len-- && (line[len] == '\n' || line[len] == '\r')) {
+                line[len] = '\0';
+            }
+            ZVAL_STRINGL(&argn, line, len + 1);
+            zend_hash_str_update(&EG(symbol_table), "argn", sizeof("argn") - 1, &argn);
+            ZVAL_LONG(&argi, ++index);
+            zend_hash_str_update(&EG(symbol_table), "argi", sizeof("argi") - 1, &argi);
+            if (run != NULL) {
+                zend_eval_stringl_ex(run, run_len, NULL, "Command line run code", true);
+            } else if (file != NULL) {
+                zend_file_handle file_handle;
+                if (ripht_cli_seek_file_begin(&file_handle, file) == FAILURE) {
+                    EG(exit_status) = 1;
+                } else {
+                    CG(skip_shebang) = 1;
+                    php_execute_script(&file_handle);
+                    zend_destroy_file_handle(&file_handle);
+                }
+            }
+            efree(line);
+        }
+        if (end != NULL) {
+            zend_eval_stringl_ex(end, end_len, NULL, "Command line end code", true);
+        }
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+
+    return result;
+}
+
+/* php -e: compile with extended statement information for debuggers and
+ * profilers, from here on. */
+void ripht_sapi_extended_info(void) {
+    CG(compiler_options) |= ZEND_COMPILE_EXTENDED_INFO;
+}
+
+/* php's interactive shell lives in the readline extension. Its MINIT looks
+ * this function up by name (`dlsym(RTLD_DEFAULT, ...)`, as for a php-cli it was
+ * built apart from) and fills the callbacks in, so the binary has to export it;
+ * where it does not, the callbacks stay empty and there is no shell. */
+#ifdef RIPHT_LIBPHP_HAS_CLI_SAPI
+/* This libphp archives php-cli's own php_cli.o, which defines the callbacks. */
+#define ripht_cli_shell_callbacks (*php_cli_get_shell_callbacks())
+#else
+static cli_shell_callbacks_t ripht_cli_shell_callbacks;
+
+PHP_CLI_API cli_shell_callbacks_t *php_cli_get_shell_callbacks(void) {
+    return &ripht_cli_shell_callbacks;
+}
+#endif
+
+static bool ripht_cli_shell_writes;
+
+/* Whether the next request's output passes the shell's write callbacks first,
+ * as every php-cli write does; CLI requests only. */
+void ripht_cli_shell_writes_for_request(int cli) {
+    ripht_cli_shell_writes = cli != 0;
+}
+
+/* php-cli's `sapi_cli_ub_write` and `sapi_cli_single_write` hooks: readline
+ * notes the last character written, for the newline it adds before the next
+ * prompt, and copies output to `cli.pager`. (size_t)-1 means the write goes on
+ * to stdout. */
+size_t ripht_cli_shell_write(const char *str, size_t str_length) {
+    if (!ripht_cli_shell_writes) {
+        return (size_t) -1;
+    }
+    if (ripht_cli_shell_callbacks.cli_shell_ub_write != NULL) {
+        size_t written = ripht_cli_shell_callbacks.cli_shell_ub_write(str, str_length);
+        if (written != (size_t) -1) {
+            return written;
+        }
+    }
+    if (ripht_cli_shell_callbacks.cli_shell_write != NULL) {
+        ripht_cli_shell_callbacks.cli_shell_write(str, str_length);
+    }
+    return (size_t) -1;
+}
+
+/* Whether readline installed php's interactive shell. */
+bool ripht_sapi_has_interactive_shell(void) {
+    return ripht_cli_shell_callbacks.cli_shell_run != NULL;
+}
+
+/* php -a: php's own interactive shell, in this request; -5 without one. */
+int ripht_sapi_interactive(void) {
+    int result = SUCCESS;
+
+    if (ripht_cli_shell_callbacks.cli_shell_run == NULL) {
+        return -5;
+    }
+    PG(during_request_startup) = 0;
+    zend_try {
+        EG(exit_status) = ripht_cli_shell_callbacks.cli_shell_run();
+    } zend_catch {
+        result = FAILURE;
+    } zend_end_try();
+    return result;
 }

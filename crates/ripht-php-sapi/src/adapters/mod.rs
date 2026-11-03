@@ -12,7 +12,7 @@ pub mod web;
 
 use std::path::Path;
 
-pub use cli::{CliCommand, CliRequest, CliRequestError};
+pub use cli::{CliCommand, CliLineAction, CliRequest, CliRequestError};
 pub use web::{InvalidMethod, Method, WebRequest, WebRequestError};
 
 #[cfg(feature = "http")]
