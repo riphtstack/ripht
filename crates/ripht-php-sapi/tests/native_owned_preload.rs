@@ -80,6 +80,22 @@ fn preload_runs_before_natives_answer_and_both_kinds_answer_after() {
         .expect("configure precedes the first start()");
     RiphtSapi::start().expect("the engine starts and preloads");
 
+    // PHP 8.4's OPcache starts only under an allow-listed SAPI, and `embed` is
+    // not one (`accel_find_sapi`, ext/opcache/ZendAccelerator.c); 8.5 dropped
+    // the list. Without OPcache nothing preloads, and the natives still answer.
+    if ripht_php_sapi::PHP_VERSION_ID < 80500 {
+        assert!(!out.exists(), "PHP 8.4 preloaded under the embed SAPI");
+        let result = RiphtSapi::execute_cli(CliRequest::new().build_inline(
+            "echo json_encode([function_exists('opcache_get_status') && opcache_get_status(false) !== false, owned_preload(), owned_preload_classic()]);",
+        ))
+        .expect("a request runs");
+        assert_eq!(
+            result.body_string(),
+            r#"[false,"preload-captured","classic"]"#
+        );
+        return;
+    }
+
     let preloaded = std::fs::read_to_string(&out).unwrap_or_else(|error| {
         panic!("the preload script wrote nothing: {error}")
     });

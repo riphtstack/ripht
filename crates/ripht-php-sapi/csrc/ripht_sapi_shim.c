@@ -425,6 +425,17 @@ void ripht_sapi_ini_defaults(HashTable *configuration_hash) {
         sizeof("error_reporting") - 1,
         &value
     );
+
+    /* PHP 8.5's built-in default. Before 8.5 a web request would otherwise
+     * derive $_SERVER['argv'] from its query string; a CLI request registers
+     * its own argv. */
+    ZVAL_NEW_STR(&value, zend_string_init("0", 1, true));
+    zend_hash_str_update(
+        configuration_hash,
+        "register_argc_argv",
+        sizeof("register_argc_argv") - 1,
+        &value
+    );
 }
 
 void ripht_sapi_set_skip_shebang(uint8_t skip) {
